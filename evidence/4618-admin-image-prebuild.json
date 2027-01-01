@@ -1,0 +1,78 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "admin-image-prebuild",
+  "pr": 4618,
+  "commit": "68fb5047ae33fa84b7a6aefb09d68469cfff2792",
+  "claim": "An operator prebuilds an org's inline image template, so the org's first image create there is a cache hit: 1.22 s instead of 25.7 s for the build on Dev.",
+  "metrics": [
+    {
+      "name": "First region-less image create: no inline template for the org vs the ready one a prebuild leaves",
+      "unit": "ms",
+      "before": 25687.6,
+      "after": 1238.7,
+      "n_before": 1,
+      "n_after": 2,
+      "where": "dev",
+      "window": "2026-12-15 13:46Z to 13:47Z",
+      "source": "dev_probe.py on the Dev bench org: POST /v1/sandboxes?wait_for_state=running {image: {base_image: ubuntu:24.04}} to https://api-dev.platinum.dev, one sandbox at a time, each deleted. before = the org's first create of that image (inline build in line); after = the next creates, which find the org's inline template ready (the state this route leaves): 1254.9 and 1222.4 ms"
+    },
+    {
+      "name": "Build commands made by the org's create after a prebuild (real route and Postgres)",
+      "unit": "build commands",
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=<throwaway postgres:16, both migration lanes> bun test ./src/api/adminImagePrebuild.int.test.ts (bun 1.4.2): after the prebuild is ready, resolveImageSpecToTemplate for the create's spec as the org returns the prebuilt id with built:false and host_commands still holds 1 build"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/adminImagePrebuild.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=<migrated postgres:16> bun test ./src/api/adminImagePrebuild.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Without the route: 0 pass, 3 fail (404). Building with the operator's own auth instead of the org caller: Expected 202, Received 503, 1 fail. Without the failed-build guard: 1 fail (a poll rebuilt the failed image). Without the region-grant guard: 1 fail."
+    },
+    {
+      "id": "apps/api/src/registryProbe.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/registryProbe.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "registryProbe.ts does not exist on gh/main; with round 1's probe, the digest-after-tag, docker.io/ubuntu, 127.1 and redirect cases failed."
+    },
+    {
+      "id": "verify/giga/checks_image_prebuild.py::template.prebuild.org_image_cache_hit",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_image_prebuild (the check against a fake API; the live run needs the operator key off production, as on the lane)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against the fake API answering as gh/main does (no prebuild route: 404), the check fails: prebuild of debian:12-slim answered 404, not 200 ready."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "68fb5047ae33fa84b7a6aefb09d68469cfff2792",
+      "result": "pass",
+      "source": "cd apps/api && bun x tsc --noEmit ; bun test ./src/registryProbe.test.ts ; the int file on postgres:16 ; adminGate.coverage, hostConfinement, accessLogInjection, admin.regions, ptxpAdmin.openapi unit files",
+      "detail": "tsc exit 0; registryProbe 14 pass; prebuild int 5 pass; the admin-route guard files 84 pass 0 fail. verify/giga: 182 modules 0 failed (test_image_prebuild 5 pass). Independent fresh-context review: BLOCK in round 1 (a poll rebuilt a failed build), PASS in rounds 2 and 3."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the route on a regional control plane (us-east)",
+      "why": "Development is single-region. The name and scope match a create on the same control plane because both call resolveImageSpecToTemplate in the same process; a us-east prebuild on Production is an operator action this PR does not take."
+    },
+    {
+      "what": "the pre-prod gate on this head",
+      "why": "Development agents do not dispatch it; CI's api-unit and api-int shards run the full suites."
+    }
+  ],
+  "rollback": "Revert the PR; there is no migration and no flag. Templates already prebuilt are ordinary inline templates of their org.",
+  "links": [
+    "apps/api/src/api/adminImagePrebuild.ts",
+    "apps/api/src/registryProbe.ts"
+  ]
+}

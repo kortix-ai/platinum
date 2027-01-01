@@ -1,0 +1,12 @@
+{
+  "title": "Architecture",
+  "icon": "Blueprint",
+  "defaultOpen": false,
+  "pages": [
+    "components",
+    "sandbox-lifecycle",
+    "networking",
+    "storage",
+    "security"
+  ]
+}

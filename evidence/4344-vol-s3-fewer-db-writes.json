@@ -1,0 +1,178 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "vol-s3-fewer-db-writes",
+ "pr": 4344,
+ "commit": "7cf1a42cbbd99655c2cfd3d3058c5cc56165ede5",
+ "claim": "An S3 call reads its bucket's volume row once and DeleteObjects drops records 100 keys a statement: PutObject sends 3 Postgres statements (5 before), a 30-key DeleteObjects 2.",
+ "metrics": [
+  {
+   "name": "Postgres statements one plain PutObject sends, shared volume",
+   "unit": "statements",
+   "before": 5,
+   "after": 3,
+   "n": 1,
+   "where": "local",
+   "source": "apps/api/src/api/volumeS3.objectStore.int.test.ts case 'Postgres per S3 write' (src/test/statementCounter.ts, audit batch and pg_catalog excluded). After: 7cf1a42cb, volume read, spend gate, volume_s3_objects upsert. Before: the same test with f443740f6's volumeS3.ts, internalRequest.ts, volumes.ts, vol/paths.ts, vol/s3Objects.ts: 2 more volume reads. Local scratch Postgres 16 on a Mac (not prod), a sharedfs metad built from source."
+  },
+  {
+   "name": "Postgres statements one 30-key DeleteObjects sends, shared volume",
+   "unit": "statements",
+   "after": 2,
+   "n": 1,
+   "where": "local",
+   "source": "Same int case on 7cf1a42cb: one volume read and one DELETE ... USING (VALUES ...) for the 30 records, all 30 rows gone after. The PR body gives 2 a key for main; that run's count was not repeated here (the reverted run stops at the PutObject assertion)."
+  },
+  {
+   "name": "Postgres statements one DeleteObject sends, shared volume",
+   "unit": "statements",
+   "before": 3,
+   "after": 2,
+   "n": 1,
+   "where": "local",
+   "source": "After: the int case on 7cf1a42cb (volume read, record delete), local scratch Postgres 16. Before: the PR body's int-test figure for main; its commit is not named in the PR body and it was not re-run here."
+  },
+  {
+   "name": "Postgres statements one UploadPart sends, shared volume",
+   "unit": "statements",
+   "before": 2,
+   "after": 1,
+   "n": 1,
+   "where": "local",
+   "source": "After: the int case on 7cf1a42cb (the volume read only), local scratch Postgres 16. Before: the PR body's int-test figure for main; its commit is not named in the PR body and it was not re-run here."
+  },
+  {
+   "name": "Postgres statements one same-volume CopyObject sends",
+   "unit": "statements",
+   "before": 9,
+   "after": 4,
+   "n": 1,
+   "where": "local",
+   "source": "After: the int case on 7cf1a42cb (volume read, record read, spend gate, record upsert), local scratch Postgres 16. Before: the PR body's figure measured on this PR's first commit 5d306e33d, not on main."
+  },
+  {
+   "name": "Postgres statements one CompleteMultipartUpload sends, shared volume",
+   "unit": "statements",
+   "after": 3,
+   "n": 1,
+   "where": "local",
+   "source": "The int case on 7cf1a42cb: volume read, spend gate, record upsert. Local scratch Postgres 16 on a Mac (not prod)."
+  },
+  {
+   "name": "Postgres client statements/s at PutObject 200/s, one org",
+   "unit": "statements/s",
+   "before": 1017,
+   "after": 615,
+   "n": 1,
+   "where": "bench",
+   "source": "PR body load table, one run each on a rig with scratch Postgres 16 (not prod), FK checks excluded. Before: #4343 alone, a43216dd9 per evidence/4343-vol-s3-write-budget.json (6000 requests). After: #4343 plus this PR; that run's commit and request count are not named in the PR body. Postgres CPU 0.09 then 0.06 cores."
+  },
+  {
+   "name": "PutObject/s achieved, offered 1000/s with a per-org override",
+   "unit": "ops/s",
+   "before": 921,
+   "after": 997,
+   "n": 1,
+   "where": "bench",
+   "source": "PR body load table, one run each, rig with scratch Postgres 16 (not prod). Before: #4343 alone, p50 1,116 ms with the control plane CPU-bound, 4,671 statements/s. After: #4343 plus this PR, p50 155 ms, 3,044 statements/s. Neither run's commit is named in the PR body."
+  },
+  {
+   "name": "DeleteObjects keys/s one org sustains at the ceiling",
+   "unit": "keys/s",
+   "before": 1944,
+   "after": 2098,
+   "n": 1,
+   "where": "bench",
+   "source": "PR body load table, one run each, rig with scratch Postgres 16 (not prod). Before: #4343 alone, a43216dd9 per evidence/4343 (60000 keys), 3,967 statements/s, PG 0.23 cores. After: #4343 plus this PR, 102 statements/s, PG 0.06 cores; its commit and key count are not named in the PR body."
+  },
+  {
+   "name": "Postgres client statements/s at the DeleteObjects ceiling",
+   "unit": "statements/s",
+   "before": 3967,
+   "after": 102,
+   "n": 1,
+   "where": "bench",
+   "source": "The same two runs as the keys/s metric above (PR body load table; before a43216dd9 per evidence/4343, after commit not named in the PR body). FK checks excluded. WAL about 2 MiB/s both sides, mostly audit rows; 0 lock waits."
+  },
+  {
+   "name": "DeleteObjects keys/s at the ceiling with a 20 ms added DB round trip",
+   "unit": "keys/s",
+   "before": 1335,
+   "after": 2126,
+   "n": 1,
+   "where": "bench",
+   "source": "PR body load table, one run each through a TCP delay proxy, rig scratch Postgres 16 (not prod). Before: #4343 alone (a43216dd9 per evidence/4343), 2,730 statements/s. After: #4343 plus this PR, 83 statements/s; its commit is not named in the PR body."
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/api/volumeS3.objectStore.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://platinum_admin@127.0.0.1:5432/ev4344_scratch bun test src/api/volumeS3.objectStore.int.test.ts -t 'Postgres per S3 write|keeps the record of a key written again' (2 pass, 51 expect calls, on 7cf1a42cb)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With f443740f6's volumeS3.ts, internalRequest.ts, volumes.ts, vol/paths.ts and vol/s3Objects.ts (test and statementCounter kept): 2 fail. PutObject got 2 extra volume reads (5 statements, want 3); forgetDeleted is not a function."
+  },
+  {
+   "id": "verify/giga/checks_volume_s3.py::volume.s3.object_roundtrip",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=(scratch targets.json) python3 verify/giga/giga.py run --target local --check volume.s3.object_roundtrip, against clients/ptfs/e2e/server.ts of 7cf1a42cb with an in-memory staging S3",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_volume_s3.py::volume.s3.object_store",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=(scratch targets.json) python3 verify/giga/giga.py run --target local --check volume.s3.object_store, against clients/ptfs/e2e/server.ts of 7cf1a42cb with an in-memory staging S3",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "7cf1a42cbbd99655c2cfd3d3058c5cc56165ede5",
+   "detail": "volume.s3.object_roundtrip and volume.s3.object_store PASS (runs 20261209T221510-7bfa6d and 20261209T221511-5caabe, 0 sandboxes) against a local stack of this commit: the real volume routes and S3 front, a sharedfs metad, scratch Postgres 16; not a lane, rig or Dev run",
+   "source": "clients/ptfs/e2e/server.ts wrapped with apps/api/src/test/memS3Server.ts for multipart staging, then python3 verify/giga/giga.py run --target local --check each",
+   "result": "pass"
+  },
+  {
+   "kind": "bench",
+   "commit": "7cf1a42cbbd99655c2cfd3d3058c5cc56165ede5",
+   "detail": "Statements per call: PutObject 3, CopyObject 4, DeleteObject 2, DeleteObjects of 30 keys 2, UploadPart 1, CompleteMultipartUpload 3; a record written after its key's delete is kept",
+   "source": "bun test of volumeS3.objectStore.int.test.ts on a local scratch Postgres 16 (ev4344_scratch, both migration lanes applied, dropped after)",
+   "result": "pass"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "a giga check that fails without this change",
+   "why": "the two S3 checks assert behavior, not statement counts, and pass on both sides; the integration test above is the discriminating one"
+  },
+  {
+   "what": "pre-prod gate and a live-dev run",
+   "why": "the giga checks ran on a local stack of this commit only; the gate was not run on this head"
+  },
+  {
+   "what": "the commits of the PR body's load runs with this PR",
+   "why": "the PR body names #4343 plus this PR but no SHA; the before side matches evidence/4343 (a43216dd9) for 1017, 1944, 3967 and 1335, the 1000/s before run is not in that file"
+  },
+  {
+   "what": "prod Postgres headroom",
+   "why": "the load runs used a rig's scratch Postgres 16, not prod's managed Postgres in another region; the 20 ms delay run is the only round-trip test"
+  },
+  {
+   "what": "block volume statement counts, and main's CompleteMultipartUpload count",
+   "why": "block volumes were not measured (PR body says so); for Complete on main the PR table says 7 and the test comment says 5, and neither was re-run here"
+  },
+  {
+   "what": "the S3 suites in one bun process",
+   "why": "bun test src/api/volumeS3 src/vol/s3 gave 57 pass, 2 fail on 7cf1a42cb; the same 2 log-capture cases fail on f443740f6's sources too and pass in their own files (17 of 17)"
+  }
+ ],
+ "rollback": "Revert the PR; no migration, no config.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4344",
+  "https://github.com/kortix-ai/platinum/pull/4343",
+  "evidence/4343-vol-s3-write-budget.json"
+ ]
+}

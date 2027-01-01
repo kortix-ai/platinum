@@ -16,7 +16,7 @@ const unarchiveInProgressMarker = ".unarchive-in-progress"
 // the release. The marker is what later lets a retry tell tar's own half-written
 // rootfs apart from a disk a guest wrote — the two are identical on disk.
 func beginUnarchiveExtraction(jailDir string) (done func(error), err error) {
-	if err := os.MkdirAll(jailDir, 0755); err != nil {
+	if err := os.MkdirAll(jailDir, chPerVMPrivateDirPerm()); err != nil {
 		return nil, fmt.Errorf("unarchive marker: %w", err)
 	}
 	marker := filepath.Join(jailDir, unarchiveInProgressMarker)
@@ -41,7 +41,7 @@ func runSandboxUnarchive(sandboxID, jailDir string, extract func() error) (keptL
 	if err := recoverSnapshotRestoreTransaction(sandboxID, jailDir); err != nil {
 		return false, fmt.Errorf("unarchive recovery: %w", err)
 	}
-	if snapshotSandboxRunning(sandboxID, jailDir) {
+	if !vmGone(sandboxID) {
 		return false, fmt.Errorf("unarchive refused: sandbox is running")
 	}
 	// A claim left behind by an earlier attempt means whatever is on disk is that

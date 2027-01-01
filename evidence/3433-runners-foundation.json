@@ -1,0 +1,133 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "runners-foundation",
+  "pr": 3433,
+  "commit": "7759e69c4e17b015f998c483f27a2daf3ec71ba8",
+  "claim": "An org can read the 20 runs-on labels with machine size and per-minute price, link a runner GitHub App installation it administers, and enable its repositories.",
+  "metrics": [
+    {
+      "name": "HTTP status of GET /v1/runners/labels for a signed-in org owner",
+      "unit": "status",
+      "before": 404,
+      "after": 200,
+      "n": 1,
+      "where": "local",
+      "source": "curl -b jar localhost:3212/v1/runners/labels and localhost:3222/v1/runners/labels with a session cookie jar, against a control plane built from origin/main 389f4635e (before) and from this branch (after), same scratch Postgres 16 database"
+    },
+    {
+      "name": "labels returned by GET /v1/runners/labels",
+      "unit": "labels",
+      "after": 20,
+      "n": 1,
+      "where": "local",
+      "source": "curl -b jar localhost:3222/v1/runners/labels | python3 -c 'import sys,json; print(len(json.load(sys.stdin)[\"labels\"]))'"
+    },
+    {
+      "name": "labels a free-tier org can run (its per-sandbox memory limit is 2 GB; the smallest runner needs 8 GB)",
+      "unit": "labels",
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "same response, count of entries with available == true; every entry carried an unavailable_reason"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/runners.int.test.ts: an installation links only for an installer GitHub vouches for, and to one org",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_proto bun test src/api/runners.int.test.ts (Postgres 16, bun 1.3.14, GitHub faked at fetch)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the repository-admin rule removed from verifyInstaller, the non-admin installer's callback returned 200 and linked the installation (expected 403 not_verified)"
+    },
+    {
+      "id": "apps/api/src/api/runners.int.test.ts: a repository renamed on GitHub keeps its row, its switch and its history",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_fixcore bun test src/api/runners.int.test.ts (Postgres 16, bun 1.3.14, GitHub faked at fetch)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with sync matching repositories by name (fe765ceb0 reverted), renaming the disabled acme/cli (id 4) to acme/tool minted acme/tool enabled beside a disabled acme/cli, its job stayed under acme/cli, and swapping acme/left (disabled) and acme/right moved the off switch to the wrong repository"
+    },
+    {
+      "id": "apps/api/src/api/runners.int.test.ts: an installation counts only its own repositories, whatever other installations and orgs hold",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_audit bun test src/api/runners.int.test.ts (Postgres 16, bun 1.3.14, GitHub faked at fetch): 5/5",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the counts as correlated subqueries in the select list (d7170c20f reverted), org A's installations 7001 and 7003 each answered 6 repositories and 4 enabled, every repository of both orgs, instead of 2/2 and 1/0"
+    },
+    {
+      "id": "verify/giga/checks_runners.py::runners.label_catalog",
+      "kind": "giga",
+      "command": "the check function driven against a local control plane with a session cookie (python3 -I run_check.py verify/giga http://localhost:3222 pt.session_token=...)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against a control plane built from origin/main: GET /v1/runners/labels -> 404 no such route"
+    },
+    {
+      "id": "apps/api/src/runners/labels.test.ts, apps/api/src/db/ownership.test.ts, apps/api/src/config.secretRedaction.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test on each file, one file per process (4/4, 5/5, and the redaction list)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "ae3cf522e8f3a1a4946bbf2fd6764cb216a0eae8",
+      "result": "pass",
+      "detail": "0191_runners applied on a fresh database (183 journal entries; numbered 0190_runners before main took 0190, assert-journal-applied clean, a second migrate applied nothing); typecheck exit 0; migration index lint clean over 270 files",
+      "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_core_verify bun run db:migrate && bun src/db/assert-journal-applied.ts && bunx tsc --noEmit -p . && bun src/db/lint-migrations.ts"
+    },
+    {
+      "kind": "ci",
+      "commit": "f81a560a2d0d339068549ef46ad22dddff3d8b7e",
+      "result": "pass",
+      "detail": "after the rename fix: typecheck exit 0, migration index lint clean over 270 files, runners.int.test.ts 4/4, ownership.test.ts 5/5, labels.test.ts 4/4, config.secretRedaction.test.ts 6/6, each file in its own process on a fresh migrated database",
+      "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_fixcore bun run db:migrate && bunx tsc --noEmit -p . && bun src/db/lint-migrations.ts && for f in src/api/runners.int.test.ts src/db/ownership.test.ts src/runners/labels.test.ts src/config.secretRedaction.test.ts; do bun test $f; done"
+    },
+    {
+      "kind": "ci",
+      "commit": "7759e69c4e17b015f998c483f27a2daf3ec71ba8",
+      "result": "pass",
+      "detail": "after the count fix: typecheck exit 0, migration index lint clean over 270 files, runners.int.test.ts 5/5, ownership.test.ts 5/5, labels.test.ts 4/4, config.secretRedaction.test.ts 6/6, each in its own process",
+      "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_audit bunx tsc --noEmit -p . && bun src/db/lint-migrations.ts && for f in src/api/runners.int.test.ts src/db/ownership.test.ts src/runners/labels.test.ts src/config.secretRedaction.test.ts; do bun test $f; done"
+    },
+    {
+      "kind": "ci",
+      "commit": "7759e69c4e17b015f998c483f27a2daf3ec71ba8",
+      "result": "pass",
+      "detail": "rebased onto main 3cc6169e8, the runner migration renumbered 0191_runners (main took 0190): on a fresh database migrate applied 183 entries through 0191_runners, assert-journal-applied clean (watermark 1794750633113), a second migrate applied nothing, db:gen reported no schema changes, migration lint clean over 271 files; typecheck exit 0; ownership 5/5, secretRedaction 6/6, labels 4/4, runners.int 5/5",
+      "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_mig1 bun run db:migrate && bun src/db/assert-journal-applied.ts && bun run db:migrate && bun run db:gen && bun src/db/lint-migrations.ts && bunx tsc --noEmit -p . && bun test per file"
+    },
+    {
+      "kind": "ci",
+      "commit": "7759e69c4e17b015f998c483f27a2daf3ec71ba8",
+      "result": "pass",
+      "detail": "rebased onto main, the runner migration renumbered 0193_runners (main took 0191 and 0192): on a fresh database migrate applied 185 entries through 0193_runners, assert-journal-applied clean, a second migrate applied nothing, db:gen reported no schema changes, migration lint clean over 275 files; typecheck exit 0; runners.int 5/5, ownership 5/5, labels 4/4, secretRedaction 6/6, each file in its own process",
+      "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_ev3433 bun src/db/migrate.ts && bun src/db/assert-journal-applied.ts && bun src/db/migrate.ts && bun run db:gen && bun src/db/lint-migrations.ts && bunx tsc --noEmit -p . && bun test per file"
+    },
+    {
+      "kind": "ci",
+      "commit": "7759e69c4e17b015f998c483f27a2daf3ec71ba8",
+      "result": "pass",
+      "detail": "rebased again after main took 0193, the runner migration renumbered 0194_runners: fresh database migrated 186 entries through 0194_runners, assert-journal-applied clean, re-migrate no-op, db:gen no changes, migration lint clean (277); typecheck exit 0; runners.int 5/5, ownership 5/5, labels 4/4, secretRedaction 6/6, each file in its own process",
+      "source": "cd apps/api && DATABASE_URL=postgres://localhost:5432/platinum_runners_ev3433b bun src/db/migrate.ts && bun src/db/assert-journal-applied.ts && bun src/db/migrate.ts && bun run db:gen && bun src/db/lint-migrations.ts && bunx tsc --noEmit -p . && bun test per file"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the install callback and repository sync against real GitHub",
+      "why": "no deployment has a runner GitHub App configured yet; both are covered only with GitHub faked at the fetch boundary"
+    },
+    {
+      "what": "the pre-prod gate and a live-dev eval on this head",
+      "why": "the lane run posts after this file lands; no job runs on a runner until the controller PR, so there is no runtime path to load yet"
+    }
+  ],
+  "rollback": "git revert of the PR; the seven runner_* tables are new and referenced by nothing else, so they can stay or be dropped by hand",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3433"
+  ]
+}

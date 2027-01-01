@@ -1,0 +1,128 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "runner-baked-actions",
+  "pr": 4011,
+  "commit": "777a309aac0803e1f6efe27fe54bd30be2b447bd",
+  "claim": "A runner VM copies 17 common actions baked into its image instead of downloading them, so a job's first step ran at 9.38 s from run-job.sh start, not 15.35 s, on the rig.",
+  "rollback": "Revert this PR: the image stops baking /opt/ci/action-archives and setting ACTIONS_RUNNER_ACTION_ARCHIVE_CACHE, and run-job.sh probes the runner cache 3 times as before; nothing is stored outside the image.",
+  "metrics": [
+    {
+      "name": "time from run-job.sh start to the job's first step, rig runner VM",
+      "unit": "s",
+      "before": 15.354,
+      "after": 9.382,
+      "n": 3,
+      "where": "bench",
+      "source": "/home/agent/ci-wf/wf/runner-startup/ab.sh 3 (e2e.sh: jang pool iolab, 2-vCPU VM from tpl_01M8YV7G1J2V46ZPYHMW3TZNP3, a real JIT runner and a queued GitHub job using checkout, setup-node, setup-bun, setup-python); 'first-step' line of ab-base1..3.txt (origin/main) and ab-chg1..3.txt (777a309aa), median; base 16.086/15.354/15.008, change 9.285/9.382/9.681"
+    },
+    {
+      "name": "Set up job: Runner.Worker spawned to first step, rig runner VM",
+      "unit": "s",
+      "before": 2.459,
+      "after": 1.015,
+      "n": 3,
+      "where": "bench",
+      "source": "same ab.sh runs: first-step minus worker-spawned per run in ab-base1..3.txt and ab-chg1..3.txt, median; base 2.513/2.459/2.390, change 0.967/1.015/1.124"
+    },
+    {
+      "name": "codeload action downloads per job (4 actions used)",
+      "unit": "count",
+      "before": 4,
+      "after": 0,
+      "n": 3,
+      "where": "bench",
+      "source": "same ab.sh runs: grep -c 'Save archive' (downloads) and grep -c 'Found action archive' in the Worker diag of each ab-*.txt; base 4 downloads and 0 found in all 3, change 0 downloads and 4 found in all 3"
+    },
+    {
+      "name": "run-job.sh start to runner 'Listening for Jobs', rig runner VM",
+      "unit": "s",
+      "before": 10.166,
+      "after": 5.735,
+      "n": 3,
+      "where": "bench",
+      "source": "same ab.sh runs: 'listener-listening' line, median; base 10.781/10.166/10.058, change 5.713/5.735/5.820 (most of this is the rig's guest firewall dropping the SYN to :7470, which this PR's 1 s connect limit shortens)"
+    },
+    {
+      "name": "run-job.sh ci_runner_cache against a refused port (127.0.0.1:1)",
+      "unit": "ms",
+      "before": 941,
+      "after": 14,
+      "n": 5,
+      "where": "local",
+      "source": "verify/giga/checks_runners.py REFUSED_PROBE run with bash 5 times each against run-job.sh from origin/main and from this branch (path swapped for /opt/ci/run-job.sh), p50; main 940-942, branch 14-15"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/runners/images/run-job.test.ts",
+      "kind": "shell",
+      "command": "cd apps/api && bun test src/runners/images/run-job.test.ts -t 'nothing listening' (pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With run-job.sh from origin/main the cache that accepts and never answers took 3 tries: 'expect(received).toBeLessThan(6000)' failed with 6978 ms."
+    },
+    {
+      "id": "apps/api/src/runners/images/run-job.actions.test.ts",
+      "kind": "shell",
+      "command": "cd apps/api && bun test src/runners/images/run-job.actions.test.ts (7 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With run-job.actions.sh from origin/main the baked archive is not copied into /var/lib/ci/actions: ENOENT opening var/lib/ci/actions/oven-sh_setup-bun/cccc...tar.gz, 1 of 7 failed."
+    },
+    {
+      "id": "apps/api/src/runners/images/bake-actions.test.ts",
+      "kind": "shell",
+      "command": "cd apps/api && bun test src/runners/images/ (134 pass, 6 skip, 0 fail, includes bake-actions, recipe and bundle tests)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "bake-actions.sh does not exist on origin/main, so every bake-actions test fails; the review fixes' tests failed on the earlier script (exit 1, and a 60 s timeout on a codeload that never answers)."
+    },
+    {
+      "id": "verify/giga/checks_runners.py::runners.action_archives_baked",
+      "kind": "giga",
+      "command": "local: the check's REFUSED_PROBE and ARCHIVE_PROBE run with bash against this branch's scripts (pass); lane: python3 verify/giga/giga.py run --check runners.action_archives_baked (Benchmaxxer / dynamic, queued on this head)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Locally: REFUSED_PROBE against origin/main's run-job.sh took 941 ms (> 500 ms limit, fails), this branch 14 ms; ARCHIVE_PROBE over a bake of 2 seeds said archives=2 bad=[] and flags a 2-directory tar as bad. An image from main has no bake-actions.sh."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the giga check on a live API with a runner template built from this branch's recipe",
+      "why": "No runner template from this recipe exists on the rig and a template build takes up to 40 minutes on shared hosts; the lane runs the check on this head, and an image built before the bake is noted, not checked."
+    },
+    {
+      "what": "prod effect of the baked archives",
+      "why": "Not deployed. The 1.30 s per job on prod in PROJECTIONS.md is a projection from the rig's 1.44 s, not a measurement."
+    },
+    {
+      "what": "whether prod hosts refuse, drop or answer :7470",
+      "why": "Prod is hands-off for this track; the 4.4 s listener gain on the rig comes from its guest firewall dropping :7470 and is not claimed for prod."
+    },
+    {
+      "what": "pre-prod gate run",
+      "why": "Not run before merge; the lane runs the giga check on this head."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "777a309aac08",
+      "result": "pass",
+      "detail": "3 alternating A/B runs on the rig with a real JIT runner and GitHub job: first step 15.35 s on main, 9.38 s with this commit's run-job.sh, run-job.actions.sh and bake-actions.sh; 4 of 4 actions came from the baked archives with 0 downloads.",
+      "source": "/home/agent/ci-wf/wf/runner-startup/ab.sh 3; pre-change.sh's embedded scripts equal 777a309aa's run-job.sh and bake-actions.sh byte for byte"
+    },
+    {
+      "kind": "ci",
+      "commit": "864e256447b5",
+      "result": "pass",
+      "detail": "Tests run 47334669398 on 864e25644: api-unit, api-int, test-guards, infra-sh, runner-cache, sdk, cli, edge, mcp, mastra and native-runtime passed; build passed in images run 47334669488. Only gate failed, for the missing evidence this file adds.",
+      "source": "gh run view 47334669398 --json jobs; gh run view 47334669488 --json jobs"
+    }
+  ],
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4011",
+    "apps/api/src/runners/images/bake-actions.sh",
+    "verify/giga/checks_runners.py"
+  ]
+}

@@ -1,0 +1,76 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "t1-needs-a-deposit",
+ "pr": 2876,
+ "commit": "22a96be2bbb9799142dfbaf9988e8bd9c9a3706b",
+ "claim": "A verified org that never deposited is now free (4 vCPU pool, $37 worst case in 7 days), not t1 (10 vCPU pool, $74); t1 needs a $5 deposit.",
+ "metrics": [
+  {
+   "name": "account vCPU pool of a fresh verified promo claimer that never deposited",
+   "unit": "vCPU",
+   "before": 10,
+   "after": 4,
+   "n": 1,
+   "where_before": "prod",
+   "where_after": "local",
+   "source": "before: prod GET /v1/billing/tier for a browser-created account after claiming a $1 test code, 2026-11-05T21:3xZ, read currentTier t1, limits.poolCpu 10; after: pickTier(default ladder, verified, no cash) = free in tierUpgrade.test.ts, whose pools are limits.tiers.free maxTotalCpu 4 on prod"
+  },
+  {
+   "name": "orgs on t1 on prod with no cash paid",
+   "unit": "orgs",
+   "before": 9,
+   "n": 11,
+   "where": "prod",
+   "source": "read-only: org_auto_tier LEFT JOIN SUM(credit_ledger.cash_delta_cents), 11 t1 rows, 2 with cash > 0, 2026-11-05T21:2xZ"
+  }
+ ],
+ "tests": [
+  {
+   "id": "tierUpgrade.test.ts::a verified email is not a tier: never deposited \u2192 free",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/tierUpgrade.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the old rung 3 of 33 fail: a verified org reads t1, wanted free"
+  },
+  {
+   "id": "tierUpgrade.int.test.ts::a verified org on t1 that never deposited drops to free when it is next evaluated",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/tierUpgrade.int.test.ts (postgres:16)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the old rung evaluateOrg leaves the org on t1 and returns false"
+  },
+  {
+   "id": "tierUpgrade.reclaim.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/tierUpgrade.reclaim.int.test.ts (postgres:16)",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "22a96be2bbb9799142dfbaf9988e8bd9c9a3706b",
+   "result": "pass",
+   "detail": "local: tierUpgrade unit 33/33, int 14/14, reclaim int 10/10, config.policy 18/18, tsc clean",
+   "source": "local bun 1.3.14 + postgres:16 (pt-pg16-promo)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test of the free pools on a live promo account",
+   "why": "needs a verified account on a billing-live target, which only prod is; the prod journey (scratchpad promo-deep.py) re-runs this exact check right after this deploys and its result goes on the PR"
+  },
+  {
+   "what": "pre-prod gate run on this commit",
+   "why": "it runs on the next staging head before any prod promotion"
+  }
+ ],
+ "rollback": "Revert the squash commit: a verified email alone is t1 again. Orgs reclaimed to free rise again when next evaluated.",
+ "links": [
+  "apps/api/src/config.ts",
+  "apps/api/src/tierUpgrade.ts"
+ ]
+}

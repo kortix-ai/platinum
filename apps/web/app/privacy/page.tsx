@@ -1,8 +1,9 @@
 import type { Metadata } from 'next';
 import { LegalShell } from '../_legal/legal-shell';
+import { AUTOMATION_POLICY } from '@/lib/agent-discovery';
 
 export const metadata: Metadata = {
-  title: 'Privacy Policy — Platinum',
+  title: 'Privacy Policy',   // layout.tsx template: "Privacy Policy — Platinum"
   description: 'How Platinum collects, uses, and protects your information.',
   alternates: { canonical: '/privacy' },
 };
@@ -10,8 +11,9 @@ export const metadata: Metadata = {
 export default function PrivacyPage() {
   return (
     <LegalShell
+      path="/privacy"
       title="Privacy Policy"
-      effective="July 16, 2026"
+      effective="November 9, 2026"
       intro="This Privacy Policy explains how Kortix AI Corp (“Kortix”, “we”, “us”) collects, uses, shares, and protects information in connection with the Platinum platform at platinum.dev (the “Service”). It applies to our website, API, SDKs, CLI, and dashboard. By using the Service you agree to this Policy."
     >
       <h2>1. Information We Collect</h2>
@@ -26,8 +28,10 @@ export default function PrivacyPage() {
       <ul>
         <li><strong>Usage &amp; API logs</strong> — requests to the Service, including timestamps, endpoints, sandbox and resource identifiers, and outcomes.</li>
         <li><strong>Device &amp; connection</strong> — IP address, browser/agent, and similar technical data.</li>
+        <li><strong>Raw User-Agent headers</strong> — we retain the complete User-Agent request header from website page/public-resource and API traffic for operational observability, not just traffic identified as automated. Identical website headers may be coalesced within a short interval; these observations are not a total request counter. Framework static bundles and image optimization requests are excluded from website reporting. Website collection sends only that header to our API, without the request's cookies, authorization, URL, or IP address. Operator contact details in the header are retained as part of the raw value; no email extraction is performed. {AUTOMATION_POLICY} See our <a href="/automation.md">automation policy</a>. Never include credentials, tokens, or private account data in this header.</li>
         <li><strong>Audit events</strong> — security-relevant actions (for example, key creation, sign-ins, and administrative changes) recorded to operate and secure the Service.</li>
         <li><strong>Analytics</strong> — aggregate, privacy-preserving website analytics.</li>
+        <li><strong>Card links</strong> — when you open a platinum.dev/cm link from a card we sent you, we record the time, the device type (for example, iPhone), and the approximate city and country; where the page offers a choice, we also record which one you pick. This record does not include your IP address, your User-Agent header, or a cookie.</li>
       </ul>
 
       <h2>2. How We Use Information</h2>

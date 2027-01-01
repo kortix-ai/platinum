@@ -90,8 +90,10 @@ test('a stopped sandbox bills storage only, never cpu/ram', () => {
 test('a capped candidate is reported as capped', () => {
   const { rows, capped } = buildSampleRows(cand({ anchorMs: NOW - 6 * 3600_000 }),
     { sampledAtMs: NOW, prices: PRICES, billStorage: false });
+  // Capped = a catch-up settlement (past MAX_SAMPLE_SECS); inside the default
+  // arrears bound it bills the whole gap at once.
   expect(capped).toBe(true);
-  expect(rows[0].quantity).toBe(MAX_SAMPLE_SECS * 2);
+  expect(rows[0].quantity).toBe(6 * 3600 * 2);
 });
 
 test('null cpu/ram/disk drop their rows instead of inserting NaN', () => {

@@ -84,8 +84,9 @@ test -f /etc/systemd/system/platinum-cache-agent.service.d/20-storage.conf
 # its functions only (its main is guarded by BASH_SOURCE). Only the two limit
 # lines are rewritten; the mount conditions and ReadWritePaths in the same
 # drop-in belong to the data root, which this script has no business deciding.
-# GOMEMLIMIT lives in the env file and is unchanged by construction: it has
-# always followed the index estimate, which this does not touch.
+# GOMEMLIMIT in the env file is refreshed the same way below: it used to follow
+# the clamped index estimate, and a node installed before that changed would
+# otherwise keep the old 7.88 GB limit forever.
 dropin=/etc/systemd/system/platinum-cache-agent.service.d/20-storage.conf
 # shellcheck source=/dev/null
 source "$stage/install-cache-node.sh"
@@ -101,6 +102,16 @@ if [ "$cur_high" != "$PROCESS_MEMORY_HIGH_BYTES" ] || [ "$cur_max" != "$PROCESS_
   install -m 0644 -o root -g root "$dropin_new" "$dropin"
   rm -f "$dropin_new"
   echo "memory envelope refreshed: MemoryHigh $cur_high -> $PROCESS_MEMORY_HIGH_BYTES, MemoryMax $cur_max -> $PROCESS_MEMORY_MAX_BYTES"
+fi
+envfile=/etc/platinum/cache-agent.env
+cur_go="$(awk -F= '/^GOMEMLIMIT=/ { print $2; exit }' "$envfile")"
+if [ "$cur_go" != "${GO_MEMORY_LIMIT_BYTES}B" ]; then
+  env_new="$(mktemp)"
+  sed -e "s/^GOMEMLIMIT=.*/GOMEMLIMIT=${GO_MEMORY_LIMIT_BYTES}B/" "$envfile" > "$env_new"
+  grep -q "^GOMEMLIMIT=${GO_MEMORY_LIMIT_BYTES}B$" "$env_new"
+  install -m "$(stat -c %a "$envfile")" -o "$(stat -c %U "$envfile")" -g "$(stat -c %G "$envfile")" "$env_new" "$envfile"
+  rm -f "$env_new"
+  echo "GOMEMLIMIT refreshed: $cur_go -> ${GO_MEMORY_LIMIT_BYTES}B"
 fi
 
 install -d -m 0755 /usr/local/libexec

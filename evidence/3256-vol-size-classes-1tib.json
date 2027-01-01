@@ -1,0 +1,157 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "vol-size-classes-1tib",
+  "pr": 3256,
+  "commit": "ae13b8746f860a99860e9498b82c68eab0d8117b",
+  "claim": "A volume can be up to 1024 GiB (was 100) via an org override; measured with this PR alone, a 1024 GiB volume mounts as 1007G with create, write, commit and fork within 0.12 s of 100 GiB.",
+  "metrics": [
+    {
+      "name": "guest_df_size_largest_class",
+      "unit": "GiB",
+      "before": 98,
+      "after": 1007,
+      "n": 5,
+      "where": "bench",
+      "source": "PATCH /internal/admin/org-overrides/$ORG {\"set\":{\"volMaxStoredGiB\":2048,\"volMaxGiB\":1024}}; POST /v1/volumes; POST /v1/sandboxes {cpu:2, memory 2 GiB, volumes:{\"/vol\":{volume}}}; in the guest: df -h /vol. before = 100 GiB class, after = 1024 GiB class; median of 5. Measured on this PR alone, where a new volume is made at the org's ceiling."
+    },
+    {
+      "name": "volume_create_s",
+      "unit": "s",
+      "before": 0.22,
+      "after": 0.17,
+      "n": 5,
+      "where": "bench",
+      "source": "time of POST /v1/volumes {name} at volMaxGiB 100 (before) and 1024 (after); median of 5."
+    },
+    {
+      "name": "sandbox_create_with_mount_s",
+      "unit": "s",
+      "before": 0.6,
+      "after": 0.53,
+      "n": 5,
+      "where": "bench",
+      "source": "time of POST /v1/sandboxes with volumes:{\"/vol\":{volume}}, 2 vCPU / 2 GiB, on a 100 GiB (before) and a 1024 GiB (after) volume; median of 5."
+    },
+    {
+      "name": "write_1gib_fsync_s",
+      "unit": "s",
+      "before": 4.5,
+      "after": 4.55,
+      "n": 5,
+      "where": "bench",
+      "source": "in the guest: time dd of=/vol/f1g bs=1M count=1024 conv=fsync, on the 100 GiB (before) and 1024 GiB (after) volume; median of 5."
+    },
+    {
+      "name": "commit_after_write_s",
+      "unit": "s",
+      "before": 4.21,
+      "after": 4.14,
+      "n": 5,
+      "where": "bench",
+      "source": "time of POST /v1/sandboxes/$SID/volumes/%2Fvol/commit {\"wait\":true} after the 1 GiB dd; median of 5."
+    },
+    {
+      "name": "fork_s",
+      "unit": "s",
+      "before": 0.26,
+      "after": 0.38,
+      "n": 5,
+      "where": "bench",
+      "source": "time of the volume fork API call on the committed 100 GiB (before) and 1024 GiB (after) volume; then a sandbox on the fork: md5sum of the written file matched in 5/5 runs at each size; median of 5."
+    },
+    {
+      "name": "host_disk_per_mount",
+      "unit": "MiB",
+      "before": 9.5,
+      "after": 98,
+      "n": 5,
+      "where": "bench",
+      "source": "on the sandbox's host: du -sh of the mount's vold directory while mounted (9.5M at 100 GiB, 98M at 1024 GiB: the fully allocated epoch bitmap plus the block map); median of 5."
+    },
+    {
+      "name": "empty_image_stored_blocks_1024",
+      "unit": "blocks of 1 MiB",
+      "after": 537,
+      "n": 1,
+      "where": "local",
+      "source": "PT_VOLFS_TEST_HELPER=~/volgap/pt-volfs go test ./internal/volgw/ -run TestMkEmptyLargeSizeClasses -v (hosts/host-agent, Linux scratch box): 'mkempty 1024 GiB: 537 of 1048576 blocks stored' (250 GiB: 146 of 256000, 500 GiB: 274 of 512000)."
+    },
+    {
+      "name": "fork_grow_100_to_1024_guest_resize_s",
+      "unit": "s",
+      "after": 0.9,
+      "n": 1,
+      "where": "bench",
+      "source": "fork of a 100 GiB volume under volMaxGiB 1024, mounted writable: guest resize of the ext4 on first mount, 26214400 -> 268435456 ext4 blocks as the guest resize reported, md5sum of the data unchanged."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/volLimits.int.test.ts: volMaxGiB rounds up to a size class through 1024 GiB; past 100 it needs a stored budget; past the largest it is refused",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@localhost:55432/platinum_test bun test src/vol/volLimits.int.test.ts (fresh Postgres 16, bun run db:migrate plus migrations/*.sql)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "apps/api/src/config.ts replaced with origin/main's, test kept: (fail) volMaxGiB rounds up to a size class through 1024 GiB; past 100 it needs a stored budget; past the largest it is refused. error: expect(received).toEqual(expected) - Expected - 3 + Received + 0 at volLimits.int.test.ts:87 (classes [10, 50, 100] against [10, 50, 100, 250, 500, 1024]). 1 pass, 1 fail. With the change: 2 pass."
+    },
+    {
+      "id": "hosts/host-agent/internal/volgw/mkempty_test.go::TestMkEmptyLargeSizeClasses",
+      "kind": "integration",
+      "command": "cd hosts/host-agent && PT_VOLFS_TEST_HELPER=~/volgap/pt-volfs go test ./internal/volgw/ -run TestMkEmptyLargeSizeClasses -v -count=1",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/internal/vold/bigimage_test.go::TestMountOfTheLargestSizeClass",
+      "kind": "integration",
+      "command": "cd hosts/host-agent && go test ./internal/vold/ -run TestMountOfTheLargestSizeClass -v -count=1",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/invm-agent/cmd/invm-agent/growfs_volume_test.go::TestGrowMountedVolumeFillsABiggerDisk",
+      "kind": "integration",
+      "command": "cd hosts/invm-agent && sudo -E go test ./cmd/invm-agent/ -run TestGrowMountedVolumeFillsABiggerDisk -v -count=1",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.override_size_class_1tib",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target rig --check volume.deep.override_size_class_1tib --parallel 1 (target rig: template volgap-base, shape 2 vCPU / 2048 MB, org key via key_env, admin token via meta.admin_key_file)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "ae13b8746f860a99860e9498b82c68eab0d8117b",
+      "result": "pass",
+      "detail": "Test rig (control plane plus two hosts, real S3) with this PR's config.ts and vol/files.ts on the control plane. Override guards: volMaxGiB 1024 without volMaxStoredGiB 400, volMaxGiB 2000 400, volMaxStoredGiB 2048 with volMaxGiB 1024 200. 10, 100 and 1024 GiB volumes created, mounted, written, committed and forked 5 times each with md5 matches 5/5; a 100 GiB fork grew to 1024 GiB on its first writable mount; a second host attached the 1024 GiB volume and read the committed file back.",
+      "source": "PATCH /internal/admin/org-overrides/$ORG; POST /v1/volumes; POST /v1/sandboxes with volumes; guest df -h /vol, dd bs=1M count=1024 conv=fsync, md5sum; POST /v1/sandboxes/$SID/volumes/%2Fvol/commit; volume fork; results in https://github.com/kortix-ai/platinum/pull/3256#issuecomment-6807929458"
+    },
+    {
+      "kind": "giga",
+      "commit": "737fd6648365b8b76d2022024359a95f0ed071c6",
+      "result": "pass",
+      "detail": "volume.deep.override_size_class_1tib passed (1 pass, 0 fail, 6.2 s, run 20261112T003458-e09aba) on the test rig (control plane plus two hosts, real S3) running volgap/integration at 9b1a3ceceb20, which contains this PR's head 737fd6648.",
+      "source": "on the rig control plane: GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target rig --check volume.deep.override_size_class_1tib --parallel 1; the check put the org override back to {volMaxGiB:1024, volMaxStoredGiB:2048}."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test verify/giga/checks_deep_volumes.py::volume.deep.override_size_class_1tib on the lane",
+      "why": "Ran on the test rig instead (the tests[] and eval[] entries above). The lane run of a PR head is submitted by the bench on its own and has not run on this head; Dev runs main, which does not have this change."
+    },
+    {
+      "what": "live-dev eval and the pre-prod gate run on this head",
+      "why": "Not deployed: the owner merges and deploys. The rig run above is the eval of this change."
+    }
+  ],
+  "rollback": "Revert the PR's commits; no migration, no config key. First lower any org override above volMaxGiB 100 (PATCH /internal/admin/org-overrides/$ORG): after the revert it resolves to the 100 GiB class for new volumes; volumes already made at 250, 500 or 1024 GiB keep their size.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3256#issuecomment-6807929458",
+    "verify/giga/checks_deep_volumes.py"
+  ]
+}

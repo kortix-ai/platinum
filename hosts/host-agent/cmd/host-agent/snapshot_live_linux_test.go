@@ -52,7 +52,7 @@ func TestSnapshotLiveRoundTrip(t *testing.T) {
 	defer stopVMKeepDisk(sandboxID)
 
 	started := time.Now().UTC()
-	if _, err := startVM(sandboxID, 1, 512, 0, 2, kernel, rootfs, cid, nil, nil); err != nil {
+	if _, err := startVM(sandboxID, 1, 512, 0, 2, kernel, rootfs, cid, nil); err != nil {
 		t.Fatalf("production startVM: %v", err)
 	}
 	if !waitForGuestReady(sandboxID, guestReadyTimeout()) {
@@ -260,6 +260,7 @@ func snapshotLiveGuestExec(t *testing.T, sandboxID, command string) string {
 
 func mustSnapshotLiveEnv(t *testing.T, name string) string {
 	t.Helper()
+	chProcRoot = "/proc" // its hypervisors are real ones (fake_ch_test.go)
 	if value := strings.TrimSpace(os.Getenv(name)); value != "" {
 		return value
 	}

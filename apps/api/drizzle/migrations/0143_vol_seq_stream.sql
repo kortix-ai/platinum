@@ -1,0 +1,1 @@
+ALTER TABLE "volume_drive_log" ADD COLUMN "stream_vid" text DEFAULT '' NOT NULL;

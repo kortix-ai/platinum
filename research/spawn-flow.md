@@ -202,6 +202,10 @@ Slack absorbs: CH RSS (~40 MiB) + page tables (~16 MiB for 8 GiB guest)
 
 **Effective sharing via shmem + MAP_PRIVATE + KSM (live):**
 
+> **Superseded.** Guest RAM is now mapped `shared=on` and never marked mergeable
+> (Cloud Hypervisor v52 rejects `mergeable` with `shared=on`), so KSM merges no
+> guest memory. The sharing below was measured before that change. See OPS.md §1.
+
 For the kortix VM I just spawned:
 ```
 declared RAM: 8192 MiB  (cgroup MemoryMax allows 8704)
@@ -307,7 +311,7 @@ sbx.runCode("print(2+2)", { lang: 'python' })       // shorthand
 sbx.files.write('/tmp/payload', bytes)              // vsock framed-JSON
 // sbx.share.write('big.bin', stream)               // virtio-fs share DISABLED 2026-07-15 — use sbx.files.write
 sbx.snapshot()                                       // ~70 s for 8 GiB
-sbx.fork()                                           // ~66 ms (warm path)
+sbx.fork()                                           // disk-only copy; the fork cold-boots and returns while 'resuming'
 sbx.expose(8000)                                     // mints HMAC preview URL
 sbx.delete()                                         // releases capacity, reaps jail
 ```

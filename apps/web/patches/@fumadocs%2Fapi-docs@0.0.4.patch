@@ -1,0 +1,13 @@
+diff --git a/dist/components/schema/client.js b/dist/components/schema/client.js
+index 9ae066631599f1873d1b5cbcd6425ee7168d91d2..d5c787e7b4b5e51eb001a9def472096f54341327 100644
+--- a/dist/components/schema/client.js
++++ b/dist/components/schema/client.js
+@@ -168,6 +168,8 @@ function ObjectProperty({ name, $type, required, parentPathIndex, ...props }) {
+ 					children: t("Deprecated")
+ 				}),
+ 				/* @__PURE__ */ jsx("button", {
++					type: "button",
++					"aria-label": `Copy link to ${name}`,
+ 					className: cn(buttonVariants({
+ 						size: "icon-xs",
+ 						variant: "ghost"

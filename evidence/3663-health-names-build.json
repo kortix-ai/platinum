@@ -1,0 +1,57 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "health-names-build",
+ "pr": 3663,
+ "commit": "10bd6f3e07951ea9aba0be1b9e3792f61b8b88af",
+ "claim": "GET /health names the build that answered: 2 new fields, version (git: plus the 12-hex sha) and commit, beside status and ts, so the live commit is readable from outside with no key.",
+ "metrics": [
+  {
+   "name": "build-identifying fields in the public GET /health body",
+   "unit": "fields",
+   "before": 0,
+   "after": 2,
+   "n": 1,
+   "where_before": "prod",
+   "where_after": "local",
+   "source": "before: curl https://api.platinum.dev/health returned only status and ts (giga run 20261121T110235-65de7f, target prod-before, no key sent). after: curl 127.0.0.1:3871/health on a control plane built from this branch with PT_SOURCE_VERSION=git:10bd6f3e0795, scratch Postgres 16 with all 187 drizzle migrations and the hand-written lane, returned version git:10bd6f3e0795 and commit 10bd6f3e0795"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_meta.py::meta.health_names_build",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target local-after --check meta.health_names_build,meta.health_liveness (CP built from this branch on 127.0.0.1:3871, scratch Postgres 16)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the same check against https://api.platinum.dev (main before this PR): FAIL GET /health names no build: version=None, run 20261121T110235-65de7f; meta.health_liveness PASS on both"
+  },
+  {
+   "id": "apps/api/src/health.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/health.test.ts src/probeCache.test.ts src/apiRootManifest.test.ts src/openapi/ src/drain-heartbeat.test.ts src/drain.seamless.test.ts src/memoryAdmission.test.ts src/accessLogInjection.test.ts (bun 1.3.14); NODE_OPTIONS=--max-old-space-size=4096 bunx tsc --noEmit",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "10bd6f3e07951ea9aba0be1b9e3792f61b8b88af",
+   "result": "pass",
+   "detail": "meta.health_names_build PASS: /health version git:10bd6f3e0795 equals GET / sourceVersion, commit 10bd6f3e0795; meta.health_liveness PASS on the same run",
+   "source": "giga run 20261121T110235-b3bf3a, target local-after (127.0.0.1:3871, built from this branch)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the new fields on Dev after deploy",
+   "why": "this PR is not merged or deployed; deploy-bundle.sh already stamps PT_SOURCE_VERSION into the CP env file the systemd unit loads, so no deploy change is part of it"
+  }
+ ],
+ "rollback": "Revert the PR. The two fields are additive and optional in the schema; no migration, config or deploy change.",
+ "links": [
+  "apps/api/src/health.ts",
+  "apps/api/src/health.test.ts",
+  "verify/giga/checks_meta.py"
+ ]
+}

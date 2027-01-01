@@ -1,0 +1,60 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "sandboxes-live-host-index",
+ "pr": 2603,
+ "commit": "0ec158dc05c3ef5e194d43384c1bd181b8e8b5f6",
+ "claim": "The admin host list's per-host live sandbox count gets an index over the live rows by host and state; it read ~11k cold heap rows per host and took 14.5-35 s on prod.",
+ "metrics": [
+  {
+   "name": "prod: GET /v1/admin/hosts response time, three panel loads",
+   "unit": "ms",
+   "before": 17758,
+   "n": 3,
+   "where": "prod",
+   "window": "2026-11-03T21:15Z/2026-11-03T21:35Z",
+   "source": "pt-cp journal [req] (read-only): 14,532 / 17,758 / 35,023 ms (the last a 503, SQLSTATE 57014); [db.silent] reported the statement 10 times (IO/AioIoCompletion, IO/DataFileRead); after value from the same journal once deployed"
+  },
+  {
+   "name": "prod: grouped live count over the existing live-state index",
+   "unit": "ms",
+   "before": 4098,
+   "n": 1,
+   "where": "prod",
+   "source": "EXPLAIN (ANALYZE, BUFFERS) read-only on pt-cp: sandboxes_live_state_idx scan, 66,422 rows removed by filter, 2,856 buffers read from disk; sandboxes 231k rows, 363 MB heap, ~67k live"
+  }
+ ],
+ "tests": [
+  {
+   "id": "stallReadIndexes.int.test.ts: the live rows per host are indexed with their state (sandboxes_live_host_state_idx)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/vol/stallReadIndexes.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "without the migration the index is absent: 3/4 pass, this case fails"
+  },
+  {
+   "id": "src/db/lint-migrations.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/db/lint-migrations.test.ts",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "17/17: CONCURRENTLY outside a transaction, idempotent, expand-only"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "0ec158dc05c3ef5e194d43384c1bd181b8e8b5f6",
+   "result": "pass",
+   "detail": "stallReadIndexes 4/4 (fails on main), migration lint 17/17",
+   "source": "cd apps/api && bun test per file"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "prod plan and time of the panel's count with the index",
+   "why": "the index exists only after the deploy applies the migration; EXPLAIN (ANALYZE) read-only on prod then"
+  }
+ ],
+ "rollback": "DROP INDEX CONCURRENTLY sandboxes_live_host_state_idx: the counts go back to the heap scan they did before."
+}

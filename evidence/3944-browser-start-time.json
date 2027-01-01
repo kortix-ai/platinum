@@ -1,0 +1,64 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-start-time",
+  "pr": 3944,
+  "commit": "7ed385501aea7c68493a8607c2ab92a70999d764",
+  "claim": "Every browser read carries started_in_ms (ready_at less created_at), and the dashboard shows each browser's start and the median of the list.",
+  "rollback": "Revert this commit on main: reads lose the field and the dashboard loses the start column; nothing is stored, so nothing needs undoing.",
+  "metrics": [
+    {
+      "name": "browser reads (create, get, list) that carry the browser's start time",
+      "unit": "count",
+      "before": 0,
+      "after": 3,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptst bun test src/api/browsers.int.test.ts, test 'a browser read shows how long its create took: ready_at less created_at, on a get and a list'; before with service.ts from gh/main 27a33293d the field is absent (Received undefined), after at this commit it equals ready_at minus created_at on all three"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/browsers.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptst bun test src/api/browsers.int.test.ts (29 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With service.ts from gh/main 27a33293d the new test fails: started_in_ms is undefined on the create, the get and the list, and the failed browser's is undefined, not null."
+    },
+    {
+      "id": "apps/web/test/browser-list.test.ts",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test (612 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On gh/main browser-list.ts has no startLabel or medianStart and the table has no start column: both new tests fail."
+    },
+    {
+      "id": "verify/giga/checks_browsers.py::browsers.lifecycle",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check browsers.lifecycle on this PR head's bench lane (Benchmaxxer / dynamic); the merge waits for it to pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against an API at gh/main the create's answer has no started_in_ms, so the new assertion fails with started_in_ms=None."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "started_in_ms of browsers on Dev after deploy",
+      "why": "Needs this branch deployed; the lane's browsers.lifecycle run records it as browser_started_in on this head."
+    },
+    {
+      "what": "pre-prod gate run",
+      "why": "Not run before merge; the lane runs browsers.lifecycle on this head."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "27a33293dcb1",
+      "result": "pass",
+      "detail": "Before side on Dev at gh/main: a headless create answered in 1.24 s measured by the client, and no browser read (create, get, list) carried how long it took, so the dashboard could not show it.",
+      "source": "bench box curl POST https://api-dev.platinum.dev/v1/browsers as the Dev org b with flags.browsers_enabled opened and restored, 2026-12-03 14:5x UTC; the response keys listed no start time"
+    }
+  ]
+}

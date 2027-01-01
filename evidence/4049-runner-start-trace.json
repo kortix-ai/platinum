@@ -1,0 +1,138 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "runner-start-trace",
+  "pr": 4049,
+  "commit": "cd1d76cf17c55d7baa8977d86ca00c44d5a7ef18",
+  "claim": "Each runner job gets one start trace from queued to its first step, and its start waits on wakes, not timers: webhook to runner exec went from 7695 ms to 682 ms p50 on the rig.",
+  "rollback": "Revert this PR. Migration 0221 is expand-only (a new table and a nullable runner_vms.trace_id), so the old code runs on it unchanged; the table can stay or be dropped later.",
+  "metrics": [
+    {
+      "name": "webhook to runner exec, warm simulated job starts (TOTAL webhook -> runner exec)",
+      "unit": "ms",
+      "before": 7695,
+      "after": 682,
+      "n_before": 23,
+      "n_after": 22,
+      "where": "bench",
+      "source": "python3 /home/agent/ci-wf/wf/start/integ/tools/compare.py over wf/start/baseline/segments.json (warm, rig CP + host-agent at instrumentation commit 9418019ba, which 867eb3d45 extends only with the paced-spawn span; paced runs excluded) and wf/start/integ/segments.json (warm, cd1d76cf1); allen-metal, p50, table in wf/start/integ/compare.md"
+    },
+    {
+      "name": "CP finalized to controller sees running (waitRunning), warm",
+      "unit": "ms",
+      "before": 206,
+      "after": 4,
+      "n_before": 23,
+      "n_after": 22,
+      "where": "bench",
+      "source": "same compare.py run, row 'CP finalized -> controller sees running (waitRunning poll)', p50, wf/start/integ/compare.md"
+    },
+    {
+      "name": "[guest] runner cache probe in run-job.sh, warm, no CI_RUNNER_CACHE value sent",
+      "unit": "ms",
+      "before": 6948,
+      "after": 304,
+      "n_before": 23,
+      "n_after": 22,
+      "where": "bench",
+      "source": "same compare.py run, row '[guest] runner cache probe', p50; allen-metal's input chain drops the guest SYN to :7470, so before is the full healthz retry and after the 0.3 s connect gate"
+    },
+    {
+      "name": "webhook to dockerd ready, warm",
+      "unit": "ms",
+      "before": 8304,
+      "after": 1328,
+      "n_before": 23,
+      "n_after": 22,
+      "where": "bench",
+      "source": "same compare.py run, row 'TOTAL webhook -> dockerd ready', p50, wf/start/integ/compare.md"
+    },
+    {
+      "name": "real GitHub jobs: run-job.sh start to first step running",
+      "unit": "ms",
+      "before": 12832,
+      "after": 6045,
+      "n": 21,
+      "where": "bench",
+      "source": "compare.py real-GitHub table over wf/start/baseline/segments-github.json and wf/start/integ/segments-github.json (analyze_gh.py output), 21 runs each on kortix-ai/platinum-runners-smoke on allen-metal, p50"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/runners/images/run-job.test.ts",
+      "kind": "shell",
+      "command": "cd apps/api && bun test src/runners/images/run-job.test.ts (29 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With run-job.sh from origin/main 6c92c418d swapped in: 20 pass, 9 fail; the dockerd wait still asks docker info on a timer, the hook ignores ready.fifo, no /run/ci-trace lines, and the dead-daemon case hit the 30002 ms test timeout."
+    },
+    {
+      "id": "apps/api/src/db/ownership.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/db/ownership.test.ts (5 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "At 67862b920, before runner_trace_spans was classified regional in src/db/ownership.ts, 'every drizzle table is classified exactly once' failed listing runner_trace_spans (CI api-unit and locally)."
+    },
+    {
+      "id": "apps/api/src/runners/controllerHardening.int.test.ts",
+      "kind": "integration",
+      "command": "bun test src/runners/controllerHardening.int.test.ts (27 pass) on a throwaway Postgres 17, db:migrate plus apps/api/migrations",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/runners/controller.int.test.ts",
+      "kind": "integration",
+      "command": "bun test src/runners/controller.int.test.ts (29 pass, incl. the job start trace with each clock aligned) on the same throwaway Postgres",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/runners/trace.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/runners/trace.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_runners.py::runners.start_trace",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target local4049 --check runners.start_trace (local CP from this branch, run 20261205T003141-dbbede: pass, 1 seeded trace aligned)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against a CP from origin/main 6c92c418d on the same database (run 20261205T003207-ed5c2f): FAIL, GET jobs/not-a-job/trace answered 404 'no such route' instead of 400 bad_request."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "cd1d76cf17c5",
+      "result": "pass",
+      "detail": "Rig CP and allen-metal host-agent at this commit: 22 warm and 22 cold simulated job starts plus 21 real GitHub jobs; webhook to runner exec 682 ms p50 warm (7695 ms before), every job got a trace.",
+      "source": "/home/agent/ci-wf/wf/start/start-integ.md and wf/start/integ/compare.md (compare.py over integ/segments.json and integ/segments-github.json)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the review fixes d7c50e5c3 and 67862b920 on the rig",
+      "why": "They landed after the rig run at cd1d76cf1 (waitRunning backstop back to 500 ms, trace collection off the spawn path, fifo fallback, 2 s gate with a known cache); covered by unit and integration tests only."
+    },
+    {
+      "what": "cross-process wake in prod (PT_DB_LISTEN_URL)",
+      "why": "Wakes between CP processes need PT_DB_LISTEN_URL, one session-mode Postgres connection per process; prod does not set it, so prod keeps the 1 s receipt scan there. No prod measurement was taken."
+    },
+    {
+      "what": "prod projection of webhook to first step",
+      "why": "A projection, not a measurement: 13945 to 6952 ms on the fast pool and 15454 to 8392 ms on spill, from rig p50s scaled by calibration.json's cpu_single_thread ratios (1.145; spill 1.521 inferred from CI)."
+    },
+    {
+      "what": "pre-prod gate run",
+      "why": "Not run before merge; the bench lane runs runners.start_trace on this head."
+    }
+  ],
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4049",
+    "apps/api/src/runners/trace.ts",
+    "verify/giga/checks_runners.py"
+  ]
+}

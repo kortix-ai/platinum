@@ -1,0 +1,61 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "pr-report-distinct-labels",
+ "pr": 2583,
+ "commit": "3b646fae58c8cfb5dc77812b599d09bc68e77d5e",
+ "claim": "PR reports stop misleading: effect-panel bars never share a label (#2578 read cp-roundtrips… twice), and a cancelled CI run reads ⚠️ no result, not ✅ 0/15.",
+ "metrics": [
+  {
+   "name": "#2578 effect panel: bars whose axis label repeats another's",
+   "unit": "bars",
+   "before": 2,
+   "after": 0,
+   "n": 3,
+   "where": "local",
+   "source": "python3 evidence/pr_report.py --repo kortix-ai/platinum --pr 2578 --out report.md on main vs this commit; x-axis line of the effect chart"
+  },
+  {
+   "name": "#2583 own report on its cancelled first Tests run: green headlines over no result",
+   "unit": "headlines",
+   "before": 1,
+   "after": 0,
+   "n": 1,
+   "where": "local",
+   "source": "the posted report at 2026-11-03 16:22 UTC read '✅ 0/15 CI jobs · 0 tests'; render() on the same job list now heads '⚠️ ... jobs cancelled (superseded or stopped: no result)'"
+  }
+ ],
+ "tests": [
+  {
+   "id": "evidence/pr_report_test.py RenderTests.test_axis_labels_drop_the_shared_lead_and_never_repeat",
+   "kind": "unit",
+   "command": "python3 -m unittest evidence/pr_report_test.py",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main's pr_report.py the test fails (1 of 24): the #2578 labels repeat and _axis_labels does not exist; the other 23 pass on both"
+  },
+  {
+   "id": "evidence/pr_report_test.py RenderTests.test_a_cancelled_run_is_no_result_not_green",
+   "kind": "unit",
+   "command": "python3 -m unittest evidence/pr_report_test.py",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main's pr_report.py two cancelled jobs head the report as '## ✅ 0/2 CI jobs'"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "3b646fae58c8cfb5dc77812b599d09bc68e77d5e",
+   "result": "pass",
+   "detail": "pr_report_test 25/25 (both new cases fail on main); #2578's live report rendered with distinct labels",
+   "source": "python3 -m unittest evidence/pr_report_test.py; python3 evidence/pr_report.py --pr 2578 --out"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the pre-prod gate",
+   "why": "report tooling only: nothing it changes runs in the control plane, on hosts, or on the lane"
+  }
+ ],
+ "rollback": "Revert the squash commit on main: report tooling only."
+}

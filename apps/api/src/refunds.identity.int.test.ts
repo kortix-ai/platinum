@@ -45,6 +45,7 @@ const stripeState: {
 
 mock.module('./stripe', () => ({
   getStripe: () => ({
+    refunds: { retrieve: async (id: string) => ({ id }) },
     charges: { retrieve: async (id: string) => stripeState.charge(id) },
     paymentIntents: { retrieve: async (id: string) => ({ id, customer: null, metadata: {} }) },
     checkout: {

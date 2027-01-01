@@ -265,7 +265,7 @@ func TestSourceGuardWarmForkCloneIsStrictGatedAndTimed(t *testing.T) {
 		t.Fatal("the clone slot is not released by defer — a refused clone leaks it and throttles the host to zero")
 	}
 
-	restore := funcBody(t, src, "func restoreClone(")
+	restore := funcBody(t, src, "func restoreCloneFrom(")
 	if !strings.Contains(restore, "cloneForkRootfs(") {
 		t.Fatal("restoreClone no longer clones through cloneForkRootfs — the strict reflink and the gate are both in it")
 	}

@@ -13,40 +13,31 @@ const pt = (f: typeof fetch) => new Platinum({ token: 'x', apiUrl: 'http://mock'
 // The complete tool set by group (current scope).
 const READ = ['fs_list', 'fs_read', 'fs_search', 'fs_stat', 'sandbox_list', 'template_list',
   'secret_list', 'secret_get', 'sandbox_secrets_list',
-  'volume_list', 'volume_get', 'volume_attachments', 'volume_snapshots_list',
-  'volume_files_list', 'volume_file_stat', 'volume_file_download',
-  // Durable operation polling and Git inspection are read-only; they never
-  // enqueue a host mutation or resolve a sandbox-bound guest export.
-  'volume_operation_get', 'volume_operation_wait',
-  'volume_git_projects_list', 'volume_git_project_workspaces', 'volume_git_project_merges',
-  'volume_git_workspace_get', 'volume_git_workspace_status', 'volume_git_workspace_diff',
-  'volume_git_workspace_log', 'volume_git_workspace_branches', 'volume_git_workspace_checkpoints'];
-const EXEC = ['run_command', 'run_code'];
+  'volume_list', 'volume_ls', 'volume_read', 'volume_history',
+  'browser_list', 'browser_get', 'browser_credential_list', 'runner_caches_list'];
+const EXEC = ['run_command', 'run_code',
+  'browser_pause', 'browser_resume', 'browser_navigate', 'browser_read_page', 'browser_screenshot',
+  'browser_click', 'browser_type', 'browser_press_key', 'browser_evaluate', 'browser_wait_for',
+  'browser_tab_list', 'browser_tab_new', 'browser_tab_switch', 'browser_tab_close', 'browser_captcha_detect', 'browser_login',
+  'browser_downloads', 'browser_download_read',
+  'runner_run'];
 const WRITE = ['fs_write', 'fs_mkdir', 'fs_delete',
-  'volume_file_mkdir', 'volume_file_upload', 'volume_file_delete', 'volume_file_copy', 'volume_file_move',
-  // Workspace restore mutates an existing independently-exported worktree.
-  'volume_git_workspace_restore', 'volume_git_project_merge'];
-// Only download presigns are exposed: upload presigns would bypass the API's
-// write lease and quota admission, so the transfer tool is read-scoped.
-const TRANSFER = ['volume_file_presign'];
+  'volume_write', 'volume_remove', 'volume_move', 'sandbox_volume_commit', 'sandbox_volume_pull', 'browser_upload'];
 const MANAGE = ['sandbox_create', 'sandbox_delete', 'sandbox_expose',
   'sandbox_unexpose', 'sandbox_revoke_exposure', 'sandbox_set_egress',
   'secret_bind', 'secret_unbind', 'secret_delete',
-  'volume_create', 'volume_rename', 'volume_resize', 'volume_delete', 'volume_attach', 'volume_detach',
-  // A volume fork restore creates a separate hard-quota volume, so it is
-  // management—not in-guest write—authority. Git project/workspace lifecycle
-  // commands likewise reserve/purge host-only storage and need manage.
-  'volume_snapshot_create', 'volume_snapshot_restore', 'volume_snapshot_delete', 'volume_usage_reconcile',
-  'volume_git_project_usage_reconcile', 'volume_git_project_delete',
-  'volume_git_workspace_create', 'volume_git_workspace_checkpoint', 'volume_git_workspace_delete'];
+  'volume_create', 'volume_delete', 'volume_restore', 'volume_fork', 'volume_convert',
+  'browser_create', 'browser_delete', 'browser_load_profile', 'browser_live_url', 'runner_create', 'runner_finish'];
+// Opt-in like manage: solving a CAPTCHA can break a site's terms.
+const SOLVE = ['browser_captcha_solve', 'browser_captcha_solve_billed'];
 
 describe('T1 permission defaults', () => {
   it('T1.1 default (no opts) registers exactly read+exec+write — manage ABSENT', async () => {
     const m = routeMock([]);
     const { client, close } = await connectServer(pt(m.fetch)); // no opts → DEFAULT_PERMISSIONS
     const names = (await client.listTools()).tools.map((t) => t.name).sort();
-    expect(names).toEqual([...READ, ...EXEC, ...WRITE, ...TRANSFER].sort());
-    for (const t of MANAGE) expect(names).not.toContain(t);
+    expect(names).toEqual([...READ, ...EXEC, ...WRITE].sort());
+    for (const t of [...MANAGE, ...SOLVE]) expect(names).not.toContain(t);
     await close();
   });
 
@@ -63,8 +54,8 @@ describe('T1 permission defaults', () => {
     const m = routeMock([]);
     const { client, close } = await connectServer(pt(m.fetch), { permissions: ALL_PERMISSIONS });
     const names = (await client.listTools()).tools.map((t) => t.name).sort();
-    expect(names).toEqual([...READ, ...EXEC, ...WRITE, ...TRANSFER, ...MANAGE].sort());
-    expect(names.length).toBe(READ.length + EXEC.length + WRITE.length + TRANSFER.length + MANAGE.length);
+    expect(names).toEqual([...READ, ...EXEC, ...WRITE, ...MANAGE, ...SOLVE].sort());
+    expect(names.length).toBe(READ.length + EXEC.length + WRITE.length + MANAGE.length + SOLVE.length);
     await close();
   });
 
@@ -74,10 +65,11 @@ describe('T1 permission defaults', () => {
     // rejection is CLI-layer — cli/src/commands/mcp.ts — and validated there.)
     expect(DEFAULT_PERMISSIONS).toEqual(['read', 'exec', 'write']);
     expect(DEFAULT_PERMISSIONS).not.toContain('manage');
+    expect(DEFAULT_PERMISSIONS).not.toContain('solve');
     const m = routeMock([]);
     const { client, close } = await connectServer(pt(m.fetch), { permissions: ['read'] });
     const names = (await client.listTools()).tools.map((t) => t.name).sort();
-    expect(names).toEqual([...READ, ...TRANSFER].sort()); // read plus download-presign
+    expect(names).toEqual([...READ].sort());
     await close();
   });
 

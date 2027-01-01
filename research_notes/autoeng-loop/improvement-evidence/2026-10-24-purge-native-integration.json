@@ -1,0 +1,548 @@
+{
+  "scope": "Native purge boundary regression and fail-closed measurement evidence only; unqualified candidate index removed before publication",
+  "baseline": {
+    "git_commit_oid": "022f790c4dca7e3077ef0fef66e466cfb4b7432d"
+  },
+  "finalSource": {
+    "git_commit_oid": "d0f0c7d49fe538fe2a6d5ef3ae55d171688dfcb7",
+    "path": "apps/api",
+    "git_tree_oid": "83c141b9586b069c2b37fa7f8a765bfd5d237a7c",
+    "onlyApiDelta": "src/purgeRestorable.int.test.ts",
+    "productionAndSchemaBlobBindings": [
+      {
+        "path": "apps/api/src/reconciler.ts",
+        "baseline_git_blob_oid": "3a53aaef0c20d72b08e04b62ccd2129984964b57",
+        "final_git_blob_oid": "3a53aaef0c20d72b08e04b62ccd2129984964b57",
+        "equal": true
+      },
+      {
+        "path": "apps/api/src/db/schema.ts",
+        "baseline_git_blob_oid": "f0cc306190ad01bc39c2a72c434bd1e2d6e41ff7",
+        "final_git_blob_oid": "f0cc306190ad01bc39c2a72c434bd1e2d6e41ff7",
+        "equal": true
+      },
+      {
+        "path": "apps/api/src/db/client.ts",
+        "baseline_git_blob_oid": "eb41f88f6fd986e742f812b9d7828d9a1e4f5f29",
+        "final_git_blob_oid": "eb41f88f6fd986e742f812b9d7828d9a1e4f5f29",
+        "equal": true
+      },
+      {
+        "path": "apps/api/drizzle/migrations/meta/_journal.json",
+        "baseline_git_blob_oid": "3cdac9f47e1534f4a0acf995301fb3395244427d",
+        "final_git_blob_oid": "3cdac9f47e1534f4a0acf995301fb3395244427d",
+        "equal": true
+      }
+    ]
+  },
+  "finalVerification": {
+    "focusedSuite": {
+      "path": "src/purgeRestorable.int.test.ts",
+      "exit": 0,
+      "counts": {
+        "pass": 12,
+        "fail": 0,
+        "skip": 0
+      },
+      "pass": true,
+      "newNativeCutoffRestoredBillingCaseExecuted": true,
+      "other55PriorTestsNotRerun": true
+    },
+    "schema": {
+      "lastTrackedMigration": 154,
+      "trackedLedgerFirst": 146,
+      "trackedLedgerReapplied": 146,
+      "operationalFilesFirstAndReapplied": 38,
+      "onlyExcludedFile": "bauth_cutover.sql as actual CI convention",
+      "deletedAtCandidateIndexAbsent": true,
+      "parentFkIndexValidReady": true,
+      "ledgerAndIndexesUnchangedByReapply": true
+    },
+    "actualExport": {
+      "pass": true,
+      "actualResult": {
+        "purged": 1,
+        "held": 1
+      },
+      "declaredIdentities": {
+        "deleted": [
+          "repair-parent"
+        ],
+        "retained": [
+          "repair-child",
+          "repair-held",
+          "repair-sentinel"
+        ],
+        "detach": [
+          "repair-child"
+        ],
+        "purged": 1,
+        "held": 1
+      },
+      "boundRetentionParameters": [
+        90,
+        30
+      ],
+      "heldBytesNative": "9007199254740993",
+      "nativeBigint": "9007199254740993",
+      "independentPreUpdateNativeClock": "2026-10-24 06:39:15.505494+00",
+      "explicitTextJsonbBindingKind": "object",
+      "nativeFullRestoreReturningAndPostCommitSeparateReadbackMatched": true,
+      "fullNativeExpectedChildHeldCrossOrgRowsMatched": true,
+      "immutablePriorSoftAuditRows": 3,
+      "newHardAuditRows": 1,
+      "oracle": "Exact PostgreSQL JSON text, native timestamp digits and native MD5; repaired text::jsonb construction from outset, no JS numeric or Date conversion of full rows",
+      "s3Claim": false
+    },
+    "independentParentReplay": {
+      "nativeRestoreClockBeforeUpdate": true,
+      "nativeBigintExact": "9007199254740993",
+      "fullNativeReturningAndSeparateCommittedReadback": true,
+      "retainedRowsExact": 3,
+      "priorNativeAuditRowsImmutable": 3,
+      "newHardAuditRows": 1,
+      "candidateAbsent": true,
+      "parentFKValidReady": true
+    },
+    "apiTypecheck": {
+      "exit": 0,
+      "sourceBinding": {
+        "path": "apps/api",
+        "git_tree_oid": "83c141b9586b069c2b37fa7f8a765bfd5d237a7c"
+      }
+    },
+    "flowCatalog": {
+      "journeys": 32,
+      "suites": 43,
+      "explicitGaps": 20
+    },
+    "cleanup": {
+      "databases": [
+        {
+          "database": "final_native_test",
+          "dropSucceeded": true,
+          "absent": true
+        },
+        {
+          "database": "final_purge_test",
+          "dropSucceeded": true,
+          "absent": true
+        },
+        {
+          "database": "final_main154_test",
+          "dropSucceeded": true,
+          "absent": true
+        }
+      ],
+      "containers": [
+        {
+          "name": "pt-final-main154-4mjim5aw-pg",
+          "absent": true
+        },
+        {
+          "name": "pt-final-main154-4mjim5aw-migrate-main154",
+          "absent": true
+        },
+        {
+          "name": "pt-final-main154-4mjim5aw-reapply-main154",
+          "absent": true
+        },
+        {
+          "name": "pt-final-main154-4mjim5aw-final-purge-suite",
+          "absent": true
+        },
+        {
+          "name": "pt-final-main154-4mjim5aw-final-actual-export",
+          "absent": true
+        }
+      ],
+      "volumeAbsent": true,
+      "networkAbsent": true,
+      "privateEnvfilesCreated": [],
+      "privateEnvfilesAbsent": true,
+      "allOwnSQLAndLoadStopped": true,
+      "pass": true
+    }
+  },
+  "priorCandidateVerification": {
+    "sourceBinding": {
+      "path": "apps/api",
+      "git_tree_oid": "42c3d102eb0d7130ff6066172b083c0a6810ce36"
+    },
+    "focusedSuites": {
+      "purge": {
+        "source": "src/purgeRestorable.int.test.ts",
+        "exit": 0,
+        "counts": {
+          "pass": 12,
+          "fail": 0,
+          "skip": 0
+        },
+        "pass": true
+      },
+      "ledger": {
+        "source": "src/sandboxDeletionLedger.int.test.ts",
+        "exit": 0,
+        "counts": {
+          "pass": 32,
+          "fail": 0,
+          "skip": 0
+        },
+        "pass": true
+      },
+      "refs": {
+        "source": "src/restorableRefs.int.test.ts",
+        "exit": 0,
+        "counts": {
+          "pass": 5,
+          "fail": 0,
+          "skip": 0
+        },
+        "pass": true
+      },
+      "restore": {
+        "source": "src/restoreTombstoned.int.test.ts",
+        "exit": 0,
+        "counts": {
+          "pass": 14,
+          "fail": 0,
+          "skip": 0
+        },
+        "pass": true
+      },
+      "buckets": {
+        "source": "src/reconciler.reapBuckets.test.ts",
+        "exit": 0,
+        "counts": {
+          "pass": 4,
+          "fail": 0,
+          "skip": 0
+        },
+        "pass": true
+      }
+    },
+    "total": {
+      "pass": 67,
+      "fail": 0,
+      "skip": 0
+    },
+    "qualification": "Historical candidate source only; not added to final12 as unique tests and not index qualification"
+  },
+  "independentNativeBoundary": {
+    "strictCutoffs": 36,
+    "expectedPurged": 15,
+    "expectedRetained": 21,
+    "mixedMutations": 40,
+    "classes": 4,
+    "sameMillisecondMicrosecondCorruptionsRejected": 2,
+    "timingClaim": false
+  },
+  "invalidExperiments": {
+    "durableBundleManifest": "research_notes/autoeng-loop/improvement-evidence/2026-10-24-purge-eligibility-invalid/bundle-manifest.json",
+    "originalRawMembersIndependentlyVerified": 548,
+    "publishedProofFiles": 3,
+    "packaging": "All 12 original delivery files remain byte-exact inside bundle.tar.gz; extract before using the original decoder. No standalone 71MB native-store JSON blob is published.",
+    "v4": {
+      "status": "INVALID_EVALUATOR",
+      "accepted": false,
+      "reason": "Frozen final evaluator subtracts native PostgreSQL bigint strings; original exit1 retained, no retroactive acceptance",
+      "epochs": [
+        {
+          "label": "AA1",
+          "samples": 20,
+          "nativeMutations": 800,
+          "nativeRestoredBillingClocks": 200,
+          "purgedParents": 380,
+          "deleteP95Ms": 246.63931500000763,
+          "writerP95Ms": 12.329152999998769,
+          "perClassP95Ms": {
+            "live_error": 18.247889000002033,
+            "live_parent_error": 10.694065999996383,
+            "tombstone": 9.824988000000303,
+            "restore": 11.454901000019163
+          },
+          "everyNativeAndDeliveryGate": true,
+          "databaseCleanup20": true
+        },
+        {
+          "label": "AA2",
+          "samples": 20,
+          "nativeMutations": 800,
+          "nativeRestoredBillingClocks": 200,
+          "purgedParents": 380,
+          "deleteP95Ms": 247.07564799999818,
+          "writerP95Ms": 13.283598999998503,
+          "perClassP95Ms": {
+            "live_error": 19.495042000009562,
+            "live_parent_error": 11.983384999999544,
+            "tombstone": 10.97233899999992,
+            "restore": 12.574720999997226
+          },
+          "everyNativeAndDeliveryGate": true,
+          "databaseCleanup20": true
+        },
+        {
+          "label": "A1",
+          "samples": 20,
+          "nativeMutations": 800,
+          "nativeRestoredBillingClocks": 200,
+          "purgedParents": 380,
+          "deleteP95Ms": 256.204442000002,
+          "writerP95Ms": 11.257007000000158,
+          "perClassP95Ms": {
+            "live_error": 17.968036000005668,
+            "live_parent_error": 10.550795999995898,
+            "tombstone": 10.634963000000425,
+            "restore": 10.881797000000006
+          },
+          "everyNativeAndDeliveryGate": true,
+          "databaseCleanup20": true
+        },
+        {
+          "label": "B1",
+          "samples": 20,
+          "nativeMutations": 800,
+          "nativeRestoredBillingClocks": 200,
+          "purgedParents": 380,
+          "deleteP95Ms": 37.62632899999153,
+          "writerP95Ms": 13.091764999997395,
+          "perClassP95Ms": {
+            "live_error": 17.698618000024,
+            "live_parent_error": 11.568884000000253,
+            "tombstone": 11.020838999997068,
+            "restore": 12.644471000006888
+          },
+          "everyNativeAndDeliveryGate": true,
+          "databaseCleanup20": true
+        },
+        {
+          "label": "B2",
+          "samples": 20,
+          "nativeMutations": 800,
+          "nativeRestoredBillingClocks": 200,
+          "purgedParents": 380,
+          "deleteP95Ms": 38.361591999993834,
+          "writerP95Ms": 12.766304999997374,
+          "perClassP95Ms": {
+            "live_error": 17.585516000006464,
+            "live_parent_error": 11.844443000001775,
+            "tombstone": 10.77700499999628,
+            "restore": 12.753097000007983
+          },
+          "everyNativeAndDeliveryGate": true,
+          "databaseCleanup20": true
+        },
+        {
+          "label": "A2",
+          "samples": 20,
+          "nativeMutations": 800,
+          "nativeRestoredBillingClocks": 200,
+          "purgedParents": 380,
+          "deleteP95Ms": 250.70262699999876,
+          "writerP95Ms": 12.482855999995081,
+          "perClassP95Ms": {
+            "live_error": 18.663220999995247,
+            "live_parent_error": 10.752842000001692,
+            "tombstone": 11.083844000007957,
+            "restore": 12.894399999997404
+          },
+          "everyNativeAndDeliveryGate": true,
+          "databaseCleanup20": true
+        }
+      ],
+      "totalNativeMutations": 4800,
+      "physicalCleanup": {
+        "pt-pe-qta1rb-pg": {
+          "absent": true,
+          "exit": 1,
+          "stdout": "[]\n",
+          "stderr": "Error response from daemon: No such container: pt-pe-qta1rb-pg\n"
+        },
+        "pt-pe-qta1rb-bun": {
+          "absent": true,
+          "exit": 1,
+          "stdout": "[]\n",
+          "stderr": "Error response from daemon: No such container: pt-pe-qta1rb-bun\n"
+        },
+        "pt-pe-qta1rb-net": {
+          "absent": true,
+          "exit": 1,
+          "stdout": "[]\n",
+          "stderr": "Error response from daemon: network pt-pe-qta1rb-net not found\n"
+        },
+        "pt-pe-qta1rb-data": {
+          "absent": true,
+          "exit": 1,
+          "stdout": "[]\n",
+          "stderr": "Error response from daemon: get pt-pe-qta1rb-data: no such volume\n"
+        },
+        "databases": {
+          "absent": true,
+          "receipt": "database-cleanup.json"
+        },
+        "privateEnvfiles": {
+          "created": [],
+          "absent": true
+        },
+        "complete": true
+      },
+      "prospectiveFix": "Native integer decoding and invalid-vs-rejected classification; fresh preregistered cohort required"
+    },
+    "v5": {
+      "status": "INVALID_COHORT",
+      "accepted": false,
+      "completeEpochs": 5,
+      "partialA2Samples": 5,
+      "intendedA2Samples": 20,
+      "observedWindows": 105,
+      "observedMutations": 4200,
+      "independentlyReplayedPassingWindows": 104,
+      "failedWindow": {
+        "label": "A2",
+        "sample": 4,
+        "mutations": 40,
+        "nativeReturningAndSeparateReadbackAllMatch": true,
+        "fullNativeFinalRowsMatch": true,
+        "priorAuditImmutable": true,
+        "finalOracleWithinWindow": true,
+        "deliveryGatePassed": false,
+        "offendingDispatches": [
+          {
+            "i": 26,
+            "class": "tombstone",
+            "dispatchLagMs": 121.47592799999984
+          }
+        ]
+      },
+      "candidateWillShip": false,
+      "noRescoreOrRetry": true,
+      "physicalCleanup": {
+        "pt-pe5-yk8m47-pg": {
+          "absent": true,
+          "exit": 1,
+          "stdout": "[]\n",
+          "stderr": "Error response from daemon: No such container: pt-pe5-yk8m47-pg\n"
+        },
+        "pt-pe5-yk8m47-bun": {
+          "absent": true,
+          "exit": 1,
+          "stdout": "[]\n",
+          "stderr": "Error response from daemon: No such container: pt-pe5-yk8m47-bun\n"
+        },
+        "pt-pe5-yk8m47-net": {
+          "absent": true,
+          "exit": 1,
+          "stdout": "[]\n",
+          "stderr": "Error response from daemon: network pt-pe5-yk8m47-net not found\n"
+        },
+        "pt-pe5-yk8m47-data": {
+          "absent": true,
+          "exit": 1,
+          "stdout": "[]\n",
+          "stderr": "Error response from daemon: get pt-pe5-yk8m47-data: no such volume\n"
+        },
+        "databases": {
+          "absent": true,
+          "receipt": "database-cleanup.json"
+        },
+        "privateEnvfiles": {
+          "created": [],
+          "absent": true
+        },
+        "complete": true
+      }
+    },
+    "candidateShipped": false,
+    "retryOrRescore": false,
+    "acceptedPrimaryMetrics": [],
+    "registeredByteControls": {
+      "serverNativeCases": 8,
+      "indexCapBytes": 2097152,
+      "growthCapPercent": 2,
+      "integerGrowthPredicate": "(int(total)-int(reference))*100 <= int(reference)*2",
+      "over2Pow53NativeValuesPreserved": true,
+      "physicalHugeAllocationClaim": false,
+      "displayRatioNeverGates": true
+    }
+  },
+  "originalControlFailures": {
+    "wrongRequestPoolInterception": "Source review found request db distinct from control db; fixed test import to dbControl before execution, not a product defect",
+    "billingExpectation": "Original temporary cohorts wrongly expected null restored billing floor; archived invalid. Fresh expectations use independent pre-UPDATE transaction NOW, no billing-policy change",
+    "nativeJsonParameter": "Original temporary restore control double-encoded a native JSON string bound as jsonb; remains invalid. Fresh fixture uses explicit text::jsonb and exact native JSON clock",
+    "publicGitIdentityScan": "Original public Git tree OID false positive retained with classification; generated metadata uses typed Git identities, no rule suppression"
+  },
+  "runtimeArchive": {
+    "path": "research_notes/autoeng-loop/improvement-evidence/2026-10-24-purge-native-runtime.tar.gz",
+    "sha256": "481d26d5d67b280399b444b1051aee9c024f0619abdf60d16d9471a900b67820",
+    "bytes": 26320573,
+    "members": [
+      {
+        "path": "boundary/evidence-map-complete.json",
+        "sha256": "89ae60c0f3eb9a10be24d1658fb275b31043b30945f54566764006deecb76899",
+        "bytes": 1663225
+      },
+      {
+        "path": "boundary/raw-control-records.tar.gz",
+        "sha256": "f3a13134c3fa32e749777607f9e100084c061a2fad65ff09c42ec777ad2cb323",
+        "bytes": 580941
+      },
+      {
+        "path": "boundary/source-main.tar.gz",
+        "sha256": "c65582b49449420de504d52deb477a065fbe117bfd21c91d0d45bb203f6017fc",
+        "bytes": 6888087
+      },
+      {
+        "path": "candidate/verification-evidence.json",
+        "sha256": "9454e5df80e011a134f62ea8039c14fedac3db7c69adb24da9b12f94b425ef3b",
+        "bytes": 1011202
+      },
+      {
+        "path": "candidate/raw-verification.tar.gz",
+        "sha256": "dc365e915a8766023e7980535cf808be29a5a9c9e5f5d7be9bf044c34cf07f20",
+        "bytes": 4915531
+      },
+      {
+        "path": "candidate/source-candidate.tar.gz",
+        "sha256": "5e62cf55ccd03fa68883b041717a9b9e58e4afaee621e5eb34b861c940c05f5a",
+        "bytes": 6912947
+      },
+      {
+        "path": "final-main154/final-evidence.json",
+        "sha256": "8d71505b2b4ae938690426e51c295f1abfb86ad00cc45e0ff870c876fbaa99e3",
+        "bytes": 405357
+      },
+      {
+        "path": "final-main154/raw-final.tar.gz",
+        "sha256": "607b5c854f4e90c51b494a2e3b0ea75e88cabf272f387880b613dbe5f8128dc9",
+        "bytes": 67453
+      },
+      {
+        "path": "final-main154/source-final.tar.gz",
+        "sha256": "4ce8385eca2ffde554d28f035ea04178df1dfed90cecfe50124a6aa175a96cfb",
+        "bytes": 6875372
+      }
+    ]
+  },
+  "parentReconstruction": {
+    "candidateRawMembersVerified": 273,
+    "candidateNativeTextHashesVerified": 35,
+    "candidateNormalizedRecordsReconstructed": 14,
+    "finalEntriesVerified": 10,
+    "finalNativeTextHashesVerified": 10,
+    "finalNormalizedRecordsReconstructed": 6,
+    "v4NativeMutationsReplayed": 4800,
+    "v5NativeMutationsReplayed": 4200,
+    "totalIndependentMutationsReplayed": 9000
+  },
+  "frozenHistoricalEvidence": {
+    "files": 89,
+    "sha256": "1e6070c76e2b64de9dddd853342c6439f787ff6fc8ad01a8e43d87aaf1863966"
+  },
+  "limits": [
+    "No candidate index, performance win, accepted timing, certified WIN or global-score change.",
+    "No production promotion or effect claim.",
+    "No API/S3/guest/fleet performance qualification; local exported purge smoke has no configured object storage.",
+    "Darwin arm64 native Bun1.4.2 framing remains blocked; Linux success does not erase it.",
+    "Dedicated live QA/aged-tombstone/storage-disposal credentials and fixture unavailable; no personal or Production fallback."
+  ]
+}

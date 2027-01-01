@@ -7,12 +7,14 @@
 
 import { and, eq, isNull, sql } from 'drizzle-orm';
 import { db } from '../../db/client';
-import { sandboxes, volumes } from '../../db/schema';
+import { sandboxes } from '../../db/schema';
 import { internalRequest } from './dispatch';
 import { toNeutralState } from './state';
 import type { AuthCtx, NeutralCreateSpec, NeutralSandbox } from './types';
 import { actorTypeOf, auditRaw } from '../../audit';
 import { scopeAllows } from '../../scopes';
+import { confinementRoots } from '../../sandboxScope';
+import { displayTemplateName } from '../../defaultTemplate';
 
 const shortId = (fullId: string) => fullId.replace(/^sbx_/, '').toLowerCase();
 const candidateId = (id: string) => (id.startsWith('sbx_') ? id : 'sbx_' + id);
@@ -22,8 +24,16 @@ const candidateId = (id: string) => (id.startsWith('sbx_') ? id : 'sbx_' + id);
 // eq(id)). So every id coming back from a vendor must be resolved to the real
 // stored id via a case-insensitive, org-scoped lookup — the same shape the edge
 // proxy's lookupRoute uses. Throws 404 if the org doesn't own it.
+//
+// It is also where a `sandbox:<id>` key is confined on this plane, because not
+// every caller dispatches afterwards: setLifecycleTimers writes the row
+// directly, and e2b connect mints the envd access token off a getSandbox. The
+// dispatcher's own object gate (dispatch.ts) would refuse those only AFTER the
+// write, or not at all. See resolveConfined.
 export async function resolveFullId(auth: AuthCtx, idOrShort: string): Promise<string> {
   const cand = candidateId(idOrShort);
+  const roots = confinementRoots(auth);
+  if (roots.length) return resolveConfined(auth, cand, roots);
   const scope = auth.role === 'admin'
     ? sql`lower(${sandboxes.id}) = lower(${cand}) and ${sandboxes.deletedAt} is null`
     : sql`lower(${sandboxes.id}) = lower(${cand}) and ${sandboxes.orgId} = ${auth.orgId} and ${sandboxes.deletedAt} is null`;
@@ -32,22 +42,27 @@ export async function resolveFullId(auth: AuthCtx, idOrShort: string): Promise<s
   return row.id;
 }
 
-// The mount path a volume is actually mounted at, or null when this caller
-// cannot see the volume (wrong org, soft-deleted, or never existed — the create
-// that follows fails the attach with its own error, which is the better place
-// to report it).
-//
-// Read straight from the table rather than through internalRequest: the compat
-// dispatcher mounts ONLY sandboxesRoute, so a `/v1/volumes/...` path there never
-// matches a route and comes back 404 — a guard built on it silently passes
-// everything. Org-scoped exactly like resolveFullId, so this cannot be used to
-// probe another tenant's volumes.
-export async function volumeMountPath(auth: AuthCtx, volumeId: string): Promise<string | null> {
-  const scope = auth.role === 'admin'
-    ? sql`${volumes.id} = ${volumeId} and ${volumes.deletedAt} is null`
-    : sql`${volumes.id} = ${volumeId} and ${volumes.orgId} = ${auth.orgId} and ${volumes.deletedAt} is null`;
-  const [row] = await db.select({ mountPath: volumes.mountPath }).from(volumes).where(scope).limit(1);
-  return row?.mountPath ?? null;
+// A `sandbox:<id>` key: the answers the native /v1 gate gives, in its order.
+// That gate runs BEFORE the handler's existence check, so anything outside the
+// key's subtree is 403 whether or not it exists — no oracle over the rest of
+// the org's ids (another org's id included, which an unconfined key still sees
+// as a plain 404 above). Inside the subtree, a missing or deleted row is the
+// handler's ordinary 404: an SDK that connect()s to a child it already killed
+// must still get NotFound, not a scope error it would read as a bad key.
+// Deliberately not filtered on deleted_at, for the same reason (inScope is not
+// either); lower(id) is indexed (sandboxes_lower_id_idx).
+async function resolveConfined(auth: AuthCtx, cand: string, roots: string[]): Promise<string> {
+  const [row] = await db.select({ id: sandboxes.id, parentId: sandboxes.parentId, deletedAt: sandboxes.deletedAt })
+    .from(sandboxes)
+    .where(sql`lower(${sandboxes.id}) = lower(${cand}) and ${sandboxes.orgId} = ${auth.orgId}`)
+    .limit(1);
+  const isRoot = roots.some((r) => r.toLowerCase() === cand.toLowerCase());
+  const inside = isRoot || (!!row && (roots.includes(row.id) || (!!row.parentId && roots.includes(row.parentId))));
+  if (!inside) {
+    throw new CompatError(403, `this API key is scoped to sandbox ${roots.join(', ')} and its children`, 'sandbox_out_of_scope');
+  }
+  if (!row || row.deletedAt) throw new CompatError(404, 'sandbox not found', 'not_found');
+  return row.id;
 }
 
 // Map a raw Platinum sandbox row (create response OR GET row) to a NeutralSandbox.
@@ -57,7 +72,7 @@ export function rowToNeutral(row: any): NeutralSandbox {
     id: shortId(id),
     fullId: candidateId(id),
     name: row.name ?? null,
-    template: row.templateName ?? row.template ?? null,
+    template: displayTemplateName(row.templateName ?? row.template ?? null),
     state: toNeutralState(row.state),
     cpu: row.cpu ?? null,
     ramMb: row.ramMb ?? row.ram_mb ?? null,
@@ -108,18 +123,6 @@ export async function createSandbox(auth: AuthCtx, spec: NeutralCreateSpec): Pro
   if (spec.autoDeleteDays != null) body.auto_delete_days = spec.autoDeleteDays;
   if (spec.network !== undefined) body.network = spec.network;
   if (spec.allowInternetAccess !== undefined) body.allow_internet_access = spec.allowInternetAccess;
-  // Preserve both the legacy Local Volume shorthand and explicit descriptors.
-  // Dropping a descriptor's subpath or mode would widen an attachment from an
-  // isolated/RO Shared Volume mount into a whole-volume RW mount.
-  if (spec.volumeIds?.length) body.volume_ids = spec.volumeIds;
-  if (spec.volumeAttachments?.length) {
-    body.volumes = spec.volumeAttachments.map((a) => ({
-      volume_id: a.volumeId,
-      mount_path: a.mountPath,
-      ...(a.subpath !== undefined ? { subpath: a.subpath } : {}),
-      ...(a.mode !== undefined ? { mode: a.mode } : {}),
-    }));
-  }
   // Vendors' create() returns a ready-to-use sandbox, so default to waiting.
   body.wait = spec.wait ?? true;
 
@@ -191,6 +194,7 @@ export async function listSandboxesPage(
 
 export async function deleteSandbox(auth: AuthCtx, id: string): Promise<void> {
   const full = await resolveFullId(auth, id);
+  // DESTROY(compat-delete-sandbox): the caller's own delete, forwarded to the sandbox route.
   unwrap<any>(await internalRequest(auth, 'DELETE', '/' + full));
 }
 
@@ -201,17 +205,29 @@ export async function renameSandbox(auth: AuthCtx, id: string, name: string | nu
 }
 
 // Lifecycle passthroughs — each maps to a native sub-route.
-async function lifecycle(auth: AuthCtx, id: string, action: string, body?: unknown): Promise<NeutralSandbox> {
+async function lifecycle(
+  auth: AuthCtx, id: string, action: string, body?: unknown, query?: Record<string, string | number | undefined>,
+): Promise<NeutralSandbox> {
   const full = await resolveFullId(auth, id);
-  const res = unwrap<any>(await internalRequest(auth, 'POST', `/${full}/${action}`, body ?? {}));
+  const res = unwrap<any>(await internalRequest(auth, 'POST', `/${full}/${action}`, body ?? {}, query));
+  // A start/resume answer says what it restored; carry it to the vendor answer.
+  const lastRestore = typeof res?.restore === 'string' && typeof res?.ram_restored === 'boolean'
+    ? { restore: res.restore as string, ramRestored: res.ram_restored as boolean } : undefined;
   // Some lifecycle endpoints return {id,state}; re-fetch for a full neutral row.
-  try { return await getSandbox(auth, full); } catch { return rowToNeutral({ id: full, ...res }); }
+  let row: NeutralSandbox;
+  try { row = await getSandbox(auth, full); } catch { row = rowToNeutral({ id: full, ...res }); }
+  return lastRestore ? { ...row, lastRestore } : row;
 }
 
 export const startSandbox = (auth: AuthCtx, id: string) => lifecycle(auth, id, 'start');
 export const stopSandbox = (auth: AuthCtx, id: string) => lifecycle(auth, id, 'stop');
 export const pauseSandbox = (auth: AuthCtx, id: string) => lifecycle(auth, id, 'pause');
-export const resumeSandbox = (auth: AuthCtx, id: string) => lifecycle(auth, id, 'resume');
+/** `waitForRunning` holds the answer until the host confirms (native
+ *  ?wait_for_state=running, capped at 60 s there): a vendor whose resume or
+ *  connect hands back a usable sandbox must not answer while it is `starting`. */
+export const resumeSandbox = (auth: AuthCtx, id: string, opts?: { waitForRunning?: boolean }) =>
+  lifecycle(auth, id, 'resume', undefined,
+    opts?.waitForRunning ? { wait_for_state: 'running', wait_timeout_ms: 60_000 } : undefined);
 
 /** Freeze a STOPPED sandbox to cold storage (native POST /:id/archive).
  *
@@ -228,33 +244,9 @@ export const archiveSandbox = (auth: AuthCtx, id: string) => lifecycle(auth, id,
  *  answers 201 with a receipt — `{id, forked_from, snapshot_id, state, …}`,
  *  not a sandbox row. Vendors expect the new sandbox back, so the row is
  *  fetched here. Every native precondition failure propagates unchanged. */
-export async function forkSandbox(
-  auth: AuthCtx,
-  id: string,
-  volumePolicy?: 'omit' | 'reattach' | 'clone',
-): Promise<NeutralSandbox> {
+export async function forkSandbox(auth: AuthCtx, id: string): Promise<NeutralSandbox> {
   const full = await resolveFullId(auth, id);
-  let res: any;
-  try {
-    res = unwrap<any>(await internalRequest(
-      auth,
-      'POST',
-      `/${full}/fork`,
-      volumePolicy === undefined ? {} : { volume_policy: volumePolicy },
-    ));
-  } catch (e) {
-    // Daytona has no standard volume-policy field. An unextended SDK must not
-    // look as though it forked successfully while native safely rejected its
-    // attached-volume request. Tell callers exactly which extension is needed.
-    if (e instanceof CompatError && e.code === 'volume_policy_required' && volumePolicy === undefined) {
-      throw new CompatError(
-        501,
-        'Daytona fork with attached volumes is unsupported without the Platinum volumePolicy extension; pass volumePolicy: "omit" or "reattach" (Shared Volumes only)',
-        'attached_volumes_unsupported',
-      );
-    }
-    throw e;
-  }
+  const res = unwrap<any>(await internalRequest(auth, 'POST', `/${full}/fork`, {}));
   const newId: string = res?.id ?? res?.sandbox_id ?? '';
   // A 2xx with no id means the fork ran but we cannot name what it produced —
   // report it instead of handing back a sandbox object built around ''.
@@ -263,6 +255,12 @@ export async function forkSandbox(
   // read-after-own-write, not a race. Only a 404 falls back to the receipt:
   // swallowing a 402/403/500 here would render cpu/ram/disk as 0 — plausible
   // and wrong — instead of telling the caller what went wrong.
+  //
+  // A `sandbox:<id>` key needs no fallback of its own any more: native fork
+  // makes its copy a child of the key's scope root (confinedCopyParent), so the
+  // read below is in scope. It used to leave the copy unparented — a 201
+  // receipt, then 403 sandbox_out_of_scope on the GET — and this caught that
+  // 403 so the caller at least learnt the id of a sandbox it could not touch.
   try {
     return await getSandbox(auth, newId);
   } catch (e) {
@@ -285,10 +283,11 @@ export async function resizeSandbox(auth: AuthCtx, id: string, spec: { cpu?: num
   return lifecycle(auth, id, 'resize', { cpu: spec.cpu, ram_mb: spec.ramMb, disk_gb: spec.diskGb });
 }
 
-// Set the idle-stop / archive / delete timers. The native PATCH /:id only
-// accepts `name`, and there is no native route to change auto_* after create —
+// Set the idle-stop / archive / delete timers. The native PATCH /:id changes
+// only auto_stop_minutes of these (no archive or delete timer after create),
 // so this writes the columns directly, org-scoped and only for a live (not
 // deleted) sandbox. Additive, idempotent; no other side effects on these fields.
+// Both write the audit action sandbox.lifecycle_timers.update.
 export async function setLifecycleTimers(
   auth: AuthCtx, id: string,
   timers: { autoStopMinutes?: number; autoArchiveDays?: number; autoDeleteDays?: number },
@@ -330,4 +329,3 @@ export async function exposePort(
   return unwrap<any>(await internalRequest(auth, 'POST', `/${full}/expose`, body));
 }
 
-export { shortId, candidateId };

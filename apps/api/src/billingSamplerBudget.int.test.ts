@@ -25,8 +25,9 @@ import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, makeCreditAccount, cleanupOrg } from './test/factories';
 import { db } from './db/client';
 import { readBillingHealth, resetBillingHealthCache } from './billingHealth';
+import { readBillingCycleGauges } from './billingCycleGauges';
 import { sampleUptime } from './billing';
-import { K, loadConfig, setConfig } from './config';
+import { K, loadConfig, setConfig, __setPolicyForTest, __resetPolicyForTest } from './config';
 import type { GateFlags } from './billingGate';
 import { gather, readConfig, evaluate } from '../scripts/alert-cron';
 
@@ -107,10 +108,11 @@ beforeAll(async () => {
   configSnapshot = await pg`SELECT key, value, updated_by, updated_at::text AS updated_at
                               FROM app_config WHERE key IN ${pg(CFG_KEYS as unknown as string[])}` as any;
   await pg`DELETE FROM app_config WHERE key IN (${K.BILLING_RESUME_AT}, ${K.COMPACT_READ_FROM})`;
+  __resetPolicyForTest();
   await setConfig(K.BILLING_WRITE_MODE, 'events', 'billingSamplerBudget.int');
-  await setConfig(K.CPU_PRICE, 9, 'billingSamplerBudget.int');
-  await setConfig(K.RAM_PRICE, 3, 'billingSamplerBudget.int');
-  await setConfig(K.STORAGE_PRICE, 90, 'billingSamplerBudget.int');
+  __setPolicyForTest(K.CPU_PRICE, 9);
+  __setPolicyForTest(K.RAM_PRICE, 3);
+  __setPolicyForTest(K.STORAGE_PRICE, 90);
   await setConfig(K.BILL_STORAGE, true, 'billingSamplerBudget.int');
   await pg`DELETE FROM app_config WHERE key = ${K.BILLING_RESUME_AT}`;
   await loadConfig();
@@ -147,6 +149,7 @@ afterAll(async () => {
               WHERE sandbox_id IN ${pg(quiesced)}`;
   }
   await pg`DELETE FROM app_config WHERE key IN ${pg(CFG_KEYS as unknown as string[])}`;
+  __resetPolicyForTest();
   for (const row of configSnapshot) {
     await pg`INSERT INTO app_config (key, value, updated_by, updated_at)
              VALUES (${row.key}, ${pg.json(row.value as any)}, ${row.updated_by}, ${row.updated_at}::timestamptz)`;
@@ -161,13 +164,11 @@ dbTest('a STOPPED sandbox with unbilled storage shows up in a health gauge', asy
   const org = await newOrg();
   // Deliberately far enough back that no ordinary lag could produce it.
   await seed(org, { state: 'stopped', secsAgo: 7200 });
-  resetBillingHealthCache();
-  const h = await readBillingHealth(db);
 
   // The compute gauge cannot see it and MUST NOT: a stopped sandbox burns no
   // vCPU, so widening that gauge would make every stopped box look like a
   // settlement failure. The point is that the storage half exists at all.
-  expect(Number(h.oldest_unsettled_storage_s ?? 0)).toBeGreaterThanOrEqual(7200);
+  expect(Math.max(0, (await readBillingCycleGauges(db)).storageAgeRawS ?? 0)).toBeGreaterThanOrEqual(7200);
 });
 
 // ── 2. a shape that meters nothing must not pin the compute gauge ──────────
@@ -211,7 +212,7 @@ dbTest('a warm-pool VM two days behind pins neither the gauges nor the unsettled
   resetBillingHealthCache();
   const h = await readBillingHealth(db);
   expect(Number(h.oldest_unsettled_compute_s ?? 0)).toBeLessThan(86_400);
-  expect(Number(h.oldest_unsettled_storage_s ?? 0)).toBeLessThan(86_400);
+  expect(Math.max(0, (await readBillingCycleGauges(db)).storageAgeRawS ?? 0)).toBeLessThan(86_400);
   const g = await gather(pg!, readConfig({}));
   expect(g.failed).toEqual([]);
   expect(g.metrics.billingUnsettledSec).toBeLessThan(86_400);

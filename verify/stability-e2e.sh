@@ -27,7 +27,7 @@ N=${PT_N:-${N:-5}}
 DURATION=${PT_DURATION:-${DURATION:-90}}    # seconds of liveness probing
 PROBE_EVERY=${PT_PROBE_EVERY:-${PROBE_EVERY:-30}}
 API=${PT_API:-${API:-http://127.0.0.1:3000}}
-TPL=${PT_TEMPLATE:-pt-base}
+
 # A template can declare a minimum; the API refuses anything under it.
 RAM_MB=${PT_RAM_MB:-512}
 CPU=${PT_CPU:-1}
@@ -57,6 +57,14 @@ host_restart() { if [ -n "$HOST_SSH" ]; then ssh -o BatchMode=yes "$HOST_SSH" 's
 ch_kill_one()  { if [ -n "$HOST_SSH" ]; then ssh -o BatchMode=yes "$HOST_SSH" "$1"; else bash -c "$1"; fi; }
 H="Authorization: Bearer ${PT_KEY:-${ADMIN_TOKEN:-dev_admin_token_change_me}}"
 J="Content-Type: application/json"
+
+# "pt-base"/"kortix-computer" are DEV fixtures; production has neither, so every
+# create here used to 404 with "template not found" and the suite blamed the
+# product. Resolve against whatever environment we were pointed at.
+. "$(dirname "$0")/lib/template.sh"
+resolve_template "${API:-${PT_API_URL:-http://127.0.0.1:3000}}" "Authorization: Bearer ${ADMIN_TOKEN:-${PT_ADMIN_TOK:-dev_admin_token_change_me}}" >/dev/null || exit 1
+TPL=$PT_RESOLVED_TEMPLATE
+
 
 # Run FROM the host when no ssh targets are given (the dev-box shape), or from
 # anywhere when they are: the restarts and the kill go over ssh then, and this

@@ -1,0 +1,10 @@
+{
+  "command": [
+    "/opt/homebrew/opt/python@3.14/bin/python3.14",
+    "/tmp/pt-purge-fk-20261024-v3/analyze.py",
+    "aa"
+  ],
+  "exit": 0,
+  "stdout": "{\n  \"epochs\": [\n    {\n      \"label\": \"AA1\",\n      \"protocol\": \"isolated-file-copy-local-windows-v3\",\n      \"samples\": 20,\n      \"writes\": 800,\n      \"deleteP95Ms\": 1316.2354839999898,\n      \"writeP95Ms\": 10.55292199998803,\n      \"oracleFailures\": 0,\n      \"early\": 0,\n      \"late\": 0,\n      \"completionLate\": 0,\n      \"fixedBarrierSchedulePass\": true,\n      \"cleanup\": 20,\n      \"maxDispatchLagMs\": 10.306639999999788,\n      \"admitted\": true\n    },\n    {\n      \"label\": \"AA2\",\n      \"protocol\": \"isolated-file-copy-local-windows-v3\",\n      \"samples\": 20,\n      \"writes\": 800,\n      \"deleteP95Ms\": 1382.1227669999935,\n      \"writeP95Ms\": 9.163135000009788,\n      \"oracleFailures\": 0,\n      \"early\": 0,\n      \"late\": 0,\n      \"completionLate\": 0,\n      \"fixedBarrierSchedulePass\": true,\n      \"cleanup\": 20,\n      \"maxDispatchLagMs\": 10.658982000022661,\n      \"admitted\": true\n    }\n  ],\n  \"p95Ratio\": 1.050057367242353,\n  \"admitted\": true\n}\n",
+  "stderr": ""
+}

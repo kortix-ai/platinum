@@ -9,25 +9,32 @@
 //   - no S3 credential, installer command containing a secret, or query-string
 //     secret is produced by these routes.
 
+import { publicApiUrlForHost } from '../publicUrl';
 import { Hono } from 'hono';
+import { cacheNodeRollRoutes } from './cacheNodeRoll';
 import { z } from 'zod';
 import { ulid } from 'ulid';
 import { isIP } from 'node:net';
 import { existsSync } from 'node:fs';
 import { createHash } from 'node:crypto';
 import * as path from 'node:path';
-import { and, desc, eq, gt, isNull, ne, sql } from 'drizzle-orm';
+import { and, desc, eq, gt, inArray, isNull, ne, sql } from 'drizzle-orm';
 import { db } from '../db/client';
+import { inGlobalHalf, type DbTx } from '../db/global';
 import { apiKeys, cacheNodeBootstrapTokens, cacheNodes } from '../db/schema';
 import { b32, sha256Hex } from '../crypto';
 import { getAdminOrgId, type AuthCtx } from '../auth';
 import { audit } from '../audit';
 import { authCacheKey, evict } from '../authCache';
-import { clientIpFromHeaders } from '../rateLimit';
+import { recordAuthInvalidations } from '../authInvalidation';
+import { clientIp, isInternalIp, isLoopbackIp } from '../rateLimit';
 import { CACHE_GRANT_PURPOSE, cacheGrantPublicKeys } from '../cacheGrant';
-import { cacheNodeDepoolDecision } from '../cacheTopology';
+import { cacheNodeDepoolDecision, cacheNodeMetadataMerge, regionalCacheConfigForHost } from '../cacheTopology';
+import { livesetKey, storedLivesetHeader } from '../cacheLiveset';
+import { makeClient, s3Cfg } from '../s3';
 import { CACHE_NODE_STALE_AFTER_MS } from '../cacheNodeStaleWatch';
 import { CAS_TIER_WINDOWS, readCasTierStats, type CasTierWindow } from '../hostCasTierStats';
+import { ingestCacheNodeInsight, readCacheNodeInsight } from '../cacheNodeInsight';
 
 const TOKEN_TTL_S = 24 * 60 * 60;
 const TOKEN_MAX_TTL_S = 7 * 24 * 60 * 60;
@@ -88,7 +95,7 @@ const FILESYSTEM_LABEL_RE = /^[A-Za-z0-9_-]{1,64}$/;
 // What the box labels a cache filesystem when a plan does not name one. Must
 // stay equal to ENROLL_DEFAULT_FS_LABEL in install-cache-node.sh: it is how
 // both sides recognise a filesystem an earlier apply of ours left behind.
-export const DEFAULT_CACHE_FILESYSTEM_LABEL = 'ptcache';
+const DEFAULT_CACHE_FILESYSTEM_LABEL = 'ptcache';
 
 // Directory-mode plans (the "use existing storage" path — see the onboarding
 // contract's addendum) address a subdirectory of an already-mounted
@@ -127,16 +134,22 @@ const DATA_ROOT_FORBIDDEN_EXACT = new Set([
  * `/install/source.tar.gz` uses for host-agent/invm-agent: dropped at
  * `<repo root>/dist/` by deploy-bundle.sh, two levels above `apps/api`
  * (this process's cwd per the systemd unit).
+ *
+ * PT_CACHE_AGENT_BINARY overrides it. The integration suites stub the binary,
+ * and three of them sharing one repo-wide path raced when run side by side:
+ * one removed its stub while another was minting (503 "binary not ready").
  */
 export function cacheAgentBinaryPath(): string {
+  const override = process.env.PT_CACHE_AGENT_BINARY?.trim();
+  if (override) return override;
   const repoRoot = path.resolve(process.cwd(), '..', '..');
   return path.join(repoRoot, 'dist', 'cache-agent');
 }
 
 /** Discovery-mode enrollment states, derived — never stored directly. */
-export type PendingEnrollmentState = 'awaiting_inventory' | 'awaiting_plan' | 'installing' | 'failed';
+type PendingEnrollmentState = 'awaiting_inventory' | 'awaiting_plan' | 'installing' | 'failed';
 
-export function pendingEnrollmentState(row: {
+function pendingEnrollmentState(row: {
   inventory: unknown;
   plan: unknown;
   installFailed: boolean;
@@ -621,6 +634,16 @@ const PlanBody = z.discriminatedUnion('target_kind', [PlanDeviceBody, PlanDirect
   }
 });
 
+/**
+ * The states an operator edit may start from. 'disabled' is absent: disable
+ * revoked the node's credentials, and only a fresh enrollment brings it back.
+ * Every write that must not touch a disabled node carries this in its WHERE,
+ * because a check on an earlier read loses to a disable that commits in
+ * between: the PATCH below used to write state='ready' over it.
+ */
+const CACHE_NODE_EDITABLE_STATES = ['registering', 'ready', 'draining'] as const;
+const DISABLED_NODE_ERROR = 'a disabled node has revoked credentials; mint a new enrollment token instead';
+
 const PatchBody = z.object({
   label: z.string().trim().min(1).max(120).optional(),
   weight: z.number().int().min(1).max(10_000).optional(),
@@ -671,7 +694,7 @@ export function cacheNodeCapacityCeiling(availableBytes: number, usedBytes: numb
  * subdirectory on a filesystem the OS also uses — keeps the 70% rule, which is
  * exactly what that rule is for.
  */
-export const WHOLE_FILESYSTEM_STORAGE_MODES = new Set(['device']);
+const WHOLE_FILESYSTEM_STORAGE_MODES = new Set(['device']);
 
 /**
  * The ceiling a raise is validated against, from the node's own last
@@ -700,7 +723,29 @@ export function cacheNodeRaiseCeiling(
   return { ceilingBytes: cacheNodeCapacityCeiling(available, usedBytes), basis: 'available_fraction' };
 }
 
+// A cache node's machine credential, revoked, and the revoke announced to every
+// control-plane process (authInvalidation.ts) in the same transaction. Both
+// tables are GLOBAL and the node row is REGIONAL (db/ownership.ts), so every
+// caller runs this through inGlobalHalf (db/global.ts), after its regional half
+// has found the node: in one database it is part of the caller's transaction,
+// exactly as before; on a regional control plane it commits in the home
+// database first. Before, it rode the regional transaction there and failed
+// 42501, taking the disable/delete down with it — the node stayed, and so did
+// its live key (machineCredentials.regional.int.test.ts). Returns the
+// prefixes, for the post-commit local evict.
+async function revokeCacheNodeKeys(g: DbTx, nodeId: string): Promise<string[]> {
+  const keys = await g.update(apiKeys).set({ revokedAt: new Date() }).where(and(
+    eq(apiKeys.cacheNodeId, nodeId), isNull(apiKeys.revokedAt),
+  )).returning({ prefix: apiKeys.prefix });
+  await recordAuthInvalidations(g, keys.map((k) => authCacheKey.apiKey(k.prefix)));
+  return keys.map((k) => k.prefix);
+}
+
 export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+  .route('/', cacheNodeRollRoutes({
+    findNode: async (id) => (await db.select({ state: cacheNodes.state }).from(cacheNodes).where(eq(cacheNodes.id, id)).limit(1))[0],
+    audit: (c, id, metadata) => audit(c, 'cache_node.roll', { sync: true, resourceType: 'cache_node', resourceId: id, metadata }),
+  }))
   // Merged view: registered cache_nodes rows PLUS synthesized pending entries
   // from unused, unexpired bootstrap-token rows. One poll endpoint for the
   // whole lifecycle (discovery -> plan -> install -> registered) so the admin
@@ -747,6 +792,13 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return c.json({ error: `window must be one of ${Object.keys(CAS_TIER_WINDOWS).join(', ')}` }, 400);
     }
     return c.json(await readCasTierStats(window as CasTierWindow));
+  })
+
+  // What each node holds: age and idle profile, never-read and dead shares,
+  // and how much of it compute hosts already hold in L1 (cacheNodeInsight.ts).
+  .get('/cache-nodes/insight', async (c) => {
+    const denied = requireAdmin(c); if (denied) return denied;
+    return c.json(await readCacheNodeInsight());
   })
 
   // Mint an enrollment token. The response intentionally returns no shell
@@ -850,7 +902,7 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ...(discovery ? {} : { endpoint, capacity_bytes: body.capacity_bytes, weight: body.weight }),
       },
     });
-    const apiUrl = process.env.PT_PUBLIC_API_URL ?? `https://${c.req.header('host') ?? 'api.platinum.dev'}`;
+    const apiUrl = publicApiUrlForHost(c.req.header('host'));
     // Temp file, not process substitution: /dev/fd/N from `bash <(curl …)`
     // does not reliably survive `sudo`. The token travels only on stdin —
     // never argv, never an env file, never shell history.
@@ -1193,7 +1245,10 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.weight !== undefined) updates.weight = body.weight;
     if (body.state !== undefined) updates.state = body.state;
     try {
-      const [row] = await db.update(cacheNodes).set(updates).where(eq(cacheNodes.id, id)).returning();
+      const [row] = await db.update(cacheNodes).set(updates)
+        .where(and(eq(cacheNodes.id, id), inArray(cacheNodes.state, [...CACHE_NODE_EDITABLE_STATES]))).returning();
+      // Matched nothing: disabled (or deleted) since the read above.
+      if (!row) return c.json({ error: DISABLED_NODE_ERROR }, 409);
       await audit(c, 'cache_node.updated', { sync: true, resourceType: 'cache_node', resourceId: id,
         metadata: { fields: Object.keys(body) } });
       return c.json(nodeView(row));
@@ -1255,8 +1310,8 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     const [row] = await db.update(cacheNodes)
       .set({ capacityBytes: body.capacity_bytes, updatedAt: new Date() })
-      .where(eq(cacheNodes.id, id)).returning();
-    if (!row) return c.json({ error: 'cache node not found' }, 404);
+      .where(and(eq(cacheNodes.id, id), inArray(cacheNodes.state, [...CACHE_NODE_EDITABLE_STATES]))).returning();
+    if (!row) return c.json({ error: DISABLED_NODE_ERROR }, 409);
     await audit(c, 'cache_node.capacity_raised', {
       sync: true, resourceType: 'cache_node', resourceId: id,
       metadata: {
@@ -1279,8 +1334,10 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(view);
   })
 
-  // Disable is credential revocation, not only a UI flag. Revocation and
-  // state transition commit atomically; cache entries are evicted afterwards.
+  // Disable is credential revocation, not only a UI flag. In one database
+  // revocation and state transition commit atomically; on a regional control
+  // plane the revocation commits first, in the home database (inGlobalHalf).
+  // Cache entries are evicted afterwards.
   .post('/cache-nodes/:id/disable', async (c) => {
     const denied = requireAdmin(c); if (denied) return denied;
     const id = c.req.param('id');
@@ -1288,10 +1345,9 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const [node] = await tx.update(cacheNodes).set({ state: 'disabled', weight: 1, updatedAt: new Date() })
         .where(eq(cacheNodes.id, id)).returning({ id: cacheNodes.id });
       if (!node) return null;
-      const keys = await tx.update(apiKeys).set({ revokedAt: new Date() }).where(and(
-        eq(apiKeys.cacheNodeId, id), isNull(apiKeys.revokedAt),
-      )).returning({ prefix: apiKeys.prefix });
-      return keys.map((k) => k.prefix);
+      // The credential half, in the database that owns it (and every other
+      // control-plane process evicts these too, authInvalidation.ts).
+      return inGlobalHalf(tx, (g) => revokeCacheNodeKeys(g, id));
     });
     if (!outcome) return c.json({ error: 'cache node not found' }, 404);
     for (const prefix of outcome) evict(authCacheKey.apiKey(prefix));
@@ -1306,11 +1362,8 @@ export const cacheNodesAdminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const outcome = await db.transaction(async (tx) => {
       const [node] = await tx.delete(cacheNodes).where(eq(cacheNodes.id, id)).returning({ id: cacheNodes.id });
       if (!node) return null;
-      const keys = await tx.update(apiKeys).set({ revokedAt: new Date() }).where(and(
-        eq(apiKeys.cacheNodeId, id), isNull(apiKeys.revokedAt),
-      )).returning({ prefix: apiKeys.prefix });
       await tx.delete(cacheNodeBootstrapTokens).where(eq(cacheNodeBootstrapTokens.nodeId, id));
-      return keys.map((k) => k.prefix);
+      return inGlobalHalf(tx, (g) => revokeCacheNodeKeys(g, id));
     });
     if (!outcome) return c.json({ error: 'cache node not found' }, 404);
     for (const prefix of outcome) evict(authCacheKey.apiKey(prefix));
@@ -1447,6 +1500,13 @@ async function agentBinarySha256(binPath: string, mtimeMs: number): Promise<stri
 }
 
 const HeartbeatBody = z.object({
+  // Go runtime pressure (cache-agent runtimestats.go). gc_cpu_fraction is the
+  // share of the node's CPU spent in GC since its previous beat, absent when no
+  // GC cycle finished in between. A node pinned at its GOMEMLIMIT reports
+  // healthy on every other field while spending its cores in GC.
+  gc_cpu_fraction: z.number().min(0).max(1).optional(),
+  heap_live_bytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
+  go_memory_limit_bytes: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   used_bytes: z.number().int().nonnegative().max(CACHE_NODE_MAX_CAPACITY_BYTES),
   object_count: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
   hit_count: z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER).optional(),
@@ -1518,6 +1578,9 @@ const HeartbeatBody = z.object({
   // so that convergence is observable instead of assumed. Optional, so an
   // agent that predates capacity adoption keeps heartbeating unchanged.
   capacity_bytes: CACHE_NODE_CAPACITY_SCHEMA.optional(),
+  // What the store holds (cacheNodeInsight.ts), on one beat every few
+  // minutes. Validated there; a malformed one is dropped, never the beat.
+  insight: z.unknown().optional(),
 });
 
 export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
@@ -1624,18 +1687,11 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
         // re-enrollment the upsert below already handles in place. Any key
         // still attached is revoked defensively — /disable already did it
         // atomically, this just refuses to leave one behind.
-        const supersededKeys: string[] = [];
         const [superseded] = await tx.delete(cacheNodes).where(and(
           eq(cacheNodes.endpoint, attestedEndpoint),
           ne(cacheNodes.id, claim.nodeId),
           eq(cacheNodes.state, 'disabled'),
         )).returning({ id: cacheNodes.id });
-        if (superseded) {
-          const revoked = await tx.update(apiKeys).set({ revokedAt: new Date() }).where(and(
-            eq(apiKeys.cacheNodeId, superseded.id), isNull(apiKeys.revokedAt),
-          )).returning({ prefix: apiKeys.prefix });
-          for (const k of revoked) supersededKeys.push(k.prefix);
-        }
         // claim.endpoint/capacityBytes are typed nullable at the table level
         // (discovery-mode tokens start that way), but the UPDATE above only
         // ever matches a row via `eq(endpoint, attestedEndpoint)` — a string
@@ -1654,9 +1710,21 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
             agentVersion: body.agent_version, metadata, updatedAt: new Date(),
           },
         }).returning();
-        await tx.insert(apiKeys).values({
-          id: nodeKeyId, orgId, userId: null, prefix, hash: await sha256Hex(plaintext),
-          scopes: ['cache:*'], name: `cache:${claim.nodeId}`, cacheNodeId: claim.nodeId,
+        // The credential half: the superseded node's keys revoked and this
+        // node's key minted, in the database that owns api_keys (inGlobalHalf,
+        // db/global.ts). On a regional control plane it commits there before
+        // the claim and the node row commit here. If this half fails, nothing
+        // is claimed and the box can retry with the same ctok. If the regional
+        // commit fails after it, what is left is a revoked key of a node an
+        // admin already disabled, and a minted key whose plaintext was never
+        // returned to anyone — unusable, and the unclaimed ctok still mints a
+        // fresh one on retry.
+        const supersededKeys = await inGlobalHalf(tx, async (g) => {
+          await g.insert(apiKeys).values({
+            id: nodeKeyId, orgId, userId: null, prefix, hash: await sha256Hex(plaintext),
+            scopes: ['cache:*'], name: `cache:${claim.nodeId}`, cacheNodeId: claim.nodeId,
+          });
+          return superseded ? revokeCacheNodeKeys(g, superseded.id) : [];
         });
         return { kind: 'registered' as const, node, supersededNodeId: superseded?.id ?? null, supersededKeys };
       });
@@ -1728,8 +1796,12 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
     // Unspoofable TCP peer, stamped by Bun.serve at the request entry — see
     // rateLimit.ts. The admin panel shows this next to the reported NICs; a
     // forged inventory body is an admin-steering channel and this is the one
-    // part of it the box cannot lie about.
-    const sourceIp = clientIpFromHeaders(c.req.raw.headers);
+    // part of it the box cannot lie about. A node that reaches the CP directly
+    // over the private network is shown as that peer, never as a forwarded
+    // header it could set; through our same-host proxy (loopback) clientIp
+    // resolves the hop the proxy saw.
+    const peer = c.req.raw.headers.get('x-pt-peer-ip') ?? '';
+    const sourceIp = peer && isInternalIp(peer) && !isLoopbackIp(peer) ? peer : clientIp(c.req.raw.headers);
     const now = new Date();
     const [row] = await db.update(cacheNodeBootstrapTokens).set({
       inventory: body,
@@ -1916,15 +1988,24 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
       storage_guard_mount: body.storage_guard_mount ?? null,
       storage_guard_error: guardIssue,
       ...(body.capacity_bytes !== undefined ? { node_capacity_bytes: body.capacity_bytes } : {}),
+      // Cleared when absent: a beat with no finished GC cycle must not leave an
+      // old reading on the row for the GC watch to keep paging on.
+      gc_cpu_fraction: body.gc_cpu_fraction ?? null,
+      ...(body.heap_live_bytes !== undefined ? { heap_live_bytes: body.heap_live_bytes } : {}),
+      ...(body.go_memory_limit_bytes !== undefined ? { go_memory_limit_bytes: body.go_memory_limit_bytes } : {}),
     };
     const [row] = await db.update(cacheNodes).set({
       usedBytes: body.used_bytes,
       lastHeartbeat: new Date(),
       ...(body.agent_version ? { agentVersion: body.agent_version } : {}),
-      metadata: sql`${cacheNodes.metadata} || ${JSON.stringify(metadata)}::jsonb`,
+      metadata: cacheNodeMetadataMerge(metadata),
       updatedAt: new Date(),
     }).where(eq(cacheNodes.id, id)).returning();
     if (!row) return c.json({ error: 'cache node is not registered' }, 404);
+    if (body.insight !== undefined) {
+      await ingestCacheNodeInsight(id, body.insight)
+        .catch((e: unknown) => console.warn(`[cache-insight] ingest failed for node ${id}: ${e instanceof Error ? e.message : 'unknown error'}`));
+    }
     return c.json({
       ok: true,
       node: nodeView(row),
@@ -1938,6 +2019,38 @@ export const cacheNodesInternalRoute = new Hono<{ Variables: { auth: AuthCtx } }
         purpose: grantIdentity.data_plane_grant_purpose,
         active_kid: grantIdentity.data_plane_grant_active_kid,
         keys: grantIdentity.data_plane_grant_public_keys,
+      },
+      // The region's ring as hosts see it, with a short grant bound to this
+      // node's id, so the node can hand chunks it no longer owns to the ones
+      // that do and re-copy what a lost node held. An agent that predates it
+      // ignores both fields.
+      peers: await regionalCacheConfigForHost(id, row.region).catch(() => null),
+      self_endpoint: row.endpoint,
+    });
+  })
+  // The CAS sweep's live chunk list (cacheLiveset.ts), streamed from the
+  // bucket: nodes hold no S3 credentials. `have` is the built_at the node
+  // already applied; an unchanged list is a 304 with no body.
+  .get('/:id/liveset', async (c) => {
+    const auth = c.get('auth');
+    const id = c.req.param('id');
+    if (auth?.role !== 'cache' || !auth.cacheNodeId || auth.cacheNodeId !== id || auth.apiKeyId?.startsWith('bootstrap-cache:')) {
+      return c.json({ error: 'cache credential not authorized for this node' }, 403);
+    }
+    const cfg = s3Cfg();
+    if (!cfg) return c.json({ error: 'no liveset: S3 is not configured' }, 404);
+    const client = makeClient(cfg);
+    const header = await storedLivesetHeader(client, cfg);
+    if (!header) return c.json({ error: 'no liveset published yet' }, 404);
+    const have = Number(c.req.query('have') ?? '0');
+    if (Number.isFinite(have) && have >= header.builtAtSec) return c.body(null, 304);
+    return new Response(client.file(livesetKey(cfg)).stream(), {
+      status: 200,
+      headers: {
+        'content-type': 'application/octet-stream',
+        'cache-control': 'no-store',
+        'x-liveset-built-at': String(header.builtAtSec),
+        'x-liveset-count': String(header.count),
       },
     });
   });

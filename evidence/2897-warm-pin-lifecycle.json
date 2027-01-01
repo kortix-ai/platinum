@@ -1,0 +1,81 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "warm-pin-lifecycle",
+  "pr": 2897,
+  "commit": "1816119529a4495571eee3028d36a90c6e561451",
+  "claim": "Warm-on-open warms statements run for sandbox create, start and stop before every other, so same-org create stops paying 150 ms for cold statements (623-667 ms in prod lulls, 500 ms warm).",
+  "metrics": [
+    {
+      "name": "prod: same-org (VKMF9C) create p50 with #2894 live, before this change",
+      "unit": "ms",
+      "before": 632,
+      "n": 12,
+      "where": "prod",
+      "window": "2026-11-06T05:01Z/2026-11-06T05:31Z",
+      "source": "host_commands finished_at - created_at, read-only via pt-cp"
+    },
+    {
+      "name": "prod: creates running schedule cold (at or over 45 ms) per 5 minutes, before this change",
+      "unit": "percent",
+      "before": 67,
+      "n": 7,
+      "where": "prod",
+      "window": "2026-11-06T05:20Z/2026-11-06T05:25Z",
+      "source": "[create-timing] schedule by 5-minute bin from the control plane journal; bins since 04:40 read 50-100 percent"
+    },
+    {
+      "name": "prod: rank of the sandboxes insert in warm order at cap 64 with #2894 live, before this change",
+      "unit": "rank",
+      "before": 85,
+      "n": 1,
+      "where": "prod",
+      "window": "2026-11-06T05:31Z/2026-11-06T05:31Z",
+      "source": "/var/lib/platinum/db-warm.json on pt-cp with the driver's selection"
+    }
+  ],
+  "tests": [
+    {
+      "id": "warmOnOpen.int.test.ts::with a tight cap, a statement run for a person beats a transaction statement used far more",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/db/warmOnOpen.int.test.ts (Postgres 16, bun 1.4.2)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on main's driver patch no statement is pinned: expected 2, received 0"
+    },
+    {
+      "id": "sandboxes.resume-migrate.int.test.ts::a resume runs its statements pinned for warm-on-open",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/sandboxes.resume-migrate.int.test.ts (migrated Postgres 16, bun 1.4.2)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "without the route middleware: expected true, received false"
+    },
+    {
+      "id": "warmOnOpen.test.ts::the requests a caller is blocked on are the sandbox create, start, stop and their aliases",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/db/warmOnOpen.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "1816119529a4495571eee3028d36a90c6e561451",
+      "result": "pass",
+      "detail": "warmOnOpen.int 15/15, warmOnOpen 14/14, resume-migrate concurrency 6/6 on Postgres 16 with bun 1.4.2",
+      "source": "local container run; PR checks on this commit"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test: no giga check is possible for this",
+      "why": "The effect needs production traffic and a lull, which the lane cannot reproduce in a gate run. The gate's create path still drives the patched driver on every release; the order is pinned by warmOnOpen.int.test.ts and the route wiring by sandboxes.resume-migrate.int.test.ts."
+    },
+    {
+      "what": "prod after-number and pinned statement count",
+      "why": "Both need this on prod: read the count from db-warm.json after release, compare the cold share per 5 minutes in the next lull. If the pinned statements exceed cap 64, the cap is the remaining limit."
+    }
+  ],
+  "rollback": "Revert the PR: statements rank by the 2-hour count again. No schema or config change, and the snapshot stays readable because pin is optional."
+}

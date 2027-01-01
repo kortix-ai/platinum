@@ -1,0 +1,135 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "snapshot-warm-capture",
+  "pr": 4845,
+  "commit": "930c325af746688f68f5cb5cf8f23e0c0137f97a",
+  "claim": "With flags.snapshot_warm_capture a create from a user snapshot restores a memory image of its disk: Dev p50 1008 to 498 ms to running, same content, fresh boot.",
+  "metrics": [
+    {
+      "name": "create from a user snapshot to running, client side, cold vs warm interleaved (p90 1075 -> 522)",
+      "unit": "ms p50",
+      "before": 1008,
+      "after": 498,
+      "n_before": 12,
+      "n_after": 12,
+      "where": "dev",
+      "source": "ab.sh (scratch): 12 rounds of one create from a snapshot with its warm image, then one from a second snapshot of the same source with warm/ removed (the unchanged cold path); POST /v1/sandboxes/from-snapshot?wait_for_state=running to api-dev under the Dev burst lock; Dev bench org, tpl_01M91H9H372XFN7JC64Z01ARFS (1 vCPU / 512 MB) source on 51.159.110.159 running git:930c325af746 with PT_SNAPSHOT_WARM_CAPTURE=1 (Dev's CP predates the flag), 2026-12-22 23:00Z"
+    },
+    {
+      "name": "create from a user snapshot to its first exec's answer, client side, interleaved",
+      "unit": "ms p50",
+      "before": 1107,
+      "after": 598,
+      "n_before": 12,
+      "n_after": 12,
+      "where": "dev",
+      "source": "the same rounds: create_ms + the first exec (cat of the marker file)"
+    },
+    {
+      "name": "create from a user snapshot to running, main's agent vs this branch (p90 1061 -> 455)",
+      "unit": "ms p50",
+      "before": 970,
+      "after": 406,
+      "n_before": 12,
+      "n_after": 12,
+      "where": "dev",
+      "source": "wb.py restore, same source, host and method: before on main's agent git:c7d95a6c1e1a (22:15Z), after on this branch's git:c6379ab330f9 hand-installed with PT_SNAPSHOT_WARM_CAPTURE=1 (22:32Z)"
+    },
+    {
+      "name": "control plane [restore-timing] total of a create from a user snapshot (p90 996 -> 395)",
+      "unit": "ms p50",
+      "before": 904,
+      "after": 346,
+      "n_before": 12,
+      "n_after": 12,
+      "where": "dev",
+      "source": "journalctl on the Dev CP (151.115.144.133, via the operator Mac), grep '[restore-timing]' for the 12 + 12 sandbox ids of the main-vs-branch arms above (main git:c7d95a6c1e1a, branch git:c6379ab330f9), field total="
+    },
+    {
+      "name": "host-side warm restore (snapshot-warm restore TOTAL, p90 344)",
+      "unit": "ms p50",
+      "after": 307,
+      "n": 12,
+      "where": "dev",
+      "source": "journalctl -u platinum-host-agent on 51.159.110.159, the '[perf] ... snapshot-warm restore ... TOTAL=' lines of the git:c6379ab330f9 warm arm"
+    },
+    {
+      "name": "create issued right after its snapshot, the capture still booting its builder (not waited for)",
+      "unit": "ms p50",
+      "before": 970,
+      "after": 932,
+      "n_before": 12,
+      "n_after": 5,
+      "where": "dev",
+      "source": "immediate.sh (scratch): snapshot, then at once one from-snapshot create, 5 cycles, on git:c6379ab330f9; the host logged 'capture still booting its builder (not waited for)' for all 5. On git:44a1ffdcf36a's predecessor d8302d5e4 (a fixed 250 ms wait) the same creates took 1172-1317 ms, n=3"
+    },
+    {
+      "name": "warm capture, its logged steps before the image is visible (capture TOTAL 1753-2452 ms incl. the fsync after it)",
+      "unit": "ms p50",
+      "after": 1174,
+      "n": 7,
+      "where": "dev",
+      "source": "the 7 completed '[perf] snapshot-warm capture' lines of git:c6379ab330f9 on 51.159.110.159: boot 868-1081 + freeze+pause 71-180 + snap 67-91 + rootfs 7-9 + punch 43-86 ms, summed per capture (1112-1403); fsync 398-1024 and stop 206-248 ms come after the rename; memory image 100-107 MiB allocated for a 512 MiB guest"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/snapshot_warm_test.go",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test -race -count=3 -run 'Warm|SnapshotDelete|SandboxDeleteKeeps|SweepWarm|Quiesce' ./cmd/host-agent/ (20 new tests)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On gh/main the tests do not compile (no snapshot_warm.go). Five mutants, each caught: bindBaked true ('must never answer for the builder address'); builder booting the source's live rootfs ('not the snapshot's own disk'); boot wait ignoring a cancel ('waited 30.004s'); waiting on a booting capture ('still running after 120ms'); dead builder's jail kept."
+    },
+    {
+      "id": "apps/api/src/api/hosts.snapshot-warm-capture.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test ./src/api/hosts.snapshot-warm-capture.int.test.ts (bun 1.4.2, migrated Postgres 16); also every src/config.* test, configWriters.lint, registryProbe; bunx tsc --noEmit 0",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the hosts.ts heartbeat line removed: (fail) 'off by default, then exactly the stored value', Expected: false, Received: undefined."
+    },
+    {
+      "id": "verify/giga/checks_snapshot_warm.py::snapshot.warm_restore",
+      "kind": "giga",
+      "command": "cd verify/giga && giga.py run --check snapshot.warm_restore on a scratch Dev target (bench org, host 51.159.110.159 via the operator Mac), flag PUT stubbed since Dev's CP predates it: PASS 20261222T230139-af7fe7 on git:930c325af746 (capture 2121 ms, create 464 ms, host restore 328 ms); python3 -m unittest test_snapshot_warm: 11 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against main's agents (51.159.110.159 back on git:c7d95a6c1e1a, no host access): FAIL 'the restores booted separately (boot ids [51822448-..., a53936de-...])' (run 20261222T223653-62639c)."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "930c325af746688f68f5cb5cf8f23e0c0137f97a",
+      "result": "pass",
+      "detail": "Dev 51.159.110.159 on git:930c325af746: 24 interleaved creates (12 warm from one image, one boot id; 12 cold, 12 boot ids) read the marker from before their snapshot and not after, ran no source process, took a write; snapshot.warm_restore PASS. On git:c6379ab330f9: a restart mid-capture left nothing and the next capture worked; a delete mid-capture cancelled it in 478 ms.",
+      "source": "ab.sh, wb.py, immediate.sh, restart_mid.sh, delmid.sh (scratch) and the host journal through the operator Mac"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Prod and Staging latency with the flag on",
+      "why": "needs a release and the flag; this PR makes no Staging or Production write"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs snapshot.warm_restore on staging's head after merge"
+    },
+    {
+      "what": "warm restores with the restore_clone per-org options (fast net, CPU headroom, exec priority)",
+      "why": "sandbox.clone does not carry them; on Dev reconf= was ~105 ms of a ~310 ms warm restore; a follow-up"
+    },
+    {
+      "what": "guests above 4096 MiB and a host under memory pressure",
+      "why": "both are skipped by design (warmCaptureMaxRamMb, the MemAvailable guard); unit-tested, not exercised on Dev"
+    }
+  ],
+  "rollback": "flags.snapshot_warm_capture off (DELETE /internal/admin/config/flags.snapshot_warm_capture, the default): no capture starts and no create reads warm/; turn it off before reverting, since an agent keeps the last value. No migration.",
+  "links": [
+    "hosts/host-agent/cmd/host-agent/snapshot_warm.go",
+    "hosts/host-agent/cmd/host-agent/main.go",
+    "apps/api/src/config.ts",
+    "verify/giga/checks_snapshot_warm.py"
+  ]
+}

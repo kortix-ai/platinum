@@ -1,0 +1,655 @@
+{
+  "pr": "https://github.com/kortix-ai/platinum/pull/1924",
+  "testedPrHead": "9f3ece376da2d63288c513b7eadc99f477929473",
+  "actualMain": "8f337229a6ec5df9036fb83a05547ddb9d4dc366",
+  "releaseReceipt": "https://github.com/kortix-ai/platinum/pull/1924#issuecomment-6382129069",
+  "sourceBinding": {
+    "path": "apps/api",
+    "git_tree_oid": "83c141b9586b069c2b37fa7f8a765bfd5d237a7c"
+  },
+  "sourceDelta": [
+    "apps/api/src/purgeRestorable.int.test.ts",
+    "research_notes/autoeng-loop/BENCH.md",
+    "research_notes/autoeng-loop/improvement-evidence/2026-10-24-purge-eligibility-invalid/bundle-manifest.json",
+    "research_notes/autoeng-loop/improvement-evidence/2026-10-24-purge-eligibility-invalid/bundle.tar.gz",
+    "research_notes/autoeng-loop/improvement-evidence/2026-10-24-purge-eligibility-invalid/result.json",
+    "research_notes/autoeng-loop/improvement-evidence/2026-10-24-purge-native-integration.json",
+    "research_notes/autoeng-loop/improvement-evidence/2026-10-24-purge-native-runtime.tar.gz",
+    "tests/test.ts"
+  ],
+  "ci": {
+    "pr": {
+      "head": "9f3ece376da2d63288c513b7eadc99f477929473",
+      "successful": 26,
+      "failed": 0,
+      "statuses": {
+        "Platinum / api-coverage": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/aca641cbb2d9aa9af3a64519def89440",
+          "description": null
+        },
+        "Platinum / api-int": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/aca641cbb2d9aa9af3a64519def89440",
+          "description": null
+        },
+        "Platinum / api-typecheck": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/aca641cbb2d9aa9af3a64519def89440",
+          "description": null
+        },
+        "Platinum / api-unit": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/aca641cbb2d9aa9af3a64519def89440",
+          "description": null
+        },
+        "Platinum / cli": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/aca641cbb2d9aa9af3a64519def89440",
+          "description": null
+        },
+        "Platinum / edge": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/aca641cbb2d9aa9af3a64519def89440",
+          "description": null
+        },
+        "Platinum / edge-typecheck": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/aca641cbb2d9aa9af3a64519def89440",
+          "description": null
+        },
+        "Platinum / gitleaks": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/aca641cbb2d9aa9af3a64519def89440",
+          "description": null
+        },
+        "Platinum / go (hosts/host-agent)": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/aca641cbb2d9aa9af3a64519def89440",
+          "description": null
+        },
+        "Platinum / go (hosts/invm-agent)": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/aca641cbb2d9aa9af3a64519def89440",
+          "description": null
+        },
+        "Platinum / go (hosts/pt-ka)": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/aca641cbb2d9aa9af3a64519def89440",
+          "description": null
+        },
+        "Platinum / go-quality (hosts/host-agent)": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/aca641cbb2d9aa9af3a64519def89440",
+          "description": null
+        },
+        "Platinum / go-quality (hosts/invm-agent)": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/aca641cbb2d9aa9af3a64519def89440",
+          "description": null
+        },
+        "Platinum / go-quality (hosts/pt-ka)": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/aca641cbb2d9aa9af3a64519def89440",
+          "description": null
+        },
+        "Platinum / infra-sh": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/aca641cbb2d9aa9af3a64519def89440",
+          "description": null
+        },
+        "Platinum / mcp": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/aca641cbb2d9aa9af3a64519def89440",
+          "description": null
+        },
+        "Platinum / native-runtime": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/aca641cbb2d9aa9af3a64519def89440",
+          "description": null
+        },
+        "Platinum / nft-syntax": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/aca641cbb2d9aa9af3a64519def89440",
+          "description": null
+        },
+        "Platinum / route-coverage": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/aca641cbb2d9aa9af3a64519def89440",
+          "description": null
+        },
+        "Platinum / sdk": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/aca641cbb2d9aa9af3a64519def89440",
+          "description": null
+        },
+        "Platinum / sdk-py-typecheck": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/aca641cbb2d9aa9af3a64519def89440",
+          "description": null
+        },
+        "Platinum / test-guards": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/aca641cbb2d9aa9af3a64519def89440",
+          "description": null
+        },
+        "Platinum / web": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/aca641cbb2d9aa9af3a64519def89440",
+          "description": null
+        },
+        "Platinum / web-unit": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/aca641cbb2d9aa9af3a64519def89440",
+          "description": null
+        },
+        "Vercel": {
+          "state": "success",
+          "target_url": "https://vercel.com/kortixai/platinum/E2BvvvcXygqi1ohbV8AsRy87A6EG",
+          "description": null
+        },
+        "CheckRun / Vercel Preview Comments / 25": {
+          "state": "success",
+          "target_url": "https://vercel.com/github"
+        }
+      },
+      "runs": [
+        {
+          "id": "aca641cbb2d9aa9af3a64519def89440",
+          "sha": "9f3ece376da2d63288c513b7eadc99f477929473",
+          "status": "completed",
+          "conclusion": "success",
+          "workflows": [
+            ".github/workflows/quality.yml",
+            ".github/workflows/secret-scan.yml",
+            ".github/workflows/tests.yml"
+          ]
+        }
+      ]
+    },
+    "main": {
+      "head": "8f337229a6ec5df9036fb83a05547ddb9d4dc366",
+      "successful": 23,
+      "sourceConditionalInformationalSkips": 1,
+      "failed": 0,
+      "statuses": {
+        "CheckRun / api-typecheck / 120819504856": {
+          "state": "success",
+          "target_url": "https://github.com/kortix-ai/platinum/actions/runs/40076053483/job/120819504856"
+        },
+        "CheckRun / gitleaks / 120819504609": {
+          "state": "success",
+          "target_url": "https://github.com/kortix-ai/platinum/actions/runs/40076053438/job/120819504609"
+        },
+        "CheckRun / edge-typecheck / 120819505118": {
+          "state": "success",
+          "target_url": "https://github.com/kortix-ai/platinum/actions/runs/40076053483/job/120819505118"
+        },
+        "CheckRun / sdk-py-typecheck / 120819504895": {
+          "state": "success",
+          "target_url": "https://github.com/kortix-ai/platinum/actions/runs/40076053483/job/120819504895"
+        },
+        "CheckRun / web / 120819504927": {
+          "state": "success",
+          "target_url": "https://github.com/kortix-ai/platinum/actions/runs/40076053483/job/120819504927"
+        },
+        "CheckRun / api-coverage / 120819505720": {
+          "state": "skipped",
+          "target_url": "https://github.com/kortix-ai/platinum/actions/runs/40076053483/job/120819505720"
+        },
+        "CheckRun / route-coverage / 120819504817": {
+          "state": "success",
+          "target_url": "https://github.com/kortix-ai/platinum/actions/runs/40076053483/job/120819504817"
+        },
+        "CheckRun / go-quality (hosts/host-agent) / 120819504829": {
+          "state": "success",
+          "target_url": "https://github.com/kortix-ai/platinum/actions/runs/40076053483/job/120819504829"
+        },
+        "CheckRun / go-quality (hosts/invm-agent) / 120819505038": {
+          "state": "success",
+          "target_url": "https://github.com/kortix-ai/platinum/actions/runs/40076053483/job/120819505038"
+        },
+        "CheckRun / go-quality (hosts/pt-ka) / 120819504974": {
+          "state": "success",
+          "target_url": "https://github.com/kortix-ai/platinum/actions/runs/40076053483/job/120819504974"
+        },
+        "CheckRun / nft-syntax / 120819504900": {
+          "state": "success",
+          "target_url": "https://github.com/kortix-ai/platinum/actions/runs/40076053483/job/120819504900"
+        },
+        "Platinum / Deploy Control Plane @ main": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/ba91b0aa209df0162fb89a1749133974",
+          "description": "success in 536s on Platinum"
+        },
+        "Platinum / api-coverage @ main": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/ba91b0aa209df0162fb89a1749133974",
+          "description": "skipped: not run for this event (536s on Platinum)"
+        },
+        "Platinum / api-typecheck @ main": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/ba91b0aa209df0162fb89a1749133974",
+          "description": "success in 536s on Platinum"
+        },
+        "Platinum / edge-typecheck @ main": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/ba91b0aa209df0162fb89a1749133974",
+          "description": "success in 536s on Platinum"
+        },
+        "Platinum / gitleaks @ main": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/ba91b0aa209df0162fb89a1749133974",
+          "description": "success in 536s on Platinum"
+        },
+        "Platinum / go-quality (hosts/host-agent) @ main": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/ba91b0aa209df0162fb89a1749133974",
+          "description": "success in 536s on Platinum"
+        },
+        "Platinum / go-quality (hosts/invm-agent) @ main": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/ba91b0aa209df0162fb89a1749133974",
+          "description": "success in 536s on Platinum"
+        },
+        "Platinum / go-quality (hosts/pt-ka) @ main": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/ba91b0aa209df0162fb89a1749133974",
+          "description": "success in 536s on Platinum"
+        },
+        "Platinum / nft-syntax @ main": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/ba91b0aa209df0162fb89a1749133974",
+          "description": "success in 536s on Platinum"
+        },
+        "Platinum / route-coverage @ main": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/ba91b0aa209df0162fb89a1749133974",
+          "description": "success in 536s on Platinum"
+        },
+        "Platinum / sdk-py-typecheck @ main": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/ba91b0aa209df0162fb89a1749133974",
+          "description": "success in 536s on Platinum"
+        },
+        "Platinum / web @ main": {
+          "state": "success",
+          "target_url": "https://ci.163.172.177.145.sslip.io/logs/ba91b0aa209df0162fb89a1749133974",
+          "description": "success in 536s on Platinum"
+        },
+        "Vercel": {
+          "state": "success",
+          "target_url": "https://vercel.com/kortixai/platinum/3XuYRe8wAH4LcsLkQSFro47Cxejp",
+          "description": "Deployment has completed"
+        }
+      },
+      "requiredContexts": [
+        "Platinum / Deploy Control Plane @ main",
+        "Platinum / api-typecheck @ main",
+        "Platinum / edge-typecheck @ main",
+        "Platinum / gitleaks @ main",
+        "Platinum / go-quality (hosts/host-agent) @ main",
+        "Platinum / go-quality (hosts/invm-agent) @ main",
+        "Platinum / go-quality (hosts/pt-ka) @ main",
+        "Platinum / nft-syntax @ main",
+        "Platinum / route-coverage @ main",
+        "Platinum / sdk-py-typecheck @ main",
+        "Platinum / web @ main"
+      ],
+      "runs": [
+        {
+          "id": "ba91b0aa209df0162fb89a1749133974",
+          "sha": "8f337229a6ec5df9036fb83a05547ddb9d4dc366",
+          "status": "completed",
+          "conclusion": "success",
+          "workflows": [
+            ".github/workflows/deploy-cp.yml",
+            ".github/workflows/quality.yml",
+            ".github/workflows/secret-scan.yml"
+          ]
+        }
+      ],
+      "skipScope": {
+        "sha": "8f337229a6ec5df9036fb83a05547ddb9d4dc366",
+        "workflow": ".github/workflows/quality.yml",
+        "workflow_blob": "c1bfbaeb8defc63cd463736a48906f5fad409490",
+        "condition": "github.event_name != 'push' && (...)",
+        "informational": true,
+        "workflow_run": {
+          "id": 40076053483,
+          "head_sha": "8f337229a6ec5df9036fb83a05547ddb9d4dc366",
+          "event": "push",
+          "path": ".github/workflows/quality.yml",
+          "status": "completed",
+          "conclusion": "success"
+        },
+        "expected_checks": {
+          "CheckRun / api-coverage / 120819505720": {
+            "state": "skipped",
+            "name": "api-coverage",
+            "databaseId": 120819505720,
+            "details_url": "https://github.com/kortix-ai/platinum/actions/runs/40076053483/job/120819505720"
+          }
+        },
+        "proof": "Immutable quality.yml83-97 disables this informational coverage report on push; blocking tests and required contexts must still all succeed. No job rerun or status rewriting."
+      }
+    },
+    "observerCorrections": {
+      "failedCiReruns": 0,
+      "prDeadline": "Incorrect schema-changing prior expected4 migration checks absent from actual8-file delta; immutable filters and complete canonical plan prove they are unplanned. Source-scoped observer recorded26/26 without rerun.",
+      "prMigrationScope": {
+        "sha": "9f3ece376da2d63288c513b7eadc99f477929473",
+        "workflow": ".github/workflows/db-migrations.yml",
+        "workflow_blob": "d2b78194290f39b3add47ccca46e11e61d46498a",
+        "paths": [
+          "apps/api/drizzle/**",
+          "apps/api/migrations/**",
+          "apps/api/src/db/**",
+          "apps/api/drizzle.config.ts",
+          "apps/api/src/auth/schema.ts",
+          "infra/deploy-bundle.sh",
+          ".github/workflows/db-migrations.yml"
+        ],
+        "changed_files": [
+          "apps/api/src/purgeRestorable.int.test.ts",
+          "research_notes/autoeng-loop/BENCH.md",
+          "research_notes/autoeng-loop/improvement-evidence/2026-10-24-purge-eligibility-invalid/bundle-manifest.json",
+          "research_notes/autoeng-loop/improvement-evidence/2026-10-24-purge-eligibility-invalid/bundle.tar.gz",
+          "research_notes/autoeng-loop/improvement-evidence/2026-10-24-purge-eligibility-invalid/result.json",
+          "research_notes/autoeng-loop/improvement-evidence/2026-10-24-purge-native-integration.json",
+          "research_notes/autoeng-loop/improvement-evidence/2026-10-24-purge-native-runtime.tar.gz",
+          "tests/test.ts"
+        ],
+        "matched_delta": [],
+        "required": false,
+        "plannedCanonicalWorkflows": [
+          ".github/workflows/quality.yml",
+          ".github/workflows/secret-scan.yml",
+          ".github/workflows/tests.yml"
+        ],
+        "canonicalRuns": [
+          {
+            "id": "aca641cbb2d9aa9af3a64519def89440",
+            "sha": "9f3ece376da2d63288c513b7eadc99f477929473",
+            "status": "completed",
+            "conclusion": "success"
+          }
+        ],
+        "observerDeadline": "Old1918 schema-changing prior wrongly required lint/immutability/shadow-db/drift although actual8-file netdelta has no migration-path matches; no CI test failed or was rerun",
+        "publishedChecks": {
+          "total": 26,
+          "allSuccess": true
+        }
+      },
+      "mainDeadline": "All required checks already succeeded. One informational coverage CheckRun is disabled onpush by immutable quality.yml; source-bound skip receipt records SKIPPED, not passed. No test skip or CI status changed."
+    }
+  },
+  "development": {
+    "requiredSourceDeployments": [
+      "control-plane"
+    ],
+    "sourceWorkflowScopes": {
+      "control-plane": {
+        "workflow": ".github/workflows/deploy-cp.yml",
+        "workflow_blob": "0a2712a5606e4cffa1eda1a2aeed07c272044d6e",
+        "paths": [
+          "apps/api/**",
+          "packages/**",
+          "infra/deploy-bundle.sh",
+          "infra/cp-swap.sh",
+          "infra/caddy/**",
+          "infra/env.sh",
+          "infra/scripts/select-cp-targets.py",
+          "infra/systemd/platinum-control-plane@.service",
+          ".github/workflows/deploy-cp.yml"
+        ],
+        "matched_delta": [
+          "apps/api/src/purgeRestorable.int.test.ts"
+        ],
+        "required": true
+      },
+      "hosts": {
+        "workflow": ".github/workflows/deploy-hosts.yml",
+        "workflow_blob": "b6025b4a0d6a887cecc8bcab41f6576c5a4232a5",
+        "paths": [
+          "hosts/**",
+          "apps/edge/**",
+          "infra/build-host-binaries.sh",
+          "infra/deploy-hosts.sh",
+          "infra/env.sh",
+          "infra/scripts/apply-host-cas-env.sh",
+          "infra/scripts/render-edge-env.sh",
+          "infra/scripts/verify-control-plane-manifest.sh",
+          "infra/scripts/verify-host-agent-readback.sh",
+          "infra/scripts/select-cp-targets.py",
+          "infra/scripts/read-cp-runtime.sh",
+          "infra/scripts/cp-runtime-read.py",
+          "infra/scripts/resolve-host-cp.sh",
+          "infra/test/regional-deployment.test.sh",
+          "infra/test/verify-host-agent-readback.test.sh",
+          "infra/scripts/cleanup-legacy-volume-units.sh",
+          "infra/test/cleanup-legacy-volume-units.test.sh",
+          "infra/test/deploy-hosts-cas-env.test.sh",
+          "infra/restart-edge-proxy.sh",
+          "infra/scripts/host-install.sh",
+          "infra/pt-migrate-rsync-guard.sh",
+          "infra/scripts/apply-migrate-rsync-guard.sh",
+          "infra/test/pt-migrate-rsync-guard.test.sh",
+          "infra/scripts/verify-fleet-list.sh",
+          "infra/test/verify-fleet-list.test.sh",
+          "infra/scripts/ensure-host-netfilter.sh",
+          "infra/test/ensure-host-netfilter.test.sh",
+          "infra/scripts/ensure-direct-tcp-firewall.sh",
+          "infra/test/ensure-direct-tcp-firewall.test.sh",
+          "infra/test/deploy-hosts-secret-carrier.test.sh",
+          "infra/scripts/promote-host-secret-carrier.sh",
+          "infra/test/promote-host-secret-carrier.test.sh",
+          "infra/scripts/template-from-docker.sh",
+          "infra/scripts/build-guest-rootfs.sh",
+          "infra/systemd/platinum-host-agent.service",
+          "infra/systemd/platinum-edge-proxy.service",
+          ".github/workflows/deploy-hosts.yml"
+        ],
+        "matched_delta": [],
+        "required": false
+      }
+    },
+    "filteredCanonicalRollout": {
+      "expected_version": "git:8f337229a6ec",
+      "counts": {
+        "host_readbacks": 0,
+        "host_health_gates": 0,
+        "exact_cp_serving_markers": 2,
+        "exact_host_version_markers": 0,
+        "authenticated_smoke_200": 1,
+        "public_health_tls": 1,
+        "public_manifest": 1,
+        "public_auth_gate": 1,
+        "exact_cp_protocol_fences": 0
+      },
+      "raw_logs_not_exported": true
+    },
+    "freshPublicTLS": {
+      "health": {
+        "status": 200,
+        "status_ok": true
+      },
+      "manifest": {
+        "status": 200,
+        "sourceVersion": "git:8f337229a6ec"
+      },
+      "unauthenticatedSandboxList": {
+        "status": 401
+      }
+    },
+    "authenticatedSmoke": "Canonical environment-scoped list200; token never exported",
+    "web": "Unchanged; no new web readiness or live visual claim",
+    "hosts": "Not source-required or deployed",
+    "routing": "Unchanged; fresh API TLS verified, no DNS change"
+  },
+  "correctness": {
+    "finalSourceRetention": {
+      "passed": 12,
+      "failed": 0,
+      "skipped": 0
+    },
+    "actualExportNativeSmoke": "Passed on final main154 source:1purged/1held, exactnative restoreclock/bigint/child/held/sentinel/audit; allownedfixturesremoved",
+    "sourceArtifact": "research_notes/autoeng-loop/improvement-evidence/2026-10-24-purge-native-integration.json",
+    "candidate67Scope": "Historical candidate-source67pass, not added tofinal12 asunique tests"
+  },
+  "measurement": {
+    "v4": "INVALID_EVALUATOR;4800mutations never rescored",
+    "v5": "INVALID_COHORT;4200mutations, firstA2sample4 dispatch121.475928ms>100ms;5/20A2samples only",
+    "candidateIndex": "Reverted beforepublication; no schema/SQL/migration changes",
+    "acceptedMetrics": [],
+    "bundleManifest": "research_notes/autoeng-loop/improvement-evidence/2026-10-24-purge-eligibility-invalid/bundle-manifest.json",
+    "parentDecoderSmoke": {
+      "runtime": {
+        "bun": "1.3.14",
+        "scope": "Standalone byte reconstruction only; not product/native HTTP qualification"
+      },
+      "exit": 0,
+      "publishedArchiveSha256": "0bb0158c42ab374ed608916588854f0bff3a0d9c0a6bfa9a283ff6669b9393c1",
+      "results": {
+        "encoding": "pt-native-json-cas-v2-four-class",
+        "nativeValuesVerified": 42012,
+        "results": [
+          {
+            "cohort": "v4",
+            "label": "A1",
+            "rawSha256": "60fb42726dcb89648e57ecf5bb0d46cc27d17222940b99e290c2318eaf19db4f",
+            "rawBytes": 23243028,
+            "exactOriginalBytes": true,
+            "samples": 20,
+            "writes": 800
+          },
+          {
+            "cohort": "v4",
+            "label": "A2",
+            "rawSha256": "a198779baaa8b202ad18347064a1d5ddd00d0d57f783077a295c03d4b29c4184",
+            "rawBytes": 23243588,
+            "exactOriginalBytes": true,
+            "samples": 20,
+            "writes": 800
+          },
+          {
+            "cohort": "v4",
+            "label": "AA1",
+            "rawSha256": "7f709cc3c9dabbebbc80dee45b3ab75d7b133b1a1b769cce1ef4b821ae9a3522",
+            "rawBytes": 23244188,
+            "exactOriginalBytes": true,
+            "samples": 20,
+            "writes": 800
+          },
+          {
+            "cohort": "v4",
+            "label": "AA2",
+            "rawSha256": "914a99eb13a45e9f34439d8ebd268eb65217b0841c3aead30d7d721513bb062b",
+            "rawBytes": 23244821,
+            "exactOriginalBytes": true,
+            "samples": 20,
+            "writes": 800
+          },
+          {
+            "cohort": "v4",
+            "label": "B1",
+            "rawSha256": "20cf088ac0f33f9b9843bb371b6ca8e47e444d02dce838d72abcbeaa99f2609b",
+            "rawBytes": 23216263,
+            "exactOriginalBytes": true,
+            "samples": 20,
+            "writes": 800
+          },
+          {
+            "cohort": "v4",
+            "label": "B2",
+            "rawSha256": "bbf4d6d0170b411e6421e1524ef9eccaa0d7b997b62747f2ddfe0082790a9485",
+            "rawBytes": 23218019,
+            "exactOriginalBytes": true,
+            "samples": 20,
+            "writes": 800
+          },
+          {
+            "cohort": "v5",
+            "label": "A1",
+            "rawSha256": "70374ed6314944c6eccbb7814badbe8681f3ae9ad26dfec789756f41d9c03f0c",
+            "rawBytes": 23243880,
+            "exactOriginalBytes": true,
+            "samples": 20,
+            "writes": 800
+          },
+          {
+            "cohort": "v5",
+            "label": "A2",
+            "rawSha256": "25fabb0d74f404e6282a49173b4a18c684fd424f9341a0f2707c895e4cec715f",
+            "rawBytes": 5808642,
+            "exactOriginalBytes": true,
+            "samples": 5,
+            "writes": 200
+          },
+          {
+            "cohort": "v5",
+            "label": "AA1",
+            "rawSha256": "13a17d4909d5c45344aee29624aac68a642136f410c574db9d579f13db0ec56f",
+            "rawBytes": 23243699,
+            "exactOriginalBytes": true,
+            "samples": 20,
+            "writes": 800
+          },
+          {
+            "cohort": "v5",
+            "label": "AA2",
+            "rawSha256": "18f0779cf1e05accc3d947daf615f0cb67ebd946e35888780da225d5ad0e85d0",
+            "rawBytes": 23245396,
+            "exactOriginalBytes": true,
+            "samples": 20,
+            "writes": 800
+          },
+          {
+            "cohort": "v5",
+            "label": "B1",
+            "rawSha256": "f057736e07f46915ae3d64b309dee339cdd65f7212bab7860b50498e8f1b3367",
+            "rawBytes": 23218576,
+            "exactOriginalBytes": true,
+            "samples": 20,
+            "writes": 800
+          },
+          {
+            "cohort": "v5",
+            "label": "B2",
+            "rawSha256": "7afced2d8e0df293843f4565bc84d528f3da99dd554ab6f1eb4e4767e5fe830e",
+            "rawBytes": 23219881,
+            "exactOriginalBytes": true,
+            "samples": 20,
+            "writes": 800
+          }
+        ],
+        "receiptsVerified": 215,
+        "allReceiptFieldsAndNativeValuesExact": true,
+        "sourceHashesVerified": true,
+        "totalSamples": 225,
+        "totalWrites": 9000,
+        "v4RemainsInvalidEvaluator": true,
+        "v5RemainsInvalidDeliveryIncomplete": true
+      }
+    },
+    "decoderTemporaryDirectoryRemoved": true
+  },
+  "frozenHistoricalEvidence": {
+    "files": 89,
+    "sha256": "1e6070c76e2b64de9dddd853342c6439f787ff6fc8ad01a8e43d87aaf1863966"
+  },
+  "qualification": {
+    "performanceWin": false,
+    "statisticalWin": false,
+    "globalScore": null,
+    "productionPromoted": false,
+    "productionEffectMeasured": false,
+    "liveAgedTombstoneQA": "BLOCKED dedicatedQAcredentials/agedfixture unavailable; no personal orProductionfallback",
+    "DarwinNativeBun142": "BLOCKED unresolved framing; pinnedLinux1.4.2proof doesnoteraseit"
+  },
+  "workspaceCleanup": {
+    "unusedWorktreesRemoved": 35,
+    "remainingFoldersPreserved": 6,
+    "reason": "Activeintegration/localedits/ignoredprivatekeysprofiles/queue/runstate; no force or deletionofuserstate"
+  }
+}

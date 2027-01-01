@@ -1,0 +1,125 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "volumes-follow-placement",
+  "pr": 4527,
+  "commit": "cb4fbd78541d80674dca7db5e7ce4b0932383058",
+  "claim": "With flags.volumes_follow_placement on, a us-east org's region-less volumes are made in us-east and used by id through api.platinum.dev; that placement scored 78.0, not 0, on the volumes bench.",
+  "metrics": [
+    {
+      "name": "Volumes bench score, us-east placement (before: through api.platinum.dev; after: volume and sandbox in us-east)",
+      "unit": "score (0-100)",
+      "before": 0,
+      "after": 78.0,
+      "n": 1,
+      "where_before": "prod",
+      "where_after": "prod",
+      "window": "before 2026-12-13T23:28:17Z, after 2026-12-12T06:25:08Z",
+      "source": "Operator bench workspace, US runner, volumes.bench.ts --provider platinum. Before: bin/honest_us_suite_1213.sh against https://api.platinum.dev, runs/honest-us-1213.log 'volumes-hon-us 0 success 0' (region-less volumes landed in eu-west, sandboxes in us-east: 404 volume_not_found). After: the placement this change makes, measured by bin/vol_blk_us_1212.sh with the API set to https://us-east.api.platinum.dev, runs/vol-blk-us-1212.log 'volumes-us-blk 78.0 success 1'"
+    },
+    {
+      "name": "Calls by vol_ id through the whole eu-west server that reach the us-east owner (read, 70 KB write, scoped key)",
+      "unit": "calls",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=<throwaway postgres:16, both migration lanes> bun test ./src/volumes.placement.server.int.test.ts (bun 1.4.2); before with gh/main's src/server.ts swapped back in: each answered 409 volume_in_other_region here"
+    },
+    {
+      "name": "Router unit tests passing: calls by vol_ id forwarded to the directory's region, or kept here",
+      "unit": "tests",
+      "before": 0,
+      "after": 13,
+      "n": 13,
+      "where": "local",
+      "source": "cd apps/api && bun test ./src/crossRegionProxy.volumes.test.ts (bun 1.4.2), before with gh/main's src/crossRegionProxy.ts swapped back in"
+    },
+    {
+      "name": "Volume routes on real Postgres passing: region-less create, PUT, s3-credentials, name checks, in-process call",
+      "unit": "tests",
+      "before": 2,
+      "after": 6,
+      "n": 6,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=<throwaway postgres:16> bun test ./src/api/volumes.placement.int.test.ts (bun 1.4.2), before with gh/main's src/api/volumes.ts and src/agents/provisioner.ts swapped back in"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/volumes.placement.server.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=<migrated postgres:16> bun test ./src/volumes.placement.server.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With gh/main's server.ts (router not mounted): 1 pass, 2 fail; GET of a us-east volume by id answered 409 here instead of 200 from us-east. With keepLength off, the 70 KB write reached us-east with no Content-Length (chunked)."
+    },
+    {
+      "id": "apps/api/src/api/volumes.placement.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=<migrated postgres:16> bun test ./src/api/volumes.placement.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With gh/main's api/volumes.ts and provisioner.ts: 2 pass, 4 fail (create, PUT, s3-credentials made or refused here; a name in us-east not refused). With gh/main's provisioner.ts alone, the in-process create was sent to us-east."
+    },
+    {
+      "id": "apps/api/src/crossRegionProxy.volumes.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=<migrated postgres:16> bun test ./src/crossRegionProxy.volumes.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/crossRegionProxy.volumes.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/crossRegionProxy.volumes.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With gh/main's crossRegionProxy.ts (no volume router): 0 pass, 13 fail; a file PUT to a volume the directory places in us-east got 404 here instead of 200 from us-east."
+    },
+    {
+      "id": "apps/api/src/vol/defaultRegion.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/vol/defaultRegion.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With gh/main's agents/provisioner.ts: 11 pass, 1 fail (volumeCall does not mark itself in process)."
+    },
+    {
+      "id": "verify/giga/checks_volume_placement.py::volume.placement.region_less_follows_sandboxes",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_volume_placement (the check against a fake two-region API; the live run needs a two-region API with the flag on)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against the fake API answering as gh/main does, the check fails: the volume 'landed in eu-west', and the files PUT by id through the default host got 409 volume_in_other_region."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "cb4fbd78541d80674dca7db5e7ce4b0932383058",
+      "result": "pass",
+      "source": "cd apps/api && bun x tsc --noEmit -p . ; scripts/test-files.sh over the unit files that mock a module this change touches ; the 3 new int files and volumeScope.full, volumes.createType on postgres:16 ; verify/giga per-module unittest runner",
+      "detail": "tsc exit 0; 69 of 71 unit files ok (browsers/guest/files.e2e fails on this box with and without the change); 2 new unit files 25 pass; int files 13 pass; giga unit 164 modules, 0 failed."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test on the lane and on Dev",
+      "why": "Both are single-region, so the giga check skips there by design. It runs where an API lists a second region served by another host and the flag is on for the eval org; that is Prod only, and the flag is off by default."
+    },
+    {
+      "what": "The volumes bench through api.platinum.dev with this change and the flag on",
+      "why": "Not deployed, and enabling the flag for an org in Prod is an operator action outside this PR. The after number is the same placement measured by pointing the API at us-east."
+    },
+    {
+      "what": "The pre-prod gate on this head",
+      "why": "Development agents do not dispatch it; the gate runs the release's verify/giga, including this check (which skips on the single-region lane), after merge."
+    }
+  ],
+  "rollback": "Leave flags.volumes_follow_placement off (the default) or set limits.org_overrides[org].volumesFollowPlacement false: new volumes are made locally again. Or revert the PR; no migration. Volumes already made in us-east stay there and answer 409 volume_in_other_region through the home API, as today.",
+  "links": [
+    "apps/api/src/vol/defaultRegion.ts",
+    "apps/api/src/crossRegionProxy.ts",
+    "verify/giga/checks_volume_placement.py"
+  ]
+}

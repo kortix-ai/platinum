@@ -1,0 +1,87 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "giga-keyed-create",
+  "pr": 3023,
+  "commit": "b00588bcc1f770577c9b409e5b44af943e7d3be3",
+  "claim": "The pre-prod gate now sends keyed creates, and [create-timing] says when one took the reserved wave, so #3021's branch can be seen running on the lane before prod.",
+  "metrics": [
+    {
+      "name": "gate checks that send an Idempotency-Key",
+      "unit": "checks",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "git grep -i idempotency-key verify/giga"
+    },
+    {
+      "name": "lane: new checks passing at df19d6389, before #3021",
+      "unit": "checks",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "lane",
+      "window": "2026-11-07T07:51Z",
+      "source": "giga.py run --target lane, run 20261107T075106-8a05b4"
+    },
+    {
+      "name": "local: [create-timing] lines naming the keyed wave, reserved flag on",
+      "unit": "lines",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "sandboxes.idempotency-race.int.test.ts on Postgres 16; before = the charge removed"
+    }
+  ],
+  "tests": [
+    {
+      "id": "sandboxes.idempotency-race.int.test.ts::[create-timing] says which keyed creates took the reserved wave",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/sandboxes.idempotency-race.int.test.ts (bun 1.4.2, Postgres 16, migrated as in CI)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Expected to contain: keyed_wave="
+    },
+    {
+      "id": "verify/giga/checks_keyed_create.py::lifecycle.keyed_create_replay",
+      "kind": "giga",
+      "command": "giga.py run --target lane --check lifecycle.keyed_create_replay --cost light,heavy --parallel 1",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "contract checks: they pass before #3021 too, so they guard the behaviour, and keyed_wave shows the path"
+    },
+    {
+      "id": "verify/giga/checks_keyed_create.py::lifecycle.keyed_create_race",
+      "kind": "giga",
+      "command": "giga.py run --target lane --check lifecycle.keyed_create_race --cost light,heavy --parallel 1",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "contract checks: they pass before #3021 too, so they guard the behaviour, and keyed_wave shows the path"
+    },
+    {
+      "id": "verify/giga/checks_keyed_create.py::volume.deep.keyed_create_mounted",
+      "kind": "giga",
+      "command": "giga.py run --target lane --check volume.deep.keyed_create_mounted --cost light,heavy --parallel 1",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "contract checks: they pass before #3021 too, so they guard the behaviour, and keyed_wave shows the path"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "b00588bcc1f770577c9b409e5b44af943e7d3be3",
+      "result": "pass",
+      "detail": "3 of 3 keyed checks on the lane at df19d6389, flags on as on prod",
+      "source": "lane run 20261107T075106-8a05b4, /var/lib/giga/keyed-try.jsonl on the bench CP"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a keyed create reaching the branch on real hosts",
+      "why": "It needs a candidate with #3021 and this PR on the lane. The next gate reads keyed_wave= in [create-timing] for each keyed_sandbox."
+    }
+  ],
+  "rollback": "Revert the PR: the gate stops sending keyed creates and the field leaves the log line. No schema or config change."
+}

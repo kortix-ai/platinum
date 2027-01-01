@@ -365,12 +365,12 @@ dbTest('1. the heartbeat phantom reaper settles the interval it ends', async () 
   //
   // Since 2026-09-16 absence must be SUSTAINED: one heartbeat without the id
   // no longer reaps (four live VMs on prod node-5 were killed by exactly that).
-  // The reaper tracks when each id was last listed and when the host first
-  // reported to this process; a never-listed id is a phantom once the host has
-  // been reporting for PHANTOM_ABSENCE_MS. Prime that clock 61 s in the past so
-  // this test keeps exercising the reap itself, not the grace window.
+  // The reaper tracks when each id was last listed, and for a never-listed id
+  // when a heartbeat first left it out; either way it is a phantom after
+  // PHANTOM_ABSENCE_MS. Prime that clock 61 s in the past so this test keeps
+  // exercising the reap itself, not the grace window.
   _resetPhantomTrackingForTests();
-  phantomsAfterSustainedAbsence([], H, [], Date.now() - 61_000);
+  phantomsAfterSustainedAbsence([S], H, [], Date.now() - 61_000);
   const heartbeat = () => app.request(`/h/${H}/heartbeat`, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-test-host-id': H },

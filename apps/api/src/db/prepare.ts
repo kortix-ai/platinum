@@ -52,7 +52,10 @@ export function withPreparedStatements<T extends object>(client: T, prepare: boo
         return (text: string, params?: unknown[], opts?: Record<string, unknown>) =>
           target.unsafe(text, params, { prepare, ...(opts ?? {}) });
       }
-      if (prop === 'begin' || prop === 'savepoint') {
+      if (prop === 'commitWithTail') {
+        return (build: (tail: any) => any) => target.commitWithTail((tail: any) => build(new Proxy(tail, handler)));
+      }
+      if (prop === 'begin' || prop === 'savepoint' || prop === 'savepointPipelined') {
         return (...args: any[]) => {
           const last = args.length - 1;
           if (typeof args[last] === 'function') {

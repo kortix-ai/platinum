@@ -22,6 +22,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 	"unicode"
@@ -212,6 +213,9 @@ func run() error {
 				progress.EntriesEvicted, progress.Elapsed.Round(time.Millisecond), progress.Complete, progress.Error)
 		},
 	}, func(_ context.Context, sha string, encoded []byte) error {
+		if handled, err := regionalcache.VerifyVolFrame(sha, encoded, cas.VerifyEncodedChunk); handled {
+			return err
+		}
 		return cas.VerifyEncodedChunk(sha, encoded)
 	})
 	if err != nil {
@@ -275,11 +279,21 @@ func run() error {
 			defer background.Done()
 			control.run(ctx, cacheServer, store)
 		}()
+		background.Add(1)
+		go func() {
+			defer background.Done()
+			control.runLiveset(ctx, store)
+		}()
 	}
 	background.Add(1)
 	go func() {
 		defer background.Done()
 		runStoreReconciler(ctx, store)
+	}()
+	background.Add(1)
+	go func() {
+		defer background.Done()
+		runDiskProbe(ctx, store)
 	}()
 	switcher.set(cacheServer.Handler())
 	httpServer := &http.Server{
@@ -356,6 +370,30 @@ func run() error {
 		}
 	}
 	return runErr
+}
+
+// diskProbeEvery paces the probe of an unhealthy disk: three good probes
+// (regionalcache's hysteresis) bring it back in about 30 s.
+const diskProbeEvery = 10 * time.Second
+
+// runDiskProbe lets an unhealthy disk recover without traffic: a node
+// depooled for it gets no PUTs, the only other way back (Store.ProbeDisk).
+func runDiskProbe(ctx context.Context, store *regionalcache.Store) {
+	ticker := time.NewTicker(diskProbeEvery)
+	defer ticker.Stop()
+	healthy := true
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			now := store.ProbeDisk() // a no-op on a healthy disk
+			if now && !healthy {
+				log.Printf("cache-agent disk healthy again after probes")
+			}
+			healthy = now
+		}
+	}
 }
 
 func runStoreReconciler(ctx context.Context, store *regionalcache.Store) {
@@ -579,7 +617,29 @@ type controlPlaneConfig struct {
 	startup                   *startupStatus
 	now                       func() time.Time
 	interval, failClosedAfter time.Duration
+	// lastInsight is when the content profile last reached the control
+	// plane. It rides one beat in insightEvery, not all of them.
+	lastInsight time.Time
+	// gc is the runtime's GC cost and heap headroom (runtimestats.go). Nil in
+	// tests that build a config by hand; the beat then omits those fields.
+	gc *gcPressure
+	// peers is the region's ring with a grant bound to this node, from the
+	// heartbeat; self is this node's endpoint as the ring names it.
+	peers *regionalcache.Manager
+	self  atomic.Pointer[string]
+	// What the last completed replication pass ran against (liveset loop
+	// goroutine only).
+	lastReplKey string
+	lastReplAt  time.Time
 }
+
+// The content profile is a sample, not a scan, but it is still ~100 KB of
+// JSON: once every few minutes is enough for an hours-scale picture.
+const (
+	insightEvery      = 5 * time.Minute
+	insightSampleSize = 4096
+	insightShipSize   = 512
+)
 
 var cacheNodeIDPattern = regexp.MustCompile(`^cache_[A-Za-z0-9_-]{8,80}$`)
 
@@ -623,6 +683,7 @@ func controlPlaneConfigFromEnv() (*controlPlaneConfig, error) {
 		storage:           storageGuardFromEnv(),
 		filesystemTotal:   filesystemTotalBytes,
 		interval:          5 * time.Second, failClosedAfter: 30 * time.Second,
+		peers: regionalcache.NewManager(nil), gc: newGCPressure(),
 	}, nil
 }
 
@@ -786,6 +847,11 @@ func (c *controlPlaneConfig) heartbeat(ctx context.Context, server *regionalcach
 		// and node reality is observable instead of silent.
 		"capacity_bytes": st.CapacityBytes,
 	}
+	if c.gc != nil {
+		for k, v := range c.gc.fields() {
+			heartbeat[k] = v
+		}
+	}
 	// The SIZE of the filesystem holding the cache, alongside its free space.
 	// On a node that owns its whole filesystem the control plane bounds a
 	// capacity raise by this instead of by 70% of what is free — the cache's
@@ -834,6 +900,15 @@ func (c *controlPlaneConfig) heartbeat(ctx context.Context, server *regionalcach
 		}
 		heartbeat["last_disk_error"] = string(runes)
 	}
+	sendInsight := c.lastInsight.IsZero() || c.now().Sub(c.lastInsight) >= insightEvery
+	if sendInsight {
+		ins := store.Insight(insightSampleSize, insightShipSize)
+		heartbeat["insight"] = map[string]any{
+			"profile":      ins,
+			"bytes_stored": sm.BytesStored, "bytes_served": sm.BytesServed,
+			"puts": sm.Puts, "gets": sm.Gets,
+		}
+	}
 	body, err := json.Marshal(heartbeat)
 	if err != nil {
 		return false, err
@@ -864,6 +939,8 @@ func (c *controlPlaneConfig) heartbeat(ctx context.Context, server *regionalcach
 		ServeData     *bool           `json:"serve_data"`
 		GrantKeyring  json.RawMessage `json:"grant_keyring"`
 		CapacityBytes *int64          `json:"capacity_bytes"`
+		Peers         *peerConfig     `json:"peers"`
+		SelfEndpoint  string          `json:"self_endpoint"`
 	}
 	if err := json.Unmarshal(raw, &decoded); err != nil || decoded.ServeData == nil || len(decoded.GrantKeyring) == 0 {
 		return false, fmt.Errorf("%w: response omitted serve_data or grant_keyring", errAuthenticatedHeartbeatInvalid)
@@ -871,12 +948,18 @@ func (c *controlPlaneConfig) heartbeat(ctx context.Context, server *regionalcach
 	if err := c.adoptGrantKeyring(decoded.GrantKeyring, server); err != nil {
 		return false, fmt.Errorf("%w: %v", errAuthenticatedHeartbeatInvalid, err)
 	}
+	if sendInsight {
+		c.lastInsight = c.now()
+	}
 	// Capacity is a budget, not a security control: a control plane that
 	// pushes something unusable must not be able to turn this node dark, so a
 	// refused adoption is logged and the heartbeat still stands.
 	if decoded.CapacityBytes != nil {
 		c.adoptCapacityBytes(*decoded.CapacityBytes, store)
 	}
+	// The ring only drives background replication; a malformed or absent
+	// one stops that and nothing else.
+	c.adoptPeers(decoded.Peers, decoded.SelfEndpoint)
 	if guardErr != "" {
 		return false, nil
 	}
@@ -1179,13 +1262,6 @@ func persistGrantKeyring(path string, contents []byte) error {
 		return fmt.Errorf("sync grant keyring directory: %w", err)
 	}
 	return nil
-}
-
-func readOptionalTokenFile(path string) (string, error) {
-	if path == "" {
-		return "", nil
-	}
-	return readTokenFile(path)
 }
 
 func readGrantKeyringFile(path string) (string, error) {

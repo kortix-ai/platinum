@@ -30,10 +30,13 @@ package cas
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"log"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -94,6 +97,9 @@ func newRefreshRig(t *testing.T) *refreshRig {
 func (r *refreshRig) age(d time.Duration) {
 	r.t.Helper()
 	r.store.setMTime(r.chunkKey, time.Now().Add(-d))
+	// The object only got older because time passed, and it passed for this
+	// host's record of having written it too.
+	elapseKnownChunks(r.t, d)
 }
 
 // dedupUpload runs the second upload — the one that HEAD-hits — and returns the
@@ -115,18 +121,33 @@ func (r *refreshRig) dedupUpload(id string) int {
 // captureLog collects the package's log output for the duration of a test. The
 // counters this fix adds live in exactly one place — the summary line — so a
 // test that does not read it cannot tell whether they escape the process.
-func captureLog(t *testing.T) *bytes.Buffer {
+// syncLog is the captured log. log.Logger serialises its own writes, but not
+// against the test reading what it captured: a goroutine an earlier test left
+// running still logs into the global logger (materialize.go
+// restoreFromQuarantine's async repair), and -race failed
+// TestPutWithRetry_CancelledAttemptIsNotAFailure on bytes.Buffer.String vs
+// bytes.Buffer.Write (Dev host roll 42081248154, 2026-11-05).
+type syncLog struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncLog) Write(p []byte) (int, error) { s.mu.Lock(); defer s.mu.Unlock(); return s.b.Write(p) }
+func (s *syncLog) String() string              { s.mu.Lock(); defer s.mu.Unlock(); return s.b.String() }
+func (s *syncLog) Reset()                      { s.mu.Lock(); defer s.mu.Unlock(); s.b.Reset() }
+
+func captureLog(t *testing.T) *syncLog {
 	t.Helper()
-	var buf bytes.Buffer
+	buf := &syncLog{}
 	prevOut := log.Writer()
 	prevFlags := log.Flags()
-	log.SetOutput(&buf)
+	log.SetOutput(buf)
 	log.SetFlags(0)
 	t.Cleanup(func() {
 		log.SetOutput(prevOut)
 		log.SetFlags(prevFlags)
 	})
-	return &buf
+	return buf
 }
 
 // A chunk old enough to be classifiable is touched, and touched CHEAPLY.
@@ -254,5 +275,47 @@ func TestARefreshErrorNeitherFailsTheUploadNorResendsTheChunk(t *testing.T) {
 	if out := logs.String(); !strings.Contains(out, "refresh_errs=1") {
 		t.Fatalf("a failed refresh was not counted — the number of references left invisible to the GC is "+
 			"exactly what tells us whether this fix is working:\n%s", out)
+	}
+}
+
+// PROD 2026-10-14. A chunk's metadata survived and its bytes did not: HEAD fine,
+// every GET 0 bytes, and the self-copy refresh failed. Two builds holding the
+// chunk's correct bytes deduped onto it anyway and published manifests no other
+// host could materialize. A refresh that fails must not leave the manifest
+// depending on bytes nobody has read back: the writer PUTs what it holds.
+func TestAnUnreadableDedupHitIsUploadedAgain(t *testing.T) {
+	r := newRefreshRig(t)
+	r.age(72 * time.Hour)
+	r.store.copyStatus = 500
+	r.store.mu.Lock()
+	r.store.unreadable = map[string]bool{r.chunkKey: true}
+	r.store.mu.Unlock()
+	prevRetry := minio.MaxRetry
+	minio.MaxRetry = 1
+	t.Cleanup(func() { minio.MaxRetry = prevRetry })
+	logs := captureLog(t)
+
+	added := r.dedupUpload("dedup-unreadable")
+
+	if added != 2 {
+		t.Fatalf("upload added %d PUTs, want 2 (the chunk and the manifest): a manifest now depends on a chunk "+
+			"no host can read, while this upload held its bytes", added)
+	}
+	r.store.mu.Lock()
+	still := r.store.unreadable[r.chunkKey]
+	body := append([]byte(nil), r.store.objs[r.chunkKey]...)
+	r.store.mu.Unlock()
+	if still {
+		t.Fatal("the chunk is still unreadable after the upload")
+	}
+	raw, err := decodeChunk(body)
+	if err != nil {
+		t.Fatalf("decode the re-uploaded chunk: %v", err)
+	}
+	if h := sha256.Sum256(raw); hex.EncodeToString(h[:]) != r.sha {
+		t.Fatal("the re-uploaded chunk does not hash to its key")
+	}
+	if out := logs.String(); !strings.Contains(out, "refresh_errs=1") || !strings.Contains(out, "refresh_reuploads=1") {
+		t.Fatalf("the re-upload was not counted:\n%s", out)
 	}
 }

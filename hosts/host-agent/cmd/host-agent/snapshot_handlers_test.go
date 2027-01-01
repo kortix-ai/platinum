@@ -138,7 +138,7 @@ func TestEvictSkipsSandboxWithCommandInFlight(t *testing.T) {
 	defer func() { evictableStopSnaps = prevFn }()
 	const id = "sbx_ev_busy"
 	snap := stagedStopped(t, id, true)
-	evictableStopSnaps = func(time.Duration, int) ([]string, error) { return []string{id}, nil }
+	evictableStopSnaps = func(time.Duration, int, bool) ([]string, error) { return []string{id}, nil }
 
 	// A sandbox.start past its resume has released the lifecycle lock but is
 	// still in flight: eviction must leave the snapshot alone.
@@ -157,7 +157,9 @@ func TestEvictSkipsSandboxWithCommandInFlight(t *testing.T) {
 
 	// The busy check is repeated under both locks, after the TryLocks.
 	src := strippedSrc(t, "stopsnap_evict.go")
-	fn := src[strings.Index(src, "func evictPushedStopSnaps("):]
+	// evictPushedStopSnaps and evictSteadyStateStopSnaps are thin entry points;
+	// the locking and the busy re-check live in evictStopSnaps.
+	fn := src[strings.Index(src, "func evictStopSnaps("):]
 	fn = fn[:strings.Index(fn, "\n}")]
 	lifecycleLock := strings.Index(fn, "lifecycle.TryLock()")
 	recheck := strings.LastIndex(fn, "sandboxBusy(id)")
@@ -300,6 +302,77 @@ func TestCopyHandlersPrepareTheJailUnderTheLifecycleLock(t *testing.T) {
 	}
 	if !strings.Contains(sourceCase(t, "sandbox.transfer"), "transferRsyncArgs(") {
 		t.Fatal("sandbox.transfer does not apply the candidate excludes")
+	}
+}
+
+// Regression guard for the restore/extract I/O-priority story, both chapters.
+//
+// 2026-10-13: the COMPRESS side (archiveTarArgs) was ioniced to the idle class
+// so archiving a STOPPED box could not CPU/disk-starve serving VMs. The EXTRACT
+// side (sandbox.unarchive, sandbox.restore_from_backup) was then pulled into the
+// SAME idle discipline — `nice -n 19 ionice -c 3` + 2-thread decompress.
+//
+// 2026-10-14 (slow-load incident): that was wrong for the extract side, because
+// a USER is waiting on a restore. The idle I/O class only gets disk when nothing
+// best-effort wants it, so a single co-resident guest cold-boot's virtio-blk
+// reads starved the extract — a multi-GB rootfs that extracts in ~10s took ~100s.
+//
+// The fix threads a `background` flag through restoreTarArgs: both current
+// callers are user-facing and MUST pass background=false (best-effort I/O at
+// normal priority + all-core decompress + only a light nice), while background=
+// true keeps the idle throttle for any future extract nobody is waiting on. This
+// guard asserts BOTH the call sites and BOTH modes of the function.
+func TestRestoreAndUnarchiveExtractAtUserFacingSpeed(t *testing.T) {
+	// Both current callers are user-facing: the extract must go through
+	// restoreTarArgs AND ask for the foreground (background=false) profile.
+	for op, call := range map[string]string{
+		"sandbox.unarchive":           `restoreTarArgs(archPath, filepath.Join(dataRoot, "vms"), false)`,
+		"sandbox.restore_from_backup": `restoreTarArgs(bkPath, stageDir, false)`,
+	} {
+		body := sourceCase(t, op)
+		if !strings.Contains(body, "restoreTarArgs(") {
+			t.Fatalf("%s extracts without restoreTarArgs — a bare extract starves co-resident guest boots", op)
+		}
+		if !strings.Contains(body, call) {
+			t.Fatalf("%s must extract at user-facing speed via %s — a user is waiting on this restore, "+
+				"it must not be idle-throttled (2026-10-14 ~100s-vs-10s slow load)", op, call)
+		}
+	}
+
+	// background=false: full speed for the waiting user — best-effort (not idle)
+	// I/O, all-core decompress, no heavy nice.
+	fg := strings.Join(restoreTarArgs("/x.tar.zst", "/dst", false), " ")
+	for _, want := range []string{"ionice -c 2", "zstd -T0", "-xf /x.tar.zst", "-C /dst"} {
+		if !strings.Contains(fg, want) {
+			t.Fatalf("foreground restoreTarArgs missing %q: got %q", want, fg)
+		}
+	}
+	for _, banned := range []string{"-c 3", "zstd -T2", "-n 19"} {
+		if strings.Contains(fg, banned) {
+			t.Fatalf("foreground restoreTarArgs must not idle-throttle, found %q: got %q", banned, fg)
+		}
+	}
+
+	// background=true: the idle throttle is preserved for any future extract
+	// nobody is waiting on (mirror of archiveTarArgs).
+	bg := strings.Join(restoreTarArgs("/x.tar.zst", "/dst", true), " ")
+	for _, want := range []string{"ionice -c 3", "zstd -T2", "-n 19", "-xf /x.tar.zst", "-C /dst"} {
+		if !strings.Contains(bg, want) {
+			t.Fatalf("background restoreTarArgs missing idle-throttle %q: got %q", want, bg)
+		}
+	}
+}
+
+// A FOREGROUND user create/resume must NOT idle its own CAS materialize — that
+// fetch is exactly what the user is waiting on. Only a BACKGROUND materialize
+// (warm/prewarm/rebalance-migrate target-pull) idles its I/O so it yields to a
+// co-resident guest boot. backgroundLowerIO encodes that split (2026-10-13).
+func TestBackgroundLowerIOOnlyIdlesBackground(t *testing.T) {
+	if backgroundLowerIO(false) != nil {
+		t.Fatal("foreground materialize must not lower I/O priority — it is the boot the user is waiting on")
+	}
+	if backgroundLowerIO(true) == nil {
+		t.Fatal("background materialize must idle its I/O so it yields to co-resident guest boots")
 	}
 }
 

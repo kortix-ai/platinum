@@ -391,7 +391,7 @@ func TestStatedReflinkBudgetMatchesTheGate(t *testing.T) {
 	}{
 		{"cloneGate", cloneGate.cap, 4},
 		{"backupPauseGate", cap(backupPauseGate), 1},
-		{"archiveGate", cap(archiveGate), 2},
+		{"archiveGate", cap(archiveGate), 4}, // widened 2026-09-24 for backup throughput, not for reflinks
 		{"heavyOpsGate", heavyOpsGate.cap, 2},
 		{"buildGate", cap(buildGate), 2},
 	} {

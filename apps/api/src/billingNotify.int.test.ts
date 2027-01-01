@@ -8,7 +8,8 @@
 //   - repeat sweeps at the same balance send NOTHING (no 60s spam)
 //   - recovery re-arms (cleared_at) and a SECOND crossing mails again
 //   - low → exhausted notifies exhausted without clearing low
-//   - an org with NO credit_accounts row is treated as $0 and notified
+//   - an org with NO credit_accounts row is treated as $0 and notified, when an
+//     owner has a verified address; a fresh unverified signup is not mailed
 //   - an org enforcement isn't live for is never notified AND never claimed
 //     (so it still gets its first mail on the day enforcement reaches it)
 //   - a throwing delivery hook cannot escape into the billing loop
@@ -25,7 +26,9 @@ import { sweepBalanceNotifications, type BalanceNotification } from './billingNo
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '';        // has a credit_accounts row
-let ORG_NOACCT = ''; // deliberately has NO credit_accounts row
+let ORG_NOACCT = ''; // deliberately has NO credit_accounts row; its owner is verified
+let ORG_UNVERIFIED = ''; // no credit_accounts row and an unverified owner: a fresh email signup
+const users: string[] = [];
 
 // Capture deliveries instead of mailing. Awaited by the sweep because the hook is
 // supplied (see SweepDeps.notify), so assertions are deterministic.
@@ -53,13 +56,26 @@ beforeAll(async () => {
   pg = intPg();
   ORG = await makeOrg(pg);
   ORG_NOACCT = await makeOrg(pg);
+  ORG_UNVERIFIED = await makeOrg(pg);
+  const owner = async (org: string, verified: boolean) => {
+    const id = `usr_notify_${org}`;
+    users.push(id);
+    await pg!`INSERT INTO bauth_user (id, name, email, email_verified, created_at, updated_at)
+              VALUES (${id}, 'owner', ${`${id}@notify.test`}, ${verified}, now(), now())`;
+    await pg!`INSERT INTO bauth_member (id, organization_id, user_id, role, created_at)
+              VALUES (${`mem_${org}`}, ${org}, ${id}, 'owner', now())`;
+  };
+  await owner(ORG_NOACCT, true);
+  await owner(ORG_UNVERIFIED, false);
 });
 
 afterAll(async () => {
   if (!pg) return;
   // Financial tables are NO ACTION on org_id (they ARE the accounting record), so
   // children must go first or the org delete fails — cleanupOrg does it in FK order.
-  for (const org of [ORG, ORG_NOACCT]) await cleanupOrg(pg, org);
+  for (const org of [ORG_NOACCT, ORG_UNVERIFIED]) await pg`DELETE FROM bauth_member WHERE organization_id = ${org}`;
+  for (const org of [ORG, ORG_NOACCT, ORG_UNVERIFIED]) await cleanupOrg(pg, org);
+  for (const u of users) await pg`DELETE FROM bauth_user WHERE id = ${u}`;
   await pg.end();
 });
 
@@ -163,6 +179,15 @@ dbTest('an org with NO credit_accounts row reads as $0 and is notified as exhaus
   expect(sent[0].negativeSince).toBeNull();              // no clock: nothing ever debited
 });
 
+dbTest('a fresh signup with no credit and an unverified owner is not mailed', async () => {
+  // Its trial waits for verification, so "credits exhausted" minutes after
+  // signing up would go to an address nobody has shown is theirs.
+  const r = await sweep([ORG_UNVERIFIED]);
+  expect(r.candidates).toBe(0);
+  expect(sent).toEqual([]);
+  expect((await notifRows(ORG_UNVERIFIED)).length).toBe(0);
+});
+
 dbTest('an org enforcement is not live for is never notified AND never claimed', async () => {
   await pg!`DELETE FROM billing_notifications WHERE org_id = ${ORG}`;
   await setBalance(ORG, 1);
@@ -191,9 +216,46 @@ dbTest('a throwing delivery hook is contained: counted, logged, never propagated
     notify: async () => { throw new Error('mail provider exploded'); },
   });
   expect(r.errors).toBe(1);
-  // The claim already committed, so the org is not re-mailed on the next cycle:
-  // at-most-once is the deliberate choice over at-least-once for money warnings.
-  expect((await rowFor(ORG, 'balance_low')).cleared_at).toBeNull();
+  // The claim stands (no second claim, no duplicate webhook), but the notice is
+  // recorded as NOT delivered.
+  const row = await rowFor(ORG, 'balance_low');
+  expect(row.cleared_at).toBeNull();
+  expect(row.delivered_at).toBeNull();
+});
+
+// A failed send used to be the only attempt: the claim committed first, so the
+// next healthy sweep saw an active row and sent nothing, ever.
+dbTest('a failed send is retried by a later sweep, once, and never after it is delivered', async () => {
+  await pg!`DELETE FROM billing_notifications WHERE org_id = ${ORG}`;
+  await setBalance(ORG, 1);
+  let attempts = 0;
+  const failing = await sweepBalanceNotifications({
+    only: [ORG], enforcedFor: async () => true,
+    notify: async () => { attempts++; throw new Error('mail provider unavailable'); },
+  });
+  expect(failing.notified).toBe(1);
+  expect(attempts).toBe(1);
+
+  // Inside the backoff: nothing yet.
+  expect((await sweep([ORG])).retried).toBe(0);
+  expect(sent).toEqual([]);
+
+  // Past it: the healthy sweep delivers the notice it owes, and records it.
+  await pg!`UPDATE billing_notifications
+               SET notified_at = notified_at - interval '6 minutes',
+                   delivery_attempted_at = delivery_attempted_at - interval '6 minutes'
+             WHERE org_id = ${ORG}`;
+  const healthy = await sweep([ORG]);
+  expect(healthy.retried).toBe(1);
+  expect(healthy.notified).toBe(0);
+  expect(sent.map((s) => s.kind)).toEqual(['balance_low']);
+  expect((await rowFor(ORG, 'balance_low')).delivered_at).not.toBeNull();
+
+  // Delivered is final, however long ago it was.
+  sent = [];
+  await pg!`UPDATE billing_notifications SET delivery_attempted_at = now() - interval '2 hours' WHERE org_id = ${ORG}`;
+  expect((await sweep([ORG])).retried).toBe(0);
+  expect(sent).toEqual([]);
 });
 
 dbTest('the global flag gates the sweep when no enforcement predicate is injected', async () => {

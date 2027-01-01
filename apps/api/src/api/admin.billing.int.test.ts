@@ -19,6 +19,8 @@ import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, cleanupOrg } from '../test/factories';
 import { adminRoute } from './admin';
 import { _resetAnalyticsCache } from '../analyticsCache';
+import { db } from '../db/client';
+import { rebuildUsage, HOUR_MS } from '../adminRollups';
 
 const ADMIN_TS = readFileSync(join(import.meta.dir, 'admin.ts'), 'utf8');
 
@@ -56,6 +58,14 @@ beforeAll(async () => {
 // snapshot taken by the test before it.
 beforeEach(() => _resetAnalyticsCache());
 
+// billing.json reads the hourly usage rollup (adminRollups.ts), which the region
+// leader rebuilds every 5 minutes. A test rebuilds the hours it touched, as the
+// tick would, then reads. `+ 1000`: ts has microseconds, Date.now() milliseconds.
+const billingJson = async (hours: number): Promise<any[]> => {
+  await rebuildUsage(db, Math.floor(Date.now() / HOUR_MS) * HOUR_MS - 6 * HOUR_MS, Date.now() + 1000);
+  return (await admin.request(`/internal/admin/billing.json?hours=${hours}`)).json() as Promise<any[]>;
+};
+
 afterAll(async () => {
   if (!pg) return;
   await cleanupOrg(pg, ORG);
@@ -63,7 +73,7 @@ afterAll(async () => {
 });
 
 dbTest('RAM counts BOTH size classes, normalized to MB-seconds', async () => {
-  const rows = await (await admin.request('/internal/admin/billing.json?hours=1')).json() as any[];
+  const rows = await billingJson(1);
   const row = rows.find((r) => r.orgId === ORG);
   expect(row, 'the seeded org must appear in the aggregate').toBeTruthy();
   expect(Number(row.cpuSeconds)).toBe(1000);
@@ -81,7 +91,7 @@ dbTest('requests are a column of their own AND priced into the total — the fou
             VALUES (${'bill_' + Math.random().toString(36).slice(2)}, ${ORG}, 'sbx_admin_billing_req', null,
                     'sandbox.requests', 'requests', 5, 7, now())`;
   try {
-    const rows = await (await admin.request('/internal/admin/billing.json?hours=1')).json() as any[];
+    const rows = await billingJson(1);
     const row = rows.find((r) => r.orgId === ORG);
     expect(Number(row.requests), 'the request count is its own column').toBe(5);
     expect(Number(row.microsTotal)).toBe(12_490 + 35);            // 5 × 7 micros on top of the uptime + storage revenue
@@ -91,7 +101,7 @@ dbTest('requests are a column of their own AND priced into the total — the fou
 });
 
 dbTest('storage revenue is divided by 3600, like every other reader', async () => {
-  const rows = await (await admin.request('/internal/admin/billing.json?hours=1')).json() as any[];
+  const rows = await billingJson(1);
   const row = rows.find((r) => r.orgId === ORG);
   // 10,000 (cpu) + 2,000 (ram_gib) + 400 (ram_mb) + 90 (storage) = 12,490
   expect(Number(row.microsTotal)).toBe(12_490);
@@ -105,9 +115,9 @@ dbTest('the window is honoured and bounded', async () => {
   await pg!`INSERT INTO billing_events (id, org_id, sandbox_id, user_id, event_type, size_class, quantity, unit_price_micros, ts)
             VALUES (${'be_adm_old'}, ${ORG}, 'sbx_adm', NULL, 'sandbox.uptime', 'cpu', 999999, 10, now() - INTERVAL '3 hours')`;
   try {
-    const oneHour = await (await admin.request('/internal/admin/billing.json?hours=1')).json() as any[];
+    const oneHour = await billingJson(1);
     expect(Number(oneHour.find((r) => r.orgId === ORG).microsTotal)).toBe(12_490);
-    const fourHours = await (await admin.request('/internal/admin/billing.json?hours=4')).json() as any[];
+    const fourHours = await billingJson(4);
     expect(Number(fourHours.find((r) => r.orgId === ORG).microsTotal)).toBe(12_490 + 9_999_990);
     // hours is clamped to [1, 168] so a hostile/typo'd value can't full-scan.
     for (const q of ['0', '-5', '99999', 'abc', '']) {
@@ -119,69 +129,105 @@ dbTest('the window is honoured and bounded', async () => {
 });
 
 // ── the config write path, end to end ──────────────────────────────────────
-// Red-team: every value below WAS storable through this endpoint and did real
-// financial damage. Each must now come back 400 with a readable reason and leave
-// app_config untouched. (Only reject paths are exercised — this suite runs against
-// the shared dev database and must not change live pricing or money policy.)
+// Billing has exactly three operator knobs plus the three runtime prices of the
+// egress, template build and snapshot meters, and the referral program's knobs (#3555). The other prices, packs and the
+// rest of the money policy are code constants, and the rows billing.mode projects are owned
+// by code; the API must refuse to store any of them, by name, and keep refusing
+// the fat-finger values on the knobs that remain. (Only reject paths are
+// exercised — this suite runs against the shared dev database and must not
+// change live config.)
 
 const putConfig = (key: string, value: unknown) =>
   admin.request(`/internal/admin/config/${key}`, {
     method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ value }),
   });
 
-dbTest('a fractional price is refused by the API with an explanation, and nothing is stored', async () => {
-  const before = await pg!`SELECT count(*)::int AS n FROM app_config WHERE key = 'pricing.cpu_second_micros'`;
-  const r = await putConfig('pricing.cpu_second_micros', 0.4);
-  expect(r.status).toBe(400);
-  const body = await r.json() as any;
-  expect(body.error).toContain('WHOLE number');
-  expect(body.error).toContain('FREE');            // says what would have happened
-  const after = await pg!`SELECT count(*)::int AS n FROM app_config WHERE key = 'pricing.cpu_second_micros'`;
-  expect(after[0].n).toBe(before[0].n);            // refused before the write
-});
+const INTERNAL_KEYS = [
+  'billing.write_mode', 'flags.billing_enforced', 'flags.bill_storage', 'flags.bill_volumes',
+  'billing.enforce_org_allowlist', 'billing.volume_gib_hour_micros', 'billing.volume_snapshot_gib_hour_micros',
+  'billing.resume_at', 'billing.compact_read_from', 'billing.tier_eligibility_started_at', 'billing.policy_version',
+];
 
-dbTest('the broken credit-pack shapes are all refused by the API', async () => {
-  const cases: [unknown, RegExp][] = [
-    [[{ id: 'starter', usd: 10, bonus_pct: 'oops' }], /ZERO credit/],
-    [[{ id: 'starter', usd: 10, bonus_pct: 1e9 }], /\[0, 100\]/],
-    [[{ id: 'starter', usd: 10, bonus_pct: -200 }], /\[0, 100\]/],
-    [[{ id: 'pro', usd: 50 }, { id: 'pro', usd: 200 }], /DUPLICATE/],
-    [[{ id: '', usd: 10 }], /non-empty string/],
-    [[{ id: 'a', usd: 0 }], /> 0/],
-    [{ starter: { usd: 10 } }, /ARRAY/],
-  ];
-  for (const [value, re] of cases) {
-    const r = await putConfig('billing.credit_packs', value);
-    expect(r.status, JSON.stringify(value)).toBe(400);
-    expect(String((await r.json() as any).error)).toMatch(re);
-  }
-  const rows = await pg!`SELECT count(*)::int AS n FROM app_config WHERE key = 'billing.credit_packs'`;
-  expect(rows[0].n).toBe(0);
-});
+const rowsFor = async (keys: string[]) =>
+  (await pg!`SELECT key, value, updated_at FROM app_config WHERE key = ANY(${keys}) ORDER BY key`)
+    .map((r: any) => ({ key: r.key, value: r.value, at: new Date(r.updated_at).getTime() }));
 
-dbTest('the newly bounded money numbers are refused by the API', async () => {
-  expect((await putConfig('billing.trial_credit_usd', 100000)).status).toBe(400);   // $100k per signup
-  expect((await putConfig('billing.low_balance_warn_usd', -1)).status).toBe(400);
-  expect((await putConfig('billing.negative_grace_minutes', 999999)).status).toBe(400);
-  expect((await putConfig('billing.custom_amount', { enabled: true, min_usd: 100, max_usd: 10 })).status).toBe(400);
-  expect((await putConfig('billing.enforce_org_allowlist', ["org_a','org_b"])).status).toBe(400);
-  const rows = await pg!`SELECT key FROM app_config
-                          WHERE key IN ('billing.trial_credit_usd','billing.low_balance_warn_usd',
-                                        'billing.negative_grace_minutes','billing.custom_amount')`;
-  expect(rows.length).toBe(0);
-});
-
-dbTest('a legitimate value for the same keys still validates (the gate is not a wall)', async () => {
-  // Proven without writing: the API rejects only what the validator rejects, and
-  // GET /config.json publishes the bounds the UI needs to guide the operator.
+dbTest('the billing category lists exactly the operator knobs and meter prices, and no internal key', async () => {
   const cfg = await (await admin.request('/internal/admin/config.json')).json() as any;
+  const billing = cfg.config.filter((e: any) => e.category === 'billing').map((e: any) => e.key).sort();
+  expect(billing).toEqual(['billing.browser_recording_charge_enabled', 'billing.mode', 'billing.trial_credit_usd', 'billing.worker_storage_charge_enabled', 'flags.tier_auto_upgrade',
+    'pricing.captcha_markup_pct', 'pricing.captcha_solve_micros',
+    'pricing.egress_gib_micros', 'pricing.residential_proxy_gib_micros', 'pricing.scratch_gb_hour_micros', 'pricing.snapshot_gib_hour_micros', 'pricing.template_build_minute_micros',
+    'pricing.worker_storage_gib_micros', 'promotions.max_claims_per_hour',
+    // The referral program's operator knobs (#3555): billing, so the admin panel confirms every change.
+    'referrals.cap_per_referral_usd', 'referrals.commission_pct', 'referrals.enabled', 'referrals.hold_days',
+    'referrals.min_payout_usd', 'referrals.payout_notify_email', 'referrals.window_months']);
   const byKey = new Map(cfg.config.map((e: any) => [e.key, e]));
-  expect((byKey.get('billing.trial_credit_usd') as any).max).toBe(1000);
-  expect((byKey.get('billing.negative_grace_minutes') as any).max).toBe(10080);
-  expect((byKey.get('pricing.cpu_second_micros') as any).min).toBe(0);   // free is still allowed
-  expect((byKey.get('billing.credit_packs') as any).value).toEqual([
-    { id: 'starter', usd: 10 }, { id: 'pro', usd: 50 }, { id: 'scale', usd: 200 },
-  ]);
+  // billing.mode is computed from the rows it projects; it has no row of its own.
+  expect((byKey.get('billing.mode') as any).source).toBe('derived');
+  expect(['off', 'shadow', 'live']).toContain((byKey.get('billing.mode') as any).value);
+  const listed = new Set(cfg.config.map((e: any) => e.key));
+  for (const k of INTERNAL_KEYS) expect(listed.has(k), `${k} must not be listed`).toBe(false);
+  // Nor the constants: there is nothing to edit.
+  for (const k of ['pricing.cpu_second_micros', 'billing.credit_packs', 'billing.custom_amount']) {
+    expect(listed.has(k), `${k} must not be listed`).toBe(false);
+  }
+});
+
+dbTest('a billing constant is refused as set in code, and nothing is stored', async () => {
+  const keys = ['pricing.cpu_second_micros', 'billing.credit_packs'];
+  const before = await rowsFor(keys);
+  const cases: [string, unknown][] = [
+    // The values that once did damage, and a perfectly valid one: a constant
+    // takes no value at all.
+    ['pricing.cpu_second_micros', 0.4],
+    ['pricing.cpu_second_micros', 9],
+    ['billing.credit_packs', [{ id: 'starter', usd: 10, bonus_pct: 'oops' }]],
+    ['billing.credit_packs', [{ id: 'starter', usd: 10 }]],
+  ];
+  for (const [key, value] of cases) {
+    const r = await putConfig(key, value);
+    expect(r.status, `${key}=${JSON.stringify(value)}`).toBe(400);
+    const error = String((await r.json() as any).error);
+    expect(error).toContain(key);
+    expect(error).toContain('set in code');
+  }
+  expect(await rowsFor(keys)).toEqual(before);
+});
+
+dbTest('an internal key is refused and stores nothing; billing.mode cannot be reset', async () => {
+  const cases: [string, unknown][] = [
+    ['flags.billing_enforced', true],
+    ['billing.enforce_org_allowlist', ['org_a']],
+    ['billing.write_mode', 'disabled'],
+  ];
+  const keys = [...cases.map(([k]) => k), 'billing.mode'];
+  const before = await rowsFor(keys);
+  for (const [key, value] of cases) {
+    const r = await putConfig(key, value);
+    expect(r.status, key).toBe(400);
+    const error = String((await r.json() as any).error);
+    expect(error).toContain('owned by code');
+    expect(error).not.toContain('unknown config key');   // refused by name, not as a typo
+  }
+  // The two switches billing.mode replaced point the caller at it.
+  expect(String((await (await putConfig('flags.billing_enforced', false)).json() as any).error)).toContain('billing.mode');
+  const del = await admin.request('/internal/admin/config/billing.mode', { method: 'DELETE' });
+  expect(del.status).toBe(400);
+  expect(String((await del.json() as any).error)).toContain('derived');
+  expect(await rowsFor(keys)).toEqual(before);
+});
+
+dbTest('the trial credit stays bounded, and the bound is published', async () => {
+  const before = await rowsFor(['billing.trial_credit_usd']);
+  const r = await putConfig('billing.trial_credit_usd', 100000);   // $100k per signup
+  expect(r.status).toBe(400);
+  expect(String((await r.json() as any).error)).toContain('must be <= 1000');
+  expect(await rowsFor(['billing.trial_credit_usd'])).toEqual(before);
+  const cfg = await (await admin.request('/internal/admin/config.json')).json() as any;
+  const trial = cfg.config.find((e: any) => e.key === 'billing.trial_credit_usd');
+  expect(trial.min).toBe(0);
+  expect(trial.max).toBe(1000);
 });
 
 // ── static fences (no DB) ──────────────────────────────────────────────────
@@ -194,7 +240,14 @@ test('the aggregate SQL handles ram_gib and scales legacy ram_mb', () => {
 
 test('the aggregate SQL divides the storage class by 3600', () => {
   const q = ADMIN_TS.slice(ADMIN_TS.indexOf(".get('/billing.json'"), ADMIN_TS.indexOf("// ── Billing rescue levers"));
-  expect(/size_class = 'storage' THEN quantity \* unit_price_micros \/ 3600\.0/.test(q)).toBe(true);
+  // Priced through the shared usageMicros expression, which carries the /3600
+  // (billing.storage.test.ts fences the expression itself). Since 2026-11-09 the
+  // route sums the hourly rollup's `micros`, which the rollup writes as exactly
+  // that expression (adminRollups.ts rebuildUsage).
+  expect(q).toContain('SUM(micros)');
+  expect(q).toContain('FROM admin_usage_hourly');
+  const rollups = readFileSync(join(import.meta.dir, '..', 'adminRollups.ts'), 'utf8');
+  expect(rollups).toContain('COALESCE(sum(${usageMicros()}), 0)::float8');
   // And no un-divided total survives anywhere in the file's CODE (the fix's own
   // comment quotes the old expression, so strip line comments before checking).
   const code = ADMIN_TS.split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');

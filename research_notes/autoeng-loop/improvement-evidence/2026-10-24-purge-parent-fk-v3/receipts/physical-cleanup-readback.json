@@ -1,0 +1,66 @@
+{
+  "volumes": [
+    "ea34041a3d5d5ad34e0551880d59c72f1f88e90bb6eb19224767304427e55c83"
+  ],
+  "receipts": [
+    {
+      "command": [
+        "docker",
+        "rm",
+        "--force",
+        "--volumes",
+        "pt-pfkv3-pg"
+      ],
+      "exit": 0,
+      "stdout": "pt-pfkv3-pg\n",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "docker",
+        "network",
+        "rm",
+        "pt-pfkv3-net"
+      ],
+      "exit": 0,
+      "stdout": "pt-pfkv3-net\n",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "docker",
+        "ps",
+        "-a",
+        "--filter",
+        "name=^/pt-pfkv3-",
+        "--format",
+        "{{.Names}}"
+      ],
+      "exit": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    {
+      "command": [
+        "docker",
+        "network",
+        "inspect",
+        "pt-pfkv3-net"
+      ],
+      "exit": 1,
+      "stdout": "[]\n",
+      "stderr": "Error response from daemon: network pt-pfkv3-net not found\n"
+    },
+    {
+      "command": [
+        "docker",
+        "volume",
+        "inspect",
+        "ea34041a3d5d5ad34e0551880d59c72f1f88e90bb6eb19224767304427e55c83"
+      ],
+      "exit": 1,
+      "stdout": "[]\n",
+      "stderr": "Error response from daemon: get ea34041a3d5d5ad34e0551880d59c72f1f88e90bb6eb19224767304427e55c83: no such volume\n"
+    }
+  ]
+}

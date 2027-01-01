@@ -127,12 +127,32 @@ if "$SCRIPT" --dry-run --capacity-bytes 1 "${COMMON[@]/127.0.0.1:8082/10.0.0.12:
   exit 1
 fi
 
-printf '%s\n' 'test certificate input' > "$TMP/server-cert.pem"
-printf '%s\n' 'test private key input' > "$TMP/server-key.pem"
-chmod 600 "$TMP/server-key.pem"
-"$SCRIPT" --dry-run --capacity-bytes 1 \
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout "$TMP/server-key.pem" -out "$TMP/server-cert.pem" -days 1 -subj /CN=10.0.0.12 >/dev/null 2>&1
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes \
+  -keyout "$TMP/other-key.pem" -out "$TMP/other-cert.pem" -days 1 -subj /CN=10.0.0.12 >/dev/null 2>&1
+chmod 600 "$TMP/server-key.pem" "$TMP/other-key.pem"
+expected_pin="$(openssl x509 -in "$TMP/server-cert.pem" -pubkey -noout | openssl pkey -pubin -outform der | openssl dgst -sha256 -r | awk '{print $1}')"
+output="$("$SCRIPT" --dry-run --capacity-bytes 1 \
   "${COMMON[@]/127.0.0.1:8082/10.0.0.12:8082}" \
-  --tls-cert-file "$TMP/server-cert.pem" --tls-key-file "$TMP/server-key.pem" >/dev/null
+  --tls-cert-file "$TMP/server-cert.pem" --tls-key-file "$TMP/server-key.pem")"
+# An operator-supplied certificate is pinned exactly like a generated one:
+# hosts reject an https cache endpoint registered without a pin.
+grep -Fq "SPKI pin (sha256):  $expected_pin" <<<"$output" || {
+  echo 'operator-supplied TLS did not derive the SPKI pin hosts require' >&2
+  exit 1
+}
+if "$SCRIPT" --dry-run --capacity-bytes 1 "${COMMON[@]/127.0.0.1:8082/10.0.0.12:8082}" \
+  --tls-cert-file "$TMP/server-cert.pem" --tls-key-file "$TMP/other-key.pem" >/dev/null 2>&1; then
+  echo 'a private key that does not match the served certificate was accepted' >&2
+  exit 1
+fi
+printf '%s\n' 'not a certificate' > "$TMP/garbage-cert.pem"
+if "$SCRIPT" --dry-run --capacity-bytes 1 "${COMMON[@]/127.0.0.1:8082/10.0.0.12:8082}" \
+  --tls-cert-file "$TMP/garbage-cert.pem" --tls-key-file "$TMP/server-key.pem" >/dev/null 2>&1; then
+  echo 'an unreadable certificate was accepted without a pin' >&2
+  exit 1
+fi
 
 if "$SCRIPT" --dry-run --capacity-bytes 1 "${COMMON[@]}" \
   --control-plane-client-cert-file "$TMP/server-cert.pem" >/dev/null 2>&1; then
@@ -228,6 +248,25 @@ assert ring == {'active_kid': 'active-2', 'keys': [
     {'kid': 'previous-1', 'public_key': 'B' * 43},
 ]}
 PY
+
+# An https endpoint never registers without a pin, and the refusal comes
+# before curl spends the one-time ctok.
+cat > "$TMP/bin/curl" <<SH
+#!/usr/bin/env bash
+touch "$TMP/curl-called"
+exit 1
+SH
+chmod +x "$TMP/bin/curl"
+REGISTER_ENDPOINT=https://10.0.0.12:8082
+SPKI_PIN_HEX=''
+if (register_node "$INSTALL_TEMP_DIR/ctok" "$INSTALL_TEMP_DIR/response" \
+  "$INSTALL_TEMP_DIR/node-key" "$INSTALL_TEMP_DIR/grant-keyring" \
+  "$INSTALL_TEMP_DIR/node-id" "$INSTALL_TEMP_DIR/region") >/dev/null 2>&1; then
+  echo 'an https endpoint registered without an SPKI pin' >&2
+  exit 1
+fi
+[ ! -e "$TMP/curl-called" ] || { echo 'pinless https registration reached the control plane' >&2; exit 1; }
+REGISTER_ENDPOINT=''
 
 # The shared branch has to compute the SAME ceiling the control plane approved
 # against — Math.floor(available * 0.7). `available / 100 * 70` truncates twice

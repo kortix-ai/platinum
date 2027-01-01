@@ -202,7 +202,7 @@ func TestUploadTreeSurvivesAStartOnTheSameSandbox(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(jail, "rootfs.ext4"), []byte("GUEST WROTE THIS AFTER RESTART"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := rewriteSnapConfigForRestore(filepath.Join(jail, "stop-snap", "config.json")); err != nil {
+	if err := rewriteSnapConfigForRestore(filepath.Join(jail, "stop-snap", "config.json"), vmRateLimitsFromEnv()); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Rename(filepath.Join(jail, "rootfs.ext4"), filepath.Join(jail, "rootfs-resume-src.ext4")); err != nil {
@@ -295,8 +295,9 @@ func TestStagingClonesRatherThanCopies(t *testing.T) {
 	}
 	// The instrument's own control: a real copy of the same bytes must NOT look
 	// shared, or the assertion above would pass on anything.
+	// Plain cp may itself reflink, so explicitly forbid CoW in the control.
 	ctl := filepath.Join(dataRoot, "control-copy.ext4")
-	if out, cerr := exec.Command("cp", filepath.Join(jail, "rootfs.ext4"), ctl).CombinedOutput(); cerr != nil {
+	if out, cerr := exec.Command("cp", "--reflink=never", filepath.Join(jail, "rootfs.ext4"), ctl).CombinedOutput(); cerr != nil {
 		t.Fatalf("control byte copy: %v: %s", cerr, out)
 	}
 	defer os.Remove(ctl)

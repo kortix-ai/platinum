@@ -16,7 +16,7 @@
 import { expect, beforeAll, afterAll } from 'bun:test';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeCreditAccount, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
-import { K, setConfig, resetConfig, loadConfig, configLoaded, __setConfigLoadedForTest } from './config';
+import { K, setConfig, resetConfig, loadConfig, configLoaded, __setConfigLoadedForTest, __setPolicyForTest, __resetPolicyForTest } from './config';
 
 const pg = intPg(2);
 let configSnapshot: any[] = [];
@@ -118,7 +118,7 @@ dbTest('nothing is captured against a configuration that has never loaded', asyn
   try {
     await makeCreditAccount(pg, orgId, 1_000_000);
     await setConfig(K.BILLING_WRITE_MODE, 'events', 'billingControls.int');
-    await setConfig(K.REQUESTS_PRICE, 17, 'billingControls.int');
+    __setPolicyForTest(K.REQUESTS_PRICE, 17);
     expect(configLoaded()).toBe(true);
 
     // Loaded: the request is captured at the operator's price.
@@ -143,7 +143,7 @@ dbTest('nothing is captured against a configuration that has never loaded', asyn
   } finally {
     const { flushRequestUsage } = await import('./requestMeter');
     await flushRequestUsage().catch(() => {});
-    await setConfig(K.REQUESTS_PRICE, 0, 'billingControls.int');
+    __resetPolicyForTest();
     await pg`DELETE FROM billing_request_watermarks WHERE org_id = ${orgId}`;
     await pg`DELETE FROM sandboxes WHERE id = ${sandbox}`;
     await pg`DELETE FROM templates WHERE id = ${template}`;

@@ -1,0 +1,99 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "agent-runs",
+  "pr": 4662,
+  "commit": "dd0b8d8c56e645e95745c9dc53488d59c0de0c95",
+  "claim": "4 coding agents (Claude Code, Codex, OpenCode, PI) can be started, sent a message mid-run and streamed through the sandbox API; each run finished in 5.9 to 20.1 s.",
+  "metrics": [
+    {
+      "name": "coding agents that take a message mid-run through the API and answer it",
+      "unit": "agents",
+      "before": 0,
+      "after": 4,
+      "n_before": 4,
+      "n_after": 4,
+      "where": "local",
+      "source": "agents.run_steer; before: the parent commit has no agent-runs route (git grep agent-runs over apps/api/src finds 0 files); after: private control plane and KVM host, both built from this commit, in a throwaway sandbox; run 20261221T011130-71cc61"
+    },
+    {
+      "name": "claude-code run with one message mid-run and a resumed stream, scripted model",
+      "unit": "ms",
+      "before": null,
+      "after": 9234,
+      "n": 1,
+      "where": "local",
+      "source": "agents.run_steer metric claude-code_run_ms; private control plane and KVM host, both built from this commit, in a throwaway sandbox; run 20261221T011130-71cc61"
+    },
+    {
+      "name": "codex run with one message mid-run and a resumed stream, scripted model",
+      "unit": "ms",
+      "before": null,
+      "after": 10156,
+      "n": 1,
+      "where": "local",
+      "source": "agents.run_steer metric codex_run_ms; private control plane and KVM host, both built from this commit, in a throwaway sandbox; run 20261221T011130-71cc61"
+    },
+    {
+      "name": "opencode run with one message mid-run and a resumed stream, scripted model",
+      "unit": "ms",
+      "before": null,
+      "after": 20143,
+      "n": 1,
+      "where": "local",
+      "source": "agents.run_steer metric opencode_run_ms; private control plane and KVM host, both built from this commit, in a throwaway sandbox; run 20261221T011130-71cc61"
+    },
+    {
+      "name": "pi run with one message mid-run and a resumed stream, scripted model",
+      "unit": "ms",
+      "before": null,
+      "after": 5920,
+      "n": 1,
+      "where": "local",
+      "source": "agents.run_steer metric pi_run_ms; private control plane and KVM host, both built from this commit, in a throwaway sandbox; run 20261221T011130-71cc61"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/agentRuns/agentRuns.int.test.ts: a run whose process is killed is reported failed, and its stream ends",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/agentRuns/agentRuns.int.test.ts (fresh Postgres 16 with both migration lanes applied)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the process check removed from agentRuns/service.ts the stream never ends: 'this test timed out after 30000ms', 0 pass, 1 fail"
+    },
+    {
+      "id": "verify/giga/checks_agent_runs.py::agents.run_steer",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=/root/targets.json python3 giga.py run --target rig --cost light,heavy --match agents.run_steer --parallel 1: PASS (547.6 s, most of it the first build of the pt-agents image)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "dd0b8d8c56e645e95745c9dc53488d59c0de0c95",
+      "result": "pass",
+      "detail": "agents.run_steer passed on a real VM: the 4 real CLIs each answered both messages, event numbers had no gap, and a stream reopened halfway gave exactly the rest. Rig: private control plane and KVM host, both built from this commit, in a throwaway sandbox; run 20261221T011130-71cc61.",
+      "source": "cd verify/giga && GIGA_TARGETS=/root/targets.json python3 giga.py run --target rig --cost light,heavy --match agents.run_steer --parallel 1"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a run answered by a real model at this commit",
+      "why": "the check uses a scripted model endpoint inside the sandbox, so no model account is needed"
+    },
+    {
+      "what": "runs across a sandbox stop and start",
+      "why": "the check keeps one sandbox running from start to end"
+    },
+    {
+      "what": "the pre-prod gate",
+      "why": "it was not run for this stack; the feature is off by default and the release gate runs the same giga check before prod"
+    }
+  ],
+  "rollback": "off unless an org has both the agents grant and flags.agent_profiles; or revert the PR. It has no migration, and the control plane stores nothing.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4662"
+  ]
+}

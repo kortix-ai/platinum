@@ -1,0 +1,100 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "heartbeat-template-dirs-egress",
+ "pr": 2829,
+ "commit": "55a7f99182da7211cd56db8f826d62b45315f220",
+ "claim": "A host's presence heartbeat reads only the template rows naming dirs it reported: 437,841 + 270,346 B of DataRows per beat on prod become 0 + 33,852 B (mean of 7 hosts).",
+ "metrics": [
+  {
+   "name": "reapTemplates keep-set statement, DataRow bytes per presence beat",
+   "unit": "bytes",
+   "before": 437841,
+   "after": 0,
+   "n": 7,
+   "where": "prod",
+   "window": "2026-11-05T15:40Z/2026-11-05T16:05Z",
+   "source": "read-only psql on pt-cp: sum(7 + 4 + octet_length(dir)) over the old statement (5,413 rows, same for every host); new statement run with each of the 7 live hosts' stored templatePresence names as input returned 0 rows on all 7"
+  },
+  {
+   "name": "templateManifests statement, DataRow bytes per presence beat",
+   "unit": "bytes",
+   "before": 270346,
+   "after": 33852,
+   "n": 7,
+   "where": "prod",
+   "window": "2026-11-05T15:40Z/2026-11-05T16:05Z",
+   "source": "read-only psql on pt-cp: sum(7 + 12 + octet_length(key) + octet_length(dir) + octet_length(path_dir)) over the old statement (1,336 rows); new statement per host with its stored hasRootfs names: 7,192-41,916 B (50-296 rows), mean 33,852"
+  },
+  {
+   "name": "presence-beat executions of the two statements in the egress trace",
+   "unit": "executions",
+   "before": 113,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-05T14:55Z/2026-11-05T14:59Z",
+   "source": "pg_stat_activity 0.1 s sampling joined to per-socket ss bytes, 258 s: keep-set 53 executions (~73 KB/s), manifests 60 executions (~42 KB/s)"
+  },
+  {
+   "name": "keep-set statement execution time (host_12592 list, 1,075 names)",
+   "unit": "ms",
+   "before": 15.1,
+   "after": 12.2,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-05T15:50Z/2026-11-05T15:55Z",
+   "source": "EXPLAIN (ANALYZE, BUFFERS) read-only on pt-cp: old HashAggregate union 702 buffers; new Hash Anti Join on the same 702 buffers"
+  }
+ ],
+ "tests": [
+  {
+   "id": "hostTemplateDirs.int.test.ts::a presence beat reads only the rows that can change its answer",
+   "kind": "integration",
+   "command": "cd apps/api && bun test ./src/hostTemplateDirs.int.test.ts (Postgres 16)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with main's hosts.ts the two statements returned [{rows:99},{rows:33}] = 132 rows for one beat (expected <= 5)"
+  },
+  {
+   "id": "hostTemplateDirs.int.test.ts::reapTemplates and templateManifests equal what the whole-table reads decided",
+   "kind": "integration",
+   "command": "cd apps/api && bun test ./src/hostTemplateDirs.int.test.ts",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "hostTemplateDirs.int.test.ts::an empty keep-set reaps nothing (fail-closed), evaluated in the same statement",
+   "kind": "integration",
+   "command": "cd apps/api && bun test ./src/hostTemplateDirs.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "main has no hostTemplateDirs module (the guard lived in hosts.ts JS)"
+  },
+  {
+   "id": "hosts.reapTemplates.int.test.ts::a directory named by a live row's rootfs_path is kept, even when the row was renamed",
+   "kind": "integration",
+   "command": "cd apps/api && bun test ./src/hosts.reapTemplates.int.test.ts",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "55a7f99182da7211cd56db8f826d62b45315f220",
+   "result": "pass",
+   "detail": "local bun 1.4.2 + postgres:16, rebased on main with #2826: hostTemplateDirs 3/3, hosts.reapTemplates 1/1, hosts.heartbeatNarrowMetadata (#2826), dbEgress.guard, heartbeatMetadataRace, probation 35/35; api/hosts.recovery 37/37; before the rebase also hostMemMetric, templatePrewarm.publish, versionSkew, peerGroups, hostStats.poison, templateResidency; tsc --noEmit clean",
+   "source": "apps/api: bun test with the files named in detail, against the shared pt-pg16-int container"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test: no giga check",
+   "why": "the change is in the host-only heartbeat response (reapTemplates/templateManifests); no public API surface a giga check can drive. The int test drives the real heartbeat route and holds both answers to the old statements"
+  },
+  {
+   "what": "pre-prod gate run and prod after-number from the socket trace",
+   "why": "the gate is not mandatory yet and this PR changes no latency path a user sees; after deploy, rerun the pg_stat_activity x ss trace and the per-host byte query from the PR body"
+  }
+ ],
+ "rollback": "Revert the PR: the heartbeat reads the whole keep-set and every ready manifest again. No schema or config change."
+}

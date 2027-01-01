@@ -21,6 +21,12 @@ export interface RegionDef {
    *  inert. Set it per region once a second region has its own bucket, so the
    *  create path can refuse a placement the host could not materialize. */
   bucket?: string;
+  /** ISO 3166-1 alpha-2: an override for the country an IP lookup places this region's hosts
+   *  in, which is where a sandbox with no proxy appears to be (a browser with no proxy and no
+   *  place of its own presents its languages and timezone, browsers/service.ts). Optional and
+   *  normally unset: the country comes from the region's hosts' zones (DATACENTER_COUNTRIES,
+   *  regions.ts egressCountryForRegion). Set it only for hosts whose zone names no country. */
+  egress_country?: string;
 }
 
 // Launch set — the public-region PRESETS. A caller picks a preset (eu-west now,
@@ -37,4 +43,16 @@ export interface RegionDef {
 export const DEFAULT_REGIONS: Record<string, RegionDef> = {
   'eu-west': { label: 'EU West', datacenters: ['eu-west', 'fr-par', 'nl-ams'] },
   'us-east': { label: 'US East', datacenters: ['us-east'] },
+};
+
+// Datacenter or zone name prefix → the country an IP lookup places hosts there in. A host's zone
+// is matched first (nl-ams-2 is nl-ams), else its datacenter tag (regions.ts countryOfDatacenter).
+// A preset key such as eu-west is deliberately absent: one public region spans countries by
+// deployment (Development's eu-west hosts are Scaleway Paris, fr-par; Production's are Scaleway
+// Amsterdam, nl-ams-2), so only the zone says where a host is.
+export const DATACENTER_COUNTRIES: Readonly<Record<string, string>> = {
+  'fr-par': 'FR',  // Scaleway Paris
+  'nl-ams': 'NL',  // Scaleway Amsterdam
+  'pl-waw': 'PL',  // Scaleway Warsaw
+  'us-east': 'US', // the datacenter of the us-east region (DEFAULT_REGIONS)
 };

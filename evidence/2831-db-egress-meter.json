@@ -1,0 +1,131 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "db-egress-meter",
+ "pr": 2831,
+ "commit": "f523c43be5ec77fecf4b71df3b762c5b6f361384",
+ "claim": "Every control-plane and cas-gc database statement's reply bytes are counted in the driver; [db.egress] logs the top 10 every 5 min and pages above 2 MB/s over 15 min.",
+ "metrics": [
+  {
+   "name": "bytes attributed to a 50k-row x 200 B statement pipelined between two 1-row statements on one connection",
+   "unit": "bytes",
+   "before": 0,
+   "after": 10550053,
+   "n": 1,
+   "where": "local",
+   "window": "2026-11-05T14:10Z/2026-11-05T14:12Z",
+   "source": "postgres(url, { max: 1, egress }) against postgres:16, unsafe select 1 / select repeat('x', 200) from generate_series(1, 50000) / select 1 written back to back; revision-2 patch reports nothing, revision 3 reports 10,550,053 = 50,000 x 211 B DataRows + 53 B framing, and 61 B to each 1-row statement"
+  },
+  {
+   "name": "meter cost per completed statement, prepared statement text",
+   "unit": "ns",
+   "after": 5,
+   "n": 2000000,
+   "where": "local",
+   "window": "2026-11-05T14:30Z/2026-11-05T14:31Z",
+   "source": "bun 1.4.2 microbenchmark: EgressMeter.hook('req') called 2,000,000 times with one 829-char drizzle select string; 93 ns with a freshly built string per call, ~0.9 us on a cache miss that normalizes"
+  },
+  {
+   "name": "driver read of 50k rows x 200 B, egress hook off vs on (second alternation)",
+   "unit": "ms",
+   "before": 12.33,
+   "after": 12.69,
+   "n": 20,
+   "where": "local",
+   "window": "2026-11-05T14:30Z/2026-11-05T14:31Z",
+   "source": "bun 1.4.2, postgres:16 on localhost, one max:1 prepared client per run, 20 reads each, hook off/on/off/on: 13.27/14.31 ms then 12.33/12.69 ms; one-row prepared read 86/76 us then 75/74 us (n=2000)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "egressMeter.int.test.ts::simple protocol: a 50k-row reply and a 1-row reply pipelined on one connection each get their own bytes",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/db/egressMeter.int.test.ts (Postgres 16)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with patch revision 2 all 5 tests fail: report counts [0,0,0] where [1,1,1] were expected; with a mutant that attributes each socket read to the statement in flight at its arrival, 4 of 5 fail (the 1-row statements pipelined around the big one get no report)"
+  },
+  {
+   "id": "egressMeter.int.test.ts::a pipelined BEGIN's group: BEGIN, a big and a small statement behind it, and COMMIT each get their own bytes",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/db/egressMeter.int.test.ts (Postgres 16)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "revision 2: no report for any statement; socket-read mutant: report counts off by one"
+  },
+  {
+   "id": "egressMeter.int.test.ts::db/client.ts pools report into the process meter under their pool name",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/db/egressMeter.int.test.ts (Postgres 16)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "revision 2: the req pool's window has no entry for the probe statement (length 0, expected 1)"
+  },
+  {
+   "id": "egressMeter.test.ts::distinct statements are capped: the overflow is (other), and an idle window frees slots",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/db/egressMeter.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "main has no db/egressMeter.ts: the file fails to import"
+  },
+  {
+   "id": "egressMeter.test.ts::judges only a covered span, alerts once over, again after the re-alert interval, and says when it is back under",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/db/egressMeter.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "main has no db/egressMeter.ts: the file fails to import"
+  },
+  {
+   "id": "egressMeter.int.test.ts::a child process that imports db/client.ts and queries prints exactly its own stdout, and no egress line anywhere",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/db/egressMeter.int.test.ts (Postgres 16)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the first revision of this PR (reporter started by db/client.ts, lines on stdout) the child's stdout carried '[db.egress] window=0s (exit, partial) ...' and 3 top lines after its JSON; the same leak failed requestMeter.concurrency.int.test.ts in CI with 'JSON Parse error: Unexpected identifier db', reproduced locally"
+  },
+  {
+   "id": "egressMeter.int.test.ts::a process that opts in reports its windows on stderr, never on stdout",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/db/egressMeter.int.test.ts (Postgres 16)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "first revision: the opted-in child's [db.egress] exit report went to stdout"
+  },
+  {
+   "id": "requestMeter.concurrency.int.test.ts::two independent Bun processes settle the identical receipt concurrently and charge it exactly once",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/requestMeter.concurrency.int.test.ts (Postgres 16)",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "f523c43be5ec77fecf4b71df3b762c5b6f361384",
+   "result": "pass",
+   "detail": "on gh/main 6ea3a8e5a: all 20 src/db int suites pass (egressMeter.int 7/7); 8 requestMeter int files pass (concurrency 1/1, failed on the first revision with the CI JSON Parse error); 25 other child-spawning int tests pass; requestSettlement int 13/13 + 1/1; egressMeter unit 17/17 and related unit files pass; giga unittest 686 ok; tsc clean",
+   "source": "local bun 1.4.2 + postgres:16 (pt-pg16-int)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test: verify/giga/checks_meta.py::meta.db_egress_counters ships here but has not run against a live target",
+   "why": "no deployed control plane runs this commit, and a local control plane on the shared test database is not migrated to head; the pre-prod gate runs the release's verify/giga (this check included) on the load lane"
+  },
+  {
+   "what": "prod after-number: the control plane's and cas-gc's [db.egress] rate and top statements",
+   "why": "needs this commit deployed; the first [db.egress] window on prod is 5 min after the CP rollout and the cas-gc's on its next 04:09 UTC run"
+  },
+  {
+   "what": "preprod gate run on this head",
+   "why": "not run from this session; the change adds one comparison and add per backend message and one callback per statement, measured locally above"
+  }
+ ],
+ "rollback": "Revert the PR (the patch returns to revision 2). Without a revert: PT_DB_EGRESS=0 and a restart removes the driver hook entirely; app_config limits.db_egress_budget_mbps=0 silences the alert live.",
+ "links": [
+  "apps/api/src/db/egressMeter.ts",
+  "apps/api/patches/postgres@3.4.9.patch"
+ ]
+}

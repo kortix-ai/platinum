@@ -1,0 +1,119 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "vol-reapers-live-volume-indexes",
+  "pr": 3257,
+  "commit": "13ab4f089212580f37ca2b7c23191cb6e39364b3",
+  "claim": "The minute reapers read live temporary and owned volumes from partial indexes: temporary reap 5,050 to 2 buffers, owned reap 14,000 to 1,460 volumes buffers at 331k volume rows.",
+  "metrics": [
+    {
+      "name": "temporary_volume_reap_buffers",
+      "unit": "shared buffers",
+      "before": 5050,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "Throwaway DB volgap_test_NNNNN (both migration lanes), 331,020 volumes (104,353 live, 20 temporary), 500k volume_mounts; without vs with the new indexes: EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) SELECT * FROM volumes WHERE driver = 'vold' AND temporary = true AND deleted_at IS NULL AND COALESCE(temp_heartbeat_at, created_at) < now() - make_interval(secs => 600) AND NOT EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = volumes.id AND m.unmounted_at IS NULL AND m.state IN (LIVE_MOUNT_STATES, 'parked', 'lost')) LIMIT 500; warm run"
+    },
+    {
+      "name": "temporary_volume_reap_time",
+      "unit": "ms",
+      "before": 16.0,
+      "after": 0.06,
+      "n": 2,
+      "where": "local",
+      "source": "Same EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) as temporary_volume_reap_buffers, Execution Time of the warm run (cold run before: 65.9 ms; after: 0.149 ms)"
+    },
+    {
+      "name": "owned_volume_reap_volumes_buffers",
+      "unit": "shared buffers",
+      "before": 14000,
+      "after": 1460,
+      "n": 2,
+      "where": "local",
+      "source": "Same DB (6,666 live owned): EXPLAIN (ANALYZE, BUFFERS, COSTS OFF) SELECT v.* FROM volumes v LEFT JOIN sandboxes s ON s.id = v.attached_to WHERE v.driver = 'vold' AND v.deleted_at IS NULL AND (v.mount_path = '/' OR v.delete_with_sandbox) AND (s.deleted_at IS NOT NULL OR (v.attached_to IS NULL AND v.created_at < now() - interval '15 minutes')) AND NOT EXISTS (SELECT 1 FROM volume_mounts m WHERE m.volume_id = v.id AND m.unmounted_at IS NULL) [after: ORDER BY v.attached_to] LIMIT 200; volumes buffers, warm run"
+    },
+    {
+      "name": "owned_volume_reap_time",
+      "unit": "ms",
+      "before": 69.5,
+      "after": 30.2,
+      "n": 2,
+      "where": "local",
+      "source": "Same EXPLAIN as owned_volume_reap_volumes_buffers, Execution Time of the warm run (before runs 358.9 and 69.5 ms; after runs 42.6 and 30.2 ms). The rest of the after time is the existing per-volume live-mount anti-join, 6,666 probes"
+    },
+    {
+      "name": "seconds from a root_volume sandbox's delete to its root volume reading 404",
+      "unit": "s",
+      "after": 5.2,
+      "n": 1,
+      "where": "bench",
+      "source": "giga check volume.deep.root_volume_goes_with_its_sandbox metric root_volume_reaped_s on the test rig running volgap/integration at 32235b1ab482 (run 20261111T232828-99d114)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/stallReadIndexes.int.test.ts: the minute reaper finds sandbox-owned volumes in volumes_vold_owned_live_idx, not every volume; the minute reaper finds stale temporary volumes in volumes_vold_temp_live_idx, not every volume",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://.../volgap_test_NNNNN bun test src/vol/stallReadIndexes.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "New indexes dropped on a fresh throwaway DB: 10 pass, 2 fail. Expected to contain: \"volumes_vold_owned_live_idx\" (plan used volumes_vold_org_live_id_idx + Filter on mount_path); Expected to contain: \"volumes_vold_temp_live_idx\" (plan used volumes_vold_org_live_id_idx + Filter on temporary). With them: 12 pass."
+    },
+    {
+      "id": "apps/api/src/vol/stallReadIndexes.int.test.ts: a billing flush finds a root mount, ended or not, in volume_mounts_sandbox_path_idx",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/stallReadIndexes.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api: rootVolume, deleteRace, exclusiveMounts and retentionIncremental integration tests, migration lint, typecheck",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/stallReadIndexes.int.test.ts src/vol/rootVolume.int.test.ts src/vol/deleteRace.int.test.ts src/vol/exclusiveMounts.int.test.ts src/vol/retentionIncremental.int.test.ts && bun src/db/lint-migrations.ts && bunx tsc --noEmit -p .",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.root_volume_goes_with_its_sandbox",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target rig --check volume.deep.root_volume_goes_with_its_sandbox --parallel 1 (org override rootVolume true for the run; 1 pass, 0 fail, root volume 404 5.2 s after the delete)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "13ab4f089212580f37ca2b7c23191cb6e39364b3",
+      "result": "pass",
+      "detail": "Tests workflow on the PR head: api-int (every *.int.test.ts against a database migrated through both lanes, including the new hand migration), api-unit, api-typecheck, shadow-db, drift, immutability and lint all pass.",
+      "source": "gh pr checks 3257; https://github.com/kortix-ai/platinum/actions/runs/43103737916"
+    },
+    {
+      "kind": "giga",
+      "commit": "13ab4f089212580f37ca2b7c23191cb6e39364b3",
+      "result": "pass",
+      "detail": "volume.deep.root_volume_goes_with_its_sandbox: 1 pass, 0 fail on a test rig (control plane plus two hosts, real S3) running branch volgap/integration at 32235b1ab482, which contains this PR's commit 13ab4f08. The root volume read 200 while the box lived and 404 5.2 s after its delete.",
+      "source": "PATCH /internal/admin/org-overrides/$ORG {\"set\":{\"rootVolume\":true}}; python3 verify/giga/giga.py run --target rig --check volume.deep.root_volume_goes_with_its_sandbox --parallel 1 (run 20261111T232828-99d114); override unset after"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test of the reaper plans on the lane",
+      "why": "Which index a background reaper's statement uses is a database plan, not observable through the public API a giga check drives."
+    },
+    {
+      "what": "production effect on the reaper's volumes reads",
+      "why": "Not deployed: the owner merges and deploys, and the hand migration is applied with psql at deploy."
+    },
+    {
+      "what": "live-dev eval and pre-prod gate run",
+      "why": "Not deployed: the owner merges and deploys."
+    }
+  ],
+  "rollback": "Revert the PR; the code reads correctly with or without the indexes. To remove the indexes: DROP INDEX CONCURRENTLY volumes_vold_temp_live_idx; DROP INDEX CONCURRENTLY volumes_vold_owned_live_idx;",
+  "links": [
+    "apps/api/migrations/2026-11-12-volumes-reaper-live-indexes.sql",
+    "apps/api/src/vol/stallReadIndexes.int.test.ts"
+  ]
+}

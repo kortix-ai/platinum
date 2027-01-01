@@ -17,6 +17,8 @@
  *            (rounded — see meterRamGibSecs)
  *   storage  quantity = GiB-SECONDS, but the price is per GiB-HOUR,
  *            so micros = qty * price / 3600
+ *   gpu      quantity = GPU-SECONDS, priced per GPU-HOUR, so /3600 as well
+ *            (only while the model has a price — see meterGpu)
  *
  * That /3600 is the one every reader has to remember, and forgetting it
  * overstates storage revenue by 3600x. It is applied here exactly once.
@@ -38,16 +40,17 @@
  * permanently forgave 1,106,212,767 µ$ — 9.5% of wall-clock revenue, about 86x
  * the sub-second floor this file's comments used to call the dominant loss.
  *
- * The sampler now advances the watermark only to the instant it actually
- * billed, so an interval longer than this is settled across consecutive cycles:
- * 900s of debt retired every 60s cycle, i.e. a backlog drains at ~15x
- * wall-clock. What this constant bounds today is the size of ONE settlement —
- * the blast radius of a single bad anchor, and the amount of catch-up any one
- * cycle can put on a customer's bill — not the total ever billed.
+ * What it bounds now is narrower still: an ORDINARY settlement, and the line
+ * past which a settlement counts as catch-up (the sampler's capped= counter).
+ * It no longer decides segment isolation; settlementTruncated does. Catch-up
+ * itself is bounded by billing.max_arrears_secs
+ * (see catchUpCapSecs), not by this. Retiring 900 s of debt per cycle assumed a
+ * 60 s cycle; prod 2026-10-28 had ~12 min cycles while 20 h behind, so the
+ * backlog drained at ~1.3x wall-clock, and every stop/archive/delete flush
+ * wrote off everything past 900 s though it was well inside the arrears bound.
  *
- * The total IS bounded, deliberately and separately, by billing.max_arrears_secs
- * (see MAX_ARREARS_SECS_DEFAULT): past that the excess is written off, counted
- * into platinum_billing_forgiven_secs_total and logged. Explicit and alarmed,
+ * Past billing.max_arrears_secs the excess is written off, counted into
+ * platinum_billing_forgiven_secs_total and logged. Explicit and alarmed,
  * rather than silent and structural.
  */
 export const MAX_SAMPLE_SECS = 900;
@@ -76,13 +79,109 @@ export const MAX_SAMPLE_REQUESTS = 10_000_000;
  * is the whole reason a cell runtime wants it: a hibernated cell burns no CPU
  * and no RAM, so any time-based unit bills it at zero while it is doing work.
  */
-export type SamplePrices = { cpu: number; ram: number; storage: number; requests: number };
+export type SamplePrices = {
+  cpu: number; ram: number; storage: number; requests: number;
+  /** Per GB-HOUR for an archived sandbox's disk. Absent = the ordinary storage price. */
+  archivedStorage?: number;
+  /** Per GPU-HOUR, by model (gpuPricing.ts). Absent = GPUs are not priced. */
+  gpuHour?: GpuHourPrices;
+  /** Every GPU price table and when it took effect, oldest first. Absent = gpuHour holds for any time. */
+  gpuVersions?: readonly GpuPriceVersion[];
+};
+
+export type GpuPriceVersion = { fromMs: number; prices: GpuHourPrices };
+
+/** The price of one GPU for one hour: `default`, and by PCI id for every model priced apart from it. */
+export type GpuHourPrices = { default: number; [pciId: string]: number };
+
+/**
+ * How often an ARCHIVED sandbox's storage is settled, in seconds.
+ *
+ * Archived boxes outnumber live ones by two orders of magnitude and their shape
+ * never changes, so settling each one every 60s cycle would multiply the
+ * sampler's write load for nothing. They are picked up once their storage
+ * watermark is this old instead.
+ *
+ * Hourly, the unit their price is quoted in. It was 600 s: prod 2026-11-05 had
+ * 66,981 archived candidates against 229 running and 1,523 stopped, so ~112
+ * archived settlements a second, ~97% of the sampler's candidate read (billed
+ * PlanetScale egress, Frankfurt -> Paris) and of its watermark and segment
+ * writes. Hourly is a sixth of that for the same total: every second is still
+ * settled, in one complete settlement (catchUpCapSecs is billing.max_arrears_secs,
+ * 24 h by default), and a delete or unarchive settles the tail since the last
+ * settlement itself (finalizeInterval fromArchived), so nothing waits for the
+ * next one. What moves is when an archived second is debited: within the hour
+ * instead of within ten minutes. The cadence a cycle actually uses is
+ * archivedSettleSecs(), which holds it under the arrears line.
+ *
+ * It no longer has to stay below MAX_SAMPLE_SECS. A settlement that reaches
+ * MAX_SAMPLE_SECS used to be isolated into its own segment, so a cycle that ran
+ * longer than 900 s (prod 2026-10-28: 400-760 s cycles plus the wait) closed and
+ * reopened every archived segment on every settlement, ~2.5 M rows a day. Only
+ * a TRUNCATED settlement (settlementTruncated) is isolated now, and a long but
+ * complete one extends its open segment like any other.
+ */
+export const ARCHIVED_SETTLE_SECS = 3_600;
+
+/** The old cadence, kept where catch-up is capped at MAX_SAMPLE_SECS (see archivedSettleSecs). */
+export const ARCHIVED_SETTLE_SECS_UNBOUNDED = 600;
+
+/**
+ * The archived cadence one sampler cycle uses, given billing.max_arrears_secs.
+ *
+ * An archived interval must never reach either line a settlement is cut at:
+ *   - write-off: past max_arrears_secs the excess is forgiven, so the cadence
+ *     is held to half of it (cycles have run 12 minutes late under load);
+ *   - catch-up cap: with the bound disabled (<= 0) one settlement bills at most
+ *     MAX_SAMPLE_SECS, and an hourly cadence would retire 900 s an hour and fall
+ *     behind for good, so the old 600 s applies there.
+ */
+export function archivedSettleSecs(maxArrearsSecs: number): number {
+  if (!Number.isFinite(maxArrearsSecs) || maxArrearsSecs <= 0) return ARCHIVED_SETTLE_SECS_UNBOUNDED;
+  return Math.max(60, Math.min(ARCHIVED_SETTLE_SECS, Math.floor(maxArrearsSecs / 2)));
+}
+
+/** The per-GB-hour price this state's disk is billed at. */
+export function storagePriceFor(state: string | null | undefined, prices: SamplePrices): number {
+  return state === 'archived' ? (prices.archivedStorage ?? prices.storage) : prices.storage;
+}
+
+/**
+ * The per-GPU-hour price of a model (sandboxes.gpu_model, a PCI id); an unknown one is priced at the default.
+ * 0 = not priced: its GPU-seconds are only recorded.
+ */
+export function gpuPriceFor(model: string | null | undefined, prices: Pick<SamplePrices, 'gpuHour'>): number {
+  const table = prices.gpuHour;
+  if (!table) return 0;
+  return num(model && Object.hasOwn(table, model) ? table[model] : table.default);
+}
+
+/**
+ * How far one settlement of running time from baseMs may go, and its prices. An
+ * interval that crosses a GPU price change stops there; the caller settles the
+ * rest separately. A second belongs to the price in force when it started, so
+ * the stop is a whole number of seconds from baseMs.
+ */
+export function gpuPriceSpan(shape: Pick<MeterShape, 'gpus'>, prices: SamplePrices, baseMs: number, endMs: number): { prices: SamplePrices; endMs: number } {
+  const all = prices.gpuVersions;
+  if (!all || !(num(shape.gpus) > 0)) return { prices, endMs };
+  const next = all.find((v) => v.fromMs > baseMs);
+  const stop = next ? baseMs + Math.ceil((next.fromMs - baseMs) / 1000) * 1000 : endMs;
+  return {
+    prices: { ...prices, gpuHour: all.findLast((v) => v.fromMs <= baseMs)?.prices },
+    endMs: Math.min(stop, endMs),
+  };
+}
 
 /** The billable shape of a sandbox for one interval. */
 export type MeterShape = {
   cpu: number | null;
   ramMb: number | null;
   diskGb: number | null;
+  /** Whole GPUs held while it runs (sandboxes.gpus). */
+  gpus?: number | null;
+  /** Their model (sandboxes.gpu_model), which picks their price. */
+  gpuModel?: string | null;
 };
 
 /** Coerce anything to a finite number; a NaN in a price must never become NaN money. */
@@ -91,12 +190,49 @@ export const num = (v: unknown): number => {
   return Number.isFinite(n) ? n : 0;
 };
 
-/** Seconds between two instants, floored at 0 and capped at MAX_SAMPLE_SECS. */
-export function boundedSecs(fromMs: number, toMs: number): number {
+/** Seconds between two instants, floored at 0 and capped at `capSecs` (MAX_SAMPLE_SECS by default). */
+export function boundedSecs(fromMs: number, toMs: number, capSecs: number = MAX_SAMPLE_SECS): number {
   if (!Number.isFinite(fromMs) || !Number.isFinite(toMs)) return 0;
   const secs = Math.floor((toMs - fromMs) / 1000);
   if (!Number.isFinite(secs)) return 0;
-  return Math.min(Math.max(secs, 0), MAX_SAMPLE_SECS);
+  return Math.min(Math.max(secs, 0), capSecs);
+}
+
+/**
+ * Did a settlement bill fewer whole seconds than the span it was asked to cover?
+ *
+ * `fromMs` is the base the seconds were billed from and `untilMs` the instant
+ * the settlement could have reached (the sample instant, or the flush's endAt).
+ * True exactly when the cap clipped `secs`: an unclipped settlement bills
+ * floor(span), so the two can only disagree when the cap fired. Whatever is past
+ * `secs` is then either carried into the next settlement or written off, and in
+ * both cases this settlement is not an ordinary continuation of the last one.
+ *
+ * This, and not `secs >= MAX_SAMPLE_SECS`, is what isolates a settlement into
+ * its own 'cap' segment. Since catch-up bills everything inside
+ * billing.max_arrears_secs in one settlement (catchUpCapSecs), a settlement of
+ * 960 s is usually complete: its span equals what it billed to within the
+ * sub-second the next settlement picks up, so it is uniform and apportionable
+ * like any other. Isolating it anyway cost prod two segment writes per archived
+ * box per sampler cycle whenever a cycle ran past 900 s.
+ */
+export function settlementTruncated(fromMs: number, untilMs: number, secs: number): boolean {
+  if (!Number.isFinite(fromMs) || !Number.isFinite(untilMs)) return false;
+  return Math.floor((untilMs - fromMs) / 1000) > secs;
+}
+
+/**
+ * The most ONE settlement may bill when it is catching up: everything inside
+ * billing.max_arrears_secs, so a sandbox that fell behind is current again
+ * after a single settlement instead of retiring MAX_SAMPLE_SECS per cycle.
+ *
+ * With the bound disabled (<= 0) catch-up is unbounded in total, so each
+ * settlement keeps the MAX_SAMPLE_SECS blast radius rather than taking an
+ * arbitrarily old anchor in one lump.
+ */
+export function catchUpCapSecs(maxArrearsSecs: number): number {
+  if (!Number.isFinite(maxArrearsSecs) || maxArrearsSecs <= 0) return MAX_SAMPLE_SECS;
+  return Math.max(MAX_SAMPLE_SECS, Math.floor(maxArrearsSecs));
 }
 
 /**
@@ -115,7 +251,7 @@ export function computeSampleSecs(args: MeterBaseArgs & { sampledAtMs: number })
   return boundedSecs(base, args.sampledAtMs);
 }
 
-export type MeterBaseArgs = {
+type MeterBaseArgs = {
   anchorMs: number | null;
   createdAtMs: number;
   startedAtMs: number | null;
@@ -237,6 +373,23 @@ export function settledThroughMs(
   return Math.min(baseMs + baseSubMs + secs * 1000, sampledAtMs);
 }
 
+/**
+ * Where the sampler settles a resource (compute or storage) through after a cycle.
+ *
+ * `secs` is floor(elapsed), so settling through the sample instant stepped over
+ * the 0-999 ms remainder every cycle and it was never billed (measured locally:
+ * ~0.45% of metered compute, ~0.8% of storage). Advancing by exactly the seconds
+ * billed carries the remainder into the next cycle instead, where it is billed.
+ * Sampler only: the flushes keep their exact-to-the-instant settlement, which
+ * the stop/crash paths and the cutover boundary depend on; a remainder still
+ * open when the sandbox stops (or is archived) is settled by that flush.
+ */
+export function computeSettledThroughMs(
+  baseMs: number, secs: number, sampledAtMs: number, baseSubMs: 0 | 1 = 0,
+): number {
+  return Math.min(baseMs + baseSubMs + secs * 1000, sampledAtMs);
+}
+
 // ── quantities ─────────────────────────────────────────────────────────────
 
 /** vCPU-seconds. */
@@ -260,6 +413,27 @@ export function meterRamGibSecs(secs: number, shape: MeterShape): number {
 /** GiB-seconds of disk. Priced per GiB-HOUR, so see meterStorageMicros. */
 export function meterStorageGibSecs(secs: number, shape: MeterShape): number {
   return secs * num(shape.diskGb);
+}
+
+/**
+ * The GPUs of `secs` of compute, on top of its vCPU and RAM. Their GPU-seconds are in exactly one of two places, so no
+ * reader can count them twice, and `gpu_secs` is on it either way:
+ *
+ *   not priced  on the interval's cpu row (`onCpuRow`), beside its quantity: no sum of cost can meet them, and the
+ *               sandbox writes no extra row
+ *   priced      a `gpu` row of its own: quantity = GPU-SECONDS, against a price per GPU-HOUR
+ *
+ * Nothing at all for a sandbox without GPUs.
+ */
+export function meterGpu(secs: number, shape: MeterShape, prices: SamplePrices) {
+  const gpuSecs = secs * num(shape.gpus);
+  if (!(gpuSecs > 0)) return { onCpuRow: {}, rows: [] };
+  const price = gpuPriceFor(shape.gpuModel, prices);
+  if (!(price > 0)) return { onCpuRow: { gpuSecs }, rows: [] };
+  return { onCpuRow: {}, rows: [{
+    sizeClass: 'gpu' as const, storageTier: null, quantity: gpuSecs, unitPriceMicros: price,
+    micros: meterGpuMicros(gpuSecs, price), gpuSecs,
+  }] };
 }
 
 // ── money ──────────────────────────────────────────────────────────────────
@@ -304,6 +478,11 @@ export function meterRamMicros(qty: number, prices: SamplePrices): number {
 /** GiB-SECONDS against a per-GiB-HOUR price. The /3600 lives here and nowhere else. */
 export function meterStorageMicros(qty: number, prices: SamplePrices): number {
   return qty * prices.storage / 3600;
+}
+
+/** GPU-SECONDS against a per-GPU-HOUR price (gpuPriceFor), divided here as storage's is. */
+export function meterGpuMicros(qty: number, pricePerHour: number): number {
+  return qty * pricePerHour / 3600;
 }
 
 /**

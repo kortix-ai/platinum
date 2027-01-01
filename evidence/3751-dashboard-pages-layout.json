@@ -1,0 +1,80 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "dashboard-pages-layout",
+  "pr": 3751,
+  "commit": "501a8f6c849dcc7f3c9cc1443531292f984404d7",
+  "claim": "Runners, Workers, Apps and Organization move onto shared page layouts, and 51 solid primary buttons in the dashboard become the one accent main action.",
+  "metrics": [
+    {
+      "name": "dashboard buttons on the solid primary variant outside the sign-in screen",
+      "unit": "buttons",
+      "before": 51,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "git grep -nE \"variant[:=] ?[\\\"']primary[\\\"']|\\? ?'primary' ?:\" $REV -- 'apps/web/app/dashboard/*.tsx' 'apps/web/app/dashboard/*.ts' 'apps/web/components/*.tsx' | grep -v pt-login-submit | grep -v \"'aria-pressed'\" | wc -l, at origin/main f8ede0eb7 (51) and 501a8f6c849d (0)"
+    },
+    {
+      "name": "uppercase letter-spaced labels on the Organization page (OrganizationTab.tsx and PlanPanel.tsx)",
+      "unit": "labels",
+      "before": 16,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "git grep -c \"uppercase tracking-wider\" $REV -- apps/web/app/dashboard/OrganizationTab.tsx apps/web/app/dashboard/PlanPanel.tsx, summed, at f8ede0eb7 (16) and 501a8f6c849d (0)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_dashboard.py::web.dashboard_settings_rows",
+      "kind": "giga",
+      "command": "giga check web.dashboard_settings_rows: GET the web origin /dashboard, fetch every linked stylesheet, require the .dx-sgroup-head and .dx-meter-track rules",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against https://www.platinum.dev (prod, without this PR): Fail /dashboard ships no styles for group head, usage meter; against this branch on localhost:3000: pass, 2 stylesheets"
+    },
+    {
+      "id": "verify/giga/test_web_dashboard.py",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_web_dashboard (9 pass)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/web/test/button-variant-rule.test.ts: no dashboard button uses the primary variant outside the sign-in screen",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/button-variant-rule.test.ts (2 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on an origin/main f8ede0eb7 worktree: 0 pass, 2 fail; the first lists 51 lines, e.g. app/dashboard/RunnersTab.tsx:1429 ConnectBtn variant 'primary' (Add repositories)"
+    },
+    {
+      "id": "apps/web web-unit suite",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test (583 pass, 0 fail at 501a8f6c849d)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "501a8f6c849dcc7f3c9cc1443531292f984404d7",
+      "result": "pass",
+      "detail": "tsc --noEmit clean, eslint 0 errors, bun test test 583/583, next build exit 0; signed in against a local API and Postgres, the Organization page, the invite dialog and Runners settings render with no error boundary",
+      "source": "cd apps/web && bunx tsc --noEmit -p . && bunx eslint app components lib && bun test test && bunx next build; pages driven in a browser at localhost:3000/dashboard"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "time to find and run a page's main action before and after the layout change",
+      "why": "the dashboard has no task-timing instrumentation; adding it is outside this PR"
+    }
+  ],
+  "rollback": "git revert the PR's commits on main (web and one giga check only: no migration, no config, no API change); the previous pages return on the next web deploy",
+  "links": [
+    "apps/web/DESIGN_SYSTEM.md",
+    "apps/web/components/ui/button.tsx",
+    "apps/web/app/dashboard/OrganizationTab.tsx"
+  ]
+}

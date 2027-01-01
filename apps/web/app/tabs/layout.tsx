@@ -4,7 +4,7 @@ import type { Metadata, Viewport } from 'next';
 // runs it chrome-less), correct dark status bar, notch-safe, and the layout tracks the
 // soft keyboard instead of hiding under it.
 export const metadata: Metadata = {
-  title: 'Platinum Tabs',
+  title: { absolute: 'Platinum Tabs' },
   manifest: '/manifest.webmanifest',
   appleWebApp: {
     capable: true,

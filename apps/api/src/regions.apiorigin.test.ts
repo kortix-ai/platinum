@@ -21,7 +21,7 @@
 import { test, expect, describe, beforeEach, afterEach } from 'bun:test';
 import { apiOriginForRegion } from './regions';
 
-// Restore ONLY the three keys this suite touches.
+// Restore ONLY the keys this suite touches.
 //
 // `process.env = { ...saved }` looks equivalent and is not: it REPLACES the
 // whole environment with a snapshot taken when this file was imported. Every
@@ -31,7 +31,7 @@ import { apiOriginForRegion } from './regions';
 // four assertions in preview-url-region.test.ts, which sets PT_SBX_DOMAIN at
 // module scope: matchSandboxHost saw an empty domain and returned null for
 // everything. Touch only what we own.
-const OWNED = ['PT_REGIONAL_API', 'PT_API_HOST', 'PT_API_SCHEME'] as const;
+const OWNED = ['PT_REGIONAL_API', 'PT_API_HOST', 'PT_API_SCHEME', 'PT_PUBLIC_API_URL'] as const;
 const saved: Record<string, string | undefined> = {};
 for (const k of OWNED) saved[k] = process.env[k];
 
@@ -44,6 +44,18 @@ afterEach(() => {
 });
 
 describe('inert until the regional DNS exists', () => {
+  test.each(['https://api-dev.platinum.dev', 'https://api-staging.platinum.dev', 'http://localhost:3000'])('pins single-region handles to their serving lane: %s', (origin) => {
+    process.env.PT_PUBLIC_API_URL = origin + '/';
+    for (const region of ['eu-west', 'us-east', 'unknown', null, undefined]) {
+      expect(apiOriginForRegion(region)).toBe(origin);
+    }
+  });
+
+  test('the published single-region URL wins over a legacy API host', () => {
+    process.env.PT_PUBLIC_API_URL = 'https://api-dev.platinum.dev';
+    process.env.PT_API_HOST = 'api.platinum.dev';
+    expect(apiOriginForRegion('eu-west')).toBe('https://api-dev.platinum.dev');
+  });
   test('without PT_REGIONAL_API every region reports the apex', () => {
     // The safety property. Emitting eu-west.api.platinum.dev before that name
     // resolves would hand clients an origin that fails to connect — worse than
@@ -65,6 +77,12 @@ describe('once enabled', () => {
 
   test('a known region gets its own hostname', () => {
     expect(apiOriginForRegion('eu-west')).toBe('https://eu-west.api.platinum.dev');
+  });
+
+  test('a regional node URL does not become the apex for peer derivation', () => {
+    process.env.PT_PUBLIC_API_URL = 'https://us-east.api.platinum.dev';
+    expect(apiOriginForRegion('eu-west')).toBe('https://eu-west.api.platinum.dev');
+    expect(apiOriginForRegion(null)).toBe('https://api.platinum.dev');
   });
 
   test('an UNKNOWN region falls back to the apex rather than inventing a hostname', () => {

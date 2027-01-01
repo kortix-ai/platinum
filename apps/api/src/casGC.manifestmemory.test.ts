@@ -280,10 +280,13 @@ describe('readManifestText', () => {
     // settle in the first reads, and counting those as retention would make the
     // bound meaningless in both directions.
     for (let i = 0; i < 50; i++) await readManifestText(client, `m/warm${i}.json`);
-    const before = process.memoryUsage().rss;
+    // What is only not collected yet is not retained. Between two collections the
+    // process may be 100 MB above where it began, after 400 reads as after 3,200.
+    const collected = () => { Bun.gc(true); return process.memoryUsage().rss; };
+    const before = collected();
     const N = 400;
     for (let i = 0; i < N; i++) await readManifestText(client, `m/x${i}.json`);
-    const grew = process.memoryUsage().rss - before;
+    const grew = collected() - before;
 
     // 64 MiB is far above allocator jitter but below the original native-body
     // retention on Bun 1.4.2. This reads 400 distinct 1 MiB manifests over

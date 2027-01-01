@@ -15,7 +15,7 @@ test('raw response download is handed to the caller without buffering its body',
     fetch: (async () => new Response(source, { status: 200 })) as typeof fetch,
   });
 
-  const response = await client.getResponse('/v1/volumes/vol_1/files/download', { path: 'dataset.bin' });
+  const response = await client.getResponse('/v1/sandboxes/sbx_1/files', { path: '/workspace/dataset.bin' });
   expect(response.bodyUsed).toBe(false);
   expect(await response.text()).toBe('first-second');
 });
@@ -31,11 +31,11 @@ test('Blob uploads stay a raw request body instead of being JSON encoded', async
     }) as typeof fetch,
   });
   const file = new Blob(['large-file-bytes']);
-  await client.put('/v1/volumes/vol_1/files', file, { path: 'dataset.bin' });
+  await client.put('/v1/sandboxes/sbx_1/files', file, { path: '/workspace/dataset.bin' });
   expect(body).toBe(file);
 });
 
-test('allows only a bounded Idempotency-Key custom header for JuiceFS lifecycle recovery', async () => {
+test('allows only a bounded Idempotency-Key custom header', async () => {
   let headers: Headers | undefined;
   const client = makeClient({
     apiUrl: 'http://test', token: 'token',
@@ -44,10 +44,10 @@ test('allows only a bounded Idempotency-Key custom header for JuiceFS lifecycle 
       return Response.json({ ok: true });
     }) as typeof fetch,
   });
-  await client.request('POST', '/v1/volumes', { body: {}, headers: { 'Idempotency-Key': 'recover-create-1' } });
+  await client.request('POST', '/v1/sandboxes', { body: {}, headers: { 'Idempotency-Key': 'recover-create-1' } });
   expect(headers?.get('idempotency-key')).toBe('recover-create-1');
-  await expect(client.request('POST', '/v1/volumes', { body: {}, headers: { authorization: 'override' } }))
+  await expect(client.request('POST', '/v1/sandboxes', { body: {}, headers: { authorization: 'override' } }))
     .rejects.toThrow('unsafe custom request header');
-  await expect(client.request('POST', '/v1/volumes', { body: {}, headers: { 'idempotency-key': 'bad\nkey' } }))
+  await expect(client.request('POST', '/v1/sandboxes', { body: {}, headers: { 'idempotency-key': 'bad\nkey' } }))
     .rejects.toThrow('invalid idempotency-key header');
 });

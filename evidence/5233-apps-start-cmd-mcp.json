@@ -1,0 +1,60 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-start-cmd-mcp",
+  "pr": 5233,
+  "commit": "eecd71df1f88793f5e87208827d473680321405a",
+  "claim": "Over MCP an agent makes an app with the command it starts with and sees it: 3 of 3 steps on the hosted endpoint, where main's tool drops the field.",
+  "metrics": [
+    {
+      "name": "steps of an app's start command over MCP: made with one, made without, one that names no program refused",
+      "unit": "steps",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "apps.mcp_start_cmd on a control plane of this commit on a build machine, with Postgres and no VM host; before: the same with packages/mcp and packages/sdk-ts of main 978c51f8699c, which failed at the first step"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_mcp.py::apps.mcp_start_cmd",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.mcp_start_cmd",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's packages/mcp: app_get shows no start_cmd and the API has None, want the 7 words"
+    },
+    {
+      "id": "packages/mcp/test/appStartCmd.test.ts",
+      "kind": "unit",
+      "command": "cd packages/mcp && bun test test/appStartCmd.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's packages/mcp: 0 pass, 3 fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "eecd71df1f88793f5e87208827d473680321405a",
+      "result": "pass",
+      "detail": "apps.mcp_start_cmd passed once, in 45.3 s, of which most is switching Apps on and off.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.mcp_start_cmd"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "an app started on a VM with a command set this way",
+      "why": "the build machine has no VM host; apps.start_cmd of the change in the API started one on real VMs"
+    },
+    {
+      "what": "an edit with start_cmd over MCP against a real API",
+      "why": "app_deploy deploys after an edit, which the build machine cannot run; the unit test covers what is sent"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Apps keep the command they have."
+}

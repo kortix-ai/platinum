@@ -26,6 +26,7 @@ import { expect, beforeAll, afterAll, describe } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
+import { reconcileDuplicateGuestIps } from './reconciler';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let orgId = '', tplId = '';
@@ -40,7 +41,7 @@ const dupeSql = (p: any) => p`
     FROM sandboxes s
     JOIN hosts h ON h.id = s.host_id
    WHERE s.deleted_at IS NULL
-     AND s.state IN ('running', 'starting')
+     AND s.state = 'running'
      AND s.internal_ip IS NOT NULL
    GROUP BY s.host_id, h.public_ip, s.internal_ip
   HAVING count(*) > 1`;
@@ -66,6 +67,7 @@ beforeAll(async () => {
 afterAll(async () => {
   if (!pg) return;
   await pg`DELETE FROM host_events WHERE host_id IN (${HOST_A}, ${HOST_B})`;
+  await pg`DELETE FROM host_commands WHERE host_id IN (${HOST_A}, ${HOST_B})`;
   await pg`DELETE FROM sandboxes  WHERE host_id IN (${HOST_A}, ${HOST_B})`;
   if (orgId) await cleanupOrg(pg as any, orgId);
   await pg`DELETE FROM hosts WHERE id IN (${HOST_A}, ${HOST_B})`;
@@ -108,13 +110,13 @@ describe('detecting the collision', () => {
     expect((await dupeSql(pg!)).length).toBe(0);
   });
 
-  dbTest("'starting' counts — the VM is already on the segment", async () => {
-    // The TAP is up and the guest is configured before the row reads 'running',
-    // so a starting VM can already be fighting an established one.
+  dbTest('starting with an old address is not proof that a VM joined the segment', async () => {
+    // The host can still be fetching its snapshot onto ANOTHER host. The DB
+    // carries the old IP until the successful start reports the actual address.
     await pg!`DELETE FROM sandboxes WHERE host_id IN (${HOST_A}, ${HOST_B})`;
     await mk(HOST_A, '10.42.1.11');
     await mk(HOST_A, '10.42.1.11', 'starting');
-    expect((await dupeSql(pg!)).length).toBe(1);
+    expect((await dupeSql(pg!)).length).toBe(0);
   });
 
   dbTest('a NULL internal_ip is not a collision', async () => {
@@ -146,6 +148,76 @@ describe('detecting the collision', () => {
   });
 });
 
+describe('the real reconciler never stops a healthy neighbour on stale placement', () => {
+  const reset = async () => {
+    await pg!`DELETE FROM host_commands WHERE host_id IN (${HOST_A}, ${HOST_B})`;
+    await pg!`DELETE FROM sandboxes WHERE host_id IN (${HOST_A}, ${HOST_B})`;
+  };
+
+  dbTest('the September 27 re-placement window leaves the running neighbour alone', async () => {
+    await reset();
+    const moving = await mk(HOST_A, '10.42.103.43', 'starting');
+    await pg!`UPDATE sandboxes SET created_at=now()-interval '4 days' WHERE id=${moving}`;
+    const neighbour = await mk(HOST_A, '10.42.103.43', 'running');
+    await reconcileDuplicateGuestIps();
+    const [row] = await pg!`SELECT state FROM sandboxes WHERE id=${neighbour}`;
+    expect(row.state).toBe('running');
+    expect(await pg!`SELECT id FROM host_commands WHERE sandbox_id IN (${moving},${neighbour})`).toHaveLength(0);
+  });
+
+  dbTest('two confirmed running guests still produce exactly one stop of the newest', async () => {
+    await reset();
+    const older = await mk(HOST_A, '10.42.4.5');
+    await pg!`UPDATE sandboxes SET created_at=now()-interval '1 hour' WHERE id=${older}`;
+    const newer = await mk(HOST_A, '10.42.4.5');
+    await reconcileDuplicateGuestIps();
+    await reconcileDuplicateGuestIps();
+    const rows = await pg!`SELECT id,state FROM sandboxes WHERE id IN (${older},${newer})`;
+    expect(rows.find((r) => r.id===older)?.state).toBe('running');
+    expect(rows.find((r) => r.id===newer)?.state).toBe('stopping');
+    const commands = await pg!`SELECT sandbox_id,op,status FROM host_commands WHERE host_id=${HOST_A}`;
+    expect(commands).toHaveLength(1);
+    expect(commands[0]).toMatchObject({sandbox_id:newer,op:'sandbox.stop',status:'pending'});
+  });
+
+  dbTest('a peer stopping after detection is rechecked under the locks before mutation', async () => {
+    await reset();
+    const older = await mk(HOST_A, '10.42.4.6');
+    await pg!`UPDATE sandboxes SET created_at=now()-interval '1 hour' WHERE id=${older}`;
+    const newer = await mk(HOST_A, '10.42.4.6');
+    const blocker = intPg(1);
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => { release=resolve; });
+    let ready!: (pid:number) => void;
+    const locked = new Promise<number>((resolve) => { ready=resolve; });
+    const edit = blocker.begin(async (tx) => {
+      const [pid] = await tx`SELECT pg_backend_pid() pid`;
+      await tx`SELECT id FROM sandboxes WHERE id IN (${older},${newer}) ORDER BY id FOR UPDATE`;
+      ready(pid.pid);
+      await held;
+      await tx`UPDATE sandboxes SET state='stopped' WHERE id=${older}`;
+    });
+    let reconcile: Promise<void> | undefined;
+    try {
+      const pid = await locked;
+      reconcile = reconcileDuplicateGuestIps();
+      let waiting=false;
+      for (let i=0;i<100&&!waiting;i++) {
+        const [r] = await pg!`SELECT EXISTS(SELECT 1 FROM pg_stat_activity WHERE ${pid}=ANY(pg_blocking_pids(pid))) yes`;
+        waiting=r.yes;
+        if (!waiting) await Bun.sleep(10);
+      }
+      expect(waiting).toBe(true);
+      release(); await edit; await reconcile;
+      const [r] = await pg!`SELECT state FROM sandboxes WHERE id=${newer}`;
+      expect(r.state).toBe('running');
+      expect(await pg!`SELECT id FROM host_commands WHERE host_id=${HOST_A}`).toHaveLength(0);
+    } finally {
+      release(); await edit.catch(() => {}); await reconcile?.catch(() => {}); await blocker.end();
+    }
+  });
+});
+
 describe('the alert', () => {
   dbTest("'duplicate_guest_ip' is a writable event kind", async () => {
     const id = 'he_dupip_' + Date.now();
@@ -165,7 +237,7 @@ describe('the alert', () => {
 describe('healing', () => {
   const claim = (p: any, id: string) => p`
     UPDATE sandboxes SET state = 'stopping'
-     WHERE id = ${id} AND state IN ('running','starting') AND deleted_at IS NULL
+     WHERE id = ${id} AND state = 'running' AND deleted_at IS NULL
     RETURNING id`;
 
   dbTest('the NEWEST is the one chosen — it took an address already in use', async () => {

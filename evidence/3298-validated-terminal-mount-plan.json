@@ -1,0 +1,78 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "validated-terminal-mount-plan",
+  "pr": 3298,
+  "commit": "689caa3bfe5b0dd0954d937e63472bc1e6e682b0",
+  "claim": "Named keyed optional platform-off mounted CREATE takes 2 instead of 3 database round trips against main fd8e494f; other14 unchanged. Nine plan-specific and14 existing mounted regressions pass.",
+  "metrics": [
+    {
+      "name": "named keyed mounted create database round trips",
+      "unit": "RT",
+      "before": 3,
+      "after": 2,
+      "n": 1,
+      "where": "bench",
+      "source": "Official default15 main fd8e494f run20261113T142050-fd8e494feae4-742 versus measured PR head689caa3b run20261113T135628-689caa3bfe5b-19016; other14 scenarios unchanged. Both report the same five source-guard failures (admin-ui, config.policy, dashboard-ui, exec.timeoutcap, sweepChunkedReach)."
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_create_node_fallback.py::volume.deep.named_keyed_node_flag_off",
+      "kind": "giga",
+      "command": "bash /workspace/bin/bench giga-status volume.deep.named_keyed_node_flag_off",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "PASS volume.deep.named_keyed_node_flag_off27.0s; giga run20261111T224226-949571. Check source from22cb985e is byte-identical in95d8fe47. Dev runs main: this proves the live bytes/fallback/replay contract check, not candidate SQL behavior or latency."
+    },
+    {
+      "id": "verify/giga/test_create_node_fallback.py::NodeFallbackCheckTests",
+      "kind": "unit",
+      "command": "python3 -m unittest discover -s verify/giga -p test_create_node_fallback.py -v",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_unnamed_explicit.py::lifecycle.create_unnamed_explicit",
+      "kind": "giga",
+      "command": "bash /workspace/bin/bench giga-status lifecycle.create_unnamed_explicit",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "PASS lifecycle.create_unnamed_explicit25.8s, giga run20261111T001035-a6e80e from64b3538138bb. Candidate check file is byte-identical. Dev main validates the contract/test only, not candidate runtime or effect."
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.terminal-mount-plan.int.test.ts::optimistic plan refusal and late SQL rollback",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/sandboxes.terminal-mount-plan.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Real migrated loopback PG:9pass0fail33 assertions on eee1286c; disable optimisticMounts only with identical tests:4pass5fail. Four stale-plan cases fail expected planner attempt1 versus0 and injected late SQL failure fails expected500 versus201. Runtime restored before test commit; local negative log /tmp/a3298-persistent-plan-negative.log."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "22cb985e3633be8bf7924ddde545e2581bf2ddc0",
+      "result": "pass",
+      "detail": "Dev main passed the candidate's exact dynamic test: 2 optional node subpaths fall back private with flag_off, preserve distinct seed bytes, replay one key and refuse changed-body reuse. This evaluates the test/public contract on main, not candidate runtime. Its check source is byte-identical in 565f62a9.",
+      "source": "bench giga-status volume.deep.named_keyed_node_flag_off: PASS volume.deep.named_keyed_node_flag_off 27.0s keyed_create=2940ms; giga run 20261111T224226-949571, test source from 22cb985e3633"
+    },
+    {
+      "kind": "bench",
+      "commit": "689caa3bfe5b0dd0954d937e63472bc1e6e682b0",
+      "result": "pass",
+      "detail": "Post-main-merge measured head: mounted named keyed3to2 against main fd8e494f, other14 unchanged; identical five source-guard failures on both sides. Fresh local migrated-loopback-PG plan-specific and existing mounted suites23pass0fail97 assertions; typecheck pass. Host, guest and infra identical to base. Exact-head CI report8/8 jobs green13533pass0fail; candidate load lane and dynamic release checks remain queued, NOT passed.",
+      "source": "Official20261113T135628-689caa3bfe5b-19016 vs20261113T142050-fd8e494feae4-742; /tmp/a3298-689c-release-refresh-tests.log and /tmp/a3298-689c-release-refresh-tsc.log. GitHub PR report2026-11-13T14:04:44Z."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Candidate release-lane runtime and pre-production gate",
+      "why": "The Development runner executes main, not the candidate. The release gate must run the check shipped on this PR against the candidate; no candidate live-runtime or contention pass is claimed here."
+    },
+    {
+      "what": "Production wall-clock latency and eligible-request hit rate",
+      "why": "The official instrument counts sequential database round trips, not production timing. Ineligible creates retain their existing paths."
+    }
+  ],
+  "rollback": "Revert mount-plan runtime commit to restore ordinary mounted preparation. Additive SQL helpers may remain unused. No destructive schema or host/guest change."
+}

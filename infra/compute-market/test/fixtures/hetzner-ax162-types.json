@@ -1,0 +1,211 @@
+{
+ "Name": "AX162",
+ "Variations": {
+  "Items": [
+   {
+    "ProductID": "ROBOT_1724",
+    "Name": "AX162-1",
+    "CheckAvailability": false,
+    "Items": [
+     {
+      "Type": "RAM",
+      "Amount": 1,
+      "Size": 128,
+      "SizeUnit": "GB",
+      "IsECC": true,
+      "ECCType": "ECC reg.",
+      "Generation": "DDR5"
+     },
+     {
+      "Type": "Drive",
+      "Amount": 2,
+      "Size": 3.84,
+      "SizeUnit": "TB",
+      "DriveType": "NVMe",
+      "Generation": "None",
+      "DCEdition": 1
+     }
+    ],
+    "Limited": {
+     "Enabled": true,
+     "ProductID": "ROBOT_1727",
+     "LimitedMode": "Default"
+    },
+    "Locations": [
+     {
+      "Name": "Falkenstein",
+      "Datacenter": "FSN1",
+      "Country": "Germany",
+      "CountryShort": "de",
+      "RegionID": 2
+     },
+     {
+      "Name": "Helsinki",
+      "Datacenter": "HEL1",
+      "Country": "Finland",
+      "CountryShort": "fi",
+      "RegionID": 5,
+      "Default": true
+     }
+    ]
+   },
+   {
+    "ProductID": "ROBOT_1725",
+    "Name": "AX162-2",
+    "CheckAvailability": false,
+    "Items": [
+     {
+      "Type": "RAM",
+      "Amount": 1,
+      "Size": 256,
+      "SizeUnit": "GB",
+      "IsECC": true,
+      "ECCType": "ECC reg.",
+      "Generation": "DDR5"
+     },
+     {
+      "Type": "Drive",
+      "Amount": 2,
+      "Size": 1.92,
+      "SizeUnit": "TB",
+      "DriveType": "NVMe",
+      "Generation": "None",
+      "DCEdition": 1
+     }
+    ],
+    "Limited": {
+     "Enabled": true,
+     "ProductID": "ROBOT_1757",
+     "LimitedMode": "Default"
+    },
+    "Locations": [
+     {
+      "Name": "Falkenstein",
+      "Datacenter": "FSN1",
+      "Country": "Germany",
+      "CountryShort": "de",
+      "RegionID": 2
+     },
+     {
+      "Name": "Helsinki",
+      "Datacenter": "HEL1",
+      "Country": "Finland",
+      "CountryShort": "fi",
+      "RegionID": 5,
+      "Default": true
+     }
+    ]
+   },
+   {
+    "ProductID": "ROBOT_1766",
+    "Name": "AX162-4",
+    "CheckAvailability": true,
+    "Items": [
+     {
+      "Type": "RAM",
+      "Amount": 1,
+      "Size": 256,
+      "SizeUnit": "GB",
+      "IsECC": true,
+      "ECCType": "ECC reg.",
+      "Generation": "DDR5"
+     },
+     {
+      "Type": "Drive",
+      "Amount": 2,
+      "Size": 1.92,
+      "SizeUnit": "TB",
+      "DriveType": "NVMe",
+      "Generation": "Gen4",
+      "DCEdition": 1
+     },
+     {
+      "Type": "Drive",
+      "Amount": 2,
+      "Size": 15.36,
+      "SizeUnit": "TB",
+      "DriveType": "NVMe",
+      "Generation": "Gen4",
+      "DCEdition": 1
+     }
+    ],
+    "Limited": {
+     "Enabled": false,
+     "ProductID": null,
+     "LimitedMode": "Default"
+    },
+    "Locations": [
+     {
+      "Name": "Falkenstein",
+      "Datacenter": "FSN1",
+      "Country": "Germany",
+      "CountryShort": "de",
+      "RegionID": 2
+     },
+     {
+      "Name": "Helsinki",
+      "Datacenter": "HEL1",
+      "Country": "Finland",
+      "CountryShort": "fi",
+      "RegionID": 5,
+      "Default": true
+     }
+    ]
+   },
+   {
+    "ProductID": "ROBOT_1726",
+    "Name": "AX162-3",
+    "CheckAvailability": false,
+    "Items": [
+     {
+      "Type": "RAM",
+      "Amount": 1,
+      "Size": 512,
+      "SizeUnit": "GB",
+      "IsECC": true,
+      "ECCType": "ECC reg.",
+      "Generation": "DDR5"
+     },
+     {
+      "Type": "Drive",
+      "Amount": 4,
+      "Size": 3.84,
+      "SizeUnit": "TB",
+      "DriveType": "NVMe",
+      "Generation": "None",
+      "DCEdition": 1
+     }
+    ],
+    "Limited": {
+     "Enabled": false,
+     "ProductID": null,
+     "LimitedMode": "Default"
+    },
+    "Locations": [
+     {
+      "Name": "Falkenstein",
+      "Datacenter": "FSN1",
+      "Country": "Germany",
+      "CountryShort": "de",
+      "RegionID": 2
+     },
+     {
+      "Name": "Helsinki",
+      "Datacenter": "HEL1",
+      "Country": "Finland",
+      "CountryShort": "fi",
+      "RegionID": 5,
+      "Default": true
+     }
+    ]
+   }
+  ]
+ },
+ "IP": {
+  "ProductID": "ROBOT_1266",
+  "Name": "Primary IPv4",
+  "Amount": 1,
+  "Default": true,
+  "Required": false
+ }
+}

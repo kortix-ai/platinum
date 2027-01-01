@@ -1,0 +1,120 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "alert-cron-slow-check-cadence",
+  "pr": 3302,
+  "commit": "4ba56422b9176746e759307b76a85a758992a261",
+  "claim": "alert-cron sends its 3 slowest billing checks every 300 s instead of on every 2 min run: 30 heavy region-database queries per hour instead of 90.",
+  "metrics": [
+    {
+      "name": "heavy billing check queries sent per hour (30 runs of the 2 min timer)",
+      "unit": "queries/h",
+      "before": 90,
+      "after": 30,
+      "n": 30,
+      "where": "local",
+      "source": "cd apps/api && bun test scripts/alert-cron.slow-hour.test.ts: the branch sends each of the 3 slow checks 10 times in 30 runs; the same file against origin/main's alert-cron.ts sends each 30 times"
+    },
+    {
+      "name": "billingUnsettledSec on the EU region database: main's combined query (before) vs max of the branch's two arms (after)",
+      "unit": "s",
+      "before": 104,
+      "after": 104,
+      "n": 1,
+      "where": "prod",
+      "window": "2026-11-12, one REPEATABLE READ READ ONLY snapshot",
+      "source": "dotenvx run -f .env.us -- bun bus-equiv.ts FRA_PG_GLOBAL_WRITER_URL: compute arm 91, storage arm 104, main 104; US region DB 62 = max(62, 62)"
+    },
+    {
+      "name": "database seconds spent in the 3 slow checks per hour on pt-cp (EU)",
+      "unit": "s/h",
+      "before": 607,
+      "n": 58,
+      "where": "prod",
+      "window": "2026-11-12 22:00 to 2026-11-13 00:00 UTC",
+      "source": "ssh pt-cp sudo journalctl -u platinum-alert-cron --since '2026-11-12 22:00' --until '2026-11-13 00:00' | grep 'checks took'; per run the sum of billingUnsettledSec, billingSampleCeilingPct and segmentInvariantBreaches (median 17.0 s per run)"
+    },
+    {
+      "name": "alert-cron checks wall time per run on pt-cp (EU), median",
+      "unit": "s",
+      "before": 8.7,
+      "n": 58,
+      "where": "prod",
+      "window": "2026-11-12 22:00 to 2026-11-13 00:00 UTC",
+      "source": "the same journal lines: 'checks took N s of 40 s'; p90 19.8 s, max 32.5 s; billingUnsettledSec reached the role's 30 s statement_timeout once (22:04)"
+    },
+    {
+      "name": "storage arm of billingUnsettledSec on the EU region database, pages read from disk",
+      "unit": "pages",
+      "before": 15129,
+      "n": 1,
+      "where": "prod",
+      "window": "2026-11-12, read-only transaction",
+      "source": "dotenvx run -f .env.us -- bun bus-explain.ts FRA_PG_GLOBAL_WRITER_URL: EXPLAIN (ANALYZE, BUFFERS) of the storage arm, 71,744 open watermarks, 7.8 s; the compute arm took 18 to 57 ms"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/scripts/alert-cron.slow-hour.test.ts::an hour of 2 min runs sends each slow check 10 times, every other check 30 times",
+      "kind": "unit",
+      "command": "cd apps/api && bun test scripts/alert-cron.slow-hour.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The same file against origin/main's alert-cron.ts (161f6899d): expect(sends('billingSampleCeilingPct')).toBe(10) fails with Expected: 10, Received: 30."
+    },
+    {
+      "id": "apps/api/scripts/alert-cron.slow.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test scripts/alert-cron.slow.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against origin/main's alert-cron.ts the file does not load: SyntaxError: Export named 'slowChecksToReuse' not found."
+    },
+    {
+      "id": "verify/giga/checks_alert_cron.py::ops.alert_cron_reuses_slow_checks",
+      "kind": "giga",
+      "command": "python3 giga.py run --target lane --check ops.alert_cron_reuses_slow_checks --cost heavy --parallel 1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Lane run 20261113T004543-7d4454 on the bench, lane CP at #3300's head 7d1bf2a18 (no #3302): FAIL, \"the deployed alert-cron sends every check on every run: 68 checks, all answered on both runs, and run 2's 'checks took' line has no 'slow check(s) reused'\"; run1_failed 0, run2_failed 0. With #3302 alert-cron has 69 checks (billingUnsettledSec splits into a compute arm and a storage arm)."
+    },
+    {
+      "id": "verify/giga/test_alert_cron.py",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_alert_cron",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Tests the giga check's verdicts on recorded alert-cron output: 12 cases, including main's 'checks took' line with no reuse, which the check fails."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "4ba56422b9176746e759307b76a85a758992a261",
+      "result": "pass",
+      "detail": "Tests run 43320532035: api-unit, api-int, test-guards and the other 11 suite jobs pass (14,521 tests, 0 fail); the gate refused only for the missing feature evidence this file adds.",
+      "source": "https://github.com/kortix-ai/platinum/actions/runs/43320532035"
+    },
+    {
+      "kind": "bench",
+      "commit": "4ba56422b9176746e759307b76a85a758992a261",
+      "result": "pass",
+      "detail": "PR lane run on lane 311c62239: light 167/167, heavy and destructive 98/99; the 1 failure (files.deep.upload_cap_and_throughput) fails on the reference too.",
+      "source": "bench /var/lib/pr-dynamic/results/4ba56422b9176746e759307b76a85a758992a261.json, run dir /var/lib/giga-pr/runs/pr-3302-4ba56422b917-20261112T225638Z"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "prod database seconds and run time after the change",
+      "why": "Not deployed yet. After the prod promote, the same 2 h pt-cp journal window is measured and posted on #3290 next to the 607 s/h and 8.7 s medians above."
+    },
+    {
+      "what": "pre-prod gate run of this commit",
+      "why": "The change is in apps/api/scripts, a CP timer, not in apps/api/src, hosts, edge or guest; evidence/README.md asks for the gate on runtime changes. The release gate runs the giga check above."
+    }
+  ],
+  "rollback": "Set PT_ALERT_SLOW_CHECK_EVERY_SEC=0 in the CP env (every check on every run, as before), or revert the commit. No schema change; the region_state keys are unchanged.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/issues/3290",
+    "docs/observability-rollout.md"
+  ]
+}

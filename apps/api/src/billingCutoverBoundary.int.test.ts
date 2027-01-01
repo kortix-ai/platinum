@@ -170,12 +170,16 @@ dbTest('a settlement above the boundary never extends a segment from below it', 
   await insertSandbox(id, new Date(Date.now() - 60_000));
   await sampleUptime();                        // opens compute + storage below C
 
+  // A further minute of wall-clock, aged in BEFORE the boundary is placed. The
+  // sampler settles whole seconds from its base and carries the sub-second
+  // remainder, so the next settlement ends exactly one minute past the aged
+  // settled_through; the boundary sits 1 ms above that, inside the minute.
+  await ageBack(id, 60);
   const open = (await segsFor(id)).filter((s: any) => s.ended_at === null);
   expect(open.length).toBe(2);
   const boundary = new Date(Math.max(...open.map((s: any) => new Date(s.settled_through).getTime())) + 1);
   await setBoundary(boundary);
 
-  await ageBack(id, 60);                        // a further minute of wall-clock
   await sampleUptime();                         // this settlement lands ABOVE C
 
   const after = await segsFor(id);
@@ -226,7 +230,10 @@ dbTest('THE DELAYED STOP: a flush whose endAt predates the boundary cannot pull 
   expect(openStorage.length).toBe(1);
   expect(new Date(openStorage[0].settled_through).getTime()).toBeLessThan(boundary.getTime());
 
-  await ageBack(id, 60);
+  // Age the open storage segment back to exactly one minute below C. The
+  // sampler bills whole seconds from that base and carries the remainder, so
+  // the next settlement ends at C (or a whole second past it): ABOVE it.
+  await ageBack(id, 60 - (boundary.getTime() - stoppedAt.getTime()) / 1000);
   await sampleUptime();                         // storage settles ABOVE the boundary
 
   const after = await segsFor(id);
@@ -359,6 +366,7 @@ dbTest('THE CUTOVER MID-FLUSH: a boundary committing while the flush waits for t
   const holder = holdOnAnotherConnection((t) =>
     t`SELECT 1 FROM sandbox_billing_watermark WHERE sandbox_id = ${id} FOR UPDATE`);
   let flush: Promise<any>;
+  let straddlingBefore = 0;
   try {
     await holder.taken;
     const spec: Spec = { sandboxId: id, orgId: ORG, userId: USER, cpu: 2, ramMb: 2048, diskGb: 8 };
@@ -369,6 +377,10 @@ dbTest('THE CUTOVER MID-FLUSH: a boundary committing while the flush waits for t
       .toBe('blocked');
     // ... and THIS is the cutover committing in the gap.
     await plantBoundaryUnseen(boundary);
+    // verifyCutover counts the whole shared database; what matters is only what
+    // this flush adds to it.
+    straddlingBefore = (await pg!`SELECT count(*)::int AS n FROM billing_usage_segments
+      WHERE settled_through >= ${boundary} AND started_at < ${boundary} AND settle_count > 1`)[0]!.n;
     expect(compactReadFrom()).toBeNull();        // never via the cache: the row is the source
   } finally {
     holder.release();
@@ -387,7 +399,7 @@ dbTest('THE CUTOVER MID-FLUSH: a boundary committing while the flush waits for t
   expect(spanning).toEqual([]);
   expect(after.some((s: any) => s.close_reason === 'cutover')).toBe(true);
   await loadConfig();
-  expect((await verifyCutover()).straddling).toBe(0);
+  expect((await verifyCutover()).straddling).toBe(straddlingBefore);
 });
 
 dbTest("write_mode='events' is refused against a boundary this process has not seen yet", async () => {
@@ -422,6 +434,8 @@ dbTest('a writer whose config cache is stale still refuses to span the boundary'
   await insertSandbox(id, new Date(Date.now() - 60_000));
   await sampleUptime();
 
+  // Aged BEFORE the boundary is placed -- see the first case in this file.
+  await ageBack(id, 60);
   const open = (await segsFor(id)).filter((s: any) => s.ended_at === null);
   expect(open.length).toBe(2);
   const boundary = new Date(Math.max(...open.map((s: any) => new Date(s.settled_through).getTime())) + 1);
@@ -435,7 +449,6 @@ dbTest('a writer whose config cache is stale still refuses to span the boundary'
             ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value, updated_at = now()`;
   expect(compactReadFrom()).toBeNull();          // the cache really is stale
 
-  await ageBack(id, 60);
   await sampleUptime();                          // settles ABOVE a boundary it was never told about
 
   const after = await segsFor(id);

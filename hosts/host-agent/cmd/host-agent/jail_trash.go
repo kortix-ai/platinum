@@ -14,6 +14,7 @@ package main
 // readers iterate every directory in vms/ without an sbx_ filter. One background
 // worker deletes tombstones sequentially; the trash directory itself is the queue,
 // so a crash mid-delete is finished by the boot sweep.
+// Serialized template eviction uses this same queue with tpl_ random tombstones.
 
 import (
 	"context"
@@ -23,6 +24,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -32,9 +34,10 @@ import (
 const jailTrashDirName = "vms-trash"
 
 var (
-	jailTrashKick      = make(chan struct{}, 1)
-	jailTrashMountInfo = "/proc/self/mountinfo" // test-injectable
-	jailTombstoneRe    = regexp.MustCompile(`^sbx_[A-Z0-9]+\.[0-9]+$`)
+	jailTrashKick       = make(chan struct{}, 1)
+	jailTrashMountInfo  = "/proc/self/mountinfo" // test-injectable
+	templateTombstoneRe = regexp.MustCompile(`^tpl_[A-Z2-7]{26}$`)
+	jailTombstoneRe     = regexp.MustCompile(`^sbx_[A-Z0-9]+\.[0-9]+$`)
 )
 
 // trashJailDir moves dataRoot/vms/<sid> into dataRoot/vms-trash and wakes the
@@ -53,24 +56,18 @@ func trashJailDir(sid string) (moved bool, err error) {
 		}
 		return false, err
 	}
-	// sweepOrphanCH kills any tracked VM whose jaildir vanished, so a live or
-	// recovering sandbox is never moved, whatever the CP's keep-set said.
-	vmsMu.Lock()
-	_, tracked := vms[sid]
-	vmsMu.Unlock()
-	if tracked || isPendingRecovery(sid) {
-		return false, fmt.Errorf("%s is live on this host; not reaping", sid)
-	}
+	// sweepOrphanCH kills any tracked VM whose jaildir vanished, so a live,
+	// recovering or ending sandbox is never moved, whatever the CP's keep-set said.
 	// Both probes fail closed: an unreadable /proc or mountinfo cannot prove
 	// the jail is dead, and the control plane re-offers the id next beat.
-	if pid, ok := chPidForSock(filepath.Join(src, "api.sock")); !ok || pid > 0 {
-		return false, fmt.Errorf("%s: a hypervisor may still be bound to it; not reaping", sid)
+	if !vmGone(sid) {
+		return false, fmt.Errorf("%s is live on this host, or may be; not reaping", sid)
 	}
 	if mounted, ok := mountedUnder(src); !ok || mounted {
 		return false, fmt.Errorf("%s may have a mount under it; not reaping", sid)
 	}
 	trash := filepath.Join(dataRoot, jailTrashDirName)
-	if err := os.MkdirAll(trash, 0o755); err != nil {
+	if err := os.MkdirAll(trash, chPerVMPrivateDirPerm()); err != nil {
 		return false, err
 	}
 	dst := filepath.Join(trash, sid+"."+strconv.FormatInt(time.Now().UnixNano(), 10))
@@ -85,25 +82,41 @@ func trashJailDir(sid string) (moved bool, err error) {
 	return true, nil
 }
 
+// trashStopSnapDir moves a sandbox's previous stop-snap dir into vms-trash, for
+// a stop about to write a fresh one. Deleting it inline sat on every stop: the
+// old memory image's extents (reflink-shared with an upload clone while one is
+// in flight) took 61-465 ms to free on prod (bpftrace on unlinkat, node-4,
+// 2026-10-29), and one stop's whole 486 ms prepare phase was that unlink. Nothing
+// reads the old image by path after this point; an fd held on it (an on-demand
+// restore) keeps working, as it did across the unlink. Deleted inline when the
+// rename cannot be made.
+func trashStopSnapDir(sid, snapDir string) error {
+	if _, err := os.Lstat(snapDir); err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	trash := filepath.Join(dataRoot, jailTrashDirName)
+	if err := os.MkdirAll(trash, chPerVMPrivateDirPerm()); err == nil {
+		dst := filepath.Join(trash, sid+"."+strconv.FormatInt(time.Now().UnixNano(), 10))
+		if err := os.Rename(snapDir, dst); err == nil {
+			kickJailTrash()
+			return nil
+		}
+	}
+	return os.RemoveAll(snapDir)
+}
+
 // mountedUnder reports whether any mount target is dir or lies beneath it, so a
 // bind mount is never carried into the trash and recursively deleted there.
 // ok is false when mountinfo cannot be read.
 func mountedUnder(dir string) (mounted, ok bool) {
-	b, err := os.ReadFile(jailTrashMountInfo)
+	targets, err := mountTargetsUnder(jailTrashMountInfo, dir)
 	if err != nil {
 		return false, false
 	}
-	for _, line := range strings.Split(string(b), "\n") {
-		f := strings.Fields(line)
-		if len(f) < 5 {
-			continue
-		}
-		target := unescapeMountInfo(f[4])
-		if target == dir || strings.HasPrefix(target, dir+"/") {
-			return true, true
-		}
-	}
-	return false, true
+	return len(targets) > 0, true
 }
 
 // unescapeMountInfo decodes the \NNN octal escapes mountinfo uses for space,
@@ -161,11 +174,31 @@ func sweepJailTrash() (deleted int) {
 		}
 		return 0
 	}
+	// Under PT_TEARDOWN_YIELD a sandbox tombstone may wait (below), so the ones
+	// that never wait go first and the rest oldest first: a template's eviction
+	// is never held behind a burst's deletes, and each wait is the oldest's.
+	if teardownYieldOn() {
+		sort.SliceStable(entries, func(a, b int) bool {
+			ta, oka := tombstoneTrashedAt(entries[a].Name())
+			tb, okb := tombstoneTrashedAt(entries[b].Name())
+			if oka != okb {
+				return !oka
+			}
+			return oka && ta.Before(tb)
+		})
+	}
 	for _, e := range entries {
 		name := e.Name()
-		if !jailTombstoneRe.MatchString(name) {
+		if !jailTombstoneRe.MatchString(name) && !templateTombstoneRe.MatchString(name) {
 			log.Printf("[jail-trash] leaving unexpected entry %s", name)
 			continue
+		}
+		// PT_TEARDOWN_YIELD=1: freeing a sandbox jail's extents waits while VMs
+		// are coming up on this host, bounded from when it was trashed
+		// (teardown_yield.go). A template's tombstone (eviction under disk
+		// pressure) never waits.
+		if at, ok := tombstoneTrashedAt(name); ok {
+			awaitTeardownTurn(at)
 		}
 		start := time.Now()
 		if err := os.RemoveAll(filepath.Join(trash, name)); err != nil {

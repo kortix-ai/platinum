@@ -9,6 +9,7 @@ package main
 // Now each CH spawn becomes a transient .scope under pt-vms.slice,
 // carrying:
 //   CPUWeight = max(cpu * 100, 100)             proportional fair share
+//   CPUQuota  = cpu * 100%                      hard cap (a burst VM's: its threads, cpu_burst.go)
 //   MemoryMax = ram_mb * 2 + 256 MiB           hard OOM ceiling (UFFD page-cache slack)
 //   MemoryHigh = MemoryMax - 64 MiB             kernel throttles before OOM
 //   IOWeight  = 100                              disk fair share
@@ -25,6 +26,7 @@ import (
 	"context"
 	"fmt"
 	"log"
+	"os"
 	"os/exec"
 	"strings"
 	"sync"
@@ -54,13 +56,13 @@ type launchMode struct {
 // pre-fix nice/ionice-only path.
 //
 // Both are atomics because the 30s capability watcher re-probes and writes them
-// while launchCH / launchVirtiofsd / the build path read them concurrently.
+// while launchCH / the build path read them concurrently.
 var (
 	useSystemdRunV atomic.Bool
 	useBuildSliceV atomic.Bool
 )
 
-// useSystemdRun reports whether CH/virtiofsd are wrapped in pt-vms.slice scopes.
+// useSystemdRun reports whether CH is wrapped in pt-vms.slice scopes.
 func useSystemdRun() bool { return useSystemdRunV.Load() }
 
 // useBuildSlice reports whether build subprocess trees are wrapped in pt-builds.slice.
@@ -88,6 +90,7 @@ func setLaunchMode(m launchMode) {
 	launchModeState.cur = m
 	if !m.VMSlice {
 		launchModeState.everDegraded = true
+		chScopeExact.Store(false) // launches no longer land in a scope (chscope.go)
 	}
 	launchModeState.mu.Unlock()
 }
@@ -104,6 +107,7 @@ func noteUncappedVM() {
 	launchModeState.mu.Lock()
 	launchModeState.uncappedVMs++
 	launchModeState.everDegraded = true
+	chScopeExact.Store(false) // this VM has no scope (chscope.go)
 	launchModeState.mu.Unlock()
 }
 
@@ -166,6 +170,8 @@ func initLaunchMode() {
 	m := probeLaunchMode(exec.LookPath, systemctlLoadState)
 	setLaunchMode(m)
 	logLaunchMode(m)
+	logCHPrivDrop()
+	chUIDStartup() // ch_pervm_uid.go: a no-op on a host that never set PT_CH_UID_PER_VM
 }
 
 // logLaunchMode keeps the original ENABLED/DISABLED lines verbatim and adds one
@@ -177,7 +183,7 @@ func logLaunchMode(m launchMode) {
 		log.Printf("[host-agent] pt-vms.slice not loaded; per-VM cgroup isolation DISABLED " +
 			"(install infra/systemd/pt-vms.slice and `systemctl daemon-reload` to enable)")
 	} else {
-		log.Printf("[host-agent] per-VM cgroup isolation ENABLED (pt-vms.slice loaded — CH + virtiofsd sheltered)")
+		log.Printf("[host-agent] per-VM cgroup isolation ENABLED (pt-vms.slice loaded — CH sheltered)")
 		if m.BuildSlice {
 			log.Printf("[host-agent] build CPU cap ENABLED (pt-builds.slice loaded)")
 		} else {
@@ -223,19 +229,46 @@ func refreshLaunchMode() {
 // cpu / ramMb may be 0 — paths that don't carry the spec (recovery, older
 // snapshots) get the slice-level controls only.
 func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
+	return launchCHAs(sandboxID, cpu, ramMb, chArgs, nil)
+}
+
+// launchCHAs is launchCH for a launch that startCH gave its own uid (id, under
+// PT_CH_UID_PER_VM; nil otherwise). chPerVMPrepareLaunch has already handed
+// that uid its jail and inputs.
+func launchCHAs(sandboxID string, cpu, ramMb int, chArgs []string, id *chVMIdentity) *exec.Cmd {
+	if id == nil {
+		prepJailForCH(sandboxID, chArgs)
+	}
+	// chBinary, or chBinary behind the PT_CH_PRIVDROP setpriv drop (ch_privdrop.go).
+	exe := withPinLimit(chExecArgvAs(id), chArgs, ramMb)
 	if !useSystemdRun() {
 		// This VM is launched with no cgroup caps and will NEVER be re-parented,
 		// so count it: the heartbeat reports how many uncapped VMs this host bears.
 		noteUncappedVM()
-		cmd := exec.Command(chBinary, chArgs...)
-		// The host-agent itself loads the root-only JuiceFS carrier.  Cloud
-		// Hypervisor inherits its environment by default, so leaving Env nil
-		// would make metadata/S3 credentials readable through the guest VMM.
-		// Keep only the benign process locale/path allowlist used by the other
-		// sandbox child launchers.
-		cmd.Env = sharedVolumeProcessEnv()
+		cmd := exec.Command(exe[0], append(exe[1:], chArgs...)...)
+		// Cloud Hypervisor inherits its environment by default, so leaving Env
+		// nil would make the agent's credentials readable through the guest VMM.
+		cmd.Env = sandboxChildProcessEnv()
 		return cmd
 	}
+	return scopedCmd(sandboxID, cpu, ramMb, append(exe, chArgs...))
+}
+
+// prepJailForCH hands a VM's jail and scratch disk to the CH user. With
+// PT_CH_UID, CH opens its jail as the dedicated user: give it the jail first
+// (rootfs, stop-snap, sockets, volume nodes, clone symlinks). Re-asserted every
+// launch, so a jail that came from another host or from S3 with foreign uid
+// numbers is corrected before CH touches it. A no-op when the flag is unset.
+func prepJailForCH(sandboxID string, chArgs []string) {
+	chownJailForCH(jailDirFor(sandboxID))
+	// The scratch disk is outside the jail and kept across stops.
+	if err := chScratchForLaunch(sandboxID, chArgs); err != nil {
+		log.Printf("[scratch] %s: hand to the CH user: %v", sandboxID, err)
+	}
+}
+
+// scopedCmd is the systemd-run launcher that runs argv in the VM's own scope.
+func scopedCmd(sandboxID string, cpu, ramMb int, argv []string) *exec.Cmd {
 	weight := cpu * 100
 	if weight < 100 {
 		weight = 100
@@ -245,7 +278,9 @@ func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
 	// 4-vCPU kortix sandbox under burst, starving 16 peers on the same
 	// 12-core host (real CPU pinned at 100% while CPU-sold sat at 25%).
 	// Cap at exactly the requested vCPUs so the noisy neighbor blast radius
-	// is bounded by what the customer paid for.
+	// is bounded by what the customer paid for. The one exception is an org
+	// granted burst vCPUs (cpu_burst.go): capped at its threads, while its
+	// weight stays its charge's, which is what bounds it on a busy host.
 	cpuQuotaPct := cpu * 100
 	if cpuQuotaPct < 100 {
 		cpuQuotaPct = 100
@@ -264,10 +299,9 @@ func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
 	// systemd-run banner for forensics. Names are unique per process so
 	// systemd never tries to reuse one in its deactivation window.
 	unitName := fmt.Sprintf("pt-vm-%s-%d", sandboxID, time.Now().UnixNano())
-	wrap := append(vmScopeArgs(unitName, cpu, ramMb), "--", chBinary)
-	args := append(wrap, chArgs...)
-	cmd := exec.Command("systemd-run", args...)
-	cmd.Env = sharedVolumeProcessEnv()
+	// A burst VM (cpu_burst.go) is capped at its threads and weighted as its charge.
+	cmd := exec.Command("systemd-run", append(append(vmScopeArgsCap(unitName, cpu, vmCPUMaxFor(sandboxID, cpu), ramMb), "--"), argv...)...)
+	cmd.Env = sandboxChildProcessEnv()
 	return cmd
 }
 
@@ -285,18 +319,33 @@ func launchCH(sandboxID string, cpu, ramMb int, chArgs []string) *exec.Cmd {
 // exec.Command can't express); the long form also avoids the "Unknown assignment:
 // =CPUWeight=400" error the -p=KEY=VAL form threw.
 func vmScopeArgs(unitName string, cpu, ramMb int) []string {
+	return vmScopeArgsCap(unitName, cpu, cpu, ramMb)
+}
+
+// hostAgentUnit is this agent's systemd unit (infra/systemd).
+const hostAgentUnit = "platinum-host-agent.service"
+
+// vmScopeArgsCap is vmScopeArgs for a VM that may run more vCPU threads (cpuMax)
+// than it is charged for (cpu): CPUWeight is its charge's, CPUQuota its threads'
+// (cpu_burst.go). cpuMax at or below cpu is a VM of its charge, as vmScopeArgs.
+func vmScopeArgsCap(unitName string, cpu, cpuMax, ramMb int) []string {
 	weight := cpu * 100
 	if weight < 100 {
 		weight = 100
 	}
-	cpuQuotaPct := cpu * 100
+	cpuQuotaPct := max(cpu, cpuMax) * 100
 	if cpuQuotaPct < 100 {
 		cpuQuotaPct = 100
 	}
 	args := []string{
 		"--scope", "--quiet", "--collect",
 		"--unit=" + unitName,
-		"--slice=pt-vms.slice",
+		"--slice=" + vmSliceOfUnit(unitName), // build_vm.go: a build VM's is the builds'
+		// Stopped only after the agent when the host goes down (stop order is
+		// the reverse of Before=): a hot-paused VM's memory is in it alone, and
+		// the agent spills it on its way out (hot_pause.go
+		// hotSpillAllIfSystemStopping). A plain agent restart stops no scope.
+		"--property=Before=" + hostAgentUnit,
 		fmt.Sprintf("--property=CPUWeight=%d", weight),
 		fmt.Sprintf("--property=CPUQuota=%d%%", cpuQuotaPct),
 		"--property=IOWeight=100",
@@ -321,6 +370,10 @@ func vmScopeArgs(unitName string, cpu, ramMb int) []string {
 	return args
 }
 
+// preflightVM stands for the VM in the name of the scope that the check below makes. No
+// hypervisor in it serves a VM (scopeVM).
+const preflightVM = "preflight"
+
 // verifyLaunchScopeAccepted proves the local systemd ACCEPTS the exact systemd-run
 // --scope property set launchCH uses for a real VM, by running that arg set against
 // /bin/true. If systemd rejects any property the scope fails to start (systemd-run
@@ -330,14 +383,53 @@ func vmScopeArgs(unitName string, cpu, ramMb int) []string {
 // a non-nil return as fatal (host refuses to go ready → deploy roll aborts), so a
 // launch-breaking property can never serve live traffic.
 func verifyLaunchScopeAccepted() error {
-	if !useSystemdRun() {
-		return nil // dev/fallback launches CH directly (no scope) — nothing to validate
+	// With PT_CH_PRIVDROP=1 every launch execs setpriv in front of the
+	// capability-free CH: prove exactly that runs, with the exact flags, as
+	// `cloud-hypervisor --version`. Proving it with /bin/true is how a CH binary
+	// the dropped exec could not run (file capabilities) passed this check and
+	// then failed every launch.
+	// PT_CH_UID that names no account on this host would silently fall back to a
+	// uid-0 launch (chPrivDropPrefix). Refuse to go ready instead, so the deploy
+	// roll stops rather than ship a host that runs CH as root thinking it does not.
+	if chUIDEnabled() {
+		if _, _, ok := chUIDForDrop(); !ok {
+			return fmt.Errorf("%s=%q but this host has no such user (install it, or unset %s)", chUIDEnv, chUIDValue(), chUIDEnv)
+		}
 	}
-	unit := fmt.Sprintf("pt-vm-preflight-%d", time.Now().UnixNano())
+	// PT_CH_UID_PER_VM: the range is free, a per-VM uid can reach the jails, ACLs
+	// work, and the exec below runs as the probe uid with exactly the groups and
+	// flags a VM launch gets (ch_pervm_uid.go).
+	var probe *chVMIdentity
+	if chPerVMEnabled() {
+		if err := chPerVMReadiness(); err != nil {
+			return err
+		}
+		probe = chPerVMIdentityFor(chPerVMProbeUID)
+	}
+	drop := chPrivDropPrefixAs(probe)
+	target := []string{"/bin/true"}
+	if drop != nil {
+		bin, err := capFreeCH()
+		if err != nil {
+			return fmt.Errorf("no capability-free copy of %s for the CH privilege drop: %w", chPrivDropSource, err)
+		}
+		target = []string{bin, "--version"}
+	}
+	if !useSystemdRun() {
+		if drop == nil {
+			return nil // dev/fallback launches CH directly (no scope) — nothing to validate
+		}
+		if out, err := exec.Command(drop[0], append(drop[1:], target...)...).CombinedOutput(); err != nil {
+			return fmt.Errorf("setpriv rejected the CH privilege drop: %v: %s", err, strings.TrimSpace(string(out)))
+		}
+		return nil
+	}
+	unit := fmt.Sprintf("pt-vm-%s-%d", preflightVM, time.Now().UnixNano())
 	// A representative 1 vCPU / 512 MiB spec exercises every property NAME/format the
 	// real path uses (incl. the ramMb>0 Memory* branch) — and the names/format are
 	// exactly what systemd validates, independent of the numeric values.
-	args := append(vmScopeArgs(unit, 1, 512), "--", "/bin/true")
+	args := append(vmScopeArgs(unit, 1, 512), "--")
+	args = append(append(args, drop...), target...)
 	out, err := exec.Command("systemd-run", args...).CombinedOutput()
 	msg := strings.TrimSpace(string(out))
 	if err != nil {
@@ -352,99 +444,29 @@ func verifyLaunchScopeAccepted() error {
 	return nil
 }
 
-// launchVirtiofsd spawns the per-sandbox virtio-fs daemon INSIDE pt-vms.slice —
-// the same CPU-protected slice launchCH puts the VM's Cloud Hypervisor process in
-// — instead of the host-agent's own service cgroup.
-//
-// WHY (root cause of the 2026-07-07 boot-failure-under-build-storm): a bare
-// exec.Command inherits the host-agent's cgroup (system.slice, CPUWeight=100,
-// nice 0). A podman build CPU-storm then out-competes virtiofsd for CPU; virtiofsd
-// stalls answering CH's virtio-fs vhost-user handshake, and CH v52 blocks on that
-// handshake BEFORE it binds the --vsock socket. The guest never reaches vsock-ready
-// → 31s waitForGuestReady timeout → failed-start. CH itself is shielded (it's in
-// pt-vms.slice, CPUWeight=10000) but virtiofsd was not — so protecting only CH left
-// the handshake's OTHER end exposed. This puts virtiofsd under the same shield.
-//
-// virtiofsd is a thin FUSE-over-vhost-user relay; it doesn't need the VM's full
-// per-vCPU quota, only enough CPU to always beat the build slice. We give it a
-// modest fixed CPUWeight (200 — 2× a default task, far above pt-builds.slice's
-// low weight, well below CH's cpu*100) and no CPUQuota (it must never be throttled
-// mid-handshake). No MemoryMax: virtiofsd's RSS is tiny and bounding it risks an
-// OOM on a large --cache=auto working set; the slice-level MemoryMax already caps
-// the whole VM workload.
-//
-// Fallback identical to launchCH: no systemd-run / slice not loaded → bare exec so
-// dev boxes and un-provisioned hosts still work (just without the CPU shield).
-func launchVirtiofsd(sandboxID string, cpu, ramMb int, sockPath, shareDir string) *exec.Cmd {
-	return launchVirtiofsdWithPolicy(sandboxID, cpu, ramMb, sockPath, shareDir, "none", true, true)
-}
-
-// launchSharedVolumeVirtiofsd exports an object-backed attachment rather than
-// the host's generic share. It can safely chroot to that single attachment
-// directory and does not need POSIX ACL or xattr passthrough (neither maps onto
-// object-store semantics). This reduces the host filesystem surface visible to
-// a compromised guest while retaining the same protected supervisor/cgroup
-// contract as launchVirtiofsd.
-func launchSharedVolumeVirtiofsd(sandboxID string, cpu, ramMb int, sockPath, shareDir string) *exec.Cmd {
-	return launchSharedVolumeVirtiofsdWithScope(sandboxID, cpu, ramMb, sockPath, shareDir, "")
-}
-
-// launchSharedVolumeVirtiofsdWithScope is the Shared Volume variant whose
-// transient systemd scope was committed to attachment metadata before spawn.
-// An empty unit is retained only for capability/unit tests; real attachment
-// admission supplies a durable, generation-specific name.
-func launchSharedVolumeVirtiofsdWithScope(sandboxID string, cpu, ramMb int, sockPath, shareDir, unitName string) *exec.Cmd {
-	return launchVirtiofsdWithPolicyAndUnit(sandboxID, cpu, ramMb, sockPath, shareDir, "chroot", false, false, unitName, sharedVolumeVirtiofsdMemoryMaxMiB, true)
-}
-
-func launchVirtiofsdWithPolicy(sandboxID string, cpu, ramMb int, sockPath, shareDir, sandbox string, xattr, posixACL bool) *exec.Cmd {
-	return launchVirtiofsdWithPolicyAndUnit(sandboxID, cpu, ramMb, sockPath, shareDir, sandbox, xattr, posixACL, "", 0, false)
-}
-
-func launchVirtiofsdWithPolicyAndUnit(sandboxID string, cpu, ramMb int, sockPath, shareDir, sandbox string, xattr, posixACL bool, unitName string, memoryMaxMiB int64, requireScope bool) *exec.Cmd {
-	vfsdArgs := []string{
-		"--socket-path", sockPath,
-		"--shared-dir", shareDir,
-		"--sandbox", sandbox,
-		"--cache", "auto",
+// sandboxChildProcessEnv gives sandbox child processes (Cloud Hypervisor) a
+// deliberately tiny ambient environment. The host agent carries control-plane,
+// CAS, vsock and provider credentials in its systemd EnvironmentFiles; a nil
+// cmd.Env would hand all of them to the guest VMM. The allowlist covers
+// executable lookup, locale, time zone, temporary files and TLS trust stores,
+// plus the host's own Cloud Hypervisor switches that carry no secret:
+// PT_CH_ZERO_PUNCH=1 (infra/ch/patches/0015) makes a raw disk turn a write of
+// whole zero blocks into a hole punch; PT_CH_FLUSH_DATASYNC=1 (patches/0018,
+// flush_datasync.go) makes a guest flush an fdatasync of the image instead of an
+// fsync. Each is off unless /etc/platinum/host.env sets it; a CH without the
+// patch ignores it.
+func sandboxChildProcessEnv() []string {
+	allowed := map[string]bool{
+		"PATH": true, "LANG": true, "LC_ALL": true, "LC_CTYPE": true,
+		"TZ": true, "TMPDIR": true, "SSL_CERT_FILE": true, "SSL_CERT_DIR": true,
+		"PT_CH_ZERO_PUNCH": true, "PT_CH_FLUSH_DATASYNC": true,
 	}
-	if xattr {
-		vfsdArgs = append(vfsdArgs, "--xattr")
+	env := make([]string, 0, len(allowed))
+	for _, entry := range os.Environ() {
+		key, _, ok := strings.Cut(entry, "=")
+		if ok && allowed[key] {
+			env = append(env, entry)
+		}
 	}
-	if posixACL {
-		vfsdArgs = append(vfsdArgs, "--posix-acl")
-	}
-	if !requireScope && !useSystemdRun() {
-		cmd := exec.Command("/usr/local/bin/virtiofsd", vfsdArgs...)
-		cmd.Env = sharedVolumeProcessEnv()
-		return cmd
-	}
-	// Per-launch unique unit name (same nanosecond-suffix rationale as launchCH:
-	// systemd frees a scope's unit name a few seconds AFTER the process exits, so
-	// a stop+start round-trip inside that window would collide on a fixed name).
-	// Distinct `pt-vfsd-` prefix (not pt-vm-) so cgroupResStatsFor's `pt-vm-*`
-	// glob never mistakes the daemon's scope for the VM's and mis-reports CPU/mem.
-	if unitName == "" {
-		unitName = fmt.Sprintf("pt-vfsd-%s-%d", sandboxID, time.Now().UnixNano())
-	}
-	args := []string{
-		"--scope", "--quiet", "--collect",
-		"--unit=" + unitName,
-		"--slice=pt-vms.slice",
-		"--property=CPUWeight=200",
-		"--property=IOWeight=100",
-		"--property=TasksMax=64",
-	}
-	if memoryMaxMiB > 0 {
-		// Shared virtiofsd switches to cache=never before start, so unlike the
-		// generic cache=auto daemon it can carry a fixed tenant-facing hard cap.
-		// Keep this hard-only: MemoryHigh throttling can wedge the vhost-user
-		// handshake and is not needed for containment.
-		args = append(args, fmt.Sprintf("--property=MemoryMax=%dM", memoryMaxMiB))
-	}
-	args = append(args, "--", "/usr/local/bin/virtiofsd")
-	args = append(args, vfsdArgs...)
-	cmd := exec.Command("systemd-run", args...)
-	cmd.Env = sharedVolumeProcessEnv()
-	return cmd
+	return env
 }

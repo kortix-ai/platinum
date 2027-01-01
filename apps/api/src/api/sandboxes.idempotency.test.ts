@@ -93,15 +93,17 @@ mock.module('../scheduler', () => ({
 }));
 
 const actualPolicy = await import('../hostCommandPolicy');
-mock.module('../hostCommandPolicy', () => ({ ...actualPolicy, enqueueHostCommand: async () => undefined }));
+mock.module('../hostCommandPolicy', () => ({ ...actualPolicy, enqueueHostCommand: async () => undefined, enqueueSpawnAndCommit: async (_a: any, _tx: any, dispatched: () => void) => { dispatched(); return 'cmd_idem'; } }));
 
 mock.module('../billingGate', () => ({
+  liveFlags: () => ({ enforced: false, allowlist: [] }),
   // creditGateBlockReason is what the spawn paths call now: it returns
   // 'org_deleted' | 'insufficient_credits' | null, so a soft-deleted org gets a
   // 410 rather than a misleading 402 about credits.
   creditGateBlockReason: async () => null,
   creditGateBlocked: async () => false,
   billingEnforcedFor: async () => false,
+  orgIsPostpaid: async () => false,
 }));
 
 let emitCreateCalls = 0;
@@ -115,6 +117,18 @@ const actualAudit = await import('../audit');
 mock.module('../audit', () => ({
   ...actualAudit,
   audit: async (_c: any, action: string) => { auditActions.push(action); },
+  // enqueueSpawnAndCommit above models dispatch, not the driver's terminal
+  // send/Sync. Its stub never drains setCommitTail's replies. Model the audit
+  // collaborator here too, retaining every route-level action/count assertion.
+  // Real durability, fallback and replay/duplicate audit behavior are exercised
+  // against PostgreSQL in createAuditTail.int.test.ts and db/commitTail.int.test.ts.
+  deleteAuditTail: () => ({
+    token: 'delete-audit-test', query: {} as any, finish: async () => {},
+  }),
+  createAuditTail: () => ({
+    token: 'test-audit-tail', query: {},
+    finish: async () => { auditActions.push('sandbox.create'); },
+  }),
 }));
 
 let createEnabled = true;
@@ -210,6 +224,20 @@ test('no Idempotency-Key → normal create, zero idempotency statements', async 
 });
 
 // 2 ── key + genuine create ─────────────────────────────────────────────────
+test.each([undefined, 0, 120])('create persists backup interval %s before host dispatch', async interval => {
+  seedCreate();
+  const { res } = await create({ role: 'admin', body: { template: TPL, backup_interval_min: interval } });
+  expect(res.status).toBe(201);
+  expect(inserts.find(i => i.table === 'sandboxes')!.values.backupIntervalMin).toBe(interval ?? 60);
+});
+
+test.each([-1, 0.5, 43201, '0', null])('invalid backup interval %s is rejected before allocation', async interval => {
+  seedCreate();
+  const { res } = await create({ role: 'admin', body: { template: TPL, backup_interval_min: interval } });
+  expect(res.status).toBe(400);
+  expect(inserts).toEqual([]);
+});
+
 test('key + create → 201 and one key row written alongside the sandbox row', async () => {
   seedCreate();
   selects.idem = [[]];                               // pre-tx miss, in-tx miss (default [])

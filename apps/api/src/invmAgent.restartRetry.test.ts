@@ -19,7 +19,7 @@
 
 import { test, expect, describe, mock, beforeAll, afterAll } from 'bun:test';
 import { createServer } from 'node:net';
-import { createServer as createHttpsServer, type Server as HttpsServer } from 'node:https';
+import { createServer as createHttpsServer } from 'node:https';
 import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';

@@ -1,0 +1,54 @@
+{
+  "observed_at": "2026-10-24T19:54:07.666339+00:00",
+  "evidence_preconditions": {
+    "original_verified_compressed_sha256": "458a1e7d402f2a352ae4d584cf251a04fffaa831b094764ca90313c807f56469",
+    "fresh_verified_compressed_sha256": "2161a73209e22cbb8db2e603ab2a55ea7131c39c5bb77c0407830e087af86a8f",
+    "parent_original_verified_sha256": "c896c9be84de12c870591dbfcebcf68614623d9f3bbfcf2321b0c2fb1e002788",
+    "parent_qualified_verified_sha256": "923786955c66367dc031a51d4683447a98523598dc8c0a4d8e9aa85c48537bec",
+    "all_native_runtimes_removed": true,
+    "all_final_fixture_counts_zero": true
+  },
+  "footprint_before": {
+    "argv": [
+      "du",
+      "-sk",
+      "/tmp/host-command-20261024-native",
+      "/tmp/host-command-20261024-query",
+      "/tmp/host-command-wal2-20261024",
+      "/tmp/host-command-20261024-evidence.tar",
+      "/tmp/host-command-wal2-20261024-evidence.tar"
+    ],
+    "stdout": "218124\t/tmp/host-command-20261024-native\n40448\t/tmp/host-command-20261024-query\n41784\t/tmp/host-command-wal2-20261024\n31224\t/tmp/host-command-20261024-evidence.tar\n22448\t/tmp/host-command-wal2-20261024-evidence.tar\n",
+    "stderr": ""
+  },
+  "reclaimed": [
+    {
+      "path": "/tmp/host-command-20261024-native",
+      "kind": "owned_directory",
+      "removed": true
+    },
+    {
+      "path": "/tmp/host-command-20261024-query",
+      "kind": "owned_directory",
+      "removed": true
+    },
+    {
+      "path": "/tmp/host-command-wal2-20261024",
+      "kind": "owned_directory",
+      "removed": true
+    },
+    {
+      "path": "/tmp/host-command-20261024-evidence.tar",
+      "kind": "verified_duplicate_raw_tar",
+      "removed": true
+    },
+    {
+      "path": "/tmp/host-command-wal2-20261024-evidence.tar",
+      "kind": "verified_duplicate_raw_tar",
+      "removed": true
+    }
+  ],
+  "protected_repository_worktrees_or_private_profiles_touched": false,
+  "git_clean_used": false,
+  "frozen_c8_touched": false
+}

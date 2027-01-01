@@ -9,6 +9,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
+	"net"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strings"
@@ -30,6 +34,9 @@ type Config struct {
 	SecretKey string
 	Prefix    string // optional path prefix inside the bucket, e.g. "prod/"
 	UseSSL    bool   // default true
+	// Fallback, when set, answers object reads the primary 404s (a bucket
+	// move between providers; fallback.go). Zero value: off.
+	Fallback FallbackConfig
 }
 
 // FromEnv reads PT_S3_* env vars. Returns a zero-value Config if the
@@ -47,6 +54,7 @@ func FromEnv() Config {
 		SecretKey: os.Getenv("PT_S3_SECRET_KEY"),
 		Prefix:    os.Getenv("PT_S3_PREFIX"),
 		UseSSL:    useSSL,
+		Fallback:  fallbackFromEnv(),
 	}
 }
 
@@ -59,19 +67,73 @@ type Client struct {
 	mc  *minio.Client
 }
 
+// fallbackSummaryOnce starts the fallback summary logger for the first client
+// that turns a fallback on (several clients share the process counters).
+var fallbackSummaryOnce sync.Once
+
 func New(cfg Config) (*Client, error) {
 	if !cfg.Enabled() {
 		return nil, errors.New("s3: not configured (PT_S3_ENDPOINT/BUCKET/ACCESS_KEY required)")
 	}
-	mc, err := minio.New(cfg.Endpoint, &minio.Options{
-		Creds:  credentials.NewStaticV4(cfg.AccessKey, cfg.SecretKey, ""),
-		Secure: cfg.UseSSL,
-		Region: cfg.Region,
+	// minio's default transport keeps 16 idle connections per host, but the
+	// volume stores run 64 requests at once: after every wave most of those
+	// connections were closed and the next wave paid a TLS handshake each.
+	endpoint, secure, err := splitEndpoint(cfg.Endpoint, cfg.UseSSL)
+	if err != nil {
+		return nil, err
+	}
+	tr, err := minio.DefaultTransport(secure)
+	if err != nil {
+		return nil, fmt.Errorf("s3: transport: %w", err)
+	}
+	tr.MaxIdleConnsPerHost = 256
+	tr.DialContext = DialContext
+	var rt http.RoundTripper = tr
+	if cfg.Fallback.Enabled() {
+		// A bad fallback is logged and left out, never fatal: failing New
+		// turns S3 off for the whole host over an optional migration knob.
+		if ft, ferr := newFallbackTransport(tr, cfg, endpoint); ferr != nil {
+			log.Printf("[s3] read-fallback NOT active: %v", ferr)
+		} else {
+			log.Printf("[s3] read-fallback active: object reads that %s answers 404 retry on %s", endpoint, ft.fbHost)
+			fallbackSummaryOnce.Do(startFallbackSummary)
+			rt = ft
+		}
+	}
+	mc, err := minio.New(endpoint, &minio.Options{
+		Creds:     credentials.NewStaticV4(cfg.AccessKey, cfg.SecretKey, ""),
+		Secure:    secure,
+		Region:    cfg.Region,
+		Transport: rt,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("s3: minio client: %w", err)
 	}
 	return &Client{cfg: cfg, mc: mc}, nil
+}
+
+// splitEndpoint accepts PT_S3_ENDPOINT in both forms operators write it: the bare
+// host minio expects ("s3.nl-ams.scw.cloud", prod's value) and a URL
+// ("https://s3.fr-par.scw.cloud", what the control plane's own S3 client and the
+// cell S3 gateway (canonicalS3Endpoint) already accept). install.sh copies the
+// CP's value into host.env verbatim, so a URL there used to make minio.New fail
+// with "Endpoint url cannot have fully qualified paths." and the host silently
+// ran with S3 disabled — local-only archives, no chunked templates — behind one
+// log line. An explicit scheme decides TLS; a bare host keeps PT_S3_USE_SSL.
+// A path is still refused, with an error that says so.
+func splitEndpoint(raw string, useSSL bool) (host string, secure bool, err error) {
+	raw = strings.TrimSpace(raw)
+	if !strings.Contains(raw, "://") {
+		return strings.TrimRight(raw, "/"), useSSL, nil
+	}
+	u, perr := url.Parse(raw)
+	if perr != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" || u.User != nil || u.RawQuery != "" {
+		return "", false, fmt.Errorf("s3: invalid PT_S3_ENDPOINT %q: want host[:port] or http(s)://host[:port]", raw)
+	}
+	if p := strings.Trim(u.Path, "/"); p != "" {
+		return "", false, fmt.Errorf("s3: PT_S3_ENDPOINT %q has a path (/%s); put the bucket in PT_S3_BUCKET and the prefix in PT_S3_PREFIX", raw, p)
+	}
+	return u.Host, strings.EqualFold(u.Scheme, "https"), nil
 }
 
 // Key joins the configured prefix with parts. Useful so callers don't have to
@@ -159,10 +221,14 @@ const (
 // same reason — the exported constant is the documented contract, this is the
 // value the loop reads.
 var (
-	uploadPartSize     int64 = UploadPartSize
-	uploadPartTimeout        = 5 * time.Minute
-	uploadPartAttempts       = 3
+	uploadPartSize      int64 = UploadPartSize
+	uploadPartTimeout         = 5 * time.Minute
+	uploadPartAttempts        = 3
+	uploadCreateTimeout       = 30 * time.Second
+	uploadCreateBackoff       = 500 * time.Millisecond
 )
+
+const uploadCreateAttempts = 3
 
 // completeTimeout bounds CompleteMultipartUpload and the size read-back. Both
 // are small requests; S3 can take a while to assemble a many-part object, which
@@ -218,8 +284,12 @@ func (c *Client) Upload(ctx context.Context, localPath, key string) (etag string
 	if st.Size() <= uploadPartSize {
 		// Single PUT: minio cannot start a multipart at this size, so there is
 		// no upload to abort and no orphan parts to clean up on failure.
-		info, perr := c.mc.PutObject(uctx, c.cfg.Bucket, key, f, st.Size(), minio.PutObjectOptions{
-			ContentType: "application/zstd",
+		// A fresh reader per round: a failed PUT may have consumed the file.
+		var info minio.UploadInfo
+		perr := Retry(uctx, RetryAttempts, func(ctx context.Context) (err error) {
+			info, err = c.mc.PutObject(ctx, c.cfg.Bucket, key, io.NewSectionReader(f, 0, st.Size()), st.Size(),
+				minio.PutObjectOptions{ContentType: "application/zstd"})
+			return err
 		})
 		if perr != nil {
 			return "", 0, fmt.Errorf("s3.upload PUT: %w", perr)
@@ -244,9 +314,7 @@ func (c *Client) Upload(ctx context.Context, localPath, key string) (etag string
 // which goroutine finished first.
 func (c *Client) uploadMultipart(ctx context.Context, f *os.File, size int64, key string) (string, int64, error) {
 	core := minio.Core{Client: c.mc}
-	uploadID, err := core.NewMultipartUpload(ctx, c.cfg.Bucket, key, minio.PutObjectOptions{
-		ContentType: "application/zstd",
-	})
+	uploadID, err := c.createMultipart(ctx, core, key)
 	if err != nil {
 		return "", 0, fmt.Errorf("s3.upload create-multipart: %w", err)
 	}
@@ -311,7 +379,11 @@ func (c *Client) uploadMultipart(ctx context.Context, f *os.File, size int64, ke
 	// place where giving up costs the whole transfer and saves nothing.
 	cctx, ccancel := context.WithTimeout(context.WithoutCancel(ctx), completeTimeout)
 	defer ccancel()
-	info, err := core.CompleteMultipartUpload(cctx, c.cfg.Bucket, key, uploadID, parts, minio.PutObjectOptions{})
+	var info minio.UploadInfo
+	err = Retry(cctx, RetryAttempts, func(ctx context.Context) (err error) {
+		info, err = core.CompleteMultipartUpload(ctx, c.cfg.Bucket, key, uploadID, parts, minio.PutObjectOptions{})
+		return err
+	})
 	if err != nil {
 		c.abortMultipart(key, uploadID)
 		return "", 0, fmt.Errorf("s3.upload complete-multipart: %w", err)
@@ -332,6 +404,46 @@ func (c *Client) uploadMultipart(ctx context.Context, f *os.File, size int64, ke
 	return info.ETag, stored, nil
 }
 
+// A proxy can return an HTML 408, which minio cannot classify as S3's XML
+// RequestTimeout and does not retry. Before any part is sent, retry transient
+// initiation failures with a fresh deadline inside the original upload budget.
+// A lost initiation response can leave an empty upload ID, never uploaded parts;
+// never list/abort other uploads by key (another writer may own them).
+func (c *Client) createMultipart(ctx context.Context, core minio.Core, key string) (string, error) {
+	var lastErr error
+	attempt := 0
+	for ; attempt < Rounds(lastErr, uploadCreateAttempts); attempt++ {
+		if err := ctx.Err(); err != nil {
+			return "", err
+		}
+		if attempt > 0 {
+			// A refused request waits ServerWait: the client no longer
+			// spends ten sends' worth of patience inside each round.
+			wait := time.Duration(attempt) * uploadCreateBackoff
+			if ServerFailure(lastErr) {
+				wait = ServerWait(lastErr, attempt)
+			}
+			if SleepCtx(ctx, wait) != nil {
+				return "", ctx.Err()
+			}
+		}
+		actx, cancel := context.WithTimeout(ctx, uploadCreateTimeout)
+		id, err := core.NewMultipartUpload(actx, c.cfg.Bucket, key, minio.PutObjectOptions{ContentType: "application/zstd"})
+		cancel()
+		if err == nil {
+			return id, nil
+		}
+		lastErr = err
+		status := minio.ToErrorResponse(err).StatusCode
+		var networkErr net.Error
+		if !(status == http.StatusRequestTimeout || status == http.StatusTooManyRequests || status >= 500 && status <= 599 ||
+			errors.Is(err, context.DeadlineExceeded) || errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) || errors.As(err, &networkErr)) {
+			return "", err
+		}
+	}
+	return "", fmt.Errorf("after %d attempts: %w", attempt, lastErr)
+}
+
 // putPart uploads one part, retrying it in isolation.
 //
 // A fresh SectionReader per attempt, never a rewound one: PutObjectPart consumes
@@ -344,9 +456,20 @@ func (c *Client) putPart(
 	f *os.File, off, n int64,
 ) (minio.ObjectPart, error) {
 	var lastErr error
-	for attempt := 1; attempt <= uploadPartAttempts; attempt++ {
+	attempt := 1
+	// A stalled part gets uploadPartAttempts; a part the bucket refused gets
+	// ServerRounds with ServerWait between them, the patience the client's
+	// ten sends used to give each attempt.
+	for ; attempt <= Rounds(lastErr, uploadPartAttempts); attempt++ {
 		// The parent context carries the whole-object budget, so a part can
 		// never outlive it however many attempts remain.
+		if attempt > 1 {
+			wait := Backoff(attempt - 1)
+			if ServerFailure(lastErr) {
+				wait = ServerWait(lastErr, attempt-1)
+			}
+			_ = SleepCtx(ctx, wait)
+		}
 		if err := ctx.Err(); err != nil {
 			if lastErr != nil {
 				return minio.ObjectPart{}, fmt.Errorf("%w (after %v)", err, lastErr)
@@ -362,7 +485,7 @@ func (c *Client) putPart(
 		}
 		lastErr = err
 	}
-	return minio.ObjectPart{}, fmt.Errorf("after %d attempts: %w", uploadPartAttempts, lastErr)
+	return minio.ObjectPart{}, fmt.Errorf("after %d attempts: %w", attempt-1, lastErr)
 }
 
 // abortMultipart discards an upload's parts. Best-effort and on its own short
@@ -428,15 +551,29 @@ func (c *Client) Download(ctx context.Context, key, localPath string) (size int6
 		return n, nil
 	}
 
-	obj, err := c.mc.GetObject(dctx, c.cfg.Bucket, key, minio.GetObjectOptions{})
+	// A failed GET or stream starts over from byte 0 in an emptied file.
+	var n int64
+	err = Retry(dctx, RetryAttempts, func(ctx context.Context) error {
+		n = 0
+		if _, serr := f.Seek(0, io.SeekStart); serr != nil {
+			return serr
+		}
+		if terr := f.Truncate(0); terr != nil {
+			return terr
+		}
+		obj, gerr := c.mc.GetObject(ctx, c.cfg.Bucket, key, minio.GetObjectOptions{})
+		if gerr != nil {
+			return fmt.Errorf("GET: %w", gerr)
+		}
+		defer obj.Close()
+		var cerr error
+		if n, cerr = io.Copy(f, obj); cerr != nil {
+			return fmt.Errorf("stream: %w", cerr)
+		}
+		return nil
+	})
 	if err != nil {
-		return 0, fmt.Errorf("s3.download GET: %w", err)
-	}
-	defer obj.Close()
-
-	n, err := io.Copy(f, obj)
-	if err != nil {
-		return n, fmt.Errorf("s3.download stream: %w", err)
+		return n, fmt.Errorf("s3.download %w", err)
 	}
 	if err := f.Close(); err != nil {
 		return n, fmt.Errorf("s3.download close: %w", err)
@@ -491,23 +628,27 @@ func (c *Client) downloadRanged(ctx context.Context, key string, f *os.File, siz
 				cancel()
 				return
 			}
-			obj, err := c.mc.GetObject(ctx, c.cfg.Bucket, key, opts)
+			// A failed range is fetched again from its start: it rewrites
+			// only its own span, so a retry cannot leave a gap.
+			err := Retry(ctx, RetryAttempts, func(ctx context.Context) error {
+				obj, err := c.mc.GetObject(ctx, c.cfg.Bucket, key, opts)
+				if err != nil {
+					return fmt.Errorf("range %d-%d GET: %w", start, end, err)
+				}
+				defer obj.Close()
+				// Copy straight into this part's offset. Each goroutine owns a
+				// disjoint span, so concurrent WriteAt needs no coordination.
+				n, err := io.Copy(&sectionWriter{f: f, off: start}, obj)
+				if err != nil {
+					return fmt.Errorf("range %d-%d stream: %w", start, end, err)
+				}
+				if want := end - start + 1; n != want {
+					return fmt.Errorf("range %d-%d short read: got %d want %d", start, end, n, want)
+				}
+				return nil
+			})
 			if err != nil {
-				errCh <- fmt.Errorf("range %d-%d GET: %w", start, end, err)
-				cancel()
-				return
-			}
-			defer obj.Close()
-			// Copy straight into this part's offset. Each goroutine owns a
-			// disjoint span, so concurrent WriteAt needs no coordination.
-			n, err := io.Copy(&sectionWriter{f: f, off: start}, obj)
-			if err != nil {
-				errCh <- fmt.Errorf("range %d-%d stream: %w", start, end, err)
-				cancel()
-				return
-			}
-			if want := end - start + 1; n != want {
-				errCh <- fmt.Errorf("range %d-%d short read: got %d want %d", start, end, n, want)
+				errCh <- err
 				cancel()
 			}
 		}(start, end)
@@ -569,7 +710,11 @@ func (w *sectionWriter) Write(p []byte) (int, error) {
 func (c *Client) Stat(ctx context.Context, key string) (size int64, etag string, exists bool, err error) {
 	sctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	info, err := c.mc.StatObject(sctx, c.cfg.Bucket, key, minio.StatObjectOptions{})
+	var info minio.ObjectInfo
+	err = Retry(sctx, RetryAttempts, func(ctx context.Context) (err error) {
+		info, err = c.mc.StatObject(ctx, c.cfg.Bucket, key, minio.StatObjectOptions{})
+		return err
+	})
 	if err != nil {
 		errResp := minio.ToErrorResponse(err)
 		if errResp.StatusCode == 404 || errResp.Code == "NoSuchKey" {
@@ -714,5 +859,7 @@ func (c *Client) probePrefix(ctx context.Context, prefix string) (listed, read, 
 func (c *Client) Delete(ctx context.Context, key string) error {
 	dctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	return c.mc.RemoveObject(dctx, c.cfg.Bucket, key, minio.RemoveObjectOptions{})
+	return Retry(dctx, RetryAttempts, func(ctx context.Context) error {
+		return c.mc.RemoveObject(ctx, c.cfg.Bucket, key, minio.RemoveObjectOptions{})
+	})
 }

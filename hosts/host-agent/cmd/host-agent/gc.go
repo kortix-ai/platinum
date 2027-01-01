@@ -8,12 +8,14 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
 	"github.com/minio/minio-go/v7"
 )
 
@@ -93,6 +95,21 @@ type gcManifest struct {
 // from the ones it need not. A nil PinLocal means PIN — the conservative
 // reading — so a new agent against an older CP that never sends the field
 // behaves exactly as before rather than treating the whole list as droppable.
+// manifestKeyClass is the chunk class of a manifest from its S3 key: a
+// template's templates/<id>/manifest.json, or a stop generation's
+// vms/<id>/generations/<g>/{memory,rootfs}.manifest.
+func manifestKeyClass(key string) string {
+	switch {
+	case strings.Contains(key, "/templates/") || strings.HasPrefix(key, "templates/"):
+		return chunkclass.Template
+	case strings.HasSuffix(key, "memory.manifest"):
+		return chunkclass.SnapMem
+	case strings.HasSuffix(key, "rootfs.manifest"):
+		return chunkclass.SnapRootfs
+	}
+	return ""
+}
+
 func splitLocallyPinned(all []gcManifest) (pinned []gcManifest, unpinnedN int) {
 	pinned = all[:0:0]
 	for _, m := range all {
@@ -124,10 +141,6 @@ func casGCRun(dryRun bool) (casGCStats, error) {
 
 	if s3Client == nil {
 		return casGCStats{}, fmt.Errorf("S3 not configured (PT_S3_* unset) — chunk GC needs S3 to enumerate manifests")
-	}
-	safetyWindow := casGCSafetyWindowFor(dataDiskUsedPct())
-	if safetyWindow != casGCSafetyWindow {
-		log.Printf("[cas-gc] data disk at/above %d%% — sweeping orphans older than %s instead of %s", diskPressureHighWaterPct, safetyWindow, casGCSafetyWindow)
 	}
 	started := time.Now()
 
@@ -183,7 +196,9 @@ func casGCRun(dryRun bool) (casGCStats, error) {
 	//    bounded worker pool. Any manifest that permanently fails aborts the
 	//    WHOLE run (fail-closed) — we cancel the context so in-flight workers
 	//    stop, and we NEVER proceed to the delete phase with a partial live set.
-	live := make(map[string]struct{}, 1<<20)
+	// Each live chunk remembers the strongest class of manifest that holds
+	// it, so the walk below can say what this host's disk is spent on.
+	live := make(map[string]uint8, 1<<20)
 	var liveMu sync.Mutex
 
 	ctx, cancel := context.WithCancel(context.Background())
@@ -219,6 +234,7 @@ func casGCRun(dryRun bool) (casGCStats, error) {
 				return
 			}
 			shas, err := fetchManifestChunks(ctx, j.bucket, j.key)
+			class := uint8(chunkclass.Index(manifestKeyClass(j.key)))
 			if err != nil {
 				// Context-cancelled means someone else already failed; don't
 				// clobber the original error, just drain and exit.
@@ -230,7 +246,9 @@ func casGCRun(dryRun bool) (casGCStats, error) {
 			}
 			liveMu.Lock()
 			for _, sha := range shas {
-				live[sha] = struct{}{}
+				if cur, ok := live[sha]; !ok || chunkclass.Strength(chunkclass.Name(int(class))) > chunkclass.Strength(chunkclass.Name(int(cur))) {
+					live[sha] = class
+				}
 			}
 			liveChunks := len(live)
 			liveMu.Unlock()
@@ -304,9 +322,10 @@ func casGCRun(dryRun bool) (casGCStats, error) {
 	// were contending with each other — see materializeInflight in
 	// internal/cas/materialize.go. Deferring this sweep would have bought that
 	// 0.3% and put a disk leak behind it.
-	cutoff := time.Now().Add(-safetyWindow)
-	var localN, orphanN, skippedFresh, skippedTmp, staleTmpN int
+	cutoff := time.Now().Add(-casGCSafetyWindow)
+	var localN, orphanN, skippedFresh, skippedTmp, staleTmpN, removedN int
 	var localBytes, orphanBytes, freedBytes, staleTmpBytes int64
+	var classBytes [8]int64
 	if err := filepath.WalkDir(cas.LocalChunkDir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil || d.IsDir() {
 			return nil
@@ -322,8 +341,8 @@ func casGCRun(dryRun bool) (casGCStats, error) {
 			// disk that nothing on the host could account for, and it accumulated
 			// one crash at a time.
 			//
-			// Age-bounded by the SAME 24 h window the orphan sweep uses, which is
-			// orders of magnitude longer than any materialize runs, so this can
+			// Age-bounded by the SAME window the orphan sweep uses, which is
+			// orders of magnitude longer than any single chunk write, so this can
 			// never delete a file a live writer is still filling — the property
 			// that made the per-writer temp safe in the first place.
 			//
@@ -358,7 +377,8 @@ func casGCRun(dryRun bool) (casGCStats, error) {
 			log.Printf("[cas-gc] progress: scanned %d local chunks (%d orphans, %d freed so far, %s elapsed)",
 				localN, orphanN, freedBytes>>20, time.Since(started).Round(time.Second))
 		}
-		if _, ok := live[name]; ok {
+		if class, ok := live[name]; ok {
+			classBytes[int(class)%len(classBytes)] += info.Size()
 			return nil // referenced — keep
 		}
 		if info.ModTime().After(cutoff) {
@@ -371,6 +391,7 @@ func casGCRun(dryRun bool) (casGCStats, error) {
 			if rmErr := os.Remove(p); rmErr != nil {
 				log.Printf("[cas-gc] remove %s: %v", name, rmErr)
 			} else {
+				removedN++
 				freedBytes += info.Size()
 			}
 		}
@@ -379,12 +400,26 @@ func casGCRun(dryRun bool) (casGCStats, error) {
 		return casGCStats{}, fmt.Errorf("walk %s: %w", cas.LocalChunkDir, err)
 	}
 
+	// This walk already stat'd every chunk, so it doubles as the heartbeat's
+	// chunk-cache count (see publishChunkTotals). Stale temps are not chunks.
+	publishChunkTotals(localN-removedN, localBytes-freedBytes)
+
 	mode := "DELETED orphans"
 	if dryRun {
 		mode = "dry-run (nothing deleted)"
 	}
 	log.Printf("[cas-gc] %s: liveManifests=%d (+%d archived unpinned) liveChunks=%d | local=%d (%d MiB) orphans=%d (%d MiB) freed=%d MiB | stale temps=%d (%d MiB) | skipped fresh=%d tmp=%d | took %s",
 		mode, len(resp.Manifests), unpinnedN, len(live), localN, localBytes>>20, orphanN, orphanBytes>>20, freedBytes>>20, staleTmpN, staleTmpBytes>>20, skippedFresh, skippedTmp, time.Since(started).Round(time.Second))
+	// What the kept chunks are, in MiB: live under a template manifest, a
+	// stop snapshot's memory or rootfs, and unreferenced but too fresh to go.
+	log.Printf("[cas-gc] l1_by_class template=%d snap-mem=%d snap-rootfs=%d unknown=%d fresh_unreferenced=%d (MiB)",
+		classBytes[chunkclass.Index(chunkclass.Template)]>>20, classBytes[chunkclass.Index(chunkclass.SnapMem)]>>20,
+		classBytes[chunkclass.Index(chunkclass.SnapRootfs)]>>20, classBytes[0]>>20,
+		(localBytes-orphanBytes-classBytes[0]-classBytes[chunkclass.Index(chunkclass.Template)]-
+			classBytes[chunkclass.Index(chunkclass.SnapMem)]-classBytes[chunkclass.Index(chunkclass.SnapRootfs)])>>20)
+	if !dryRun && freedBytes > 0 {
+		kickDataRootTrim("cas-gc") // hand the freed chunks back to a loop-backed data root's disk (datadisk_trim.go)
+	}
 	return casGCStats{
 		DryRun:           dryRun,
 		LiveManifests:    len(resp.Manifests),
@@ -430,6 +465,24 @@ func fetchManifestChunks(ctx context.Context, bucket, key string) ([]string, err
 	return nil, fmt.Errorf("after %d attempts: %w", casGCManifestFetchTries, lastErr)
 }
 
+// isTransientCasGcAbort reports a cas.gc that aborted fail-closed because S3
+// or the CP timed out while the live set was being built. Nothing was deleted
+// and the next run starts over, so it is logged but does not page. Prod
+// 2026-09-27..30: once a night near 00:15Z every host spent its full retry
+// budget on one manifest, aborted and paged, and the next run half an hour
+// later succeeded everywhere. The control plane mirrors this
+// (isTransientCasGcAbort in apps/api/src/buildRetry.ts); keep both narrow and
+// byte-identical: a missing or undecodable manifest, or an empty live set,
+// still pages, and a GC that never recovers pages as cas_gc_stuck.
+var (
+	casGCAbortRe     = regexp.MustCompile(`^cas\.gc: (get manifest \S+ \(abort, fail-closed\)|fetch live-manifest list from CP): `)
+	casGCTransientRe = regexp.MustCompile(`context deadline exceeded|i/o timeout|connection reset by peer|TLS handshake timeout|SlowDown`)
+)
+
+func isTransientCasGcAbort(op, errMsg string) bool {
+	return op == "cas.gc" && casGCAbortRe.MatchString(errMsg) && casGCTransientRe.MatchString(errMsg)
+}
+
 // getManifestChunksOnce performs a single get+read+decode of a manifest object.
 // casGCManifestFetchTimeout bounds ONE attempt. A manifest is ~1.4 MB and
 // reads in well under a second; what the attempt is really waiting out is a
@@ -462,22 +515,15 @@ func getManifestChunksOnce(ctx context.Context, bucket, key string) ([]string, e
 
 // casGCSafetyWindow: a local chunk younger than this is never swept, so a
 // chunk written for a push whose manifest is not yet in the live set (the
-// "pre-manifest write") survives until the manifest lands.
-const casGCSafetyWindow = 24 * time.Hour
-
-// casGCSafetyWindowUnderPressure: the window once the data disk is at or
-// above diskPressureHighWaterPct. The race the window guards against is
-// bounded by a push's own 30-minute deadline (pause.go) and a transfer's
-// fetch_snap; two hours is four times the longest of them. 24 hours was
-// chosen for a host that is not in trouble. node-6, 2026-09-16 23:55Z: at
-// 96 % disk, 4.2 M of its 4.6 M local chunks were orphans the sweep skipped
-// as "fresh" — every chunk on a host one day old is younger than a day — so
-// unpinning could free nothing and the host climbed toward ENOSPC.
-const casGCSafetyWindowUnderPressure = 2 * time.Hour
-
-func casGCSafetyWindowFor(usedPct int, ok bool) time.Duration {
-	if ok && usedPct >= diskPressureHighWaterPct {
-		return casGCSafetyWindowUnderPressure
-	}
-	return casGCSafetyWindow
-}
+// "pre-manifest write") survives until the manifest lands. That race is
+// bounded by a push's own 30-minute deadline (pause.go); two hours is four
+// times it.
+//
+// It used to be 24 hours, shrinking to two only at 75 % disk. Hosts sat at
+// 71-74 %, so the day-long window held ~1.4 M orphans fleet-wide (~7 % of the
+// chunk cache) that no pinned manifest referenced. The window buys latency,
+// never safety: every local chunk is written only after S3 confirms it
+// (primeLocalCache), and every reader falls through to L2/S3 on a local miss.
+// The S3 sweep's own 48 h window (apps/api/src/casGC.ts) is separate and
+// unchanged.
+const casGCSafetyWindow = 2 * time.Hour

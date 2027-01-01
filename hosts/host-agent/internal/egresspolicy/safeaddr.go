@@ -52,6 +52,19 @@ var blockedPrefixes = []netip.Prefix{
 	netip.MustParsePrefix("fd00:ec2::/64"),  // AWS IMDSv6
 	netip.MustParsePrefix("::/128"),         // unspecified
 	netip.MustParsePrefix("ff00::/8"),       // IPv6 multicast
+	// CGNAT, and Tailscale's IPv6 range inside ULA. A host on a tailnet (or a
+	// provider VPC on 100.64/10) reaches these with its OWN identity, and a
+	// sandbox cannot reach them at all: its masquerade is eth0's only, so its
+	// packets leave tailscale0 with a 10.42 source nobody accepts. Through the
+	// proxy they would arrive as the host: a tenant points an allow-listed
+	// name's DNS at a tailnet peer and gets its :80/:443 as the host.
+	//
+	// The host's own public and VPC addresses are deliberately NOT here: the
+	// proxy dials only :80/:443, which on a host is the edge, and a sandbox
+	// reaches the edge on its own (SECURITY.md §2); refusing them would break a
+	// sandbox fetching a preview its own host serves.
+	netip.MustParsePrefix("100.64.0.0/10"),
+	netip.MustParsePrefix("fd7a:115c:a1e0::/48"),
 }
 
 // CheckDialable reports why an address may not be used as a proxy destination,

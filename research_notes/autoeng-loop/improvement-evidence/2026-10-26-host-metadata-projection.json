@@ -1,0 +1,100 @@
+{
+  "schema_version": 1,
+  "kind": "isolated_host_create_metadata_SELECT_component_experiment",
+  "base_source": "7589716c98fb543108cfee3d740cd391ac16465d",
+  "candidate_source": "71da91ce98dd16b854ab5328f4acac26de9af408",
+  "diagnostic_candidate_source": "091f4c77f8c8e2b96a6176cb1f6806b4b85e1dd3",
+  "qualification": "preregistered local component guardrails passed; not a qualified live-platform or statistical/global WIN",
+  "scope": "direct prepared PostgreSQL SELECT client-wall milliseconds over one loopback connection, synthetic unrelated payload, no independent load or guest, fixture tenant identity for separate HTTP smoke",
+  "workload": {
+    "scenarios": [
+      1024,
+      16384,
+      65536
+    ],
+    "warmup_pairs_per_scenario": 30,
+    "measured_pairs_per_scenario": 300,
+    "raw_timed_queries": 1800,
+    "order": "alternating per pair",
+    "query_retries": 0,
+    "discarded_measured_samples": 0
+  },
+  "quantile_method": "nearest rank p95 separately by scenario/arm",
+  "results": [
+    {
+      "unrelated_payload_bytes": 1024,
+      "n_pairs": 300,
+      "consumer_inputs_equal": true,
+      "reference": {
+        "median_ms": 0.20524999999997817,
+        "p95_ms": 0.23995800000000145,
+        "canonical_returned_row_json_bytes": 1546
+      },
+      "candidate": {
+        "median_ms": 0.20620800000000372,
+        "p95_ms": 0.24170799999996007,
+        "canonical_returned_row_json_bytes": 147
+      }
+    },
+    {
+      "unrelated_payload_bytes": 16384,
+      "n_pairs": 300,
+      "consumer_inputs_equal": true,
+      "reference": {
+        "median_ms": 0.2990419999999858,
+        "p95_ms": 0.34550000000001546,
+        "canonical_returned_row_json_bytes": 22026
+      },
+      "candidate": {
+        "median_ms": 0.2526250000000232,
+        "p95_ms": 0.2844159999999647,
+        "canonical_returned_row_json_bytes": 147
+      }
+    },
+    {
+      "unrelated_payload_bytes": 65536,
+      "n_pairs": 300,
+      "consumer_inputs_equal": true,
+      "reference": {
+        "median_ms": 0.47345899999993435,
+        "p95_ms": 0.5292500000000473,
+        "canonical_returned_row_json_bytes": 87562
+      },
+      "candidate": {
+        "median_ms": 0.2762920000000122,
+        "p95_ms": 0.31208299999991596,
+        "canonical_returned_row_json_bytes": 147
+      }
+    }
+  ],
+  "correctness": {
+    "paired_consumer_inputs_equal": true,
+    "additional_metadata_boundary_cases": 10,
+    "real_create_route_tests": 3,
+    "policy_and_secret_unit_tests": 61,
+    "existing_real_pg_worker_tests": 6,
+    "http_smoke": "actual loopback changed API route: 201 accepted policy and persisted domain, 503 unsupported policy with unchanged allocations/rows/commands, 201 ordinary legacy-host create; independently verified zero owned fixture rows",
+    "api_typecheck": "passed",
+    "canonical_flow_map": "33journeys,44suites,22explicit gaps",
+    "offline_benchmark_tests": 595,
+    "diagnostic_smoke": "correct HTTP/challenge responses with a deliberate >2s gap remain failed; before saved evidence dropped numeric witnesses, after retains them without publishing URLs/bodies/error text"
+  },
+  "limits": [
+    "Smallest 1KiB unrelated-payload fixture was slightly slower within its preregistered guardrail; do not claim all timings fell",
+    "Returned-row canonical JSON bytes are not network wire bytes",
+    "This does not explain the recorded4.936s create p95 under churn",
+    "Frozen isolated cohort remainsFAIL with no eligible score; no rerun/rescore or mid-cohort mutation",
+    "Public authentication, guest/fleet correctness and a qualified eight-load reference/candidate comparison are not proved by this component experiment"
+  ],
+  "archive": {
+    "path": "2026-10-26-host-metadata-projection.tar.xz",
+    "sha256": "c24d1afdf35d0cfd601c2bb33ecb095da5b1bc3e14e97963a9978c4bf915ff25",
+    "bytes": 292352,
+    "members": 17
+  },
+  "teardown": {
+    "owned_container_absent": true,
+    "anonymous_volumes_absent": true,
+    "shared_or_production_resources_touched": false
+  }
+}

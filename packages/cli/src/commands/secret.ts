@@ -22,7 +22,7 @@ import { readFileSync } from 'node:fs';
 import { type SecretPatch } from '@platinum-dev/sdk';
 import { GLOBAL_ARGS, handler, note, promptHidden, sdk, viaSdk as call } from '../util';
 import { CliError, type Ctx } from '../context';
-import { render, paint, type Column } from '../output';
+import { render, paint, termLines, type Column } from '../output';
 
 const COLS: Column[] = [
   { key: 'name' },
@@ -31,6 +31,7 @@ const COLS: Column[] = [
   { key: 'headers', get: (r) => (r.headers || []).join(',') || '-' },
   { key: 'gen', get: (r) => r.current_gen ?? '-' },
   { key: 'on_echo', header: 'on echo', get: (r) => r.on_echo || 'block' },
+  { key: 'mode', get: (r) => r.mode || 'header' },
   { key: 'created', get: (r) => (r.created_at ? String(r.created_at).slice(0, 10) : '-') },
 ];
 
@@ -74,16 +75,16 @@ export function rejectValueFlag(args: Record<string, unknown>): void {
 }
 
 /** Hidden prompt on a TTY, stdin otherwise. Never an argument. */
-export async function readSecretValue(ctx: Ctx, label: string): Promise<string> {
+export async function readSecretValue(ctx: Ctx, command: string, what = 'value'): Promise<string> {
   let value: string;
   if (process.stdin.isTTY) {
     if (ctx.noInput) {
       throw new CliError(
         'a secret value needs an interactive prompt or piped stdin',
-        'pipe it: printf %s "$TOKEN" | pt secret ' + label,
+        'pipe it: printf %s "$TOKEN" | pt ' + command,
       );
     }
-    value = await promptHidden(paint.dim('value (not echoed): '));
+    value = await promptHidden(paint.dim(`${what} (not echoed): `));
   } else {
     // fd 0 = stdin. Strip ONE trailing newline (the one `echo` adds) and
     // nothing else — trailing whitespace can be part of a credential.
@@ -134,35 +135,65 @@ const create = defineCommand({
     ...GLOBAL_ARGS,
     name: { type: 'positional', required: true, description: 'Secret name (lowercase, starts with a letter)' },
     allow: { type: 'string', required: true, description: 'Comma-separated EXACT hostnames the value may be sent to (no wildcards)' },
-    header: { type: 'string', required: true, description: 'Comma-separated request headers to write the value into' },
+    header: { type: 'string', description: 'Comma-separated request headers. Header mode: where the proxy writes the value (required). Placeholder mode: where a client may put the placeholder (default authorization,x-api-key)' },
     description: { type: 'string', description: 'What this credential is for' },
     'on-echo': { type: 'string', description: 'block (default) | redact — if a response echoes the value' },
+    mode: { type: 'string', description: 'header (default): the proxy writes the value into --header | placeholder: the sandbox env holds pt_secret_… and the proxy swaps it where the client put it' },
   },
   run: handler(async (ctx, args) => {
     rejectValueFlag(args);
     const allow = assertExactHosts(csv(args.allow));
+    const mode = args.mode === undefined ? 'header' : String(args.mode);
+    if (mode !== 'header' && mode !== 'placeholder') {
+      throw new CliError(`--mode must be header or placeholder (got "${mode}")`);
+    }
     const headers = csv(args.header);
-    if (!headers.length) {
+    if (!headers.length && mode === 'header') {
       throw new CliError('--header must name at least one request header',
         'e.g. --header authorization — a secret with nowhere to land can never be spent');
     }
-    const value = await readSecretValue(ctx, 'create');
+    const value = await readSecretValue(ctx, 'secret create');
     const r = await call(() => sdk(ctx).secrets.create({
-      name: String(args.name), value, allow, headers,
+      name: String(args.name), value, allow,
+      headers: headers.length ? headers : undefined,
       description: args.description ? String(args.description) : undefined,
       on_echo: args['on-echo'] ? (String(args['on-echo']) as 'block' | 'redact') : undefined,
+      ...(mode === 'placeholder' ? { mode: 'placeholder' as const } : {}),
     }));
     if (ctx.output !== 'table') return render(r, ctx.output);
     render(r, 'table');
     // Attach-at-create first: it is one call instead of two, and the egress the
     // credential needs is applied before the VM's first boot rather than after
     // it is already up.
+    const envHint = r.mode === 'placeholder' ? `=${r.name.toUpperCase().replace(/-/g, '_')}` : '';
     note(ctx, paint.dim('  stored — the value is never returned by any command. Spend it: ')
-      + paint.cyan(`pt sandbox create --secret ${r.name}`));
+      + paint.cyan(`pt sandbox create --secret ${r.name}${envHint}`));
+    if (r.mode === 'placeholder') {
+      note(ctx, paint.dim('  the sandbox reads a placeholder from that variable; the proxy swaps in the value on ')
+        + paint.cyan((r.allow || []).join(',')));
+    }
     note(ctx, paint.dim('  or attach it to a box that already exists: ')
       + paint.cyan(`pt secret bind ${r.name} --sandbox <id> --alias ${r.name}`));
   }),
 });
+
+// The API addresses a secret by id; names are unique within an org, and
+// create and bind take them, so the other commands take either.
+const SECRET_ID = /^sec_[0-9A-HJKMNP-TV-Z]{26}$/;  // the server's id shape (a ULID)
+export async function resolveSecretId(ctx: Ctx, ref: unknown): Promise<string> {
+  const want = String(ref ?? '').trim();
+  if (!want) throw new CliError('secret id or name is required');
+  if (SECRET_ID.test(want)) return want;
+  let cursor: string | undefined;
+  for (let page = 0; page < 50; page++) {
+    const r = await call(() => sdk(ctx).secrets.list({ limit: 200, cursor }));
+    const hit = r.items.find((s) => s.name === want);
+    if (hit) return hit.id;
+    if (!r.cursor) break;
+    cursor = r.cursor;
+  }
+  throw new CliError(`no secret named "${want}"`, 'see `pt secret list`');
+}
 
 const list = defineCommand({
   meta: { name: 'list', description: 'List secrets (metadata only).' },
@@ -184,9 +215,10 @@ const list = defineCommand({
 
 const get = defineCommand({
   meta: { name: 'get', description: 'Show one secret and its live bindings.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'Secret id (sec_…)' } },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'Secret name or id (sec_…)' } },
   run: handler(async (ctx, args) => {
-    const r = await call(() => sdk(ctx).secrets.get(String(args.id)));
+    const id = await resolveSecretId(ctx, args.id);
+    const r = await call(() => sdk(ctx).secrets.get(id));
     if (ctx.output !== 'table') return render(r, ctx.output);
     const { bindings, ...meta } = r;
     render(meta, 'table');
@@ -209,7 +241,7 @@ const update = defineCommand({
   meta: { name: 'update', description: 'Edit a secret’s name, description or routing. Never its value — that is `rotate`.' },
   args: {
     ...GLOBAL_ARGS,
-    id: { type: 'positional', required: true, description: 'Secret id (sec_…)' },
+    id: { type: 'positional', required: true, description: 'Secret name or id (sec_…)' },
     name: { type: 'string', description: 'Rename (lowercase, starts with a letter)' },
     description: { type: 'string', description: 'What this credential is for' },
     allow: { type: 'string', description: 'REPLACE the allowed EXACT hostnames (comma-separated, no wildcards)' },
@@ -235,7 +267,8 @@ const update = defineCommand({
       throw new CliError('nothing to update',
         'pass --name, --description, --allow, --header or --on-echo (a new VALUE is `pt secret rotate`)');
     }
-    const r = await call(() => sdk(ctx).secrets.update(String(args.id), patch));
+    const id = await resolveSecretId(ctx, args.id);
+    const r = await call(() => sdk(ctx).secrets.update(id, patch));
     if (ctx.output !== 'table') return render(r, ctx.output);
     render(r, 'table');
     if (patch.allow || patch.headers || patch.on_echo) {
@@ -246,11 +279,12 @@ const update = defineCommand({
 
 const rotate = defineCommand({
   meta: { name: 'rotate', description: 'Store a new value. Bound sandboxes pick it up without being recreated.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'Secret id (sec_…)' } },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'Secret name or id (sec_…)' } },
   run: handler(async (ctx, args) => {
     rejectValueFlag(args);
-    const value = await readSecretValue(ctx, 'rotate');
-    const r = await call(() => sdk(ctx).secrets.rotate(String(args.id), value));
+    const id = await resolveSecretId(ctx, args.id);
+    const value = await readSecretValue(ctx, 'secret rotate');
+    const r = await call(() => sdk(ctx).secrets.rotate(id, value));
     if (ctx.output !== 'table') return render(r, ctx.output);
     note(ctx, paint.green('✓') + ` rotated ${r.name} to generation ${r.current_gen}`);
     note(ctx, paint.dim('  bindings are unchanged — every bound sandbox uses the new value on its next request'));
@@ -259,9 +293,10 @@ const rotate = defineCommand({
 
 const rm = defineCommand({
   meta: { name: 'rm', description: 'Delete a secret: revokes every binding and erases the stored value.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'Secret id (sec_…)' } },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'Secret name or id (sec_…)' } },
   run: handler(async (ctx, args) => {
-    const r = await call(() => sdk(ctx).secrets.delete(String(args.id)));
+    const id = await resolveSecretId(ctx, args.id);
+    const r = await call(() => sdk(ctx).secrets.delete(id));
     if (ctx.output !== 'table') return render(r, ctx.output);
     note(ctx, paint.green('✓') + ` deleted ${r.name || args.id} — bindings revoked, stored value erased`);
   }),
@@ -330,7 +365,7 @@ const unbind = defineCommand({
     // shape of the ✓ line — this is not a clean success.
     if (r.warning) {
       process.stderr.write(paint.yellow('! ') + paint.bold('unbind left the sandbox failing closed') + '\n');
-      process.stderr.write(paint.yellow('  ') + r.warning + '\n');
+      process.stderr.write(paint.yellow('  ') + termLines(r.warning) + '\n');
     }
     if (ctx.output !== 'table') return render(r, ctx.output);
     if (!r.warning) {

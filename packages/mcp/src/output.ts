@@ -55,6 +55,13 @@ export function utf8Window(bytes: Uint8Array, offset: number, limit: number):
   while (start < total && (bytes[start] & 0xc0) === 0x80) start++;         // skip a split char's tail (≤3 steps)
   let end = Math.min(start + limit, total);
   while (end > start && end < total && (bytes[end] & 0xc0) === 0x80) end--; // never cut mid-character
+  // A limit smaller than the character at `start` would leave nothing, and a
+  // pager following next_offset=end would ask for the same window forever:
+  // take that one whole character instead (at most 3 bytes over the limit).
+  if (end === start && start < total && limit > 0) {
+    end = start + 1;
+    while (end < total && (bytes[end] & 0xc0) === 0x80) end++;
+  }
   return { start, end, startAdjusted: start !== s0 };
 }
 

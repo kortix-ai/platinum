@@ -1,0 +1,8 @@
+[Unit]
+Description=giga eval: full twin run (correctness + every start kind) under the twin lock
+After=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/opt/giga/run.sh bench
+TimeoutStartSec=8000
+Nice=5

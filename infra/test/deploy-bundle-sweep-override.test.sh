@@ -32,8 +32,17 @@ grep -q 'PT_ALLOW_SWEEP_INTERRUPT must be 0 or 1' "$bundle" || {
 grep -q '^      allow_sweep_interrupt:$' "$promotion" || {
   echo "FAIL: canonical Production promotion cannot request the explicit override"; exit 1;
 }
-grep -q -- '-f allow_sweep_interrupt="${{ inputs.allow_sweep_interrupt }}"' "$promotion" || {
+# The input reaches the step through env (never pasted into the script, so a
+# dispatcher cannot inject shell where the promotion deploy key lives) and is
+# forwarded from that variable.
+grep -q -- 'ALLOW_SWEEP: ${{ inputs.allow_sweep_interrupt }}' "$promotion" || {
+  echo "FAIL: Production promotion does not take its override through env"; exit 1;
+}
+grep -q -- '-f allow_sweep_interrupt="$ALLOW_SWEEP"' "$promotion" || {
   echo "FAIL: Production promotion does not forward its override to deploy-cp"; exit 1;
 }
+if grep -E '^\s+(run:|.*\$\{\{ *inputs\.allow_sweep_interrupt *\}\}.*)' "$promotion" | grep -vE '^\s+[A-Z_]+: \$\{\{ inputs\.allow_sweep_interrupt \}\}$' | grep -q '\${{ *inputs\.allow_sweep_interrupt'; then
+  echo "FAIL: Production promotion pastes allow_sweep_interrupt into a script"; exit 1;
+fi
 
 echo "deploy-bundle sweep override contract: clean"

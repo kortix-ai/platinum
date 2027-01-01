@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "version": "e115aaf125a9b646",
+  "version": "95b46264a2d15904",
   "script_name": "ptagent",
   "main_module": "index.js",
   "do_classes": [
@@ -12,8 +12,8 @@
   "modules": [
     {
       "name": "index.js",
-      "bytes": 3075773,
-      "sha256": "b0baa03c00ee8339"
+      "bytes": 437,
+      "sha256": "7d8c75c036835e442808963826c8d848e6fd01bad89ef976a79a6d595973bc8b"
     }
   ],
   "raw_metadata": {

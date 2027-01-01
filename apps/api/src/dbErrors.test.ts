@@ -7,7 +7,7 @@
 // is why the message fallback is anchored rather than a substring search.
 
 import { test, expect, describe } from 'bun:test';
-import { isReadOnlyDbError, isTransientDbConnectionError, infraFingerprint } from './dbErrors';
+import { isReadOnlyDbError, isTransientDbConnectionError, infraFingerprint, isDroppedConnectionError, isDbOutcomeUnknownError, isPostgresClientFailure } from './dbErrors';
 
 const pgErr = (code: string, message: string) => Object.assign(new Error(message), { code });
 
@@ -62,6 +62,26 @@ describe('transient connection loss', () => {
       new Error('write CONNECT_TIMEOUT eu-central-1.pg.psdb.cloud:6432'))).toBe(true);
   });
 
+  test("Bun's bare 'Socket is closed' on a reaped connection is transient", () => {
+    expect(isTransientDbConnectionError(new Error('Socket is closed'))).toBe(true);
+    expect(infraFingerprint(new Error('Socket is closed'))).toBe('db-connection-transient');
+    expect(isTransientDbConnectionError(new Error('the socket is closed for good, not really'))).toBe(false);
+  });
+
+  test('a socket reset under a statement (read ECONNRESET, write EPIPE) is transient and a dropped connection', () => {
+    // The runtime's own errno errors, as prod logged them 2026-11-02 15:59:24.
+    const reset = Object.assign(new Error('read ECONNRESET'), { code: 'ECONNRESET', errno: -104, syscall: 'read' });
+    const pipe = Object.assign(new Error('write EPIPE'), { code: 'EPIPE', errno: -32, syscall: 'write' });
+    for (const e of [reset, pipe]) {
+      expect(isTransientDbConnectionError(e)).toBe(true);
+      expect(isDroppedConnectionError(e)).toBe(true);
+      expect(infraFingerprint(e)).toBe('db-connection-transient');
+    }
+    expect(isTransientDbConnectionError(new Error('read ECONNRESET'))).toBe(true);           // message only
+    expect(isTransientDbConnectionError(new Error('upstream body: read ECONNRESET'))).toBe(false); // quoted, not anchored
+    expect(isDroppedConnectionError(new Error('read ECONNRESET'))).toBe(false);              // the retry needs the code
+  });
+
   test('a read-only error is not a connection drop', () => {
     // They get different HTTP answers and different runbooks; conflating them
     // would send someone hunting a network fault during a failover.
@@ -91,4 +111,15 @@ describe('grouping one incident into one alert', () => {
     expect(infraFingerprint(new Error('Cannot read properties of undefined'))).toBeNull();
     expect(infraFingerprint(pgErr('23505', 'duplicate key'))).toBeNull();
   });
+});
+
+test('a write the breaker gave up on after it was sent is outcome-unknown, not transient', () => {
+  const unknown = Object.assign(new Error('global database did not answer within 10000ms after the statement was sent; it was cancelled, but it may have been applied'),
+    { code: 'DB_OUTCOME_UNKNOWN', ptCallTimeout: true, ptOutcomeUnknown: true });
+  expect(isDbOutcomeUnknownError(unknown)).toBe(true);
+  expect(isDbOutcomeUnknownError(new Error('wrapped', { cause: unknown }))).toBe(true);
+  expect(isTransientDbConnectionError(unknown)).toBe(false);
+  expect(isPostgresClientFailure(unknown)).toBe(false);
+  expect(infraFingerprint(unknown)).toBe('db-outcome-unknown');
+  expect(isDbOutcomeUnknownError(Object.assign(new Error('x'), { code: 'CONNECT_TIMEOUT', ptCallTimeout: true }))).toBe(false);
 });

@@ -1,0 +1,102 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "blog-updated",
+ "pr": 3600,
+ "commit": "986a8f2dcf55af0f46ec2c8543b937f431667ffe",
+ "claim": "A refreshed blog post's updated: date reaches 6 of 6 outputs (JSON-LD, og, sitemap x2, .md twin, page); main refuses such a post. web.blog now passes on prod (failed before).",
+ "metrics": [
+  {
+   "name": "outputs that carry a refreshed post's updated date",
+   "unit": "outputs",
+   "before": 0,
+   "after": 6,
+   "n": 6,
+   "where": "local",
+   "source": "apps/web/test/blog.test.ts on the PTXP box, worktree feat/web-blog-updated: a fixture post given updated: 2026-12-02 is checked in blogPostJsonLd dateModified, blogPostMetadata openGraph.modifiedTime, blogSitemapEntries (post row and /blog index row), blogPostMarkdown ('Published 2026-11-12, updated 2026-12-02' for the fixture) and the [slug] page source; before = main 4e4534965, whose strict blogFrontmatterSchema refuses the same front matter (bun safeParse: unrecognized_keys updated), so the post cannot be published at all"
+  },
+  {
+   "name": "front matter accepted with updated: 2026-12-02",
+   "unit": "posts",
+   "before": 0,
+   "after": 1,
+   "n": 1,
+   "where": "local",
+   "source": "bun script calling blogFrontmatterSchema.safeParse on {title, description, date 2026-11-18, author, tags, updated 2026-12-02}: main 4e4534965 success false (unrecognized_keys: updated); this PR success true. An updated date before date, 2026-13-01 or a non-date is refused, naming updated"
+  },
+  {
+   "name": "posts showing two dates when updated equals date",
+   "unit": "posts",
+   "before": 0,
+   "after": 0,
+   "n": 1,
+   "where": "local",
+   "source": "blog.test.ts: shownUpdate returns undefined when updated is the publish day, so the byline keeps one date and dateModified equals datePublished"
+  },
+  {
+   "name": "prodweb web.blog check result on platinum.dev (3 live posts)",
+   "unit": "passing runs",
+   "before": 0,
+   "after": 1,
+   "n": 1,
+   "where": "prod",
+   "source": "verify/giga/giga.py run --target prodweb --check web.blog, 2026-11-19: main's check run 20261119T103639-3a5756 FAIL (it HEADs the og:image on platinum.dev without following the 307 to www, and reads the .md twin the same way); this PR's check run 20261119T103625-8ca823 PASS, dates agreeing on all 3 posts"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_web_blog.py::web.blog",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 -I giga.py run --target prodweb --check web.blog (prodweb: api https://api.platinum.dev, so the check reads platinum.dev; read-only GETs)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "main's checks_web_blog.py on the same site, run 20261119T103639-3a5756: FAIL, og:image of /blog/code-execution-sandbox-ai-agents answered 307 (apex to www, not followed)"
+  },
+  {
+   "id": "apps/web/test/blog.test.ts",
+   "kind": "unit",
+   "command": "cd apps/web && bun test test/blog.test.ts (14 pass, 0 fail)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with this PR's test file but main 4e4534965's lib/blog-schema.ts and lib/blog.ts: 0 pass, 1 fail, SyntaxError: Export named 'lastModified' not found in module lib/blog.ts"
+  },
+  {
+   "id": "verify/giga/test_web_blog.py",
+   "kind": "unit",
+   "command": "cd verify/giga && python3 -m pytest -q test_web_blog.py (10 pass): dates that agree pass; no dateModified, modified before published, a sitemap lastmod that differs, a refresh with no Updated date and an Updated date on an unrefreshed post each fail; the card HEAD follows a same-site redirect only",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with main's checks_web_blog.py: 8 pass, 2 fail (test_dates_that_disagree_fail, test_the_card_check_follows_the_apex_redirect)"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "986a8f2dcf55af0f46ec2c8543b937f431667ffe",
+   "result": "pass",
+   "detail": "prodweb run 20261119T103625-8ca823: web.blog PASS on platinum.dev, 3 published posts checked (canonical, BlogPosting dates, PNG card, .md twin, sitemap, llms)",
+   "source": "verify/giga/giga.py on the PTXP box, worktree feat/web-blog-updated"
+  },
+  {
+   "kind": "ci",
+   "commit": "986a8f2dcf55af0f46ec2c8543b937f431667ffe",
+   "result": "pass",
+   "detail": "Tests run 44423238249 on this head: 8 of 8 jobs passed, 15,404 tests pass, 0 fail, 69 skip (the PR report comment of 2026-11-18 23:53 UTC)",
+   "source": "https://github.com/kortix-ai/platinum/actions/runs/44423238249"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the change on www.platinum.dev",
+   "why": "no published post carries updated: yet; the first refresh after promotion is the live check (view-source of the post: dateModified, and sitemap.xml lastmod)"
+  },
+  {
+   "what": "lane or release gate run",
+   "why": "web-only change with no API, host or guest code; the bench runs its light suite when this head reaches the queue"
+  }
+ ],
+ "rollback": "revert this PR on main and promote: an updated: key is refused again at build, dateModified returns to the publish date.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/3600",
+  "https://developers.google.com/search/docs/appearance/publication-dates"
+ ]
+}

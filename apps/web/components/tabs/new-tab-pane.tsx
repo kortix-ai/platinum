@@ -13,10 +13,9 @@ import React, { useEffect, useState } from 'react';
 import { listPorts } from './lib';
 import { FileBrowser } from './file-browser';
 import { DitherClouds, CloudScrim } from './dither-clouds';
+import { stateDotColour, isBusyState } from '@/lib/sandbox-state';
 
-const TRANSITIONS = new Set(['starting', 'stopping', 'resuming', 'restoring', 'creating']);
-const stateDot = (s?: string) => 'inline-block h-1.5 w-1.5 shrink-0 rounded-full ' +
-  (s === 'running' ? 'bg-emerald-400' : s === 'stopped' ? 'bg-zinc-500' : TRANSITIONS.has(s || '') ? 'animate-pulse bg-amber-400' : s === 'archived' ? 'bg-zinc-600' : 'bg-red-500');
+const stateDot = (s?: string) => 'inline-block h-1.5 w-1.5 shrink-0 rounded-full ' + stateDotColour(s, 400);
 
 const PANEL = 'border border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)]';
 const HEAD = 'flex h-8 items-center gap-2 border-b border-[var(--tb-border,#212126)] px-3 text-[10px] uppercase tracking-[0.18em] text-[var(--tb-dim,#a1a1aa)]';
@@ -46,7 +45,7 @@ export function NewTabPane({
   onStart: () => Promise<unknown>;
 }) {
   const running = state === 'running';
-  const transition = TRANSITIONS.has(state || '');
+  const transition = isBusyState(state);
   const [live, setLive] = useState<number[] | null>(null); // ports LISTENING in the box (null = scanning)
   const [port, setPort] = useState('');
   const [starting, setStarting] = useState(false); // Start clicked; the 5s state poll hasn't caught up yet

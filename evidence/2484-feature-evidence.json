@@ -1,0 +1,94 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "feature-evidence",
+  "pr": 2484,
+  "commit": "64f6b1fc31a083d6a02eaefd89ed6cc51b7cd805",
+  "claim": "Every feature PR must carry its evidence JSON; check.py refuses slop that 8 of 9 rule tests catch and an accept-all validator lets through.",
+  "metrics": [
+    {
+      "name": "rule tests that fail (RulesTests, 28 slop mutations in 9 tests)",
+      "unit": "tests",
+      "before": 8,
+      "after": 0,
+      "n": 9,
+      "where": "local",
+      "source": "unittest RulesTests with check.check_doc patched to accept everything (before) and with check.py (after)"
+    },
+    {
+      "name": "slop items found in this PR's own first evidence draft",
+      "unit": "items",
+      "before": 1,
+      "after": 0,
+      "n": 2,
+      "where": "local",
+      "source": "python3 evidence/check.py --git on the first 2481/2482 drafts flagged the stand-in text in $.tests[2].command"
+    },
+    {
+      "name": "committed evidence files that validate with --git",
+      "unit": "files",
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "python3 evidence/check.py --git (2481, 2482, 2484)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "evidence/check_test.py: RulesTests (shape, placeholders, hedges, metrics, discriminating tests, eval commits, gaps, file name)",
+      "kind": "unit",
+      "command": "python3 -m unittest discover -s evidence -p '*_test.py'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "8 of 9 rule tests fail against a validator that accepts every document"
+    },
+    {
+      "id": "evidence/check_test.py: GateEvalTests (PASS clears; REVIEW, not_run 1, regressed latency and a mismatched run id do not)",
+      "kind": "unit",
+      "command": "python3 -m unittest discover -s evidence -p '*_test.py'",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "evidence/check_test.py: GitAndCliTests (real temporary repo: HEAD, side branch, missing commit; exit codes 0/1)",
+      "kind": "unit",
+      "command": "python3 -m unittest discover -s evidence -p '*_test.py'",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "tests.yml feature-evidence job on PR 2484",
+      "kind": "shell",
+      "command": "python3 evidence/check.py --pr 2484 --git (GitHub Actions, fetch-depth 0)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "run 41474747061 on 64f6b1fc printed no evidence file for PR #2484 and exited 1"
+    },
+    {
+      "id": "infra/ci lane and receipt guards after the tests.yml change",
+      "kind": "unit",
+      "command": "bun test infra/ci (127 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "64f6b1fc31a083d6a02eaefd89ed6cc51b7cd805",
+      "result": "pass",
+      "detail": "test-guards on 64f6b1fc ran the 15 validator tests and validated 2 committed evidence files, 0 problems",
+      "source": "https://github.com/kortix-ai/platinum/pull/2484/checks (job test-guards, step Feature evidence)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "evidence quality on PRs written by other agents",
+      "why": "no other feature PR has used it yet; review the first 5 that do and tighten the rules where slop got through"
+    }
+  ],
+  "rollback": "git revert this PR: removes evidence/, the AGENTS.md section and both tests.yml additions; no product code",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/2484",
+    "evidence/README.md"
+  ]
+}

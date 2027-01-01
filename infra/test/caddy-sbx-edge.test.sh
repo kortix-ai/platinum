@@ -23,9 +23,13 @@ C
 main; cp "$T/Caddyfile" "$T/orig"
 OUT=$(bash "$HERE/caddy/install-sbx-edge.sh" sbx-dev.example "$T/Caddyfile" "$T/conf.d" eu-west us-east 2>&1); RC=$?
 [ $RC -eq 0 ] && pass "installs and validates against a real caddy, with a main file that has NO snippets to import ($(echo "$OUT" | tail -1 | cut -c1-70))" || fail "installer exit $RC: $OUT"
-grep -q '^\*\.sbx-dev\.example, \*\.eu-west\.sbx-dev\.example, \*\.us-east\.sbx-dev\.example {' "$T/conf.d/sbx.caddy" && pass "the site block names the bare domain and one wildcard per region" || fail "site block: $(head -2 "$T/conf.d/sbx.caddy")"
+grep -q '^\*\.sbx-dev\.example, \*\.eu-west\.sbx-dev\.example, \*\.us-east\.sbx-dev\.example, \*\.apps\.sbx-dev\.example {' "$T/conf.d/sbx.caddy" && pass "the site block names the bare domain and one wildcard per region" || fail "site block: $(head -2 "$T/conf.d/sbx.caddy")"
 grep -q 'on_demand' "$T/conf.d/sbx.caddy" && grep -q 'ask http://127.0.0.1:3000/internal/tls-ask' "$T/Caddyfile" && pass "on-demand TLS with the CP's ask endpoint in the global block" || fail "on_demand/ask missing"
 [ "$(grep -c '^import .*conf.d/\*\.caddy' "$T/Caddyfile")" = "1" ] && pass "the import line is present once" || fail "import lines: $(grep -c 'conf.d' "$T/Caddyfile")"
+# A client must never supply the CP→host-edge route hint. The block drops it
+# before the request reaches the CP (the CP strips+re-signs too; this is the
+# front-door layer). Both header_up removals must be present.
+grep -q 'header_up -X-Pt-Route$' "$T/conf.d/sbx.caddy" && grep -q 'header_up -X-Pt-Route-Sig' "$T/conf.d/sbx.caddy" && pass "the block strips a client-supplied x-pt-route(-sig) hint" || fail "hint strip missing from the generated block"
 bash "$HERE/caddy/install-sbx-edge.sh" sbx-dev.example "$T/Caddyfile" "$T/conf.d" eu-west us-east >/dev/null 2>&1
 [ "$(grep -c 'on_demand_tls' "$T/Caddyfile")" = "1" ] && [ "$(grep -c '^import .*conf.d' "$T/Caddyfile")" = "1" ] && pass "a second run changes nothing — idempotent" || fail "second run duplicated: $(grep -c on_demand_tls "$T/Caddyfile") global, $(grep -c 'conf.d' "$T/Caddyfile") imports"
 # a main file with NO global block at all, comments first: the installer must add one before the first site
@@ -39,12 +43,12 @@ OUT=$(bash "$HERE/caddy/install-sbx-edge.sh" sbx-dev.example "$T/Caddyfile" "$T/
 # *.<region>.sbx-staging.platinum.dev answered "tlsv1 alert internal error".
 main; printf '*.sbx-dev.example {\n\trespond "prod wildcard"\n}\n' >> "$T/Caddyfile"; rm -rf "$T/conf.d"
 OUT=$(bash "$HERE/caddy/install-sbx-edge.sh" sbx-dev.example "$T/Caddyfile" "$T/conf.d" eu-west us-east 2>&1); RC=$?
-[ $RC -eq 0 ] && grep -q '^\*\.eu-west\.sbx-dev\.example, \*\.us-east\.sbx-dev\.example {' "$T/conf.d/sbx.caddy" \
+[ $RC -eq 0 ] && grep -q '^\*\.eu-west\.sbx-dev\.example, \*\.us-east\.sbx-dev\.example, \*\.apps\.sbx-dev\.example {' "$T/conf.d/sbx.caddy" \
   && pass "a main file serving the bare wildcard still gets the region wildcards it does not serve" \
   || fail "region blocks missing when the main file serves the bare wildcard: exit $RC, block=$(head -2 "$T/conf.d/sbx.caddy" 2>/dev/null): $OUT"
 grep -qE '^\*\.sbx-dev\.example[ ,{]' "$T/conf.d/sbx.caddy" 2>/dev/null && fail "re-declared the bare wildcard the main file already serves" || pass "the bare wildcard the main file already serves is not re-declared"
 # and when the main file serves every name there is genuinely nothing to do
-main; printf '*.sbx-dev.example, *.eu-west.sbx-dev.example, *.us-east.sbx-dev.example {\n\trespond "all"\n}\n' >> "$T/Caddyfile"; rm -rf "$T/conf.d"
+main; printf '*.sbx-dev.example, *.eu-west.sbx-dev.example, *.us-east.sbx-dev.example, *.apps.sbx-dev.example {\n\trespond "all"\n}\n' >> "$T/Caddyfile"; rm -rf "$T/conf.d"
 OUT=$(bash "$HERE/caddy/install-sbx-edge.sh" sbx-dev.example "$T/Caddyfile" "$T/conf.d" eu-west us-east 2>&1)
 echo "$OUT" | grep -q "already serves" && [ ! -f "$T/conf.d/sbx.caddy" ] && pass "a main file serving the bare wildcard AND every region wildcard is left alone" || fail "touched a file that already had every block: $OUT"
 main; cp "$T/Caddyfile" "$T/orig"; rm -rf "$T/conf.d"; cp "$T/Caddyfile" "$T/before"
@@ -82,6 +86,6 @@ OUT=$(CADDY=true bash "$HERE/caddy/install-sbx-edge.sh" sbx-dev.example "$T/Cadd
 # a main file serving it still gets its region blocks — two claims for that,
 # one replacing the claim that asserted the bug. The guard caught the drift
 # first (INCOMPLETE 15 of 13), which is what it is for.
-EXPECTED_PASSES=15
+EXPECTED_PASSES=16
 [ "$FAIL" -eq 0 ] && [ "$PASS" -ne "$EXPECTED_PASSES" ] && { echo "  INCOMPLETE $PASS of $EXPECTED_PASSES"; exit 1; }
 printf '\n  the sandbox edge installer: %s passed, %s failed\n' "$PASS" "$FAIL"; [ "$FAIL" -eq 0 ]

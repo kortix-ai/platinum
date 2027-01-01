@@ -7,7 +7,6 @@
 import { test, expect } from 'bun:test';
 import { Hono } from 'hono';
 import { generateOpenApi, routeCoverage, liveOps } from './generate';
-import { COMPONENTS, HEADER_PARAMS, RESPONSES } from './registry';
 
 function makeApp() {
   const sandboxes = new Hono()
@@ -85,6 +84,13 @@ test('public route (/health) has no bearer security + ops tag', () => {
   expect(g.paths['/health'].get.tags).toEqual(['ops']);
 });
 
+test('what a signature or a key of its own opens is not said to take an API key; the routes beside it do', () => {
+  const app = new Hono().post('/v1/apps/:id/git-push', (c) => c.text('')).post('/v1/apps/:id/deploy-hook/run', (c) => c.text('')).post('/v1/apps/:id/deploy-hook', (c) => c.text(''));
+  const op = (path: string) => (generateOpenApi(app).paths as any)[`/v1/apps/{id}/${path}`].post;
+  expect([op('git-push').security, op('deploy-hook/run').security, op('deploy-hook').security]).toEqual([[], [], [{ bearerAuth: [] }]]);
+  expect(op('git-push').parameters.find((p: any) => p.in === 'header' && p.required)?.name).toBe('X-Hub-Signature-256');
+});
+
 test('routeCoverage lists every operation', () => {
   const cov = routeCoverage(makeApp());
   expect(cov.total).toBeGreaterThan(6);
@@ -98,7 +104,10 @@ test('registry overlay: request bodies, typed responses, query params, component
   // list: the filters the SDKs expose are declared, so a consumer generating
   // a client from this spec gets the same surface the hand-written ones have.
   const listQ = s.paths['/v1/sandboxes'].get.parameters.filter((p: any) => p.in === 'query').map((p: any) => p.name);
-  expect(listQ).toEqual(expect.arrayContaining(['state', 'runtime']));
+  expect(listQ).toEqual(expect.arrayContaining(['state', 'runtime', 'name']));
+  const listed = s.paths['/v1/sandboxes'].get.responses;
+  expect(listed['200'].content['application/json'].schema.oneOf.map((o: any) => o.type)).toEqual(['object', 'array']);
+  expect(listed['400'].content['application/json'].schema.$ref).toBe('#/components/schemas/ApiError');
   expect(s.components.schemas.SandboxState?.properties?.runtime ?? s.components.schemas.Sandbox?.properties?.runtime).toBeTruthy();
 
   // request body from the registry (curated create)
@@ -142,170 +151,43 @@ test('registry overlay degrades gracefully: unregistered op keeps generic 200 + 
   expect(fsx.responses['200']).toEqual({ description: 'OK' });
 });
 
-test('Shared Volume operations and schema disappear when the global beta gate is off', () => {
-  const volumes = new Hono()
-    .post('/', (c) => c.text('create'))
-    .post('/:id/attach', (c) => c.text('attach'))
-    .post('/:id/detach', (c) => c.text('detach'))
-    .get('/:id/files', (c) => c.text('list'))
-    .put('/:id/files', (c) => c.text('upload'))
-    .post('/:id/files/presign', (c) => c.text('presign'));
-  const app = new Hono()
-    .post('/v1/sandboxes', (c) => c.text('create'))
-    .route('/v1/volumes', volumes);
-  const s = generateOpenApi(app, ['/v1/volumes/{id}/files'], { sharedVolumes: false }) as any;
-
-  expect(s.paths['/v1/volumes/{id}/files']).toBeUndefined();
-  expect(s.paths['/v1/volumes/{id}/files/presign']).toBeUndefined();
-  const create = s.paths['/v1/volumes'].post.requestBody.content['application/json'].schema;
-  expect(create.properties.type.enum).toEqual(['local']);
-  const attach = s.paths['/v1/volumes/{id}/attach'].post.requestBody.content['application/json'].schema;
-  expect(attach.properties.subpath).toBeUndefined();
-  expect(attach.properties.mode).toBeUndefined();
-  expect(s.components.schemas.VolumeAttachmentRequest.properties.mode.enum).toEqual(['rw']);
-  expect(s.components.schemas.VolumeAttachmentRequest.properties.subpath.enum).toEqual(['']);
-});
-
-test('JuiceFS discovery is independently hidden while Local and object-FUSE Shared Volumes remain visible', () => {
-  const volumes = new Hono()
-    .post('/', (c) => c.text('create'))
-    .post('/:id/resize', (c) => c.text('resize'))
-    .post('/:id/usage/reconcile', (c) => c.text('reconcile'))
-    .post('/:id/snapshots', (c) => c.text('checkpoint'))
-    .post('/:id/snapshots/:snapshotId/restore', (c) => c.text('restore'))
-    .post('/:id/attach', (c) => c.text('attach'))
-    .post('/:id/detach', (c) => c.text('detach'));
-  const operations = new Hono().get('/:id', (c) => c.text('operation'));
-  const app = new Hono()
-    .route('/v1/volumes', volumes)
-    .route('/v1/volume-operations', operations);
-  const s = generateOpenApi(app, ['/v1/volume-operations', '/v1/volumes/{id}/usage/reconcile'], { sharedVolumes: true, juicefsVolumes: false }) as any;
-
-  expect(s.paths['/v1/volume-operations/{id}']).toBeUndefined();
-  expect(s.paths['/v1/volumes/{id}/usage/reconcile']).toBeUndefined();
-  const create = s.paths['/v1/volumes'].post;
-  expect(create.requestBody.content['application/json'].schema.properties.driver.enum).toEqual(['local', 'object_fuse']);
-  expect(create.requestBody.content['application/json'].schema.properties.inode_quota).toBeUndefined();
-  expect(create.responses['200']).toBeUndefined();
-  expect(create.responses['202']).toBeUndefined();
-  expect(s.components.schemas.JuicefsVolumeOperation).toBeUndefined();
-  expect(s.components.schemas.Volume.properties.driver.enum).toEqual(['local', 'object_fuse']);
-  expect(s.components.schemas.Volume.properties.usage_inodes).toBeUndefined();
-  expect(s.components.schemas.VolumeSnapshot.properties.logical_bytes).toBeUndefined();
-  expect(s.components.schemas.VolumeSnapshot.properties.source_generation).toBeUndefined();
-});
-
-test('JuiceFS remains discoverable when object-FUSE Shared Volumes are disabled', () => {
-  const volumes = new Hono()
-    .post('/', (c) => c.text('create'))
-    .post('/:id/attach', (c) => c.text('attach'));
-  const s = generateOpenApi(new Hono().route('/v1/volumes', volumes), [], { sharedVolumes: false, juicefsVolumes: true }) as any;
-  const create = s.paths['/v1/volumes'].post.requestBody.content['application/json'].schema;
-  expect(create.properties.type.enum).toEqual(['local', 'shared']);
-  expect(create.properties.driver.enum).toEqual(['local', 'juicefs']);
-  expect(create.properties.inode_quota).toBeTruthy();
-  expect(s.paths['/v1/volumes/{id}/attach'].post.requestBody.content['application/json'].schema.properties.mode).toBeTruthy();
-  expect(s.components.schemas.Volume.properties.driver.enum).toEqual(['local', 'juicefs']);
-});
-
-test('JuiceFS Git discovery is independently hidden until its capability gate is enabled', () => {
-  const volumes = new Hono().post('/:id/git/workspaces', (c) => c.text('workspace'));
-  const git = new Hono()
-    .get('/', (c) => c.text('projects'))
-    .get('/:id', (c) => c.text('workspace'))
-    .post('/:id/checkpoints', (c) => c.text('checkpoint'));
-  const projects = new Hono().post('/:projectId/merge', (c) => c.text('merge')).post('/:projectId/usage/reconcile', (c) => c.text('usage')).delete('/:projectId', (c) => c.text('delete'));
-  const app = new Hono().route('/v1/volumes', volumes).route('/v1/git-workspaces', git).route('/v1/git-projects', projects);
-  const hidden = generateOpenApi(app, ['/v1/volumes/{id}/git', '/v1/git-workspaces', '/v1/git-projects'], { sharedVolumes: true, juicefsVolumes: true, juicefsGitWorkspaces: false }) as any;
-  expect(hidden.paths['/v1/volumes/{id}/git/workspaces']).toBeUndefined();
-  expect(hidden.paths['/v1/git-workspaces/{id}']).toBeUndefined();
-  expect(hidden.paths['/v1/git-projects/{projectId}']).toBeUndefined();
-  expect(hidden.components.schemas.JuicefsGitWorkspace).toBeUndefined();
-  expect(hidden.components.schemas.JuicefsGitProjectDeleteResponse).toBeUndefined();
-
-  const enabled = generateOpenApi(app, [], { sharedVolumes: true, juicefsVolumes: true, juicefsGitWorkspaces: true }) as any;
-  expect(enabled.paths['/v1/volumes/{id}/git/workspaces'].post.responses['202'].content['application/json'].schema.$ref).toBe('#/components/schemas/JuicefsGitWorkspaceCreateResponse');
-  expect(enabled.paths['/v1/git-workspaces/{id}/checkpoints'].post.parameters).toContainEqual(expect.objectContaining({ name: 'Idempotency-Key', in: 'header' }));
-  expect(enabled.paths['/v1/git-projects/{projectId}/merge'].post.requestBody.content['application/json'].schema.required).toEqual(['source_branch', 'target_branch']);
-  expect(enabled.paths['/v1/git-projects/{projectId}/usage/reconcile'].post.parameters).toContainEqual(expect.objectContaining({ name: 'Idempotency-Key', in: 'header' }));
-  expect(enabled.paths['/v1/git-projects/{projectId}'].delete.parameters).toContainEqual(expect.objectContaining({ name: 'Idempotency-Key', in: 'header', required: true, schema: expect.objectContaining({ minLength: 8, maxLength: 255 }) }));
-  expect(enabled.paths['/v1/git-projects/{projectId}'].delete.responses['202'].content['application/json'].schema.$ref).toBe('#/components/schemas/JuicefsGitProjectDeleteResponse');
-  expect(enabled.components.schemas.JuicefsGitOperation.properties.kind.enum).toEqual(expect.arrayContaining(['git_project_usage', 'git_project_delete']));
-  expect(enabled.components.schemas.JuicefsGitProject.properties).not.toHaveProperty('remote');
-  expect(enabled.components.schemas.JuicefsGitReadPending).toBeUndefined();
-  for (const mode of ['status', 'diff', 'log', 'branches']) {
-    const read = RESPONSES[`GET /v1/git-workspaces/{id}/${mode}`];
-    expect(read?.['200']).toEqual({ $ref: '#/components/schemas/JuicefsGitRead' });
-    expect(read?.['202']).toBeUndefined();
-    expect(read?.['503']).toEqual({ $ref: '#/components/schemas/ApiError' });
-  }
-});
-
-test('JuiceFS async operations advertise bounded polling and caller-owned idempotency keys', () => {
-  expect(HEADER_PARAMS['POST /v1/volumes/{id}/usage/reconcile']).toContainEqual(expect.objectContaining({ name: 'Idempotency-Key', in: 'header', required: false, schema: expect.objectContaining({ minLength: 8, maxLength: 255 }) }));
-  expect(HEADER_PARAMS['POST /v1/volumes/{id}/snapshots/{snapshotId}/restore']).toContainEqual(expect.objectContaining({ name: 'Idempotency-Key', in: 'header', required: false, schema: expect.objectContaining({ minLength: 8, maxLength: 255 }) }));
-  expect(RESPONSES['GET /v1/volume-operations/{id}']?.['200']).toEqual({ $ref: '#/components/schemas/JuicefsVolumeOperation' });
-  expect((COMPONENTS.JuicefsVolumeOperation as any)?.properties?.state).toMatchObject({ enum: expect.arrayContaining(['dispatched', 'succeeded', 'failed']) });
-  expect((COMPONENTS.JuicefsVolumeOperation as any)?.properties?.kind).toMatchObject({ enum: expect.arrayContaining(['bootstrap', 'snapshot_delete']) });
-  for (const operation of ['POST /v1/volumes/{id}/git/workspaces', 'POST /v1/git-workspaces/{id}/checkpoints', 'POST /v1/git-workspaces/{id}/restore', 'DELETE /v1/git-workspaces/{id}', 'POST /v1/git-projects/{projectId}/merge', 'POST /v1/git-projects/{projectId}/usage/reconcile', 'DELETE /v1/git-projects/{projectId}']) {
-    expect(HEADER_PARAMS[operation]).toContainEqual(expect.objectContaining({ name: 'Idempotency-Key', in: 'header', required: true, schema: expect.objectContaining({ minLength: 8, maxLength: 255 }) }));
-  }
-});
-
-test('Local Volume snapshot operations advertise their asynchronous response', () => {
-  for (const operation of [
-    'POST /v1/volumes/{id}/snapshots',
-    'POST /v1/volumes/{id}/snapshots/{snapshotId}/restore',
-    'DELETE /v1/volumes/{id}/snapshots/{snapshotId}',
-  ]) {
-    expect(RESPONSES[operation]?.['202']).toBeDefined();
-  }
-});
-
-test('clone and fork advertise explicit volume policies and their receipts', () => {
+test('clone and fork advertise their receipts', () => {
   const sandboxes = new Hono()
     .post('/:id/clone', (c) => c.text('clone'))
     .post('/:id/fork', (c) => c.text('fork'));
   const s = generateOpenApi(new Hono().route('/v1/sandboxes', sandboxes)) as any;
   const clone = s.paths['/v1/sandboxes/{id}/clone'].post;
   const fork = s.paths['/v1/sandboxes/{id}/fork'].post;
-  expect(clone.requestBody.content['application/json'].schema.properties.volume_policy.enum).toEqual(['omit', 'reattach', 'clone']);
-  expect(fork.requestBody.content['application/json'].schema.properties.volume_policy.enum).toEqual(['omit', 'reattach', 'clone']);
+  expect(clone.requestBody.content['application/json'].schema.properties).toHaveProperty('snapshot_id');
   expect(clone.responses['201'].content['application/json'].schema.$ref).toBe('#/components/schemas/SandboxCloneResult');
-  expect(fork.responses['409'].content['application/json'].schema.$ref).toBe('#/components/schemas/VolumePolicyError');
+  expect(fork.responses['201'].content['application/json'].schema.$ref).toBe('#/components/schemas/SandboxForkResult');
 });
 
-test('VolumeSnapshot includes its asynchronous restoring and deleting states', () => {
-  const restore = RESPONSES['POST /v1/volumes/{id}/snapshots/{snapshotId}/restore']?.['202'] as any;
-  expect(restore.oneOf).toContainEqual({ $ref: '#/components/schemas/VolumeSnapshot' });
-  expect(restore.oneOf).toContainEqual({ $ref: '#/components/schemas/JuicefsRestoreForkResponse' });
-  const schema = COMPONENTS.VolumeSnapshot as any;
-  expect(schema.properties.state.enum).toContain('restoring');
-  expect(schema.properties.state.enum).toContain('deleting');
+test('a wildcard handler emits the operations the registry names for it, with their bodies', () => {
+  const inference = new Hono().get('/models', (c) => c.text('m')).all('/*', (c) => c.text('proxy'));
+  const spec = generateOpenApi(new Hono().route('/v1/inference', inference)) as any;
+  const op = spec.paths['/v1/inference/chat/completions']?.post;
+  expect(op).toBeDefined();
+  expect(op.tags).toEqual(['inference']);
+  expect(op.requestBody.content['application/json'].schema).toEqual({ $ref: '#/components/schemas/ChatCompletionRequest' });
+  expect(op.responses['200'].content['application/json'].schema).toEqual({ $ref: '#/components/schemas/ChatCompletion' });
+  // Without the wildcard route the operation is not emitted.
+  const bare = generateOpenApi(new Hono().route('/v1/inference', new Hono().get('/models', (c) => c.text('m')))) as any;
+  expect(bare.paths['/v1/inference/chat/completions']).toBeUndefined();
+  // Hidden prefixes still hide it.
+  expect((generateOpenApi(new Hono().route('/v1/inference', inference), ['/v1/inference']) as any).paths['/v1/inference/chat/completions']).toBeUndefined();
 });
 
-test('Shared Volume direct files declare streamed binary media, not JSON', () => {
-  const volumes = new Hono()
-    .put('/:id/files', (c) => c.text('uploaded'))
-    .get('/:id/files/download', (c) => c.text('bytes'));
-  const spec = generateOpenApi(new Hono().route('/v1/volumes', volumes)) as any;
-  const upload = spec.paths['/v1/volumes/{id}/files'].put;
-  expect(upload.requestBody.content['application/octet-stream'].schema).toMatchObject({ type: 'string', format: 'binary' });
-  expect(upload.requestBody.content['application/json']).toBeUndefined();
-  const download = spec.paths['/v1/volumes/{id}/files/download'].get;
-  expect(download.responses['200'].content['application/octet-stream'].schema).toMatchObject({ type: 'string', format: 'binary' });
-  expect(download.responses['200'].content['application/json']).toBeUndefined();
-});
-
-test('named volumes expose an exact case-insensitive lookup and download-only presign contract', () => {
-  const volumes = new Hono()
-    .get('/by-name', (c) => c.text('get by name'))
-    .post('/:id/files/presign', (c) => c.text('presign'));
-  const spec = generateOpenApi(new Hono().route('/v1/volumes', volumes)) as any;
-  const byName = spec.paths['/v1/volumes/by-name'].get;
-  expect(byName.parameters).toContainEqual(expect.objectContaining({ name: 'name', in: 'query', required: true }));
-  expect(byName.responses['200'].content['application/json'].schema.$ref).toBe('#/components/schemas/Volume');
-  const presign = spec.paths['/v1/volumes/{id}/files/presign'].post;
-  expect(presign.requestBody.content['application/json'].schema.properties.operation.enum).toEqual(['download']);
-  expect(presign.responses['200'].content['application/json'].schema.properties.operation.enum).toEqual(['download']);
+test('only the schemas of the operations shown: a hidden namespace is not told of by its schemas', () => {
+  const app = new Hono()
+    .route('/v1/apps', new Hono().get('/:id/previews', (c) => c.text('p')).get('/:id/alerts', (c) => c.text('a')))
+    .route('/v1/sandboxes', new Hono().get('/:id', (c) => c.text('get')).post('/', (c) => c.text('create')));
+  const schemas = (hidden: string[]) => Object.keys((generateOpenApi(app, hidden) as any).components.schemas);
+  // AppPullRequest is named by AppPreviews alone, not by an operation.
+  expect(schemas([])).toEqual(expect.arrayContaining(['AppAlert', 'AppPreviews', 'AppPullRequest', 'SandboxState']));
+  const shown = schemas(['/v1/apps']);
+  expect(shown.filter((name) => name.startsWith('App'))).toEqual([]);
+  expect(shown).toEqual(expect.arrayContaining(['SandboxState', 'SandboxCreated', 'SecretAttach']));
+  // Each one that is named is there.
+  for (const [, name] of JSON.stringify(generateOpenApi(app, ['/v1/apps'])).matchAll(/"#\/components\/schemas\/([^"]+)"/g)) expect(shown).toContain(name!);
 });

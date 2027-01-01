@@ -182,10 +182,3 @@ func TestASlowCloneDoesNotPage(t *testing.T) {
 		t.Fatal("the slow-clone diagnostic is gone entirely — contention must stay greppable on the host")
 	}
 }
-
-func min2(a, b int) int {
-	if a < b {
-		return a
-	}
-	return b
-}

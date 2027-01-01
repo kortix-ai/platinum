@@ -10,6 +10,14 @@
 #   PT_TOKEN=… [PT_API_URL=https://api-dev.platinum.dev] [PT_TEMPLATE=pt-base] [N=5] verify/sandbox-edge-e2e.sh
 set -u
 API=${PT_API_URL:-https://api-dev.platinum.dev}; TPL=${PT_TEMPLATE:-pt-base}; N=${N:-5}
+
+# "pt-base"/"kortix-computer" are DEV fixtures; production has neither, so every
+# create here used to 404 with "template not found" and the suite blamed the
+# product. Resolve against whatever environment we were pointed at.
+. "$(dirname "$0")/lib/template.sh"
+resolve_template "${API:-${PT_API_URL:-http://127.0.0.1:3000}}" "Authorization: Bearer ${ADMIN_TOKEN:-${PT_ADMIN_TOK:-dev_admin_token_change_me}}" >/dev/null || exit 1
+TPL=$PT_RESOLVED_TEMPLATE
+
 [ -n "${PT_TOKEN:-}" ] || { echo "  SKIP: PT_TOKEN not set"; exit 0; }
 PASS=0; FAIL=0; pass() { printf '  \033[32mPASS\033[0m %s\n' "$1"; PASS=$((PASS+1)); }; fail() { printf '  \033[31mFAIL\033[0m %s\n' "$1"; FAIL=$((FAIL+1)); }
 api() { curl -sS -m "${T:-60}" -H "Authorization: Bearer $PT_TOKEN" -H "content-type: application/json" "$@"; }

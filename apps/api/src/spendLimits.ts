@@ -21,12 +21,16 @@ import type { Executor } from './billingFinalize';
 import { creditAccounts } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { getOrgPeriodUsage } from './billing';
+import { volumeUsageKey } from './volumeMeteringUsage';
 import { sendEmail, appBaseUrl } from './email/client';
 import { renderUsageEmail } from './email/templates/usageLimit';
 import { fireWebhook } from './webhookEmitter';
-import { GATE_MAX_AGE_MS, staleGatePolicy, setStaleGatePolicy, warnStaleGate } from './spendGatePolicy';
+import { GATE_MAX_AGE_MS, staleGatePolicy, setStaleGatePolicy, warnStaleGate, verdictWithoutRead, type GateVerdict } from './spendGatePolicy';
 import { cfgString, K } from './config';
 import { capabilityLost } from './capabilityLoss';
+import { cachedLocal, localIsGuardOnly } from './spendLocalCache';
+import { spendGuardReadDb } from './spendGuardReadDb';
+import { CLAIM_CHECK_UNJOINED } from './settlementClaimCheck';
 
 // Limit-alert thresholds (percent of the hard limit) and their alertedMask bits.
 // Order matters only for which subject line is chosen when several cross at once.
@@ -46,13 +50,8 @@ const LIMIT_THRESHOLDS: { pct: number; bit: number }[] = [
 // tenant delete that removed the account) the sweep simply stops seeing the org,
 // and before the eviction below the stale `true` sat in this map for the life of
 // the process — permanently 402-ing an org that no longer has a limit at all.
-type GateEntry = {
-  over: boolean;
-  /** The period this verdict was computed FOR. */
-  periodStart: number;
-  /** When it was computed. */
-  at: number;
-};
+/** over, the period it was computed FOR, when, and the limit and spend behind it (spendGatePolicy.ts). */
+type GateEntry = GateVerdict;
 const overLimitCache = new Map<string, GateEntry>();
 
 export { GATE_MAX_AGE_MS } from './spendGatePolicy';
@@ -81,6 +80,9 @@ export function spendGateDiagnostics(now = Date.now()) {
     staleOpenedByPeriod: gateCounters.stalePeriod,
   };
 }
+
+/** Test seam: the org's gate entry as it is. */
+export function __gateEntry(orgId: string): GateEntry | undefined { return overLimitCache.get(orgId); }
 
 /** Test seam. Nothing in production may clear the gate. */
 export function __resetSpendGate(): void {
@@ -187,7 +189,7 @@ function idArrayLiteral(ids: string[]): string | null {
   return clean.length ? '{' + clean.join(',') + '}' : null;
 }
 
-export interface UsageLimits {
+interface UsageLimits {
   usageLimitMicros: number | null;
   usageAlertMicros: number | null;
   periodSpendMicros: number;
@@ -238,6 +240,178 @@ export function isOverLimit(orgId: string, now = Date.now()): boolean {
   return true;
 }
 
+// THE PERIOD SPEND A CAP IS CHECKED AGAINST, across every region.
+//
+// getOrgPeriodUsage reads this control plane's own database: the usage rows
+// and volume receipts metered HERE. Spend metered in another region never
+// lands in it, so a cap read from it alone let an org spend past its limit
+// anywhere but where the limit was checked. Every region ships what it
+// accrues into the global billing_usage_period_org (billingSettlementShip),
+// read here from the local replicated copy: accrued_micros for the sandbox
+// meters, volume_accrued_micros for volume storage.
+//
+// The global row covers every region but only what has SHIPPED; this region's
+// accruals still waiting in the settlement outbox are not in it yet. So the
+// cross-region figure is the global row PLUS this region's pending accruals,
+// and each side (sandbox meters, volume) takes the larger of that and the
+// local total. Taking the larger of global and local alone undercounted:
+// $4 shipped from one region and $4 pending here read as $4, not $8.
+//
+// The local side still wins under 'events' (billing.write_mode), where the
+// sandbox side of the global row stays 0 and no 'org' accruals are recorded,
+// and while a shipment is still replicating to this region.
+export async function orgPeriodSpendMicros(
+  orgId: string, periodStartMs: number, ex: Executor = db,
+): Promise<number> {
+  return (await orgPeriodSpendParts(orgId, periodStartMs, ex)).total;
+}
+
+/**
+ * This region's 'org' accruals not yet applied to the global period row, split
+ * the way the shipper applies them: kind 'volume' to volume_accrued_micros,
+ * every other kind (sampler, flush, requests, inference, egress, build,
+ * snapshot) to accrued_micros. A row whose claim already exists has been
+ * applied (the outbox stamp follows the global commit), so it is not counted
+ * twice in the instant between the two. Only unshipped rows are read, which
+ * the pending index serves.
+ *
+ * The claim check is CLAIM_CHECK_UNJOINED (settlementClaimCheck.ts): see there
+ * for why it is not a join.
+ */
+export async function pendingOrgAccruals(
+  orgId: string, periodStartMs: number, ex: Executor = db,
+): Promise<{ sandbox: number; volume: number }> {
+  const [r] = await ex.execute(sql`
+    SELECT COALESCE(SUM(o.micros) FILTER (WHERE o.kind <> 'volume'), 0) AS sandbox,
+           COALESCE(SUM(o.micros) FILTER (WHERE o.kind = 'volume'), 0)  AS volume
+      FROM billing_settlement_outbox o
+     WHERE o.shipped_at IS NULL AND o.target = 'org' AND o.org_id = ${orgId}
+       AND o.period_start = ${new Date(periodStartMs).toISOString()}::timestamptz
+       AND ${CLAIM_CHECK_UNJOINED}
+  `) as any[];
+  return { sandbox: Number(r?.sandbox ?? 0), volume: Number(r?.volume ?? 0) };
+}
+
+type SpendSides = { sandbox: number; volume: number };
+
+/** This region's own usage rows for the period: the month-long aggregate. */
+async function localOrgSpend(orgId: string, periodStartMs: number, ex: Executor): Promise<SpendSides> {
+  const usage = await getOrgPeriodUsage(orgId, periodStartMs, ex);
+  const volumePrefix = volumeUsageKey('');
+  let volume = 0;
+  for (const [k, v] of Object.entries(usage.by_event ?? {}) as [string, any][]) {
+    if (k.startsWith(volumePrefix)) volume += Number(v?.micros ?? 0);
+  }
+  return { sandbox: Number(usage.total_micros ?? 0) - volume, volume };
+}
+
+/** The global period row plus this region's unshipped accruals: one row and the pending index. */
+async function shippedOrgSpend(orgId: string, periodStartMs: number, ex: Executor): Promise<SpendSides> {
+  const [rows, pending] = await Promise.all([
+    ex.execute(sql`
+      SELECT accrued_micros, volume_accrued_micros FROM billing_usage_period_org
+       WHERE org_id = ${orgId} AND period_start = ${new Date(periodStartMs).toISOString()}::timestamptz
+    `) as Promise<any[]>,
+    pendingOrgAccruals(orgId, periodStartMs, ex),
+  ]);
+  const g = rows[0];
+  return { sandbox: Number(g?.accrued_micros ?? 0) + pending.sandbox, volume: Number(g?.volume_accrued_micros ?? 0) + pending.volume };
+}
+
+const combine = (local: SpendSides, shipped: SpendSides) =>
+  Math.round(Math.max(local.sandbox, shipped.sandbox) + Math.max(local.volume, shipped.volume));
+
+/** orgPeriodSpendMicros with this region's own share of it (`local`) alongside. */
+async function orgPeriodSpendParts(
+  orgId: string, periodStartMs: number, ex: Executor,
+): Promise<{ total: number; local: number }> {
+  const [local, shipped] = await Promise.all([localOrgSpend(orgId, periodStartMs, ex), shippedOrgSpend(orgId, periodStartMs, ex)]);
+  return { total: combine(local, shipped), local: Math.round(local.sandbox + local.volume) };
+}
+
+/**
+ * How long GET /limits waits for the local guard before answering without it.
+ * Small: the route reads the org and the member figure at once, and for a heavy
+ * org the guard takes minutes (it is read in the background either way). Prod
+ * 2026-10-28 at 1.5 s (org then member, one after the other): 3.2 s a call.
+ */
+const LIMITS_LOCAL_BUDGET_MS = 400;
+
+/**
+ * THE SAME FIGURE AS orgPeriodSpendMicros, FAST: what the request path and the
+ * gate read. Where the global row is the record ('accumulators', 'dual'), the
+ * month-long local aggregate is read off the request path (spendLocalCache.ts)
+ * and this waits for it at most `budgetMs`; the answer is then never below
+ * global + pending, and never above the true spend. Under 'events' it is
+ * orgPeriodSpendMicros exactly.
+ */
+async function orgPeriodSpendFast(
+  orgId: string, periodStartMs: number, opts: { budgetMs?: number; ex?: Executor } = {},
+): Promise<number> {
+  const ex = opts.ex ?? db;
+  if (!localIsGuardOnly()) return orgPeriodSpendMicros(orgId, periodStartMs, ex);
+  const [shipped, local] = await Promise.all([
+    shippedOrgSpend(orgId, periodStartMs, ex),
+    // The guard reads on its own one-connection client (spendGuardReadDb.ts),
+    // whatever pool the caller holds: nobody waits on it past the budget, and
+    // for a heavy org it is seconds of IO. On the caller's pool (the request
+    // pool, or with db.background_pool the lane every timer loop shares) those
+    // seconds held up each statement postgres.js queued behind it, and the
+    // hedge read it all a second time (prod 2026-12-09). On the billing loops'
+    // client it would hold up the settlement scan the fresh record comes from.
+    cachedLocal(`org:${orgId}:${periodStartMs}`, () => localOrgSpend(orgId, periodStartMs, spendGuardReadDb()), opts.budgetMs ?? LIMITS_LOCAL_BUDGET_MS),
+  ]);
+  return combine(local ?? { sandbox: 0, volume: 0 }, shipped);
+}
+
+async function lowerBoundSpend(orgId: string, periodStartMs: number): Promise<number | null> {
+  try {
+    const s = await shippedOrgSpend(orgId, periodStartMs, db);
+    return Math.round(s.sandbox + s.volume);
+  } catch {
+    return null;
+  }
+}
+
+/** Read the spend and set the org's gate entry; on a failed read, keep what is known. */
+async function refreshGate(orgId: string, limit: number, periodStartMs: number, read: () => Promise<number>): Promise<void> {
+  try {
+    const spend = await read();
+    overLimitCache.set(orgId, { over: spend >= limit, periodStart: periodStartMs, at: Date.now(), limit, spend });
+  } catch (e: any) {
+    const next = verdictWithoutRead(overLimitCache.get(orgId), limit, periodStartMs, await lowerBoundSpend(orgId, periodStartMs));
+    if (next) overLimitCache.set(orgId, next);
+    console.warn(`[spend-limits] ${orgId}: spend not read (${e?.message ?? e}); verdict kept: ${next?.over ? 'over' : 'unknown, unchanged'}`);
+  }
+}
+
+/**
+ * Usage metered in OTHER regions since `sinceMs`, for the customer usage view.
+ *
+ * The usage readers (billing.ts getOrgUsage) are regional: a charge settled in
+ * another region is in the global period row and nowhere in this database, so
+ * the view reported $0 for money the wallet had paid. Per period, the other
+ * regions' share is the cap's figure (orgPeriodSpendMicros) less what this
+ * region metered, so the view and the cap agree. Only periods that start inside
+ * the window are counted: the global row is a monthly total and cannot be split
+ * at an arbitrary `since`, so the tail of a month the window starts in is left
+ * out rather than guessed. No resource breakdown exists for remote spend, so it
+ * is one amount.
+ */
+export async function otherRegionsUsageMicros(orgId: string, sinceMs: number, ex: Executor = db): Promise<number> {
+  const rows = await ex.execute(sql`
+    SELECT EXTRACT(EPOCH FROM period_start) * 1000 AS period_ms FROM billing_usage_period_org
+     WHERE org_id = ${orgId} AND period_start >= ${new Date(sinceMs).toISOString()}::timestamptz
+       AND (accrued_micros > 0 OR volume_accrued_micros > 0)
+  `) as any[];
+  let other = 0;
+  for (const r of rows) {
+    const parts = await orgPeriodSpendParts(orgId, Number(r.period_ms), ex);
+    other += Math.max(0, parts.total - parts.local);
+  }
+  return other;
+}
+
 // Read an org's limits + its spend so far this period. Used by GET /limits.
 export async function getUsageLimits(orgId: string): Promise<UsageLimits> {
   const [row] = await db
@@ -246,14 +420,14 @@ export async function getUsageLimits(orgId: string): Promise<UsageLimits> {
     .where(sql`${creditAccounts.orgId} = ${orgId}`)
     .limit(1);
   const startMs = monthStartMs();
-  const usage = await getOrgPeriodUsage(orgId, startMs);
+  const spend = await orgPeriodSpendFast(orgId, startMs);
   return {
     // A stored 0 reads back as null (see effectiveHardLimit): reporting it as a
     // real $0 cap would show a bricked org a "$0.00 limit" in the UI, and would
     // make the Σ(member caps) ≤ org cap check refuse every per-member cap.
     usageLimitMicros: effectiveHardLimit(row?.limit),
     usageAlertMicros: row?.alert == null ? null : Number(row.alert),
-    periodSpendMicros: Math.round(Number(usage.total_micros ?? 0)),
+    periodSpendMicros: spend,
     periodStart: new Date(startMs).toISOString(),
   };
 }
@@ -303,14 +477,12 @@ export async function setUsageLimits(
     overLimitCache.delete(orgId);
   } else {
     const startMs = monthStartMs();
-    const usage = await getOrgPeriodUsage(orgId, startMs).catch(() => null);
-    const spend = Math.round(Number(usage?.total_micros ?? 0));
-    overLimitCache.set(orgId, { over: spend >= effective, periodStart: startMs, at: Date.now() });
+    await refreshGate(orgId, effective, startMs, () => orgPeriodSpendFast(orgId, startMs));
   }
 }
 
 // Per-cycle sweep over every org that has a limit OR alert set. Cheap when few
-// orgs opt in (the WHERE filters to them); each does one getOrgPeriodUsage aggregate.
+// orgs opt in (the WHERE filters to them); each does one orgPeriodSpendMicros read.
 // Never throws — the caller is the billing sampler loop, which must not die.
 export async function evaluateSpendLimits(only?: string[], opts?: { notify?: boolean; ex?: Executor }): Promise<void> {
   // `only` scopes the sweep to specific orgs. The sampler calls this with no
@@ -458,13 +630,24 @@ async function evaluateOne(row: any, periodStartMs: number, notify = true, ex: E
     }
   }
 
-  const usage = await getOrgPeriodUsage(orgId, periodStartMs, ex);
-  const spend = Math.round(Number(usage.total_micros ?? 0));
+  // The sweep never waits on the local aggregate (budget 0): one slow org must
+  // not hold every other org's verdict back.
+  let spend: number;
+  try {
+    spend = await orgPeriodSpendFast(orgId, periodStartMs, { budgetMs: 0, ex });
+  } catch (e) {
+    // Keep what is known (verdictWithoutRead), then let the sweep log it.
+    if (limit != null) {
+      const next = verdictWithoutRead(overLimitCache.get(orgId), limit, periodStartMs, await lowerBoundSpend(orgId, periodStartMs));
+      if (next) overLimitCache.set(orgId, next);
+    }
+    throw e;
+  }
 
   // Refresh the gate cache (only meaningful when a hard limit exists). The
   // verdict is stamped with the period it was computed for, so it cannot be
   // served against a different one.
-  if (limit != null) overLimitCache.set(orgId, { over: spend >= limit, periodStart: periodStartMs, at: Date.now() });
+  if (limit != null) overLimitCache.set(orgId, { over: spend >= limit, periodStart: periodStartMs, at: Date.now(), limit, spend });
   else overLimitCache.delete(orgId);
 
   // Everything past this point is a side effect that must happen exactly once
@@ -479,14 +662,17 @@ async function evaluateOne(row: any, periodStartMs: number, notify = true, ex: E
   // org member; awaiting them here put an unbounded, network-bound wait inside the
   // 60s billing sampler's serial per-org loop, so one slow mail provider stalled
   // the entire fleet's billing cycle (and with it credit debits and the reaper's
-  // input). The dedup state below is persisted immediately either way — these
-  // emails have always been best-effort (`.catch(() => {})`).
+  // input). The dedup state below is persisted immediately (the claim); a send
+  // that FAILS hands its claim back afterwards (releaseFailedAlerts), so a later
+  // sweep sends it again instead of the alert being lost to one bad minute.
+  const sends: Array<{ bit: number | 'alert'; sent: Promise<boolean> }> = [];
   if (limit != null) {
     for (const t of LIMIT_THRESHOLDS) {
       const at = Math.floor((limit * t.pct) / 100);
       if (spend >= at && !(mask & t.bit)) {
         newMask |= t.bit;
-        void notifyLimit(orgId, t.pct, spend, limit).catch(() => {});
+        const first = alertAttempt(orgId, periodStartMs, t.bit) === 0;
+        sends.push({ bit: t.bit, sent: notifyLimit(orgId, t.pct, spend, limit, first).catch(() => false) });
       }
     }
   }
@@ -495,7 +681,8 @@ async function evaluateOne(row: any, periodStartMs: number, notify = true, ex: E
   let newNotified = notified;
   if (alert != null && alert > 0 && spend >= alert && !notified) {
     newNotified = true;
-    void notifyAlert(orgId, spend, alert).catch(() => {});
+    const first = alertAttempt(orgId, periodStartMs, 'alert') === 0;
+    sends.push({ bit: 'alert', sent: notifyAlert(orgId, spend, alert, first).catch(() => false) });
   }
 
   if (newMask !== mask || newNotified !== notified) {
@@ -504,6 +691,55 @@ async function evaluateOne(row: any, periodStartMs: number, notify = true, ex: E
          SET alerted_mask = ${newMask}, alert_notified = ${newNotified}
        WHERE org_id = ${orgId}
     `);
+  }
+  // Released only after the claim above is written, so a fast failure cannot be
+  // overwritten by it.
+  if (sends.length) void releaseFailedAlerts(orgId, periodStartMs, sends);
+}
+
+// ── failed-alert retry ──────────────────────────────────────────────────────
+// A threshold alert's dedup bit is set before the mail goes out. Left set after a
+// failed send, the alert was simply never delivered: the next sweep saw the bit
+// and stayed silent for the rest of the month. So a failed send clears its own
+// bit (or alert_notified) again, and the next sweep re-claims and re-sends it, up
+// to ALERT_MAX_ATTEMPTS per process; past that it stays claimed and is logged.
+// Only the first attempt fires the webhook: the webhook subsystem retries on its
+// own, and a re-fire would be a duplicate. A delivered alert is never re-sent.
+const ALERT_MAX_ATTEMPTS = 3;
+const alertAttempts = new Map<string, number>();
+const alertKey = (orgId: string, periodStartMs: number, bit: number | 'alert') => `${orgId}:${periodStartMs}:${bit}`;
+function alertAttempt(orgId: string, periodStartMs: number, bit: number | 'alert'): number {
+  return alertAttempts.get(alertKey(orgId, periodStartMs, bit)) ?? 0;
+}
+
+async function releaseFailedAlerts(
+  orgId: string, periodStartMs: number, sends: Array<{ bit: number | 'alert'; sent: Promise<boolean> }>,
+): Promise<void> {
+  for (const s of sends) {
+    const key = alertKey(orgId, periodStartMs, s.bit);
+    if (await s.sent) { alertAttempts.delete(key); continue; }
+    const attempts = (alertAttempts.get(key) ?? 0) + 1;
+    if (attempts >= ALERT_MAX_ATTEMPTS) {
+      alertAttempts.delete(key);
+      console.error(`[spend-limits] usage alert ${s.bit} for ${orgId} NOT delivered after ${attempts} attempts — giving up`);
+      continue;
+    }
+    alertAttempts.set(key, attempts);
+    try {
+      // Scoped to the period it was claimed in: a month rollover in between has
+      // already reset the state, and must not be touched.
+      const period = new Date(periodStartMs).toISOString();
+      if (s.bit === 'alert') {
+        await db.execute(sql`UPDATE credit_accounts SET alert_notified = false
+                              WHERE org_id = ${orgId} AND period_start = ${period}::timestamptz`);
+      } else {
+        await db.execute(sql`UPDATE credit_accounts SET alerted_mask = alerted_mask & ~${s.bit}::int
+                              WHERE org_id = ${orgId} AND period_start = ${period}::timestamptz`);
+      }
+      console.warn(`[spend-limits] usage alert ${s.bit} for ${orgId} not delivered (attempt ${attempts}) — next sweep retries`);
+    } catch (e: any) {
+      console.warn(`[spend-limits] usage alert ${s.bit} for ${orgId}: release failed: ${e?.message ?? e}`);
+    }
   }
 }
 
@@ -529,17 +765,17 @@ async function orgMemberEmails(orgId: string): Promise<string[]> {
   }
 }
 
-async function notifyLimit(orgId: string, pct: number, spend: number, limit: number): Promise<void> {
-  fireWebhook(orgId, 'org.usage_limit_reached', {
+async function notifyLimit(orgId: string, pct: number, spend: number, limit: number, webhook = true): Promise<boolean> {
+  if (webhook) fireWebhook(orgId, 'org.usage_limit_reached', {
     pct, spend_micros: spend, limit_micros: limit, blocked: pct >= 100,
   });
-  await emailOrg(orgId, (to) =>
+  return emailOrg(orgId, (to) =>
     renderUsageEmail({ kind: 'limit', pct, spendUsd: spend / 1_000_000, limitUsd: limit / 1_000_000, manageUrl: manageUrl(), recipientEmail: to }));
 }
 
-async function notifyAlert(orgId: string, spend: number, alert: number): Promise<void> {
-  fireWebhook(orgId, 'org.usage_alert', { spend_micros: spend, alert_micros: alert });
-  await emailOrg(orgId, (to) =>
+async function notifyAlert(orgId: string, spend: number, alert: number, webhook = true): Promise<boolean> {
+  if (webhook) fireWebhook(orgId, 'org.usage_alert', { spend_micros: spend, alert_micros: alert });
+  return emailOrg(orgId, (to) =>
     renderUsageEmail({ kind: 'alert', spendUsd: spend / 1_000_000, alertUsd: alert / 1_000_000, manageUrl: manageUrl(), recipientEmail: to }));
 }
 
@@ -551,18 +787,23 @@ const SEND_CONCURRENCY = 5;
 // a send failure for one member never throws into the sampler. Callers dispatch
 // this without awaiting (see evaluateOne) so mail latency stays off the billing
 // loop; the concurrency bound here keeps the fan-out itself sane.
-async function emailOrg(orgId: string, build: (to: string) => { subject: string; html: string; text: string }): Promise<void> {
+async function emailOrg(orgId: string, build: (to: string) => { subject: string; html: string; text: string }): Promise<boolean> {
   const emails = await orgMemberEmails(orgId);
-  if (!emails.length) return;
+  if (!emails.length) return true;
+  let allSent = true;
   for (let i = 0; i < emails.length; i += SEND_CONCURRENCY) {
     const slice = emails.slice(i, i + SEND_CONCURRENCY);
-    await Promise.all(
+    const results = await Promise.all(
       slice.map((to) => {
         const m = build(to);
-        return sendEmail({ to, subject: m.subject, html: m.html, text: m.text, category: 'usage-limits' }).catch(() => ({ sent: false }));
+        return sendEmail({ to, subject: m.subject, html: m.html, text: m.text, category: 'usage-limits' })
+          .catch((): { sent: boolean; skipped?: boolean } => ({ sent: false }));
       }),
     );
+    // `skipped` is a deploy with no mail provider: retrying cannot change that.
+    if (results.some((r) => !r.sent && !r.skipped)) allSent = false;
   }
+  return allSent;
 }
 
 /**
@@ -576,7 +817,5 @@ export async function refreshOrgOverLimit(orgId: string): Promise<void> {
   const effective = effectiveHardLimit(rows[0]?.usage_limit_micros);
   if (effective == null) { overLimitCache.delete(orgId); return; }
   const startMs = monthStartMs();
-  const usage = await getOrgPeriodUsage(orgId, startMs).catch(() => null);
-  const spend = Math.round(Number(usage?.total_micros ?? 0));
-  overLimitCache.set(orgId, { over: spend >= effective, periodStart: startMs, at: Date.now() });
+  await refreshGate(orgId, effective, startMs, () => orgPeriodSpendFast(orgId, startMs));
 }

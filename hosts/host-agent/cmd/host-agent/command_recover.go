@@ -266,3 +266,32 @@ func failOrphanedCommand(m inflightMarker) bool {
 // proving all three still hold after re-adoption is a larger, separately-validated
 // change than the visibility-timeout zombie warrants. #3 (this file) fully closes the
 // user-facing bug (zombie → terminal in seconds, retryable) with none of that risk.
+
+// releasePreviousAgentClaims asks the CP to give back the commands the previous agent
+// process claimed and never finished. Without it they stay in_progress until their
+// visibility timeout - 40 min for a create (hostCommandPolicy.ts) - while the caller
+// waits on a box nothing is building. Only the CP can do this: a command that died
+// before its handler wrote anything (every short op, and a long one in its first
+// instant) leaves no marker on this host for reconcileOrphanedCommands to find.
+//
+// The CP applies the visibility-timeout reaper's own rule to them now: re-queue while
+// attempts remain, fail otherwise. It touches only acked claims older than this call;
+// the poll's redelivery already covers unacked ones. An older CP answers 404 and the
+// timeout stays the backstop. Best-effort: a failure is logged and startup goes on.
+func releasePreviousAgentClaims() {
+	var out struct {
+		Retried int      `json:"retried"`
+		Failed  int      `json:"failed"`
+		Ops     []string `json:"ops"`
+	}
+	err := postJSONTimeout(fmt.Sprintf("/internal/hosts/%s/commands/release-claims", hostID), map[string]any{}, &out, 15*time.Second)
+	switch {
+	case isHTTPStatus(err, 404):
+		log.Printf("[host-agent] release-claims: control plane does not offer it; the predecessor's claims wait out their visibility timeout")
+	case err != nil:
+		log.Printf("[host-agent] release-claims: %v (the visibility timeout stays the backstop)", err)
+	case out.Retried+out.Failed > 0:
+		log.Printf("[host-agent] released %d command(s) the previous agent held: %d re-queued, %d failed (%s)",
+			out.Retried+out.Failed, out.Retried, out.Failed, joinLimited(out.Ops, 8))
+	}
+}

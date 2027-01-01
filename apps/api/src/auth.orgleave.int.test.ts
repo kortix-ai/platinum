@@ -68,7 +68,7 @@ const liveKeyCount = async (orgId: string, userId: string) => {
 function appAs(auth: Partial<AuthCtx>) {
   const app = new Hono();
   app.use('*', async (c: any, next: any) => {
-    c.set('auth', { orgId: '', apiKeyId: null, role: 'org', ...auth } as AuthCtx);
+    c.set('auth', { orgId: '', apiKeyId: null, sessionId: 'sess_test', role: 'org', ...auth } as AuthCtx);
     await next();
   });
   app.route('/v1/auth', authRoute);

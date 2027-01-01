@@ -11,7 +11,7 @@
 
 import { afterAll, describe, expect } from 'bun:test';
 import { Hono } from 'hono';
-import { DB_READY, dbTest, intPg } from '../test/integration';
+import { dbTest, intPg } from '../test/integration';
 import { cleanupOrg, makeOrg, makeHost } from '../test/factories';
 import { clusterRoute } from './cluster';
 import { hostsRoute } from './hosts';

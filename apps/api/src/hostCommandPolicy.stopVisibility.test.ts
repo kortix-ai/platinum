@@ -442,12 +442,21 @@ describe('enqueueHostCommand applies the per-row deadline', () => {
     // so it takes the same size-derived deadline (S3_OFFLOAD_OPS) — see the test
     // below. The cost argument that keeps exec here does not reach it: prod ran
     // 2,494 archives in 30 days, about three an hour.
-    for (const op of ['sandbox.exec', 'sandbox.delete', 'sandbox.snapshot']) {
+    for (const op of ['sandbox.exec', 'sandbox.snapshot']) {
       executes = 0; enqueued = null;
       await enqueueHostCommand({ hostId: 'h1', sandboxId: 'sbx_1', op, payload: { sandboxId: 'sbx_1' } });
       expect(executes, `${op} must not query the sandbox row`).toBe(0);
       expect(enqueued.visibilityTimeoutS, op).toBe(policyFor(op).visibilityTimeoutS);
     }
+  });
+
+  test('sandbox.delete probes for volume mounts once and keeps the table value without one', async () => {
+    // Its final volume commit runs inside the delete, so a sandbox with a
+    // read/write mount gets more time; one without keeps the table deadline.
+    executes = 0; enqueued = null;
+    await enqueueHostCommand({ hostId: 'h1', sandboxId: 'sbx_1', op: 'sandbox.delete', payload: { sandboxId: 'sbx_1' }, destroys: 'user_delete' as any });
+    expect(executes).toBe(1);
+    expect(enqueued.visibilityTimeoutS).toBe(policyFor('sandbox.delete').visibilityTimeoutS);
   });
 
   test('the upload ops DO take the size-derived deadline', async () => {
@@ -597,8 +606,13 @@ describe('the host formula this test mirrors has not moved', () => {
   test('the largest disk the API accepts is still what the ceiling assumes', () => {
     // The unknown-size answer and the clamp are both SANDBOX_MAX_DISK_GB. Raising
     // the API cap without raising this hands a 200 GiB box a 100 GiB budget.
+    // Only a disk that is a host file is cloned: a root-volume sandbox's disk
+    // (up to ROOT_DISK_SCHEMA_MAX_GB) leaves nothing on the host to clone.
     const src = readFileSync(join(import.meta.dir, 'api/sandboxes.ts'), 'utf8');
-    expect(src).toMatch(new RegExp(`diskGb:\\s*z\\.number\\(\\)\\.int\\(\\)\\.min\\(1\\)\\.max\\(${SANDBOX_MAX_DISK_GB}\\)`));
+    expect(src).toMatch(new RegExp(`const NON_ROOT_DISK_MAX_GB = ${SANDBOX_MAX_DISK_GB};`));
+    expect(src).toMatch(/overDiskSchemaMax\(spec\.disk_gb, root\);/);
+    expect(src).toMatch(/pastSchemaMax\(body, !!raw\.root_volume\);/);
+    expect(src).toMatch(/const diskMax = overDiskSchemaMax\(body\.disk_gb, rootVol\);/);
   });
 
   test('every gated op is one the host can actually block in', () => {

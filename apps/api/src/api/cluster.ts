@@ -7,25 +7,30 @@
 // -s -- <TOKEN>` on the new box, host self-registers + appears in the
 // dashboard.
 
+import { publicApiUrlForHost } from '../publicUrl';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { ulid } from 'ulid';
 import { and, eq, isNull, or, sql, desc } from 'drizzle-orm';
+import { metadataByOperator } from '../buildVmHosts';
 import { db } from '../db/client';
+import { inGlobalHalf, type DbTx } from '../db/global';
 import { wantsAllRegions, fanOut, mergeRows, fanoutPossible } from '../regionFanout';
-import { hosts, hostBootstrapTokens, sandboxes, apiKeys, juicefsVolumeOperations } from '../db/schema';
+import { hosts, hostBootstrapTokens, sandboxes, apiKeys } from '../db/schema';
+import { metadataWithPresence } from '../hostTemplatePresence';
 import { sha256Hex } from '../crypto';
 import { migrationCompatReason } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
 import type { AuthCtx } from '../auth';
 import { evict, authCacheKey } from '../authCache';
+import { recordAuthInvalidations } from '../authInvalidation';
 import { audit } from '../audit';
-import { wakeHost } from '../commandWake';
-import { publicJuicefsOperation } from './volumes';
-import { JuicefsOperationRecoveryError, resumeHistoricalDeletedCheckpoint, resumeJuicefsOperation, resumeManualCheckpointCancellation } from '../juicefsOperationRecovery';
-import { cancelUnmaterializedJuicefsCreate } from '../juicefsUnmaterializedCreate';
-import { dispatchPendingJuicefsCheckpoints, JuicefsCheckpointCancellationError, requestJuicefsCheckpointCancellation } from '../juicefsCheckpointDispatch';
+import { adminHostRegion } from '../adminHostRegion';
+import { publicRegionForDatacenter } from '../regions';
+import { GENERAL_POOL, isDedicatedPool, poolNameSchema } from '../hostPools';
+import { hostGpus } from '../gpuModels';
+import { REGION_SHAPE } from '../installRegion';
 
 // Bootstrap token TTLs. Default was 1h; bumped to 24h after a real user
 // case where Scaleway Elastic Metal provisioning took ~45 min, the 1h
@@ -43,6 +48,11 @@ function b32(n: number): string {
   const buf = new Uint8Array(n);
   crypto.getRandomValues(buf);
   return Array.from(buf, b => 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567'[b & 31]).join('');
+}
+
+/** One shell word: as is when it is plainly safe, else single-quoted. */
+function shellArg(s: string): string {
+  return /^[A-Za-z0-9_@%+=:,./-]+$/.test(s) ? s : `'${s.replaceAll(`'`, `'\\''`)}'`;
 }
 
 function requireAdmin(c: any) {
@@ -90,8 +100,8 @@ function hostRollRunView(run: GithubWorkflowRun) {
   };
 }
 
-async function findExactHostRollWorkflowRun(token: string, target: string, githubToken: string): Promise<GithubWorkflowRun | null> {
-  const response = await fetch('https://api.github.com/repos/kortix-ai/platinum/actions/workflows/deploy-hosts.yml/runs?event=workflow_dispatch&branch=main&per_page=100', {
+async function findExactHostRollWorkflowRun(token: string, target: string, githubToken: string, ref = 'main'): Promise<GithubWorkflowRun | null> {
+  const response = await fetch(`https://api.github.com/repos/kortix-ai/platinum/actions/workflows/deploy-hosts.yml/runs?event=workflow_dispatch&branch=${encodeURIComponent(ref)}&per_page=100`, {
     headers: {
       authorization: `Bearer ${githubToken}`,
       accept: 'application/vnd.github+json',
@@ -105,7 +115,7 @@ async function findExactHostRollWorkflowRun(token: string, target: string, githu
   const rows = Array.isArray(body.workflow_runs) ? body.workflow_runs : [];
   for (const row of rows) {
     const run = row as Partial<GithubWorkflowRun>;
-    if (run.event === 'workflow_dispatch' && run.head_branch === 'main' && run.display_title === expectedTitle
+    if (run.event === 'workflow_dispatch' && run.head_branch === ref && run.display_title === expectedTitle
       && Number.isSafeInteger(run.id) && typeof run.status === 'string' && typeof run.head_sha === 'string'
       && typeof run.html_url === 'string') {
       return run as GithubWorkflowRun;
@@ -114,17 +124,205 @@ async function findExactHostRollWorkflowRun(token: string, target: string, githu
   return null;
 }
 
-async function awaitExactHostRollWorkflowRun(token: string, target: string, githubToken: string): Promise<GithubWorkflowRun | null> {
+async function awaitExactHostRollWorkflowRun(token: string, target: string, githubToken: string, ref = 'main'): Promise<GithubWorkflowRun | null> {
   const deadline = Date.now() + HOST_ROLL_RUN_DISCOVERY_MS;
   while (Date.now() < deadline) {
-    const run = await findExactHostRollWorkflowRun(token, target, githubToken);
+    const run = await findExactHostRollWorkflowRun(token, target, githubToken, ref);
     if (run) return run;
     await new Promise(resolve => setTimeout(resolve, HOST_ROLL_RUN_POLL_MS));
   }
   return null;
 }
 
+
+// ── host-roll dispatch (shared by the one-host and region-wide rolls) ──────
+//
+// Both buttons kick the SAME deploy-hosts.yml; the workflow does the careful
+// part (serial, health-gated, abort-on-first-failure, regional ownership check).
+// This file only decides WHERE to dispatch it and for WHICH lane.
+//
+// Lane. The workflow's environment decides the host keys, secrets and the CP
+// manifest a roll is verified against, and the CI controller only accepts
+// main→Development, staging→Staging, prod→Production. The roll used to send
+// environment 'Development' from EVERY control plane, so a production button
+// asked for a Development roll of production hosts. The lane now comes from
+// PT_SENTRY_ENV, which env.sh check pins per profile (dev|staging|production);
+// PT_HOST_ROLL_LANE overrides it. Unknown ⇒ refuse, never guess.
+type HostRollLane = { ref: 'main' | 'staging' | 'prod'; environment: 'Development' | 'Staging' | 'Production' };
+const HOST_ROLL_LANES: Record<string, HostRollLane> = {
+  main: { ref: 'main', environment: 'Development' },
+  dev: { ref: 'main', environment: 'Development' },
+  staging: { ref: 'staging', environment: 'Staging' },
+  prod: { ref: 'prod', environment: 'Production' },
+  production: { ref: 'prod', environment: 'Production' },
+};
+export function hostRollLane(env: Record<string, string | undefined> = process.env): HostRollLane | null {
+  const raw = String(env.PT_HOST_ROLL_LANE || env.PT_SENTRY_ENV || '').trim().toLowerCase();
+  return HOST_ROLL_LANES[raw] ?? null;
+}
+
+// Where. GitHub-hosted runs stopped executing when CI moved to the Platinum CI
+// controller, which takes dispatches on its own POST /dispatch (the one
+// infra/ci/dispatch.mjs and the promote workflows use). PLATINUM_CI_URL +
+// PLATINUM_CI_TOKEN on the CP select it; otherwise the GitHub dispatch below is
+// kept as the fallback so nothing that works today stops working.
+type HostRollRun = { via: 'ci' | 'github'; id: string; status: string; conclusion: string | null; url: string };
+type HostRollDispatch =
+  | { ok: true; lane: HostRollLane; correlation: string; run: HostRollRun }
+  | { ok: false; status: 400 | 502 | 503 | 504; body: Record<string, unknown> };
+
+function ciDispatchConfig(): { base: string; token: string } | null {
+  const url = process.env.PLATINUM_CI_URL, token = process.env.PLATINUM_CI_TOKEN;
+  return url && token ? { base: url.replace(/\/+$/, ''), token } : null;
+}
+
+async function ciRequest(path: string, body?: unknown): Promise<Response> {
+  const ci = ciDispatchConfig()!;
+  return fetch(ci.base + path, {
+    method: body ? 'POST' : 'GET', redirect: 'error', signal: AbortSignal.timeout(30_000),
+    headers: { authorization: `Bearer ${ci.token}`, 'content-type': 'application/json' },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+}
+
+function ciRunView(run: any, base: string): HostRollRun {
+  return { via: 'ci', id: String(run.id), status: String(run.status ?? 'queued'), conclusion: run.conclusion ?? null, url: `${base}/logs/${run.id}` };
+}
+
+async function dispatchHostRoll(targets: string[]): Promise<HostRollDispatch> {
+  const lane = hostRollLane();
+  if (!lane) {
+    return { ok: false, status: 503, body: { error: 'host roll lane unknown: set PT_SENTRY_ENV (dev|staging|production) or PT_HOST_ROLL_LANE on this control plane' } };
+  }
+  const hostsInput = targets.join(' ');
+  const correlation = hostRollCorrelation();
+  const inputs = { environment: lane.environment, hosts: hostsInput, roll_token: correlation };
+  const ci = ciDispatchConfig();
+  if (ci) {
+    let resp: Response;
+    try { resp = await ciRequest('/dispatch', { workflow: 'deploy-hosts.yml', ref: lane.ref, inputs }); }
+    catch { return { ok: false, status: 502, body: { error: 'CI dispatch failed: controller unreachable' } }; }
+    if (!resp.ok) {
+      const detail = (await resp.text().catch(() => '')).trim().slice(0, 300);
+      return { ok: false, status: 502, body: { error: 'CI dispatch failed', status: resp.status, detail } };
+    }
+    const queued = await resp.json().catch(() => ({})) as { id?: string };
+    if (!/^[a-f0-9]{32}$/.test(String(queued.id ?? ''))) return { ok: false, status: 502, body: { error: 'CI dispatch returned no run id' } };
+    return { ok: true, lane, correlation, run: ciRunView({ id: queued.id, status: 'queued' }, ci.base) };
+  }
+  const token = process.env.PT_GH_TOKEN;
+  if (!token) {
+    return { ok: false, status: 503, body: {
+      error: 'one-click roll not configured: set PLATINUM_CI_URL + PLATINUM_CI_TOKEN (or PT_GH_TOKEN) on the control plane',
+      manual: `node infra/ci/dispatch.mjs --workflow deploy-hosts.yml --ref ${lane.ref} --input environment=${lane.environment} --input hosts="${hostsInput}"`,
+    } };
+  }
+  const resp = await fetch('https://api.github.com/repos/kortix-ai/platinum/actions/workflows/deploy-hosts.yml/dispatches', {
+    method: 'POST',
+    headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28', 'user-agent': 'platinum-control-plane' },
+    body: JSON.stringify({ ref: lane.ref, inputs }),
+  });
+  // GitHub returns 204 No Content on a successful dispatch.
+  if (resp.status !== 204) {
+    const detail = await resp.text().catch(() => '');
+    return { ok: false, status: 502, body: { error: 'github workflow dispatch failed', status: resp.status, detail: detail.slice(0, 400) } };
+  }
+  let workflowRun: GithubWorkflowRun | null;
+  try { workflowRun = await awaitExactHostRollWorkflowRun(correlation, hostsInput, token, lane.ref); }
+  catch { return { ok: false, status: 502, body: { error: 'github workflow dispatch succeeded but exact run lookup failed; do not treat a heartbeat as roll evidence' } }; }
+  if (!workflowRun) return { ok: false, status: 504, body: { error: 'github workflow dispatch succeeded but no exact correlated run became visible' } };
+  return { ok: true, lane, correlation, run: { via: 'github', id: String(workflowRun.id), status: workflowRun.status, conclusion: workflowRun.conclusion, url: workflowRun.html_url } };
+}
+
+// Current state of a dispatched roll, from whichever system ran it.
+async function hostRollRunStatus(run: { via?: string; id?: string }): Promise<HostRollRun | null> {
+  if (run.via === 'ci' && /^[a-f0-9]{32}$/.test(String(run.id)) && ciDispatchConfig()) {
+    const r = await ciRequest(`/runs/${run.id}`);
+    return r.ok ? ciRunView(await r.json(), ciDispatchConfig()!.base) : null;
+  }
+  const token = process.env.PT_GH_TOKEN;
+  if (run.via === 'github' && /^\d+$/.test(String(run.id)) && token) {
+    const r = await fetch(`https://api.github.com/repos/kortix-ai/platinum/actions/runs/${run.id}`, {
+      headers: { authorization: `Bearer ${token}`, accept: 'application/vnd.github+json', 'x-github-api-version': '2022-11-28', 'user-agent': 'platinum-control-plane' },
+    });
+    if (!r.ok) return null;
+    const w = await r.json() as GithubWorkflowRun;
+    return { via: 'github', id: String(w.id), status: w.status, conclusion: w.conclusion, url: w.html_url };
+  }
+  return null;
+}
+
+// Which of this control plane's hosts a region-wide roll would touch. Pure, so
+// the selection rules are testable without a database or a dispatch.
+//   - the public region must match (hosts.region is the datacenter);
+//   - only 'ready' hosts with a fresh heartbeat roll; the rest are listed as
+//     skipped with the reason, never silently dropped;
+//   - hosts already on a current build are skipped unless includeCurrent;
+//   - the least-loaded host goes first, so a bad build is caught by the health
+//     gate on the machine running the fewest sandboxes.
+const HOST_ROLL_FRESH_HB_S = 90;
+type RegionRollCandidate = {
+  id: string; region: string | null; publicRegion: string | null; state: string; hbAgeS: number | null;
+  agentVersion: string | null; target: string | null; running: number;
+};
+function selectRegionRollHosts(
+  rows: RegionRollCandidate[], region: string, currentSet: string[], includeCurrent: boolean,
+) {
+  const isCurrent = (v: string | null) => !!v && currentSet.length > 0
+    && (currentSet.includes(v) || currentSet.includes(v.replace(/^git:/, '')));
+  const roll: RegionRollCandidate[] = [];
+  const skipped: { host_id: string; reason: string }[] = [];
+  for (const h of rows) {
+    if (h.publicRegion !== region) continue;
+    if (h.state !== 'ready') { skipped.push({ host_id: h.id, reason: h.state }); continue; }
+    if (h.hbAgeS == null || h.hbAgeS > HOST_ROLL_FRESH_HB_S) { skipped.push({ host_id: h.id, reason: 'no recent heartbeat' }); continue; }
+    if (!h.target) { skipped.push({ host_id: h.id, reason: 'no deploy address' }); continue; }
+    if (!includeCurrent && isCurrent(h.agentVersion)) { skipped.push({ host_id: h.id, reason: 'already current' }); continue; }
+    roll.push(h);
+  }
+  roll.sort((a, b) => a.running - b.running || a.id.localeCompare(b.id));
+  return { roll, skipped };
+}
+
+// A second roll must not start on hosts a first one is still restarting. The
+// dispatched run is stamped on every targeted host (metadata.lastRoll, merged
+// with || so heartbeats keep it); a region roll is refused while any of them
+// still reports a run that has not completed.
+const HOST_ROLL_INFLIGHT_MAX_MS = 4 * 60 * 60 * 1000;
+
+async function stampHostRoll(ids: string[], d: Extract<HostRollDispatch, { ok: true }>): Promise<void> {
+  const stamp = JSON.stringify({ lastRoll: { at: Date.now(), correlation: d.correlation, lane: d.lane.ref, run: { via: d.run.via, id: d.run.id } } });
+  for (const id of ids) {
+    await db.update(hosts).set({ metadata: sql`COALESCE(${hosts.metadata}, '{}'::jsonb) || ${stamp}::jsonb` }).where(eq(hosts.id, id));
+  }
+}
+
+// A host's machine credential, revoked, and the revoke announced to every
+// control-plane process (authInvalidation.ts) in the same transaction. Both
+// tables are GLOBAL and `hosts` is REGIONAL (db/ownership.ts), so the host
+// delete runs this through inGlobalHalf (db/global.ts) once its regional
+// delete has found the row. RETURNING the PREFIX, not the id: the auth cache
+// is keyed by prefix (it is what a bearer token carries), so an id is not
+// something we can evict with.
+async function revokeHostKeys(g: DbTx, id: string): Promise<string[]> {
+  // Match on the structural api_keys.host_id binding, with the legacy
+  // `host:<id>` name as a fallback for keys minted before that column existed —
+  // the same pair bootstrapClaimDenied (api/hosts.ts) matches on, and gated on
+  // the key actually carrying the host scope so an ordinary org key that
+  // happens to be NAMED "host:…" is left alone.
+  const revoked = await g.update(apiKeys).set({ revokedAt: new Date() }).where(and(
+    isNull(apiKeys.revokedAt),
+    or(
+      eq(apiKeys.hostId, id),
+      and(eq(apiKeys.name, `host:${id}`), sql`${apiKeys.scopes} @> '["host:*"]'::jsonb`),
+    ),
+  )).returning({ prefix: apiKeys.prefix });
+  await recordAuthInvalidations(g, revoked.map((k) => authCacheKey.apiKey(k.prefix)));
+  return revoked.map((k) => k.prefix);
+}
+
 export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+  .use('/hosts/*', adminHostRegion)
 
   // Fleet spend roll-up. Per-host cumulative cost ($) since the host was
   // registered, plus a fleet total. Sampled every 60s by billing.sampleHostSpend
@@ -169,25 +367,28 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const denied = requireAdmin(c); if (denied) return denied;
     // Joined with sandbox count + live freshness so the panel shows
     // everything an operator needs without N round-trips.
-    const rows = await db.execute(sql`
+    const rows = (await db.execute(sql`
       SELECT h.*,
              (SELECT count(*)::int FROM ${sandboxes} s
                 WHERE s.host_id = h.id AND s.deleted_at IS NULL AND s.state <> 'deleted') AS sandbox_count,
              extract(epoch from now() - h.last_heartbeat)::int AS hb_age_s
         FROM ${hosts} h
        ORDER BY h.region, h.zone, h.created_at
-    `);
+    `) as any[]).map(({ template_presence, ...h }) => ({
+      // metadata.templatePresence as before, wherever the host's last presence beat put it (hostTemplatePresence.ts).
+      ...h, metadata: metadataWithPresence(h.metadata, template_presence), gpus: hostGpus(h.metadata),
+    }));
     // ?regions=all — the whole fleet, not just this region's hosts. `hosts` is
     // a regional table, so without this an operator on one control plane is
     // looking at part of the fleet and cannot tell (regionFanout.ts). Regions
     // that do not answer are named in the response rather than dropped.
     if (wantsAllRegions(c) && fanoutPossible()) {
       const replies = await fanOut(c, (body: any) => (Array.isArray(body) ? body : body?.rows ?? []));
-      const merged = mergeRows(rows as any[], replies, { sortKey: 'region' });
+      const merged = mergeRows(rows, replies, { sortKey: 'region' });
       if (merged.unavailable.length === 0) return c.json(merged.rows);
       return c.json({ rows: merged.rows, regions: { asked: replies.map((r) => r.region), unavailable: merged.unavailable } });
     }
-    return c.json(rows as any[]);
+    return c.json(rows);
   })
 
   // Operator uncordon. The host_reset cordon is derived every cycle from the
@@ -222,7 +423,8 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
        RETURNING id`) as any[];
     await db.execute(sql`
       UPDATE ${hosts}
-         SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'cordoned' - 'cordonReason' - 'cordonedAt' - 'cordonAlertedAt' - 'autoDrainedAt')
+         SET metadata = (COALESCE(metadata, '{}'::jsonb) - 'cordoned' - 'cordonReason' - 'cordonedAt' - 'cordonAlertedAt' - 'autoDrainedAt'
+                         - 'probationBlocked' - 'probationBlockedAt')
        WHERE id = ${id}`);
     const { recordHostEvent } = await import('../hostEvents');
     recordHostEvent({
@@ -235,11 +437,39 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ id, previous_reason: previousReason, acknowledged_reset_events: acknowledged.length });
   })
 
+  // Move a host between host pools (src/hostPools.ts). Takes effect on the
+  // next placement: the scheduler reads hosts.pool on every attempt (and
+  // re-checks it inside the allocating UPDATE). Sandboxes already on the host
+  // stay where they are — a pool decides where NEW work goes, it never evicts;
+  // drain the host first if its current tenants must leave. Their placed_pool
+  // keeps the pool they landed in.
+  .patch('/hosts/:id/pool', async (c) => {
+    const denied = requireAdmin(c); if (denied) return denied;
+    const parsed = z.object({ pool: poolNameSchema }).safeParse(await c.req.json().catch(() => ({})));
+    if (!parsed.success) return c.json({ error: parsed.error.issues[0]?.message ?? 'invalid pool', code: 'bad_request' }, 400);
+    const id = c.req.param('id');
+    const [prev] = await db.select({ pool: hosts.pool }).from(hosts).where(eq(hosts.id, id)).limit(1);
+    if (!prev) return c.json({ error: 'host not found' }, 404);
+    const [r] = await db.update(hosts).set({ pool: parsed.data.pool })
+      .where(eq(hosts.id, id)).returning({ id: hosts.id, pool: hosts.pool });
+    if (!r) return c.json({ error: 'host not found' }, 404);
+    const [{ residents }] = await db.execute(sql`
+      SELECT count(*)::int AS residents FROM ${sandboxes}
+       WHERE host_id = ${id} AND deleted_at IS NULL AND state <> 'deleted'`) as any[];
+    await audit(c, 'host.pool_changed', { resourceType: 'host', resourceId: id,
+      metadata: { pool: r.pool, previous_pool: prev.pool } });
+    return c.json({ id: r.id, pool: r.pool, previous_pool: prev.pool, dedicated: isDedicatedPool(r.pool), resident_sandboxes: Number(residents ?? 0) });
+  })
+
   .post('/hosts/:id/state', async (c) => {
     const denied = requireAdmin(c); if (denied) return denied;
     const body = z.object({ state: z.enum(['ready', 'draining', 'quarantined']) }).parse(await c.req.json());
     const id = c.req.param('id');
-    const r = await db.update(hosts).set({ state: body.state }).where(eq(hosts.id, id)).returning({ id: hosts.id, state: hosts.state });
+    // An operator's state is the operator's: drop the host's self-quarantine
+    // mark so the agent cannot lift a quarantine set (or kept) here.
+    const r = await db.update(hosts)
+      .set({ state: body.state, metadata: metadataByOperator(body.state) })
+      .where(eq(hosts.id, id)).returning({ id: hosts.id, state: hosts.state });
     if (!r[0]) return c.json({ error: 'host not found' }, 404);
     // Un-draining cancels any scheduled maintenance — clear the notice so the
     // user dashboard stops showing a restart that's no longer happening.
@@ -381,7 +611,7 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         note: targets.length ? 'set draining to begin; stopped sandboxes evacuate automatically (reconciler)' : 'NO compatible ready target — host cannot be drained yet' });
     }
 
-    await db.update(hosts).set({ state: 'draining' }).where(eq(hosts.id, id));
+    await db.update(hosts).set({ state: 'draining', metadata: metadataByOperator('draining') }).where(eq(hosts.id, id));
 
     const forced: string[] = [];
     const notified: string[] = [];
@@ -461,51 +691,94 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!target) {
       return c.json({ error: 'host has no public_ip or metadata.sshAlias — cannot map it to a deploy target' }, 400);
     }
-    const token = process.env.PT_GH_TOKEN;
-    const repo = 'kortix-ai/platinum';
-    const wf = 'deploy-hosts.yml';
-    const runsUrl = `https://github.com/${repo}/actions/workflows/${wf}`;
-    if (!token) {
-      return c.json({
-        error: 'one-click roll not configured: PT_GH_TOKEN absent on the control plane',
-        manual: `gh workflow run ${wf} -f hosts="${target}"`,
-        runs_url: runsUrl,
-      }, 503);
-    }
-    const correlation = hostRollCorrelation();
-    const resp = await fetch(`https://api.github.com/repos/${repo}/actions/workflows/${wf}/dispatches`, {
-      method: 'POST',
-      headers: {
-        authorization: `Bearer ${token}`,
-        accept: 'application/vnd.github+json',
-        'x-github-api-version': '2022-11-28',
-        'user-agent': 'platinum-control-plane',
-      },
-      body: JSON.stringify({ ref: 'main', inputs: { environment: 'Development', hosts: target, roll_token: correlation } }),
-    });
-    // GitHub returns 204 No Content on a successful dispatch.
-    if (resp.status !== 204) {
-      const detail = await resp.text().catch(() => '');
-      return c.json({ error: 'github workflow dispatch failed', status: resp.status, detail: detail.slice(0, 400), runs_url: runsUrl }, 502);
-    }
-    let workflowRun: GithubWorkflowRun | null;
-    try {
-      workflowRun = await awaitExactHostRollWorkflowRun(correlation, target, token);
-    } catch {
-      return c.json({ error: 'github workflow dispatch succeeded but exact run lookup failed; do not treat a heartbeat as roll evidence', runs_url: runsUrl }, 502);
-    }
-    if (!workflowRun) {
-      return c.json({ error: 'github workflow dispatch succeeded but no exact correlated run became visible', runs_url: runsUrl }, 504);
-    }
+    const d = await dispatchHostRoll([target]);
+    if (!d.ok) return c.json(d.body, d.status);
+    await stampHostRoll([id], d);
     const auth = c.get('auth');
-    console.log(`[cluster] host-roll dispatched host=${id} target=${target} by=${auth?.userId ?? 'admin-token'}`);
+    console.log(`[cluster] host-roll dispatched host=${id} target=${target} via=${d.run.via} lane=${d.lane.ref} by=${auth?.userId ?? 'admin-token'}`);
     await audit(c, 'host.roll', { resourceType: 'host', resourceId: id,
-      metadata: { target, ref: 'main', workflow_run_id: workflowRun.id, correlation } });
+      metadata: { target, ref: d.lane.ref, environment: d.lane.environment, via: d.run.via, run_id: d.run.id, correlation: d.correlation } });
     return c.json({
-      ok: true, host: id, target, ref: 'main', runs_url: runsUrl, correlation,
-      workflow_run: hostRollRunView(workflowRun),
-      note: 'deploy-hosts workflow dispatched and exactly correlated. Poll this host-roll receipt until its workflow conclusion is success before accepting a host heartbeat.',
+      ok: true, host: id, target, ref: d.lane.ref, environment: d.lane.environment, runs_url: d.run.url, correlation: d.correlation,
+      workflow_run: d.run,
+      note: 'deploy-hosts dispatched. Poll this host-roll receipt until its conclusion is success before accepting a host heartbeat.',
     });
+  })
+
+  // Region-wide roll: every ready host of ONE public region that is behind, in
+  // ONE deploy-hosts run. The workflow already rolls a host list serially,
+  // health-gated, stopping at the first failure; this only picks the list.
+  // Routed like every /hosts/* action: ?region=<public region> reaches the
+  // control plane that owns those hosts (adminHostRegion).
+  //   {region, dry_run:true}         → the hosts it would roll + the ones skipped
+  //   {region, confirm:<region>}     → dispatch (confirm must repeat the region)
+  //   include_current:true           → also re-roll hosts already current
+  .post('/hosts/roll-region', async (c) => {
+    const denied = requireAdmin(c); if (denied) return denied;
+    const body = z.object({
+      region: z.string().trim().min(1).max(64),
+      dry_run: z.boolean().optional(),
+      include_current: z.boolean().optional(),
+      confirm: z.string().optional(),
+    }).parse(await c.req.json().catch(() => ({})));
+    const rows = await db.execute(sql`
+      SELECT h.id, h.region, h.state, h.agent_version, h.public_ip, h.metadata,
+             extract(epoch from now() - h.last_heartbeat)::int AS hb_age_s,
+             (SELECT count(*)::int FROM ${sandboxes} s
+                WHERE s.host_id = h.id AND s.deleted_at IS NULL AND s.state = 'running') AS running
+        FROM ${hosts} h
+       ORDER BY h.created_at`) as any[];
+    const candidates: RegionRollCandidate[] = rows.map((r) => ({
+      id: r.id, region: r.region ?? null, publicRegion: publicRegionForDatacenter(r.region ?? null),
+      state: String(r.state), hbAgeS: r.hb_age_s == null ? null : Number(r.hb_age_s),
+      agentVersion: r.agent_version ?? null, target: (r.metadata?.sshAlias as string | undefined) || r.public_ip || null,
+      running: Number(r.running ?? 0),
+    }));
+    // Same "current" rule as the admin badge: any build in
+    // PT_HOST_SOURCE_VERSIONS, else PT_SOURCE_VERSION. Neither ⇒ unknown, so
+    // nothing is skipped as current and the response says so.
+    const set = (process.env.PT_HOST_SOURCE_VERSIONS ?? '').split(',').map((x) => x.trim()).filter(Boolean);
+    const currentSet = set.length ? set : [process.env.PT_SOURCE_VERSION ?? ''].filter(Boolean);
+    const { roll, skipped } = selectRegionRollHosts(candidates, body.region, currentSet, !!body.include_current);
+    const view = {
+      region: body.region, lane: hostRollLane(), version_known: currentSet.length > 0,
+      hosts: roll.map((h) => ({ host_id: h.id, datacenter: h.region, agent_version: h.agentVersion, running_sandboxes: h.running })),
+      skipped,
+    };
+    if (body.dry_run) return c.json({ dry_run: true, ...view });
+    if (body.confirm !== body.region) return c.json({ error: 'confirm must repeat the region name', ...view }, 400);
+    if (!roll.length) return c.json({ error: 'no host in this region needs a roll', ...view }, 409);
+
+    // One roll at a time: refuse while a previous roll on any of these hosts
+    // has not finished (or cannot be checked). Stale stamps age out.
+    const inflight = candidates.filter((h) => h.publicRegion === body.region)
+      .map((h) => (rows.find((r) => r.id === h.id)?.metadata as any)?.lastRoll)
+      .filter((lr) => lr?.run && Date.now() - Number(lr.at ?? 0) < HOST_ROLL_INFLIGHT_MAX_MS);
+    for (const runId of [...new Set(inflight.map((lr) => `${lr.run.via}:${lr.run.id}`))]) {
+      const [via, rid] = runId.split(':');
+      const status = await hostRollRunStatus({ via, id: rid }).catch(() => null);
+      if (!status || status.status !== 'completed') {
+        return c.json({ error: 'a roll is already running for this region; wait for it to finish', run: status ?? { via, id: rid }, ...view }, 409);
+      }
+    }
+
+    const d = await dispatchHostRoll(roll.map((h) => h.target!));
+    if (!d.ok) return c.json({ ...d.body, ...view }, d.status);
+    await stampHostRoll(roll.map((h) => h.id), d);
+    await audit(c, 'host.roll_region', { resourceType: 'host', resourceId: body.region,
+      metadata: { hosts: roll.map((h) => h.id), skipped, ref: d.lane.ref, environment: d.lane.environment,
+        via: d.run.via, run_id: d.run.id, correlation: d.correlation, include_current: !!body.include_current } });
+    return c.json({ ok: true, ...view, run: d.run, correlation: d.correlation });
+  })
+
+  // Status of a dispatched roll for the admin panel's progress line. Same
+  // routing as the dispatch; reads the run from whichever system ran it.
+  .get('/hosts/roll-runs/:via/:id', async (c) => {
+    const denied = requireAdmin(c); if (denied) return denied;
+    const via = c.req.param('via'), id = c.req.param('id');
+    if (!(via === 'ci' && /^[a-f0-9]{32}$/.test(id)) && !(via === 'github' && /^\d+$/.test(id))) return c.json({ error: 'invalid run' }, 400);
+    const run = await hostRollRunStatus({ via, id }).catch(() => null);
+    return run ? c.json(run) : c.json({ error: 'run status unavailable' }, 502);
   })
 
   // The acceptance verifier deliberately polls the CP rather than GitHub with
@@ -518,12 +791,18 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!/^jfs-[a-z2-7]{20}$/.test(correlation)) return c.json({ error: 'invalid host-roll correlation' }, 400);
     const [host] = await db.select().from(hosts).where(eq(hosts.id, id)).limit(1);
     if (!host) return c.json({ error: 'host not found' }, 404);
+    // A CI-controller dispatch is found through the stamp the dispatch left.
+    const last = (host.metadata as any)?.lastRoll;
+    if (last?.correlation === correlation && last?.run?.via === 'ci') {
+      const run = await hostRollRunStatus(last.run).catch(() => null);
+      return run ? c.json({ host: id, correlation, state: 'tracked', workflow_run: run }) : c.json({ error: 'CI run lookup failed' }, 502);
+    }
     const target = ((host.metadata as any)?.sshAlias as string | undefined) || host.publicIp;
     const token = process.env.PT_GH_TOKEN;
     if (!token) return c.json({ error: 'one-click roll not configured: PT_GH_TOKEN absent on the control plane' }, 503);
     let workflowRun: GithubWorkflowRun | null;
     try {
-      workflowRun = await findExactHostRollWorkflowRun(correlation, target, token);
+      workflowRun = await findExactHostRollWorkflowRun(correlation, target, token, hostRollLane()?.ref ?? 'main');
     } catch {
       return c.json({ error: 'github workflow run lookup failed' }, 502);
     }
@@ -579,12 +858,21 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // deleted it, schedulable, with no second action from anyone. A decommission
   // that does not take the credential away is not a decommission.
   //
-  // Both writes in one transaction, so a partial failure cannot leave the
-  // asymmetry that matters: a revoked key with the row still present is a host
-  // an operator can see and re-bootstrap, while a deleted row with a live key
-  // is the silent-resurrection bug above. The 409 guards run BEFORE the
-  // transaction, so refusing the delete never touches the credential — the
-  // host is still carrying sandboxes and must keep talking to the CP.
+  // Ordered so a partial failure cannot leave the asymmetry that matters: a
+  // revoked key with the row still present is a host an operator can see and
+  // re-bootstrap (and a retried delete finishes), while a deleted row with a
+  // live key is the silent-resurrection bug above. In one database both writes
+  // are one transaction. On a regional control plane they cannot be — `hosts`
+  // is REGIONAL, api_keys GLOBAL — so the revoke commits in the home database
+  // first and the row delete commits here after it (inGlobalHalf, db/global.ts).
+  // Until that split the revoke rode the regional transaction and failed 42501
+  // there, and every host delete on us-east answered 409 with the host and its
+  // key both still in place (machineCredentials.regional.int.test.ts). The 409
+  // guards run BEFORE the transaction, so refusing the delete never touches
+  // the credential — the host is still carrying sandboxes and must keep
+  // talking to the CP — and the credential half runs only once THIS region's
+  // delete found the row, so an id that is not a host here never revokes
+  // another region's machine.
   .delete('/hosts/:id', async (c) => {
     const denied = requireAdmin(c); if (denied) return denied;
     const id = c.req.param('id');
@@ -626,22 +914,10 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const outcome = await db.transaction(async (tx) => {
         const r = await tx.delete(hosts).where(eq(hosts.id, id)).returning({ id: hosts.id });
         if (!r[0]) return { missing: true as const };
-        // Match on the structural api_keys.host_id binding, with the legacy
-        // `host:<id>` name as a fallback for keys minted before that column
-        // existed — the same pair bootstrapClaimDenied (api/hosts.ts) matches
-        // on, and gated on the key actually carrying the host scope so an
-        // ordinary org key that happens to be NAMED "host:…" is left alone.
-        // RETURNING the PREFIX, not the id: the auth cache is keyed by prefix
-        // (it is what a bearer token carries), so an id is not something we can
-        // evict with.
-        const revoked = await tx.update(apiKeys).set({ revokedAt: new Date() }).where(and(
-          isNull(apiKeys.revokedAt),
-          or(
-            eq(apiKeys.hostId, id),
-            and(eq(apiKeys.name, `host:${id}`), sql`${apiKeys.scopes} @> '["host:*"]'::jsonb`),
-          ),
-        )).returning({ prefix: apiKeys.prefix });
-        return { missing: false as const, prefixes: revoked.map((k) => k.prefix) };
+        // Every other control-plane process drops the key too
+        // (authInvalidation.ts) — not only this one.
+        const prefixes = await inGlobalHalf(tx, (g) => revokeHostKeys(g, id));
+        return { missing: false as const, prefixes };
       });
       if (outcome.missing) return c.json({ error: 'host not found' }, 404);
       // AFTER commit, never before: evicting inside the transaction lets a
@@ -649,9 +925,15 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // would keep the revoked key authenticating for the full 30s TTL — the
       // exact window the agent's 1s command poll would land in.
       for (const pfx of outcome.prefixes) evict(authCacheKey.apiKey(pfx));
+      // Its direct-routing name goes before the answer does, then its certificate row
+      // (directCert.ts): the record first, retried, within 20 s in all (the API's idle limit is 60 s,
+      // Cloudflare's proxy 100 s). 'kept' (no DNS configuration, Cloudflare failing, or out of time)
+      // keeps the row, and the region leader's reconciler removes both; the answer says so.
+      const directDns = await import('../directCert').then(({ forgetDirectHost }) => forgetDirectHost(id, { deadlineMs: 20_000 }))
+        .catch((e) => { console.error(`[direct-cert] ${id}: not forgotten: ${(e as Error).message}`); return 'kept' as const; });
       await audit(c, 'host.deleted', { resourceType: 'host', resourceId: id,
-        metadata: { revoked_api_keys: outcome.prefixes.length } });
-      return c.json({ ok: true, id, revoked_api_keys: outcome.prefixes.length });
+        metadata: { revoked_api_keys: outcome.prefixes.length, direct_dns: directDns } });
+      return c.json({ ok: true, id, revoked_api_keys: outcome.prefixes.length, direct_dns: directDns });
     } catch (e: any) {
       // FK violation from a table we didn't account for — surface the
       // actual reason instead of a generic 500.
@@ -664,13 +946,25 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const denied = requireAdmin(c); if (denied) return denied;
     const body = z.object({
       label:        z.string().min(1).max(120).optional(),
-      region:       z.string().min(1).max(64).optional(),
+      // Both land as positional args of the install command: the installer's
+      // shape (lowercase, digits, dashes), so neither can be an option like
+      // --gpu or carry shell syntax.
+      region:       z.string().regex(REGION_SHAPE, 'region: lowercase letters, digits and dashes').optional(),
       // Zone is a separate axis from region on this fleet (eu-west / nl-ams-2).
       // Without it the command lands the host in "<region> <region>", which
       // registers a real machine under a zone that exists nowhere else.
-      zone:         z.string().min(1).max(64).optional(),
+      zone:         z.string().regex(REGION_SHAPE, 'zone: lowercase letters, digits and dashes').optional(),
+      // Host pool the new host joins (src/hostPools.ts). Omitted/'general' =
+      // the shared fleet; anything else is a DEDICATED pool that only creates
+      // naming it are placed into (e.g. 'fast' for the CI-runner hosts).
+      pool:         poolNameSchema.optional(),
       ttl_seconds:  z.number().int().min(60).max(TOKEN_MAX_TTL_MS / 1000).optional(),
+      // GPU host: the install command carries --gpu, which binds the host's
+      // GPUs to vfio-pci before its reboot (infra/scripts/prep-gpu-vfio.sh).
+      gpu:          z.boolean().optional(),
     }).parse(await c.req.json().catch(() => ({})));
+    const gpu = body.gpu === true;
+    const pool = body.pool && body.pool !== GENERAL_POOL ? body.pool : null;
     const id = `htok_${ulid()}`;
     // 16 bytes of entropy → 26 base32 chars. Prefix lets log scrapers spot
     // a leaked token by shape alone, the same pattern as `pt_live_…` keys.
@@ -683,6 +977,7 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       id, tokenHash,
       label: body.label ?? null,
       region: body.region ?? null,
+      pool,
       createdBy: auth.userId ?? 'admin-token',
       expiresAt,
     });
@@ -695,16 +990,18 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // so it is not a public asset), and once as $1 for the script itself to
     // register with. Header, not ?token=, so the secret stays out of proxy
     // and access logs.
-    const apiUrl = process.env.PT_PUBLIC_API_URL ?? `https://${c.req.header('host') ?? 'api.platinum.dev'}`;
+    const apiUrl = publicApiUrlForHost(c.req.header('host'));
     const rgnSuffix = body.region
-      ? ` ${body.region} ${body.zone ?? body.region}` // zone defaults to the region name (waw-3 → waw-3 in scaleway's flat naming)
+      ? ` ${shellArg(body.region)} ${shellArg(body.zone ?? body.region)}` // zone defaults to the region name (waw-3 → waw-3 in scaleway's flat naming)
       : '';
-    const installCmd = `curl -fsSL -H 'Authorization: Bearer ${secret}' ${apiUrl}/install.sh | sudo bash -s -- ${secret} ${apiUrl}${rgnSuffix}`;
+    const installCmd = `curl -fsSL -H 'Authorization: Bearer ${secret}' ${shellArg(`${apiUrl}/install.sh`)} | sudo bash -s -- ${shellArg(secret)} ${shellArg(apiUrl)}${rgnSuffix}${gpu ? ' --gpu' : ''}`;
     await audit(c, 'host.bootstrap_token_created', { resourceType: 'host', resourceId: id,
-      metadata: { label: body.label ?? null, region: body.region ?? null, zone: body.zone ?? null, expires_at: expiresAt.toISOString() } });
+      metadata: { label: body.label ?? null, region: body.region ?? null, zone: body.zone ?? null, pool, gpu, expires_at: expiresAt.toISOString() } });
     return c.json({
       id, expires_at: expiresAt.toISOString(),
       label: body.label ?? null, region: body.region ?? null, zone: body.zone ?? null,
+      pool: pool ?? GENERAL_POOL,
+      gpu,
       // ONLY chance to see plaintext — same posture as POST /v1/auth/api-keys.
       token_returned_once: secret,
       install_command: installCmd,
@@ -717,6 +1014,7 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       id: hostBootstrapTokens.id,
       label: hostBootstrapTokens.label,
       region: hostBootstrapTokens.region,
+      pool: hostBootstrapTokens.pool,
       createdBy: hostBootstrapTokens.createdBy,
       expiresAt: hostBootstrapTokens.expiresAt,
       usedAt: hostBootstrapTokens.usedAt,
@@ -733,85 +1031,6 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     await audit(c, 'host.bootstrap_token_deleted', { resourceType: 'host', resourceId: c.req.param('id'),
       metadata: {} });
     return c.json({ ok: true });
-  })
-
-  // Operator recovery retains the original host receipt and resource fences.
-  // Checkpoint cancellation unwinds its writer children; no action is allowed
-  // to discard a lease using only the control plane's sandbox tombstone.
-  .post('/juicefs/operations/:id/resolve', async (c) => {
-    const denied = requireAdmin(c); if (denied) return denied;
-    const opId = c.req.param('id');
-    const Body = z.object({ action: z.enum(['resume', 'abandon', 'cancel']).default('resume'),
-      incident_id: z.string().min(1).max(200).optional(), source_host_id: z.string().min(1).max(200).optional(),
-      lease_id: z.string().min(1).max(200).optional() });
-    let body: z.infer<typeof Body>;
-    try { body = Body.parse(await c.req.json().catch(() => ({}))); }
-    catch (e: any) { return c.json({ error: e?.message ?? 'invalid body', code: 'bad_request' }, 400); }
-
-    const [op] = await db.select().from(juicefsVolumeOperations).where(eq(juicefsVolumeOperations.id, opId)).limit(1);
-    if (!op) return c.json({ error: 'operation not found' }, 404);
-    if (body.action === 'cancel') {
-      try {
-        if (op.kind === 'create') {
-          if (!body.incident_id || !body.source_host_id || !body.lease_id) {
-            return c.json({ error: 'failed-create cancellation requires the exact current filesystem recovery tuple', code: 'juicefs_recovery_identity_required' }, 409);
-          }
-          const recovered = await cancelUnmaterializedJuicefsCreate(opId, {
-            incidentId: body.incident_id, sourceHostId: body.source_host_id, leaseId: body.lease_id,
-          });
-          if (!recovered.replayed) wakeHost(recovered.hostId);
-          await audit(c, 'juicefs.admin_unmaterialized_create_cancel_requested', {
-            orgId: op.orgId, resourceType: 'juicefs_volume_operation', resourceId: opId,
-            metadata: { volume_id: op.volumeId, incident_id: body.incident_id }, sync: true,
-          });
-          return c.json({ ok: true, action: 'cancel', operation: publicJuicefsOperation(recovered.operation) }, recovered.operation.state === 'cancelled' ? 200 : 202);
-        }
-        // A legacy delete path could tombstone the volume/snapshot before the
-        // checkpoint parent reached the cancellation dispatcher. That shape
-        // has no live cancellation lease to reopen; recover only its exact
-        // detached writer barrier and keep the failed parent terminal.
-        if (op.kind === 'checkpoint' && op.state === 'failed' && op.manualResolution === 'attachment_transport') {
-          const historical = await resumeHistoricalDeletedCheckpoint(opId);
-          await audit(c, 'juicefs.admin_historical_checkpoint_resume', {
-            orgId: op.orgId, resourceType: 'juicefs_volume_operation', resourceId: opId,
-            metadata: { command_id: historical.commandId, host_id: historical.hostId, replayed: historical.replayed }, sync: true,
-          });
-          return c.json({ ok: true, action: 'cancel', historical }, 202);
-        }
-        const operation = await requestJuicefsCheckpointCancellation(opId);
-        await resumeManualCheckpointCancellation(opId);
-        await audit(c, 'juicefs.admin_checkpoint_cancel_requested', {
-          orgId: op.orgId, resourceType: 'juicefs_volume_operation', resourceId: opId,
-          metadata: { volume_id: op.volumeId, snapshot_id: op.snapshotId }, sync: true,
-        });
-        await dispatchPendingJuicefsCheckpoints();
-        return c.json({ ok: true, action: 'cancel', operation: publicJuicefsOperation(operation) }, operation.state === 'failed' ? 200 : 202);
-      } catch (error) {
-        if (error instanceof JuicefsCheckpointCancellationError || error instanceof JuicefsOperationRecoveryError) return c.json({ error: error.message, code: error.code }, 409);
-        throw error;
-      }
-    }
-    if (body.action === 'abandon') {
-      return c.json({
-        error: 'resume the exact host cleanup operation; attachment absence must be verified before releasing its lease',
-        code: 'juicefs_host_cleanup_required',
-      }, 409);
-    }
-    try {
-      const recovered = await resumeJuicefsOperation(opId);
-      if (!recovered.replayed) {
-        wakeHost(recovered.hostId);
-        await audit(c, 'juicefs.admin_operation_resumed', {
-          orgId: op.orgId, resourceType: 'juicefs_volume_operation', resourceId: op.id,
-          metadata: { operation_id: recovered.operation.id, kind: op.kind, host_id: recovered.hostId }, sync: true,
-        });
-      }
-      return c.json({ ok: true, action: 'resume', operation: publicJuicefsOperation(recovered.operation) },
-        recovered.operation.state === 'succeeded' ? 200 : 202);
-    } catch (error) {
-      if (error instanceof JuicefsOperationRecoveryError) return c.json({ error: error.message, code: error.code }, 409);
-      throw error;
-    }
   })
 
   // ── Scaleway integration: design-stage stub ──────────────────────────

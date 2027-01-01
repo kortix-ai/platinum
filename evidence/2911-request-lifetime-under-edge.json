@@ -1,0 +1,82 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "request-lifetime-under-edge",
+  "pr": 2911,
+  "commit": "6bc51fd14fdbbaab04cba1c74f7a55adab8f1667",
+  "claim": "Request-pool connections retire at 120-150 s, before PlanetScale's edge closes most of them, so fewer statements are lost and fewer wait for the 5 s hedge.",
+  "metrics": [
+    {
+      "name": "prod: age at close of connections the edge closed, p50",
+      "unit": "s",
+      "before": 205,
+      "n": 27,
+      "where": "prod",
+      "window": "2026-11-06T10:43Z/2026-11-06T10:50Z",
+      "source": "tcpdump of SYN/FIN/RST headers on pt-cp, 64-byte snaplen; range 91-253 s, 24 of 27 past 150 s"
+    },
+    {
+      "name": "prod: statements lost and retried per hour, before this change",
+      "unit": "statements/hour",
+      "before": 200,
+      "n": 8,
+      "where": "prod",
+      "window": "2026-11-06T03:00Z/2026-11-06T10:30Z",
+      "source": "[db.dropped] and [db.unsent] lines per hour from the control plane journal: 126-280, median about 200"
+    },
+    {
+      "name": "prod: hedges answered within 100 ms of firing, before this change",
+      "unit": "percent",
+      "before": 52,
+      "n": 173,
+      "where": "prod",
+      "window": "2026-11-06T00:00Z/2026-11-06T10:30Z",
+      "source": "[db.hedge] lines from the control plane journal, read-only via pt-cp"
+    }
+  ],
+  "tests": [
+    {
+      "id": "poolSizing.test.ts::a request connection is retired before the edge ends most of them > the request pool draws it, and only the request pool",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/db/poolSizing.test.ts (bun 1.4.2)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the option removed from the request pool the source check fails"
+    },
+    {
+      "id": "lifetimeRetire.int.test.ts::statements in flight when a lifetime ends all answer, on connections that were replaced",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/db/lifetimeRetire.int.test.ts (Postgres 16, bun 1.4.2)",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "new file: it proves the patched driver's retirement loses nothing, which this change depends on"
+    },
+    {
+      "id": "lifetimeRetire.int.test.ts::a transaction open when its lifetime ends commits, and its rows are there",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/db/lifetimeRetire.int.test.ts (Postgres 16, bun 1.4.2)",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "new file: same dependency, for transactions"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "6bc51fd14fdbbaab04cba1c74f7a55adab8f1667",
+      "result": "pass",
+      "detail": "lifetimeRetire.int 2/2, poolSizing 9/9, warmOnOpen.int on Postgres 16 with bun 1.4.2, 26 pass in all, tsc clean",
+      "source": "local container run; PR checks on this commit"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test: no giga check is possible for this",
+      "why": "The lane's database has no PlanetScale edge, so nothing closes its connections. The gate still runs every request through the retiring pool, and the driver's behaviour is pinned by lifetimeRetire.int.test.ts."
+    },
+    {
+      "what": "prod after-number for lost statements, hedges and rss",
+      "why": "It needs this on prod. Compare [db.dropped] + [db.unsent] per hour with about 200, the share of hedges under 5.1 s with 52 percent, and [mem] rss with the 0.92 GB peak."
+    }
+  ],
+  "rollback": "Set PT_DB_REQUEST_LIFETIME_S=0 in the profile, or revert the PR: the pool goes back to the 1800 s lifetime. No schema change."
+}

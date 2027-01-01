@@ -1,5 +1,0 @@
-[uvbench-seq-read]
-rw=read
-bs=1m
-iodepth=32
-numjobs=1

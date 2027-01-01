@@ -1,0 +1,38 @@
+{
+  "epochs": [
+    {
+      "label": "AA1",
+      "protocol": "isolated-file-copy-local-windows-v3",
+      "samples": 20,
+      "writes": 800,
+      "deleteP95Ms": 1316.2354839999898,
+      "writeP95Ms": 10.55292199998803,
+      "oracleFailures": 0,
+      "early": 0,
+      "late": 0,
+      "completionLate": 0,
+      "fixedBarrierSchedulePass": true,
+      "cleanup": 20,
+      "maxDispatchLagMs": 10.306639999999788,
+      "admitted": true
+    },
+    {
+      "label": "AA2",
+      "protocol": "isolated-file-copy-local-windows-v3",
+      "samples": 20,
+      "writes": 800,
+      "deleteP95Ms": 1382.1227669999935,
+      "writeP95Ms": 9.163135000009788,
+      "oracleFailures": 0,
+      "early": 0,
+      "late": 0,
+      "completionLate": 0,
+      "fixedBarrierSchedulePass": true,
+      "cleanup": 20,
+      "maxDispatchLagMs": 10.658982000022661,
+      "admitted": true
+    }
+  ],
+  "p95Ratio": 1.050057367242353,
+  "admitted": true
+}

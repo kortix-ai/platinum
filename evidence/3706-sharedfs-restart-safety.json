@@ -1,0 +1,91 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sharedfs-restart-safety",
+  "pr": 3706,
+  "commit": "0918c1fa80fc828a7a50fc01d32e750ab0371d09",
+  "claim": "metad: 0 fork-dir list panics (was 1); a killed host client serves again in 62 ms; a writable mount of a missing folder starts empty (was guest_mount_failed).",
+  "metrics": [
+    {
+      "name": "metad panics listing a fork dir whose parent layer gained 2,500 names after the fork",
+      "unit": "panics",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "TestDirListLayerFrontierEmptyPage: base df56b793d panics with index out of range [-1] at mvcc.go:378 (the prod stack); this PR lists the 2 visible names at limits 1, 100, 1000, 10000"
+    },
+    {
+      "name": "guests on the host that can create a file after their volume's client is SIGKILLed and the supervisor reconciles",
+      "unit": "sessions",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "allen-metal, real pt-sharedfs client and metad: before, sharedfsStart counted the dead fuse mount as serving (no restart) and the guest's create failed with ENOTCONN; after, TestSharedfsDeadClientRestarts restarts it in 62 ms and TestRerootAfterDeadSharedfsClient reattaches the session (1 session, 1 open file moved)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/sharedfs/internal/metad/dirlist_frontier_test.go::TestDirListLayerFrontierEmptyPage",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test ./internal/metad -run TestDirListLayerFrontierEmptyPage",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "panic: runtime error: index out of range [-1] at mvcc.go:378 in txc.dirList"
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad/dirlist_frontier_test.go::TestRequestPanicFailsOnlyThatRequest",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test ./internal/metad -run TestRequestPanicFailsOnlyThatRequest",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the injected panic in a renew exits the test process"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/sharedfs_crash_linux_test.go::TestSharedfsDeadClientRestarts",
+      "kind": "integration",
+      "command": "cd hosts/host-agent && sudo SHAREDFS_TEST_BIN=/path/to/pt-sharedfs go test ./cmd/host-agent -run SharedfsDeadClient",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "sharedfsStart returns with the dead mount counted as serving: no restart, the root answers ENOTCONN"
+    },
+    {
+      "id": "hosts/host-agent/internal/nodefs/reroot_deadclient_linux_test.go::TestRerootAfterDeadSharedfsClient",
+      "kind": "integration",
+      "command": "cd hosts/host-agent && sudo NODEFS_SHAREDFS_BIN=/path/to/pt-sharedfs go test ./internal/nodefs -run DeadSharedfsClient",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.persists_stop_start_delete_subdir",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check volume.deep.persists_stop_start_delete_subdir (volume writes through stop and start on the lane)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/internal/nodefs/security_linux_test.go::TestWritableMountCreatesAMissingSubdir",
+      "kind": "integration",
+      "command": "cd hosts/host-agent && sudo go test ./internal/nodefs -run \"Subdir|Hostile\"",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "nodefs: open subdir \"Users/new-person\": no such file or directory (the guest boots without the mount: guest_mount_failed)"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "load",
+      "commit": "0918c1fa80fc828a7a50fc01d32e750ab0371d09",
+      "result": "pass",
+      "detail": "allen-metal: SIGKILL of the client under a guest, dead mount detected, client restarted in the same slot in 62 ms, fsynced file kept, guest session rerooted (1 session, 1 open file); the existing handover test (a to b to a) and the reroot-under-load test (2,635 files, 0 lost) still pass",
+      "source": "allen-metal /tmp/claude-rsafe, ha.test and nodefs.test built from this branch with pt-sharedfs from this branch"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a prod host's client killed under live sandboxes",
+      "why": "measured after deploy only on an exact ask; the rig runs the same binaries and the same reconcile path"
+    }
+  ],
+  "rollback": "Revert the PR: metad goes back to panicking on a layer page with no visible names, and a killed host client stays down until its mount is detached by hand."
+}

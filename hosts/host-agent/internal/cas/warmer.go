@@ -11,6 +11,9 @@ import (
 	"time"
 
 	"github.com/minio/minio-go/v7"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
+	pts3 "github.com/kortix-ai/platinum/hosts/host-agent/internal/s3"
 )
 
 // Warmer pre-fetches a chunked template's chunks into /var/platinum/data/cas-chunks/
@@ -123,19 +126,6 @@ func (w *Warmer) Warmed() []string {
 	return out
 }
 
-// QueueDepth returns the current queue size. Used for metrics + the
-// admin dashboard's "warming N templates" indicator.
-func (w *Warmer) QueueDepth() int {
-	w.mu.Lock()
-	defer w.mu.Unlock()
-	return len(w.queue) + (func() int {
-		if w.inProgress != "" {
-			return 1
-		}
-		return 0
-	}())
-}
-
 // Run drains the queue forever. Cancel via ctx. Single goroutine. The
 // outer loop pulls one target at a time so we never warm two templates
 // in parallel (real spawns get priority for S3 + disk bandwidth).
@@ -180,6 +170,9 @@ func (w *Warmer) Run(ctx context.Context) {
 	}
 }
 
+// warmerManifestAttemptTimeout bounds one round of a warm's manifest GET.
+var warmerManifestAttemptTimeout = 30 * time.Second
+
 // warmOne fetches manifest + every missing chunk for one template.
 // Existing chunks (os.Stat hit) are skipped. Bandwidth is bounded by
 // `warmerParallelism` to keep this off the spawn path.
@@ -187,16 +180,26 @@ func (w *Warmer) warmOne(ctx context.Context, t WarmTarget) error {
 	if w.mc == nil {
 		return errors.New("warmer has no s3 client")
 	}
-	mctx, mcancel := context.WithTimeout(ctx, 30*time.Second)
-	defer mcancel()
-	obj, err := w.mc.GetObject(mctx, w.bucket, t.ManifestS3Key, minio.GetObjectOptions{})
+	// The client sends a request at most twice (pts3.ClientAttempts): the
+	// rounds, each with a fresh deadline, are this call's own.
+	var body []byte
+	err := pts3.Retry(ctx, pts3.RetryAttempts, func(ctx context.Context) error {
+		mctx, mcancel := context.WithTimeout(ctx, warmerManifestAttemptTimeout)
+		defer mcancel()
+		obj, err := w.mc.GetObject(mctx, w.bucket, t.ManifestS3Key, minio.GetObjectOptions{})
+		if err != nil {
+			return fmt.Errorf("manifest GET: %w", err)
+		}
+		b, err := io.ReadAll(obj)
+		_ = obj.Close()
+		if err != nil {
+			return fmt.Errorf("manifest read: %w", err)
+		}
+		body = b
+		return nil
+	})
 	if err != nil {
-		return fmt.Errorf("manifest GET: %w", err)
-	}
-	body, err := io.ReadAll(obj)
-	_ = obj.Close()
-	if err != nil {
-		return fmt.Errorf("manifest read: %w", err)
+		return err
 	}
 	manifest, err := DecodeManifest(body)
 	if err != nil {
@@ -214,6 +217,7 @@ func (w *Warmer) warmOne(ctx context.Context, t WarmTarget) error {
 	var firstErr error
 	var errMu sync.Mutex
 	var fetched, hits int
+	var throttled bool
 
 	for i, sha := range manifest.Chunks {
 		if ctx.Err() != nil {
@@ -221,7 +225,10 @@ func (w *Warmer) warmOne(ctx context.Context, t WarmTarget) error {
 		}
 		// Pause inside the loop too — if a spawn burst starts we stop
 		// adding new S3 GETs but let in-flight ones finish.
-		if w.throttle() {
+		// A refused cache write would fetch the chunk and drop it, and the
+		// target would then be advertised as warmed with nothing cached.
+		if w.throttle() || (CacheAdmit != nil && !CacheAdmit()) {
+			throttled = true
 			break
 		}
 		localPath := LocalChunkPath(sha)
@@ -255,6 +262,11 @@ func (w *Warmer) warmOne(ctx context.Context, t WarmTarget) error {
 	if ctx.Err() != nil {
 		return ctx.Err()
 	}
+	if throttled {
+		// Run must not advertise a partially cached target as warmed. A later
+		// heartbeat re-enqueues it and existing chunks make that retry cheap.
+		return errors.New("prefetch paused by host pressure")
+	}
 	log.Printf("[cas-warmer] template=%s chunks=%d already_cached=%d fetched=%d", t.TemplateID, manifest.ChunkCount, hits, fetched)
 	return nil
 }
@@ -262,6 +274,7 @@ func (w *Warmer) warmOne(ctx context.Context, t WarmTarget) error {
 func (w *Warmer) fetchAndCache(ctx context.Context, chunkPrefix, sha string, expectedLen int) error {
 	gctx, gcancel := context.WithTimeout(ctx, 60*time.Second)
 	defer gcancel()
+	gctx = chunkclass.With(gctx, chunkclass.Labels{Class: chunkclass.Template, Cause: chunkclass.CauseWarm})
 	_, _, err := w.materializer.fetchChunk(gctx, w.bucket, sha, expectedLen, chunkPrefix)
 	return err
 }

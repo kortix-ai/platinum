@@ -283,6 +283,21 @@ func (m *Manager) GetVerified(ctx context.Context, sha string) ([]byte, []byte, 
 	}
 	return c.GetVerified(ctx, sha)
 }
+
+// GetVerifiedAt is Client.GetVerifiedAt on the selected client.
+func (m *Manager) GetVerifiedAt(ctx context.Context, sha, node string) ([]byte, []byte, error) {
+	if m == nil {
+		return nil, nil, ErrDisabled
+	}
+	m.mu.RLock()
+	c := m.selected()
+	m.mu.RUnlock()
+	if c == nil {
+		return nil, nil, ErrDisabled
+	}
+	return c.GetVerifiedAt(ctx, sha, node)
+}
+
 func (m *Manager) Put(ctx context.Context, sha string, blob []byte) error {
 	if m == nil {
 		return ErrDisabled
@@ -312,6 +327,80 @@ func (m *Manager) PutProducer(ctx context.Context, sha string, blob []byte) erro
 	m.noteProducerOutcome(err)
 	return err
 }
+
+// Demote is Client.Demote on the active client. It does not count toward the
+// producer-dead alert: an eviction pass is not the producer path.
+func (m *Manager) Demote(ctx context.Context, sha string, blob []byte) error {
+	if m == nil {
+		return ErrDisabled
+	}
+	m.mu.RLock()
+	c := m.selected()
+	m.mu.RUnlock()
+	if c == nil {
+		return ErrDisabled
+	}
+	return c.Demote(ctx, sha, blob)
+}
+
+// PutPinned writes a volume block the node keeps from eviction until until.
+func (m *Manager) PutPinned(ctx context.Context, sha string, blob []byte, until time.Time) (string, error) {
+	if m == nil {
+		return "", ErrDisabled
+	}
+	m.mu.RLock()
+	c := m.selected()
+	m.mu.RUnlock()
+	if c == nil {
+		return "", ErrDisabled
+	}
+	node, err := c.PutPinned(ctx, sha, blob, until)
+	m.noteProducerOutcome(err)
+	return node, err
+}
+
+// Unpin releases a PutPinned object.
+func (m *Manager) Unpin(ctx context.Context, sha string) error {
+	if m == nil {
+		return ErrDisabled
+	}
+	m.mu.RLock()
+	c := m.selected()
+	m.mu.RUnlock()
+	if c == nil {
+		return ErrDisabled
+	}
+	return c.Unpin(ctx, sha)
+}
+
+// ExtendPin extends this host's pin of a PutPinned object (Client.ExtendPin).
+func (m *Manager) ExtendPin(ctx context.Context, sha string, until time.Time) error {
+	if m == nil {
+		return ErrDisabled
+	}
+	m.mu.RLock()
+	c := m.selected()
+	m.mu.RUnlock()
+	if c == nil {
+		return ErrDisabled
+	}
+	return c.ExtendPin(ctx, sha, until)
+}
+
+// PinCapsFor is Client.PinCapsFor of the selected client.
+func (m *Manager) PinCapsFor(sha string) (holder, extend bool) {
+	if m == nil {
+		return false, false
+	}
+	m.mu.RLock()
+	c := m.selected()
+	m.mu.RUnlock()
+	if c == nil {
+		return false, false
+	}
+	return c.PinCapsFor(sha)
+}
+
 func (m *Manager) Snapshot() Metrics {
 	if m == nil {
 		return Metrics{}
@@ -355,9 +444,27 @@ func addMetrics(a, b Metrics) Metrics {
 		FillsStored:  a.FillsStored + b.FillsStored,
 		FillsDropped: a.FillsDropped + b.FillsDropped, FillErrors: a.FillErrors + b.FillErrors,
 		FillsSuppressed: a.FillsSuppressed + b.FillsSuppressed,
+		PinWaits:        a.PinWaits + b.PinWaits,
 		FillTimeouts:    a.FillTimeouts + b.FillTimeouts,
 		Corruptions:     a.Corruptions + b.Corruptions, SlowResponses: a.SlowResponses + b.SlowResponses,
+		RunnerUpHits: a.RunnerUpHits + b.RunnerUpHits, ReadRepairs: a.ReadRepairs + b.ReadRepairs,
+		FillsRedirected: a.FillsRedirected + b.FillsRedirected,
+		SecondCopies:    a.SecondCopies + b.SecondCopies, SecondCopyErrors: a.SecondCopyErrors + b.SecondCopyErrors,
 	}
+}
+
+// Cold is Client.Cold on the selected client.
+func (m *Manager) Cold(ctx context.Context, shas []string) (int, error) {
+	if m == nil {
+		return 0, ErrDisabled
+	}
+	m.mu.RLock()
+	c := m.selected()
+	m.mu.RUnlock()
+	if c == nil {
+		return 0, ErrDisabled
+	}
+	return c.Cold(ctx, shas)
 }
 func (m *Manager) Close() {
 	if m == nil {
@@ -384,4 +491,64 @@ func (m *Manager) Close() {
 	if s != nil {
 		s.Close()
 	}
+}
+
+func (m *Manager) client() *Client {
+	if m == nil {
+		return nil
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return m.selected()
+}
+
+// Order is Client.Order on the selected client; nil when there is none.
+func (m *Manager) Order(sha string) []string {
+	if c := m.client(); c != nil {
+		return c.Order(sha)
+	}
+	return nil
+}
+
+// Has is Client.Has on the selected client.
+func (m *Manager) Has(ctx context.Context, node string, shas []string) ([]string, error) {
+	if c := m.client(); c != nil {
+		return c.Has(ctx, node, shas)
+	}
+	return nil, ErrDisabled
+}
+
+// PutTo is Client.PutTo on the selected client.
+func (m *Manager) PutTo(ctx context.Context, node, sha string, blob []byte, class string) error {
+	if c := m.client(); c != nil {
+		return c.PutTo(ctx, node, sha, blob, class)
+	}
+	return ErrDisabled
+}
+
+// Ready reports whether a ring is selected now, so a write can reach a node.
+// It is false on a host never given a ring (a region without an L2), once its
+// dynamic ring has expired, and after Close: every write then fails at once
+// with ErrDisabled.
+func (m *Manager) Ready() bool {
+	if m == nil {
+		return false
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	return !m.closed && m.selected() != nil
+}
+
+// Topology identifies the selected ring (endpoints, weights, pins); it changes
+// exactly when the ring does. Empty when there is no dynamic ring.
+func (m *Manager) Topology() string {
+	if m == nil {
+		return ""
+	}
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	if m.selected() != m.dynamic {
+		return ""
+	}
+	return m.dynamicTopology
 }

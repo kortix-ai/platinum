@@ -59,13 +59,44 @@ func TestCommandsRunOffTheShutdownContextAndMainDrains(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := string(src)
-	if !strings.Contains(s, "executeHostCommand(context.WithoutCancel(ctx), c)") {
-		t.Fatal("pollLoop must run command handlers on context.WithoutCancel(ctx) - on the shutdown context a " +
-			"create in flight at SIGTERM fails with 'context canceled' (node-1, 2026-09-15 19:17:56)")
+	if !strings.Contains(s, "run(context.WithoutCancel(ctx), c)") || !strings.Contains(s, "dispatchHostCommand(ctx, c, hostCommandRunner)") {
+		t.Fatal("pollLoop must run command handlers through dispatchHostCommand on context.WithoutCancel(ctx) - on the " +
+			"shutdown context a create in flight at SIGTERM fails with 'context canceled' (node-1, 2026-09-15 19:17:56)")
 	}
 	poll := strings.Index(s, "\tpollLoop(ctx)\n")
 	drain := strings.Index(s, "\tdrainInFlightCommands(inflightDrainTimeout)")
 	if poll < 0 || drain < 0 || drain < poll {
 		t.Fatal("main must call drainInFlightCommands AFTER pollLoop returns, or in-flight stops die with the process")
+	}
+}
+
+func TestDrainDoesNotWaitForABackup(t *testing.T) {
+	c := hostCommand{ID: "cmd_drain_backup", Op: "sandbox.backup"}
+	trackCommandStart(c)
+	defer trackCommandDone(c)
+	start := time.Now()
+	left := drainInFlightCommands(5 * time.Second)
+	if d := time.Since(start); d > time.Second {
+		t.Fatalf("shutdown waited %s for a backup; the host takes no commands while it waits", d)
+	}
+	if left != 1 {
+		t.Fatalf("left = %d, want the backup reported as abandoned", left)
+	}
+}
+
+func TestDrainStillWaitsForALifecycleCommandBesideABackup(t *testing.T) {
+	b := hostCommand{ID: "cmd_drain_bk2", Op: "sandbox.backup"}
+	s := hostCommand{ID: "cmd_drain_stop2", Op: "sandbox.stop"}
+	trackCommandStart(b)
+	trackCommandStart(s)
+	defer trackCommandDone(b)
+	go func() { time.Sleep(300 * time.Millisecond); trackCommandDone(s) }()
+	start := time.Now()
+	left := drainInFlightCommands(5 * time.Second)
+	if d := time.Since(start); d < 250*time.Millisecond || d > 2*time.Second {
+		t.Fatalf("drained in %s; it must wait for the stop (~300 ms) and not for the backup", d)
+	}
+	if left != 1 {
+		t.Fatalf("left = %d, want only the backup abandoned", left)
 	}
 }

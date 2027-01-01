@@ -1,0 +1,112 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "runner-oidc-ttl-clients",
+  "pr": 4041,
+  "commit": "58074fb89b8ae533f175d6b70c8f885f4c63a953",
+  "claim": "The CLI, TS and Python SDKs and MCP gain runner, OIDC and sandbox TTL calls; 36 client tests fail without the review fixes and 0 with them, and the SDK TTL update passed 6 of 6 live runs.",
+  "rollback": "Revert this PR: the CLI, SDKs and MCP lose the runner, OIDC and TTL calls and verify/giga/checks_clients.py goes with them. It has no server code and no migration.",
+  "metrics": [
+    {
+      "name": "client unit tests failing (sdk-ts, mcp, cli, sdk-py) with the review fixes' source hunks reverted, then at head",
+      "unit": "tests",
+      "before": 36,
+      "after": 0,
+      "n": 4,
+      "where": "local",
+      "source": "ev-4041 worktree at 58074fb89: git show 58074fb89 -- packages/{cli,mcp,sdk-ts}/src packages/sdk-py/platinum | git apply -R, then the same for 69f621053 (tests kept); sdk-ts build, mcp and cli bun install (CI order), bun test in sdk-ts/mcp/cli and pytest -q tests in sdk-py, one run of each of the 4 suites: 8+6+10+12 failed; restored to HEAD: 272/298/332/294 pass, 0 fail. Logs: ~/ci-wf/wf/evidence/4041/rev-*.log"
+    },
+    {
+      "name": "giga clients.sdk_sandbox_ttl passes: base branch's Python SDK (before) vs this PR's (after), same local CP",
+      "unit": "passes",
+      "before": 0,
+      "after": 6,
+      "n": 6,
+      "where": "local",
+      "source": "GIGA_TARGETS=ev4041/targets.json python giga.py run --target local4041 --check clients.sdk_sandbox_ttl, 6 runs with packages/sdk-py/platinum at HEAD and 6 with it checked out from origin/feat/runners-compute-split-buildkite; CP = this commit's apps/api on :3794 with a throwaway Postgres (:55523, both migration lanes) and a seeded host row, no host agent. Results: ~/ci-wf/wf/evidence/4041/giga-with*, giga-without*"
+    },
+    {
+      "name": "expires_at moved by a second sandboxes.update(ttl_seconds=1800) after ttl_seconds=900",
+      "unit": "s",
+      "after": 900,
+      "n": 6,
+      "where": "local",
+      "source": "metric ttl_update_offset_s of clients.sdk_sandbox_ttl in the 6 passing runs above (900 in each): difference of the two PATCH answers' expires_at"
+    }
+  ],
+  "tests": [
+    {
+      "id": "packages/sdk-ts/test/runners.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test (272 pass, 0 fail on 58074fb89)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the source hunks of 69f621053 and 58074fb89 reversed: 8 fail, among them the idempotency key trim check, the 502 delete_failed verdict, oidcExchange org_id and the update ttl_seconds bound."
+    },
+    {
+      "id": "packages/mcp/test/runners.test.ts",
+      "kind": "unit",
+      "command": "cd packages/mcp && bun test (298 pass, 0 fail on 58074fb89)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the fixes reversed: 6 fail, including runner_create on a first-use cache (volume_id null) and sandbox_create reporting expires_at."
+    },
+    {
+      "id": "packages/cli/test/runner-compute.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun install && bun test (332 pass, 0 fail on 58074fb89, after the sdk-ts build and mcp install)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the fixes reversed: 10 fail, including pt sandbox ttl, pt runner finish with a discarded cache, --idempotency-key and pt auth oidc exchange --org-id."
+    },
+    {
+      "id": "packages/sdk-py/tests/test_runners_contract.py",
+      "kind": "unit",
+      "command": "cd packages/sdk-py && python -m pytest -q tests (294 passed, 6 skipped on 58074fb89)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the fixes reversed: 12 failed, including test_idempotency_key_is_checked_as_the_server_reads_it, test_oidc_exchange_passes_org_id and test_async_twins."
+    },
+    {
+      "id": "verify/giga/checks_clients.py::clients.sdk_sandbox_ttl",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target local4041 --check clients.sdk_sandbox_ttl (6 of 6 pass against this commit's CP, run locally)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the base branch's Python SDK, 6 of 6 runs failed: _Sandboxes.update() got an unexpected keyword argument 'ttl_seconds'."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "58074fb89b8ae533f175d6b70c8f885f4c63a953",
+      "result": "pass",
+      "detail": "Tests run 47340198691 on this commit: sdk, mcp, cli, ci-buildkite, ci-gitlab, api-unit, api-int and 8 other jobs passed (go jobs skipped); only the gate failed, on the missing feature evidence. SDK CI run 47340198877 (build, parity) passed.",
+      "source": "gh run view 47340198691 --json jobs; gh run view 47340198877 --json jobs"
+    },
+    {
+      "kind": "giga",
+      "commit": "58074fb89b8ae533f175d6b70c8f885f4c63a953",
+      "result": "pass",
+      "detail": "clients.sdk_sandbox_ttl passed 6 of 6 runs against this commit's control plane (GET / reported git:58074fb89b8a), with the check file from this PR's evidence commit.",
+      "source": "the giga metric's command; result files ~/ci-wf/wf/evidence/4041/giga-with-1..5 and giga-with"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the giga check on the bench lane or the rig",
+      "why": "The rig CP runs main, which has none of the TTL, OIDC or runner routes of the lower splits; the lane runs it on this head. The local runs had no host agent, so the sandbox stayed provisioning."
+    },
+    {
+      "what": "live runner create, finish and OIDC exchange through the clients",
+      "why": "They need a runner host pool and a trusted OIDC issuer; no rig run of them exists in ~/ci-wf. The unit tests drive them against mocks shaped from the server code."
+    },
+    {
+      "what": "pre-prod gate run",
+      "why": "Not run before merge; this PR changes no runtime code (apps/api, hosts, edge), only clients."
+    }
+  ],
+  "links": [
+    "https://github.com/kortix-ai/platinum/actions/runs/47340198691",
+    "verify/giga/checks_clients.py"
+  ]
+}

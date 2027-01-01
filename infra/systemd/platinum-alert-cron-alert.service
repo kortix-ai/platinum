@@ -7,9 +7,13 @@ Description=Platinum alert-cron failure alert
 
 [Service]
 Type=oneshot
-# alert.env is the control-plane file (PT_ONFAILURE_URL is settable there);
-# host.env only exists on a data-plane host. Both optional-loaded so a missing
-# file never fails the unit.
+# PT_ONFAILURE_URL comes from the lane profile, /etc/platinum.env, rendered
+# onto every control plane. Without it this unit had no URL on any control
+# plane and the alert went nowhere. alert.env may override it per node and
+# host.env only exists on a data-plane host. All optional-loaded so a missing
+# file never fails the unit; a later file wins, and an EMPTY line wins too, so
+# deploy-bundle.sh never seeds an empty PT_ONFAILURE_URL into alert.env.
+EnvironmentFile=-/etc/platinum.env
 EnvironmentFile=-/etc/platinum/alert.env
 EnvironmentFile=-/etc/platinum/host.env
 # POST via a helper script, not an inline ExecStart: systemd C-unescapes

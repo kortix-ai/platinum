@@ -1,0 +1,4 @@
+{
+  "registry-mirrors": ["https://mirror.placeholder.invalid"],
+  "max-concurrent-downloads": 10
+}

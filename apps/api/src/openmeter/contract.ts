@@ -22,7 +22,7 @@ export const USAGE_CONTRACT_VERSION = 1;
  * until their native accounting boundary is stable and agreed. Declaring a
  * meter is not the same as measuring one; never emit a quantity that native
  * accounting did not commit. */
-export const USAGE_METERS = ['requests', 'cpu_seconds', 'ram_gib_seconds', 'storage_gib_hours'] as const;
+const USAGE_METERS = ['requests', 'cpu_seconds', 'ram_gib_seconds', 'storage_gib_hours'] as const;
 export type UsageMeter = typeof USAGE_METERS[number];
 
 /** Only this meter has a settled producer today. */
@@ -95,7 +95,7 @@ export type UsageEventInput = Readonly<{
   environment?: string;
 }>;
 
-export type UsageCloudEvent = Readonly<{
+type UsageCloudEvent = Readonly<{
   specversion: '1.0';
   id: string;
   source: string;

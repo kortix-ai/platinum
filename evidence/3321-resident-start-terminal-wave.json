@@ -1,0 +1,98 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "resident-start-terminal-wave",
+  "pr": 3321,
+  "commit": "450b00bdbaaacf15a9f8aca8d06778addb299e07",
+  "claim": "Unmounted resident START publishes behind its durable claim: database and pre-enqueue round trips 3 to 2; all other default scenarios hold.",
+  "metrics": [
+    {
+      "name": "start_db_rt",
+      "unit": "round trips",
+      "before": 3,
+      "after": 2,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "bench",
+      "source": "Official full-default RT base fd8e494feae4524bee7678c40477b95b1daaff6f run20261113T142050-fd8e494feae4-742; candidate450b00bdbaaacf15a9f8aca8d06778addb299e07 run20261113T143821-450b00bdbaaa-18205. START/pre-enqueue3->2; every other default/pre-enqueue count unchanged."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/sandboxStartTerminal.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && . /workspace/bin/env.sh && PGHOST=/var/run/postgresql PGUSER=kortix DATABASE_URL=postgres:///c_claim_tail_proof PT_DB_PREPARE=0 bun test src/sandboxStartTerminal.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Copied the unchanged regression into base2ad5440e and ran it against real PostgreSQL: 1 pass, 4 fail. Expected fulfilled/rejected but Received undefined; command assertions Expected1/Received0. Candidate5pass including twenty same-box contenders."
+    },
+    {
+      "id": "apps/api/src/sandboxStartTerminalRetry.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && . /workspace/bin/env.sh && PGHOST=/var/run/postgresql PGUSER=kortix DATABASE_URL=postgres:///c_claim_tail_proof PT_DB_PREPARE=0 bun test src/sandboxStartTerminalRetry.int.test.ts src/sandboxStartTerminalRetrySafety.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "At3fda4b4b the deterministic one-shot55P03 regression failed Expected fulfilled/Received rejected; same frozen test passes after bounded retry3ddfa29a. Safety cases refuse changed claim token, deletion or policy; second lock refusal is bounded."
+    },
+    {
+      "id": "verify/giga/checks_resident_start.py::lifecycle.resident_terminal_start_cycles",
+      "kind": "giga",
+      "command": "bench giga-request lifecycle.resident_terminal_start_cycles 450b00bdbaaacf15a9f8aca8d06778addb299e07; bench giga-status lifecycle.resident_terminal_start_cycles 450b00bdbaaa",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api resident START claim/publication/atomic/held ownership suites and wake/phase source guards",
+      "kind": "integration",
+      "command": "Per-file Bun with DATABASE_URL=postgres:///c_claim_tail_proof PT_DB_PREPARE=0: START claim/terminal/publish/retry/refusal, atomic/held, lifecycle/relocation, wake/phase guards; bunx tsc --noEmit",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/db/ownership.lint.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && . /workspace/bin/env.sh && bunx --bun bun@1.4.2 test src/db/ownership.lint.test.ts",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Passes4tests/11assertions both in working checkout and clean detached450b00bd worktree with frozen dependency install. Official bench guard report still red; local pass is not an override."
+    },
+    {
+      "id": "exact-rt-archive-source-guards",
+      "kind": "unit",
+      "command": "git archive HEAD apps/api apps/edge packages hosts infra .github/workflows/tests.yml tests; pinned Bun1.4.2 install --frozen-lockfile; unchanged /workspace/bench/bridge/guards.sh (P3, second try, typecheck)",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Full batch172guards reproduces baseline five known failures only; typecheckOK. Official ownership/sweep additional failures do not reproduce locally. Full checkout batch has only sweepChunkedReach red: four other baseline failures arise from intentionally omitted archive paths. This is parity replay, not an all-green result and not an official override."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "450b00bdbaaacf15a9f8aca8d06778addb299e07",
+      "result": "pass",
+      "detail": "Full-default START/pre-enqueue3->2, all other counts unchanged; typecheck and twelve isolated test files pass (137 tests). IMPORTANT: official candidate reports6 guard failures vs base5: extra src/db/ownership.lint.test.ts. This identical guard passes locally on pinnedBun1.4.2, but not yet cleared officially; gate must decide. No bypass requested.",
+      "source": "bench log20261113T143821-450b00bdbaaa-18205; bench log20261113T142050-fd8e494feae4-742"
+    },
+    {
+      "kind": "giga",
+      "commit": "450b00bdbaaacf15a9f8aca8d06778addb299e07",
+      "result": "pass",
+      "detail": "Development lifecycle.resident_terminal_start_cycles PASS15.5s, run20261113T144040-ea45df. Dev runs main, proves test/public contract not deployed candidate effect.",
+      "source": "bench giga-status lifecycle.resident_terminal_start_cycles 450b00bdbaaa"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Candidate-deployed live latency and full release gate",
+      "why": "Development runs main; deterministic RT measures candidate dependency count. Cloud-ships and release lane own candidate deployment and merge; no production access."
+    },
+    {
+      "what": "All-source-guard clean baseline",
+      "why": "Official450b00bd ownership and source-identicalfeea2f75 sweep failures remain authoritative until a clean official recount. Exact archive/P3/frozen1.4.2 replay gives baseline five failures; no source guard weakened."
+    }
+  ],
+  "rollback": "Revert this PR squash commit; removes resident terminal publication and bounded55P03 retry. No schema or configuration changes.",
+  "links": [
+    "verify/giga/checks_resident_start.py",
+    "apps/api/src/sandboxStartTerminalRetrySafety.int.test.ts"
+  ]
+}

@@ -15,6 +15,13 @@ API=${API:-http://127.0.0.1:3000}
 H="Authorization: Bearer ${ADMIN_TOKEN:-dev_admin_token_change_me}"
 J="Content-Type: application/json"
 
+# "pt-base" is a DEV fixture and production has never had it, so every create
+# below used to 404 and the suite reported it as "could not create sandbox".
+. "$(dirname "$0")/lib/template.sh"
+resolve_template "$API" "$H" >/dev/null || exit 1
+TPL=$PT_RESOLVED_TEMPLATE
+echo "  (template: $TPL  cpu=$PT_TPL_CPU ram=${PT_TPL_RAM_MB}MB disk=${PT_TPL_DISK_GB}GB)"
+
 PASS=0 FAIL=0
 ok()   { echo "  ✓ $*"; PASS=$((PASS+1)); }
 nok()  { echo "  ✗ $*"; FAIL=$((FAIL+1)); }
@@ -22,7 +29,7 @@ H1()   { echo; echo "═══ $* ═══"; }
 
 H1 "1. create sandbox with env + language=bash + auto_stop=5min"
 SBX=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{
-  "template":"pt-base","ram_mb":256,"cpu":1,"disk_gb":2,
+  "template":"'"$TPL"'","ram_mb":'"$PT_TPL_RAM_MB"',"cpu":'"$PT_TPL_CPU"',"disk_gb":'"$PT_TPL_DISK_GB"',
   "env":{"PT_TEST":"e2e","TIER":"prod"},
   "language":"bash","auto_stop_minutes":5
 }' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
@@ -145,7 +152,7 @@ class H(http.server.BaseHTTPRequestHandler):
   def log_message(self,*a): pass
 http.server.HTTPServer(("0.0.0.0",7777),H).serve_forever()
 '
-  BIN_SBX=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"pt-base","ram_mb":256,"cpu":1,"disk_gb":2}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
+  BIN_SBX=$(curl -fsS -X POST $API/v1/sandboxes -H "$H" -H "$J" -d '{"template":"'"$TPL"'","ram_mb":'"$PT_TPL_RAM_MB"',"cpu":'"$PT_TPL_CPU"',"disk_gb":'"$PT_TPL_DISK_GB"'}' | python3 -c 'import json,sys;print(json.load(sys.stdin)["id"])')
   for i in 1 2 3 4 5 6 7 8 9 10; do
     ST=$(curl -fsS $API/v1/sandboxes/$BIN_SBX -H "$H" | python3 -c 'import json,sys;print(json.load(sys.stdin)["state"])')
     [ "$ST" = "running" ] && break

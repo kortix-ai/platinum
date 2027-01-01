@@ -1,9 +1,0 @@
-detach of a boot-attached volume:
-202
-{"id":"vol_01M2VV1CTPVBAD177BJK0RKZKK","attachment_id":"vatt_01M2VV1HWXGSY8ZB9GSX7JKARB","state":"detaching"}
-volume state after the wait: attached
-guest: NOT-MOUNTED
-attachment rows: attached | ch remove-device: exit status 1: [2026-09-19T03:23:53Z ERROR cloud_hypervisor] Fatal error: HttpApiClient(ServerResponse(InternalServerError, Some("[\"Error from API\",\"The device could not be removed from the VM\",\"Error from device manager\",\"Failed to find device corresponding to the given identifier\"]")))
-re-use attempt:
-409
-{"error":"volume not available","volume_id":"vol_01M2VV1CTPVBAD177BJK0RKZKK","state":"attached","code":"conflict"}

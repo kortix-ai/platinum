@@ -6,8 +6,8 @@
 // Run: `bun test src/rateLimit.test.ts`.
 import { test, expect, afterEach } from 'bun:test';
 import {
-  rateAllow, clientIpFromHeaders, rateLimitIp, preAuthGate, rateLimitCounters,
-  __resetBucketsForTest, __bucketCountForTest, __hasBucketForTest,
+  rateAllow, rateCheck, clientIp, preAuthGate, rateLimitCounters,
+  __resetBucketsForTest, __bucketCountForTest, __hasBucketForTest, rateIpKey,
 } from './rateLimit';
 import { dashboardOrigins } from './dashboardOrigins';
 
@@ -36,6 +36,22 @@ test('refill is exactly ratePerS: 20-burst drained, +1s @5/s → 5 more allowed'
   expect(allowed).toBe(5);
 });
 
+test('clock rollback preserves unspent burst capacity without minting tokens', () => {
+  const key = k();
+  expect(rateAllow(key, 10, 2, 10_000)).toBe(true);
+  expect(rateAllow(key, 10, 2, 1_000)).toBe(true);
+  expect(rateAllow(key, 10, 2, 1_000)).toBe(false);
+});
+
+test('a drained bucket refills after rollback without inflated Retry-After debt', () => {
+  const key = k();
+  expect(rateAllow(key, 10, 2, 10_000)).toBe(true);
+  expect(rateAllow(key, 10, 2, 10_000)).toBe(true);
+  expect(rateCheck(key, 10, 2, 1_000)).toEqual({ ok: false, retryAfterS: 1 });
+  expect(rateCheck(key, 10, 2, 1_100)).toEqual({ ok: true, retryAfterS: 0 });
+  expect(rateAllow(key, 10, 2, 1_100)).toBe(false);
+});
+
 test('refill never exceeds burst (idle longer than burst/rate stays capped)', () => {
   const key = k();
   for (let i = 0; i < 20; i++) rateAllow(key, 5, 20, 1000); // drain
@@ -51,46 +67,72 @@ test('keys are independent — one sandbox flooding does not throttle another', 
   expect(rateAllow(b, 5, 20, 1000)).toBe(true); // b untouched
 });
 
-test('clientIpFromHeaders prefers the un-spoofable x-pt-peer-ip', () => {
-  const h = new Headers({ 'x-pt-peer-ip': '1.2.3.4', 'x-forwarded-for': '9.9.9.9, 8.8.8.8' });
-  expect(clientIpFromHeaders(h)).toBe('1.2.3.4');
-});
-test('clientIpFromHeaders falls back to first x-forwarded-for hop, else unknown', () => {
-  expect(clientIpFromHeaders(new Headers({ 'x-forwarded-for': '9.9.9.9, 8.8.8.8' }))).toBe('9.9.9.9');
-  expect(clientIpFromHeaders(new Headers())).toBe('unknown');
-});
+// ── client IP ───────────────────────────────────────────────────────────────
+// One function for every caller. A forwarded header is read only from a hop
+// that is one of our own proxy layers; the leftmost X-Forwarded-For entry is
+// whatever the caller typed and must never decide the key.
 
-// ── Stage B: client-IP derivation for rate limiting ─────────────────────────
-// The bug this exists to prevent: preferring x-real-ip (or any single-hop
-// header) behind our proxy collapses every dashboard user on the internet into
-// ONE bucket, which is how a "rate limiter" becomes a global outage switch.
+const LOOP = '::ffff:127.0.0.1'; // our same-host reverse proxy, as Bun sees it
 
-test('rateLimitIp: real prod header triple resolves to the CLIENT, not the proxy', () => {
-  const h = new Headers({
-    'x-pt-peer-ip': '::ffff:127.0.0.1',            // our own reverse proxy
-    'x-real-ip': '76.76.21.9',                     // CDN egress (immediate hop)
-    'x-forwarded-for': '203.0.113.7, 76.76.21.9',  // real client, then the hop
-  });
-  expect(rateLimitIp(h)).toBe('203.0.113.7');
+test('clientIp: a public TCP peer wins verbatim, forwarded headers ignored', () => {
+  const h = new Headers({ 'x-pt-peer-ip': '198.51.100.4', 'x-forwarded-for': '203.0.113.7', 'x-real-ip': '203.0.113.8', 'cf-connecting-ip': '203.0.113.9' });
+  expect(clientIp(h)).toBe('198.51.100.4');
 });
 
-test('rateLimitIp: a public TCP peer wins verbatim (direct-to-Bun, unspoofable)', () => {
-  const h = new Headers({ 'x-pt-peer-ip': '198.51.100.4', 'x-forwarded-for': '203.0.113.7' });
-  expect(rateLimitIp(h)).toBe('198.51.100.4');
+test('clientIp: behind our proxy, a forged leftmost X-Forwarded-For entry is ignored', () => {
+  // The caller sent "X-Forwarded-For: 1.2.3.4"; Caddy appended the peer it saw.
+  const h = new Headers({ 'x-pt-peer-ip': LOOP, 'x-forwarded-for': '1.2.3.4, 198.51.100.20', 'x-real-ip': '198.51.100.20' });
+  expect(clientIp(h)).toBe('198.51.100.20');
+  // Rotating the forged entry does not rotate the key.
+  h.set('x-forwarded-for', '5.6.7.8, 198.51.100.20');
+  expect(clientIp(h)).toBe('198.51.100.20');
 });
 
-test('rateLimitIp: falls back to x-real-ip, then unknown', () => {
-  expect(rateLimitIp(new Headers({ 'x-real-ip': '76.76.21.9' }))).toBe('76.76.21.9');
-  expect(rateLimitIp(new Headers())).toBe('unknown');
+test('clientIp: X-Real-IP (set by our proxy) counts as the nearest hop', () => {
+  expect(clientIp(new Headers({ 'x-pt-peer-ip': LOOP, 'x-real-ip': '198.51.100.21' }))).toBe('198.51.100.21');
+  // A proxy that overwrote XFF and set X-Real-IP to the same hop.
+  expect(clientIp(new Headers({ 'x-pt-peer-ip': LOOP, 'x-forwarded-for': '198.51.100.21', 'x-real-ip': '198.51.100.21' }))).toBe('198.51.100.21');
 });
 
-test('rateLimitIp: cf-connecting-ip is ignored unless PT_TRUST_CF=1', () => {
-  const h = new Headers({ 'cf-connecting-ip': '203.0.113.9' });
+test('clientIp: the Compose network (private peer) is a proxy too', () => {
+  const h = new Headers({ 'x-pt-peer-ip': '172.18.0.5', 'x-forwarded-for': '203.0.113.30', 'x-real-ip': '203.0.113.30' });
+  expect(clientIp(h)).toBe('203.0.113.30');
+});
+
+test('clientIp: private hops are walked past, right to left', () => {
+  const h = new Headers({ 'x-pt-peer-ip': LOOP, 'x-forwarded-for': '9.9.9.9, 203.0.113.31, 10.0.0.7', 'x-real-ip': '10.0.0.7' });
+  expect(clientIp(h)).toBe('203.0.113.31');
+});
+
+test('clientIp: a LAN client with no public hop is its own address', () => {
+  expect(clientIp(new Headers({ 'x-pt-peer-ip': '172.18.0.5', 'x-forwarded-for': '192.168.1.40', 'x-real-ip': '192.168.1.40' }))).toBe('192.168.1.40');
+});
+
+test('clientIp: cf-connecting-ip is read only when the hop is a Cloudflare edge', () => {
+  // Through Cloudflare: the hop our proxy saw is a Cloudflare address.
+  const viaCf = new Headers({ 'x-pt-peer-ip': LOOP, 'x-forwarded-for': '1.2.3.4, 203.0.113.40, 172.68.10.1', 'x-real-ip': '172.68.10.1', 'cf-connecting-ip': '203.0.113.40' });
+  expect(clientIp(viaCf)).toBe('203.0.113.40');
+  const viaCf6 = new Headers({ 'x-pt-peer-ip': LOOP, 'x-real-ip': '2606:4700:10::1', 'cf-connecting-ip': '2001:db8::5' });
+  expect(clientIp(viaCf6)).toBe('2001:db8::5');
+  // Straight to the origin with a forged cf-connecting-ip: not a Cloudflare hop.
+  const direct = new Headers({ 'x-pt-peer-ip': LOOP, 'x-real-ip': '198.51.100.50', 'cf-connecting-ip': '203.0.113.99' });
+  expect(clientIp(direct)).toBe('198.51.100.50');
+});
+
+test('clientIp: PT_TRUST_CF=1 trusts cf-connecting-ip from any hop', () => {
+  const h = new Headers({ 'x-pt-peer-ip': LOOP, 'x-real-ip': '198.51.100.50', 'cf-connecting-ip': '203.0.113.9' });
   delete process.env.PT_TRUST_CF;
-  expect(rateLimitIp(h)).toBe('unknown');
+  expect(clientIp(h)).toBe('198.51.100.50');
   process.env.PT_TRUST_CF = '1';
-  try { expect(rateLimitIp(h)).toBe('203.0.113.9'); }
+  try { expect(clientIp(h)).toBe('203.0.113.9'); }
   finally { delete process.env.PT_TRUST_CF; }
+});
+
+test('clientIp: junk hops are skipped, ports unwrapped, nothing left is unknown', () => {
+  expect(clientIp(new Headers({ 'x-pt-peer-ip': LOOP, 'x-forwarded-for': '203.0.113.60:4431, not-an-ip' }))).toBe('203.0.113.60');
+  expect(clientIp(new Headers({ 'x-pt-peer-ip': LOOP, 'x-forwarded-for': '[2001:db8::9]:443' }))).toBe('2001:db8::9');
+  expect(clientIp(new Headers({ 'x-pt-peer-ip': LOOP }))).toBe(LOOP);
+  expect(clientIp(new Headers())).toBe('unknown');
 });
 
 // ── Stage C: the pre-auth gate ─────────────────────────────────────────────
@@ -260,4 +302,85 @@ test('bucket map is bounded and evicts by recency, not insertion order', () => {
   expect(__bucketCountForTest()).toBeGreaterThan(0);
   // Check residency BEFORE touching it again — rateAllow would recreate it.
   expect(__hasBucketForTest(HOT)).toBe(true);
+});
+
+// ── per-IP limiter keys: rateIpKey ─────────────────────────────────────────
+// api.platinum.dev has AAAA records and Cloudflare hands the client's /128 in
+// cf-connecting-ip. A client holds a whole /64, so keyed on the /128 every
+// per-IP limiter gave it a fresh, full bucket per rotated address.
+
+test('rateIpKey: IPv6 to its /64, IPv4-mapped to the IPv4, IPv4 and junk untouched', () => {
+  expect(rateIpKey('203.0.113.5')).toBe('203.0.113.5');
+  expect(rateIpKey('::ffff:203.0.113.5')).toBe('203.0.113.5');
+  expect(rateIpKey('::FFFF:cb00:7105')).toBe('203.0.113.5');
+  expect(rateIpKey('2001:db8:1:2::1')).toBe('2001:db8:1:2::/64');
+  expect(rateIpKey('2001:0DB8:0001:0002:ffff:ffff:ffff:ffff')).toBe('2001:db8:1:2::/64');
+  expect(rateIpKey('2001:db8:1:2:aaaa:bbbb:1.2.3.4')).toBe('2001:db8:1:2::/64');
+  expect(rateIpKey('2001:db8:1:3::1')).toBe('2001:db8:1:3::/64');
+  expect(rateIpKey('2001:db8::')).toBe('2001:db8:0:0::/64');
+  expect(rateIpKey('fe80::1%eth0')).toBe('fe80:0:0:0::/64');
+  expect(rateIpKey('unknown')).toBe('unknown');
+  expect(rateIpKey('')).toBe('');
+});
+
+test('preAuthGate: rotating addresses inside one IPv6 /64 spends one bucket', () => {
+  process.env.PT_PREAUTH_MODE = 'enforce';
+  process.env.PT_PREAUTH_LOGIN_BURST = '3';
+  process.env.PT_PREAUTH_LOGIN_RATE_PER_S = '1';
+  let allowed = 0;
+  for (let i = 1; i <= 10; i++) {
+    if (!gate(req('/api/auth/sign-in/email', { method: 'POST', ip: `2001:db8:77:1::${i.toString(16)}` }))) allowed++;
+  }
+  expect(allowed).toBe(3);
+  // The next /64 is someone else.
+  expect(gate(req('/api/auth/sign-in/email', { method: 'POST', ip: '2001:db8:77:2::1' }))).toBeNull();
+});
+
+test('every per-IP limiter keys on rateIpKey, never the raw clientIp', async () => {
+  const read = (f: string) => Bun.file(new URL(f, import.meta.url)).text();
+  const sites: Array<[string, RegExp]> = [
+    ['./api/contact.ts', /rateAllow\(`contact:\$\{rateIpKey\(ip\)\}`/],
+    ['./api/cardLinksAdmin.ts', /card-link-\$\{kind\}:ip:\$\{rateIpKey\(clientIp\(/],
+    ['./api/billing.ts', /const ip = rateIpKey\(clientIp\(c\.req\.raw\.headers\)\)[^\n]*\n[^\n]*promo:ip:\$\{ip\}/],
+    ['./api/auth.ts', /const ip = rateIpKey\(clientIp\(c\.req\.raw\.headers\)\)[^\n]*\n[^\n]*promo-preview:ip:\$\{ip\}/],
+    ['./api/auth.ts', /const ip = rateIpKey\(clientIp\(c\.req\.raw\.headers\)\)[^\n]*\n[^\n]*invite-preview:ip:\$\{ip\}/],
+    ['./auth/index.ts', /oauthRegisterAdmit\(rateIpKey\(clientIp\(/],
+    ['./api/sandboxes.ts', /const ip = rateIpKey\(clientIp\(c\.req\.raw\.headers\)\);\n\s*const r = spawnAdmit\(/],
+    ['./verifyEmailGate.ts', /:ip:\$\{rateIpKey\(clientIp\(headers\)\)\}/],
+  ];
+  for (const [file, re] of sites) expect([file, re.test(await read(file))]).toEqual([file, true]);
+});
+
+// ── eviction under a full map ──────────────────────────────────────────────
+// rateCheck mutated buckets in place, so Map order was INSERTION order and the
+// eviction sample was always the oldest entries: the long-lived limiters of
+// active callers. With 16 of them at the head, a flood of one-shot keys evicted
+// every one (handing each a fresh, full bucket) while the flood's keys lived.
+
+test('active buckets survive a flood of one-shot keys, drained state and all', () => {
+  process.env.PT_RATE_MAX_BUCKETS = '200';
+  const HOT = Array.from({ length: 40 }, (_, i) => `hot:${i}`);
+  let now = 1_000;
+  // Each active caller is drained to zero: a reset would show as a fresh burst.
+  for (const h of HOT) for (let i = 0; i < 5; i++) rateAllow(h, 0.001, 5, now);
+  for (let i = 0; i < 20_000; i++) {
+    now += 1;
+    rateAllow(`oneshot:${i}`, 0.001, 5, now);
+    if (i % 100 === 0) for (const h of HOT) rateAllow(h, 0.001, 5, now);
+  }
+  expect(__bucketCountForTest()).toBeLessThanOrEqual(200);
+  for (const h of HOT) expect([h, __hasBucketForTest(h)]).toEqual([h, true]);
+  // Still drained: none of them was evicted and recreated along the way.
+  expect(HOT.filter((h) => rateAllow(h, 0.001, 5, now)).length).toBe(0);
+});
+
+test('a bucket that has refilled to full is evicted before an older drained one', () => {
+  process.env.PT_RATE_MAX_BUCKETS = '3';
+  rateAllow('drained', 0.001, 1, 1_000);         // 0 tokens left, refills over 1000 s
+  rateAllow('refilled', 10, 1, 1_000);           // full again 0.1 s later
+  rateAllow('third', 0.001, 1, 1_000);
+  rateAllow('newcomer', 1, 1, 2_000);            // map full: one must go
+  expect(__hasBucketForTest('refilled')).toBe(false);
+  expect(__hasBucketForTest('drained')).toBe(true);
+  expect(rateAllow('drained', 0.001, 1, 2_000)).toBe(false);
 });

@@ -1,0 +1,451 @@
+{
+  "schema_version": 1,
+  "classification": "OBSERVED_COMPONENT_LOGICAL_QUERY_WORK_IMPROVEMENT",
+  "product_change": {
+    "path": "apps/api/src/hostCommandClaim.ts",
+    "sha256": "d70cbd31f8e3be3be220e9ed6397a82a75227c75c52f706cc51fe8fb89cff9ab",
+    "change": "Host-scope the picked row-locking scan through existing index; no new index/schema/update field/return shape/lease/archive/fence/priority/limit change"
+  },
+  "metric": {
+    "name": "full_claim_root_shared_buffer_accesses",
+    "unit": "logical PostgreSQL root Shared Hit Blocks+Shared Read Blocks per claim, not unique blocks/disk IO",
+    "primary_case": "q32-h0-u0-l10000",
+    "observed_rows": [
+      {
+        "case": "q32-h0-u0-l10000",
+        "reference": [
+          393,
+          393,
+          393,
+          393,
+          393,
+          393
+        ],
+        "candidate": [
+          222,
+          222,
+          222,
+          222,
+          222,
+          222
+        ],
+        "gate_percent": 80,
+        "worst_candidate_over_best_reference": 0.5648854961832062
+      },
+      {
+        "case": "q32-h0-u0-l0",
+        "reference": [
+          147,
+          147,
+          147,
+          147,
+          147,
+          147
+        ],
+        "candidate": [
+          147,
+          147,
+          147,
+          147,
+          147,
+          147
+        ],
+        "gate_percent": 105,
+        "worst_candidate_over_best_reference": 1.0
+      },
+      {
+        "case": "q32-h1024-u0-l0",
+        "reference": [
+          19380,
+          19380,
+          19380,
+          19380,
+          19380,
+          19380
+        ],
+        "candidate": [
+          19380,
+          19380,
+          19380,
+          19380,
+          19380,
+          19380
+        ],
+        "gate_percent": 105,
+        "worst_candidate_over_best_reference": 1.0
+      },
+      {
+        "case": "q256-h0-u0-l0",
+        "reference": [
+          918,
+          918,
+          918,
+          918,
+          918,
+          918
+        ],
+        "candidate": [
+          918,
+          918,
+          918,
+          918,
+          918,
+          918
+        ],
+        "gate_percent": 105,
+        "worst_candidate_over_best_reference": 1.0
+      },
+      {
+        "case": "q1024-h0-u0-l0",
+        "reference": [
+          3299,
+          3299,
+          3299,
+          3299,
+          3299,
+          3299
+        ],
+        "candidate": [
+          3299,
+          3299,
+          3299,
+          3299,
+          3299,
+          3299
+        ],
+        "gate_percent": 105,
+        "worst_candidate_over_best_reference": 1.0
+      },
+      {
+        "case": "q32-h0-u100000-l0",
+        "reference": [
+          403,
+          403,
+          403,
+          403,
+          403,
+          403
+        ],
+        "candidate": [
+          325,
+          325,
+          325,
+          325,
+          325,
+          325
+        ],
+        "gate_percent": 105,
+        "worst_candidate_over_best_reference": 0.8064516129032258
+      }
+    ],
+    "primary_reduction_percent": 43.51145038167938,
+    "samples": 72,
+    "conditions": 6,
+    "samples_per_arm_per_condition": 6,
+    "source_order": [
+      "A",
+      "B",
+      "B",
+      "A",
+      "A",
+      "B",
+      "B",
+      "A",
+      "A",
+      "B",
+      "B",
+      "A"
+    ],
+    "primary_gate_percent": 80,
+    "control_gate_percent": 105,
+    "all_gates_passed": true
+  },
+  "correctness": {
+    "acquisition_assertions_reported": 1110,
+    "independent_saved_plan_resource_replay": {
+      "observed_at": "2026-10-24T19:46:47.014178+00:00",
+      "complete_plan_samples": 72,
+      "resource_snapshots": 144,
+      "minimum_pgdata_free_bytes": 381792256,
+      "maximum_wal_bytes": 83886080,
+      "rows": [
+        {
+          "case": "q32-h0-u0-l10000",
+          "reference": [
+            393,
+            393,
+            393,
+            393,
+            393,
+            393
+          ],
+          "candidate": [
+            222,
+            222,
+            222,
+            222,
+            222,
+            222
+          ],
+          "gate_percent": 80,
+          "worst_candidate_over_best_reference": 0.5648854961832062
+        },
+        {
+          "case": "q32-h0-u0-l0",
+          "reference": [
+            147,
+            147,
+            147,
+            147,
+            147,
+            147
+          ],
+          "candidate": [
+            147,
+            147,
+            147,
+            147,
+            147,
+            147
+          ],
+          "gate_percent": 105,
+          "worst_candidate_over_best_reference": 1.0
+        },
+        {
+          "case": "q32-h1024-u0-l0",
+          "reference": [
+            19380,
+            19380,
+            19380,
+            19380,
+            19380,
+            19380
+          ],
+          "candidate": [
+            19380,
+            19380,
+            19380,
+            19380,
+            19380,
+            19380
+          ],
+          "gate_percent": 105,
+          "worst_candidate_over_best_reference": 1.0
+        },
+        {
+          "case": "q256-h0-u0-l0",
+          "reference": [
+            918,
+            918,
+            918,
+            918,
+            918,
+            918
+          ],
+          "candidate": [
+            918,
+            918,
+            918,
+            918,
+            918,
+            918
+          ],
+          "gate_percent": 105,
+          "worst_candidate_over_best_reference": 1.0
+        },
+        {
+          "case": "q1024-h0-u0-l0",
+          "reference": [
+            3299,
+            3299,
+            3299,
+            3299,
+            3299,
+            3299
+          ],
+          "candidate": [
+            3299,
+            3299,
+            3299,
+            3299,
+            3299,
+            3299
+          ],
+          "gate_percent": 105,
+          "worst_candidate_over_best_reference": 1.0
+        },
+        {
+          "case": "q32-h0-u100000-l0",
+          "reference": [
+            403,
+            403,
+            403,
+            403,
+            403,
+            403
+          ],
+          "candidate": [
+            325,
+            325,
+            325,
+            325,
+            325,
+            325
+          ],
+          "gate_percent": 105,
+          "worst_candidate_over_best_reference": 0.8064516129032258
+        }
+      ],
+      "fresh_native_source_arms": [
+        {
+          "arm": "baseline",
+          "assertions": 66,
+          "calls": 11,
+          "deliveries": 19,
+          "unique_commands": 18,
+          "cleanup_zero": true
+        },
+        {
+          "arm": "candidate",
+          "assertions": 66,
+          "calls": 11,
+          "deliveries": 19,
+          "unique_commands": 18,
+          "cleanup_zero": true
+        }
+      ],
+      "parent_final_native_suites": [
+        {
+          "suite": "src/hostCommandClaim.int.test.ts",
+          "counts": {
+            "pass": 4,
+            "fail": 0,
+            "skip": 0
+          },
+          "production_claim_sha256": "d70cbd31f8e3be3be220e9ed6397a82a75227c75c52f706cc51fe8fb89cff9ab"
+        },
+        {
+          "suite": "src/commandLongPoll.int.test.ts",
+          "counts": {
+            "pass": 15,
+            "fail": 0,
+            "skip": 0
+          },
+          "production_claim_sha256": "d70cbd31f8e3be3be220e9ed6397a82a75227c75c52f706cc51fe8fb89cff9ab"
+        }
+      ],
+      "timing_score": null,
+      "statistical_win": false,
+      "original_trial_reclassified": false
+    },
+    "both_fresh_source_arm_native_assertions_each": 66,
+    "both_fresh_source_arm_locked_archive_probes": "PASS",
+    "parent_final_native_suites": [
+      {
+        "test": "src/hostCommandClaim.int.test.ts",
+        "counts": {
+          "pass": 4,
+          "fail": 0,
+          "skip": 0
+        }
+      },
+      {
+        "test": "src/commandLongPoll.int.test.ts",
+        "counts": {
+          "pass": 15,
+          "fail": 0,
+          "skip": 0
+        }
+      }
+    ],
+    "new_permanent_regression": "Real competing row locks and overlapping polls preserve archive cap4, unique delivery, released-row progress and backup/delete/post-delete fences",
+    "negative_control": "Removed archive cap consumer mutant fails held6>CAP4; preserved in original archive, not a product bug"
+  },
+  "explicit_environment": {
+    "bun": "1.4.2",
+    "postgres": "16.15",
+    "architecture": "nativeLinuxarm64",
+    "postgres_cpu": 2,
+    "postgres_memory_bytes": 1073741824,
+    "pgdata_tmpfs_bytes": 536870912,
+    "max_wal_size_mb": 128,
+    "min_wal_size_mb": 32,
+    "checkpoint_timeout_seconds": 60,
+    "checkpoint_completion_target": 0.1,
+    "fixed_checkpoints_per_sample": 3,
+    "free_space_guard_bytes": 67108864,
+    "observed_minimum_free_bytes": 381792256,
+    "observed_maximum_wal_bytes": 83886080,
+    "resource_snapshots": 144,
+    "schema_drizzle_hash_timestamp_matches": 146,
+    "canonical_operational_migrations": 38,
+    "credit_ledger_idempotency_index_unique_valid_ready": true
+  },
+  "source_scope": {
+    "observed_at": "2026-10-24T19:50:41.986440+00:00",
+    "measured_snapshot_commit": "7f61c744810e60fdfc313d4c1c919c4c0f1cd5bd",
+    "latest_origin_main": "74e95b6d7e7a557f9b95620bd49bfd610b897f12",
+    "observed_intervening_paths": [
+      "apps/api/src/api/templates.ts",
+      "apps/api/src/buildHostCordon.int.test.ts"
+    ],
+    "upstream_pr": "https://github.com/kortix-ai/platinum/pull/1936",
+    "integration_policy": "Preserve unrelated upstream build-placement fix; rebase unpublished feature before native CI. Measured owner/query,db/client,schema,factories and migration lanes unchanged by these intervening paths. No whole-application performance equivalence claim.",
+    "baseline_owner_sha256": "4c41a4eed83d6346159a5754634b26b440cfae5c8f473bbd58fb86d366a30a87",
+    "candidate_owner_sha256": "d70cbd31f8e3be3be220e9ed6397a82a75227c75c52f706cc51fe8fb89cff9ab"
+  },
+  "original_trial": {
+    "status": "PERMANENT_NOTPASS",
+    "reason": "SQLSTATE53100 with512MiBPGDATA/default1GiBWALtarget",
+    "samples_completed": 66,
+    "samples_planned": 72,
+    "candidate_withdrawn_at_original_outcome": true,
+    "rescored": false,
+    "old_data_reused": false,
+    "current_candidate_basis": "Only separately approved fresh WAL-bounded cohort, not repair or relabelling of original data"
+  },
+  "archive": {
+    "path": "research_notes/autoeng-loop/improvement-evidence/2026-10-24-host-command-wal-safe-evidence.tar.xz",
+    "compressed_bytes": 2808164,
+    "compressed_sha256": "2161a73209e22cbb8db2e603ab2a55ea7131c39c5bb77c0407830e087af86a8f",
+    "regular_files": 390,
+    "raw_member_bytes": 22700908
+  },
+  "cleanup": {
+    "final_parent_fixture_counts": {
+      "hosts": 0,
+      "commands": 0,
+      "sandboxes": 0,
+      "organizations": 0,
+      "templates": 0
+    },
+    "owned_runtime_removed": true,
+    "source_scaffolds_pending_verified_reclamation": false,
+    "source_scaffolds_reclaimed": true,
+    "reclamation_receipt": "research_notes/autoeng-loop/improvement-evidence/2026-10-24-host-command-cleanup.json"
+  },
+  "credit_limits": {
+    "global_optimization_score": null,
+    "timing_score": null,
+    "statistical_win": false,
+    "production_p95_win": false,
+    "writer_latency_credit": false,
+    "full_549_bank": false,
+    "live_guest_or_fleet_credit": false,
+    "panel_or_password_change": false
+  },
+  "qa_recording": {
+    "observed_at": "2026-10-24T19:29:42.034078+00:00",
+    "presence": {
+      "PT_QA_API_KEY": false,
+      "PT_QA_VERCEL_BYPASS": false,
+      "QA_USER": false,
+      "QA_PASS": false
+    },
+    "slack_cli_available": false,
+    "flowcheck_verdict": "BLOCKED_PREREQUISITES",
+    "qa_resources_created": 0,
+    "private_profiles_read": false,
+    "personal_fallback_used": false
+  }
+}

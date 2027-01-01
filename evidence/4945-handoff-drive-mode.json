@@ -1,0 +1,77 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "handoff-drive-mode",
+ "pr": 4945,
+ "commit": "485de5e59f022933d098137721a546c82d3b25a5",
+ "claim": "A handoff started with mode drive lets its person go to an address and open, switch and close tabs; today's handoff link refuses 3 of 3 such commands.",
+ "metrics": [
+  {
+   "name": "tab commands refused: on a handoff's control link (before), on a drive link's scope (after)",
+   "unit": "count",
+   "before": 3,
+   "after": 0,
+   "n_before": 3,
+   "n_after": 5,
+   "where": "dev",
+   "window": "2026-12-24T04:34Z-05:20Z",
+   "source": "before: the 3 commands sent over the link of POST /v1/browsers/:id/handoff on a synthetic Dev browser, each answered -32601; after: 2 navigations, 1 new tab and 2 closes from the changed page over a Dev drive link (POST /live-url mode drive) during an active handoff, every one took effect"
+  },
+  {
+   "name": "switched-to tab is Chromium's front tab while the person drives, on a real handoff link",
+   "unit": "count",
+   "before": 0,
+   "after": 1,
+   "n_before": 1,
+   "n_after": 1,
+   "where": "dev",
+   "window": "2026-12-24T04:34Z-05:20Z",
+   "source": "apps/web served locally from main (before) and from this commit (after) on the same Dev browser's handoff link: switch tab in the page, type, then Runtime.evaluate document.visibilityState over the agent's CDP URL; before, the field held the typed text and the picture still showed it empty"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/web/test/live-own-tabs.test.tsx",
+   "kind": "unit",
+   "command": "cd apps/web && bun test test/live-own-tabs.test.tsx",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "1 pass, 2 fail: after an address the focus stays on lv-address, not lv-canvas; after a tab switch no Page.bringToFront was ever sent"
+  },
+  {
+   "id": "apps/api/src/api/browserLive.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@localhost:5432/platinum_test bun test src/api/browserLive.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the handoff mode test fails: POST /handoff with mode drive answers 400, expected 200"
+  },
+  {
+   "id": "verify/giga/checks_browsers_live.py::browsers.handoff_drive",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --target dev --check browsers.handoff_drive --cost light,heavy",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "run 20261224T045014-3dacd2 against Dev without this API: handoff mode drive -> 400. The pass is run 20261224T045019-9b2287, with the handoff's link swapped for a Dev drive link of the same scope"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "485de5e59f022933d098137721a546c82d3b25a5",
+   "result": "pass",
+   "detail": "The changed page on a synthetic Dev browser with an active handoff: address and Enter, new tab, address in it, switch, 2 closes, then typing in the tab left; the page read as driving after all 7 steps and the handoff stayed active",
+   "source": "apps/web of this commit served locally against https://api-dev.platinum.dev over a Dev drive link; a loopback relay set own_handoff in one answer, since Dev's API has no mode yet; video in PR 4945"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "a handoff minting its own drive link on Dev",
+   "why": "Dev runs main, which has no mode field; the integration test covers the mint, the token and its end, and the giga check runs against the lane and Dev once this is deployed"
+  },
+  {
+   "what": "pre-prod gate on the PR head",
+   "why": "no lane access from this session; the gate runs verify/giga on staging's head before any promotion"
+  }
+ ],
+ "rollback": "Revert the PR. No migration and no flag; a caller that sends mode gets 400 again, and drive handoff links already minted work until their handoff ends."
+}

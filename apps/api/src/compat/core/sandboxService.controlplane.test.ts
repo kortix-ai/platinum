@@ -1,5 +1,5 @@
 // The vendor-neutral service half of the control-plane wiring: forkSandbox,
-// archiveSandbox, getMetrics, and the create body's volume/GPU passthrough.
+// archiveSandbox, getMetrics, and the create body's GPU passthrough.
 //
 // Drives the REAL sandboxService with only its two I/O edges stubbed —
 // ./dispatch (the in-process hop into the native sandboxes route) and the DB
@@ -11,13 +11,15 @@
 import { describe, it, expect, mock, beforeEach } from 'bun:test';
 
 // resolveFullId's org-scoped lookup. Each entry is one call's answer; `null`
-// means "no row" (a foreign or deleted sandbox), which must 404.
-let resolveIds: Array<string | null> = [];
+// means "no row" (a foreign or deleted sandbox), which must 404. An object is
+// the whole row, for the confined lookup that also reads parent_id.
+type Resolved = string | null | { id: string; parentId: string | null; deletedAt: null };
+let resolveIds: Resolved[] = [];
 mock.module('../../db/client', () => ({
   db: {
     select: () => ({ from: () => ({ where: () => ({ limit: async () => {
       const id = resolveIds.length ? resolveIds.shift() : 'sbx_ABC123';
-      return id === null ? [] : [{ id }];
+      return id === null ? [] : [typeof id === 'string' ? { id } : id];
     } }) }) }),
   },
 }));
@@ -85,18 +87,34 @@ describe('forkSandbox', () => {
     expect(out.state).toBe('starting');    // native `resuming` → neutral starting
   });
 
-  it('passes an explicit volume policy through to the native fork', async () => {
-    resolveIds = ['sbx_ABC123', 'sbx_NEW'];
+  // A `sandbox:<id>` key's fork is a child of its scope root (native
+  // confinedCopyParent), so it gets the real row back like anyone else. This
+  // case used to assert a receipt fallback: native left the copy unparented,
+  // the key 403'd on it, and the 403 was swallowed so the id was not lost.
+  it('answers a sandbox-scoped key with the NEW sandbox, which is its child', async () => {
+    const scopedAuth = { ...auth, scopes: ['sandbox:sbx_ABC123'] };
+    resolveIds = [
+      { id: 'sbx_ABC123', parentId: null, deletedAt: null },
+      { id: 'sbx_NEW', parentId: 'sbx_ABC123', deletedAt: null },
+    ];
     responses = [{ status: 201, body: FORK_RECEIPT }, { status: 200, body: row() }];
-    await svc.forkSandbox(auth, 'abc123', 'omit');
-    expect(calls[0]).toEqual({ method: 'POST', path: '/sbx_ABC123/fork', body: { volume_policy: 'omit' }, query: undefined });
+    const out = await svc.forkSandbox(scopedAuth, 'abc123');
+    expect(out.fullId).toBe('sbx_NEW');
+    expect(out.state).toBe('running');     // the fetched row, not the receipt
+    expect(calls.map((c) => `${c.method} ${c.path}`)).toEqual(['POST /sbx_ABC123/fork', 'GET /sbx_NEW']);
   });
 
-  it('returns an honest Daytona compatibility error for an unextended attached-volume fork', async () => {
-    resolveIds = ['sbx_ABC123'];
-    responses = [{ status: 400, body: { error: 'source sandbox has attached volumes; set volume_policy explicitly', code: 'volume_policy_required' } }];
-    await expect(svc.forkSandbox(auth, 'abc123')).rejects.toMatchObject({
-      status: 501, code: 'attached_volumes_unsupported',
+  // With nothing left to explain it, a scope refusal on the read-back is a real
+  // fault and is reported as one — the same rule as every other non-404.
+  it('does NOT turn an out-of-scope read-back into a receipt', async () => {
+    const scopedAuth = { ...auth, scopes: ['sandbox:sbx_ABC123'] };
+    resolveIds = [
+      { id: 'sbx_ABC123', parentId: null, deletedAt: null },
+      { id: 'sbx_NEW', parentId: null, deletedAt: null },
+    ];
+    responses = [{ status: 201, body: FORK_RECEIPT }];
+    await expect(svc.forkSandbox(scopedAuth, 'abc123')).rejects.toMatchObject({
+      status: 403, code: 'sandbox_out_of_scope',
     });
   });
 
@@ -166,28 +184,24 @@ describe('getMetrics', () => {
 });
 
 describe('createSandbox passthrough', () => {
-  it('forwards legacy volume ids, explicit attachments, and egress into native create', async () => {
+  it('forwards egress into native create', async () => {
     resolveIds = ['sbx_NEW'];
     responses = [{ status: 201, body: { id: 'sbx_NEW' } }, { status: 200, body: row() }];
     await svc.createSandbox(auth, {
       template: 'pt-base',
       network: { allow_out: ['api.example.com'], deny_out: ['0.0.0.0/0'] },
       allowInternetAccess: false,
-      volumeIds: ['vol_1', 'vol_2'],
-      volumeAttachments: [{ volumeId: 'vol_shared', mountPath: '/mnt/project', subpath: 'alice', mode: 'ro' }],
     });
     expect(calls[0].method).toBe('POST');
     expect(calls[0].path).toBe('/');
     expect(calls[0].body).toMatchObject({
       template: 'pt-base',
-      volume_ids: ['vol_1', 'vol_2'],
-      volumes: [{ volume_id: 'vol_shared', mount_path: '/mnt/project', subpath: 'alice', mode: 'ro' }],
       allow_internet_access: false,
       network: { allow_out: ['api.example.com'], deny_out: ['0.0.0.0/0'] },
     });
   });
 
-  it('omits volume_ids entirely when none were requested', async () => {
+  it('sends no volume or network fields when none were requested', async () => {
     resolveIds = ['sbx_NEW'];
     responses = [{ status: 201, body: { id: 'sbx_NEW' } }, { status: 200, body: row() }];
     await svc.createSandbox(auth, { template: 'pt-base' });

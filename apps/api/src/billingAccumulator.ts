@@ -21,7 +21,7 @@
  */
 
 /** Whatever the sampler and the flushes produce; only these fields are read. */
-export type MeteredRow = {
+type MeteredRow = {
   sizeClass: string;
   quantity: number;
   micros: number;
@@ -159,8 +159,8 @@ export function lit(v: string): string {
 }
 
 /** Per-(org, period) totals for one batch, for the period upserts. */
-export type PeriodDelta = { orgId: string; periodMs: number; micros: number; settles: number };
-export type PeriodUserDelta = PeriodDelta & { userId: string };
+type PeriodDelta = { orgId: string; periodMs: number; micros: number; settles: number };
+type PeriodUserDelta = PeriodDelta & { userId: string };
 
 /**
  * Aggregate winners into the org and per-user period increments.

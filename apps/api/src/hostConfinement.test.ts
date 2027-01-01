@@ -102,6 +102,7 @@ describe('confinement — the surfaces that made a host key a super-admin', () =
     ['GET',  '/internal/admin/audit.json'],
     ['GET',  '/metrics'],
     ['POST', '/internal/gc/cas-sweep'],                // adjacent to an allowed gc route
+    ['GET',  '/internal/gc/cas-sweep/report'],
     ['GET',  '/v1/audit'],
     ['POST', '/v1/auth/api-keys'],
     ['GET',  '/v1/billing/usage'],

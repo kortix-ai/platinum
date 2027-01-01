@@ -1,8 +1,0 @@
-# fsync=1: every block is followed by an fsync. THIS is the device's true durability
-# latency, and the only raw number with any relationship to the D1 rung.
-[uvbench-seq-write-fsync]
-rw=write
-bs=1m
-iodepth=1
-numjobs=1
-fsync=1

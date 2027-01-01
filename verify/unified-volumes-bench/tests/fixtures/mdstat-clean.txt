@@ -1,6 +1,0 @@
-Personalities : [raid1] [linear] [multipath] [raid0] [raid6] [raid5] [raid4] [raid10]
-md0 : active raid1 nvme1n1p3[1] nvme0n1p3[0]
-      1874716672 blocks super 1.2 [2/2] [UU]
-      bitmap: 2/14 pages [8KB], 65536KB chunk
-
-unused devices: <none>

@@ -13,8 +13,6 @@ package main
 //   POST /v1/vsock-rpc-stream/<sbx>    single request, streamed bytes back
 //                                       (read_file: ack frame + raw bytes + EOF)
 //   GET  /v1/vsock-rpc-pty/<sbx>       Upgrade: aec-pty → bidi PTY pipe
-//   GET  /v1/share/<sbx>/<op>          per-sandbox virtio-fs share (skips vsock)
-//                                       list / stat / get / put / mkdir / delete
 //
 // The function lives in its own file so main.go doesn't have to host ~400
 // lines of HTTP routing + auth + hijack logic.
@@ -33,12 +31,10 @@ import (
 	"net"
 	"net/http"
 	"os"
-	"path/filepath"
-	"strconv"
 	"strings"
+	"sync/atomic"
+	"syscall"
 	"time"
-
-	"golang.org/x/sys/unix"
 )
 
 // execVsockDeadline backstops the framed-JSON RPC connection (exec and friends).
@@ -220,6 +216,16 @@ func startVsockRPCProxy(addr string) {
 			body = append(frame, tail...)
 		}
 
+		// The reply cap this call asked for (an org allowed exec output past
+		// 16 MiB, vsockrpc_largereply.go).
+		maxReply, namedCap := requestedReplyCap(r.Header)
+
+		gate := guestGateFor(sandboxID)
+		gate.enter()
+		defer gate.leave()
+		// A guest restored seconds ago with exec priority: its scope outranks the
+		// host's background work while this RPC runs (exec_priority.go).
+		defer holdExecPriority(sandboxID)()
 		conn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
 		if err != nil {
 			http.Error(w, fmt.Sprintf("vsock dial: %v", err), http.StatusBadGateway)
@@ -261,25 +267,12 @@ func startVsockRPCProxy(addr string) {
 			http.Error(w, fmt.Sprintf("vsock write: %v", err), http.StatusBadGateway)
 			return
 		}
-		hdr := make([]byte, 4)
-		if _, err := io.ReadFull(conn, hdr); err != nil {
-			http.Error(w, fmt.Sprintf("vsock read header: %v", err), http.StatusBadGateway)
-			return
+		if err := relayFramedReply(w, conn, sandboxID, maxReply, namedCap, largeStreams); err != nil {
+			// A large frame cut after its 200: abort the connection, so the
+			// control plane reads a short body, never a reply that looks whole.
+			log.Printf("[vsock-rpc] %s: %v", sandboxID, err)
+			panic(http.ErrAbortHandler)
 		}
-		n := binary.BigEndian.Uint32(hdr)
-		if n > 16*1024*1024 {
-			http.Error(w, fmt.Sprintf("oversized framed reply %d", n), http.StatusBadGateway)
-			return
-		}
-		reply := make([]byte, 4+int(n))
-		copy(reply, hdr)
-		if _, err := io.ReadFull(conn, reply[4:]); err != nil {
-			http.Error(w, fmt.Sprintf("vsock read body: %v", err), http.StatusBadGateway)
-			return
-		}
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("X-Pt-Sandbox", sandboxID)
-		_, _ = w.Write(reply)
 	})
 
 	// Stream path — for read_file. The agent's reply is one framed-JSON ack
@@ -306,6 +299,9 @@ func startVsockRPCProxy(addr string) {
 			return
 		}
 
+		gate := guestGateFor(sandboxID)
+		gate.enter()
+		defer gate.leave()
 		conn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
 		if err != nil {
 			http.Error(w, fmt.Sprintf("vsock dial: %v", err), http.StatusBadGateway)
@@ -319,6 +315,16 @@ func startVsockRPCProxy(addr string) {
 		conn.SetDeadline(time.Now().Add(300 * time.Second)) // big files
 		if _, err := conn.Write(body); err != nil {
 			http.Error(w, fmt.Sprintf("vsock write: %v", err), http.StatusBadGateway)
+			return
+		}
+		// The control plane asked for a gzip-encoded payload (vsockrpc_gzip.go).
+		if wantsPayloadGzip(r.Header) {
+			if err := relayReadFileGzip(w, conn, sandboxID, maxReadFileBytes); err != nil {
+				// Cut, never ended cleanly: the control plane and the client must
+				// read a short body, not a complete-looking gzip member.
+				log.Printf("[vsock-rpc-stream] %s: %v", sandboxID, err)
+				panic(http.ErrAbortHandler)
+			}
 			return
 		}
 		w.Header().Set("Content-Type", "application/octet-stream")
@@ -368,6 +374,9 @@ func startVsockRPCProxy(addr string) {
 		}
 		defer clientConn.Close()
 
+		gate := guestGateFor(sandboxID)
+		gate.enter()
+		defer gate.leave()
 		vsockConn, err := dialGuestForSandbox(sandboxID, guestPort, 5*time.Second)
 		if err != nil {
 			_, _ = brw.Writer.WriteString("HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n")
@@ -403,56 +412,12 @@ func startVsockRPCProxy(addr string) {
 		// brw.Reader come from the CLIENT, not the vsock. So nothing extra
 		// to drain here. Move on to bidi copy.
 
-		// Bidi pipe. One direction in a goroutine, the other inline. When
-		// Bidi pump with HALF-close semantics: when one side stops sending,
-		// half-close that direction so the other end can flush trailing
-		// output (e.g. shell prompt + last few PTY bytes after the user
-		// closes their terminal tab). Full close on either side dropped
-		// in-flight output. Both sides are *net.UnixConn / *net.TCPConn
-		// (or hijacked TLS conn) and CloseWrite is supported by both.
-		halfCloseWrite := func(c net.Conn) {
-			if cw, ok := c.(interface{ CloseWrite() error }); ok {
-				_ = cw.CloseWrite()
-			} else {
-				_ = c.Close()
-			}
-		}
-		done := make(chan struct{}, 2)
-		go func() {
-			_, _ = io.Copy(vsockConn, brw.Reader)
-			halfCloseWrite(vsockConn)
-			done <- struct{}{}
-		}()
-		go func() {
-			_, _ = io.Copy(clientConn, vsockConn)
-			halfCloseWrite(clientConn)
-			done <- struct{}{}
-		}()
-		// Wait for BOTH directions to terminate before returning. Otherwise
-		// the deferred vsockConn.Close()/clientConn.Close() at the
-		// HandlerFunc tail kicks the survivor mid-stream.
-		<-done
-		<-done
+		relayPTY(clientConn, brw.Reader, vsockConn)
 	})
 
-	// /v1/share/<sbx>/<op>?path=...
-	//
-	// Direct file ops on the per-sandbox virtio-fs share — bypasses vsock
-	// entirely. The same dir is mounted in the guest at /mnt/pt-share, so
-	// a PUT here is instantly visible to a process inside the VM and a write
-	// from inside the VM is instantly visible to a GET here.
-	//
-	// ops:
-	//   GET    list?path=<rel>             → JSON {entries:[{name,size,is_dir,mode,mtime_ms}]}
-	//   GET    stat?path=<rel>             → JSON {size,is_dir,mode,mtime_ms}
-	//   GET    get?path=<rel>              → raw bytes
-	//   POST   put?path=<rel>              → body = raw bytes
-	//   POST   mkdir?path=<rel>            → {}
-	//   DELETE delete?path=<rel>           → {}
-	//
-	// path is always relative to the share root. Empty/"" = share root.
-	// We reject any path that, after Clean, escapes the share root (`..`).
-	mux.HandleFunc("/v1/share/", shareHandler(expectedHeader))
+	// Volume gateway (vol_gateway.go): file access to volumes with no
+	// sandbox, same bearer, plus a per-request signed grant.
+	mux.HandleFunc("/v1/vol-gw/", volGatewayHTTP(expectedHeader))
 
 	srv := &http.Server{
 		Addr:              addr,
@@ -472,6 +437,60 @@ func startVsockRPCProxy(addr string) {
 	if err := srv.ListenAndServeTLS(certFile, keyFile); err != nil && err != http.ErrServerClosed {
 		log.Fatalf("[vsock-rpc] ListenAndServeTLS: %v", err)
 	}
+}
+
+// ptyRelayDrain is how long the direction still open may run once the other
+// has finished. The invm-agent ends its side of a PTY the moment either
+// direction does, so trailing output (the last prompt after the user closes the
+// tab) arrives in milliseconds. A guest that ignores the EOF and never closes,
+// or a client that never closes after the guest did, used to hold the handler,
+// two descriptors and two goroutines until the VM stopped, one set per terminal
+// opened. Atomic (nanoseconds) only so a test can change it while an earlier
+// relay goroutine is still winding down; production never writes it.
+var ptyRelayDrainNs atomic.Int64
+
+func init() { ptyRelayDrainNs.Store(int64(10 * time.Second)) }
+
+func ptyRelayDrain() time.Duration { return time.Duration(ptyRelayDrainNs.Load()) }
+
+// relayPTY pumps raw bytes between the hijacked client and the guest's PTY with
+// HALF-close semantics: when one side stops sending, that direction is
+// half-closed so the other end can flush trailing output (e.g. shell prompt +
+// last few PTY bytes after the user closes their terminal tab). Full close on
+// either side dropped in-flight output. Both sides are *net.UnixConn /
+// *net.TCPConn (or hijacked TLS conn) and CloseWrite is supported by both.
+//
+// It returns once both directions have ended, and the survivor gets
+// ptyRelayDrain to do so: then both conns are past their deadline, its copy
+// fails, and the caller closes both.
+func relayPTY(clientConn net.Conn, fromClient io.Reader, vsockConn net.Conn) {
+	halfCloseWrite := func(c net.Conn) {
+		if cw, ok := c.(interface{ CloseWrite() error }); ok {
+			_ = cw.CloseWrite()
+		} else {
+			_ = c.Close()
+		}
+	}
+	done := make(chan struct{}, 2)
+	go func() {
+		_, _ = io.Copy(vsockConn, fromClient)
+		halfCloseWrite(vsockConn)
+		done <- struct{}{}
+	}()
+	go func() {
+		_, _ = io.Copy(clientConn, vsockConn)
+		halfCloseWrite(clientConn)
+		done <- struct{}{}
+	}()
+	// Wait for BOTH directions to terminate before returning. Otherwise the
+	// deferred vsockConn.Close()/clientConn.Close() at the HandlerFunc tail
+	// kicks the survivor mid-stream. The survivor's reads and writes, on both
+	// conns, are bounded from the moment the first one ends.
+	<-done
+	drain := time.Now().Add(ptyRelayDrain())
+	_ = vsockConn.SetDeadline(drain)
+	_ = clientConn.SetDeadline(drain)
+	<-done
 }
 
 type writeFileUploadHeader struct {
@@ -529,9 +548,31 @@ func relayWriteFileUploadFrame(conn net.Conn, frame []byte, request writeFileUpl
 	if err := writeAll(conn, frame); err != nil {
 		return nil, fmt.Errorf("write guest header: %w", err)
 	}
-	if copied, err := io.CopyN(conn, body, request.Size); err != nil {
-		return nil, fmt.Errorf("copy write_file payload (%d/%d): %w", copied, request.Size, err)
+	copied, copyErr := io.CopyN(conn, body, request.Size)
+	if copyErr == nil {
+		return readWriteFileUploadReply(conn)
 	}
+	// A guest can reject the destination and close before our payload write.
+	// Its queued refusal is more useful than EPIPE, but cannot turn an unsent
+	// payload into success. Body-read failures still return immediately.
+	var writeErr *net.OpError
+	if errors.As(copyErr, &writeErr) && writeErr.Op == "write" &&
+		(errors.Is(copyErr, syscall.EPIPE) || errors.Is(copyErr, syscall.ECONNRESET)) {
+		reply, err := readWriteFileUploadReply(conn)
+		ack := struct {
+			OK    bool   `json:"ok"`
+			Error string `json:"error"`
+		}{OK: true} // Missing/null ok must not rescue a failed upload.
+		if err == nil && json.Unmarshal(reply[4:], &ack) == nil && !ack.OK && ack.Error != "" {
+			return reply, nil
+		}
+	}
+	return nil, fmt.Errorf("copy write_file payload (%d/%d): %w", copied, request.Size, copyErr)
+}
+
+// Uses the connection's existing deadline and the same bounded frame on both
+// the successful upload and early-refusal paths.
+func readWriteFileUploadReply(conn net.Conn) ([]byte, error) {
 	var replyPrefix [4]byte
 	if _, err := io.ReadFull(conn, replyPrefix[:]); err != nil {
 		return nil, fmt.Errorf("read guest acknowledgement length: %w", err)
@@ -562,221 +603,4 @@ func writeAll(writer io.Writer, data []byte) error {
 		}
 	}
 	return nil
-}
-
-// shareBeforeOpHook, when set by a test, runs after the share root is opened and
-// before the requested op touches the path: the window in which a hostile guest
-// can rewrite the share. Always nil in production.
-var shareBeforeOpHook func(shareRoot string)
-
-// shareHandler serves the per-sandbox virtio-fs share file ops
-// (/v1/share/<sbx>/<op>?path=). Extracted verbatim from startVsockRPCProxy so the
-// path-containment + per-op logic can be exercised directly via httptest without
-// standing up the full TLS vsock-rpc proxy. Behaviour is unchanged.
-func shareHandler(expectedHeader []byte) http.HandlerFunc {
-	return func(w http.ResponseWriter, r *http.Request) {
-		// Parse /v1/share/<sbx>/<op>
-		tail := strings.TrimPrefix(r.URL.Path, "/v1/share/")
-		parts := strings.SplitN(tail, "/", 2)
-		if len(parts) != 2 || parts[0] == "" || parts[1] == "" {
-			http.Error(w, "bad path: expect /v1/share/<sbx>/<op>", http.StatusBadRequest)
-			return
-		}
-		sandboxID, op := parts[0], parts[1]
-		if !strings.HasPrefix(sandboxID, "sbx_") || strings.ContainsAny(sandboxID, "/.") {
-			http.Error(w, "bad sandbox id", http.StatusBadRequest)
-			return
-		}
-		// Method whitelist by op
-		methodOK := map[string]string{
-			"list": "GET", "stat": "GET", "get": "GET",
-			"put": "POST", "mkdir": "POST", "delete": "DELETE",
-		}
-		want, known := methodOK[op]
-		if !known {
-			http.Error(w, "unknown op", http.StatusNotFound)
-			return
-		}
-		if r.Method != want {
-			w.Header().Set("Allow", want)
-			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
-			return
-		}
-		// Auth: same bearer as the other host-agent routes.
-		got := []byte(r.Header.Get("Authorization"))
-		if subtle.ConstantTimeCompare(got, expectedHeader) != 1 {
-			http.Error(w, "bad token", http.StatusUnauthorized)
-			return
-		}
-		// put uploads a raw body straight to disk (io.Copy(f, r.Body) below)
-		// with no size cap. It used to be bounded only by the vsock-rpc
-		// server's blanket ReadTimeout; now that that field is gone (see
-		// startVsockRPCProxy), give this handler its own absolute read
-		// deadline so a slow-body drip can't hold the connection open
-		// forever. Harmless on the other ops, which read no body. Ignoring
-		// the error is deliberate: it is only ever non-nil when the
-		// ResponseWriter doesn't support deadlines at all, in which case
-		// there is nothing more restrictive to fall back to here.
-		rc := http.NewResponseController(w)
-		_ = rc.SetReadDeadline(time.Now().Add(execVsockDeadline))
-		// Resolve share root for this sandbox. We don't require the VM to be
-		// running — share/ is on disk under the jailDir even when stopped, so
-		// out-of-band uploads to a paused sandbox just work.
-		shareRoot := filepath.Join(dataRoot, "vms", sandboxID, "share")
-		if _, err := os.Stat(shareRoot); err != nil {
-			if os.IsNotExist(err) {
-				// Lazily create — host-agent might not have spawned the VM
-				// (cold-bind to share before first start is a valid pattern).
-				if err := os.MkdirAll(shareRoot, 0o775); err != nil {
-					http.Error(w, "share root mkdir: "+err.Error(), http.StatusInternalServerError)
-					return
-				}
-			} else {
-				http.Error(w, "share root stat: "+err.Error(), http.StatusInternalServerError)
-				return
-			}
-		}
-		// Resolve and constrain the user-supplied path under shareRoot.
-		// Clean("/"+rel) collapses every `..` lexically, so the only remaining
-		// way out is a symlink. The guest can plant or swap symlinks in its own
-		// share at any moment, so there is deliberately NO check-then-open here:
-		// every op below resolves the path against an fd of the share root with
-		// the kernel enforcing containment at open time (share_fs.go). In-share
-		// symlinks still resolve; one that leaves the share is refused with 400.
-		rel := r.URL.Query().Get("path")
-		clean := filepath.Clean("/" + rel) // forces leading slash + no ..
-		comps := shareComponents(clean)
-		rootFd, err := openShareRoot(shareRoot)
-		if err != nil {
-			http.Error(w, "share root open: "+err.Error(), http.StatusInternalServerError)
-			return
-		}
-		defer unix.Close(rootFd)
-		if shareBeforeOpHook != nil {
-			shareBeforeOpHook(shareRoot)
-		}
-		fsErr := func(err error) {
-			if errors.Is(err, errShareEscape) {
-				http.Error(w, errShareEscape.Error(), http.StatusBadRequest)
-				return
-			}
-			http.Error(w, err.Error(), httpStatusForFsErr(err))
-		}
-
-		switch op {
-		case "list":
-			entries, err := listBeneath(rootFd, comps)
-			if err != nil {
-				fsErr(err)
-				return
-			}
-			type ent struct {
-				Name    string `json:"name"`
-				Size    int64  `json:"size"`
-				IsDir   bool   `json:"is_dir"`
-				Mode    string `json:"mode"`
-				MtimeMs int64  `json:"mtime_ms"`
-			}
-			out := make([]ent, 0, len(entries))
-			for _, e := range entries {
-				out = append(out, ent{
-					Name: e.Name, Size: e.Size, IsDir: e.IsDir(),
-					Mode: e.Mode.String(), MtimeMs: e.Mtime.UnixMilli(),
-				})
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"entries": out, "path": clean})
-
-		case "stat":
-			fi, err := statBeneath(rootFd, comps)
-			if err != nil {
-				fsErr(err)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{
-				"size": fi.Size, "is_dir": fi.IsDir(),
-				"mode": fi.Mode.String(), "mtime_ms": fi.Mtime.UnixMilli(),
-			})
-
-		case "get":
-			fd, err := openBeneath(rootFd, comps, unix.O_RDONLY|unix.O_NONBLOCK, 0)
-			if err != nil {
-				fsErr(err)
-				return
-			}
-			f := os.NewFile(uintptr(fd), clean)
-			defer f.Close()
-			fi, _ := f.Stat()
-			if fi != nil && fi.IsDir() {
-				http.Error(w, "is a directory", http.StatusBadRequest)
-				return
-			}
-			if fi != nil && !fi.Mode().IsRegular() {
-				http.Error(w, "not a regular file", http.StatusBadRequest)
-				return
-			}
-			w.Header().Set("Content-Type", "application/octet-stream")
-			if fi != nil {
-				w.Header().Set("Content-Length", strconv.FormatInt(fi.Size(), 10))
-			}
-			_, _ = io.Copy(w, f)
-
-		case "put":
-			// Ensure parent exists.
-			if len(comps) > 0 {
-				if err := mkdirAllBeneath(rootFd, comps[:len(comps)-1], 0o775); err != nil {
-					fsErr(err)
-					return
-				}
-			}
-			fd, err := openBeneath(rootFd, comps, unix.O_CREAT|unix.O_WRONLY|unix.O_TRUNC, 0o664)
-			if err != nil {
-				fsErr(err)
-				return
-			}
-			f := os.NewFile(uintptr(fd), clean)
-			defer f.Close()
-			n, err := io.Copy(f, r.Body)
-			if err != nil {
-				http.Error(w, err.Error(), http.StatusInternalServerError)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_ = json.NewEncoder(w).Encode(map[string]any{"path": clean, "bytes": n})
-
-		case "mkdir":
-			if err := mkdirAllBeneath(rootFd, comps, 0o775); err != nil {
-				fsErr(err)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{}`))
-
-		case "delete":
-			// Allow files or empty dirs. Recursive deletes require ?recursive=1
-			// so a one-character typo doesn't nuke a whole agent run.
-			recursive := r.URL.Query().Get("recursive") == "1"
-			var derr error
-			switch {
-			case len(comps) == 0 && recursive:
-				// The share root itself: its path is host-built (no guest
-				// component to swap), and os.RemoveAll descends by fd with
-				// O_NOFOLLOW.
-				derr = os.RemoveAll(shareRoot)
-			case len(comps) == 0:
-				derr = os.Remove(shareRoot)
-			case recursive:
-				derr = removeAllBeneath(rootFd, comps)
-			default:
-				derr = removeBeneath(rootFd, comps)
-			}
-			if derr != nil {
-				fsErr(derr)
-				return
-			}
-			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{}`))
-		}
-	}
 }

@@ -1,0 +1,104 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "settlement-retention-week",
+ "pr": 2830,
+ "commit": "3217c82572d703ac255c98751168c543f8004e78",
+ "claim": "Shipped settlement outbox rows and their claims are kept 7 days instead of 35, so the pair holds ~2 GB instead of ~9 GB of prod history at 300k rows a day.",
+ "metrics": [
+  {
+   "name": "prod: billing_settlement_outbox size",
+   "unit": "MB",
+   "before": 2723,
+   "n": 4650768,
+   "where": "prod",
+   "window": "2026-11-05T14:29Z",
+   "source": "read-only on pt-cp: pg_total_relation_size / n_live_tup from pg_class + pg_stat_user_tables (heap 1326 MB, indexes 1397 MB)"
+  },
+  {
+   "name": "prod: billing_settlement_claims size",
+   "unit": "MB",
+   "before": 1650,
+   "n": 4823898,
+   "where": "prod",
+   "window": "2026-11-05T14:29Z",
+   "source": "read-only on pt-cp: pg_total_relation_size / n_live_tup (heap 739 MB, indexes 910 MB)"
+  },
+  {
+   "name": "prod: outbox rows recorded in the last hour",
+   "unit": "rows",
+   "before": 12501,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-05T13:40Z/2026-11-05T14:40Z",
+   "source": "read-only: SELECT count(*) FROM billing_settlement_outbox WHERE created_at > now() - interval '1 hour'"
+  },
+  {
+   "name": "prod: rows removed per hourly retention pass",
+   "unit": "rows",
+   "before": 1998,
+   "n": 10,
+   "where": "prod",
+   "window": "2026-11-05T07:03Z/2026-11-05T14:31Z",
+   "source": "journalctl on pt-cp: '[billing] settlement retention: pruned 1307..1998 shipped row(s)' per hour, max 1998"
+  },
+  {
+   "name": "local: rows a pass may remove per hour",
+   "unit": "rows",
+   "before": 20000,
+   "after": 120000,
+   "n": 1,
+   "where": "local",
+   "source": "PRUNE_MAX_BATCHES 20 x PRUNE_BATCH 1000 per pass; passes hourly before, every 10 minutes after (billingSettlementShip.ts)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "src/billingSettlementRetention.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test ./src/billingSettlementRetention.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with main's billingSettlementShip.ts: 0 pass, 4 fail (horizon 35, no pause, no budget, maybePruneSettlements missing)"
+  },
+  {
+   "id": "src/billingSettlementShip.int.test.ts: retention prunes shipped rows past a week and their claims, never a pending row or its claim",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=<local pg16> bun test ./src/billingSettlementShip.int.test.ts: 6 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with main's billingSettlementShip.ts: 5 pass, 1 fail (SHIPPED_RETENTION_DAYS 35, expected 7)"
+  },
+  {
+   "id": "src/billingSettlementPruneIndex.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test ./src/billingSettlementPruneIndex.test.ts",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "passes either way: the read still walks billing_settlement_outbox_created_idx"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "3217c82572d703ac255c98751168c543f8004e78",
+   "result": "pass",
+   "detail": "unit 5/5 (retention + prune index), integration 6/6 on Postgres 16, tsc --noEmit clean",
+   "source": "cd apps/api && bun test ./src/billingSettlementRetention.test.ts ./src/billingSettlementPruneIndex.test.ts && bun test ./src/billingSettlementShip.int.test.ts && npx tsc --noEmit -p ."
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "the change touches only the retention of rows no request reads; the gate's latency steps do not exercise it"
+  },
+  {
+   "what": "dynamic test of the retention pass",
+   "why": "a giga check cannot age rows by a week on a live lane; the integration test backdates them instead"
+  },
+  {
+   "what": "prod effect",
+   "why": "needs merge and promotion; then billing_settlement_outbox min(created_at) reaches now() - 7 days within about a day and the journal shows passes of up to 20000 rows every 10 minutes"
+  }
+ ],
+ "rollback": "Revert the commit on main. No schema change; rows already pruned were shipped history that no reader uses."
+}

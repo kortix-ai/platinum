@@ -1,0 +1,13 @@
+-- bauth_invitation never had the createdAt that better-auth's organization plugin
+-- writes on every invitation, so POST /api/auth/organization/invite-member
+-- answered 500 everywhere. Expand-only: the DEFAULT keeps every insert that does
+-- not name the column working (invites.ts, older builds during the roll), and a
+-- non-volatile default adds the column without rewriting the table. Rows that
+-- predate this get the migration time (their creation time was never recorded);
+-- nothing decides anything on this column.
+--
+-- GLOBAL table on the pt_global publication: a subscriber must have the column
+-- before the home database publishes a row carrying it, or that subscription
+-- stops with "missing replicated column". infra/deploy-bundle.sh migrates
+-- subscriber regions before the home node.
+ALTER TABLE "bauth_invitation" ADD COLUMN IF NOT EXISTS "created_at" timestamp with time zone DEFAULT now() NOT NULL;

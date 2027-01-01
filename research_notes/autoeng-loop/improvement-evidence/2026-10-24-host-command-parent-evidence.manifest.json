@@ -1,0 +1,95 @@
+{
+  "schema_version": 1,
+  "scope": "Parent independent source/raw-receipt replay, final19 native owning tests and flow contract, blocked QA preflight, exact reviewed test/map source, original runtime cleanup and prospective new environment approval. No original optimization qualification or timing WIN.",
+  "compressed_bytes": 36492,
+  "compressed_sha256": "c896c9be84de12c870591dbfcebcf68614623d9f3bbfcf2321b0c2fb1e002788",
+  "regular_files": 17,
+  "raw_member_bytes": 125054,
+  "members": [
+    {
+      "path": "parent/host-command-parent-preregistration-observation.json",
+      "bytes": 831,
+      "sha256": "7f30d1cf0c13cbe8ad7eff242e39899adaafa81216f211467ae8d3defd1f2cb4"
+    },
+    {
+      "path": "parent/host-command-parent-source-verification.json",
+      "bytes": 599,
+      "sha256": "b493f09587c6cd8a49aeb6f7aad71f115726e72d6fb279e533dd7ae822530f45"
+    },
+    {
+      "path": "parent/host-command-buffer-preregistration.json",
+      "bytes": 4425,
+      "sha256": "3b61f88bcfa8b84f2eed715ab5073e7b5a3e91fb840ebf95b4c1a435ea1231cb"
+    },
+    {
+      "path": "parent/host-command-parent-native-replay.json",
+      "bytes": 472,
+      "sha256": "247426dd681dc8dd06ab5a173efff69c65efbc764ce7f10efe8e51917cf28af3"
+    },
+    {
+      "path": "parent/host-command-final-claim-suite.json",
+      "bytes": 1792,
+      "sha256": "ea8bfef8ebc1bb3a272abad7aca95ace76b2718bb4deb312a53680efcc4aab54"
+    },
+    {
+      "path": "parent/host-command-final-longpoll-suite.json",
+      "bytes": 3250,
+      "sha256": "e9ea564a3e8fa1e37fa0c2c6721f44fcc6dc4a7d966cbf02de16a03d00fabb8a"
+    },
+    {
+      "path": "parent/host-command-final-native-fixture-absence.json",
+      "bytes": 891,
+      "sha256": "40a0b490c3b24e939dd72085d24e6b7388f228d7a5f2970bf2e62f5a7e5f5e1f"
+    },
+    {
+      "path": "parent/host-command-final-flow-contract.json",
+      "bytes": 869,
+      "sha256": "a633346a13575ef7a72ead4ebed1ff8f6d7b4039d56c2a00c41a61412232b98d"
+    },
+    {
+      "path": "parent/host-command-lifecycle-feature-plan.json",
+      "bytes": 5543,
+      "sha256": "6b337238e45e24acfe5d666a024ad307793a983f521cfd955ebc65e7ecfa3c76"
+    },
+    {
+      "path": "parent/host-command-lifecycle-recorder.mjs",
+      "bytes": 1212,
+      "sha256": "0d0a360361e4f3d4e3a6e0e728ab52e385bbee9326a39569da995dd2d0c6b648"
+    },
+    {
+      "path": "parent/host-command-flowcheck-prerequisites.json",
+      "bytes": 360,
+      "sha256": "b68d02514b93cf324678d8d7d1efca74e912041ce644cd201e2ee6398633c5f2"
+    },
+    {
+      "path": "parent/host-command-original-runtime-cleanup.json",
+      "bytes": 1314,
+      "sha256": "d98afffba9f7ffdeeaaac7233629caeaaa80ffb125475a7af1a61c7464dd9502"
+    },
+    {
+      "path": "parent/host-command-wal2-parent-approval.json",
+      "bytes": 562,
+      "sha256": "5f7436fa80d476a719b242e8649f51e113b49829b497938f1186d47775eadd76"
+    },
+    {
+      "path": "final-source/hostCommandClaim.int.test.ts",
+      "bytes": 9819,
+      "sha256": "a4c1c8494262e8ef29b52abd4c9d55cba2316ec5aaa6f5f343edc1cb60c87e51"
+    },
+    {
+      "path": "final-source/commandLongPoll.int.test.ts",
+      "bytes": 13961,
+      "sha256": "da5d8dc59dbed405a8009149bad8e03aaf3d80d6ca9c5b495c107316484d1057"
+    },
+    {
+      "path": "final-source/flow-map.test.ts",
+      "bytes": 56895,
+      "sha256": "edfe2040ad19e422132c4d55e9c644b70429b3886f9193134de962f6e881e10c"
+    },
+    {
+      "path": "final-source/flow-README.md",
+      "bytes": 22259,
+      "sha256": "b560fa2f2445b41d3e51b0e24474a1b6539f9de98d20b2cddfafe7dda347a2f5"
+    }
+  ]
+}

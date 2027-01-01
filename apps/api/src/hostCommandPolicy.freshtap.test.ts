@@ -77,7 +77,7 @@ const stubDb = {
 };
 mock.module('./db/client', () => ({ db: stubDb }));
 
-const { enqueueHostCommand, OP_TAP_CLASS, isFreshTapOp, policyFor } = await import('./hostCommandPolicy');
+const { enqueueHostCommand, OP_TAP_CLASS, isFreshTapOp, policyFor, VOL_BOOT_OPS } = await import('./hostCommandPolicy');
 const { normalizeNetwork, toHostPayload, ALL_TRAFFIC } = await import('./api/network');
 
 const LOCKED = normalizeNetwork({ allowInternetAccess: false })!;
@@ -225,8 +225,11 @@ describe('no-TAP ops are left alone', () => {
   // sandbox.backup/archive read it for the mirror of that reason: both end in a
   // whole-rootfs S3 upload whose budget is sized from the object, so their
   // deadline has to be too or the reaper fires mid-upload (S3_OFFLOAD_OPS).
+  //
+  // sandbox.delete reads whether the sandbox has a read/write volume mount: its
+  // final commit runs inside the delete, which then needs more time.
   const READS_SANDBOX_ROW = new Set([
-    'sandbox.stop', 'sandbox.pause', 'sandbox.backup', 'sandbox.archive',
+    'sandbox.stop', 'sandbox.pause', 'sandbox.backup', 'sandbox.archive', 'sandbox.delete',
   ]);
   for (const op of ['sandbox.stop', 'sandbox.delete', 'sandbox.exec', 'sandbox.snapshot',
                     'sandbox.archive', 'sandbox.unarchive', 'sandbox.backup', 'sandbox.egress_policy']) {
@@ -332,7 +335,43 @@ describe('binding-derived transform rules are merged into every fresh-TAP replay
 
 // ── 2. the guarantee: a new op cannot silently forget ───────────────────────
 
+/** Include terminal enqueue helpers and the spawn route's selected enqueue.
+ * enqueueBoot chooses ordinary enqueue or enqueueSpawnAndCommit; both build
+ * their command through the same policy path and must be scanned alike. */
+function enqueuedOps(src: string): string[] {
+  const found = new Set<string>();
+  // An object literal must immediately follow the call. Imports, comments
+  // naming a helper, and computed re-enqueues must not consume a later op.
+  for (const call of src.matchAll(/\b(?:enqueueHostCommand|enqueueSpawnAndCommit|enqueueDeleteWithTombstone|enqueueBoot)\s*\(\s*\{/g)) {
+    const m = /\bop:\s*([^,\n]+)/.exec(src.slice(call.index, call.index + 900));
+    if (!m) continue;
+    for (const lit of m[1].match(/'[^']+'|"[^"]+"/g) ?? []) found.add(lit.slice(1, -1));
+  }
+  return [...found];
+}
+
 describe('OP_TAP_CLASS is exhaustive and fails closed', () => {
+  test('the scanner covers direct, terminal and selected enqueues, including unknown ops', () => {
+    for (const helper of ['enqueueHostCommand', 'enqueueSpawnAndCommit', 'enqueueDeleteWithTombstone', 'enqueueBoot']) {
+      expect(enqueuedOps(`${helper}({ op: useRestore ? 'sandbox.restore_clone' : 'sandbox.create', payload: {} }, tx)`))
+        .toEqual(['sandbox.restore_clone', 'sandbox.create']);
+      // Do not filter through the classification table: a new, unclassified
+      // operation must reach the exhaustive check and fail there.
+      expect(enqueuedOps(`${helper}({ op: 'sandbox.unclassified_probe', payload: {} }, tx)`))
+        .toEqual(['sandbox.unclassified_probe']);
+      expect(OP_TAP_CLASS['sandbox.unclassified_probe']).toBeUndefined();
+    }
+  });
+
+  test('the scanner ignores bare helper mentions and computed re-enqueues', () => {
+    expect(enqueuedOps(`
+      // enqueueHostCommand prepares the row.
+      import { enqueueSpawnAndCommit } from './hostCommandPolicy';
+      const other = { op: 'rw' };
+      enqueueBoot(existingArgs, tx);
+      enqueueHostCommand({ op: row.op as string, payload: {} }, tx);
+    `)).toEqual([]);
+  });
   test('an UNCLASSIFIED op is treated as fresh-TAP and gets the policy', async () => {
     // The fail-closed default. A superfluous `egress` field is inert on the
     // host (its payload structs ignore unknown JSON keys); a missing one is a
@@ -359,27 +398,16 @@ describe('OP_TAP_CLASS is exhaustive and fails closed', () => {
   });
 
   test('every op enqueued anywhere in the source is classified', () => {
-    // THE GUARD. Scans every enqueueHostCommand call site in apps/api/src and
+    // THE GUARD. Scans every enqueue call site in apps/api/src and
     // requires its op to be listed in OP_TAP_CLASS. Adding a new host op — a
     // fresh-TAP one above all — fails here until somebody has decided, in
     // writing, whether it needs the policy.
     const found = new Set<string>();
     for (const file of sources()) {
       const src = readFileSync(file, 'utf8');
-      // Require an object literal after the call. A bare import or mention in a
-      // comment can otherwise consume an unrelated `op:` or `mode: 'rw'` from
-      // the next few hundred bytes and manufacture a host command that does not
-      // exist. Calls through a computed object were already intentionally
-      // skipped below because their operation was classified when first queued.
-      for (const call of src.matchAll(/enqueueHostCommand\s*\(\s*\{/g)) {
-        const i = call.index ?? 0;
-        const m = /\bop:\s*([^,\n]+)/.exec(src.slice(i, i + 900));
-        if (!m) continue;
-        // Handles `op: 'x'` and the ternary form `op: cond ? 'a' : 'b'`.
-        // A computed op (`op: row.op as string`) yields no literal and is
-        // skipped — it re-enqueues an op that was classified when first queued.
-        for (const lit of m[1].match(/'[^']+'|"[^"]+"/g) ?? []) found.add(lit.slice(1, -1));
-      }
+      // Computed re-enqueues have no literal: their operation was classified
+      // when first queued. Literal ternary arms must both remain visible.
+      for (const op of enqueuedOps(src)) found.add(op);
     }
     // The scanner works (a broken one would pass this test vacuously).
     expect(found.size).toBeGreaterThan(20);
@@ -464,8 +492,12 @@ describe('clone and fork inherit the parent policy at row-insert time', () => {
   const SBX = readFileSync(join(import.meta.dir, 'api', 'sandboxes.ts'), 'utf8');
 
   test('the clone row copies the parent policy', () => {
-    expect(/metadata:\s*\{\s*clonedFrom:[^}]*inheritedNetworkMetadata\(sbx\)/.test(SBX),
+    // Clone and from-snapshot insert their row in restoreSnapshotAsNewSandbox.
+    const shared = SBX.slice(SBX.indexOf('async function restoreSnapshotAsNewSandbox('), SBX.indexOf('\nasync function forkRootVolumeSandbox('));
+    expect(/metadata:\s*\{\s*\.\.\.meta,\s*\.\.\.inheritedNetworkMetadata\(sbx\)/.test(shared),
       'the /clone insert must spread inheritedNetworkMetadata(sbx) into the child metadata').toBe(true);
+    expect(/restoreSnapshotAsNewSandbox\(c, auth, sbx, snapId, sbx\.hostId!, \{ clonedFrom: id, snapshotId: snapId \}, \{ ahead \}\)/.test(SBX),
+      'the /clone route must give the shared insert its clonedFrom metadata').toBe(true);
   });
 
   test('the fork row copies the parent policy', () => {
@@ -498,3 +530,21 @@ function walk(dir: string): string[] {
   }
   return out;
 }
+
+// ── 3. volume mounts ride every boot of an existing guest ───────────────────
+// A fresh TAP means a fresh guest, and a fresh guest has no volume device
+// unless the command hands it one. sandbox.restore was missing from
+// VOL_BOOT_OPS: the restored guest came up with empty directories at its mount
+// paths, writes landed on the rootfs, and every mount still read `mounted`.
+describe('every guest-booting op carries volume mounts', () => {
+  // Ops that boot no existing sandbox's guest, each with the reason.
+  const NO_VOLUMES: Record<string, string> = {
+    'sandbox.restore_clone': 'warm fork off a template snapshot; no call site enqueues it',
+    'sandbox.restore-from-backup': 'dead spelling; the underscore form travels',
+    'sandbox.resume': 'no host handler; /resume enqueues sandbox.start',
+    'sandbox.fork': 'no host handler; /fork enqueues sandbox.clone',
+  };
+  for (const op of FRESH_TAP_OPS.filter((o) => !(o in NO_VOLUMES))) {
+    test(op, () => expect(VOL_BOOT_OPS.has(op), `${op} boots a guest but is not in VOL_BOOT_OPS`).toBe(true));
+  }
+});

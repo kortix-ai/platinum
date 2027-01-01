@@ -1,0 +1,91 @@
+name: Browser camouflage scorecard (Development)
+
+# How well a Platinum browser passes public bot detectors, as one number (0-100), so each
+# camouflage fix shows up as a climb (verify/stealth/README.md). Informational: nothing gates
+# on it. It creates browsers on Development through the public API, visits 11 detector pages
+# with each, deletes every browser it made, and writes the score table to the job summary.
+#
+#   workflow_dispatch configs (default: headline = Playwright + managed residential + headless),
+#                     tries (default 2)
+#
+#   node infra/ci/dispatch.mjs --workflow camo-score.yml --ref main --wait
+#
+# DISPATCH-ONLY FOR NOW. The run needs a Development API key that can create browsers
+# (browsers:read + browsers:write) in an organization with the browsers flag and the managed
+# residential proxy. No existing secret fits: Development's PT_SMOKE_TOKEN is read-only
+# (sandboxes:read; rpo-drill run 41897671320 got 403 insufficient_scope on a write), and
+# PT_ADMIN_TOKEN is the control plane's super-admin bypass, far too broad for a job that drives
+# third-party sites. PT_CAMO_SCORE_TOKEN (such a key, Dev org, expires 2027-03-03) is set in the
+# Development environment, so the nightly schedule below is on.
+#
+# Residential bandwidth is billed: the headline config is about 11-22 page loads a run.
+
+on:
+  schedule:
+    - cron: '15 5 * * *'
+  workflow_dispatch:
+    inputs:
+      configs:
+        description: 'headline, all, or a comma list (pw-resi-headless,raw-direct-headful,...)'
+        type: string
+        required: false
+        default: 'headline'
+      tries:
+        description: 'Tries per check (1 or 2); a check passes when any try passes'
+        type: choice
+        options: ['2', '1']
+        required: false
+        default: '2'
+
+# Development is shared and the org's browser pool is small: one scorecard at a time.
+concurrency:
+  group: camo-score-dev
+  cancel-in-progress: false
+
+# Least privilege: the repo default token is write. Jobs that need more
+# (releases, PR comments, OIDC) declare it on the job itself.
+permissions:
+  contents: read
+
+jobs:
+  score:
+    runs-on: ${{ vars.CI_RUNNER_S || 'ubuntu-latest' }}  # 2 vCPU: it only drives remote browsers; the deploy pool stays free
+    environment: Development
+    timeout-minutes: 60
+    env:
+      PT_CAMO_SCORE_TOKEN: ${{ secrets.PT_CAMO_SCORE_TOKEN }}
+      CAMO_CONFIGS: ${{ inputs.configs || 'headline' }}
+      CAMO_TRIES: ${{ inputs.tries || '2' }}
+    steps:
+      - name: Check for the scorecard key
+        run: |
+          if [ -z "$PT_CAMO_SCORE_TOKEN" ]; then
+            echo "::error::PT_CAMO_SCORE_TOKEN is not set in the Development environment (a key with browsers:read + browsers:write); see the header of camo-score.yml."
+            exit 1
+          fi
+          case "$CAMO_CONFIGS" in
+            *[!a-z,-]*|'') echo "::error::configs must be headline, all, or a comma list of config ids"; exit 1 ;;
+          esac
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with: { bun-version: 1.3.14 }
+      # The runner itself runs on node, the tested path (verify/stealth/README.md); bun runs the tests.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with: { node-version: 22 }
+      - name: Install and unit-test the parsers
+        working-directory: verify/stealth
+        run: |
+          bun install --frozen-lockfile
+          bun test .
+      - name: Score
+        run: |
+          node verify/stealth/scorecard.ts --api https://api-dev.platinum.dev --key-env PT_CAMO_SCORE_TOKEN \
+            --configs "$CAMO_CONFIGS" --tries "$CAMO_TRIES" --out "$RUNNER_TEMP/camo-score"
+      - name: Upload page texts, parses and screenshots
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: camo-score
+          path: ${{ runner.temp }}/camo-score/
+          retention-days: 14
+          if-no-files-found: ignore

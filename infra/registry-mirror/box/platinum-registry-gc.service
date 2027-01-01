@@ -1,0 +1,23 @@
+# Garbage-collect for a dedicated mirror box (docker-compose.yml here); a
+# runner host uses infra/systemd/platinum-registry-gc.service instead.
+# Started by mirror-cap.sh (platinum-registry-cap.service) when tags have gone
+# stale or the mirror is over its cap. Reference-counted, so it keeps every
+# blob a remaining manifest uses. The registry is stopped for the run (GC is
+# not safe against concurrent writes); dockerd and BuildKit fall back to
+# registry-1.docker.io for those minutes.
+[Unit]
+Description=Platinum Docker Hub mirror garbage-collect (compose box)
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/platinum
+Environment=REGISTRY_V2=/var/platinum/data/registry-mirror/docker/registry/v2
+Environment=MIRROR_TAG_MAX_AGE_HOURS=48
+EnvironmentFile=-/etc/platinum/registry-mirror-cap.env
+ExecStartPre=/usr/bin/env REGISTRY_RESTART= /bin/bash /opt/platinum/infra/registry-mirror/sweep-dangling-layers.sh
+ExecStartPre=/usr/bin/docker compose -f infra/registry-mirror/box/docker-compose.yml stop registry
+ExecStartPre=/bin/bash /opt/platinum/infra/registry-mirror/expire-stale-tags.sh
+ExecStartPre=/bin/bash /opt/platinum/infra/registry-mirror/prune-partial-repos.sh
+ExecStart=/usr/bin/docker compose -f infra/registry-mirror/box/docker-compose.yml run --rm --no-deps registry garbage-collect --delete-untagged /etc/distribution/config.yml
+# ExecStopPost runs even when GC fails, so the mirror always comes back.
+ExecStopPost=/usr/bin/docker compose -f infra/registry-mirror/box/docker-compose.yml start registry

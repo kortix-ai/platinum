@@ -7,11 +7,20 @@
 // the entire membership policy, and it is deliberately the narrowest one that
 // makes a cross-microVM celld ensemble possible:
 //
-//     same org  ·  runtime = 'cell'  ·  state = 'running'  ·  same host
+//     same org  ·  same worker  ·  runtime = 'cell'  ·  state running or stopping  ·  same host
 //
 // Nothing else. There is no "same template", no opt-in flag, and no cross-host
 // case: a group only ever authorises traffic that stays on one bridge, because
 // that is the only traffic the bridge drop is blocking.
+//
+// SAME WORKER because a celld fleet is a bucket root, and a Worker is a folder:
+// the org root (worker NULL) or workers/<name> under it. Nodes find each other
+// in their own root's fleet/ and nowhere else, so two cells of one org serving
+// different Workers can never form an ensemble — peering them authorised
+// traffic with no purpose. Worse, it misled the host's stop: cell_stop.go hands
+// off when the cell has a peer, and a handoff with no fleet peer to take it
+// sits out celld's 15 s no-progress window on every stop instead of the 0.24 s
+// preserve.
 //
 // The wire carries SANDBOX IDS, never TAP names or IPs. The agent resolves
 // those from its own vms map, so a stale or wrong answer from here can never
@@ -30,19 +39,40 @@
 // 8 is headroom, and it also bounds the nft element count, which grows n^2:
 // 8 members = 56 ordered pairs per layer, 32 groups = 1792 elements worst case.
 export const PEER_GROUP_MAX_MEMBERS = 8;
-export const PEER_GROUP_MAX_GROUPS  = 32;
+// A host's groups are bounded by what they COST the agent, not by a count.
+// The agent drops whole groups past maxPeerElemsPerHost = 8192 elements, a
+// group of n costing 2·n·(n−1) (l2iso.go peerElemCost); the CP spends at most
+// half of that, so a stale or mis-resolved beat never reaches the agent's
+// ceiling. A flat 32 groups meant the 33rd multi-cell Worker on a host lost
+// its peering (bucket acks, ~5 → ~165 ms), and every Worker's first cell goes
+// to the roomiest cell host, so that host reached it first. With the budget:
+// 512 two-cell Workers (4 each), or 36 at the 8-member cap (112 each).
+export const PEER_GROUP_ELEMENT_BUDGET = 4096;
+// And a count, to bound the heartbeat answer that carries them.
+export const PEER_GROUP_MAX_GROUPS  = 512;
+/** What one group of n members costs the agent (l2iso.go peerElemCost). */
+export const peerElemCost = (n: number) => 2 * n * (n - 1);
 
 // How long one fleet-wide read is reused. Staleness here can only delay a
 // GRANT, never a revocation: the agent deletes a TAP's peer elements inline in
 // releaseTapBindings when the sandbox goes away, and re-reconciles every 60s.
 export const PEER_GROUP_CACHE_MS = 10_000;
 
-export interface PeerGroupWire {
-  id: string;          // org id — opaque to the agent, used only in its logs
+interface PeerGroupWire {
+  id: string;          // the fleet: org id, + /workers/<name> for a Worker's cells — opaque to the agent, used only in its logs
   sandboxes: string[];
 }
 
-export interface PeerMemberRow { id: string; orgId: string | null }
+interface PeerMemberRow { id: string; orgId: string | null; worker?: string | null }
+
+/**
+ * The fleet a cell's celld joins — its bucket root, which is what the host
+ * gives it (cellWorkerBucket in the host-agent). Worker names are [a-z0-9-] and
+ * org ids carry no '/', so two different fleets can never share a key.
+ */
+export function peerFleetKey(orgId: string, worker: string | null | undefined): string {
+  return worker ? `${orgId}/workers/${worker}` : orgId;
+}
 
 // buildPeerGroups is the whole policy, as a pure function so it can be tested
 // without a database.
@@ -53,24 +83,57 @@ export interface PeerMemberRow { id: string; orgId: string | null }
 // churns is worse than one that never forms, because celld reacts to a peer
 // disappearing by reconfiguring its ensemble.
 export function buildPeerGroups(rows: ReadonlyArray<PeerMemberRow>): PeerGroupWire[] {
-  const byOrg = new Map<string, string[]>();
+  const byFleet = new Map<string, string[]>();
   for (const r of rows) {
     if (!r?.id || !r?.orgId) continue;
-    const cur = byOrg.get(r.orgId);
+    const key = peerFleetKey(r.orgId, r.worker);
+    const cur = byFleet.get(key);
     if (cur) cur.push(r.id);
-    else byOrg.set(r.orgId, [r.id]);
+    else byFleet.set(key, [r.id]);
   }
   const out: PeerGroupWire[] = [];
-  for (const [orgId, ids] of byOrg) {
+  for (const [fleet, ids] of byFleet) {
     const members = Array.from(new Set(ids)).sort();
     // A group of one authorises nothing — the agent's DesiredPeerElems drops it
     // anyway (no self-pairs). Don't put it on the wire and don't spend one of
     // the group slots on it.
     if (members.length < 2) continue;
-    out.push({ id: orgId, sandboxes: members.slice(0, PEER_GROUP_MAX_MEMBERS) });
+    out.push({ id: fleet, sandboxes: members.slice(0, PEER_GROUP_MAX_MEMBERS) });
   }
-  out.sort((a, b) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
-  return out.slice(0, PEER_GROUP_MAX_GROUPS);
+  const byId = (a: PeerGroupWire, b: PeerGroupWire) => (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
+  out.sort(byId);
+  const total = out.reduce((n, g) => n + peerElemCost(g.sandboxes.length), 0);
+  if (out.length <= PEER_GROUP_MAX_GROUPS && total <= PEER_GROUP_ELEMENT_BUDGET) return out;
+  // Over the cap, groups are taken ROUND-ROBIN ACROSS ORGS (each org's own in
+  // id order), not the first N by id. By id alone, an org whose id sorts early
+  // could fill a host's cap with two-cell Workers and push every later org's
+  // fleet off the wire, onto bucket acks (2026-11-15 abuse audit). Still a pure
+  // function of the input, so the same groups win every beat.
+  const byOrg = new Map<string, PeerGroupWire[]>();
+  for (const g of out) {
+    const org = g.id.split('/')[0];   // peerFleetKey: an org id never contains '/'
+    const cur = byOrg.get(org);
+    if (cur) cur.push(g);
+    else byOrg.set(org, [g]);
+  }
+  const lists = [...byOrg.values()];
+  const picked: PeerGroupWire[] = [];
+  let spent = 0;
+  for (let round = 0; picked.length < PEER_GROUP_MAX_GROUPS; round++) {
+    let any = false;
+    for (const l of lists) {
+      if (round >= l.length) continue;
+      any = true;
+      const g = l[round];
+      const cost = peerElemCost(g.sandboxes.length);
+      if (spent + cost > PEER_GROUP_ELEMENT_BUDGET) continue;   // too big for what is left; a smaller one may fit
+      picked.push(g);
+      spent += cost;
+      if (picked.length === PEER_GROUP_MAX_GROUPS) break;
+    }
+    if (!any) break;
+  }
+  return picked.sort(byId);
 }
 
 // One read for the WHOLE fleet, not one per host. The heartbeat runs every 5s
@@ -88,10 +151,18 @@ async function refresh(): Promise<Map<string, PeerGroupWire[]>> {
     import('drizzle-orm'), import('./db/client'), import('./db/schema'),
   ]);
   const rows = (await db.execute(sql`
-    SELECT id, host_id, org_id
+    SELECT id, host_id, org_id, worker
       FROM ${sandboxes}
      WHERE deleted_at IS NULL
-       AND state = 'running'
+       -- 'stopping' too: a stopping cell's celld is alive and HANDING OFF to
+       -- its peers until the host reports it stopped (which drops this cache,
+       -- api/hosts.ts). With 'running' alone, the heartbeat that delivered the
+       -- stop could carry a group without it, and the agent withdrew its
+       -- peering as the handoff began: celld then sat out its 15 s
+       -- no-progress window (Dev 2026-11-15: "+0/-4 pairs" in the same second
+       -- as op=sandbox.stop, "handoff stop finished in 15.503s", the Worker's
+       -- objects unwritable 11.5 s).
+       AND state IN ('running', 'stopping')
        AND runtime = 'cell'
        AND host_id IS NOT NULL
      LIMIT 5000
@@ -99,7 +170,7 @@ async function refresh(): Promise<Map<string, PeerGroupWire[]>> {
   const perHost = new Map<string, PeerMemberRow[]>();
   for (const r of rows) {
     const h = r.host_id as string;
-    const m = { id: r.id as string, orgId: (r.org_id ?? null) as string | null };
+    const m = { id: r.id as string, orgId: (r.org_id ?? null) as string | null, worker: (r.worker ?? null) as string | null };
     const cur = perHost.get(h);
     if (cur) cur.push(m);
     else perHost.set(h, [m]);

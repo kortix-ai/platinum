@@ -9,9 +9,12 @@
 // the old loop issued one per tick.
 
 import { test, expect, describe, afterEach, mock } from 'bun:test';
+import { Hono } from 'hono';
+import { operationMetrics, operationStageSeconds, syncReliabilityMetrics } from './reliabilityMetrics';
 import {
   notifySandbox, notifyCommand, waitForSandboxEvent, waitForCommandEvent,
   eventWaiterCount, resetSandboxEventsForTests, COMMAND_BACKSTOP_MS, sandboxNotifiedSince,
+  setCrossProcessEventHook, notifyFromPeer, waitForSandboxState, commandNotifiedSince,
 } from './sandboxEvents';
 
 afterEach(() => resetSandboxEventsForTests());
@@ -74,6 +77,29 @@ describe('waitForCommand on the bus', () => {
     expect(took).toBeGreaterThanOrEqual(110);
     expect(took).toBeLessThan(120 + 100);     // released by the event, not by the 250 ms backstop
     expect(selects()).toBe(2);                 // the old loop at 25 ms would have done ~5
+  });
+
+  test('a completion that hands over its committed row: the waiter returns it, no read after the event', async () => {
+    const { waitForCommand } = await import('./api/_helpers');
+    const row = { status: 'in_progress' };
+    const { handle, selects } = fakeHandle(row);
+    setTimeout(() => notifyCommand('cmd_x', { id: 'cmd_x', status: 'done', result: { commitId: 'vc_1' } }), 60);
+    const cmd = await waitForCommand('cmd_x', 5_000, 25, handle);
+    expect(cmd?.status).toBe('done');
+    expect((cmd?.result as any)?.commitId).toBe('vc_1');
+    expect(selects()).toBe(1);                 // the read before the wait only
+  });
+
+  test('a handed-over row that is not terminal, or not this command, is not taken: the waiter reads', async () => {
+    const { waitForCommand } = await import('./api/_helpers');
+    const row = { status: 'in_progress' };
+    const { handle, selects } = fakeHandle(row);
+    setTimeout(() => notifyCommand('cmd_x', { id: 'cmd_x', status: 'pending' }), 40);
+    setTimeout(() => { row.status = 'done'; notifyCommand('cmd_x', { id: 'cmd_other', status: 'done' }); }, 100);
+    const cmd = await waitForCommand('cmd_x', 5_000, 25, handle);
+    expect(cmd?.status).toBe('done');
+    expect(cmd?.id).toBe('cmd_x');             // read, not the foreign row
+    expect(selects()).toBeGreaterThanOrEqual(2);
   });
 
   test('no event at all: the backstop still finds the completion', async () => {
@@ -153,4 +179,63 @@ describe('the event carries the committed state', () => {
     notifySandbox('sbx_s', { state: 'stopped' });
     expect(await p).toBe(true);
   });
+});
+
+describe('other processes (flags.sandbox_events_db_wake)', () => {
+  test('each committed sandbox or command event is handed to the hook, by key', () => {
+    const handed: string[] = [];
+    setCrossProcessEventHook((k) => handed.push(k));
+    notifySandbox('sbx_a', { state: 'running' });
+    notifyCommand('cmd_b');
+    expect(handed).toEqual(['sbx:sbx_a', 'cmd:cmd_b']);
+  });
+
+  test("another process's event wakes this process's waiter at once, stamps it, and is not handed on", async () => {
+    const handed: string[] = [];
+    setCrossProcessEventHook((k) => handed.push(k));
+    const since = Date.now();
+    const sbx = waitForSandboxState('sbx_peer', 5_000);
+    const cmd = waitForCommandEvent('cmd_peer', 5_000);
+    const t0 = Date.now();
+    notifyFromPeer('sbx:sbx_peer');
+    notifyFromPeer('cmd:cmd_peer');
+    const got = await sbx;
+    expect(got.woken).toBe(true);
+    expect(got.payload).toBeUndefined(); // nothing crosses: the waiter re-reads its row
+    expect(await cmd).toBe(true);
+    expect(Date.now() - t0).toBeLessThan(100);
+    expect(sandboxNotifiedSince('sbx_peer', since)).toBe(true);
+    expect(commandNotifiedSince('cmd_peer', since)).toBe(true);
+    expect(handed).toEqual([]);
+  });
+
+  test('a key of another kind, or an empty id, wakes nobody', async () => {
+    const w = waitForSandboxEvent('sbx_x', 150);
+    notifyFromPeer('host:sbx_x');
+    notifyFromPeer('sbx:');
+    notifyFromPeer('sbx_x');
+    expect(await w).toBe(false);
+  });
+
+  test('a hook that throws does not fail the write that notified', () => {
+    setCrossProcessEventHook(() => { throw new Error('down'); });
+    expect(() => notifySandbox('sbx_t', { state: 'running' })).not.toThrow();
+  });
+});
+
+
+test('scoped host-command wait records completion/failure/deadline without command identities', async () => {
+  const { waitForCommand } = await import('./api/_helpers');
+  syncReliabilityMetrics(true); operationStageSeconds.reset();
+  let status = 'done';
+  const app = new Hono(); app.use('*', operationMetrics);
+  app.post('/v1/sandboxes/:id/volumes/:mount', async (c) => {
+    const handle = { select: () => ({ from: () => ({ where: () => ({ limit: async () => [{ id: 'private-command', status }] }) }) }) } as any;
+    return c.json({ terminal: !!await waitForCommand('private-command', 20, 10, handle) });
+  });
+  try {
+    for (status of ['done', 'failed', 'pending']) expect((await app.request('/v1/sandboxes/private-box/volumes/%2Fprivate-data', { method: 'POST' })).status).toBe(200);
+    for (const outcome of ['ok', 'error', 'deadline']) expect(operationStageSeconds.count({ operation: 'volume_attach', stage: 'host_command_wait', outcome })).toBe(1);
+    expect(operationStageSeconds.render().join('\n')).not.toMatch(/private-command|private-box|private-data/);
+  } finally { syncReliabilityMetrics(false); operationStageSeconds.reset(); }
 });

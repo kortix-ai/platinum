@@ -1,0 +1,68 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "alert-deletions-index",
+ "pr": 2581,
+ "commit": "a3a04490bc5968cf22331bf9d8d7dfde459f55d6",
+ "claim": "The destroyed-backup alerts stop seq-scanning the 198k-row deletion ledger every 2 min (14.5% of prod disk reads): 5 buffers instead of 24,778 at prod's shape.",
+ "metrics": [
+  {
+   "name": "prod: restorableDestroyed predicate, read-only EXPLAIN ANALYZE",
+   "unit": "buffers",
+   "before": 30794,
+   "after": null,
+   "n": 198085,
+   "where": "prod",
+   "window": "2026-11-03T15:50Z/2026-11-03T16:00Z",
+   "source": "ssh pt-cp psql in BEGIN READ ONLY: Parallel Seq Scan on sandbox_deletions, Rows Removed by Filter 66,028 per worker, shared hit=2,252 read=28,542, 955 ms"
+  },
+  {
+   "name": "prod: share of all disk blocks read that came from sandbox_deletions",
+   "unit": "%",
+   "before": 14.5,
+   "after": null,
+   "n": 458,
+   "where": "prod",
+   "window": "2026-11-03T15:41Z/2026-11-03T15:49Z",
+   "source": "two read-only pg_statio_user_tables/pg_stat_user_tables snapshots 458 s apart ($CLAUDE_JOB_DIR/tmp/sql/snap.sql, iodelta.py): 241,973 of 1,678,799 blocks read, 24 seq scans"
+  },
+  {
+   "name": "local: predicate buffers at prod's shape, without vs with sbx_del_backup_deleted_idx",
+   "unit": "buffers",
+   "before": 24778,
+   "after": 5,
+   "n": 198219,
+   "where": "local",
+   "source": "$CLAUDE_JOB_DIR/tmp/sql/del-ab.sql on Postgres 16 (pt-pg16-int), random_page_cost 1.1: Parallel Seq Scan 20.8 ms -> Index Scan on sbx_del_backup_deleted_idx 0.076 ms; index 304 kB"
+  }
+ ],
+ "tests": [
+  {
+   "id": "scripts/alert-cron.deletions-index.test.ts: both predicates and the partial index stay paired",
+   "kind": "unit",
+   "command": "cd apps/api && ~/.bun-142/bin/bun test scripts/alert-cron.deletions-index.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the migration file removed: 'sbx_del_backup_deleted_idx holds that window, partial on had_backup' fails with ENOENT (2 pass, 1 fail)"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "a3a04490bc5968cf22331bf9d8d7dfde459f55d6",
+   "result": "pass",
+   "detail": "local: the new unit file 3/3 on bun 1.4.2; a hand-lane index migration plus an alert-cron comment, no runtime code path in apps/api/src changes",
+   "source": "cd apps/api && ~/.bun-142/bin/bun test scripts/alert-cron.deletions-index.test.ts"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate",
+   "why": "no runtime code changes (apps/api/src, hosts/, edge, guest untouched); the gate exercises sandbox lifecycle, not alert-cron predicates"
+  },
+  {
+   "what": "prod effect",
+   "why": "needs merge, the hand-lane migration at deploy and promotion; then a read-only EXPLAIN of the predicate and a pg_statio delta with no sandbox_deletions seq scans"
+  }
+ ],
+ "rollback": "Revert the commit on main. The index is expand-only and 304 kB; drop it CONCURRENTLY in a later contract migration if wanted."
+}

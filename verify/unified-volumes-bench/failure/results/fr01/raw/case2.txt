@@ -1,3 +1,0 @@
-200
-{"id":"sbx_01M2VT1R2PE36W0W5E5ACCSTMD","state":"stopping"}volume state attached
-reattached sha 

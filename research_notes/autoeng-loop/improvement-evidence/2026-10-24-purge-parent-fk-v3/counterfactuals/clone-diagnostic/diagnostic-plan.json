@@ -1,0 +1,15 @@
+{
+ "scope":"DIAGNOSTIC ONLY; no admitted performance comparison, no V3 protocol, no candidate index and no accepted latency credit.",
+ "authority":"Main explicitly approved bounded6 distinct diagnostic windows and quiet; parent only remoteCI/release metadata.",
+ "hypothesis":"Verify whether default CREATE DATABASE WAL_LOG of the large template generates bulk WAL/checkpoint/resource pressure that crosses the completed-readiness barrier. FILE_COPY forces pre/post checkpoints, but benefit or causality is not assumed.",
+ "primaryReference":"https://www.postgresql.org/docs/16/sql-createdatabase.html#CREATE-DATABASE-STRATEGY",
+ "fixedOrder":["WAL_LOG0","WAL_LOG1","WAL_LOG2","FILE_COPY0","FILE_COPY1","FILE_COPY2"],
+ "confounding":"Sequential order and evolving server state confound any latency comparison. Durations are diagnostic, never acceptance/ABBA/retry/rescoring. Direct per-phase WAL/LSN/checkpoint and cgroup deltas establish mechanisms or leave cause inconclusive.",
+ "unchangedModel":"Fresh200k identical full sandbox rows;19 purge parents;48 live/softdeleted/crossorg children;2 foreign sentinels;5 preupgrade legacyNULL audit identities; common actual descriptor/bucket audit trigger; real final captured production DELETE projection.",
+ "unchangedWindow":"Each clone plus identical fullrow read-only warmup and exact row/audit digest completes before local clock.40writes50ms offsets0..1950 (20/s first2s,40%duty,8/s window average),DELETE+500ms,observe full5000ms. Original in-delete-completion oracles remain unmoved.",
+ "unchangedResources":"Linuxarm64 qualifiedBun1.4.2 digest;producer1CPU/1GiB;PG16 2CPU/3GiB;ownedinternalDocker network. Parent factual host capacity8CPUs/8393605120bytes,cgroupv2. No fsync/planner/GUC/pool/load/rate changes or candidate build.",
+ "captureBoundaries":["before_clone","after_clone","after_warmup_before_local_clock","after_fixed_window"],
+ "telemetry":["WAL write/insert/flush LSN and byte positions","pg_stat_wal","pg_stat_bgwriter checkpoint counts/timing","pg_stat_io","template/heap/total relation bytes","producer and PostgreSQL own cgroup cpu.stat/cpu.max/cpu.pressure/memory.current/max/events/stat/io.stat/io.pressure","complete timestamped PostgreSQL server logs and unchanged pg_settings"],
+ "failurePolicy":"Preserve original100ms dispatch/4000ms completion thresholds and every failure label/raw row. All40 offered writes run without retry/drop; diagnostic failures remain invalid for admission while complete telemetry is retained. Exact data/FK/retention/audit,fullwindow,noearly and actual-overlap failures stop diagnostic cohort. No failed raw window deletion or rescoring.",
+ "cleanup":"Independently readback every clone's audit/model state, drop only owned DB with absence proof retaining audit until DB destruction; final template/DB/container/network/volume absence. No personal/Production resources, external credentials, or S3 objects."
+}

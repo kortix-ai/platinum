@@ -1,0 +1,122 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "promo-claim",
+ "pr": 2855,
+ "commit": "4aebc12b1e15291dee4b32fa7a7dd0e16c261c62",
+ "claim": "A printed $100 promo code is claimed at platinum.dev/g4j42 once per verified person (one inbox farmed $400 before, $100 now); the credit expires in 7 days; free orgs get no inference.",
+ "metrics": [
+  {
+   "name": "promo credit one Gmail inbox collects: 2 accounts x 2 orgs x 2 event codes in one claim group",
+   "unit": "USD",
+   "before": 400,
+   "after": 100,
+   "n": 8,
+   "where": "local",
+   "window": "2026-11-05T18:40Z/2026-11-05T18:45Z",
+   "source": "bun apps/api/src/_farm_measure.ts against postgres:16 with both migration lanes (script: verified bauth_user rows, redeemPromotion for each org x code, SUM(credit_ledger.amount_micros) WHERE type='promotion'); before = gh/main 3f1c750ce promotions.ts swapped in (4 grants), after = this commit (1 grant)"
+  },
+  {
+   "name": "credit left on a promo-only org 7 days after claiming $100 and spending $12.34",
+   "unit": "USD",
+   "before": 87.66,
+   "after": 0,
+   "n": 1,
+   "where": "local",
+   "source": "promotionClaim.int.test.ts 'expiry takes back exactly the unspent promo': before = gh/main, where promotion credit never expires (no expiry path exists); after = expireDuePromotions on this commit took back 87.66 and left the org's cash untouched (the $20-cash org keeps exactly $20)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "promotionClaim.int.test.ts::codes in one claim group are one offer: the roll-up code and the flyer code give one $100",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/promotionClaim.int.test.ts (postgres:16 with both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with gh/main's promotions.ts (and stubs for the new exports) 7 of 9 tests fail: the flyer code redeems after the roll-up code, a second account on the same Gmail inbox redeems, an unverified user redeems, the preview and guard checks have nothing to call"
+  },
+  {
+   "id": "promotionClaim.int.test.ts::a second account on the same inbox is the same person (Gmail dots and +tags fold)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/promotionClaim.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "gh/main: the a.b+promo@googlemail.com account is granted $100 after ab@gmail.com"
+  },
+  {
+   "id": "promotionClaim.int.test.ts::expiry takes back exactly the unspent promo, never cash, and only once",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/promotionClaim.int.test.ts",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "promotionClaim.int.test.ts::a promo org is still a free org: no cash on the ledger, so no inference",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/promotionClaim.int.test.ts",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "promotionClaim.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/promotionClaim.test.ts src/promotions.test.ts",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "promotions.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/promotions.int.test.ts",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "signup-verify-return.test.mjs",
+   "kind": "unit",
+   "command": "cd apps/web && bun test test/signup-verify-return.test.mjs",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/web/app/[code] claim page: signed out, unverified, ready, claimed, already claimed at 1280 and 390 px",
+   "kind": "visual",
+   "command": "next dev against a mock API (preview + /v1/auth/me + redeem), puppeteer-core screenshots of each step; an unknown code is 404",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "inference.ga.int.test.ts::enforcement on: a free org with $100 of promotion credit is refused 402 payment_required before any upstream call",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/api/inference.ga.int.test.ts (postgres:16)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "gh/main serves the free org's request (upstream hit, 200, promo credit debited 422 \u00b5$); the CI run of the first commit showed the rule biting the old fixture: its credit-only 'paid' org got 402 instead of 200"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "4aebc12b1e15291dee4b32fa7a7dd0e16c261c62",
+   "result": "pass",
+   "detail": "local: promotionClaim.int 9/9, promotions.int 12/12, promotionClaim + promotions unit 28/28, db ownership/lint/globalWrites 57/57, inference unit suites 103/103, web tests 237/237 (signup-verify-return updated), web + api tsc clean, migration lint clean (243 files), giga unittest 686 ok; full api-unit 509/513 files pass, the 4 that fail (filesWatch, invmAgent.session, vol/files, installAddressAndBoot.guards) are timing/macOS-tool tests outside this change",
+   "source": "local bun 1.3.14 + postgres:16 (pt-pg16-promo, both migration lanes)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test: verify/giga/checks_promo.py::billing.promo_claim_once and billing.promo_free_org_no_inference ship here but have not run against a live target",
+   "why": "no deployed control plane runs this commit yet; they run on Dev after merge and in every pre-prod gate after that"
+  },
+  {
+   "what": "pre-prod gate run on this commit",
+   "why": "the change is billing and web only (no host, guest or sandbox path); the live-dev claim journey after merge is the eval"
+  }
+ ],
+ "rollback": "Revert the squash commit. The migrations are expand-only; with credit_ttl_seconds NULL, claim_group NULL and is_public false every old campaign behaves as before. Stop claims at once: POST /internal/admin/promotions/:id/disable or flags.promotions=false.",
+ "links": [
+  "apps/api/src/promotions.ts",
+  "apps/api/src/promotionExpiry.ts",
+  "apps/api/src/inferencePaid.ts",
+  "apps/web/app/[code]/page.tsx"
+ ]
+}

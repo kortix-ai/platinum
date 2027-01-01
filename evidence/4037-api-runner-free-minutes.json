@@ -1,0 +1,89 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "api-runner-free-minutes",
+  "pr": 4037,
+  "commit": "7b27e4e05faebc6cd807f5818e4d6eaa18516428",
+  "claim": "Each org's charged API runner usage is given back as a grant, up to 3000 free 2-vCPU minutes a month: a runner VM charged 25200 µ$ is credited 25200 µ$, where it was credited 0.",
+  "rollback": "Revert this PR: the api-allowance task and runners.api_free_minutes go away and no new grants are written. Grants already written stay in credit_ledger; there is no migration to undo.",
+  "metrics": [
+    {
+      "name": "grant credited to an org for one charged 10-minute 2-vCPU/8 GiB API runner VM after one api-allowance maintenance pass",
+      "unit": "µ$",
+      "before": 0,
+      "after": 25200,
+      "n": 5,
+      "where": "local",
+      "source": "scratch bun test (not committed) against our own migrated Postgres on :55588: 5 orgs, each one runner VM (metadata runner=api) settled through finalizeInterval with debits on (charged 25200 µ$ each), then runOnce('api-allowance') when TASKS has it, then SUM(amount_micros) of the org's grant rows. Before = base fb0713500 tree (no such task): 0 on all 5. After = 7b27e4e05: 25200 on all 5."
+    },
+    {
+      "name": "two regions: grant for 50000 µ$ charged here when another region already credited 40000 µ$",
+      "unit": "µ$",
+      "before": 10000,
+      "after": 50000,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/runners/allowance.int.test.ts on 7b27e4e05 (our Postgres :55588); before = the same run with allowance.ts's owed formula put back to the pre-review min(debited - credited_all, room): the two-regions test received granted 10000, expected 50000"
+    },
+    {
+      "name": "live branch control plane: µ$ granted by the api-allowance task route over 2 seeded charged runner VMs",
+      "unit": "µ$",
+      "after": 50880,
+      "n": 1,
+      "where": "local",
+      "source": "PORT=3791 bun src/server.ts at 7b27e4e05 on our Postgres :55588, then python3 verify/giga/giga.py run --target local4037 --check runners.api_allowance: metric api_allowance_granted_micros 50880 (2 x 25440) on the first run, 0 on the replay run, failed 0 both times"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/runners/allowance.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:55588/platinum_test bun test src/runners/allowance.int.test.ts (6 pass, 50 expect calls)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the base branch's config.ts, maintenance.ts and apiRunners.ts and no allowance.ts, the file cannot import ./allowance: 0 pass, 1 fail. With only the pre-review cross-region formula put back, 5 pass and 1 fail (granted 10000, expected 50000)."
+    },
+    {
+      "id": "verify/giga/checks_runners.py::runners.api_allowance",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=targets.json (target local4037: api http://127.0.0.1:3791, admin_key_file) python3 verify/giga/giga.py run --target local4037 --check runners.api_allowance against a 7b27e4e05 control plane on :3791 (3 runs, 3 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against a control plane built from the base branch fb0713500 on the same database the check fails: runners.api_free_minutes is not a config key on this API, and the task route answers 400 unknown task."
+    },
+    {
+      "id": "CI Tests run 47350548298 on 7b27e4e05",
+      "kind": "integration",
+      "command": "gh run view 47350548298: api-int, api-unit, test-guards, edge, infra-sh, runner-cache, native-runtime all success",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "7b27e4e05faebc6cd807f5818e4d6eaa18516428",
+      "result": "pass",
+      "detail": "The PR's own Tests run on 7b27e4e05: api-int (allowance.int.test.ts 6 tests among them) and api-unit passed; the gate was red only on the missing feature evidence and the lane run.",
+      "source": "gh run view 47350548298 --json jobs (api-int job 145122498546, api-unit job 145122500529)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a real API runner VM billed under enforcement on the rig or Dev, then credited by the leader's 30-minute timer",
+      "why": "The rig CP runs main and deploying a branch CP there was out of scope for this commit; the lane runs runners.api_allowance on this head, which drives the same task route."
+    },
+    {
+      "what": "pre-prod gate run",
+      "why": "Not run before merge; the bench lane runs this PR's giga checks on its head."
+    },
+    {
+      "what": "cost of the monthly debit sum on a prod-sized credit_ledger, and credit timing with a lagging regional replica",
+      "why": "The rig has one database for every region and no prod-sized ledger; both were read in code only (credit_ledger_org_time_idx, dbGlobal under the lock)."
+    }
+  ],
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4037",
+    "apps/api/src/runners/allowance.ts",
+    "https://github.com/kortix-ai/platinum/actions/runs/47350548298"
+  ]
+}

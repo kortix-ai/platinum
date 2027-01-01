@@ -33,12 +33,14 @@
 // evidence of what it was fixing.
 
 import { sql } from 'drizzle-orm';
+import { usageMicros } from './usageSource';
+import { PT_REGION, PT_HOME_REGION } from './cpRegion';
 
-export type Executor = { execute: (q: any) => Promise<any> };
+type Executor = { execute: (q: any) => Promise<any> };
 
 // ── 1. wallet vs ledger ────────────────────────────────────────────────────
 
-export type WalletFinding = {
+type WalletFinding = {
   orgId: string;
   balanceMicros: number;
   ledgerSumMicros: number;
@@ -119,7 +121,7 @@ async function countAccounts(ex: Executor): Promise<number> {
 
 // ── 2. accrual vs debits ───────────────────────────────────────────────────
 
-export type AccrualFinding = {
+type AccrualFinding = {
   orgId: string;
   periodStart: string;
   accruedMicros: number;
@@ -131,7 +133,9 @@ export type AccrualFinding = {
    * 'ledger_mismatch'— the period's debited_micros and the usage rows that
    *                    ACCRUED TO that period disagree. One of the two counters
    *                    is wrong; both are written in the same transaction, so
-   *                    they should never differ.
+   *                    they should never differ. A usage debit with NO period
+   *                    row, in a period the fleet was writing sandbox
+   *                    accumulators, is this finding with both counters zero.
    *
    *                    The match is by accrual period, not by when the ledger
    *                    row was written: a settlement can run in the month after
@@ -144,6 +148,13 @@ export type AccrualFinding = {
    *                    until those periods age out of the window.
    */
   kind: 'over_debited' | 'ledger_mismatch';
+  /**
+   * Which meter's counters disagree. Volumes are metered into daily receipts
+   * (volume_billing_usage) and debited on their own, never through the sandbox
+   * counters of billing_usage_period_org, so they are reconciled against their
+   * own rows.
+   */
+  meter: 'sandbox' | 'volume';
 };
 
 /**
@@ -191,6 +202,10 @@ export async function reconcileAccruals(
              -SUM(amount_micros)::bigint AS usage
         FROM credit_ledger
        WHERE type = 'usage'
+         -- Volume debits never touch the sandbox counters of
+         -- billing_usage_period_org; they are reconciled against their
+         -- receipts below.
+         AND metadata->>'meter' IS DISTINCT FROM 'volume_storage'
          -- Exact lower bound: a usage row is never created BEFORE the period it
          -- pays for. Deliberately no upper bound — a settlement that lands in
          -- the following month is exactly the case this rewrite exists for.
@@ -207,16 +222,43 @@ export async function reconcileAccruals(
          AND created_at >= (date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
                            - (${periods} || ' months')::interval
        GROUP BY 1, 2
-    ), p AS (
-      SELECT o.org_id, o.period_start, o.accrued_micros, o.debited_micros, o.settle_count,
-             COALESCE(led.usage, 0)::bigint AS ledger_usage
-        FROM billing_usage_period_org o
-        LEFT JOIN led ON led.org_id = o.org_id AND led.period_start = o.period_start
+    ), o AS (
+      SELECT org_id, period_start, accrued_micros, debited_micros, settle_count
+        FROM billing_usage_period_org
        -- period_start is a UTC month start (billingAccumulator.periodStartMs
        -- uses Date.UTC), so the bound has to be one too — see the note on the
        -- created_at bound above.
-       WHERE o.period_start >= (date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
-                               - (${periods} || ' months')::interval
+       WHERE period_start >= (date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
+                             - (${periods} || ' months')::interval
+         -- A row holding only volume accrual is not a sandbox period row: the
+         -- volume meter writes it in every write mode, so it says nothing about
+         -- whether the sandbox meters were writing accumulators.
+         AND (settle_count <> 0 OR accrued_micros <> 0 OR debited_micros <> 0)
+    ), metered AS (
+      -- Periods in which the fleet wrote sandbox accumulators at all. Only in
+      -- those is a sandbox debit without a period row evidence of anything: in
+      -- 'events' mode no writer creates one, and every enforced org's debits
+      -- would otherwise be reported.
+      SELECT DISTINCT period_start FROM o WHERE settle_count > 0
+    ), p AS (
+      -- FULL JOIN: a usage debit that no period row accounts for is money taken
+      -- for nothing metered, and reading the ledger only through the period
+      -- rows dropped it without a trace.
+      SELECT COALESCE(o.org_id, led.org_id)                AS org_id,
+             COALESCE(o.period_start, led.period_start)    AS period_start,
+             COALESCE(o.accrued_micros, 0)                 AS accrued_micros,
+             COALESCE(o.debited_micros, 0)::bigint         AS debited_micros,
+             COALESCE(o.settle_count, 0)::bigint           AS settle_count,
+             COALESCE(led.usage, 0)::bigint                AS ledger_usage
+        FROM o FULL JOIN led ON led.org_id = o.org_id AND led.period_start = o.period_start
+       WHERE o.org_id IS NOT NULL
+          OR (led.period_start IN (SELECT period_start FROM metered)
+              -- The accrual is shipped as its own outbox row; until it lands
+              -- the debit can be ahead of it. Pending is not missing.
+              AND NOT EXISTS (
+                SELECT 1 FROM billing_settlement_outbox ob
+                 WHERE ob.org_id = led.org_id AND ob.period_start = led.period_start
+                   AND ob.target = 'org' AND ob.kind <> 'volume' AND ob.shipped_at IS NULL))
     )
     SELECT org_id, period_start, accrued_micros, debited_micros, settle_count, ledger_usage,
            (SELECT count(*)::bigint FROM p) AS checked
@@ -227,7 +269,73 @@ export async function reconcileAccruals(
      LIMIT ${limit}
   `)) as any[];
 
-  const findings: AccrualFinding[] = rows.map((r) => {
+  // Volumes: the receipts' debited_micros against the ledger rows that paid
+  // for them, per accrual period. A settlement records exactly the sum of the
+  // receipt deltas it wrote as one outbox debit, in the same transaction, so
+  // this is an equality too. FULL JOIN: a debit with no receipts behind it is
+  // as wrong as the reverse. Rounding cannot over-debit here (both columns are
+  // floors of the same numerator, the chargeable one no larger), so no
+  // allowance is made.
+  //
+  // Receipts are REGIONAL and the ledger is global, so only the ledger rows
+  // this region metered are matched (metadata.region; unstamped rows predate
+  // the outbox and were debited in place, in the home region), and a debit
+  // still waiting in this region's outbox counts as taken — unless the ledger
+  // already holds it. A debit row's key IS its ledger idempotency key, and a
+  // shipment whose global commit landed but whose outbox stamp was lost is
+  // both, until the retry stamps it: counted twice, it read as a $2 debit for
+  // $1 of receipts.
+  const volRows = (await ex.execute(sql`
+    WITH bound AS (
+      SELECT (date_trunc('month', now() AT TIME ZONE 'UTC') AT TIME ZONE 'UTC')
+             - (${periods} || ' months')::interval AS at
+    ), led AS (
+      SELECT org_id, period_start, SUM(usage)::bigint AS usage FROM (
+        SELECT org_id,
+               COALESCE(
+                 CASE WHEN metadata->>'period' ~ '^[1-9][0-9]{3}-(0[1-9]|1[0-2])-01T00:00:00(\\.[0-9]{3})?Z$'
+                      THEN (metadata->>'period')::timestamptz END,
+                 date_trunc('month', created_at AT TIME ZONE 'UTC') AT TIME ZONE 'UTC'
+               ) AS period_start,
+               -amount_micros AS usage
+          FROM credit_ledger
+         WHERE type = 'usage' AND metadata->>'meter' = 'volume_storage'
+           AND COALESCE(metadata->>'region', ${PT_HOME_REGION}) = ${PT_REGION || PT_HOME_REGION}
+           AND created_at >= (SELECT at FROM bound)
+        UNION ALL
+        SELECT org_id, period_start, micros AS usage
+          FROM billing_settlement_outbox
+         WHERE kind = 'volume' AND target = 'debit' AND shipped_at IS NULL
+           AND period_start >= (SELECT at FROM bound)
+           AND NOT EXISTS (SELECT 1 FROM credit_ledger cl WHERE cl.idempotency_key = billing_settlement_outbox.key)
+      ) l GROUP BY 1, 2
+    ), rec AS (
+      SELECT org_id,
+             -- A plain timestamp: date_trunc on a date would truncate in the session zone.
+             date_trunc('month', usage_day::timestamp) AT TIME ZONE 'UTC' AS period_start,
+             SUM(amount_micros)::bigint  AS accrued,
+             SUM(debited_micros)::bigint AS debited
+        FROM volume_billing_usage
+       WHERE usage_day >= to_char((SELECT at FROM bound) AT TIME ZONE 'UTC', 'YYYY-MM-DD')
+       GROUP BY 1, 2
+    ), p AS (
+      SELECT COALESCE(rec.org_id, led.org_id) AS org_id,
+             COALESCE(rec.period_start, led.period_start) AS period_start,
+             COALESCE(rec.accrued, 0) AS accrued_micros,
+             COALESCE(rec.debited, 0) AS debited_micros,
+             COALESCE(led.usage, 0)   AS ledger_usage
+        FROM rec FULL JOIN led ON led.org_id = rec.org_id AND led.period_start = rec.period_start
+       WHERE COALESCE(rec.period_start, led.period_start) >= (SELECT at FROM bound)
+    )
+    SELECT org_id, period_start, accrued_micros, debited_micros, ledger_usage,
+           (SELECT count(*)::bigint FROM p) AS checked
+      FROM p
+     WHERE debited_micros <> ledger_usage OR debited_micros > accrued_micros
+     ORDER BY ABS(debited_micros - ledger_usage) DESC, period_start DESC
+     LIMIT ${limit}
+  `)) as any[];
+
+  const finding = (meter: AccrualFinding['meter']) => (r: any): AccrualFinding => {
     const debited = Number(r.debited_micros);
     const ledger = Number(r.ledger_usage);
     return {
@@ -237,10 +345,16 @@ export async function reconcileAccruals(
       debitedMicros: debited,
       ledgerUsageMicros: ledger,
       kind: debited !== ledger ? 'ledger_mismatch' : 'over_debited',
+      meter,
     };
-  });
-  const checked = Number(rows[0]?.checked ?? 0);
-  return { checked, findings, findingCount: findings.length, truncated: findings.length >= limit };
+  };
+  const findings = [...rows.map(finding('sandbox')), ...volRows.map(finding('volume'))]
+    .sort((a, b) => Math.abs(b.debitedMicros - b.ledgerUsageMicros) - Math.abs(a.debitedMicros - a.ledgerUsageMicros)
+      || b.periodStart.localeCompare(a.periodStart))
+    .slice(0, limit);
+  const checked = Number(rows[0]?.checked ?? 0) + Number(volRows[0]?.checked ?? 0);
+  return { checked, findings, findingCount: findings.length,
+           truncated: rows.length >= limit || volRows.length >= limit };
 }
 
 // ── 3. provider vs grants ──────────────────────────────────────────────────
@@ -258,7 +372,7 @@ export type ProviderTxn = {
 export type LedgerCashRow = { ref: string | null; cents: number; type: string; orgId: string; id: string };
 
 /** The provider object kinds this comparison is able to judge. */
-export type ComparedKind = 'charge' | 'refund';
+type ComparedKind = 'charge' | 'refund';
 
 /**
  * What the two samples handed to reconcilePayments actually cover.
@@ -318,7 +432,7 @@ const WHY_PROVIDER_INCOMPLETE =
 const WHY_LEDGER_INCOMPLETE =
   'the ledger read hit its row limit, so the matching ledger row may be outside the sample';
 
-export type PaymentFinding = {
+type PaymentFinding = {
   ref: string;
   providerCents: number | null;
   ledgerCents: number | null;
@@ -342,7 +456,7 @@ export type PaymentFinding = {
   why?: string;
 };
 
-export type PaymentReconciliation = {
+type PaymentReconciliation = {
   findings: PaymentFinding[];
   matched: number;
   /** Ledger rows with no external_ref: nothing to match on, so not compared. */
@@ -468,7 +582,7 @@ export async function cashLedgerRows(
 }
 
 /** Bounded-cardinality totals for /metrics. Never per-org series. */
-export type SegmentFinding = {
+type SegmentFinding = {
   orgId: string;
   periodStart: string;
   /**
@@ -542,7 +656,12 @@ export type SegmentInvariant = {
  * on the leader's 60s tick: segmentInvariants below is what runs there.
  */
 export async function reconcileSegments(
-  ex: Executor, opts: { limit?: number; sincePeriods?: number; orgId?: string } = {},
+  ex: Executor,
+  opts: {
+    limit?: number; sincePeriods?: number; orgId?: string;
+    /** segmentInvariants' recentHours. Unset reads every segment (pre-flights). */
+    invariantRecentHours?: number;
+  } = {},
 ): Promise<{
   checked: number; findings: SegmentFinding[]; invariants: SegmentInvariant[];
   /** Accrual months examined, and the instant they start at — so a caller can
@@ -598,25 +717,30 @@ export async function reconcileSegments(
     -- segment are exactly what uncoveredMeteredRows exists to find, and folding
     -- them in here would report one defect as two, under a name (drift) that
     -- points at the fold rather than at the process that wrote them.
-    WITH first_seg AS (
-      SELECT sandbox_id, min(started_at) AS t0 FROM billing_usage_segments GROUP BY 1
-    ),
-    -- The UTC month start N-1 months back, computed the same way period_start
-    -- was (billingAccumulator.periodStartMs uses Date.UTC), so the bound lands
-    -- ON a period boundary on any server whatever its TimeZone is. A bound in
-    -- the middle of a month would split one (org, period) pair across the
-    -- filter and manufacture drift out of the window itself.
-    win AS (
+    --
+    -- READ ONLY FOR THE SANDBOXES AND (org, period) PAIRS THE RAW SIDE HAS.
+    -- The output is an inner join of the two sides, so a segment group with no
+    -- raw twin and a sandbox with no raw row in the window can never reach it.
+    -- Aggregating them anyway was a GROUP BY over every segment ever written
+    -- plus a scan of every segment in the window (period_start alone has no
+    -- index): 6.4M rows / 6 GB on prod 2026-10-30, past the statement timeout
+    -- on every summary. Now each sandbox's first segment is one probe of
+    -- (sandbox_id, started_at) and each pair one range of (org_id, period_start).
+    WITH win AS (
       SELECT (date_trunc('month', now() AT TIME ZONE 'UTC')
               - ${sql.raw(String(periods - 1))} * interval '1 month') AT TIME ZONE 'UTC' AS t
     ),
-    seg AS (
-      SELECT org_id, period_start,
-             sum(cpu_secs)::numeric cpu, sum(ram_gib_secs)::numeric ram,
-             sum(storage_gib_secs)::numeric sto, sum(accrued_micros)::numeric micros
-        FROM billing_usage_segments, win w
-       WHERE period_start >= w.t${orgScope}
-       GROUP BY 1, 2
+    raw_sbx AS (
+      SELECT DISTINCT be.sandbox_id
+        FROM billing_events be CROSS JOIN win w
+       WHERE be.event_type = 'sandbox.uptime' AND be.ts >= w.t${orgScopeBe}
+    ),
+    first_seg AS (
+      SELECT r.sandbox_id, f.t0
+        FROM raw_sbx r
+        CROSS JOIN LATERAL (SELECT min(g.started_at) AS t0 FROM billing_usage_segments g
+                             WHERE g.sandbox_id = r.sandbox_id) f
+       WHERE f.t0 IS NOT NULL
     ),
     raw AS (
       -- date_trunc('month', ts) truncates in the SESSION timezone, and the
@@ -630,9 +754,7 @@ export async function reconcileSegments(
              COALESCE(sum(be.quantity) FILTER (WHERE be.size_class = 'cpu'), 0)::numeric cpu,
              COALESCE(sum(be.quantity) FILTER (WHERE be.size_class = 'ram_gib'), 0)::numeric ram,
              COALESCE(sum(be.quantity) FILTER (WHERE be.size_class = 'storage'), 0)::numeric sto,
-             COALESCE(sum(CASE WHEN be.size_class = 'storage'
-                               THEN be.quantity * be.unit_price_micros / 3600.0
-                               ELSE be.quantity * be.unit_price_micros END), 0)::numeric micros
+             COALESCE(sum(${usageMicros('be')}), 0)::numeric micros
         FROM billing_events be
         JOIN first_seg f ON f.sandbox_id = be.sandbox_id
         CROSS JOIN win w
@@ -640,6 +762,20 @@ export async function reconcileSegments(
          -- this sandbox's dual-write era, and inside the scanned months
          AND be.ts > f.t0
          AND be.ts >= w.t${orgScopeBe}
+       GROUP BY 1, 2
+    ),
+    -- win (above) is the UTC month start N-1 months back, computed the same way
+    -- period_start was (billingAccumulator.periodStartMs uses Date.UTC), so the
+    -- bound lands ON a period boundary on any server whatever its TimeZone is.
+    -- A bound in the middle of a month would split one (org, period) pair
+    -- across the filter and manufacture drift out of the window itself.
+    seg AS (
+      SELECT org_id, period_start,
+             sum(cpu_secs)::numeric cpu, sum(ram_gib_secs)::numeric ram,
+             sum(storage_gib_secs)::numeric sto, sum(accrued_micros)::numeric micros
+        FROM billing_usage_segments, win w
+       WHERE period_start >= w.t${orgScope}
+         AND (org_id, period_start) IN (SELECT org_id, period_start FROM raw)
        GROUP BY 1, 2
     )
     SELECT seg.org_id, seg.period_start::text AS period_start,
@@ -670,7 +806,8 @@ export async function reconcileSegments(
     }
   }
 
-  const inv = await segmentInvariants(ex, periods);
+  const inv = await segmentInvariants(ex, periods,
+    opts.invariantRecentHours === undefined ? {} : { recentHours: opts.invariantRecentHours });
 
   return {
     checked: rows.length, findings, invariants: inv.invariants,
@@ -697,8 +834,27 @@ export async function reconcileSegments(
  */
 export async function segmentInvariants(
   ex: Executor, periods = SEGMENT_PARITY_PERIODS,
+  opts: { recentHours?: number } = {},
 ): Promise<{ invariants: SegmentInvariant[]; breaches: number; windowStart: string | null }> {
   const p = Math.min(Math.max(1, periods), 36);
+  // The table is NOT bounded: closed segments accumulate for ever (prod
+  // 2026-10-14: 642k rows, 637 MB, +40-75k a day), so four full scans of it on
+  // every 60 s tick became the largest read on the database and pushed the rest
+  // of the fleet's queries into the statement timeout.
+  //
+  // `recentHours` narrows the scan to segments that can still have changed, and
+  // that set is exact rather than a sample: every writer (billingSegmentWriter)
+  // updates a segment only WHERE ended_at IS NULL, and closing one sets
+  // ended_at = settled_through, which leaves all four invariants with the value
+  // they had while it was open. So a breach is born in an open segment, and an
+  // open segment, or one closed within the window, is where a new one can be.
+  // Both arms are served by the ended_at index. The sentinel's summary cadence
+  // uses a 24 h window too (SENTINEL_SUMMARY_INVARIANT_HOURS): the unwindowed form
+  // reads the whole table and never finished inside prod's statement_timeout. It
+  // remains for operator pre-flights, which run it with their own budget.
+  const scope = opts.recentHours === undefined
+    ? sql``
+    : sql` WHERE ended_at IS NULL OR ended_at >= now() - make_interval(hours => ${opts.recentHours})`;
   const [inv] = (await ex.execute(sql`
     SELECT
       -- Carried here rather than off the parity rows: those can legitimately be
@@ -708,14 +864,13 @@ export async function segmentInvariants(
         - ${sql.raw(String(p - 1))} * interval '1 month') AT TIME ZONE 'UTC')::text AS window_start,
       (SELECT count(*) FROM (SELECT sandbox_id, bill_state FROM billing_usage_segments
          WHERE ended_at IS NULL GROUP BY 1, 2 HAVING count(*) > 1) d)::int AS duplicate_open,
-      (SELECT count(*) FROM billing_usage_segments
-        WHERE ended_at IS NOT NULL AND ended_at <> settled_through)::int AS misaligned_close,
-      (SELECT count(*) FROM billing_usage_segments
-        WHERE billed_secs > EXTRACT(EPOCH FROM (settled_through - started_at)))::int AS billed_over_span,
-      (SELECT count(*) FROM billing_usage_segments
-        WHERE close_reason IS DISTINCT FROM 'cap'
+      -- One pass for the other three, not a scan each.
+      count(*) FILTER (WHERE ended_at IS NOT NULL AND ended_at <> settled_through)::int AS misaligned_close,
+      count(*) FILTER (WHERE billed_secs > EXTRACT(EPOCH FROM (settled_through - started_at)))::int AS billed_over_span,
+      count(*) FILTER (WHERE close_reason IS DISTINCT FROM 'cap'
           AND EXTRACT(EPOCH FROM (COALESCE(ended_at, settled_through) - started_at)) - billed_secs
-              > settle_count)::int AS nonuniform`)) as any as any[];
+              > settle_count)::int AS nonuniform
+      FROM billing_usage_segments${scope}`)) as any as any[];
 
   const invariants: SegmentInvariant[] = [];
   const push = (kind: SegmentInvariant['kind'], detail: string) => {
@@ -747,10 +902,31 @@ export type ReconcileSummary = {
   segmentInvariantBreaches: number;
 };
 
-export async function reconcileSummary(ex: Executor): Promise<ReconcileSummary> {
+/**
+ * `parity`: run the rows-vs-segments parity (reconcileSegments). The caller
+ * passes billing.write_mode === 'dual'. That is the only mode with two records
+ * to compare; in any other mode the raw side is frozen at the cutover, and the
+ * check re-reads the two largest tables for an answer fixed long ago. Prod
+ * 2026-10-31, in 'accumulators' since 09-10: a min(started_at) GROUP BY over
+ * 8.0M segments (7.7 GB), the uptime rows, and an unbounded invariant scan of
+ * all segments. That hit the 30 s statement_timeout on most 30-minute passes.
+ * Skipped, it reports 0 periods checked: "not covered", per the metric's HELP,
+ * which is the truth.
+ *
+ * `invariantHours`: the window for the invariant count. It is the same bounded
+ * scan the sentinel's summary pass runs (525 ms on that table). When parity is
+ * skipped it defaults to 24; when parity runs it bounds reconcileSegments'
+ * invariants too, and unset there reads every segment (the admin endpoint).
+ */
+export async function reconcileSummary(
+  ex: Executor, opts: { parity?: boolean; invariantHours?: number } = {},
+): Promise<ReconcileSummary> {
   const wallets = await reconcileWallets(ex, { limit: 1000 });
   const accruals = await reconcileAccruals(ex, { limit: 1000 });
-  const segments = await reconcileSegments(ex, { limit: 1000 });
+  const segments = opts.parity === false ? null
+    : await reconcileSegments(ex, { limit: 1000, invariantRecentHours: opts.invariantHours });
+  const invariants = segments?.invariants
+    ?? (await segmentInvariants(ex, SEGMENT_PARITY_PERIODS, { recentHours: opts.invariantHours ?? 24 })).invariants;
   return {
     walletsChecked: wallets.checked,
     walletsUnbacked: wallets.findings.filter((f) => f.kind === 'unbacked').length,
@@ -759,9 +935,9 @@ export async function reconcileSummary(ex: Executor): Promise<ReconcileSummary> 
     accrualPeriodsChecked: accruals.checked,
     accrualLedgerMismatches: accruals.findings.filter((f) => f.kind === 'ledger_mismatch').length,
     accrualOverDebited: accruals.findings.filter((f) => f.kind === 'over_debited').length,
-    segmentPeriodsChecked: segments.checked,
-    segmentDrift: segments.findings.length,
-    segmentInvariantBreaches: segments.invariants.reduce((a, i) => a + i.count, 0),
+    segmentPeriodsChecked: segments?.checked ?? 0,
+    segmentDrift: segments?.findings.length ?? 0,
+    segmentInvariantBreaches: invariants.reduce((a, i) => a + i.count, 0),
   };
 }
 
@@ -775,7 +951,7 @@ export type StripeCashLister = {
   refunds: { list(p: any): Promise<{ data: any[]; has_more?: boolean }> };
 };
 
-export type ProviderCashTxns = {
+type ProviderCashTxns = {
   txns: ProviderTxn[];
   skippedUnkeyed: number;
   /** Shorthand for "at least one listing stopped short of the end". */

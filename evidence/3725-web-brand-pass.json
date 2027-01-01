@@ -1,0 +1,176 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "web-brand-pass",
+ "pr": 3725,
+ "commit": "7d55451826e701879356bd75a6fd86d2adf5ef96",
+ "claim": "platinum.dev's public pages share one header and footer (0 to 6 pages), /changelog lists 22 changes, 6 share images render 1200x630, and docs popovers lose their 4 rounded corners.",
+ "metrics": [
+  {
+   "name": "public pages wearing the shared site header and footer (/changelog, /contact, /design-system, /privacy, /terms, /blog)",
+   "unit": "pages",
+   "before": 0,
+   "after": 6,
+   "n": 6,
+   "where": "local",
+   "source": "checks_web_site.chrome_problems over each page fetched with checks_web_cm._fetch: next dev of origin/main c8d41ba69 on :3101 (/changelog 404, the other 5 lack header.pt-site-top and the sign-in and start links) vs next dev of this head on :3100 (0 problems on all 6)"
+  },
+  {
+   "name": "changelog entries on /changelog",
+   "unit": "entries",
+   "before": 0,
+   "after": 22,
+   "n": 1,
+   "where": "local",
+   "source": "curl -s /changelog | grep -c 'class=\"pt-cl-item\"': origin/main on :3101 answers 404; this head on :3100 and its next start build (giga lanesim run 20261123T192940-8bdeab, metric changelog_entries) 22"
+  },
+  {
+   "name": "changelog entry links that land (page 200, and the #anchor is a heading id on it)",
+   "unit": "links",
+   "after": 19,
+   "n": 19,
+   "where": "local",
+   "source": "web.site_chrome on the next start build of this head (lanesim run 20261123T192940-8bdeab, metric changelog_links_checked 19): 19 in-site title links, /status left out as the API's page, every one 200 with its heading id"
+  },
+  {
+   "name": "share image routes answering a 1200x630 image/png (/og and /og/sandboxes, volumes, runners, inference, browsers)",
+   "unit": "routes",
+   "before": 0,
+   "after": 6,
+   "n": 6,
+   "where": "local",
+   "source": "checks_web_site._get_bytes and png_size (IHDR) on each route: origin/main :3101 all 6 answer 404 text/html; this head :3100 all 6 answer 200 image/png 1200x630 (45920-57395 bytes); /og/no-such-product 404 on both"
+  },
+  {
+   "name": "default share image file public/aec-cover.png",
+   "unit": "bytes",
+   "before": 1197258,
+   "after": 57395,
+   "n": 1,
+   "where": "local",
+   "source": "git cat-file -s c8d41ba69:apps/web/public/aec-cover.png (2400x1260 PNG) vs git cat-file -s 7d5545182:apps/web/public/aec-cover.png (1200x630 PNG, the same bytes /og serves)"
+  },
+  {
+   "name": "rounded elements inside the opened docs layers (Guides switcher, Open in menu, search dialog)",
+   "unit": "elements",
+   "before": 4,
+   "after": 0,
+   "n": 23,
+   "where": "local",
+   "source": "Playwright 1.64.1 driving Chromium 1243 headless at 1440x900 on /docs/quickstart: open each layer, count visible elements in it whose computed border-*-radius > 0. origin/main :3101: switcher 3 of 12 (11.25px, 7.5px), menu 0 of 4, dialog 1 of 7; this head :3100: 0 of 23"
+  },
+  {
+   "name": "rounded elements at rest on /, /blog, /changelog, /contact, /docs/quickstart, /dashboard#login",
+   "unit": "elements",
+   "before": 0,
+   "after": 0,
+   "n_before": 2178,
+   "n_after": 2543,
+   "where": "local",
+   "source": "same Playwright script, every visible element under body after load plus 2.5 s, any corner's computed radius > 0: origin/main :3101 0 of 2178 (its /changelog is the 404 page), this head :3100 0 of 2543"
+  },
+  {
+   "name": "sign-in email field drawn with the accent focus ring when focused",
+   "unit": "fields",
+   "before": 0,
+   "after": 1,
+   "n": 1,
+   "where": "local",
+   "source": "Playwright on /dashboard#login, focus input[type=email], read computed style: origin/main border rgb(39,39,42), outline 1px solid rgb(232,232,236), no box-shadow; this head border rgb(167,139,250), box-shadow 0 0 0 3px rgba(167,139,250,0.15), outline none"
+  },
+  {
+   "name": "'400 ms' boot claims in the served landing HTML",
+   "unit": "matches",
+   "before": 16,
+   "after": 0,
+   "n": 1,
+   "where": "local",
+   "source": "checks_web_site._OLD_BOOT.findall on GET / (text plus RSC payload, class names like text-green-400 ms-auto excluded): origin/main :3101 16 and no '0.6 s'; this head :3100 0 and '0.6 s' present"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_web_site.py::web.site_chrome",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_TARGETS=lanesim.json (api http://127.0.0.1:9, no public web) python3 -I giga.py run --target lanesim --check web.site_chrome: builds this checkout with next build, serves it with next start on 127.0.0.1, PASS 4.3 s",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the same giga.py lanesim run from an origin/main c8d41ba69 worktree with only checks_web_site.py copied in (run 20261123T192953-81095e): FAIL web.site_chrome, GET http://127.0.0.1:54848/changelog -> 404, wanted 200"
+  },
+  {
+   "id": "apps/web/test/og-cards.test.ts",
+   "kind": "unit",
+   "command": "cd apps/web && bun test test/og-cards.test.ts test/marketing-pages.test.ts test/ui-zero-radius.test.ts (17 pass)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on a 7d5545182 copy with public/aec-cover.png from c8d41ba69: 5 pass, 1 fail, aec-cover.png is width 2400 height 1260, wanted 1200 by 630. With layout.tsx also reverted it fails first at AssertionError: openGraph and twitter (the layout no longer names OG_MASTER_IMAGE)"
+  },
+  {
+   "id": "apps/web/test/marketing-pages.test.ts",
+   "kind": "unit",
+   "command": "cd apps/web && bun test test/marketing-pages.test.ts (6 pass)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on a 7d5545182 copy with app/contact/page.tsx and app/_legal/legal-shell.tsx from c8d41ba69: 10 pass, 2 fail with og-cards, the header test at AssertionError: app/contact/page.tsx (no SiteShell in it); on c8d41ba69 itself the file stops at Cannot find module '../lib/changelog'"
+  },
+  {
+   "id": "verify/giga/test_web_site.py",
+   "kind": "unit",
+   "command": "cd verify/giga && python3 -m unittest test_web_site test_web_cm (44 pass)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on c8d41ba69 with checks_web_site.py and test_web_site.py copied in: 13 pass, 1 error, FileNotFoundError for apps/web/app/_site/site-chrome.tsx"
+  },
+  {
+   "id": "verify/giga/checks_web_cm.py::web.contact_booking",
+   "kind": "giga",
+   "command": "cd verify/giga && giga.py run --target lanesim --check web.contact_booking (PASS 4.1 s); the check now reads the email field as one input type=email and the footer link as Privacy or Privacy policy",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the unchanged check against this head's /contact on :3100 fails: missing 'aria-label=\"Email\"' and the privacy link pattern ending >Privacy</a>, because the form now labels the field Work email and the footer says Privacy policy"
+  },
+  {
+   "id": "apps/web/test",
+   "kind": "unit",
+   "command": "cd apps/web && bun test test (544 pass, 0 fail across 98 files)",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "7d55451826e701879356bd75a6fd86d2adf5ef96",
+   "result": "pass",
+   "detail": "lanesim run 20261123T192813-8414fa on a next start build of this head: 8 pass, 0 fail (web.site_chrome, web.contact_booking, web.cm_qr_link, web.design_system, web.blog, web.docs_seo, web.home_images, web.home_defers_webgl). web.site_chrome metrics: 22 entries, 19 links, 6 pages, 7 images.",
+   "source": "verify/giga/giga.py run --target lanesim on worktree jay/web-copy-radius-pass, bun 1.4.3, Next.js 16.4.6"
+  },
+  {
+   "kind": "ci",
+   "commit": "7d55451826e701879356bd75a6fd86d2adf5ef96",
+   "result": "pass",
+   "detail": "apps/web: bun test test 544 pass, 0 fail. verify/giga: python3 -m unittest of the 7 web test modules 90 pass; py_compile of checks_web_site.py, checks_web_cm.py and test_web_site.py clean.",
+   "source": "worktree jay/web-copy-radius-pass on macOS, bun 1.4.3, Python 3.15"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "a web-only change (apps/web, verify/giga): the gate's lane bench runs once the PR is labelled ready-for-test, after this file is committed"
+  },
+  {
+   "what": "live-dev eval on dev.platinum.dev",
+   "why": "the PR is not merged, so Development still serves main; web.site_chrome runs against dev.platinum.dev once main deploys"
+  },
+  {
+   "what": "computed radius on the dashboard behind sign-in",
+   "why": "measuring it needs a signed-in session; this pass measured the anonymous pages and the sign-in form only"
+  }
+ ],
+ "rollback": "Revert this PR on main and promote. The pages return to their own chrome, /changelog and /og go back to 404, and the share image goes back to the 2400x1260 aec-cover.png. No data or API change.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/3725",
+  "verify/giga/checks_web_site.py",
+  "apps/web/lib/changelog.ts",
+  "apps/web/lib/og-card.tsx"
+ ]
+}

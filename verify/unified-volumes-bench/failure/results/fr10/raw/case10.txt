@@ -1,9 +1,0 @@
-202
-{"id":"vatt_7859755a88e58559b6272fce55dfd8b354cc103b","volume_id":"vol_01M2VWTHR0XN5E0KC3J7RKY7Q5","sandbox_id":"sbx_01M2VWTW9VDHWNNES3PFQ7JQN9","host_id":"host_01M29CNQSN8H17FSG8H0S2857Q","mount_path":"/mnt/shared","subpath":"","mode":"rw","driver":"juicefs","consistency":{"model":"close-to-open","atomic_append":false,"advisory_locks":false,"shared_file_writes":"unsafe","attachment_model":"multi-writer","safe_pattern":"give each concurrent writer its own file"},"attach_epoch":1,"state":"pending","error":null,"attached_at":null,"detached_at":null,"created_at":"2026-09-19T03:54:50.605Z","updated_at":"2026-09-19T03:54:50.614Z","operation_id":"jfop_01M2VWTXBJH36T1TCWXE1G13DB"}ptsv-956cba3ecfb852450cf7a2e9   2000     0  2000    0% /mnt/shared
-inode fill:
-sh: 4: cannot create /mnt/shared/inodes/f1998: Disk quota exceeded
-after inode exhaustion:
-47aef78024b28fc2701f5d4ddfc567163023677e20ed3916ce50e0d139793a29  /mnt/shared/canary.txt
-canary_body:CANARY
-listed:1998
-after_free_rc:0

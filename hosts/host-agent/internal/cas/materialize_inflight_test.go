@@ -248,21 +248,65 @@ func TestMaterializeInflight_ChunkWorkerTakesAndReleasesExactlyOneSlot(t *testin
 	if fn == "" {
 		t.Fatal("doMaterialize not found — this guard has drifted")
 	}
-	if n := countOccurrences(fn, "case materializeInflight <- struct{}{}:"); n != 1 {
-		t.Fatalf("doMaterialize acquires a host slot %d times, want exactly 1", n)
+	// One acquire primitive, used for both budgets; a worker holds at most ONE
+	// host slot at a time (it drops before it takes), so it can never deadlock
+	// against another worker holding the other budget.
+	if n := countOccurrences(fn, "case sem <- struct{}{}:"); n != 1 {
+		t.Fatalf("doMaterialize has %d host-slot acquire sites, want exactly 1 (take)", n)
 	}
-	if n := countOccurrences(fn, "<-materializeInflight"); n != 1 {
-		t.Fatalf("doMaterialize releases a host slot %d times, want exactly 1", n)
-	}
-	// Inside the worker goroutine, after the per-call semaphore, not before it.
 	worker := indexOf(fn, "go func(idx int) {")
-	acq := indexOf(fn, "case materializeInflight <- struct{}{}:")
+	acq := indexOf(fn, "take(materializeInflight)")
 	if worker < 0 || acq < worker {
 		t.Fatal("the host slot is taken outside the chunk worker — that bounds one materialize, not the host")
 	}
+	// The zero check needs no I/O and must not take a slot.
+	if z := indexOf(fn, "if sha == zeroSHA {"); z < 0 || z > acq {
+		t.Fatal("the zero-chunk check sits after the host slot acquire — every zero chunk would take a slot it never needs")
+	}
+	// The network fetch runs under fetchInflight, not the local budget.
+	fetch := indexOf(fn, "m.fetchChunkTraced(")
+	if f := indexOf(fn, "take(fetchInflight)"); f < 0 || f > fetch {
+		t.Fatal("the chunk fetch is not taken under fetchInflight — remote GETs would hold clone/pwrite slots")
+	}
 	// Released via defer, so an error return or a panic cannot strand it.
-	if !strings.Contains(fn, "defer func() { <-materializeInflight }()") {
-		t.Fatal("the host slot is not released with defer — an early return would leak it")
+	if !strings.Contains(fn, "if held != nil {\n\t\t\t\t\t<-held") {
+		t.Fatal("the held host slot is not released by a defer — an early return would leak it")
+	}
+}
+
+// A BACKGROUND materialize (warm/prewarm/rebalance-migrate target-pull) must run
+// its chunk fetch+pwrite at the idle I/O class so loading a box onto a host does
+// not starve the co-resident guest boots already running there — the dominant
+// tail on archived-session loads and new sessions landing on a receiving host.
+// The lower MUST be threaded in as a parameter (not a global — the Materializer
+// is shared), nil-guarded (a FOREGROUND user resume is what the user waits on
+// and must not self-deprioritize), called INSIDE the chunk worker (to pin that
+// goroutine's OS thread, as ioprio_set is per-thread), and at the TOP of the
+// worker so it covers the fetch+pwrite. Source-level guard, matching the house
+// style for the worker's other invariants.
+func TestMaterializeWorkerIdlesIOForBackgroundMaterializeOnly(t *testing.T) {
+	src := stripLineComments(readSelfSource(t, "materialize.go"))
+	fn := sliceBetween(src, "func (m *Materializer) doMaterialize(", "\n}\n")
+	if fn == "" {
+		t.Fatal("doMaterialize not found — this guard has drifted")
+	}
+	if !strings.Contains(fn, "lowerIO func() (ok bool, unlock func())") {
+		t.Fatal("doMaterialize does not take a lowerIO closure — the background I/O-priority wiring has drifted")
+	}
+	worker := indexOf(fn, "go func(idx int) {")
+	call := indexOf(fn, "lowerIO()")
+	acq := indexOf(fn, "take(materializeInflight)")
+	if worker < 0 || acq < 0 {
+		t.Fatal("chunk worker / slot acquire not found — this guard has drifted")
+	}
+	if call < 0 {
+		t.Fatal("the chunk worker never calls lowerIO — a background materialize would run at boot I/O priority")
+	}
+	if !(worker < call && call < acq) {
+		t.Fatal("lowerIO must be called inside the chunk worker, at the top (before the slot acquire), or it won't pin the goroutine doing the pwrite")
+	}
+	if !strings.Contains(fn, "if lowerIO != nil {") {
+		t.Fatal("lowerIO is not nil-guarded — a foreground user resume must not idle its own boot fetch")
 	}
 }
 
@@ -341,7 +385,7 @@ func TestMaterializeInflight_RealConcurrentMaterializesDoNotMultiplyTheFanout(t 
 			case <-stopSampler:
 				return
 			case <-tick.C:
-				if n := int64(len(materializeInflight)); n > slotPeak.Load() {
+				if n := int64(hostSlotsHeld()); n > slotPeak.Load() {
 					slotPeak.Store(n)
 				}
 			}
@@ -368,25 +412,29 @@ func TestMaterializeInflight_RealConcurrentMaterializesDoNotMultiplyTheFanout(t 
 	}
 
 	peak, slots := fake.chunkPeakConcurrency(), slotPeak.Load()
+	budget := defaultParallelism
+	if fetchInflight != nil {
+		budget = cap(fetchInflight) // the network fan-out ceiling once fetches have their own budget
+	}
 	t.Logf("peak concurrent chunk requests across %d materializes = %d, peak budget slots held = %d (budget %d)",
 		materializes, peak, slots, defaultParallelism)
 	// THE REGRESSION GUARD. Requests-in-handler can never exceed slots held, so
 	// exceeding the budget here proves the fan-out multiplied — no proxy involved.
-	if peak > int64(defaultParallelism) {
+	if peak > int64(budget) {
 		t.Fatalf("peak concurrent chunk requests = %d across %d materializes, exceeds the host budget %d — "+
 			"the fan-out is multiplying (prod node-1 2026-08-13: 256 chunk workers, a 12m48s materialize)",
-			peak, materializes, defaultParallelism)
+			peak, materializes, budget)
 	}
 	// The budget must still be USED, or the above "passes" by throttling
 	// everything to a trickle — a serialized budget is the opposite regression
 	// and just as bad. 256 workers queue for 64 slots here, so anything short of
 	// a nearly full channel means they are not sharing it.
-	if slots < int64(defaultParallelism)/2 {
+	if slots < int64(budget)/2 {
 		t.Fatalf("peak budget slots held = %d of %d — the budget is barely used; materializes are throttled, not sharing",
 			slots, defaultParallelism)
 	}
-	if len(materializeInflight) != 0 {
-		t.Fatalf("%d slot(s) leaked after %d materializes completed", len(materializeInflight), materializes)
+	if hostSlotsHeld() != 0 {
+		t.Fatalf("%d slot(s) leaked after %d materializes completed", hostSlotsHeld(), materializes)
 	}
 }
 

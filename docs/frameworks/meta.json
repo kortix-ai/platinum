@@ -1,0 +1,18 @@
+{
+  "title": "Agent frameworks",
+  "icon": "Robot",
+  "root": true,
+  "pages": [
+    "index",
+    "adk",
+    "browser-use",
+    "deepagents",
+    "deepseek-harness",
+    "hermes-agent",
+    "inspect-ai",
+    "mastra",
+    "openai-agents",
+    "pydantic-ai",
+    "smolagents"
+  ]
+}

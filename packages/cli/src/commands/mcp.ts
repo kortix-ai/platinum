@@ -17,7 +17,8 @@ import { Platinum } from '@platinum-dev/sdk';
 import { buildServer, mcpFetch, ALL_PERMISSIONS, DEFAULT_PERMISSIONS, VERSION as MCP_VERSION, type Permission } from '@platinum-dev/mcp';
 import { StdioServerTransport } from '@modelcontextprotocol/sdk/server/stdio.js';
 import { GLOBAL_ARGS, handler, note } from '../util';
-import { CliError } from '../context';
+import { getToken } from '../auth';
+import { CliError, refuseOtherKey } from '../context';
 import { paint } from '../output';
 
 // The stdio server entry every agent points at. Auth is intentionally absent —
@@ -60,7 +61,7 @@ const start = defineCommand({
   args: {
     ...GLOBAL_ARGS,
     readonly: { type: 'boolean', description: 'Register only read tools (list/read/search) — no exec, write, create, delete, or expose' },
-    permissions: { type: 'string', description: `Comma-separated tool groups to register (${ALL_PERMISSIONS.join(',')}); default: ${DEFAULT_PERMISSIONS.join(',')} (manage is opt-in); env: PT_MCP_PERMISSIONS` },
+    permissions: { type: 'string', description: `Comma-separated tool groups to register (${ALL_PERMISSIONS.join(',')}); default: ${DEFAULT_PERMISSIONS.join(',')} (manage and solve are opt-in); env: PT_MCP_PERMISSIONS` },
     sandbox: { type: 'string', description: 'Pin all default-sandbox tools to this sandbox id (never auto-creates); env: PT_MCP_SANDBOX' },
     'confine-sandbox': { type: 'string', description: 'HARD-scope every tool to this sandbox id: explicit foreign ids are rejected, create/delete are not registered; env: PT_MCP_CONFINE_SANDBOX' },
     'allow-public-expose': { type: 'boolean', description: 'Permit sandbox_expose public:true (default: private tokenized URLs only); env: PT_MCP_ALLOW_PUBLIC_EXPOSE' },
@@ -132,7 +133,8 @@ const config = defineCommand({
   run: handler(async (ctx, args) => {
     let entry: ServerEntry;
     if (args['with-token']) {
-      if (!ctx.token) {
+      refuseOtherKey(args.profile);
+      if (!getToken(ctx.profile)) {   // not ctx.token: keys that cannot be read are an error here
         throw new CliError('not authenticated — nothing to embed', 'run `pt login`, or set PLATINUM_API_KEY');
       }
       // Loud, on stderr so it never lands in the piped JSON.

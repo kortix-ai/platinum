@@ -1,0 +1,82 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "template-hot-refine",
+ "pr": 4624,
+ "commit": "8f3ff6d3bc3ef090cbf356d80b0a7e8cd2008dde",
+ "claim": "With refinement, a us-node1 browser restore's wake-up list covers its misses: data pages left to fault through the handler 7,246 -> 314 per restore (traced).",
+ "metrics": [
+  {
+   "name": "data_page_misses_outside_the_list_per_restore",
+   "unit": "pages",
+   "before": 7246,
+   "after": 314,
+   "n": 4,
+   "where": "prod",
+   "source": "Read-only bpftrace on us-node1 (EPYC 7452) during 16 bench-lab browser lifecycles, 2026-12-16 17:37Z (~/.cache/brwphase-1216/ufsession.sh uf2, trace_host.sh + an3.py): four restores replaying the 24,484-page list faulted through CH's handler on 7,718 / 8,085 / 7,577 / 7,246 data pages and 234-353 holes; the fourth restore's data misses not in the list alone: 7,246; not in the list plus the first three restores' misses (what three refinements append): 314. After one refinement: 1,260 of 8,085 left; after two: 801 of 7,577."
+  },
+  {
+   "name": "slow_nested_page_faults_per_restore",
+   "unit": "faults",
+   "before": 12882,
+   "n": 7,
+   "where": "prod",
+   "source": "Same host, 2026-12-16 16:14Z (~/.cache/brwphase-1216/kvmexit.sh, kvm_exit -> kvm_entry per vCPU thread for each new CH): per browser restore 85.6-87.9k nested page faults, 2-4 us for ~65k (page installed) and 32-64 us for 10.4-13.1k (a handler round trip; handle_userfault 14.0-18.0k calls per restore); 778-815 ms of vCPU exit time per restore in its first 1.3 s; Chromium exec to CDP proxy ready 508 ms p50 (n=16) against 167 on the OVH host."
+  }
+ ],
+ "tests": [
+  {
+   "id": "hosts/host-agent/cmd/host-agent/template_hot_refine_test.go",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go test ./cmd/host-agent/ -run 'TemplateHot|Refine|MergeHotMisses|HolesNative|TestStartCloneHygieneReportsANativeAgentOnlyWhenItAnswered|TestExecPriorityWiring' -count=1",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "On main the file does not build: templateHotRefine, mergeHotMisses and templateHotRefinesPath are undefined (a replaying restore never records, so its misses never reach the list)."
+  },
+  {
+   "id": "apps/api/src/templateHotRefineFlag.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/templateHotRefineFlag.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "On main the file does not load: templateHotRefinePayload is not exported by config.ts and the restore_clone payload has no hotRefine."
+  },
+  {
+   "id": "verify/giga/test_browsers_wake_list_refine.py",
+   "kind": "unit",
+   "command": "python3 -m pytest -q verify/giga/test_browsers_wake_list_refine.py",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "On main the module does not exist: checks_browsers_wake_list_refine and the agent's refine log lines it parses are not there."
+  },
+  {
+   "id": "verify/giga/checks_browsers_wake_list_refine.py::browsers.restore_wake_list_refine",
+   "kind": "giga",
+   "command": "~/.cache/brwphase-1216/grun2.py: the check's create and CDP loop (4 browsers in a row, each running and answering Browser.getVersion, then deleted) on Dev: PASS 4/4. Dev runs main (no flag yet) and its CH lacks patch 0012, so refinement and the journal step do not run there. Lane: giga.py run --check browsers.restore_wake_list_refine",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "8f3ff6d3bc3ef090cbf356d80b0a7e8cd2008dde",
+   "result": "pass",
+   "detail": "Locally on this head: go vet and gofmt clean in hosts/host-agent; the template-hot, refinement, holes-native, clone-hygiene and exec-priority tests pass (go test ./... on this box also hit /tmp full and two tests that fail the same way on main: TestCHCanTraverse, TestEveryControlPlaneTransportPings); apps/api templateHotRefineFlag 4/4 and bunx tsc --noEmit clean; verify/giga test_browsers_wake_list_refine + test_serial_pool 34/34.",
+   "source": "local runs, 2026-12-16 ~18:10Z"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "Chromium start and connect on us-node1 with refined lists",
+   "why": "needs this agent on the Prod hosts (a host roll) and the flag set, neither of which is this PR's to do; Dev hosts' CH lacks patch 0012 (no recording at all), so no Dev host can show it"
+  },
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "Not run by hand; the gate runs at release on the candidate."
+  }
+ ],
+ "rollback": "DELETE /internal/admin/config/flags.template_hot_refine (back to 0, off). Lists already refined stay until a re-bake, or remove /var/platinum/data/snapshot-templates/*/memory-hot.* on a host. Revert the PR to remove the code.",
+ "links": [
+  "hosts/host-agent/cmd/host-agent/template_hot_refine.go"
+ ]
+}

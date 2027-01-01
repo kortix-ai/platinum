@@ -45,6 +45,11 @@ test('no module aggregates billing_events directly except the source itself', as
     // seam to itself and pass unconditionally, at exactly the moment that
     // matters most.
     'billingCutover.ts',
+    // GET /v1/billing/events lists each charge's own row, not an aggregate.
+    // recordCharge writes that row unconditionally (it is the charge's
+    // idempotency anchor), so the meter charges it serves never follow the
+    // raw-sink flag the seam exists for.
+    'billingEvents.ts',
   ]);
   const offenders: string[] = [];
   // Prose must never trip this: "Sourced from billing_events" in a comment is

@@ -11,7 +11,7 @@
 //     derived org-secret rules cannot be frozen into the tenant's policy,
 //   • REPLACE semantics survive an empty body and a non-object body still 400s,
 //   • metrics survives the pre-first-heartbeat nulls,
-//   • create rejects only buildInfo, and the egress + volume inputs it stopped
+//   • create rejects buildInfo and volumes, and the egress inputs it stopped
 //     rejecting actually REACH the create spec.
 //
 // mock.module is process-global in bun; CI runs this file on its own.
@@ -36,10 +36,8 @@ function neutral(over: Partial<NeutralSandbox> = {}): NeutralSandbox {
 }
 
 // ── stubs ──────────────────────────────────────────────────────────────────
-let volumesOn = false;
-let volumeMountPaths: Record<string, string> = {};
 let forkResult: NeutralSandbox;
-let forkCalls: Array<{ id: string; volumePolicy?: string }> = [];
+let forkCalls: Array<{ id: string }> = [];
 let forkThrow: unknown = null;
 let renameCalls: Array<{ id: string; name: string | null }> = [];
 let renameThrow: unknown = null;
@@ -50,17 +48,17 @@ let networkGetBody: any;
 let networkPostBodies: unknown[] = [];
 let metricsBody: any;
 let createSpecs: NeutralCreateSpec[] = [];
+let exposeCalls: Array<{ id: string; port: number }> = [];
 
 mock.module('../../config', () => ({
   ...actualConfig,
-  volumesEnabled: () => volumesOn,
 }));
 
 mock.module('../core/sandboxService', () => ({
   ...actualSvc,
   createSandbox: async (_a: any, spec: NeutralCreateSpec) => { createSpecs.push(spec); return neutral(); },
-  forkSandbox: async (_a: any, id: string, volumePolicy?: string) => {
-    forkCalls.push({ id, volumePolicy });
+  forkSandbox: async (_a: any, id: string) => {
+    forkCalls.push({ id });
     if (forkThrow) throw forkThrow;
     return forkResult;
   },
@@ -84,9 +82,10 @@ mock.module('../core/sandboxService', () => ({
   // network-settings answers with the Sandbox the client re-hydrates from
   // (processSandboxDto), not the policy, so the handler re-reads the row.
   getSandbox: async (_a: any, id: string) => neutral({ id }),
-  // Stands in for the org-scoped volumes-table read. Returning null models a
-  // volume this caller cannot see.
-  volumeMountPath: async (_a: any, volumeId: string) => volumeMountPaths[volumeId] ?? null,
+  exposePort: async (_a: any, id: string, port: number) => {
+    exposeCalls.push({ id, port });
+    return { port, url: `https://${port}-${id}.example`, token: 'tok' };
+  },
 }));
 
 mock.module('../core/auth', () => ({
@@ -96,21 +95,19 @@ mock.module('../core/auth', () => ({
 
 const { daytonaCompatRoute } = await import('./router');
 
-const post = (path: string, body?: unknown) =>
+const post = (path: string, body?: unknown, headers: Record<string, string> = {}) =>
   daytonaCompatRoute.request(path, {
     method: 'POST',
     body: body === undefined ? undefined : JSON.stringify(body),
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...headers },
   });
 
 beforeEach(() => {
-  volumesOn = false;
-  volumeMountPaths = {};
   forkResult = neutral({ id: 'fork1', state: 'starting' });
   forkCalls = []; forkThrow = null; renameCalls = []; renameThrow = null;
   archiveCalls = []; archiveThrow = null; timerCalls = [];
   networkGetBody = undefined; networkPostBodies = []; metricsBody = undefined;
-  createSpecs = [];
+  createSpecs = []; exposeCalls = [];
 });
 
 // ── fork ───────────────────────────────────────────────────────────────────
@@ -119,7 +116,7 @@ describe('POST /:id/fork', () => {
     const res = await post('/abc123/fork');
     expect(res.status).toBe(200);
     const b: any = await res.json();
-    expect(forkCalls).toEqual([{ id: 'abc123', volumePolicy: undefined }]);
+    expect(forkCalls).toEqual([{ id: 'abc123' }]);
     expect(b.id).toBe('fork1');
     expect(b.state).toBe('starting');
     expect(b.organizationId).toBe('org_test');
@@ -138,16 +135,16 @@ describe('POST /:id/fork', () => {
     expect((await res.json() as any).name).toBe('my-fork');
   });
 
-  it('maps the explicit Platinum volumePolicy extension instead of discarding it', async () => {
+  it('accepts volumePolicy omit, which asks for nothing', async () => {
     const res = await post('/abc123/fork', { volumePolicy: 'omit' });
     expect(res.status).toBe(200);
-    expect(forkCalls).toEqual([{ id: 'abc123', volumePolicy: 'omit' }]);
+    expect(forkCalls).toEqual([{ id: 'abc123' }]);
   });
 
-  it('rejects an invalid volumePolicy before invoking the native fork', async () => {
-    const res = await post('/abc123/fork', { volumePolicy: 'copy-everything' });
-    expect(res.status).toBe(400);
-    expect(await res.json()).toEqual({ statusCode: 400, message: 'volumePolicy must be one of omit, reattach, or clone', code: 'invalid_volume_policy' });
+  it('501s any other volumePolicy before invoking the native fork', async () => {
+    const res = await post('/abc123/fork', { volumePolicy: 'reattach' });
+    expect(res.status).toBe(501);
+    expect((await res.json() as any).code).toBe('not_implemented');
     expect(forkCalls).toEqual([]);
   });
 
@@ -448,77 +445,49 @@ describe('POST / create gate', () => {
     expect(createSpecs[0].allowInternetAccess).toBeUndefined();
   });
 
-  it('501s volumes with a clear reason when the namespace is feature-gated off', async () => {
-    volumesOn = false;
-    const res = await post('/', { snapshot: 'pt-base', volumes: [{ volumeId: 'vol_1', mountPath: '/mnt/data' }] });
-    expect(res.status).toBe(501);
-    expect((await res.json() as any).message).toContain('volumes');
-    expect(createSpecs.length).toBe(0);     // no create attempted → no dangling-reference failure
-  });
-
-  it('legacy ids and explicit descriptors reach the create once the flag is on', async () => {
-    volumesOn = true;
-    const res = await post('/', {
-      snapshot: 'pt-base',
-      volumes: [{ volumeId: 'vol_1', mountPath: '/mnt/data', subpath: 'alice', mode: 'ro' }, 'vol_2'],
-    });
-    expect(res.status).toBe(200);
-    expect(createSpecs[0].volumeIds).toEqual(['vol_2']);
-    expect(createSpecs[0].volumeAttachments).toEqual([{ volumeId: 'vol_1', mountPath: '/mnt/data', subpath: 'alice', mode: 'ro' }]);
-  });
-
-  it('forwards a subpath mount instead of silently widening it', async () => {
-    volumesOn = true;
-    const res = await post('/', {
-      snapshot: 'pt-base',
-      volumes: [{ volumeId: 'vol_1', mountPath: '/mnt/data', subpath: 'tenant-a' }],
-    });
-    expect(res.status).toBe(200);
-    expect(createSpecs[0].volumeAttachments).toEqual([{ volumeId: 'vol_1', mountPath: '/mnt/data', subpath: 'tenant-a' }]);
-  });
-
-  it('accepts the snake_case spelling of subpath too', async () => {
-    volumesOn = true;
-    const res = await post('/', {
-      snapshot: 'pt-base', volumes: [{ volumeId: 'vol_1', mountPath: '/mnt/data', sub_path: 'x' }],
-    });
-    expect(res.status).toBe(200);
-    expect(createSpecs[0].volumeAttachments).toEqual([{ volumeId: 'vol_1', mountPath: '/mnt/data', subpath: 'x' }]);
-  });
-
-  it('forwards a per-attachment mountPath instead of silently using a volume default', async () => {
-    volumesOn = true;
-    volumeMountPaths = { vol_1: '/mnt/data' };
-    const res = await post('/', {
-      snapshot: 'pt-base', volumes: [{ volumeId: 'vol_1', mountPath: '/somewhere/else' }],
-    });
-    expect(res.status).toBe(200);
-    expect(createSpecs[0].volumeAttachments).toEqual([{ volumeId: 'vol_1', mountPath: '/somewhere/else' }]);
-  });
-
-  it('requires mountPath on an explicit descriptor rather than dropping it', async () => {
-    volumesOn = true;
-    const res = await post('/', {
-      snapshot: 'pt-base', volumes: [{ volumeId: 'vol_1' }],
-    });
-    expect(res.status).toBe(400);
-    expect(createSpecs.length).toBe(0);
-  });
-
-  it('leaves an invisible explicit volume to native create to reject', async () => {
-    volumesOn = true;
-    volumeMountPaths = {};        // wrong org / deleted / never existed
-    const res = await post('/', {
-      snapshot: 'pt-base', volumes: [{ volumeId: 'vol_gone', mountPath: '/mnt/data' }],
-    });
-    expect(res.status).toBe(200); // the attach fails downstream with its own error
-    expect(createSpecs[0].volumeAttachments).toEqual([{ volumeId: 'vol_gone', mountPath: '/mnt/data' }]);
+  it('501s a create that asks for volumes, before any create is attempted', async () => {
+    for (const volumes of [['vol_1'], [{ volumeId: 'vol_1', mountPath: '/mnt/data' }]]) {
+      createSpecs = [];
+      const res = await post('/', { snapshot: 'pt-base', volumes });
+      expect(res.status).toBe(501);
+      const body = await res.json() as any;
+      expect(body.code).toBe('not_implemented');
+      expect(body.message).toContain('volumes');
+      expect(createSpecs.length).toBe(0);
+    }
   });
 
   it('an empty volumes array is not a volumes request', async () => {
-    volumesOn = false;
     const res = await post('/', { snapshot: 'pt-base', volumes: [] });
     expect(res.status).toBe(200);
-    expect(createSpecs[0].volumeIds).toBeUndefined();
+    expect(createSpecs.length).toBe(1);
   });
+});
+
+// ── preview url ────────────────────────────────────────────────────────────
+describe('GET /:id/ports/:port/preview-url', () => {
+  it('mints a link for a real port', async () => {
+    const res = await daytonaCompatRoute.request('/abc123/ports/8080/preview-url');
+    expect(res.status).toBe(200);
+    expect(exposeCalls).toEqual([{ id: 'abc123', port: 8080 }]);
+  });
+
+  it('400s a port that is not 1..65535, before exposing anything', async () => {
+    // giga network.port_param_validation: "abc" and 70000 answered 500.
+    for (const bad of ['abc', '0', '-1', '70000', '80abc']) {
+      const res = await daytonaCompatRoute.request(`/abc123/ports/${encodeURIComponent(bad)}/preview-url`);
+      expect(res.status).toBe(400);
+      expect((await res.json() as any).code).toBe('invalid_request');
+    }
+    expect(exposeCalls).toEqual([]);
+  });
+});
+
+it('regional canary refuses keyed Daytona create before native mapping effects', async () => {
+  actualConfig.__setConfigValueForTest('flags.regional_create_idempotency', true);
+  try {
+    const res = await post('/', { image: 'pt-base' }, { 'idempotency-key': 'daytona-fenced-canary' });
+    expect(res.status).toBe(409);
+    expect(createSpecs).toHaveLength(0);
+  } finally { actualConfig.__setConfigValueForTest('flags.regional_create_idempotency', undefined); }
 });

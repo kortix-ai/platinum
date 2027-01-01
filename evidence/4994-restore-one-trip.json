@@ -1,0 +1,163 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "restore-one-trip",
+  "pr": 4994,
+  "commit": "a31e9ed43a6c98383b45dc60299a9e07aa0cfc26",
+  "claim": "With flags.restore_one_trip a warm fork is set up in one guest request and moved without a link bounce: post-resume p50 543 -> 309 ms (8 at once) and 1903 -> 1128 ms (25 at once).",
+  "metrics": [
+    {
+      "name": "post-resume setup, 25 restores at once, old vs one-trip (p90 2157 -> 1373)",
+      "unit": "ms p50",
+      "before": 1903,
+      "after": 1128,
+      "n_before": 100,
+      "n_after": 100,
+      "where": "local",
+      "source": "sudo ip netns exec otns env PT_ONETRIP_HARNESS=/var/tmp/zp/mm/x/ot CHBIN=/var/tmp/zp/ch-mmap3 PT_ONETRIP_N=25 PT_ONETRIP_ROUNDS=4 ./ha.test -test.run '^TestRestoreOneTripHarness$' -test.v (go test -c of hosts/host-agent at a31e9ed43): real Cloud Hypervisor v52 fork build under nested KVM on a 16-vCPU box, 25 restores released together per round, 4 alternating rounds per arm, 1 vCPU / 512 MB clones of one capture whose in-VM agent is this commit's, bridge pt-br0 in a network namespace; phases timed as restoreClone's TOTAL line with this package's own functions"
+    },
+    {
+      "name": "post-resume setup, 8 restores at once, old vs one-trip (p90 582 -> 336)",
+      "unit": "ms p50",
+      "before": 543,
+      "after": 309,
+      "n_before": 32,
+      "n_after": 32,
+      "where": "local",
+      "source": "sudo ip netns exec otns env PT_ONETRIP_HARNESS=/var/tmp/zp/mm/x/ot CHBIN=/var/tmp/zp/ch-mmap3 PT_ONETRIP_N=8 PT_ONETRIP_ROUNDS=4 ./ha.test -test.run '^TestRestoreOneTripHarness$' -test.v (go test -c of hosts/host-agent at a31e9ed43): real Cloud Hypervisor v52 fork build under nested KVM on a 16-vCPU box, 8 restores released together per round, 4 alternating rounds per arm, 1 vCPU / 512 MB clones of one capture whose in-VM agent is this commit's, bridge pt-br0 in a network namespace; phases timed as restoreClone's TOTAL line with this package's own functions"
+    },
+    {
+      "name": "restoreClone net= (IP verify + settle), 25 at once (p90 1199 -> 0.3)",
+      "unit": "ms p50",
+      "before": 930,
+      "after": 0.2,
+      "n_before": 100,
+      "n_after": 100,
+      "where": "local",
+      "source": "Same harness run as metrics[0] (restore_one_trip_harness_test.go at a31e9ed43, 25 restores at once, 4 rounds per arm, real Cloud Hypervisor under nested KVM): net= is the bridge join to the verify passing plus the settle; the old arm ran the fast verify and its early settle exec as Prod does (flags.restore_net_fast_verify on), the one-trip arm passed every verify by the guest's own ARP"
+    },
+    {
+      "name": "restoreClone reseed= (one-trip: first answer, reseed and move), 25 at once (p90 682 -> 838)",
+      "unit": "ms p50",
+      "before": 527,
+      "after": 661,
+      "n_before": 100,
+      "n_after": 100,
+      "where": "local",
+      "source": "Same harness run as metrics[0] (25 at once): reseed= for one-trip is restore_init's first answer, which now carries the guest's move; reconf= went 82 -> 0 ms and env= 127 -> 263 ms (the wait for the second answer: env file and identity) at p50"
+    },
+    {
+      "name": "guest's side of the setup in a 20-create burst on Dev (p90 43.6 -> 1.62)",
+      "unit": "ms p50",
+      "before": 31.96,
+      "after": 0.66,
+      "n_before": 20,
+      "n_after": 20,
+      "where": "dev",
+      "source": "TestInGuestSetupWork (hosts/invm-agent netmove_inguest_test.go, go test -c, run by POST /v1/sandboxes/{id}/exec in each of 20 sandboxes of the bench org's node:22 capture tpl_01M91H9H372XFN7JC64Z01ARFS created at once, 2026-12-25 ~22:20Z): old = reseed, 20 ms post-reply sleep, bouncing move, the host's settle and env shell scripts; one-trip = reseed, live move, env file in-process"
+    },
+    {
+      "name": "carrier changes per MAC change in a Dev guest, bounce vs live",
+      "unit": "count",
+      "before": 2,
+      "after": 0,
+      "n_before": 40,
+      "n_after": 40,
+      "where": "dev",
+      "source": "TestInGuestNetMove in 40 Dev sandboxes (two 20-create bursts of tpl_01M91H9H372XFN7JC64Z01ARFS, 2026-12-25): /sys/class/net/eth0/carrier_changes before and after netconfApply (bounce) and netconfApplyLive (live) on the fleet guest kernel 6.8.0-88; eth0 device features bit 23 (CTRL_MAC_ADDR) 0, bit 16 (STATUS) 0, bit 32 (VERSION_1) 1"
+    },
+    {
+      "name": "Prod OVH host restoreClone, 25 restores of a 1-vCPU clone at once: TOTAL p50 (reseed 51, reconf 8, net 134)",
+      "unit": "ms p50",
+      "before": 337,
+      "n": 25,
+      "where": "prod",
+      "source": "the operator's read of the host-agent journal on a Prod OVH host, 2026-12-25: restoreClone TOTAL lines, p50 (p90) TOTAL 337 (459), resume 69 (147), ready 16 (64), reseed 51 (91), reconf 8 (30), attach 3, net 134 (193), net-fast verify p50 101 with flags.restore_net_fast_verify on"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/invm-agent/cmd/invm-agent/netmove_test.go",
+      "kind": "unit",
+      "command": "cd hosts/invm-agent && go test -c -o agent.test ./cmd/invm-agent/ && sudo ./agent.test -test.run 'NetconfApplyLive|LinkLocal|EUI64|GARPFrame|AgainstTheKernel|SendGARP' -test.v (the kernel tests need root: a netns, a veth, ip monitor address)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Without the IPv6 announcement wait, TestNetconfApplyLiveAgainstTheKernelKeepsTheCarrier saw the IPv4 address announced before the new link-local one; with a live set that bounces, carrier changes 2 -> 4. On main netconfApplyLive does not exist."
+    },
+    {
+      "id": "hosts/invm-agent/cmd/invm-agent/restoreinit_test.go",
+      "kind": "unit",
+      "command": "cd hosts/invm-agent && go test -race -run RestoreInit ./cmd/invm-agent/",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the move before the reseed: steps move|entropy|reseed, and a failed reseed still moved the guest (TestRestoreInitWithoutAReseedDoesNothingElse)."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/restore_one_trip_test.go",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race -run 'RestoreInit|OneTrip|FastVerify|TapForwarding|ArpFromSender|RestoreCloneOneTripOrder' ./cmd/host-agent/ and, as root, TestGARPWatchSeesTheAnnouncementOnAndOffTheBridge",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "A verify that ignores the announcement failed TestFastVerifyPassesOnTheGuestsAnnouncement (guest never reachable); accepting an unconfirmed reseed failed TestStartRestoreInitRefusesAGuestThatDidNotReseed."
+    },
+    {
+      "id": "apps/api/src/restoreOneTrip.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/restoreOneTrip.test.ts (bun 1.4.2); also 66 unit files touching the restore payload and the config registry, and bunx tsc --noEmit (0)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the payload line removed from sandboxes.ts: Expected to contain ...restoreOneTripPayload(auth.orgId),"
+    },
+    {
+      "id": "verify/giga/checks_restore_one_trip.py::sandbox.restore_one_trip",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_restore_one_trip (12 pass: the agent's log formats, parsers and verdicts, and the check run end to end against a fake control plane and journal: on passes and puts the override back, a missing one-trip line, a cold round, a bounced carrier or a late IPv6 announcement fails, an old capture or no host access skips); live on the lane at the pre-prod gate",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "A host journal with the TOTAL line and no one-trip line: Fail its host-agent logged no one-trip line; on main the check module does not exist."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "a31e9ed43a6c98383b45dc60299a9e07aa0cfc26",
+      "result": "pass",
+      "detail": "On this commit: invm-agent go test ./... pass and its root kernel tests pass; host-agent cmd/host-agent pass with -skip TestVolSQLite, TestDensify, TestCompact (this box's filesystems), one-trip tests pass with -race; apps/api tsc 0 and 67 unit files pass on bun 1.4.2; giga unit suite 2107 pass; two independent reviews, findings fixed.",
+      "source": "commands in tests[] and metrics[0]"
+    },
+    {
+      "kind": "bench",
+      "commit": "a31e9ed43a6c98383b45dc60299a9e07aa0cfc26",
+      "result": "pass",
+      "detail": "Nested-KVM Cloud Hypervisor harness, 264 restores: every one-trip clone passed its verify by its own ARP, kept the capture's carrier count (2 against 4 for the old way), held the new MAC and its env.",
+      "source": "restore_one_trip_harness_test.go, metrics[0] and metrics[1]"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Dev restoreClone TOTAL phases before and after",
+      "why": "the host-agent journals of Dev hosts were not reachable from this box (no Dev host key; the operator Mac was not connected), and the after arm needs this merged, the hosts rolled and the capture re-made with this agent"
+    },
+    {
+      "what": "Prod restore latency with the flag on",
+      "why": "needs a release, a host roll, re-made captures and the flag; this PR makes no Production write"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs sandbox.restore_one_trip on staging's head after merge"
+    },
+    {
+      "what": "a guest kernel with IPv6 in the harness",
+      "why": "the harness's 7.2.8 guest kernel has no IPv6; the IPv6 ordering is proven by the 6.8.0-88 kernel test and the Dev guests"
+    }
+  ],
+  "rollback": "DELETE /internal/admin/config/flags.restore_one_trip and unset the org override restoreOneTrip (the default, off): the next restore asks the guest the old way. No migration; the agent's new op is inert unless a host sends it.",
+  "links": [
+    "hosts/invm-agent/cmd/invm-agent/netmove.go",
+    "hosts/invm-agent/cmd/invm-agent/restoreinit.go",
+    "hosts/host-agent/cmd/host-agent/restore_one_trip.go",
+    "hosts/host-agent/cmd/host-agent/restore_one_trip_harness_test.go",
+    "hosts/host-agent/cmd/host-agent/snapshot.go",
+    "apps/api/src/config.ts",
+    "verify/giga/checks_restore_one_trip.py"
+  ]
+}

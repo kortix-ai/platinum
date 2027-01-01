@@ -67,8 +67,8 @@ const state: any = {
 const boundKey = (r: { params: any[] }, prefix: string) =>
   r.params.some((p) => typeof p === 'string' && p.startsWith(prefix));
 
-mock.module('./db/client', () => ({
-  db: {
+mock.module('./db/client', () => {
+  const db: any = {
     execute: async (q: any) => {
       const r = rendered(q);
       state.queries.push(r);
@@ -101,10 +101,15 @@ mock.module('./db/client', () => ({
       for (const h of state.handlers) if (r.sql.includes(h.match)) return h.rows;
       return [];
     },
-  },
-}));
+  };
+  // withPaymentLock runs its body in a transaction; the fake runs it inline.
+  db.transaction = async (fn: any) => fn(db);
+  return { db };
+});
 
 mock.module('./credits', () => ({
+  isAutoTopupHold: (r: any) => typeof r === 'string' && (r.startsWith('admin:') || r.startsWith('dispute:')),
+  suspendAutoTopup: async () => {},
   applyCreditAdjustment: async (a: any) => {
     state.adjustCalls.push(a);
     return { applied: true, balanceMicros: -1234, ledgerId: 'cl_x' };
@@ -126,6 +131,7 @@ mock.module('./billingOrders', () => ({
 
 mock.module('./stripe', () => ({
   getStripe: () => ({
+    refunds: { retrieve: async (id: string) => ({ id }) },
     charges: { retrieve: async (id: string) => (state.chargeRetrieve ? state.chargeRetrieve(id) : { id, payment_intent: null, customer: null, metadata: {} }) },
     paymentIntents: { retrieve: async (id: string) => (state.piRetrieve ? state.piRetrieve(id) : { id, customer: null, metadata: {} }) },
     checkout: { sessions: { list: async (a: any) => (state.sessionList ? state.sessionList(a) : { data: [] }) } },
@@ -770,13 +776,13 @@ test('withdrawn + reinstated NET TO ZERO for a BONUS pack too', async () => {
   expect(new Set(state.adjustCalls.map((a: any) => a.idempotencyKey)).size).toBe(2);
 });
 
-test('an unmatched reinstatement is acknowledged without minting credit', async () => {
-  // This is the current webhook contract: absence of a withdrawal record is a
-  // safe no-op. An out-of-order delivery remains a separate durable-journal
-  // follow-up; do not turn a terminal no-op into a permanent Stripe retry.
+test('a reinstatement ahead of its withdrawal is retried without minting credit', async () => {
+  // The payment still holds credit a withdrawal would take, so the withdrawal is
+  // in flight: 5xx makes Stripe redeliver after it lands (acking lost it). A
+  // payment with nothing left to take is still acked as a no-op (int suite).
   resolvableViaLedger();
   state.withdrawalRecorded = false;
-  await expect(handleDisputeFundsReinstated(disputeEvent('charge.dispute.funds_reinstated'))).resolves.toBeUndefined();
+  await expect(handleDisputeFundsReinstated(disputeEvent('charge.dispute.funds_reinstated'))).rejects.toThrow(/before its withdrawal/);
   expect(state.adjustCalls).toHaveLength(0);
   expect(state.audits.map((a: any) => a.action)).toContain('billing.dispute_reinstate_unmatched');
 });

@@ -1,0 +1,1 @@
+ALTER TABLE "hosts" ADD COLUMN "unarchive_refs_v" integer DEFAULT 0 NOT NULL;

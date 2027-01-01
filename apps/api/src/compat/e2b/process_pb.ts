@@ -19,7 +19,7 @@ import type { Message } from '@bufbuild/protobuf'
 /**
  * Describes the file process/process.proto.
  */
-export const file_process_process: GenFile =
+const file_process_process: GenFile =
   /*@__PURE__*/
   fileDesc(
     'ChVwcm9jZXNzL3Byb2Nlc3MucHJvdG8SB3Byb2Nlc3MiSgoDUFRZEh8KBHNpemUYASABKAsyES5wcm9jZXNzLlBUWS5TaXplGiIKBFNpemUSDAoEY29scxgBIAEoDRIMCgRyb3dzGAIgASgNIqEBCg1Qcm9jZXNzQ29uZmlnEgsKA2NtZBgBIAEoCRIMCgRhcmdzGAIgAygJEi4KBGVudnMYAyADKAsyIC5wcm9jZXNzLlByb2Nlc3NDb25maWcuRW52c0VudHJ5EhAKA2N3ZBgEIAEoCUgAiAEBGisKCUVudnNFbnRyeRILCgNrZXkYASABKAkSDQoFdmFsdWUYAiABKAk6AjgBQgYKBF9jd2QiDQoLTGlzdFJlcXVlc3QiXAoLUHJvY2Vzc0luZm8SJgoGY29uZmlnGAEgASgLMhYucHJvY2Vzcy5Qcm9jZXNzQ29uZmlnEgsKA3BpZBgCIAEoDRIQCgN0YWcYAyABKAlIAIgBAUIGCgRfdGFnIjcKDExpc3RSZXNwb25zZRInCglwcm9jZXNzZXMYASADKAsyFC5wcm9jZXNzLlByb2Nlc3NJbmZvIpcBCgxTdGFydFJlcXVlc3QSJwoHcHJvY2VzcxgBIAEoCzIWLnByb2Nlc3MuUHJvY2Vzc0NvbmZpZxIeCgNwdHkYAiABKAsyDC5wcm9jZXNzLlBUWUgAiAEBEhAKA3RhZxgDIAEoCUgBiAEBEhIKBXN0ZGluGAQgASgISAKIAQFCBgoEX3B0eUIGCgRfdGFnQggKBl9zdGRpbiJiCg1VcGRhdGVSZXF1ZXN0EikKB3Byb2Nlc3MYASABKAsyGC5wcm9jZXNzLlByb2Nlc3NTZWxlY3RvchIeCgNwdHkYAiABKAsyDC5wcm9jZXNzLlBUWUgAiAEBQgYKBF9wdHkiEAoOVXBkYXRlUmVzcG9uc2UirwMKDFByb2Nlc3NFdmVudBIxCgVzdGFydBgBIAEoCzIgLnByb2Nlc3MuUHJvY2Vzc0V2ZW50LlN0YXJ0RXZlbnRIABIvCgRkYXRhGAIgASgLMh8ucHJvY2Vzcy5Qcm9jZXNzRXZlbnQuRGF0YUV2ZW50SAASLQoDZW5kGAMgASgLMh4ucHJvY2Vzcy5Qcm9jZXNzRXZlbnQuRW5kRXZlbnRIABI0CglrZWVwYWxpdmUYBCABKAsyHy5wcm9jZXNzLlByb2Nlc3NFdmVudC5LZWVwQWxpdmVIABoZCgpTdGFydEV2ZW50EgsKA3BpZBgBIAEoDRpICglEYXRhRXZlbnQSEAoGc3Rkb3V0GAEgASgMSAASEAoGc3RkZXJyGAIgASgMSAASDQoDcHR5GAMgASgMSABCCAoGb3V0cHV0GlsKCEVuZEV2ZW50EhEKCWV4aXRfY29kZRgBIAEoERIOCgZleGl0ZWQYAiABKAgSDgoGc3RhdHVzGAMgASgJEhIKBWVycm9yGAQgASgJSACIAQFCCAoGX2Vycm9yGgsKCUtlZXBBbGl2ZUIHCgVldmVudCI1Cg1TdGFydFJlc3BvbnNlEiQKBWV2ZW50GAEgASgLMhUucHJvY2Vzcy5Qcm9jZXNzRXZlbnQiNwoPQ29ubmVjdFJlc3BvbnNlEiQKBWV2ZW50GAEgASgLMhUucHJvY2Vzcy5Qcm9jZXNzRXZlbnQiYwoQU2VuZElucHV0UmVxdWVzdBIpCgdwcm9jZXNzGAEgASgLMhgucHJvY2Vzcy5Qcm9jZXNzU2VsZWN0b3ISJAoFaW5wdXQYAiABKAsyFS5wcm9jZXNzLlByb2Nlc3NJbnB1dCITChFTZW5kSW5wdXRSZXNwb25zZSI3CgxQcm9jZXNzSW5wdXQSDwoFc3RkaW4YASABKAxIABINCgNwdHkYAiABKAxIAEIHCgVpbnB1dCLCAgoSU3RyZWFtSW5wdXRSZXF1ZXN0EjcKBXN0YXJ0GAEgASgLMiYucHJvY2Vzcy5TdHJlYW1JbnB1dFJlcXVlc3QuU3RhcnRFdmVudEgAEjUKBGRhdGEYAiABKAsyJS5wcm9jZXNzLlN0cmVhbUlucHV0UmVxdWVzdC5EYXRhRXZlbnRIABI6CglrZWVwYWxpdmUYAyABKAsyJS5wcm9jZXNzLlN0cmVhbUlucHV0UmVxdWVzdC5LZWVwQWxpdmVIABo3CgpTdGFydEV2ZW50EikKB3Byb2Nlc3MYASABKAsyGC5wcm9jZXNzLlByb2Nlc3NTZWxlY3RvchoxCglEYXRhRXZlbnQSJAoFaW5wdXQYAiABKAsyFS5wcm9jZXNzLlByb2Nlc3NJbnB1dBoLCglLZWVwQWxpdmVCBwoFZXZlbnQiFQoTU3RyZWFtSW5wdXRSZXNwb25zZSJfChFTZW5kU2lnbmFsUmVxdWVzdBIpCgdwcm9jZXNzGAEgASgLMhgucHJvY2Vzcy5Qcm9jZXNzU2VsZWN0b3ISHwoGc2lnbmFsGAIgASgOMg8ucHJvY2Vzcy5TaWduYWwiFAoSU2VuZFNpZ25hbFJlc3BvbnNlIj4KEUNsb3NlU3RkaW5SZXF1ZXN0EikKB3Byb2Nlc3MYASABKAsyGC5wcm9jZXNzLlByb2Nlc3NTZWxlY3RvciIUChJDbG9zZVN0ZGluUmVzcG9uc2UiOwoOQ29ubmVjdFJlcXVlc3QSKQoHcHJvY2VzcxgBIAEoCzIYLnByb2Nlc3MuUHJvY2Vzc1NlbGVjdG9yIjsKD1Byb2Nlc3NTZWxlY3RvchINCgNwaWQYASABKA1IABINCgN0YWcYAiABKAlIAEIKCghzZWxlY3RvcipICgZTaWduYWwSFgoSU0lHTkFMX1VOU1BFQ0lGSUVEEAASEgoOU0lHTkFMX1NJR1RFUk0QDxISCg5TSUdOQUxfU0lHS0lMTBAJMpEECgdQcm9jZXNzEjMKBExpc3QSFC5wcm9jZXNzLkxpc3RSZXF1ZXN0GhUucHJvY2Vzcy5MaXN0UmVzcG9uc2USPgoHQ29ubmVjdBIXLnByb2Nlc3MuQ29ubmVjdFJlcXVlc3QaGC5wcm9jZXNzLkNvbm5lY3RSZXNwb25zZTABEjgKBVN0YXJ0EhUucHJvY2Vzcy5TdGFydFJlcXVlc3QaFi5wcm9jZXNzLlN0YXJ0UmVzcG9uc2UwARI5CgZVcGRhdGUSFi5wcm9jZXNzLlVwZGF0ZVJlcXVlc3QaFy5wcm9jZXNzLlVwZGF0ZVJlc3BvbnNlEkoKC1N0cmVhbUlucHV0EhsucHJvY2Vzcy5TdHJlYW1JbnB1dFJlcXVlc3QaHC5wcm9jZXNzLlN0cmVhbUlucHV0UmVzcG9uc2UoARJCCglTZW5kSW5wdXQSGS5wcm9jZXNzLlNlbmRJbnB1dFJlcXVlc3QaGi5wcm9jZXNzLlNlbmRJbnB1dFJlc3BvbnNlEkUKClNlbmRTaWduYWwSGi5wcm9jZXNzLlNlbmRTaWduYWxSZXF1ZXN0GhsucHJvY2Vzcy5TZW5kU2lnbmFsUmVzcG9uc2USRQoKQ2xvc2VTdGRpbhIaLnByb2Nlc3MuQ2xvc2VTdGRpblJlcXVlc3QaGy5wcm9jZXNzLkNsb3NlU3RkaW5SZXNwb25zZUJXCgtjb20ucHJvY2Vzc0IMUHJvY2Vzc1Byb3RvUAGiAgNQWFiqAgdQcm9jZXNzygIHUHJvY2Vzc+ICE1Byb2Nlc3NcR1BCTWV0YWRhdGHqAgdQcm9jZXNzYgZwcm90bzM'
@@ -28,7 +28,7 @@ export const file_process_process: GenFile =
 /**
  * @generated from message process.PTY
  */
-export type PTY = Message<'process.PTY'> & {
+type PTY = Message<'process.PTY'> & {
   /**
    * @generated from field: process.PTY.Size size = 1;
    */
@@ -39,14 +39,14 @@ export type PTY = Message<'process.PTY'> & {
  * Describes the message process.PTY.
  * Use `create(PTYSchema)` to create a new message.
  */
-export const PTYSchema: GenMessage<PTY> =
+const PTYSchema: GenMessage<PTY> =
   /*@__PURE__*/
   messageDesc(file_process_process, 0)
 
 /**
  * @generated from message process.PTY.Size
  */
-export type PTY_Size = Message<'process.PTY.Size'> & {
+type PTY_Size = Message<'process.PTY.Size'> & {
   /**
    * @generated from field: uint32 cols = 1;
    */
@@ -62,14 +62,14 @@ export type PTY_Size = Message<'process.PTY.Size'> & {
  * Describes the message process.PTY.Size.
  * Use `create(PTY_SizeSchema)` to create a new message.
  */
-export const PTY_SizeSchema: GenMessage<PTY_Size> =
+const PTY_SizeSchema: GenMessage<PTY_Size> =
   /*@__PURE__*/
   messageDesc(file_process_process, 0, 0)
 
 /**
  * @generated from message process.ProcessConfig
  */
-export type ProcessConfig = Message<'process.ProcessConfig'> & {
+type ProcessConfig = Message<'process.ProcessConfig'> & {
   /**
    * @generated from field: string cmd = 1;
    */
@@ -95,14 +95,14 @@ export type ProcessConfig = Message<'process.ProcessConfig'> & {
  * Describes the message process.ProcessConfig.
  * Use `create(ProcessConfigSchema)` to create a new message.
  */
-export const ProcessConfigSchema: GenMessage<ProcessConfig> =
+const ProcessConfigSchema: GenMessage<ProcessConfig> =
   /*@__PURE__*/
   messageDesc(file_process_process, 1)
 
 /**
  * @generated from message process.ListRequest
  */
-export type ListRequest = Message<'process.ListRequest'> & {}
+type ListRequest = Message<'process.ListRequest'> & {}
 
 /**
  * Describes the message process.ListRequest.
@@ -115,7 +115,7 @@ export const ListRequestSchema: GenMessage<ListRequest> =
 /**
  * @generated from message process.ProcessInfo
  */
-export type ProcessInfo = Message<'process.ProcessInfo'> & {
+type ProcessInfo = Message<'process.ProcessInfo'> & {
   /**
    * @generated from field: process.ProcessConfig config = 1;
    */
@@ -136,14 +136,14 @@ export type ProcessInfo = Message<'process.ProcessInfo'> & {
  * Describes the message process.ProcessInfo.
  * Use `create(ProcessInfoSchema)` to create a new message.
  */
-export const ProcessInfoSchema: GenMessage<ProcessInfo> =
+const ProcessInfoSchema: GenMessage<ProcessInfo> =
   /*@__PURE__*/
   messageDesc(file_process_process, 3)
 
 /**
  * @generated from message process.ListResponse
  */
-export type ListResponse = Message<'process.ListResponse'> & {
+type ListResponse = Message<'process.ListResponse'> & {
   /**
    * @generated from field: repeated process.ProcessInfo processes = 1;
    */
@@ -161,7 +161,7 @@ export const ListResponseSchema: GenMessage<ListResponse> =
 /**
  * @generated from message process.StartRequest
  */
-export type StartRequest = Message<'process.StartRequest'> & {
+type StartRequest = Message<'process.StartRequest'> & {
   /**
    * @generated from field: process.ProcessConfig process = 1;
    */
@@ -194,7 +194,7 @@ export const StartRequestSchema: GenMessage<StartRequest> =
 /**
  * @generated from message process.UpdateRequest
  */
-export type UpdateRequest = Message<'process.UpdateRequest'> & {
+type UpdateRequest = Message<'process.UpdateRequest'> & {
   /**
    * @generated from field: process.ProcessSelector process = 1;
    */
@@ -217,7 +217,7 @@ export const UpdateRequestSchema: GenMessage<UpdateRequest> =
 /**
  * @generated from message process.UpdateResponse
  */
-export type UpdateResponse = Message<'process.UpdateResponse'> & {}
+type UpdateResponse = Message<'process.UpdateResponse'> & {}
 
 /**
  * Describes the message process.UpdateResponse.
@@ -230,7 +230,7 @@ export const UpdateResponseSchema: GenMessage<UpdateResponse> =
 /**
  * @generated from message process.ProcessEvent
  */
-export type ProcessEvent = Message<'process.ProcessEvent'> & {
+type ProcessEvent = Message<'process.ProcessEvent'> & {
   /**
    * @generated from oneof process.ProcessEvent.event
    */
@@ -270,14 +270,14 @@ export type ProcessEvent = Message<'process.ProcessEvent'> & {
  * Describes the message process.ProcessEvent.
  * Use `create(ProcessEventSchema)` to create a new message.
  */
-export const ProcessEventSchema: GenMessage<ProcessEvent> =
+const ProcessEventSchema: GenMessage<ProcessEvent> =
   /*@__PURE__*/
   messageDesc(file_process_process, 8)
 
 /**
  * @generated from message process.ProcessEvent.StartEvent
  */
-export type ProcessEvent_StartEvent =
+type ProcessEvent_StartEvent =
   Message<'process.ProcessEvent.StartEvent'> & {
     /**
      * @generated from field: uint32 pid = 1;
@@ -289,14 +289,14 @@ export type ProcessEvent_StartEvent =
  * Describes the message process.ProcessEvent.StartEvent.
  * Use `create(ProcessEvent_StartEventSchema)` to create a new message.
  */
-export const ProcessEvent_StartEventSchema: GenMessage<ProcessEvent_StartEvent> =
+const ProcessEvent_StartEventSchema: GenMessage<ProcessEvent_StartEvent> =
   /*@__PURE__*/
   messageDesc(file_process_process, 8, 0)
 
 /**
  * @generated from message process.ProcessEvent.DataEvent
  */
-export type ProcessEvent_DataEvent =
+type ProcessEvent_DataEvent =
   Message<'process.ProcessEvent.DataEvent'> & {
     /**
      * @generated from oneof process.ProcessEvent.DataEvent.output
@@ -330,14 +330,14 @@ export type ProcessEvent_DataEvent =
  * Describes the message process.ProcessEvent.DataEvent.
  * Use `create(ProcessEvent_DataEventSchema)` to create a new message.
  */
-export const ProcessEvent_DataEventSchema: GenMessage<ProcessEvent_DataEvent> =
+const ProcessEvent_DataEventSchema: GenMessage<ProcessEvent_DataEvent> =
   /*@__PURE__*/
   messageDesc(file_process_process, 8, 1)
 
 /**
  * @generated from message process.ProcessEvent.EndEvent
  */
-export type ProcessEvent_EndEvent = Message<'process.ProcessEvent.EndEvent'> & {
+type ProcessEvent_EndEvent = Message<'process.ProcessEvent.EndEvent'> & {
   /**
    * @generated from field: sint32 exit_code = 1;
    */
@@ -363,28 +363,28 @@ export type ProcessEvent_EndEvent = Message<'process.ProcessEvent.EndEvent'> & {
  * Describes the message process.ProcessEvent.EndEvent.
  * Use `create(ProcessEvent_EndEventSchema)` to create a new message.
  */
-export const ProcessEvent_EndEventSchema: GenMessage<ProcessEvent_EndEvent> =
+const ProcessEvent_EndEventSchema: GenMessage<ProcessEvent_EndEvent> =
   /*@__PURE__*/
   messageDesc(file_process_process, 8, 2)
 
 /**
  * @generated from message process.ProcessEvent.KeepAlive
  */
-export type ProcessEvent_KeepAlive =
+type ProcessEvent_KeepAlive =
   Message<'process.ProcessEvent.KeepAlive'> & {}
 
 /**
  * Describes the message process.ProcessEvent.KeepAlive.
  * Use `create(ProcessEvent_KeepAliveSchema)` to create a new message.
  */
-export const ProcessEvent_KeepAliveSchema: GenMessage<ProcessEvent_KeepAlive> =
+const ProcessEvent_KeepAliveSchema: GenMessage<ProcessEvent_KeepAlive> =
   /*@__PURE__*/
   messageDesc(file_process_process, 8, 3)
 
 /**
  * @generated from message process.StartResponse
  */
-export type StartResponse = Message<'process.StartResponse'> & {
+type StartResponse = Message<'process.StartResponse'> & {
   /**
    * @generated from field: process.ProcessEvent event = 1;
    */
@@ -402,7 +402,7 @@ export const StartResponseSchema: GenMessage<StartResponse> =
 /**
  * @generated from message process.ConnectResponse
  */
-export type ConnectResponse = Message<'process.ConnectResponse'> & {
+type ConnectResponse = Message<'process.ConnectResponse'> & {
   /**
    * @generated from field: process.ProcessEvent event = 1;
    */
@@ -420,7 +420,7 @@ export const ConnectResponseSchema: GenMessage<ConnectResponse> =
 /**
  * @generated from message process.SendInputRequest
  */
-export type SendInputRequest = Message<'process.SendInputRequest'> & {
+type SendInputRequest = Message<'process.SendInputRequest'> & {
   /**
    * @generated from field: process.ProcessSelector process = 1;
    */
@@ -443,7 +443,7 @@ export const SendInputRequestSchema: GenMessage<SendInputRequest> =
 /**
  * @generated from message process.SendInputResponse
  */
-export type SendInputResponse = Message<'process.SendInputResponse'> & {}
+type SendInputResponse = Message<'process.SendInputResponse'> & {}
 
 /**
  * Describes the message process.SendInputResponse.
@@ -456,7 +456,7 @@ export const SendInputResponseSchema: GenMessage<SendInputResponse> =
 /**
  * @generated from message process.ProcessInput
  */
-export type ProcessInput = Message<'process.ProcessInput'> & {
+type ProcessInput = Message<'process.ProcessInput'> & {
   /**
    * @generated from oneof process.ProcessInput.input
    */
@@ -482,14 +482,14 @@ export type ProcessInput = Message<'process.ProcessInput'> & {
  * Describes the message process.ProcessInput.
  * Use `create(ProcessInputSchema)` to create a new message.
  */
-export const ProcessInputSchema: GenMessage<ProcessInput> =
+const ProcessInputSchema: GenMessage<ProcessInput> =
   /*@__PURE__*/
   messageDesc(file_process_process, 13)
 
 /**
  * @generated from message process.StreamInputRequest
  */
-export type StreamInputRequest = Message<'process.StreamInputRequest'> & {
+type StreamInputRequest = Message<'process.StreamInputRequest'> & {
   /**
    * @generated from oneof process.StreamInputRequest.event
    */
@@ -529,7 +529,7 @@ export const StreamInputRequestSchema: GenMessage<StreamInputRequest> =
 /**
  * @generated from message process.StreamInputRequest.StartEvent
  */
-export type StreamInputRequest_StartEvent =
+type StreamInputRequest_StartEvent =
   Message<'process.StreamInputRequest.StartEvent'> & {
     /**
      * @generated from field: process.ProcessSelector process = 1;
@@ -541,14 +541,14 @@ export type StreamInputRequest_StartEvent =
  * Describes the message process.StreamInputRequest.StartEvent.
  * Use `create(StreamInputRequest_StartEventSchema)` to create a new message.
  */
-export const StreamInputRequest_StartEventSchema: GenMessage<StreamInputRequest_StartEvent> =
+const StreamInputRequest_StartEventSchema: GenMessage<StreamInputRequest_StartEvent> =
   /*@__PURE__*/
   messageDesc(file_process_process, 14, 0)
 
 /**
  * @generated from message process.StreamInputRequest.DataEvent
  */
-export type StreamInputRequest_DataEvent =
+type StreamInputRequest_DataEvent =
   Message<'process.StreamInputRequest.DataEvent'> & {
     /**
      * @generated from field: process.ProcessInput input = 2;
@@ -560,28 +560,28 @@ export type StreamInputRequest_DataEvent =
  * Describes the message process.StreamInputRequest.DataEvent.
  * Use `create(StreamInputRequest_DataEventSchema)` to create a new message.
  */
-export const StreamInputRequest_DataEventSchema: GenMessage<StreamInputRequest_DataEvent> =
+const StreamInputRequest_DataEventSchema: GenMessage<StreamInputRequest_DataEvent> =
   /*@__PURE__*/
   messageDesc(file_process_process, 14, 1)
 
 /**
  * @generated from message process.StreamInputRequest.KeepAlive
  */
-export type StreamInputRequest_KeepAlive =
+type StreamInputRequest_KeepAlive =
   Message<'process.StreamInputRequest.KeepAlive'> & {}
 
 /**
  * Describes the message process.StreamInputRequest.KeepAlive.
  * Use `create(StreamInputRequest_KeepAliveSchema)` to create a new message.
  */
-export const StreamInputRequest_KeepAliveSchema: GenMessage<StreamInputRequest_KeepAlive> =
+const StreamInputRequest_KeepAliveSchema: GenMessage<StreamInputRequest_KeepAlive> =
   /*@__PURE__*/
   messageDesc(file_process_process, 14, 2)
 
 /**
  * @generated from message process.StreamInputResponse
  */
-export type StreamInputResponse = Message<'process.StreamInputResponse'> & {}
+type StreamInputResponse = Message<'process.StreamInputResponse'> & {}
 
 /**
  * Describes the message process.StreamInputResponse.
@@ -594,7 +594,7 @@ export const StreamInputResponseSchema: GenMessage<StreamInputResponse> =
 /**
  * @generated from message process.SendSignalRequest
  */
-export type SendSignalRequest = Message<'process.SendSignalRequest'> & {
+type SendSignalRequest = Message<'process.SendSignalRequest'> & {
   /**
    * @generated from field: process.ProcessSelector process = 1;
    */
@@ -617,7 +617,7 @@ export const SendSignalRequestSchema: GenMessage<SendSignalRequest> =
 /**
  * @generated from message process.SendSignalResponse
  */
-export type SendSignalResponse = Message<'process.SendSignalResponse'> & {}
+type SendSignalResponse = Message<'process.SendSignalResponse'> & {}
 
 /**
  * Describes the message process.SendSignalResponse.
@@ -630,7 +630,7 @@ export const SendSignalResponseSchema: GenMessage<SendSignalResponse> =
 /**
  * @generated from message process.CloseStdinRequest
  */
-export type CloseStdinRequest = Message<'process.CloseStdinRequest'> & {
+type CloseStdinRequest = Message<'process.CloseStdinRequest'> & {
   /**
    * @generated from field: process.ProcessSelector process = 1;
    */
@@ -648,7 +648,7 @@ export const CloseStdinRequestSchema: GenMessage<CloseStdinRequest> =
 /**
  * @generated from message process.CloseStdinResponse
  */
-export type CloseStdinResponse = Message<'process.CloseStdinResponse'> & {}
+type CloseStdinResponse = Message<'process.CloseStdinResponse'> & {}
 
 /**
  * Describes the message process.CloseStdinResponse.
@@ -661,7 +661,7 @@ export const CloseStdinResponseSchema: GenMessage<CloseStdinResponse> =
 /**
  * @generated from message process.ConnectRequest
  */
-export type ConnectRequest = Message<'process.ConnectRequest'> & {
+type ConnectRequest = Message<'process.ConnectRequest'> & {
   /**
    * @generated from field: process.ProcessSelector process = 1;
    */
@@ -705,7 +705,7 @@ export type ProcessSelector = Message<'process.ProcessSelector'> & {
  * Describes the message process.ProcessSelector.
  * Use `create(ProcessSelectorSchema)` to create a new message.
  */
-export const ProcessSelectorSchema: GenMessage<ProcessSelector> =
+const ProcessSelectorSchema: GenMessage<ProcessSelector> =
   /*@__PURE__*/
   messageDesc(file_process_process, 21)
 
@@ -732,14 +732,14 @@ export enum Signal {
 /**
  * Describes the enum process.Signal.
  */
-export const SignalSchema: GenEnum<Signal> =
+const SignalSchema: GenEnum<Signal> =
   /*@__PURE__*/
   enumDesc(file_process_process, 0)
 
 /**
  * @generated from service process.Process
  */
-export const Process: GenService<{
+const Process: GenService<{
   /**
    * @generated from rpc process.Process.List
    */

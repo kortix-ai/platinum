@@ -170,7 +170,7 @@ describe('daytona response fields track real state', () => {
   });
 });
 
-describe('daytona create mapping: volumes + network', () => {
+describe('daytona create mapping: network', () => {
   it('maps networkBlockAll onto a deny-all policy', () => {
     expect(dt.toNeutralCreate({ snapshot: 'pt-base', networkBlockAll: true }).network)
       .toEqual({ deny_out: ['0.0.0.0/0'] });
@@ -195,16 +195,6 @@ describe('daytona create mapping: volumes + network', () => {
     expect(dt.toNeutralCreate({ networkAllowList: '' }).network).toBeUndefined();
   });
 
-  it('preserves explicit attachment descriptors and keeps bare ids as legacy shorthand', () => {
-    const spec = dt.toNeutralCreate({ volumes: [{ volumeId: 'vol_1', mountPath: '/data', subpath: 'alice', mode: 'ro' }, 'vol_2'] });
-    expect(spec.volumeAttachments).toEqual([{ volumeId: 'vol_1', mountPath: '/data', subpath: 'alice', mode: 'ro' }]);
-    expect(spec.volumeIds).toEqual(['vol_2']);
-    expect(dt.toNeutralCreate({ volumes: ['vol_3'] }).volumeIds).toEqual(['vol_3']);
-    expect(dt.toNeutralCreate({ snapshot: 'pt-base' }).volumeIds).toBeUndefined();
-    expect(dt.toNeutralCreate({ volumes: [] }).volumeIds).toBeUndefined();
-    expect(dt.toNeutralCreate({ volumes: [{ mountPath: '/data' }] }).volumeIds).toBeUndefined();
-  });
-
   // The two halves have to agree: what create stores must read back as what the
   // caller asked for. normalizeNetwork is the real validator the native route runs.
   it('round-trips create policy -> stored policy -> response flag', () => {
@@ -215,5 +205,43 @@ describe('daytona create mapping: volumes + network', () => {
     expect(flag({ network: stored({ networkBlockAll: true }) })).toBe(true);
     expect(flag({ network: stored({ networkAllowList: '10.0.0.0/8' }) })).toBe(false);
     expect(flag({ network: stored({ domainAllowList: 'example.com' }) })).toBe(false);
+  });
+});
+
+// giga C5 / C2 (2026-10-16): labels and e2b metadata are what the CALLER set,
+// as Dict[str, str]; the Python Daytona SDK requires `kvm`.
+describe('caller metadata only, and the fields the SDK models require', () => {
+  const bookkeeping = {
+    team: 'giga', giga_run: 'r1', batch: 4,
+    agent: { ready: true }, res: { cpuPct: 1.1 }, vmDisk: { usedPct: 3 },
+    exposures: { '3000': { public: false, has_token: true, generation: 0 } },
+    network: { deny: [], allow: [] }, revoked_generations: { '3000': [1] },
+    forkedFrom: 'sbx_PARENT', snapshotId: 'snap_1', diskGrow: { at: 1 },
+    // giga compat.metadata_roundtrip, Dev 2026-10-31: the heartbeat's live-resize
+    // range showed up in labels once hosts reported it.
+    liveResizeRange: { maxCpu: 4, minRamMb: 1024, maxRamMb: 4096 }, liveResize: { claim: 'c1' },
+    last_start: { at: 1 }, last_stop: { at: 1 },
+  };
+  // NeutralSandbox types metadata as str→str; real rows hold objects, which is the point.
+  const n = () => ({ ...rowToNeutral(sampleRow), metadata: bookkeeping } as unknown as NeutralSandbox);
+  const want = { team: 'giga', giga_run: 'r1', batch: '4' };
+
+  it('daytona labels carry no platform key, and every value is a string', () => {
+    const d = dt.toDaytonaSandbox(n(), 'sbx.example.dev', 'https://toolbox.example.dev', 'org_test');
+    expect(d.labels).toEqual(want);
+  });
+
+  it('e2b metadata carries no platform key, and every value is a string', () => {
+    expect(e2b.toE2bSandbox(n()).metadata).toEqual(want);
+  });
+
+  it('platform keys still drive the fields derived from them', () => {
+    const d = dt.toDaytonaSandbox(n(), 'sbx.example.dev', 'https://toolbox.example.dev', 'org_test');
+    expect(d.public).toBe(false);   // read from metadata.exposures, which is not a label
+  });
+
+  it('daytona Sandbox has kvm=false (microVM guests have no /dev/kvm)', () => {
+    const d = dt.toDaytonaSandbox(n(), 'sbx.example.dev', 'https://toolbox.example.dev', 'org_test');
+    expect(d.kvm).toBe(false);
   });
 });

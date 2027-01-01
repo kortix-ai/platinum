@@ -1,0 +1,23 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "resident-start-claim-batch",
+  "pr": 3107,
+  "commit": "719aa31b366f",
+  "claim": "Resident START uses 4 sequential database round trips instead of 5; mounted START uses 5 instead of 6 with a fresh post-claim placement snapshot.",
+  "metrics": [
+    {"name": "bench: resident START sequential database round trips", "unit": "RT", "before": 5, "after": 4, "n": 1, "where": "bench", "source": "bin/rt base8aa02d5b run20261108T154559-8aa02d5b3396-27948; candidate719aa31b run20261108T153334-719aa31b366f-10317. Pre-enqueue count also5 to4."},
+    {"name": "bench: mounted START sequential database round trips", "unit": "RT", "before": 6, "after": 5, "n": 1, "where": "bench", "source": "bin/rt base8aa02d5b run20261108T155215-8aa02d5b3396-26600; candidate719aa31b run20261108T153958-719aa31b366f-19574. Other11 totals unchanged; pre-enqueue6 to5."}
+  ],
+  "tests": [
+    {"id": "apps/api/src/sandboxStartClaim.int.test.ts::facts SELECT failure after a successful UPDATE rolls everything back", "kind": "integration", "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:55432/climb_tests bun test src/sandboxStartClaim.int.test.ts", "result": "pass", "fails_without_change": true, "without_change": "Replace only claimResidentStart with prior autocommit claim followed by placement read; inject division-by-zero in either read connection shape. Test fails at164: expected stopped, got starting. Restore committing batch: all12 pass."},
+    {"id": "verify/giga/checks_resident_mount_start.py::volume.deep.resident_mounted_start_cycles", "kind": "giga", "command": "PYTHONPATH=verify/giga python3 -m unittest verify/giga/test_resident_mount_start.py", "result": "pass", "fails_without_change": false, "without_change": "Local oracle validation only:3 tests verify correctness registration, two distinct dirty-write stop/start cycles, lost mount identity refusal and corrupt bytes refusal. Candidate live check has not run; release lane must run it."}
+  ],
+  "eval": [
+    {"kind": "bench", "commit": "719aa31b366f", "result": "pass", "detail": "Independent ship gate accepted START5 to4 and mounted START6 to5 RT, all11 other scenarios unchanged; host and guest trees identical to base. Merged main without rebasing; focused local tests and TypeScript pass, pending fresh official count of repair head.", "source": "bench ship accepted20261108T155834-climb_resident-start-claim-batch-719aa31b366f.md; base runs154559/155215 and candidate153334/153958 from2026-11-08. Local12 claim,10 atomic,12 mounted,7 admission,21 idempotency tests and3 oracle tests pass."}
+  ],
+  "not_measured": [
+    {"what": "Live candidate dynamic check, preproduction gate and production wall-clock latency", "why": "No lane or Development API credential in this session. Local oracle validation is not a live result. Existing registered public API check exercises resident mounted START and must pass on the release lane before promotion."},
+    {"what": "Green CI for the repaired evidence commit", "why": "Operator reports missing dynamic-test evidence and feature-evidence red. This commit supplies the missing file; focused suites pass locally, but no claim that the next remote CI run is green."}
+  ],
+  "rollback": "Revert PR3107. No schema change; resident START returns to separate autocommit claim and placement reply flights. Archived settlement and final claim fencing stay unchanged."
+}

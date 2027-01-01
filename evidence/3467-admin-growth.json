@@ -1,0 +1,113 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "admin-growth",
+  "pr": 3467,
+  "commit": "cf80e93e24c6abce42e5d21b7b4dc037b3e33a6d",
+  "claim": "Admins get a growth section: 7/30/90-day signups, came back, paid or promo, every promo code and mailed-card QR opens, read in 11-40 ms on prod data instead of 11.7 s.",
+  "metrics": [
+    {
+      "name": "90-day signups query, EXPLAIN ANALYZE execution time on prod data",
+      "unit": "ms",
+      "before": 11660.6,
+      "after": 40.5,
+      "n_before": 1,
+      "n_after": 3,
+      "where": "prod",
+      "source": "the rendered signupsQuery(now - 90 d) under EXPLAIN (ANALYZE, BUFFERS) through psql on the EU CP with default_transaction_read_only=on; before = the first draft that summed every usage ledger row per home org (13,747 pages read); after = the shipped query, 3 runs: 11.2, 13.4, 40.5 ms"
+    },
+    {
+      "name": "promotions-with-outcomes query, EXPLAIN ANALYZE execution time on prod data",
+      "unit": "ms",
+      "before": 1156.5,
+      "after": 1.97,
+      "n_before": 1,
+      "n_after": 3,
+      "where": "prod",
+      "source": "same method, promotionsQuery(now - 90 d); before = EXISTS on sandboxes that walked sandboxes_created_org_idx from each claim (12,197 rows removed by filter per claim, 84 loops); after = the first usage debit on credit_ledger_org_time_idx: 1.90, 1.90, 1.97 ms"
+    },
+    {
+      "name": "7-day customers who came back, report vs a hand count of the same prod rows",
+      "unit": "users",
+      "before": 9,
+      "after": 9,
+      "n": 14,
+      "where": "prod",
+      "source": "before: hand count from bauth_session, api_keys.last_used_at and sandboxes for the 14 customers older than 12 h (2026-11-15 22:10Z); after: readGrowth(7) shaped by apps/api/src/adminGrowth.ts over the same read-only queries: came_back 9 of judged 14, signups 16, internal 2, paid 2 for $40.00"
+    },
+    {
+      "name": "spend from billing_usage_period_org vs the sum of usage ledger debits, largest gap per workspace",
+      "unit": "USD",
+      "after": 0.0007,
+      "n": 16,
+      "where": "prod",
+      "source": "per home workspace of every user created in 14 days: sum(debited_micros) from billing_usage_period_org vs sum(-amount_micros) of credit_ledger type usage; 16 workspaces with spend, largest difference $0.0007 (it@dekkproff.no's workspace, $125.5061 vs $125.5055)"
+    },
+    {
+      "name": "growth.json read through the live API, fresh window (no cache)",
+      "unit": "ms",
+      "after": 9.0,
+      "n": 1,
+      "where": "bench",
+      "source": "verify/giga admin.growth_report via giga.py run --target local-growth against bun src/server.ts with this commit's files on the bench CP (private Postgres 16, giga-pr user), run 20261115T224408: growth_fresh_read_ms 9.0, growth_read_ms 57.7 (first read after a restart); the previous draft's runs read 7.9-8.0"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_growth.py::admin.growth_report",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_growth; live: GIGA_TARGETS=targets.json python3 giga.py run --target local-growth --check admin.growth_report (bun src/server.ts at this commit, bench CP, private Postgres 16)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the .route('/', adminGrowthRoute) line removed from apps/api/src/api/admin.ts the check failed: GET /internal/admin/growth.json?days=7 -> 404 {'error': 'no such route'}; restored: pass, growth_read_ms 2.5-57.7, growth_fresh_read_ms 7.9-9.0"
+    },
+    {
+      "id": "apps/api/src/api/adminGrowth.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:55433/platinum_test bun test src/api/adminGrowth.int.test.ts (bun 1.4.2, Postgres 16, both migration lanes applied)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "first draft passed the window start as a Date: 3 of 3 failed (TypeError: Received an instance of Date). Mutant 1, home-workspace rule removed: the joiner of a busy older org read sandboxes 1, wanted 0. Mutant 2, admin-alias detection removed: Expected 'admin alias', Received null. Restored: 3 pass"
+    },
+    {
+      "id": "apps/api/src/adminGrowth.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/adminGrowth.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the first shaping counted billed compute as a return; on prod data that read came_back 10 of 14 against the hand count of 9 (a sandbox left running); the test 'billed compute alone is not a return' pins the fix"
+    },
+    {
+      "id": "apps/web/test/growth-admin.test.ts",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test (bun 1.3.14): 363 pass, 0 fail; tsc --noEmit clean; next build compiled",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "admin growth tabs rendered with prod-shaped data",
+      "kind": "visual",
+      "command": "next dev with NEXT_PUBLIC_API_ORIGIN at a local mock serving growth.json built from prod by the shipped shaping code; headless Chrome at 1440x900 and 390x844 on #growth/signups and #growth/campaigns",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "cf80e93e24c6abce42e5d21b7b4dc037b3e33a6d",
+      "result": "pass",
+      "detail": "admin.growth_report passed against the API with this commit's files (run 20261115T224408): made a card, recorded an open and a self click signed out, found uses 1, last-window 1, self 1 in growth.json, then disabled the card; 25 bun tests passed on the same database. 5 runs of the previous draft passed the same check before",
+      "source": "/var/lib/climb-bridge/growth-test on the bench CP as giga-pr: git archive of this commit, private Postgres 16 on 127.0.0.1:55433, giga.py run --out growth.jsonl and growth2.jsonl"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test on the lane and growth.json on prod after deploy",
+      "why": "the lane run comes from Benchmaxxer / dynamic on this PR head; the prod read follows the promotion, and its timing goes into a follow-up commit"
+    }
+  ],
+  "rollback": "git revert of this PR (no migration, no config); the growth section and /internal/admin/growth.json disappear, nothing else reads them",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3467"
+  ]
+}

@@ -1,0 +1,119 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "vol-mounts-replica-index",
+  "pr": 3304,
+  "commit": "c0bf55406de75f07260a2980b8981adac62b2ead",
+  "claim": "Node replica attachment reads probe a partial index on volume_mounts.replica_id: at 10,000 attachments the create-time affinity read goes from 214,379 to 7,630 buffers.",
+  "metrics": [
+    {
+      "name": "affinity_read_buffers_per_create",
+      "unit": "shared buffers",
+      "before": 214379,
+      "after": 7630,
+      "n": 2,
+      "where": "local",
+      "source": "Throwaway DB vol10k_ridx_test (both migration lanes), one volume with 10,000 live node attachments over 100 open replicas on 100 hosts plus 5,000 ended ones, and another volume's 20,000 live private mounts; bun test src/vol/replicaMountsIndex.int.test.ts, EXPLAIN (ANALYZE, BUFFERS) of mounts.ts affinitySnapshot under a forced generic plan, with volume_mounts_live_replica_idx dropped (before) and built (after)"
+    },
+    {
+      "name": "detach_release_check_buffers",
+      "unit": "shared buffers",
+      "before": 2201,
+      "after": 3,
+      "n": 2,
+      "where": "local",
+      "source": "Same DB and test: nodeReplicas.ts releaseReplica's SELECT id FROM volume_mounts WHERE replica_id = $1 AND unmounted_at IS NULL LIMIT 1 (before: Seq Scan; after: Bitmap Index Scan on volume_mounts_live_replica_idx)"
+    },
+    {
+      "name": "idle_replica_reaper_buffers",
+      "unit": "shared buffers",
+      "before": 3305,
+      "after": 303,
+      "n": 2,
+      "where": "local",
+      "source": "Same DB and test: nodeReplicas.ts reapIdleReplicas' SELECT, from the source (before: Hash Join over a Seq Scan of 30,000 live mounts; after: 100 Index Only Scan probes)"
+    },
+    {
+      "name": "replica_count_read_buffers",
+      "unit": "shared buffers",
+      "before": 3298,
+      "after": 102,
+      "n": 2,
+      "where": "local",
+      "source": "Same DB and test: nodeShareMove.ts nodeServability's count(*) of one replica's live attachments (before: Seq Scan; after: Bitmap Index Scan)"
+    },
+    {
+      "name": "replica_counts_grouped_buffers",
+      "unit": "shared buffers",
+      "before": 3314,
+      "after": 459,
+      "n": 2,
+      "where": "local",
+      "source": "Same DB and test: mounts.ts volumeAffinityHosts / nodeShareMove.ts replicaHostsOf, count(*) GROUP BY replica_id for 64 replicas (before: Parallel Seq Scan; after: Bitmap Index Scan)"
+    },
+    {
+      "name": "rebalance_attachments_read_buffers",
+      "unit": "shared buffers",
+      "before": 3698,
+      "after": 468,
+      "n": 2,
+      "where": "local",
+      "source": "Same DB and test: nodeShareMove.ts rebalanceNodeShares, one replica's attachments joined to sandboxes"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/replicaMountsIndex.int.test.ts: a replica's live attachments are read from volume_mounts_live_replica_idx (9 tests, one per reader of replica_id)",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://.../vol10k_ridx_test bun test src/vol/replicaMountsIndex.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "volume_mounts_live_replica_idx dropped on the same throwaway DB: 0 pass, 9 fail. The index check: Expected: true, Received: undefined. Every reader: expect(probes.length).toBeGreaterThan(0), Expected: > 0, Received: 0 (plans read volume_mounts_live_volume_idx or a Seq Scan and filtered replica_id). With it: 9 pass."
+    },
+    {
+      "id": "apps/api: nodeShareMove, lostHostReplicas, stallReadIndexes and sharedMountLock integration tests, migration lint",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/nodeShareMove.int.test.ts src/vol/lostHostReplicas.int.test.ts src/vol/stallReadIndexes.int.test.ts src/vol/sharedMountLock.int.test.ts && bun src/db/lint-migrations.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.node_share_attachments_come_and_go",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target lane --check volume.deep.node_share_attachments_come_and_go (the bench load lane, Benchmaxxer / dynamic on ba403e114)",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Not run without the change on the lane. On ba403e114: A and B node-shared on one replica read the seed, each detach left the other reading, and after the last detach a third node mount ran node 7.1 s later (one replica_closing fallback while the replica closed)."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "bab49897063b1047218f4dd2d3640f9b58a4ce47",
+      "result": "pass",
+      "detail": "Tests workflow on the PR head bab49897 (contains c0bf5540): api-int (every *.int.test.ts against a database migrated through both lanes, including the new hand migration and replicaMountsIndex.int.test.ts), api-unit, api-typecheck, shadow-db, drift, immutability and lint pass.",
+      "source": "gh pr checks 3304; https://github.com/kortix-ai/platinum/actions/runs/43354857062"
+    },
+    {
+      "kind": "giga",
+      "commit": "ba403e114597710b79540fb7032235a522c7b24a",
+      "result": "pass",
+      "detail": "Load lane run of ba403e114: volume.deep.node_share_attachments_come_and_go passed (node mount after the last detach 7,085 ms, 1 fallback); light 184/184, heavy and destructive 119 pass, 0 fail.",
+      "source": "commit status Benchmaxxer / dynamic on ba403e114597710b79540fb7032235a522c7b24a and the PR report comment's pr-dynamic block (checks.volume.deep.node_share_attachments_come_and_go)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "production effect on replica placement and release reads",
+      "why": "Not deployed: the owner merges and deploys, and the hand migration is applied with psql at deploy."
+    },
+    {
+      "what": "live-dev eval and pre-prod gate run",
+      "why": "Not deployed: the owner merges and deploys."
+    }
+  ],
+  "rollback": "Revert the PR; the code reads correctly with or without the index. To remove the index: DROP INDEX CONCURRENTLY volume_mounts_live_replica_idx;",
+  "links": [
+    "apps/api/migrations/2026-11-13-volume-mounts-live-replica-index.sql",
+    "apps/api/src/vol/replicaMountsIndex.int.test.ts"
+  ]
+}

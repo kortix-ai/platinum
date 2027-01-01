@@ -8,7 +8,7 @@ import type postgres from 'postgres';
 import { Hono } from 'hono';
 import { hostsRoute } from './api/hosts';
 import { cacheNodesAdminRoute } from './api/cacheNodes';
-import { casTierDelta, purgeCasTierStats, type CasTierTotals } from './hostCasTierStats';
+import { casTierDelta, CasTierTotalsBody, purgeCasTierStats, type CasTierTotals } from './hostCasTierStats';
 import { DB_READY, dbTest, intPg } from './test/integration';
 import { makeHost } from './test/factories';
 
@@ -28,12 +28,14 @@ app.route('/admin', cacheNodesAdminRoute);
 const INSTANCE_A = 'agent-instance-aaaaaaaa';
 const INSTANCE_B = 'agent-instance-bbbbbbbb';
 
-const zero: CasTierTotals = {
+// The pre-class wire shape: an older agent's beat, which must still ingest.
+const zero = {
   materializes: 0, l1: 0, l2: 0, s3: 0, trash: 0, zeroed: 0,
   l2Attempts: 0, l2Misses: 0, l2Timeouts: 0, l2Errors: 0, s3Attempts: 0, s3Errors: 0,
   bytesL2: 0, bytesS3: 0, bytesTrash: 0,
 };
-const totals = (t: Partial<CasTierTotals>): CasTierTotals => ({ ...zero, ...t });
+// Defaults fill the per-class fields an older agent leaves out.
+const totals = (t: Partial<CasTierTotals>): CasTierTotals => CasTierTotalsBody.parse({ ...zero, ...t });
 
 async function beat(casTierTotals: unknown, agentInstanceId = INSTANCE_A): Promise<Response> {
   role = 'host';

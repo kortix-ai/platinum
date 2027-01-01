@@ -1,0 +1,62 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "pr-report-relative-effect",
+ "pr": 2529,
+ "commit": "be3cc2c8336e03e743a0f592371ad1fa3ef67a45",
+ "claim": "A feature measured in different units draws every before/after pair in its effect panel, as % of its before: 3 of 11 evidence files now draw 2 or more bars, 0 before.",
+ "metrics": [
+  {
+   "name": "evidence files on main whose effect panel draws 2 or more bars",
+   "unit": "files",
+   "before": 0,
+   "after": 3,
+   "n": 11,
+   "where": "local",
+   "source": "python3: pr_report.effect_chart(json.load(f)) over evidence/[0-9]*.json, counting bar values, on the 36e7e4c452bc renderer (before) and this commit (after)"
+  },
+  {
+   "name": "bars in PR 2495's effect panel",
+   "unit": "bars",
+   "before": 1,
+   "after": 4,
+   "n": 1,
+   "where": "local",
+   "source": "pr_report.effect_chart on evidence/2495-db-hedge-silent-connection.json: before one bar (requests); after reads 363.1 %, clients hung 0 %, silenced sockets open 0 %, p50 100 %"
+  }
+ ],
+ "tests": [
+  {
+   "id": "evidence/pr_report_test.py: RenderTests.test_one_metric_per_unit_draws_after_as_a_percentage_of_before",
+   "kind": "unit",
+   "command": "python3 -m unittest discover -s evidence -p '*_test.py'",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on the 36e7e4c452bc renderer the title is 'in requests (bars after, line before)' with one bar"
+  },
+  {
+   "id": "evidence/pr_report_test.py: RenderTests.test_a_huge_ratio_is_capped_and_says_so",
+   "kind": "unit",
+   "command": "python3 -m unittest discover -s evidence -p '*_test.py'",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on the 36e7e4c452bc renderer no 'bars capped at 400 %': one bar of 50 against a line of 1"
+  },
+  {
+   "id": "evidence suite (check, gate_eval, pr_report): 37 tests",
+   "kind": "unit",
+   "command": "python3 -m unittest discover -s evidence -p '*_test.py'",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "be3cc2c8336e03e743a0f592371ad1fa3ef67a45",
+   "result": "pass",
+   "detail": "rendered evidence/2495-db-hedge-silent-connection.json: 4 bars (363.1, 0, 0, 100) against a 100 % line; the 2-pair files (2484, 2489) draw 2 bars; single-pair files keep their unit chart",
+   "source": "python3: pr_report.effect_chart over evidence/[0-9]*.json at this commit"
+  }
+ ],
+ "rollback": "git revert this PR's commit: the effect panel goes back to the most common unit only"
+}

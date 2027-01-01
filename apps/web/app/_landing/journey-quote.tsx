@@ -10,16 +10,7 @@
 
 import { useEffect, useRef } from 'react';
 import { subscribeProgress } from './journey-store';
-
-const LINES = [
-  'Isolation, by design.',            // 1 · orbital platform
-  'Spawned in milliseconds.',         // 2 · ion drive (acceleration)
-  'Platinum, the catalyst.',          // 3 · catalyst lattice
-  'Atomicity, guaranteed.',           // 4 · atomic lattice (CS term)
-  'Contained at the boundary.',       // 5 · quark confinement (KVM = boundary)
-  'Nothing left to divide.',          // 6a · Planck foam
-  'Reduced to first principles.',     // 6b · Planck cube (end)
-];
+import { LINES, lineAt } from './journey/bands';   // shared with /design-system's 3D section
 
 const smoothstep = (a: number, b: number, x: number) => {
   const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
@@ -39,7 +30,7 @@ export default function JourneyQuote() {
       const f = seg - i;
 
       // which line: last band splits into foam (5) → cube (6) at f≈0.55
-      const idx = i < 5 ? i : (f < 0.55 ? 5 : 6);
+      const idx = lineAt(p);
 
       // fade in over band start; fade out before next band. The very first
       // line is shown solid on load (no intro fade, no scroll needed). The

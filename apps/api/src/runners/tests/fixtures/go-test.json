@@ -1,0 +1,23 @@
+{"Time":"2026-10-14T09:50:00.100Z","Action":"start","Package":"example.com/app/store"}
+{"Time":"2026-10-14T09:50:00.101Z","Action":"run","Package":"example.com/app/store","Test":"TestPut"}
+{"Time":"2026-10-14T09:50:00.101Z","Action":"output","Package":"example.com/app/store","Test":"TestPut","Output":"=== RUN   TestPut\n"}
+{"Time":"2026-10-14T09:50:00.102Z","Action":"output","Package":"example.com/app/store","Test":"TestPut","Output":"--- PASS: TestPut (0.01s)\n"}
+{"Time":"2026-10-14T09:50:00.102Z","Action":"pass","Package":"example.com/app/store","Test":"TestPut","Elapsed":0.01}
+{"Time":"2026-10-14T09:50:00.103Z","Action":"run","Package":"example.com/app/store","Test":"TestGet"}
+{"Time":"2026-10-14T09:50:00.103Z","Action":"output","Package":"example.com/app/store","Test":"TestGet","Output":"=== RUN   TestGet\n"}
+{"Time":"2026-10-14T09:50:00.104Z","Action":"run","Package":"example.com/app/store","Test":"TestGet/missing_key"}
+{"Time":"2026-10-14T09:50:00.104Z","Action":"output","Package":"example.com/app/store","Test":"TestGet/missing_key","Output":"=== RUN   TestGet/missing_key\n"}
+{"Time":"2026-10-14T09:50:00.105Z","Action":"output","Package":"example.com/app/store","Test":"TestGet/missing_key","Output":"    store_test.go:42: got \"x\", want \"\"\n"}
+{"Time":"2026-10-14T09:50:00.105Z","Action":"output","Package":"example.com/app/store","Test":"TestGet/missing_key","Output":"--- FAIL: TestGet/missing_key (0.00s)\n"}
+{"Time":"2026-10-14T09:50:00.105Z","Action":"fail","Package":"example.com/app/store","Test":"TestGet/missing_key","Elapsed":0}
+{"Time":"2026-10-14T09:50:00.106Z","Action":"output","Package":"example.com/app/store","Test":"TestGet","Output":"--- FAIL: TestGet (0.00s)\n"}
+{"Time":"2026-10-14T09:50:00.106Z","Action":"fail","Package":"example.com/app/store","Test":"TestGet","Elapsed":0.002}
+{"Time":"2026-10-14T09:50:00.107Z","Action":"run","Package":"example.com/app/store","Test":"TestSlowNetwork"}
+{"Time":"2026-10-14T09:50:00.107Z","Action":"output","Package":"example.com/app/store","Test":"TestSlowNetwork","Output":"    store_test.go:60: skipping in -short mode\n"}
+{"Time":"2026-10-14T09:50:00.107Z","Action":"skip","Package":"example.com/app/store","Test":"TestSlowNetwork","Elapsed":0}
+{"Time":"2026-10-14T09:50:00.200Z","Action":"output","Package":"example.com/app/store","Output":"FAIL\n"}
+{"Time":"2026-10-14T09:50:00.201Z","Action":"fail","Package":"example.com/app/store","Elapsed":0.101}
+{"Time":"2026-10-14T09:50:00.300Z","Action":"start","Package":"example.com/app/api"}
+{"Time":"2026-10-14T09:50:00.301Z","Action":"run","Package":"example.com/app/api","Test":"TestRoutes"}
+{"Time":"2026-10-14T09:50:01.551Z","Action":"pass","Package":"example.com/app/api","Test":"TestRoutes","Elapsed":1.25}
+{"Time":"2026-10-14T09:50:01.552Z","Action":"pass","Package":"example.com/app/api","Elapsed":1.252}

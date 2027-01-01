@@ -1,0 +1,59 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "waited-mount-event",
+  "pr": 3482,
+  "commit": "71da6f6431214aeb312f7b98a379082a6dba519b",
+  "claim": "Waited named keyed mounted CREATE takes 2 instead of 3 sequential database round trips by carrying the committed live mount projection on the state event, without a separate completion read.",
+  "metrics": [
+    {
+      "name": "waited named keyed mounted CREATE database round trips",
+      "unit": "RT",
+      "before": 3,
+      "after": 2,
+      "n": 1,
+      "where": "bench",
+      "source": "bin/rt full default+waited base20261116T030319-87f5d34210f9-27374 candidate20261116T040333-71da6f643121-17935. All other15 scenarios unchanged."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.mounted-identity.int.test.ts::completion hands waited CREATE the live mount snapshot",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/sandboxes.mounted-identity.int.test.ts -t 'completion hands waited CREATE'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Restoring hosts.ts only from origin/main57a088a76 fails2/2 because state event lacks createMounts; restored candidate passes2/2 with14 assertions. /tmp/a-waited-negative.log and /tmp/a-waited-positive.log."
+    },
+    {
+      "id": "verify/giga/checks_mounted_identity.py::volume.mounted_identity_key_replay",
+      "kind": "giga",
+      "command": "bash /workspace/bin/bench giga-status volume.mounted_identity_key_replay 4ca0d9bdf41c",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "PASS7.2s, giga run20261116T035233-2eeaa1; from ship HEAD4ca0d9bdf41c on Development. Dev runs main and proves the test/contract only, not the candidate effect."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "71da6f6431214aeb312f7b98a379082a6dba519b",
+      "result": "pass",
+      "detail": "Full16 explicit scenario pair: waited mounted3->2, all other15 unchanged. Named and unwaited mounted2->2. No host/guest changes. Bench source guard failures match base exactly (8 both), ownership lint now passes; tsc aborted on both bench sides (local tsc passed); gate must decide. Ship-tree targeted integration36+2+4pass, tsc clean. Local ownership lint4pass. Full suite timed out600s, no full-suite green claimed.",
+      "source": "bin/rt runs20261116T030319-87f5d34210f9-27374 and20261116T040333-71da6f643121-17935; climb x2 kept."
+    },
+    {
+      "kind": "live-dev",
+      "commit": "4ca0d9bdf41c4209a69d50c50e6ae2ad86d8bdc9",
+      "result": "pass",
+      "detail": "Fresh registered mounted identity/key replay check passed on Development main; proves public contract/test, not candidate runtime or waited-response latency.",
+      "source": "bench giga-status volume.mounted_identity_key_replay4ca0d9bdf41c: PASS7.2s giga20261116T035233-2eeaa1."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Candidate release-lane runtime and production wall-clock latency",
+      "why": "Dev runner uses main. Release lane/CI still required. Official metric counts DB round trips only."
+    }
+  ],
+  "rollback": "Revert the lever commit: waited mounted CREATE resumes its ordinary postwait live lookup. No migrations or host/guest changes."
+}

@@ -1,0 +1,112 @@
+{
+  "timingMethod": "Producer Date.now at published monotonic readiness barrier; log Docker UTC timestamps, millisecond clock correlation.",
+  "checkpointIntervals": [
+    {
+      "start": "2026-10-24T00:12:34.201729230Z",
+      "reason": "wal",
+      "startLine": "2026-10-24T00:12:34.201729230Z 2026-10-24 00:12:34.201 UTC [62] LOG:  checkpoint starting: wal",
+      "end": "2026-10-24T00:12:42.194519132Z",
+      "completeLine": "2026-10-24T00:12:42.194519132Z 2026-10-24 00:12:42.194 UTC [62] LOG:  checkpoint complete: wrote 1445 buffers (8.8%); 0 WAL file(s) added, 0 removed, 33 recycled; write=7.795 s, sync=0.047 s, total=7.993 s; sync files=979, longest=0.017 s, average=0.001 s; distance=535425 kB, estimate=535425 kB; lsn=0/2A095B40, redo lsn=0/223FF530"
+    },
+    {
+      "start": "2026-10-24T00:12:42.194809627Z",
+      "reason": "immediate force wait",
+      "startLine": "2026-10-24T00:12:42.194809627Z 2026-10-24 00:12:42.194 UTC [62] LOG:  checkpoint starting: immediate force wait",
+      "end": "2026-10-24T00:12:42.260354406Z",
+      "completeLine": "2026-10-24T00:12:42.260354406Z 2026-10-24 00:12:42.260 UTC [62] LOG:  checkpoint complete: wrote 2 buffers (0.0%); 0 WAL file(s) added, 0 removed, 8 recycled; write=0.001 s, sync=0.004 s, total=0.066 s; sync files=2, longest=0.002 s, average=0.002 s; distance=127577 kB, estimate=494640 kB; lsn=0/2A095BF0, redo lsn=0/2A095BB8"
+    },
+    {
+      "start": "2026-10-24T00:12:50.440380048Z",
+      "reason": "immediate force wait",
+      "startLine": "2026-10-24T00:12:50.440380048Z 2026-10-24 00:12:50.439 UTC [62] LOG:  checkpoint starting: immediate force wait",
+      "end": "2026-10-24T00:12:50.512691427Z",
+      "completeLine": "2026-10-24T00:12:50.512691427Z 2026-10-24 00:12:50.512 UTC [62] LOG:  checkpoint complete: wrote 4 buffers (0.0%); 0 WAL file(s) added, 0 removed, 17 recycled; write=0.002 s, sync=0.011 s, total=0.073 s; sync files=6, longest=0.003 s, average=0.002 s; distance=284043 kB, estimate=473580 kB; lsn=0/3B5F8A80, redo lsn=0/3B5F8A48"
+    },
+    {
+      "start": "2026-10-24T00:12:58.694576455Z",
+      "reason": "immediate force wait",
+      "startLine": "2026-10-24T00:12:58.694576455Z 2026-10-24 00:12:58.694 UTC [62] LOG:  checkpoint starting: immediate force wait",
+      "end": "2026-10-24T00:12:58.809869851Z",
+      "completeLine": "2026-10-24T00:12:58.809869851Z 2026-10-24 00:12:58.809 UTC [62] LOG:  checkpoint complete: wrote 2 buffers (0.0%); 0 WAL file(s) added, 0 removed, 17 recycled; write=0.003 s, sync=0.006 s, total=0.116 s; sync files=4, longest=0.002 s, average=0.002 s; distance=284039 kB, estimate=454626 kB; lsn=0/4CB5AA58, redo lsn=0/4CB5AA20"
+    },
+    {
+      "start": "2026-10-24T00:12:59.473101771Z",
+      "reason": "immediate force wait flush-all",
+      "startLine": "2026-10-24T00:12:59.473101771Z 2026-10-24 00:12:59.472 UTC [62] LOG:  checkpoint starting: immediate force wait flush-all",
+      "end": "2026-10-24T00:12:59.490671988Z",
+      "completeLine": "2026-10-24T00:12:59.490671988Z 2026-10-24 00:12:59.490 UTC [62] LOG:  checkpoint complete: wrote 4 buffers (0.0%); 0 WAL file(s) added, 0 removed, 0 recycled; write=0.003 s, sync=0.007 s, total=0.018 s; sync files=4, longest=0.003 s, average=0.002 s; distance=2 kB, estimate=409164 kB; lsn=0/4CB5B3B8, redo lsn=0/4CB5B380"
+    },
+    {
+      "start": "2026-10-24T00:13:02.765736246Z",
+      "reason": "immediate force wait",
+      "startLine": "2026-10-24T00:13:02.765736246Z 2026-10-24 00:13:02.765 UTC [62] LOG:  checkpoint starting: immediate force wait",
+      "end": "2026-10-24T00:13:02.781526617Z",
+      "completeLine": "2026-10-24T00:13:02.781526617Z 2026-10-24 00:13:02.781 UTC [62] LOG:  checkpoint complete: wrote 0 buffers (0.0%); 0 WAL file(s) added, 0 removed, 0 recycled; write=0.001 s, sync=0.001 s, total=0.017 s; sync files=0, longest=0.000 s, average=0.000 s; distance=0 kB, estimate=368247 kB; lsn=0/4CB5B498, redo lsn=0/4CB5B460"
+    },
+    {
+      "start": "2026-10-24T00:13:09.614298879Z",
+      "reason": "immediate force wait",
+      "startLine": "2026-10-24T00:13:09.614298879Z 2026-10-24 00:13:09.614 UTC [62] LOG:  checkpoint starting: immediate force wait",
+      "end": "2026-10-24T00:13:09.634187726Z",
+      "completeLine": "2026-10-24T00:13:09.634187726Z 2026-10-24 00:13:09.634 UTC [62] LOG:  checkpoint complete: wrote 2 buffers (0.0%); 0 WAL file(s) added, 0 removed, 0 recycled; write=0.003 s, sync=0.004 s, total=0.021 s; sync files=2, longest=0.002 s, average=0.002 s; distance=1133 kB, estimate=331536 kB; lsn=0/4CC76908, redo lsn=0/4CC768D0"
+    },
+    {
+      "start": "2026-10-24T00:13:10.095470184Z",
+      "reason": "immediate force wait flush-all",
+      "startLine": "2026-10-24T00:13:10.095470184Z 2026-10-24 00:13:10.094 UTC [62] LOG:  checkpoint starting: immediate force wait flush-all",
+      "end": "2026-10-24T00:13:10.113768723Z",
+      "completeLine": "2026-10-24T00:13:10.113768723Z 2026-10-24 00:13:10.112 UTC [62] LOG:  checkpoint complete: wrote 4 buffers (0.0%); 0 WAL file(s) added, 0 removed, 0 recycled; write=0.002 s, sync=0.006 s, total=0.018 s; sync files=4, longest=0.002 s, average=0.002 s; distance=2 kB, estimate=298383 kB; lsn=0/4CC77350, redo lsn=0/4CC77318"
+    },
+    {
+      "start": "2026-10-24T00:13:11.674694209Z",
+      "reason": "immediate force wait",
+      "startLine": "2026-10-24T00:13:11.674694209Z 2026-10-24 00:13:11.673 UTC [62] LOG:  checkpoint starting: immediate force wait",
+      "end": "2026-10-24T00:13:11.677949531Z",
+      "completeLine": "2026-10-24T00:13:11.677949531Z 2026-10-24 00:13:11.677 UTC [62] LOG:  checkpoint complete: wrote 0 buffers (0.0%); 0 WAL file(s) added, 0 removed, 0 recycled; write=0.001 s, sync=0.001 s, total=0.005 s; sync files=0, longest=0.000 s, average=0.000 s; distance=0 kB, estimate=268544 kB; lsn=0/4CC77430, redo lsn=0/4CC773F8"
+    },
+    {
+      "start": "2026-10-24T00:13:18.546386261Z",
+      "reason": "immediate force wait",
+      "startLine": "2026-10-24T00:13:18.546386261Z 2026-10-24 00:13:18.545 UTC [62] LOG:  checkpoint starting: immediate force wait",
+      "end": "2026-10-24T00:13:18.578167209Z",
+      "completeLine": "2026-10-24T00:13:18.578167209Z 2026-10-24 00:13:18.578 UTC [62] LOG:  checkpoint complete: wrote 2 buffers (0.0%); 0 WAL file(s) added, 0 removed, 0 recycled; write=0.003 s, sync=0.016 s, total=0.033 s; sync files=7, longest=0.003 s, average=0.003 s; distance=1213 kB, estimate=241811 kB; lsn=0/4CDA69B0, redo lsn=0/4CDA6978"
+    },
+    {
+      "start": "2026-10-24T00:13:18.955918802Z",
+      "reason": "immediate force wait flush-all",
+      "startLine": "2026-10-24T00:13:18.955918802Z 2026-10-24 00:13:18.955 UTC [62] LOG:  checkpoint starting: immediate force wait flush-all",
+      "end": "2026-10-24T00:13:18.972514743Z",
+      "completeLine": "2026-10-24T00:13:18.972514743Z 2026-10-24 00:13:18.972 UTC [62] LOG:  checkpoint complete: wrote 4 buffers (0.0%); 0 WAL file(s) added, 0 removed, 0 recycled; write=0.002 s, sync=0.007 s, total=0.018 s; sync files=4, longest=0.002 s, average=0.002 s; distance=2 kB, estimate=217630 kB; lsn=0/4CDA74C8, redo lsn=0/4CDA7490"
+    },
+    {
+      "start": "2026-10-24T00:13:20.648283674Z",
+      "reason": "immediate force wait",
+      "startLine": "2026-10-24T00:13:20.648283674Z 2026-10-24 00:13:20.647 UTC [62] LOG:  checkpoint starting: immediate force wait",
+      "end": "2026-10-24T00:13:20.652811434Z",
+      "completeLine": "2026-10-24T00:13:20.652811434Z 2026-10-24 00:13:20.652 UTC [62] LOG:  checkpoint complete: wrote 0 buffers (0.0%); 0 WAL file(s) added, 0 removed, 0 recycled; write=0.001 s, sync=0.001 s, total=0.005 s; sync files=0, longest=0.000 s, average=0.000 s; distance=0 kB, estimate=195867 kB; lsn=0/4CDA75A8, redo lsn=0/4CDA7570"
+    },
+    {
+      "start": "2026-10-24T00:13:27.482569578Z",
+      "reason": "immediate force wait",
+      "startLine": "2026-10-24T00:13:27.482569578Z 2026-10-24 00:13:27.482 UTC [62] LOG:  checkpoint starting: immediate force wait",
+      "end": "2026-10-24T00:13:27.501205945Z",
+      "completeLine": "2026-10-24T00:13:27.501205945Z 2026-10-24 00:13:27.501 UTC [62] LOG:  checkpoint complete: wrote 2 buffers (0.0%); 0 WAL file(s) added, 0 removed, 0 recycled; write=0.003 s, sync=0.005 s, total=0.019 s; sync files=2, longest=0.003 s, average=0.003 s; distance=1136 kB, estimate=176394 kB; lsn=0/4CEC36B8, redo lsn=0/4CEC3680"
+    }
+  ],
+  "overlappingWindows": {
+    "wal_log0": [
+      {
+        "start": "2026-10-24T00:12:34.201729230Z",
+        "reason": "wal",
+        "startLine": "2026-10-24T00:12:34.201729230Z 2026-10-24 00:12:34.201 UTC [62] LOG:  checkpoint starting: wal",
+        "end": "2026-10-24T00:12:42.194519132Z",
+        "completeLine": "2026-10-24T00:12:42.194519132Z 2026-10-24 00:12:42.194 UTC [62] LOG:  checkpoint complete: wrote 1445 buffers (8.8%); 0 WAL file(s) added, 0 removed, 33 recycled; write=7.795 s, sync=0.047 s, total=7.993 s; sync files=979, longest=0.017 s, average=0.001 s; distance=535425 kB, estimate=535425 kB; lsn=0/2A095B40, redo lsn=0/223FF530"
+      }
+    ],
+    "wal_log1": [],
+    "wal_log2": [],
+    "file_copy0": [],
+    "file_copy1": [],
+    "file_copy2": []
+  }
+}

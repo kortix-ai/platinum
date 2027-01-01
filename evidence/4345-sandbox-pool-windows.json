@@ -1,0 +1,82 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "sandbox-pool-windows",
+ "pr": 4345,
+ "commit": "79a6dbd0e28a18a064aebae06775559777329f87",
+ "claim": "An org with a daily pool window has its burst's sandboxes ready: 100 plain creates at once answered from the pool, all 100, p95 235 ms locally, where the regular path created 71 of 100 at p95 1010 ms.",
+ "metrics": [
+  {
+   "name": "burst_100_plain_creates_p95",
+   "unit": "ms",
+   "before": 1010,
+   "after": 235,
+   "n": 100,
+   "where": "local",
+   "source": "apps/api/src/sandboxPool.int.test.ts 'a burst of 100 plain creates at once' on a local Postgres: 100 concurrent POST /v1/sandboxes {template} of one org, the regular path (71 of 100 created, p50 719 ms) and then from 100 pooled sandboxes (100 claimed, p50 214 ms)."
+  },
+  {
+   "name": "burst_100_plain_creates_succeeded",
+   "unit": "creates",
+   "before": 71,
+   "after": 100,
+   "n": 100,
+   "where": "local",
+   "source": "Same test: creates that answered 201."
+  },
+  {
+   "name": "burst_100_daytime_p50_prod",
+   "unit": "ms",
+   "before": 12000,
+   "after": null,
+   "n": 100,
+   "where": "prod",
+   "source": "Prod bench-lab 2026-12-07 12:29 UTC, benchmarks/sandbox/tti.bench.ts --iterations 100 --concurrency 100 (pt-base 8/16): 100/100 created, p50 12.0 s, p95 33.5 s, and the burst tripped db-unavailable for other orgs. The after value is in not_measured."
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/sandboxPool.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://postgres:postgres@127.0.0.1:54322/pt_sbxpool_int bun test src/sandboxPool.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "Run against #4338's sandboxPool.ts (no windows): the window case fails at its first pass, Expected 5 Received 1 (the keeper fills to the org's own size 1). With windows but the fill bound read every turn (the bug fixed here): Expected 5 Received 3."
+  },
+  {
+   "id": "apps/api/src/sandboxPool.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/sandboxPool.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "At #4338's code windowsError, windowStart and activeWindow do not exist: the window cases fail to load."
+  },
+  {
+   "id": "verify/giga/checks_sandbox_pool.py::sandbox.warm_pool_claim",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --target lane --check sandbox.warm_pool_claim (heavy; runs in the pre-prod gate)",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "#4338's end-to-end check of a claim from the pool, unchanged: a window is the same claim, with more sandboxes ready."
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "79a6dbd0e28a18a064aebae06775559777329f87",
+   "result": "pass",
+   "detail": "Local CI-equivalent run on this commit: sandboxPool unit 12 pass, integration 14 pass, destructive-paths guard 8, create phase clock 6, browser lifetime 5, sandbox secrets 54, idempotency 21 pass, tsc --noEmit -p apps/api exit 0.",
+   "source": "cd apps/api && bun test src/sandboxPool.test.ts src/destructivePaths.guard.test.ts src/createPhaseClock.test.ts && DATABASE_URL=... bun test src/sandboxPool.int.test.ts && bunx tsc --noEmit"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "live-dev eval and pre-prod gate run",
+   "why": "Not deployed: it reaches Dev on merge; the gate runs sandbox.warm_pool_claim on the release candidate."
+  },
+  {
+   "what": "prod burst through a window",
+   "why": "Off until an operator grants sandboxWarmPoolWindows on a deployment carrying this commit; measured then on prod bench-lab with the same tti.bench.ts c100 run as the before value."
+  }
+ ],
+ "rollback": "Unset the org's windows (PATCH /internal/admin/org-overrides/:orgId {\"unset\":[\"sandboxWarmPoolWindows\"]}): the keeper retires the surplus within a minute. Or revert the PR."
+}

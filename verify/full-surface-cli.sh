@@ -10,7 +10,7 @@
 #     creates is prefixed "fullsurf-" and deleted in the cleanup trap.
 #   - Never touches a resource it did not create. Never lists-and-deletes
 #     broadly. Never calls `pt api ... /v1/admin/*`.
-#   - Flag-gated namespaces (volumes, from-git) SKIP cleanly when the CLI
+#   - Flag-gated namespaces (from-git) SKIP cleanly when the CLI
 #     reports the feature isn't enabled / "no such route".
 #   - Org billing limits are read, changed to a test value, then restored
 #     to their exact original values before exit.
@@ -198,7 +198,6 @@ is_route_gated_off() {
 # regardless of how the script exits.
 # ─────────────────────────────────────────────────────────────────────────
 CLEANUP_SANDBOXES=()   # sandboxes to `pt sandbox rm`
-CLEANUP_VOLUMES=()     # volumes to `pt volume rm` (detach first)
 CLEANUP_WEBHOOKS=()    # webhooks to `pt webhook rm`
 CLEANUP_APIKEYS=()     # api key ids to `pt key rm`
 CLEANUP_TEMPLATES=()   # template ids to `pt template rm` (after their sandboxes)
@@ -220,16 +219,9 @@ cleanup() {
     bun "$PT_MAIN" sandbox rm "$sid" -q >/dev/null 2>&1 || true
   done
 
-  # Give deletes a moment before touching volumes/templates that refuse
+  # Give deletes a moment before touching templates that refuse
   # while still referenced.
   if [ "${#CLEANUP_SANDBOXES[@]}" -gt 0 ]; then sleep 3; fi
-
-  for vid in "${CLEANUP_VOLUMES[@]:-}"; do
-    [ -z "$vid" ] && continue
-    echo "  · detach + delete volume $vid"
-    bun "$PT_MAIN" volume detach "$vid" -q >/dev/null 2>&1 || true
-    bun "$PT_MAIN" volume rm "$vid" -q >/dev/null 2>&1 || true
-  done
 
   for wid in "${CLEANUP_WEBHOOKS[@]:-}"; do
     [ -z "$wid" ] && continue
@@ -959,119 +951,6 @@ fi
 else
   step "sandbox lifecycle suite"
   fail "sandbox lifecycle suite" "no main sandbox id — skipping all sandbox sub-steps"
-fi
-
-# ═══════════════════════════════════════════════════════════════════════
-# §5 · Volumes (feature-gated — SKIP cleanly if flags.volumes_enabled=off)
-# ═══════════════════════════════════════════════════════════════════════
-
-step "volumes: probe flag (pt volume list)"
-ptjson volume list
-if [ "$PT_CODE" != "0" ] && is_route_gated_off "$PT_ERR"; then
-  skip "volumes namespace" "flag-off (features.volumesEnabled=false): $PT_ERR"
-else
-  ptjson sandbox create -t "$TPL_NAME" --cpu 1 --ram 512 --disk 2 --name "$RUN-vol" --timeout 60
-  VOL_SBX=$(echo "$PT_OUT" | jget "['id']")
-  VST=$(echo "$PT_OUT" | jget "['state']")
-  if [[ "$VOL_SBX" == sbx_* ]]; then
-    CLEANUP_SANDBOXES+=("$VOL_SBX")
-    [ "$VST" != "running" ] && VST=$(wait_state "$VOL_SBX" "running" 60)
-    pass "volumes: helper sandbox up" "$VOL_SBX state=$VST"
-  else
-    fail "volumes: helper sandbox up" "$PT_OUT $PT_ERR"
-  fi
-
-  step "volume create (pt volume create --size --sandbox -> auto-attach)"
-  VOL_ID=""
-  if [[ "$VOL_SBX" == sbx_* ]] && [ "$VST" = "running" ]; then
-    ptjson volume create --size 1 --mount-path /mnt/fullsurf --sandbox "$VOL_SBX"
-    VOL_ID=$(echo "$PT_OUT" | jget "['id']")
-    if [[ "$VOL_ID" == vol_* ]]; then
-      CLEANUP_VOLUMES+=("$VOL_ID")
-      pass "volume create" "$VOL_ID state=$(echo "$PT_OUT" | jget "['state']")"
-    else
-      fail "volume create" "$PT_OUT $PT_ERR"
-    fi
-  else
-    skip "volume create" "no running helper sandbox"
-  fi
-
-  step "volume list (pt volume list)"
-  if [[ "$VOL_ID" == vol_* ]]; then
-    ptjson volume list
-    VFOUND=$(echo "$PT_OUT" | jhas_field_value "id" "$VOL_ID")
-    [ "$VFOUND" = "True" ] && pass "volume list" "found" || fail "volume list" "$PT_OUT $PT_ERR"
-  else
-    skip "volume list" "no volume id"
-  fi
-
-  step "volume get (pt volume get :id)"
-  if [[ "$VOL_ID" == vol_* ]]; then
-    ptjson volume get "$VOL_ID"
-    VG_ID=$(echo "$PT_OUT" | jget "['id']")
-    [ "$VG_ID" = "$VOL_ID" ] && pass "volume get" "$PT_OUT" || fail "volume get" "$PT_OUT $PT_ERR"
-  else
-    skip "volume get" "no volume id"
-  fi
-
-  step "volume detach (pt volume detach :id)"
-  if [[ "$VOL_ID" == vol_* ]]; then
-    ptjson volume detach "$VOL_ID"
-    if [ "$PT_CODE" = "0" ]; then
-      pass "volume detach" "0"
-    else
-      fail "volume detach" "exit=$PT_CODE $PT_ERR"
-    fi
-  else
-    skip "volume detach" "no volume id"
-  fi
-
-  step "volume attach (pt volume attach :id --sandbox --mount-path)"
-  if [[ "$VOL_ID" == vol_* ]] && [[ "$VOL_SBX" == sbx_* ]]; then
-    ptjson volume attach "$VOL_ID" --sandbox "$VOL_SBX" --mount-path /mnt/fullsurf
-    ATTACH_STATE=$(echo "$PT_OUT" | jget "['state']")
-    if [ "$ATTACH_STATE" = "attached" ]; then
-      pass "volume attach" "$PT_OUT"
-    else
-      fail "volume attach" "$PT_OUT $PT_ERR"
-    fi
-  else
-    skip "volume attach" "no volume/sandbox id"
-  fi
-
-  step "volume detach again (cleanup for delete)"
-  if [[ "$VOL_ID" == vol_* ]]; then
-    bun "$PT_MAIN" volume detach "$VOL_ID" -q >/dev/null 2>&1 || true
-    pass "volume detach (pre-delete)" ""
-  else
-    skip "volume detach again" "no volume id"
-  fi
-
-  step "volume delete (pt volume rm :id)"
-  if [[ "$VOL_ID" == vol_* ]]; then
-    ptjson volume rm "$VOL_ID"
-    if [ "$PT_CODE" = "0" ]; then
-      pass "volume delete" "0"
-      CLEANUP_VOLUMES=("${CLEANUP_VOLUMES[@]/$VOL_ID}")
-    else
-      fail "volume delete" "exit=$PT_CODE $PT_ERR"
-    fi
-  else
-    skip "volume delete" "no volume id"
-  fi
-
-  step "volumes: cleanup helper sandbox"
-  if [[ "$VOL_SBX" == sbx_* ]]; then
-    ptjson sandbox rm "$VOL_SBX"
-    if [ "$PT_CODE" = "0" ]; then
-      pass "volumes helper sandbox delete" "0"
-      CLEANUP_SANDBOXES=("${CLEANUP_SANDBOXES[@]/$VOL_SBX}")
-    else
-      fail "volumes helper sandbox delete" "exit=$PT_CODE $PT_ERR"
-    fi
-  else
-    skip "volumes helper sandbox delete" "no helper sandbox"
-  fi
 fi
 
 # ═══════════════════════════════════════════════════════════════════════

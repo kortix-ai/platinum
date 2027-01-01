@@ -6,7 +6,7 @@
 // as granting more than one sandbox and its children.
 
 import { test, expect } from 'bun:test';
-import { scopedSandboxIds, isSandboxScoped, sandboxIdFromPath } from './sandboxScope';
+import { scopedSandboxIds, isSandboxScoped, sandboxIdFromPath, confinementRoots, confinedCopyParent } from './sandboxScope';
 import { normalizeScopes, scopeAllows } from './scopes';
 
 const SBX = 'sbx_01KYCGYMSXSAMSCETWFMDD5A1X';   // a real-shaped id: UPPERCASE ULID
@@ -101,4 +101,32 @@ test('an unscoped credential is never caught by the self-delete guard', () => {
   // still legitimate; the guard applies only to sandbox-scoped keys.
   expect(scopedSandboxIds(['*'])).toEqual([]);
   expect(scopedSandboxIds(undefined)).toEqual([]);
+});
+
+// ── fork / clone parenting ───────────────────────────────────────────────────
+// A fork or clone by a `sandbox:<id>` key must land where that key can still
+// reach it; before this a copy had no parent and the key 403'd on the id it had
+// just been handed (sandboxes.scoped-fork.full.int.test.ts drives the routes).
+test('a confined copy is a direct child of the scope root its source belongs to', () => {
+  const roots = [SBX, 'sbx_two'];
+  expect(confinedCopyParent({ id: SBX, parentId: null }, roots)).toBe(SBX);              // the root itself
+  expect(confinedCopyParent({ id: 'sbx_two', parentId: SBX }, roots)).toBe('sbx_two');  // also a root: itself
+  expect(confinedCopyParent({ id: 'sbx_kid', parentId: 'sbx_two' }, roots)).toBe('sbx_two'); // a child: its root,
+  // never the child itself — a grandchild would be out of the one-level scope.
+  expect(confinedCopyParent({ id: 'sbx_kid', parentId: 'sbx_two' }, roots)).not.toBe('sbx_kid');
+  // Unreachable behind the gates; still somewhere the key can reach.
+  expect(confinedCopyParent({ id: 'sbx_far', parentId: null }, roots)).toBe(SBX);
+});
+
+test('an unconfined caller gets NO parent — its copies are unchanged', () => {
+  const src = { id: SBX, parentId: 'sbx_parent' };
+  for (const auth of [
+    undefined,
+    { role: 'user', scopes: undefined },                 // a session
+    { role: 'org', scopes: ['*'] },                      // a full-access key
+    { role: 'org', scopes: ['sandboxes:*'] },            // org-wide sandboxes key
+    { role: 'admin', scopes: [`sandbox:${SBX}`] },       // an operator is never confined
+  ]) {
+    expect(confinedCopyParent(src, confinementRoots(auth as any))).toBeNull();
+  }
 });

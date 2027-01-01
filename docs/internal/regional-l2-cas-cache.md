@@ -96,7 +96,7 @@ that behavior in the first version.
 
 | Layer | Stores | Purpose | Authoritative |
 | --- | --- | --- | --- |
-| Running sandbox storage | Rootfs, local volumes, warm state | Live I/O | Yes, while live |
+| Running sandbox storage | Rootfs, warm state | Live I/O | Yes, while live |
 | Compute-host L1 | CAS chunks and materialized files | Fastest local reuse | No |
 | Regional L2 | Immutable encoded CAS objects | Shared regional reuse | No |
 | Object Storage | CAS chunks, manifests, snapshots, archives, backups, build objects | Durable cross-host storage | Yes |
@@ -803,6 +803,11 @@ The complete order, including replica control and demand hydration, is in
 - Silent packet drop falls back within the latency budget.
 - Full L2 serves hits and rejects fills without blocking materialization.
 - A topology change does not fail an in-flight materialization.
+- Liveset reshard coverage selects content-derived template keys won by the
+  joining node for the actual loopback membership, checks both old copies and an
+  empty destination, then verifies migrated bytes with destination-only reads
+  before the dead/fill eviction flood. Single-copy snapshots that remain within
+  the two-node read set do not count as handoffs.
 - Feature disabled produces the existing behavior and metrics.
 - Quarantined Object Storage recovery still works.
 

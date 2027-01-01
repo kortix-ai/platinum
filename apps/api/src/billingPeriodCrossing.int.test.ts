@@ -34,7 +34,7 @@ import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, makeCreditAccount, cleanupOrg } from './test/factories';
 import { sampleUptime, MAX_SAMPLE_SECS } from './billing';
 import { periodStartMs } from './billingAccumulator';
-import { K, loadConfig, setConfig } from './config';
+import { K, loadConfig, setConfig, __setPolicyForTest, __resetPolicyForTest } from './config';
 import type { GateFlags } from './billingGate';
 
 const MAX_ARREARS_KEY = 'billing.max_arrears_secs';
@@ -132,12 +132,13 @@ beforeAll(async () => {
   configSnapshot = await pg`SELECT key, value, updated_by, updated_at::text AS updated_at
                               FROM app_config WHERE key IN ${pg(CFG_KEYS as unknown as string[])}` as any;
   await pg`DELETE FROM app_config WHERE key IN (${K.BILLING_RESUME_AT}, ${K.COMPACT_READ_FROM})`;
+  __resetPolicyForTest();
   // dual: rows AND accumulators, so the two representations can be compared.
   await setConfig(K.BILLING_WRITE_MODE, 'dual', 'billingPeriodCrossing.int');
-  await setConfig(K.CPU_PRICE, 9, 'billingPeriodCrossing.int');
-  await setConfig(K.RAM_PRICE, 3, 'billingPeriodCrossing.int');
+  __setPolicyForTest(K.CPU_PRICE, 9);
+  __setPolicyForTest(K.RAM_PRICE, 3);
   await setConfig(K.BILL_STORAGE, false, 'billingPeriodCrossing.int');
-  await setConfig(MAX_ARREARS_KEY as any, 0, 'billingPeriodCrossing.int');
+  __setPolicyForTest(K.MAX_ARREARS_SECS, 0);
   await loadConfig();
   TPL = await makeTemplate(pg);
 });
@@ -157,6 +158,7 @@ afterAll(async () => {
     await cleanupOrg(pg, org);
   }
   await pg`DELETE FROM app_config WHERE key IN ${pg(CFG_KEYS as unknown as string[])}`;
+  __resetPolicyForTest();
   for (const row of configSnapshot) {
     await pg`INSERT INTO app_config (key, value, updated_by, updated_at)
              VALUES (${row.key}, ${pg.json(row.value as any)}, ${row.updated_by}, ${row.updated_at}::timestamptz)`;

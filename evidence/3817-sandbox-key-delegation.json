@@ -1,0 +1,71 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sandbox-key-delegation",
+  "pr": 3817,
+  "commit": "35aa7d9ca9125eec06655031a3bf027eda1a40f6",
+  "claim": "A sandbox-confined key mints a narrower key for its direct child, so delegation reaches past one level; revoking a key revokes every key minted from it.",
+  "metrics": [
+    {
+      "name": "levels below its root a sandbox can be driven by a key confined to that level",
+      "unit": "levels",
+      "before": 1,
+      "after": 15,
+      "n": 1,
+      "where": "local",
+      "source": "sandboxKeys.full.int.test.ts in a Dev sandbox against postgres:16 (whole server, real pt_live_ keys). before = main: a sandbox-confined key gets 403 from POST /v1/auth/api-keys and has no other mint, so only the root's direct children are reachable. after = this commit: a key is minted at chain[15] (201) and refused at chain[16] (409 delegation_too_deep)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxKeys.full.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres:pt@127.0.0.1:5432/platinum bun run db:migrate && bun test src/api/sandboxKeys.full.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against main all 9 fail: POST /v1/sandboxes/:id/keys answers 404, so every mint, the cascade, the expiry clamp, the per-sandbox cap, the deleted-sandbox revoke, the depth bound and the cap separation fail"
+    },
+    {
+      "id": "packages/sdk-ts/test/unit.test.ts::createKey, listKeys and revokeKey call the sandbox keys routes",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/unit.test.ts -t createKey",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Sandbox has no createKey on main: TypeError"
+    },
+    {
+      "id": "packages/sdk-py/tests/test_unit.py::test_sandbox_keys_routes",
+      "kind": "unit",
+      "command": "cd packages/sdk-py && python -m pytest -q tests/test_unit.py -k sandbox_keys",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Sandbox has no create_key on main: AttributeError"
+    },
+    {
+      "id": "verify/giga/checks_sandbox_keys.py::auth.sandbox_key_delegation",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check auth.sandbox_key_delegation on this head's PR lane (Benchmaxxer / dynamic); the gate holds the merge until it passes",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "35aa7d9ca9125eec06655031a3bf027eda1a40f6",
+      "result": "pass",
+      "detail": "the api-int job on this commit: sandboxKeys.full.int.test.ts against a migrated Postgres",
+      "source": "https://github.com/kortix-ai/platinum/actions/runs/46110188527/job/140872041354"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "delegation on live hosts (a grandchild created and driven by a delegated key)",
+      "why": "auth.sandbox_key_delegation records delegated_grandchild_exec_ms on the PR lane"
+    },
+    {
+      "what": "pre-prod gate run",
+      "why": "the gate runs at the next staging promotion; until then the PR lane runs the dynamic test"
+    }
+  ],
+  "rollback": "git revert of the merge commit; the route goes away and revokes stop cascading. Migration 0214 only adds two nullable columns, which stay"
+}

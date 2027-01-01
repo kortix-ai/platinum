@@ -1,0 +1,110 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "vol-mount-departing-writer-bounded",
+  "pr": 3313,
+  "commit": "8a0644e4f41f1afa119ad6d93d6c49113a071d75",
+  "claim": "A new mount's departing-writer check reads the volume's live writers only: beside 10,000 read mounts, 20,000 rows and 9.6 ms become 40 rows and 0.3 ms.",
+  "metrics": [
+    {
+      "name": "departing_check_mount_rows_beside_10000_readers",
+      "unit": "rows",
+      "before": 20000,
+      "after": 40,
+      "n": 2,
+      "where": "local",
+      "source": "Throwaway DB vol10k_dep_test (both migration lanes), one volume with 10,000 live read mounts (half read-only, half node-shared) and 20 read/write writers over 100 hosts; bun test src/vol/departingWriterScale.int.test.ts: departingWriterIds' statement replayed under EXPLAIN ANALYZE, volume_mounts rows read (returned plus filtered), origin/main statement without volume_mounts_live_writer_idx (before) vs this branch with it (after)"
+    },
+    {
+      "name": "departing_check_p50_beside_10000_readers",
+      "unit": "ms",
+      "before": 9.6,
+      "after": 0.3,
+      "n": 15,
+      "where": "local",
+      "source": "Same DB and seed: 15 sequential warm departingWriterIds calls, p50, two runs each (before 9.6 and 9.7 ms; after 0.3 and 0.3 ms)"
+    },
+    {
+      "name": "prepare_one_p50_beside_10000_readers",
+      "unit": "ms",
+      "before": 30.1,
+      "after": 17.2,
+      "n": 15,
+      "where": "local",
+      "source": "Same DB and seed: 15 sequential warm prepareOne calls of one more mount, p50 (before 30.1 and 31.2 ms; after 17.2 and 17.4 ms). Most of what is left is the live-holder read, removed by #3307"
+    },
+    {
+      "name": "departing_check_p50_beside_10000_writers",
+      "unit": "ms",
+      "before": 83.4,
+      "after": 121.0,
+      "n": 15,
+      "where": "local",
+      "source": "Same test with 10 readers and 10,000 read/write private mounts instead: departingWriterIds p50 on the 10,000-writer volume (the run's other volume, also 10,000 writers: before 87.3 ms, after 120.6 ms). Both read the 10,000 writers (20,000 rows); the plan probes sandboxes by key instead of hashing the test DB's 20,000-row sandboxes table"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/departingWriterScale.int.test.ts: beside 10,000 live readers it reads what it reads beside 10; readers stopping all at once still read as writers only, and the leaving writer is found",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://.../vol10k_dep_test bun test src/vol/departingWriterScale.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "origin/main mounts.ts (departingWriterIds exported only) and the index dropped: 0 pass, 2 fail, expect(big.rows).toBeLessThanOrEqual(42): Expected: <= 42, Received: 20000 in both. The index alone with the old statement: 0 pass, 2 fail (20,000 rows: the planner walked every host's live mounts). The new statement without the index: 2 fail (22,142 rows), and every case below still passes."
+    },
+    {
+      "id": "apps/api/src/vol/departingWriterCases.int.test.ts: 27 cases of which writers a new mount waits for",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/departingWriterCases.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api: commits, unchangedCommit, mountPrepareSnapshot, exclusiveMounts, optionalMounts, createMountPipeline, volumes.attach, volumes.nodeShare, sandboxes.create-mount-wave, sandboxes.named-mount-opening integration tests, migration lint, typecheck",
+      "kind": "integration",
+      "command": "cd apps/api && for f in commits unchangedCommit mountPrepareSnapshot exclusiveMounts optionalMounts createMountPipeline; do bun test src/vol/$f.int.test.ts; done; bun test src/api/volumes.attach.int.test.ts src/api/volumes.nodeShare.int.test.ts; bun src/db/lint-migrations.ts && bunx tsc --noEmit -p .",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.mount_waits_for_a_deleted_writer",
+      "kind": "giga",
+      "command": "bench load lane run of PR head 9df5f0ec9b48, commit status Benchmaxxer / dynamic 2026-11-13T12:42:18Z",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Lane result on 9df5f0ec9b48: mount_waits_for_a_deleted_writer PASS (mount_after_writer_delete 2010 ms, volume_flushing_refusals 0), light 167/167, heavy+destructive 102. Not run without the change."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "aa0279d73c0561844c368686d0010ba287869ccb",
+      "result": "pass",
+      "detail": "Tests workflow on the PR head aa0279d7 (contains 8a0644e4): api-int (every *.int.test.ts against a database migrated through both lanes, including the new hand migration), api-unit and api-typecheck pass.",
+      "source": "gh pr checks 3313; https://github.com/kortix-ai/platinum/actions/runs/43359594718"
+    },
+    {
+      "kind": "bench",
+      "commit": "9df5f0ec9b48baa248b02e4f2b0f9f56ffe39265",
+      "result": "pass",
+      "detail": "Load lane run of this PR's head: mount_waits_for_a_deleted_writer PASS (mount_after_writer_delete 2010 ms, volume_flushing_refusals 0), light 167/167, heavy+destructive 102.",
+      "source": "gh api repos/kortix-ai/platinum/commits/9df5f0ec9b48baa248b02e4f2b0f9f56ffe39265/statuses (context Benchmaxxer / dynamic, 2026-11-13T12:42:18Z)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the writer-heavy plan on a production-sized sandboxes table",
+      "why": "Measured only on a throwaway DB whose sandboxes table has 20,000 rows; production is not touched."
+    },
+    {
+      "what": "live-dev eval and pre-prod gate run",
+      "why": "Not deployed: the owner merges and deploys."
+    }
+  ],
+  "rollback": "Revert the PR; the old statement reads correctly with or without the index. To remove the index: DROP INDEX CONCURRENTLY volume_mounts_live_writer_idx;",
+  "links": [
+    "apps/api/migrations/2026-11-13-volume-mounts-live-writer-index.sql",
+    "apps/api/src/vol/departingWriterCases.int.test.ts",
+    "apps/api/src/vol/departingWriterScale.int.test.ts",
+    "verify/giga/checks_deep_volumes.py"
+  ]
+}

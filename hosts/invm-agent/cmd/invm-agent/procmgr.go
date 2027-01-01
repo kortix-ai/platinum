@@ -966,7 +966,7 @@ func doProcStart(r req) resp {
 
 	cmd := exec.Command(r.Cmd[0], r.Cmd[1:]...)
 	cmd.Dir = cwd
-	cmd.Env = append(os.Environ(), r.Env...)
+	cmd.Env = append(childEnv(os.Environ()), r.Env...)
 
 	if r.PTY {
 		cols, rows := r.Cols, r.Rows
@@ -985,8 +985,11 @@ func doProcStart(r req) resp {
 		// leader fails with EPERM, which would kill every PTY start. The
 		// session gives it its own process group anyway (pgid == pid), so
 		// group signalling works identically.
-		ptmx, err := pty.StartWithSize(cmd, &pty.Winsize{Rows: uint16(rows), Cols: uint16(cols)})
-		if err != nil {
+		var ptmx *os.File
+		if cmd, err = startWork(cmd, func(cmd *exec.Cmd) (err error) { // control.go
+			ptmx, err = pty.StartWithSize(cmd, &pty.Winsize{Rows: uint16(rows), Cols: uint16(cols)})
+			return err
+		}); err != nil {
 			return resp{OK: false, Error: err.Error(), ExitCode: 127}
 		}
 		p.cmd = cmd
@@ -1012,7 +1015,7 @@ func doProcStart(r req) resp {
 		cmd.Stdin, cmd.Stdout, cmd.Stderr = inR, outW, errW
 		// Own process group so proc_signal/proc_kill can reach the whole tree.
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		if err := cmd.Start(); err != nil {
+		if cmd, err = startWork(cmd, (*exec.Cmd).Start); err != nil { // control.go
 			for _, f := range []*os.File{inR, inW, outR, outW, errR, errW} {
 				_ = f.Close()
 			}
@@ -1102,12 +1105,15 @@ func doProcLogs(r req) resp {
 	if limit > maxLogsLimit {
 		limit = maxLogsLimit
 	}
-	so, soNext, soDrop := p.stdout.ReadFrom(r.Offset, limit)
-	se, seNext, seDrop := p.stderr.ReadFrom(r.StderrOffset, limit)
 	p.mu.Lock()
 	running, code, timedOut, sig := p.running, p.exitCode, p.timedOut, p.exitSignal
 	drained := p.stdoutEOF && p.stderrEOF
 	p.mu.Unlock()
+	// Sample EOF before reading the rings. A pump appends its final bytes before
+	// setting EOF; sampling it afterwards could certify an earlier, empty read
+	// as drained and make a tail stop before collecting those final bytes.
+	so, soNext, soDrop := p.stdout.ReadFrom(r.Offset, limit)
+	se, seNext, seDrop := p.stderr.ReadFrom(r.StderrOffset, limit)
 	out := resp{
 		OK: true,
 		// Both bools go out EXPLICITLY, including when false. A caller tailing
@@ -1356,7 +1362,7 @@ func doAgentInfo() resp {
 		ImageSHA256:  currentAgentImageSHA256(),
 		// Coarse feature tags, not a version number. Add tags, never remove or
 		// repurpose them — a caller gates behaviour on membership.
-		Caps:      []string{"proc", "upgrade", "resize"},
+		Caps:      guestCaps(), // volshare.go
 		Pid:       os.Getpid(),
 		UptimeSec: int64(time.Since(agentStartedAt).Seconds()),
 		ProcCount: procReg.count(),

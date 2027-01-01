@@ -54,11 +54,10 @@ export interface ProvisionSpec {
   kernelPath?: string | null;
   rootfsPath?: string | null;
   env?: Record<string, string>;
-  volumes?: Array<{ id: string; backingPath: string; mountPath: string }>;
   gpus?: number;
 }
 
-export interface ResizeSpec {
+interface ResizeSpec {
   cpu: number;
   ramMb: number;
   diskGb: number;
@@ -115,7 +114,7 @@ export const BACKENDS: Partial<Record<string, SandboxBackend>> = {};
 
 // Populated at the bottom of the module graph to avoid an import cycle:
 // backends/cell.ts imports the types above.
-export function registerBackend(backend: SandboxBackend): void {
+function registerBackend(backend: SandboxBackend): void {
   BACKENDS[backend.runtime] = backend;
 }
 

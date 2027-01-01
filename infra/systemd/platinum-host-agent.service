@@ -1,6 +1,11 @@
 [Unit]
 Description=Platinum host agent
 After=network-online.target
+# Stopped before the VM slice when the host goes down (stop order reverses
+# After=), and every VM scope is Before= this unit (host-agent cgroup.go
+# vmScopeArgsCap): the agent spills each hot-paused VM's memory before its
+# scope is stopped. A plain restart of this unit stops no VM.
+After=pt-vms.slice
 Wants=network-online.target
 # Fire a failure alert if the agent crash-loops into the failed state.
 # The referenced unit is a no-op unless PT_ONFAILURE_URL is set in host.env.
@@ -47,12 +52,6 @@ KillMode=process
 #   PT_S3_SECRET_KEY=…
 #   PT_S3_REGION=fr-par
 #   PT_S3_PREFIX=prod
-#   PT_VOLUME_S3_ENDPOINT=…                  (optional, Shared Volumes only)
-#   PT_VOLUME_S3_REGION=…
-#   PT_VOLUME_S3_BUCKET=…
-#   PT_VOLUME_S3_PREFIX=…                    (must not overlap CAS prefix)
-#   PT_VOLUME_S3_ACCESS_KEY=…
-#   PT_VOLUME_S3_SECRET_KEY=…
 #   PT_L2_ISOLATION=enforce                  (audit|enforce, default audit)
 #     Layer-2 anti-spoof on the sandbox bridge. In `audit` it reports and does
 #     not drop, so a guest can forge another guest's source address. The egress
@@ -64,12 +63,10 @@ KillMode=process
 #   PT_VSOCK_RPC_TLS_CERT=/etc/platinum/host-vsock.crt
 #   PT_VSOCK_RPC_TLS_KEY=/etc/platinum/host-vsock.key
 #
-# Path uses `/etc/platinum/host.env` (matches the rebrand). Old hosts may
-# still have /etc/platinum/host.env from before the rename — both are loaded
-# (the second one wins if both exist).
+# Path uses `/etc/platinum/host.env` (matches the rebrand). This used to be
+# listed twice: the second line loaded the pre-rename path until the rename
+# rewrote it to the same file, so it only re-read host.env.
 EnvironmentFile=-/etc/platinum/host.env
-EnvironmentFile=-/etc/platinum/host.env
-EnvironmentFile=-/etc/platinum/juicefs.env
 
 # ── Plaintext-never-hits-disk ───────────────────────────────────────────────
 # The egress proxy holds decrypted secret values in process memory in order to
@@ -82,16 +79,29 @@ EnvironmentFile=-/etc/platinum/juicefs.env
 #   MemorySwapMax=0 — anonymous pages holding plaintext must never be written to
 #                     swap. Requires cgroup v2 (Ubuntu 22.04+ default).
 #
-# Scope note: cloud-hypervisor and virtiofsd are spawned as transient scopes
-# under pt-vms.slice (cmd/host-agent/cgroup.go), so neither limit reaches guest
+# Scope note: cloud-hypervisor is spawned as a transient scope under
+# pt-vms.slice (cmd/host-agent/cgroup.go), so neither limit reaches guest
 # RAM on a correctly provisioned host. On a host where pt-vms.slice is absent
 # the isolation self-disables and CH inherits this cgroup, so guest memory would
 # stop swapping too — such hosts are already cordoned out of new placement by
 # cgroupIsolationCordon (apps/api/src/api/cgroupIsolation.ts), which bounds the
 # blast radius to already-degraded hardware.
 LimitCORE=0
+# Every Cloud Hypervisor inherits this (Go hands a child the limit the agent
+# started with; systemd-run --scope keeps it). Unset, it was systemd's soft 1024,
+# and a big VM ran out: prod 2026-11-02, main2's CH stopped accepting on
+# vsock.sock and every host dial into the guest timed out. The agent also raises
+# the limit of each CH it owns at launch and adoption (ch_nofile.go).
+LimitNOFILE=1048576
 MemorySwapMax=0
 
+# Public egress shaper, opt-in with PT_PUBLIC_EGRESS_MBIT (infra/scripts/egress-shape.sh):
+# on a host whose public uplink is policed (~1.05 Gb/s on Elastic Metal), a burst of S3
+# pushes otherwise drops every other public flow's packets too: S3 GETs, ACKs, and on the lane
+# the CP's. Only untagged traffic to internet destinations is shaped; the private VLAN and
+# private destinations bypass it. Runs at boot and on every roll; "-" because a missing
+# script, a refused value or a tc failure must never keep the agent down.
+ExecStartPre=-/opt/platinum/infra/scripts/egress-shape.sh
 ExecStart=/usr/local/bin/host-agent
 Restart=always
 RestartSec=2

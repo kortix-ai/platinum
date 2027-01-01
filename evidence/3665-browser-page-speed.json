@@ -1,0 +1,92 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-page-speed",
+  "pr": 3665,
+  "commit": "591650103ec6a32f0343c3b456c727fdb8c4315d",
+  "claim": "Browsers launch Chromium without the image's recording extension: a heavy page's load event went from 698 ms to 280 ms and Wikipedia's from 553 ms to 202 ms on 2 CPU / 2 GB.",
+  "metrics": [
+    {
+      "name": "heavy local page (4k DOM nodes, 75 requests), goto to load, through the CDP port",
+      "unit": "ms",
+      "before": 698,
+      "after": 280,
+      "n": 5,
+      "where": "local",
+      "source": "Pinned browser image in Docker on dev host em-trusting-jang (x86_64), --cpus 2 --memory 2g --shm-size 2g, env as STEEL_ENV with and without FILTER_CHROME_ARGS, a fresh container per run, configs alternated, Playwright 1.55 connectOverCDP ws://127.0.0.1:3000, 1280x720, second of two passes; before 685-707, after 237-296, 2026-11-21."
+    },
+    {
+      "name": "en.wikipedia.org/wiki/Linux, goto to load",
+      "unit": "ms",
+      "before": 553,
+      "after": 202,
+      "n": 5,
+      "where": "local",
+      "source": "Same runs as the first metric; before 548-559, after 199-233. example.com in the same runs: 64 ms before, 37 ms after."
+    },
+    {
+      "name": "in-guest page_load_heavy_ms, the browsers.lifecycle script run by docker exec",
+      "unit": "ms",
+      "before": 688,
+      "after": 180,
+      "n": 5,
+      "where": "local",
+      "source": "The exact _page_speed_cmd() of this commit run by docker exec in the same containers on em-trusting-jang, alternated, one median of 3 loads per container; before 657-746, after 169-187."
+    },
+    {
+      "name": "in-guest screenshot_ms, 1280x720 PNG, the browsers.lifecycle script",
+      "unit": "ms",
+      "before": 109,
+      "after": 73,
+      "n": 5,
+      "where": "local",
+      "source": "Same runs as the third metric; before 104-114, after 63-81."
+    },
+    {
+      "name": "browser memory 30 s after CDP first answers, cgroup memory.current",
+      "unit": "MiB",
+      "before": 430,
+      "after": 403,
+      "n": 5,
+      "where": "local",
+      "source": "Same runs as the first metric, read before any page was opened; before 427-430, after 399-414; Chromium processes 8 before, 7 after."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/steel.test.ts::the browser launches without the recording extension",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/steel.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With steel.ts from the base commit STEEL_ENV has no FILTER_CHROME_ARGS, so the split throws a TypeError and the test fails. With the change: 3 pass."
+    },
+    {
+      "id": "verify/giga/checks_browsers.py::browsers.lifecycle",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check browsers.lifecycle (its _RECORDER_PROCS probe and _page_speed_cmd script run by docker exec against the pinned image; the lane run is in not_measured)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The check's recorder probe, run in a container of the pinned image with the base commit's env, found Chromium pid 46 launched with the extension, which fails the check; with this commit's env it found none."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "591650103ec6a32f0343c3b456c727fdb8c4315d",
+      "result": "pass",
+      "detail": "Seven configurations of the pinned image, n=5 each, alternated on 2 CPU / 2 GB: only dropping the extension moved page load (heavy 698 to 280 ms, Wikipedia 553 to 202 ms). Connecting straight to Chromium on 9222 gave 727 and 554 ms, skipping fingerprint injection gave 668 and 559 ms, and site isolation on gave 690 and 559 ms. A CDP Runtime.evaluate round trip through the relay was 0.21 ms against 0.23 ms direct.",
+      "source": "Docker on em-trusting-jang, harness in the session scratchpad, results exp1.jsonl and exp2.jsonl, 2026-11-21"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "page_load_heavy_ms and screenshot_ms in a micro-VM guest on the load lane",
+      "why": "The numbers above come from Docker on a dev host. The Benchmaxxer / dynamic lane run of this PR's head gives the first in-guest values; the lane cannot give a before value because the check is new."
+    },
+    {
+      "what": "the effect in prod from a remote client",
+      "why": "Prod was not touched. A client far from the region adds network round trips that this change does not remove."
+    }
+  ],
+  "rollback": "Revert the PR. STEEL_ENV is per-sandbox env and not in the template recipe, so browsers created after the revert load the extension again and no template is rebuilt."
+}

@@ -1,0 +1,80 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "list-two-round-trips",
+ "pr": 2778,
+ "commit": "598d613ab1aea294cefb495a3d31fd413caf4db2",
+ "claim": "A paginated GET /v1/sandboxes reads its page with its total in one statement and the page's lookups together: 2 sequential round trips instead of 6.",
+ "metrics": [
+  {
+   "name": "local: paginated list sequential DB round trips",
+   "unit": "count",
+   "before": 6,
+   "after": 2,
+   "n": 3,
+   "where": "local",
+   "window": "2026-11-05T02:40Z/2026-11-05T02:50Z",
+   "source": "scripts/cp-roundtrips.sh, new list scenario (prod app_config, 3 iterations agree): 9 -> 5 statements, 1 -> 0 transactions"
+  },
+  {
+   "name": "local: plain list sequential DB round trips",
+   "unit": "count",
+   "before": 3,
+   "after": 2,
+   "n": 1,
+   "where": "local",
+   "window": "2026-11-05T02:50Z",
+   "source": "listRoundTrips.int.test.ts with test/roundTrips.ts"
+  },
+  {
+   "name": "prod: GET /v1/sandboxes for org …9SXKPT, 3 h",
+   "unit": "ms",
+   "before": 216,
+   "n": 2839,
+   "where": "prod",
+   "window": "2026-11-04T22:25Z/2026-11-05T01:25Z",
+   "source": "[req] lines on the EU CP: p50 216 / p90 530 / max 14,665 ms"
+  }
+ ],
+ "tests": [
+  {
+   "id": "listRoundTrips.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/listRoundTrips.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the paginated page takes 6 round trips and the plain list 3 (expected 2 each)"
+  },
+  {
+   "id": "listsandboxes.snapshot.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/listsandboxes.snapshot.int.test.ts",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "passes on old and new code; a mutation that counts in its own statement outside a snapshot fails both tests"
+  },
+  {
+   "id": "verify/giga/checks_lifecycle.py::lifecycle.get_and_list",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --target dev --check lifecycle.get_and_list",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "passes either way (Dev ran the old list, run 20261105T023507-e5e378): it now checks the paginated page's total/has_more agree with its rows and every row carries root_disk, scratch_disk, live_resize and templateName with no internal field leaked"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "598d613ab1aea294cefb495a3d31fd413caf4db2",
+   "result": "pass",
+   "detail": "listRoundTrips.int 3/3 (old 1/3), 15 list int suites 86/86, cp-roundtrips list 6 -> 2, tsc --noEmit clean",
+   "source": "local bun 1.4.2 against a throwaway postgres:16 with both migration lanes"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "prod GET /v1/sandboxes p50 for the polling org after the deploy",
+   "why": "measured once live, same org and window length"
+  }
+ ],
+ "rollback": "Revert the PR: the paginated list reads page and total in a repeatable-read transaction and its lookups one after another again."
+}

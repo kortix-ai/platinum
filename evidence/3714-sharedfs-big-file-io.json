@@ -1,0 +1,92 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sharedfs-big-file-io",
+  "pr": 3714,
+  "commit": "438909ccb8f037e54d1c7407227548a40dd68e24",
+  "claim": "A shared-volume read of 800 MB at 1 MiB/s now completes (763 s) instead of ending at 600 s, and one PUT takes 800 MB where Bun refused past 128 MiB.",
+  "metrics": [
+    {
+      "name": "bytes received by curl --limit-rate 1M for an 800,000,000 B shared-volume file through Caddy",
+      "unit": "bytes",
+      "before": 634276376,
+      "after": 800000000,
+      "n": 1,
+      "where": "local",
+      "source": "curl --limit-rate 1M http://caddy/v1/volumes/VOLUME_ID/files/content?path=/big.bin; Caddy 2.10.2 with the prod reverse_proxy transport (versions 1.1, flush_interval -1, encode zstd gzip) in front of Bun 1.4.2 serving the real volumes route, real sharedfs metad; before = parent commit (curl exit 18 at 605.2 s), after sha256 equal to the source file"
+    },
+    {
+      "name": "time of that download",
+      "unit": "s",
+      "before": 605.2,
+      "after": 763.3,
+      "n": 1,
+      "where": "local",
+      "source": "same run, curl %{time_total}"
+    },
+    {
+      "name": "HTTP status of one 800,000,000 B shared-volume PUT with Content-Length",
+      "unit": "status",
+      "before": 413,
+      "after": 201,
+      "n": 1,
+      "where": "local",
+      "source": "curl -X PUT --data-binary @big.bin .../files/content?path=/big.bin; before: Bun maxRequestBodySize 128 MiB answered 413 with an empty body; after: 201 size 800000000 in 8.7 s through Caddy"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/sharedfsFiles.test.ts: a streamed read outlives the call timeout; a streamed upload is bounded by its stalls, not its length",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/sharedfsFiles.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the parent's sharedfsFiles.ts both tests fail at about 405 ms: the AbortSignal.timeout covering the whole body cuts the 1.2 s read and the 1.2 s upload"
+    },
+    {
+      "id": "apps/api/src/requestBodyCap.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/requestBodyCap.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the parent there is no per-route cap: the module does not exist and every route shares Bun's 128 MiB cap"
+    },
+    {
+      "id": "verify/giga/checks_sharedfs.py::volume.shared.put_past_request_cap_reads_back",
+      "kind": "e2e",
+      "command": "python3 verify/giga/giga.py run --check volume.shared.put_past_request_cap_reads_back (registered for a fleet with a host serving shared volumes; the bench lane has none and skips it); the same PUT and read back ran in the local e2e (eval[0])",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.single_write_cap_413",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check volume.deep.single_write_cap_413 (block volumes keep the 64 MiB single-PUT cap; bench lane run of 01d98fa4f: pass, put_64mib 1413.5 ms)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "load",
+      "commit": "438909ccb8f037e54d1c7407227548a40dd68e24",
+      "result": "pass",
+      "detail": "local e2e through Caddy 2.10.2 at 1 MiB/s: 800,000,000 B read completes with a matching sha256 in 763.3 s (parent: 634,276,376 B at 605.2 s); 800 MB single PUT answers 201 (parent: bare 413); a 200 MB POST to another route answers 413 payload_too_large with max 134217728",
+      "source": "scratchpad e2e harness: real apps/api volumes route on Bun.serve 1.4.2 configured as server.ts, real sharedfs metad, scratch Postgres"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the pre-prod gate on the PR head",
+      "why": "the PR bench lane (Benchmaxxer / dynamic) gates it; the release gate is queued on the merge commit"
+    },
+    {
+      "what": "a truncated body through Cloudflare",
+      "why": "Bun 1.4.2 drops Content-Length on every streamed response form tested; Caddy turns a cut body into curl exit 18, the Cloudflare hop cannot be run locally"
+    },
+    {
+      "what": "volume.shared.put_past_request_cap_reads_back on the bench lane",
+      "why": "the lane has no host serving shared volumes, so every volume.shared check skips there"
+    }
+  ],
+  "rollback": "git revert of the PR; no schema or config change. PT_MAX_STREAMED_BODY_BYTES set to 134217728 restores the old Bun cap without a revert"
+}

@@ -1,0 +1,132 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "kimi-k31-pro",
+  "pr": 3507,
+  "commit": "dd3569f59b41f1ab1dda37c3212334a98762aae3",
+  "claim": "Kimi K3.1 Pro on /v1/inference, listed first (Kortix's default): Zen first, Morph morph-kimik31 second, 1,048,576 context, at $3 / $0.35 / $16 per 1M.",
+  "metrics": [
+    {
+      "name": "kimi-k3.1-pro requests the real router served from the real vendors",
+      "unit": "HTTP 200s",
+      "before": 0,
+      "after": 3,
+      "n_before": 3,
+      "n_after": 3,
+      "where": "local",
+      "source": "bun scratch script mounting apps/api/src/api/inference.ts inferenceRoute (admin caller, no meter) with Development's Zen and Morph keys, POST /v1/inference/chat/completions model kimi-k3.1-pro max_tokens 64 effort low, 2026-11-26: origin/main inferenceModels.ts 503 in 7, 0, 0 ms; this commit 200 'OK' from upstream=zen, attempts=1, in 1077, 642, 610 ms"
+    },
+    {
+      "name": "what the caller pays minus what Zen charged, per Zen-served kimi-k3.1-pro request",
+      "unit": "µ$ (mean)",
+      "after": 287,
+      "n": 3,
+      "where": "local",
+      "source": "same runs, the router's served log line: charge_micros=775/903/711, upstream_cost_micros=496/576/456, margin 279/327/255"
+    },
+    {
+      "name": "Zen's kimi-k3.1-pro output price, derived from its usage.cost",
+      "unit": "USD per 1M",
+      "after": 10,
+      "n": 6,
+      "where": "dev",
+      "source": "curl POST https://opencode.ai/zen/v1/chat/completions with Development's PT_INFERENCE_ZEN_API_KEY, 2026-11-26: 93 in + 25 out = $0.000436 and 93 in + 19 out = $0.000376 (input $2, output $10); 8,504 in uncached = $0.017238 with 23 out; same prompt with 7,680 cached = $0.003444 with 26 out (cached $0.20)"
+    },
+    {
+      "name": "Zen's kimi-k3.1-pro input price, derived from its usage.cost (cached input: $0.20)",
+      "unit": "USD per 1M",
+      "after": 2,
+      "n": 6,
+      "where": "dev",
+      "source": "curl POST https://opencode.ai/zen/v1/chat/completions with Development's PT_INFERENCE_ZEN_API_KEY, 2026-11-26: 93 in + 25 out = $0.000436 and 93 in + 19 out = $0.000376 (input $2, output $10); 8,504 in uncached = $0.017238 with 23 out; same prompt with 7,680 cached = $0.003444 with 26 out (cached $0.20)"
+    },
+    {
+      "name": "kimi-k3.1-pro listed by GET /v1/inference/models on Development, before",
+      "unit": "models listed",
+      "before": 0,
+      "n": 1,
+      "where": "dev",
+      "source": "python3 verify/giga/giga.py run --target dev --check inference.kimi_k31_pro_served (run 20261116T172734-9860a9): FAIL kimi-k3.1-pro is not in /v1/inference/models"
+    },
+    {
+      "name": "Morph morph-kimik31 completion time, 'Say OK', one request per reasoning_effort",
+      "unit": "s (p50)",
+      "after": 1.85,
+      "n": 6,
+      "where": "local",
+      "source": "curl POST https://api.morphllm.com/v1/chat/completions with Production's PT_INFERENCE_MORPH_API_KEY, 2026-11-16 ~17:10 UTC: 0.80, 1.91, 1.75, 1.90, 1.84, 1.87 s, all 200 and answered OK"
+    },
+    {
+      "name": "Development and Staging Morph keys on a chat completion",
+      "unit": "HTTP 401s",
+      "after": 4,
+      "n": 4,
+      "where": "dev",
+      "source": "curl POST https://api.morphllm.com/v1/chat/completions with the dev and staging PT_INFERENCE_MORPH_API_KEY, models morph-dsv41flash-1017 and morph-kimik31, 2026-11-26: 401 'Invalid or disabled API key' on all 4"
+    },
+    {
+      "name": "Zen kimi-k3.1-pro answering the vendor-health probe (max_tokens 4, 'Reply with OK.')",
+      "unit": "HTTP 200s",
+      "after": 3,
+      "n": 3,
+      "where": "dev",
+      "source": "curl POST https://opencode.ai/zen/v1/chat/completions with Development's PT_INFERENCE_ZEN_API_KEY, x-opencode-session platinum-vendor-probe, 2026-11-26: 200 in 1.56, 1.76, 1.61 s, finish length, usage.cost $0.000224 each"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/inference.router.test.ts: Kimi K3.1 Pro is priced above what either vendor charges, so every request earns margin",
+      "kind": "unit",
+      "command": "cd apps/api && bun test of every src/api/inference*.test.ts and src/inference*.test.ts outside int/live (bun 1.4.2): 116 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the previous commit's inferenceModels.ts (Morph first at Morph's price): inference.router.test.ts 17 pass, 3 fail (the margin test, the Zen-first routing test, the /models price)"
+    },
+    {
+      "id": "apps/api/src/api/inference.router.test.ts: /models lists the named models with limits and USD-per-1M prices (Kimi K3.1 Pro first)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/api/inference.router.test.ts src/inferenceVendorHealth.test.ts: pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the previous commit's inferenceModels.ts (Kimi listed last): 31 pass, 3 fail (public model order, vendor routing order, the probe's model)"
+    },
+    {
+      "id": "apps/api every src/api/inference*.test.ts and src/inference*.test.ts outside int/live; tsc",
+      "kind": "unit",
+      "command": "cd apps/api && bun test of those files: 115 pass, 0 fail; bunx tsc --noEmit -p .: 0 errors",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_inference.py::inference.kimi_k31_pro_served",
+      "kind": "giga",
+      "command": "the check's keyless branch (the load lane holds no vendor key) against the real router in apps/api with no PT_INFERENCE_* key: /models lists no named model, kimi-k3.1-pro completion -> 503 model_unavailable naming it",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "an id the catalog lacks (kimi-k9-nope) on the same keyless router -> 503 not_configured from the GPU box route; on Development before this change (run 20261116T172734-9860a9): FAIL kimi-k3.1-pro is not in /v1/inference/models"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "dd3569f59b41f1ab1dda37c3212334a98762aae3",
+      "result": "pass",
+      "detail": "every inference unit suite (116 pass) and tsc --noEmit are clean on this commit's catalog, and the real router serves kimi-k3.1-pro from Zen with Development's keys",
+      "source": "bun test and bunx tsc --noEmit in apps/api of worktree platinum-kimi; the bun scratch script above"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the giga check's keyed branch (listing, price, a billed completion) on Development",
+      "why": "Development serves kimi-k3.1-pro only after the merge to main; the run is added in a follow-up commit"
+    },
+    {
+      "what": "Morph serving kimi-k3.1-pro through the router on this commit",
+      "why": "Development's and Staging's Morph keys answer 401; Production's key is not used from a workstation without the owner's go-ahead. The router test covers the Zen-to-Morph failover against a fake Morph"
+    },
+    {
+      "what": "the pre-prod gate on this head",
+      "why": "a catalog entry: no change to the router, the meter or any latency path; the gate is not yet mandatory in promote-prod.yml"
+    }
+  ],
+  "rollback": "git revert this PR's merge commit: kimi-k3.1-pro leaves /v1/inference/models and Kortix drops it within its 5 min lineup refresh; no migration"
+}

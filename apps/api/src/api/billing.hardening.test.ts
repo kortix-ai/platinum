@@ -18,6 +18,7 @@
 
 import { test, expect, beforeEach, mock } from 'bun:test';
 import { Hono } from 'hono';
+import { PgDialect } from 'drizzle-orm/pg-core';
 
 const state: any = {
   packs: [{ id: 'starter', usd: 10 }] as any[],
@@ -27,15 +28,20 @@ const state: any = {
   createOrderCalls: [] as any[],
   createOrderImpl: null as null | ((a: any) => Promise<any>),
   sessionCreate: [] as any[],
+  customerUpdates: [] as any[],
   sessionCreateImpl: null as null | ((a: any) => Promise<any>),
-  sessionRetrieve: null as null | ((id: string) => Promise<any>),
+  sessionRetrieve: null as null | ((id: string, params?: any) => Promise<any>),
+  executed: [] as any[],
   retrieveCount: 0,
   ledgerRows: [] as any[],
   ledgerCalls: [] as any[],
   usageCalls: [] as any[],
+  usageEx: undefined as unknown,
+  otherEx: undefined as unknown,
   setAutoTopupCalls: [] as any[],
   setPmCalls: [] as any[],
   recoverCalls: [] as string[],
+  recoverResult: null as any,
   detachCalls: [] as any[],
   defaultCalls: [] as any[],
   syncCalls: [] as any[],
@@ -45,11 +51,33 @@ const state: any = {
   pageCalls: [] as any[],
   billingConfigured: true,
   orderBySession: {} as Record<string, any>,
+  enforced: false,
+  postpaid: false,
+  // Invoices the mirror holds, and what Stripe returns for a fresh retrieve.
+  invoiceRows: [] as any[],
+  stmtCalls: [] as any[],
+  stmtIssued: null as any,
+  stmtCharged: 2_500_000,
+  invoiceRetrieve: [] as string[],
+  invoiceRetrieveImpl: null as null | ((id: string) => Promise<any>),
 };
 
+const pgDialect = new PgDialect();
 mock.module('../db/client', () => {
   const chain: any = { from() { return this; }, where() { return this; }, limit() { return Promise.resolve([{ orgId: 'org_a', stripeCustomerId: 'cus_1' }]); } };
-  return { db: { select: () => chain, execute: async () => state.ledgerRows }, sql: (s: any) => s, url: '' };
+  return {
+    db: { select: () => chain, execute: async (q: any) => {
+      state.executed.push(q);
+      // getInvoice(org, id): answer like the real table, scoped by BOTH params.
+      let r: { sql: string; params: any[] } | null = null;
+      try { r = pgDialect.sqlToQuery(q); } catch { /* not a drizzle query */ }
+      if (r && r.sql.includes('FROM billing_invoices') && r.sql.includes('org_id =')) {
+        return state.invoiceRows.filter((row: any) => r!.params.includes(row.id) && r!.params.includes(row.org_id));
+      }
+      return state.ledgerRows;
+    } },
+    sql: (s: any) => s, url: '',
+  };
 });
 
 // SNAPSHOT the real module before mocking it. `{ ...(await import(...)) }` copies
@@ -62,19 +90,33 @@ mock.module('../config', () => ({
   cfgJson: (k: string) => (k === 'billing.credit_packs' ? state.packs : (k === 'billing.custom_amount' ? state.custom : cfg.cfgJson(k))),
 }));
 
-mock.module('../billingGate', () => ({ billingEnforcedFor: async () => false }));
+mock.module('../billingGate', () => ({
+  billingEnforcedFor: async () => state.enforced,
+  orgIsPostpaid: async () => state.postpaid,
+}));
 
 // The real allowlist is read from PT_DASHBOARD_ORIGINS at import time, which a
 // test cannot set after the fact. Pin one dashboard origin instead.
 mock.module('../dashboardOrigins', () => ({
   DASHBOARD_ORIGINS: ['https://dash.example'],
   isDashboardOrigin: (o: string) => o === 'https://dash.example',
+  dashboardCorsHeaders: () => null,
 }));
 
 mock.module('../stripe', () => ({
   billingConfigured: () => state.billingConfigured,
   getStripe: () => ({
-    customers: { create: async () => ({ id: 'cus_1' }) },
+    customers: {
+      create: async () => ({ id: 'cus_1' }),
+      update: async (id: string, a: any) => { state.customerUpdates.push({ id, ...a }); return { id }; },
+    },
+    invoices: {
+      retrieve: async (id: string) => {
+        state.invoiceRetrieve.push(id);
+        if (state.invoiceRetrieveImpl) return state.invoiceRetrieveImpl(id);
+        return { id, status: 'paid', invoice_pdf: 'https://pay.stripe.com/invoice/fresh/pdf', hosted_invoice_url: 'https://invoice.stripe.com/i/fresh', metadata: {} };
+      },
+    },
     checkout: {
       sessions: {
         create: async (a: any) => {
@@ -82,9 +124,9 @@ mock.module('../stripe', () => ({
           if (state.sessionCreateImpl) return state.sessionCreateImpl(a);
           return { id: 'cs_new', url: 'https://checkout.stripe.com/c/pay/cs_new' };
         },
-        retrieve: async (id: string) => {
+        retrieve: async (id: string, params?: any) => {
           state.retrieveCount++;
-          if (state.sessionRetrieve) return state.sessionRetrieve(id);
+          if (state.sessionRetrieve) return state.sessionRetrieve(id, params);
           return { id, status: 'open', url: 'https://checkout.stripe.com/RESUME', metadata: { org_id: 'org_a' } };
         },
       },
@@ -94,11 +136,31 @@ mock.module('../stripe', () => ({
 
 // billing.ts imports getTierStatus from ../tierUpgrade; stub it so the real engine
 // (which imports addCredits from the mocked ../credits below) isn't loaded here.
+mock.module('../usageInvoices', () => ({
+  STATEMENT_DELAY_MS: 6 * 3600_000,
+  previewStatement: async (org: string, month: number, opts: any) => {
+    state.stmtCalls.push([org, month, !!opts?.live]);
+    return {
+      org_id: org, month: 'x', regions: [], global_usd: 2.5, reported_usd: 2.5, missing_regions: [], complete: true,
+      usage_cents: 250,
+      lines: [
+        { description: 'Compute: 10 vCPU-hours', amount_cents: 200, keys: ['sandbox.uptime/cpu'] },
+        { description: 'Memory: 40 GiB-hours', amount_cents: 50, keys: ['sandbox.uptime/ram_gib'] },
+        { description: 'Charged to your Platinum credit balance', amount_cents: -250, keys: [] },
+      ],
+    };
+  },
+  issuedStatement: async () => state.stmtIssued,
+  chargedMicros: async () => state.stmtCharged,
+  chargedInFull: (charged: number, p: any) => charged >= Math.round(p.reported_usd * 1e6) - 10_000,
+}));
+
 mock.module('../tierUpgrade', () => ({
   getTierStatus: async () => ({ enabled: false, managed: false, currentTier: 'free', limits: {} }),
 }));
 
 mock.module('../credits', () => ({
+  isAutoTopupHold: (r: any) => typeof r === 'string' && (r.startsWith('admin:') || r.startsWith('dispute:')),
   getAccount: async (orgId: string) => state.account ?? {
     orgId, balanceMicros: 0, autoTopupEnabled: false, autoTopupThresholdMicros: null,
     autoTopupAmountMicros: null, autoTopupPaymentMethodId: null,
@@ -122,7 +184,10 @@ mock.module('../credits', () => ({
 
 mock.module('../billing', () => ({
   getOrgUsage: async (o: string, since?: number) => { state.usageCalls.push(['usage', since]); return { by_event: {}, total_micros: 0, total_usd: 0 }; },
+  // The route reads usage through the rollup-backed reader now (billing.ts); it is the same usage read.
+  getOrgUsageFromRollup: async (o: string, since?: number, ex?: unknown) => { state.usageCalls.push(['usage', since]); state.usageEx = ex; return { by_event: {}, total_micros: 0, total_usd: 0 }; },
   getOrgUsageBySandbox: async (o: string, since?: number, limit?: number) => { state.usageCalls.push(['by_sandbox', since, limit]); return { by_sandbox: [] }; },
+  countSandboxesCreated: async () => 0,
   getOrgUsageSeries: async (o: string, since?: number) => { state.usageCalls.push(['series', since]); return { series: [] }; },
   getUserSpendMicros: async () => 0,
 }));
@@ -132,6 +197,7 @@ mock.module('../spendLimits', () => ({
   refreshOrgOverLimit: async () => {},
   getUsageLimits: async () => ({ usageLimitMicros: null, usageAlertMicros: null, periodSpendMicros: 0, periodStart: '2026-07-01' }),
   setUsageLimits: async () => {},
+  otherRegionsUsageMicros: async (o: string, since: number, ex?: unknown) => { state.otherEx = ex; return 0; },
   monthStartMs: (now = Date.now()) => { const d = new Date(now); return Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1); },
 }));
 
@@ -180,7 +246,11 @@ mock.module('../paymentMethods', () => ({
 
 mock.module('../autoTopup', () => ({
   topupBoundsUsd: () => ({ min_usd: 5, max_usd: 2000, min_gap_usd: 10 }),
-  recoverAutoTopup: async (o: string) => { state.recoverCalls.push(o); return { cleared: true, canceled: 0 }; },
+  recoverAutoTopup: async (o: string) => { state.recoverCalls.push(o); return state.recoverResult ?? { cleared: true, canceled: 0 }; },
+  autoTopupStatus: async () => {
+    if (state.statusThrows) throw new Error('topup_attempts unavailable');
+    return { available: true, dailyCapUsd: 500, charged24hUsd: 0, capPausedUntil: null };
+  },
 }));
 
 const { billingRoute, finiteInt } = await import('./billing');
@@ -224,15 +294,20 @@ beforeEach(() => {
   state.createOrderCalls = [];
   state.createOrderImpl = null;
   state.sessionCreate = [];
+  state.customerUpdates = [];
   state.sessionCreateImpl = null;
   state.sessionRetrieve = null;
   state.retrieveCount = 0;
+  state.executed = [];
   state.ledgerRows = [];
   state.ledgerCalls = [];
   state.usageCalls = [];
+  state.usageEx = undefined;
+  state.otherEx = undefined;
   state.setAutoTopupCalls = [];
   state.setPmCalls = [];
   state.recoverCalls = [];
+  state.recoverResult = null;
   state.detachCalls = [];
   state.defaultCalls = [];
   state.syncCalls = [];
@@ -242,6 +317,14 @@ beforeEach(() => {
   state.pageCalls = [];
   state.billingConfigured = true;
   state.orderBySession = {};
+  state.enforced = false;
+  state.invoiceRows = [];
+  state.stmtCalls = [];
+  state.stmtIssued = null;
+  state.stmtCharged = 2_500_000;
+  state.invoiceRetrieve = [];
+  state.invoiceRetrieveImpl = null;
+  state.postpaid = false;
 });
 
 // ── finiteInt ─────────────────────────────────────────────────────────────
@@ -275,12 +358,13 @@ test('finiteInt never returns a value that can produce LIMIT NaN or an invalid D
 test('GET /ledger?limit=abc → 200 with the fallback limit (was 500 via LIMIT NaN)', async () => {
   const r = await get('/ledger?limit=abc');
   expect(r.status).toBe(200);
-  expect(state.ledgerCalls[0]).toBeUndefined();
+  // The default page (50) plus the one look-ahead row that answers has_more.
+  expect(state.ledgerCalls[0]).toBe(51);
 });
 
 test('GET /ledger?limit=99999 clamps to 500', async () => {
   expect((await get('/ledger?limit=99999')).status).toBe(200);
-  expect(state.ledgerCalls[0]).toBe(500);
+  expect(state.ledgerCalls[0]).toBe(501);   // 500 + the look-ahead row
 });
 
 test('GET /usage?since_ms=9999999999999999 → 200 (was 500 via RangeError)', async () => {
@@ -288,6 +372,15 @@ test('GET /usage?since_ms=9999999999999999 → 200 (was 500 via RangeError)', as
   expect(r.status).toBe(200);
   const [, since] = state.usageCalls[0];
   expect(() => new Date(since).toISOString()).not.toThrow();
+});
+
+// Prod 2026-12-09: the cross-region figure is an exact month-to-date aggregate
+// per period (seconds of IO for a heavy org), and it ran on the request pool
+// while every other read of this route ran on the route's own client.
+test('GET /usage reads the other regions\' share on the same client as the usage itself, not the request pool', async () => {
+  expect((await get('/usage')).status).toBe(200);
+  expect(state.usageEx).toBeDefined();
+  expect(state.otherEx).toBe(state.usageEx);
 });
 
 test('GET /usage?since_ms=abc → 200, no since filter applied', async () => {
@@ -303,6 +396,45 @@ test('GET /usage?group=sandbox&limit=abc → 200', async () => {
 test('GET /usage?series=hour&since_ms=-5 → 200 (negative clamps to 0)', async () => {
   expect((await get('/usage?series=hour&since_ms=-5')).status).toBe(200);
   expect(state.usageCalls[0]).toEqual(['series', 0]);
+});
+
+// since_ms=1 read an org's whole usage history. Clamped silently: hourly series
+// to 93 days back, everything else to 400; 0 / absent keep the default window.
+const DAY = 86_400_000;
+const near = (got: number, want: number) => expect(Math.abs(got - want)).toBeLessThan(5_000);
+
+test('GET /usage?series=hour&since_ms=1 → since clamped to 93 days ago, still 200', async () => {
+  const r = await get('/usage?series=hour&since_ms=1');
+  expect(r.status).toBe(200);
+  const [kind, since] = state.usageCalls[0];
+  expect(kind).toBe('series');
+  near(since, Date.now() - 93 * DAY);
+});
+
+test('GET /usage?series=day / group=sandbox / plain with an ancient since_ms → clamped to 400 days ago', async () => {
+  for (const q of ['?series=day&since_ms=1', '?group=sandbox&since_ms=1000', '?since_ms=1']) {
+    state.usageCalls = [];
+    expect((await get(`/usage${q}`)).status).toBe(200);
+    near(state.usageCalls[0][1], Date.now() - 400 * DAY);
+  }
+});
+
+test('GET /usage within the window is untouched (the dashboard asks <= 30 days)', async () => {
+  const thirty = Date.now() - 30 * DAY;
+  expect((await get(`/usage?series=hour&since_ms=${thirty}`)).status).toBe(200);
+  expect(state.usageCalls[0]).toEqual(['series', thirty]);
+  state.usageCalls = [];
+  const year = Date.now() - 365 * DAY;
+  expect((await get(`/usage?series=day&since_ms=${year}`)).status).toBe(200);
+  expect(state.usageCalls[0]).toEqual(['series', year]);
+  state.usageCalls = [];
+  // 100 days is inside the 400-day window for the roll-up, outside the hourly one.
+  const hundred = Date.now() - 100 * DAY;
+  expect((await get(`/usage?since_ms=${hundred}`)).status).toBe(200);
+  expect(state.usageCalls[0]).toEqual(['usage', hundred]);
+  state.usageCalls = [];
+  expect((await get(`/usage?series=hour&since_ms=${hundred}`)).status).toBe(200);
+  near(state.usageCalls[0][1], Date.now() - 93 * DAY);
 });
 
 // ── checkout: the money gate ──────────────────────────────────────────────
@@ -350,6 +482,24 @@ test('a VALID bonus pack (credit > charge) is allowed through — bonuses are le
   expect(order.packSnapshot).toEqual({ id: 'pro', usd: 50, bonus_pct: 20 });
 });
 
+// Stripe mails receipts and invoices to the customer's email. The customer was
+// made without one, so nobody ever got a receipt; an existing customer gets the
+// buyer's address the next time the org pays.
+test('a customer with no email gets the buyer\'s address before checkout', async () => {
+  state.ledgerRows = [{ email: 'buyer@example.com', pref: 0 }];   // the billingEmail lookup
+  const r = await post('/checkout', { pack_id: 'starter' });
+  expect(r.status).toBe(200);
+  expect(state.customerUpdates).toEqual([{ id: 'cus_1', email: 'buyer@example.com' }]);
+  expect(state.executed.some((q: any) => String(q?.queryChunks?.map?.((c: any) => c?.value ?? '').join('') ?? q).includes('UPDATE billing_customers SET email'))).toBe(true);
+});
+
+test('no address found means no Stripe update, and checkout still works', async () => {
+  state.ledgerRows = [];
+  const r = await post('/checkout', { pack_id: 'starter' });
+  expect(r.status).toBe(200);
+  expect(state.customerUpdates).toEqual([]);
+});
+
 test('the quote is frozen BEFORE the Stripe session is created', async () => {
   const seq: string[] = [];
   state.createOrderImpl = async (a: any) => { seq.push('order'); return { id: 'bo_new', orgId: a.orgId, quotedChargeCents: a.quotedChargeCents, quotedCreditMicros: a.quotedCreditMicros, currency: 'usd', packId: a.packId, state: 'quoted', packSnapshot: {}, stripeSessionId: null, stripeCustomerId: null, createdBy: null, createdAt: new Date(), updatedAt: new Date() }; };
@@ -379,6 +529,22 @@ test('the line-item amount ALWAYS equals the quoted charge (the webhook asserts 
   await post('/checkout', { pack_id: 'odd' });
   expect(state.sessionCreate[0].line_items[0].price_data.unit_amount)
     .toBe(state.createOrderCalls[0].quotedChargeCents);
+});
+
+test('the purchase line and its invoice say what was bought, for which org', async () => {
+  // A receipt that reads "Platinum credits — starter ($10)" left a customer's
+  // accountant asking what the charge was. The line names the product and, for
+  // a pack, the credit it grants (a bonus pack grants more than it costs).
+  state.packs = [{ id: 'pro', usd: 100, bonus_pct: 10 }];
+  await post('/checkout', { pack_id: 'pro' });
+  const s = state.sessionCreate[0];
+  expect(s.line_items[0].price_data.product_data.name).toBe('Platinum compute credits (pro pack, $110 credit)');
+  expect(s.invoice_creation.invoice_data.description).toMatch(/^Prepaid credit added to your organization's Platinum balance/);
+  expect(s.invoice_creation.invoice_data.custom_fields).toEqual([{ name: 'Organization ID', value: 'org_a' }]);
+
+  state.sessionCreate = [];
+  await post('/checkout', { amount_usd: 25.5 });
+  expect(state.sessionCreate[0].line_items[0].price_data.product_data.name).toBe('Platinum compute credits (custom amount)');
 });
 
 test('a custom amount is credited 1:1 and quoted the same way', async () => {
@@ -445,6 +611,29 @@ test('a bogus cs_ id is negative-cached so a loop cannot burn the Stripe read bu
   expect(state.retrieveCount).toBe(after);
 });
 
+test('a session paid moments ago does not report a delayed grant, however long checkout stayed open', async () => {
+  const now = Math.floor(Date.now() / 1000);
+  // Opened 15 minutes ago, paid 20 seconds ago: the webhook has barely had time.
+  state.sessionRetrieve = async (id: string, params?: any) => ({
+    id, status: 'complete', payment_status: 'paid', created: now - 900, metadata: { org_id: 'org_a' },
+    payment_intent: params?.expand?.includes('payment_intent') ? { id: 'pi_1', created: now - 20 } : 'pi_1',
+  });
+  const r = await get('/checkout-session/cs_test_slowpay01');
+  expect(((await r.json()) as any).state).toBe('processing');
+  const alerted = state.executed.some((q: any) => JSON.stringify(q?.queryChunks ?? q ?? '').includes('grant_delayed'));
+  expect(alerted).toBe(false);
+});
+
+test('a session paid more than ten minutes ago with no grant still reports the delay', async () => {
+  const now = Math.floor(Date.now() / 1000);
+  state.sessionRetrieve = async (id: string) => ({
+    id, status: 'complete', payment_status: 'paid', created: now - 1200, metadata: { org_id: 'org_a' },
+    payment_intent: { id: 'pi_2', created: now - 900 },
+  });
+  await get('/checkout-session/cs_test_lostwebhook');
+  expect(state.executed.some((q: any) => JSON.stringify(q?.queryChunks ?? q ?? '').includes('grant_delayed'))).toBe(true);
+});
+
 test('the SAME org reading its own session twice hits the cache (the collapse still works)', async () => {
   state.sessionRetrieve = async (id: string) => ({ id, status: 'open', url: 'https://x', metadata: { org_id: 'org_a' } });
   await get('/checkout-session/cs_test_mine0001');
@@ -497,6 +686,11 @@ test('GET /account returns the full contract the dashboard codes against', async
       amount_usd: 50,
       payment_method: { brand: 'visa', last4: '4242', exp_month: 12, exp_year: 2030 },
       suspended_reason: 'card declined (expired_card)',
+      // Deployment-level state, so the panel never calls a dormant sweep "active".
+      available: true,
+      daily_cap_usd: 500,
+      charged_24h_usd: 0,
+      paused_until: null,
       min_usd: 5,
       max_usd: 2000,
       min_gap_usd: 10,
@@ -507,8 +701,30 @@ test('GET /account returns the full contract the dashboard codes against', async
     negative_since: '2026-07-24T12:00:00.000Z',
     grace_minutes: 60,
     enforced: false,
+    postpaid: false,
     low_balance_warn_usd: 5,
+    // Shadow by default: metered, nothing debited, no promo redemption.
+    billing_live: false,
+    promotions_available: false,
+    // Not a personal org awaiting its trial (the mocked DB has no such row).
+    trial_on_verify_usd: 0,
   });
+});
+
+// A postpaid org is debited but never refused or stopped, so the dashboard must
+// show what it owes, not threaten a stop that never comes.
+test('GET /account: a postpaid org is not "enforced" even where enforcement is live', async () => {
+  state.account = { orgId: 'org_a', balanceMicros: -465_260_000, autoTopupEnabled: false, autoTopupThresholdMicros: null, autoTopupAmountMicros: null, autoTopupPaymentMethodId: null, autoTopupSuspendedAt: null, autoTopupSuspendedReason: null, negativeSince: new Date('2026-10-28T12:00:00Z') };
+  state.enforced = true;
+  state.postpaid = true;
+  const b: any = await (await get('/account')).json();
+  expect(b.balance_usd).toBe(-465.26);
+  expect(b.postpaid).toBe(true);
+  expect(b.enforced).toBe(false);
+  state.postpaid = false;
+  const prepaid: any = await (await get('/account')).json();
+  expect(prepaid.postpaid).toBe(false);
+  expect(prepaid.enforced).toBe(true);
 });
 
 test('GET /account with no card and no auto-topup returns nulls, not undefined', async () => {
@@ -530,6 +746,21 @@ test('auto_topup.payment_method is null when the selected card was DETACHED', as
   const b: any = await (await get('/account')).json();
   expect(b.auto_topup.payment_method).toBeNull();
   expect(b.auto_topup.suspended_reason).toBe('saved card removed');
+});
+
+// The account view carries the balance and packs every member reads; an auto
+// top-up status failure must not take it down.
+test('/account still answers when the auto top-up status lookup fails', async () => {
+  state.cards = [];
+  state.account = { orgId: 'org_a', balanceMicros: 7_000_000, autoTopupEnabled: false, autoTopupThresholdMicros: 1, autoTopupAmountMicros: 1, autoTopupPaymentMethodId: null, autoTopupSuspendedAt: null, autoTopupSuspendedReason: null, negativeSince: null };
+  state.statusThrows = true;
+  try {
+    const r = await get('/account');
+    expect(r.status).toBe(200);
+    const b: any = await r.json();
+    expect(b.auto_topup).toBeDefined();
+    expect(b.auto_topup.available).toBeUndefined();
+  } finally { state.statusThrows = false; }
 });
 
 test('a member can read /account (viewing is not a capability)', async () => {
@@ -859,6 +1090,23 @@ test('an explicit enable on a SUSPENDED account clears the breaker and frees the
   expect(state.recoverCalls).toEqual(['org_a']);
 });
 
+test('a hold that lands after the route read the account is refused, not reported as re-armed', async () => {
+  state.cards = [CARD];
+  state.account = { orgId: 'org_a', balanceMicros: 0, autoTopupEnabled: false, autoTopupThresholdMicros: 10_000_000, autoTopupAmountMicros: 50_000_000, autoTopupPaymentMethodId: 'pm_row1', autoTopupSuspendedAt: new Date(), autoTopupSuspendedReason: 'card declined', negativeSince: null };
+  state.recoverResult = { cleared: false, canceled: 0, reason: 'hold' };
+  const r = await post('/auto-topup', { enabled: true });
+  expect(r.status).toBe(409);
+  expect(((await r.json()) as any).code).toBe('auto_topup_on_hold');
+});
+
+test('a stuck charge Stripe would not cancel keeps the breaker tripped and says so', async () => {
+  state.cards = [CARD];
+  state.account = { orgId: 'org_a', balanceMicros: 0, autoTopupEnabled: false, autoTopupThresholdMicros: 10_000_000, autoTopupAmountMicros: 50_000_000, autoTopupPaymentMethodId: 'pm_row1', autoTopupSuspendedAt: new Date(), autoTopupSuspendedReason: 'authentication required', negativeSince: null };
+  state.recoverResult = { cleared: false, canceled: 0, reason: 'stripe_unresolved' };
+  const r = await post('/auto-topup', { enabled: true });
+  expect(r.status).toBe(502);
+});
+
 test('disabling does NOT clear a suspension (only an explicit enable is the customer saying "fixed")', async () => {
   state.cards = [CARD];
   state.account = { orgId: 'org_a', balanceMicros: 0, autoTopupEnabled: true, autoTopupThresholdMicros: 1, autoTopupAmountMicros: 1, autoTopupPaymentMethodId: 'pm_row1', autoTopupSuspendedAt: new Date(), autoTopupSuspendedReason: 'card declined', negativeSince: null };
@@ -913,4 +1161,116 @@ test('an order owned by ANOTHER org does not unlock the session either', async (
   state.orderBySession = { cs_test_other001: { id: 'bo_2', orgId: 'org_b' } };
   const r = await get('/checkout-session/cs_test_other001');
   expect(r.status).toBe(404);
+});
+
+// ── invoice PDF: always a fresh link, never another org's ──────────────────
+
+const INV_A = { id: 'in_a1', org_id: 'org_a', number: 'PT-0001', status: 'paid', amount_due_cents: 5000, amount_paid_cents: 5000,
+  currency: 'usd', hosted_url: 'https://invoice.stripe.com/i/stale', pdf_url: 'https://pay.stripe.com/invoice/stale/pdf',
+  source: 'purchase', order_id: null, topup_attempt_id: null, payment_intent_id: 'pi_1', issued_at: null, due_at: null, paid_at: null };
+
+test('the PDF link redirects to the link Stripe gives NOW, not the stale stored one', async () => {
+  // Prod 2026-12: a six-week-old stored invoice_pdf served Stripe's hosted-page
+  // HTML (745 bytes) instead of the PDF; a fresh retrieve gave a working link.
+  state.invoiceRows = [INV_A];
+  const r = await get('/invoices/in_a1/pdf');
+  expect(r.status).toBe(302);
+  expect(r.headers.get('location')).toBe('https://pay.stripe.com/invoice/fresh/pdf');
+  expect(state.invoiceRetrieve).toEqual(['in_a1']);
+});
+
+test('another org cannot pull an invoice through the PDF route, and Stripe is never asked', async () => {
+  state.invoiceRows = [INV_A];
+  as(OWNER_B);
+  const r = await get('/invoices/in_a1/pdf');
+  expect(r.status).toBe(404);
+  expect(state.invoiceRetrieve).toEqual([]);
+});
+
+test('a member cannot download the org\'s invoices', async () => {
+  state.invoiceRows = [INV_A];
+  as(MEMBER_A);
+  expect((await get('/invoices/in_a1/pdf')).status).toBe(403);
+  expect(state.invoiceRetrieve).toEqual([]);
+});
+
+test('a malformed id is a 404 before any lookup', async () => {
+  const r = await get('/invoices/x%27%20or%201=1/pdf');
+  expect(r.status).toBe(404);
+  expect(state.invoiceRetrieve).toEqual([]);
+});
+
+test('a Stripe outage is a 502, not a redirect to the stale link', async () => {
+  state.invoiceRows = [INV_A];
+  state.invoiceRetrieveImpl = async () => { throw new Error('stripe down'); };
+  const r = await get('/invoices/in_a1/pdf');
+  expect(r.status).toBe(502);
+  expect(r.headers.get('location')).toBeNull();
+});
+
+test('an invoice with no PDF yet falls back to its hosted page', async () => {
+  state.invoiceRows = [INV_A];
+  state.invoiceRetrieveImpl = async (id: string) => ({ id, status: 'open', invoice_pdf: null, hosted_invoice_url: 'https://invoice.stripe.com/i/fresh', metadata: {} });
+  const r = await get('/invoices/in_a1/pdf');
+  expect(r.status).toBe(302);
+  expect(r.headers.get('location')).toBe('https://invoice.stripe.com/i/fresh');
+});
+
+// ── usage statement: what the credit paid for, one month ──────────────────
+
+test('the usage statement reads this org\'s month, live, as lines that total $0', async () => {
+  const r = await get('/usage-statement?month=2026-11');
+  expect(r.status).toBe(200);
+  const b = await r.json() as any;
+  expect(b).toMatchObject({ month: '2026-11', complete: true, usage_usd: 2.5, invoice_id: null });
+  expect(b.lines.map((l: any) => l.amount_cents)).toEqual([200, 50, -250]);
+  expect(b.lines[0]).toEqual({ description: 'Compute: 10 vCPU-hours', amount_cents: 200, amount_usd: 2 });
+  expect(state.stmtCalls).toEqual([['org_a', Date.UTC(2026, 10, 1), true]]);
+  // Internal region names never reach a customer.
+  expect(JSON.stringify(b)).not.toContain('regions');
+});
+
+test('a month metered but not charged in full shows its usage without the balance line, and is not complete', async () => {
+  // Before billing was enforced: metered $2.50, charged $0.40.
+  state.stmtCharged = 400_000;
+  const b = await (await get('/usage-statement?month=2026-11')).json() as any;
+  expect(b).toMatchObject({ month: '2026-11', complete: false, usage_usd: 2.5, charged_usd: 0.4 });
+  expect(b.lines.map((l: any) => l.description)).toEqual(['Compute: 10 vCPU-hours', 'Memory: 40 GiB-hours']);
+  state.stmtCharged = 2_500_000;
+  const full = await (await get('/usage-statement?month=2026-11')).json() as any;
+  expect(full).toMatchObject({ complete: true, charged_usd: 2.5 });
+  expect(full.lines.at(-1).description).toBe('Charged to your Platinum credit balance');
+});
+
+test('a month still running keeps its balance line though the ledger trails the live usage', async () => {
+  // Debits settle after the usage is read live: mid-month the ledger is behind
+  // by design. The lines still total $0, and the month is not complete.
+  state.stmtCharged = 400_000;
+  const b = await (await get('/usage-statement')).json() as any;
+  expect(b).toMatchObject({ complete: false, usage_usd: 2.5, charged_usd: 0.4 });
+  expect(b.lines.map((l: any) => l.amount_cents)).toEqual([200, 50, -250]);
+});
+
+test('the usage statement names the Stripe statement once one was raised', async () => {
+  state.stmtIssued = { invoice_id: 'in_usage_1', number: 'USG-0001' };
+  const b = await (await get('/usage-statement?month=2026-11')).json() as any;
+  expect(b.invoice_id).toBe('in_usage_1');
+  expect(b.invoice_number).toBe('USG-0001');
+});
+
+test('the usage statement: members are refused, and only real, recent, non-future months are read', async () => {
+  as(MEMBER_A);
+  expect((await get('/usage-statement?month=2026-11')).status).toBe(403);
+  as(OWNER_A);
+  const d = new Date();
+  const ym = (y: number, m: number) => new Date(Date.UTC(y, m, 1)).toISOString().slice(0, 7);
+  expect((await get(`/usage-statement?month=${ym(d.getUTCFullYear(), d.getUTCMonth() + 1)}`)).status).toBe(400);
+  expect((await get(`/usage-statement?month=${ym(d.getUTCFullYear(), d.getUTCMonth() - 13)}`)).status).toBe(400);
+  for (const m of ['2026-13', 'nope', '2026-1']) expect((await get(`/usage-statement?month=${m}`)).status).toBe(400);
+  expect(state.stmtCalls).toEqual([]);
+  // No month = this month, and a month still running is never complete.
+  const cur = await get('/usage-statement');
+  expect(cur.status).toBe(200);
+  expect((await cur.json() as any).complete).toBe(false);
+  expect(state.stmtCalls[0][1]).toBe(Date.UTC(d.getUTCFullYear(), d.getUTCMonth(), 1));
 });

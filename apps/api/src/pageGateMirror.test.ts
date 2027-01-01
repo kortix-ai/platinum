@@ -107,6 +107,41 @@ const MIRRORS: Array<{
     host: 'isDataDiskHeadroomDeferral',
     incident: '2026-09-16/17 — node-6 filled to 100% under running guests; a backup deferred for headroom must not page from either side',
   },
+  {
+    cp: 'isTransientCasGcAbort',
+    host: 'isTransientCasGcAbort',
+    incident: '2026-09-27..30 — every host\'s cas.gc aborted fail-closed on a nightly S3 stall and paged; the next run succeeded',
+  },
+  {
+    cp: 'isVolOpOfEndedSandbox',
+    host: 'isVolumeSubjectGone',
+    incident: '2026-10-02 — a drive sync for a sandbox deleted a minute after create paged "mount is not live"',
+  },
+  {
+    cp: 'isRequeuedMergeConflict',
+    host: 'isDeferredNotFailed',
+    incident: '2026-10-02 11:39 — a merge that lost the race for head paged from the CP; the host had stopped paging it in #1382',
+  },
+  {
+    cp: 'isBenignCommandFailure',
+    host: 'isVolumeBusyRefusal',
+    incident: '2026-09-25 — a pull refused by the tenant\'s own open files paged (the volume_busy arm)',
+  },
+  {
+    cp: 'isBenignCommandFailure',
+    host: 'isTemplateVolumeRefusal',
+    incident: '2026-09-25 — a volume on a pre-volume template paged twice (the template_lacks_volume_support arm)',
+  },
+  {
+    cp: 'isBenignCommandFailure',
+    host: 'isVolumeCallerRefusal',
+    incident: '2026-10-09 21:36 — a mount at a path the guest already used paged from both sides (the mount_path_in_use arm)',
+  },
+  {
+    cp: 'isOptionalMountAttach',
+    host: 'isOptionalVolumeAttach',
+    incident: '2026-11-01 — a required: false mount the platform holds and retries; its attach failure is the caller\'s state, not a page',
+  },
 ];
 
 /** Every predicate the CP actually uses to downgrade a failure below 'error'. */
@@ -154,6 +189,36 @@ describe('the CP and the host agree about what pages', () => {
       (m) => m.host && !GO_MAIN_CODE.includes(`!${m.host}(`),
     );
     expect(unwired.map((m) => m.host).join(', ') || 'none').toBe('none');
+  });
+
+  test('every host page-gate predicate is in the register', () => {
+    // The other direction. #1382 taught the host to stop paging a merge that
+    // lost the race for head; the CP kept paging it from captureHostEvent,
+    // because nothing asked the CP side to follow.
+    const at = GO_MAIN_CODE.indexOf(`!${MIRRORS[0].host}(`);
+    expect(at).toBeGreaterThan(-1);
+    const gate = GO_MAIN_CODE.slice(at).split('{')[0];
+    const registered = new Set(MIRRORS.map((m) => m.host));
+    const unregistered = [...gate.matchAll(/!(is[A-Za-z]+)\(/g)]
+      .map((m) => m[1]).filter((n) => !registered.has(n));
+    expect(unregistered.join(', ') || 'none').toBe('none');
+  });
+
+  test('every deferral the host recognises, the CP recognises by the same text', () => {
+    // isDeferredNotFailed matches on literal text; each literal must be what the
+    // CP's mirror matches too, or one side pages for the other's deferral.
+    const fn = /func isDeferredNotFailed\([^)]*\) bool \{([\s\S]*?)\n\}/.exec(GO_PKG);
+    expect(fn).not.toBeNull();
+    const literals = [...fn![1].matchAll(/strings\.Contains\(errMsg, "([^"]+)"\)/g)].map((m) => m[1]);
+    expect(literals.length).toBeGreaterThanOrEqual(2);
+    const missing = literals.filter((l) => !CP_RETRY.includes(l));
+    expect(missing.join(', ') || 'none').toBe('none');
+  });
+
+  test('the merge conflict text is the text completeMerge throws', () => {
+    const commits = readFileSync(join(import.meta.dir, 'vol/commits.ts'), 'utf8');
+    const text = /MERGE_REQUEUED_CONFLICT = '([^']+)'/.exec(CP_RETRY)![1];
+    expect(commits).toContain(`'${text}'`);
   });
 
   test('any unmirrored judgement carries a written reason', () => {
@@ -210,5 +275,65 @@ describe('the gate itself', () => {
     // route around every mirror in this file.
     const sites = [...GO_MAIN_CODE.matchAll(/captureErr\(fmt\.Errorf\("host-command/g)];
     expect(sites.length).toBe(1);
+  });
+});
+
+// ── AND THE CONTROL PLANE MUST AGREE WITH ITSELF ───────────────────────────
+//
+// The four incidents above are all CP-vs-host. The fifth, prod 2026-09-22, was
+// CP-vs-CP — two gates in ONE handler, api/hosts.ts, disagreeing about ONE
+// request. A `sandbox.start` that lost the race to its own delete filed:
+//
+//   cmd_failed_benign / warn    ← the command arm, which asks isBenignCommandFailure
+//   failed_start     / error    ← the state arm, which never asked
+//
+// So the benign classifier was working and the page fired anyway, from fifteen
+// lines further down the same function. Worse than noise: reconciler.ts counts
+// `kind='failed_start' AND severity='error'` per host to decide a drain, so a
+// sandbox somebody deliberately deleted votes to cordon a healthy host.
+//
+// Both arms report the SAME command outcome, so both must consult the same
+// benign judgement. This proves they do.
+describe('the two paging arms inside api/hosts.ts agree', () => {
+  // The state arm: from the `failed-start` branch to the end of its recordHostEvent.
+  // Anchored on isGuestIpConflict, not on the `failed-start` string: that string
+  // also opens the synthetic ch_died arm earlier in the same handler, and
+  // anchoring there silently measured the wrong block (it passed while the real
+  // arm was unguarded).
+  const stateArm = (() => {
+    const start = CP_HOSTS.indexOf('const ipConflict = isGuestIpConflict(');
+    expect(start).toBeGreaterThan(-1);
+    const evt = CP_HOSTS.indexOf('recordHostEvent({', start);
+    expect(evt).toBeGreaterThan(-1);
+    const arm = CP_HOSTS.slice(start, CP_HOSTS.indexOf('});', evt));
+    // Prove we framed the arm we mean: it is the one that files failed_start.
+    expect(arm).toContain(`: 'failed_start'`);
+    return arm;
+  })();
+
+  test('the failed_start arm consults the benign classifier', () => {
+    // The omission that caused this. Without it the arm is blind to every
+    // benign race the command arm already knows about.
+    expect(stateArm).toContain('isBenignCommandFailure(');
+  });
+
+  test('and that judgement actually reaches its severity, not just a local', () => {
+    // A computed-but-unused predicate would pass the check above and page anyway.
+    const sev = /severity:\s*\(([^)]*)\)\s*\?\s*'warn'\s*:\s*'error'/.exec(stateArm);
+    expect(sev).not.toBeNull();
+    const operands = sev![1];
+    expect(operands).toMatch(/benign/i);
+    // The judgements that were already wired must stay wired.
+    expect(operands).toContain('ipConflict');
+    expect(operands).toContain('tenantFault');
+  });
+
+  test('the command arm still consults it too — neither side may drift', () => {
+    const cmdArm = CP_HOSTS.slice(
+      CP_HOSTS.indexOf('const benign = isBenignCommandFailure('),
+      CP_HOSTS.indexOf(`kind: benign || deferredDelete ? 'cmd_failed_benign' : 'cmd_failed'`),
+    );
+    expect(cmdArm).toContain('isBenignCommandFailure(');
+    expect(cmdArm.length).toBeGreaterThan(0);
   });
 });

@@ -1,0 +1,1 @@
+ALTER TABLE "volumes" ALTER COLUMN "sync_mode" SET DEFAULT 'drive';

@@ -1,0 +1,19 @@
+# /etc/systemd/system/platinum-buildkite-scaler.service
+[Unit]
+Description=Platinum runners for Buildkite (one VM per job)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+EnvironmentFile=/etc/platinum-buildkite/scaler.env
+ExecStart=/usr/local/bin/platinum-buildkite-scaler --state-file /var/lib/platinum-buildkite-scaler/state.json
+StateDirectory=platinum-buildkite-scaler
+DynamicUser=yes
+Restart=always
+RestartSec=5
+# SIGTERM stops new VMs and waits for in-flight jobs; give them time.
+TimeoutStopSec=3600
+KillMode=mixed
+
+[Install]
+WantedBy=multi-user.target

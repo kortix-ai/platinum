@@ -55,3 +55,55 @@ export async function forwardWithWakeRetry(forward: () => Promise<Response>, opt
     await sleep(stepMs);
   }
 }
+
+// THE SAME, FOR A WEBSOCKET UPGRADE. A browser's CDP connection is a WebSocket,
+// and connecting to a paused browser is how it is woken (docs/browsers.md): the
+// upgrade that woke it arrives while the guest's CDP proxy is still starting
+// (a browser's resume is a cold boot), its connect is refused, and the client
+// got a 502 instead of a socket (Dev 2026-12-03: the first connect after every
+// pause failed, the next one 3 s later worked). The raw TCP tunnel retried a
+// refused dial for 15 s and a GET for 5 s; the WebSocket path dialled once.
+//
+// Retried: a failure before the guest answered the handshake (the connect
+// refused or reset, the socket closed before a complete status line), for the
+// upgrade that woke the sandbox. As on the GET path, that can include a guest
+// that read the request and closed: an upgrade is a GET with no body, so a
+// retry duplicates nothing. A guest that answered (any status) is an answer,
+// and a client that went away ends it.
+export const DEFAULT_WS_WAKE_RETRY_MS = 15_000;
+
+/** A guest WebSocket dial that failed before the guest answered (guestWebSocket.ts errors). */
+export function isWsConnectFailure(e: unknown): boolean {
+  if (!(e instanceof Error) || (e as { status?: unknown }).status !== undefined) return false;
+  return /^guest WebSocket (connect to .* failed|closed before acceptance|error)/.test(e.message);
+}
+
+export async function dialWithWakeRetry<T>(dial: () => Promise<T>, opts: {
+  justWoke: boolean;
+  signal?: AbortSignal;
+  untilMs?: number;
+  stepMs?: number;
+  now?: () => number;
+  sleep?: (ms: number) => Promise<void>;
+  log?: (line: string) => void;
+}): Promise<T> {
+  if (!opts.justWoke) return dial();
+  const now = opts.now ?? (() => performance.now());
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((r) => setTimeout(r, ms)));
+  const untilMs = opts.untilMs ?? DEFAULT_WS_WAKE_RETRY_MS;
+  const stepMs = opts.stepMs ?? DEFAULT_WAKE_RETRY_STEP_MS;
+  const t0 = now();
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await dial();
+    } catch (e) {
+      const elapsed = now() - t0;
+      if (!isWsConnectFailure(e) || opts.signal?.aborted || elapsed + stepMs >= untilMs) {
+        if (attempt > 1) opts.log?.(`[edge-ws] wake retry gave up after ${attempt} attempt(s), ${Math.round(elapsed)}ms: ${(e as Error)?.message ?? e}`);
+        throw e;
+      }
+      if (attempt === 1) opts.log?.(`[edge-ws] guest not listening yet after wake (${(e as Error).message}); retrying every ${stepMs}ms for up to ${untilMs}ms`);
+      await sleep(stepMs);
+    }
+  }
+}

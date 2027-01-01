@@ -19,6 +19,7 @@
 //     after 5 min, then 'gone' on operator action). Wiring terminate per
 //     provider is a follow-up — keep this PR small.
 
+import { publicApiUrlForHost } from '../publicUrl';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { ulid } from 'ulid';
@@ -124,8 +125,7 @@ export const providersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const region = body.region ?? p.defaultRegion ?? creds.region ?? '';
     if (!region) return c.json({ error: 'no region — supply body.region or set provider.default_region' }, 400);
 
-    const apiUrl = process.env.PT_PUBLIC_API_URL ?? `https://${c.req.header('host') ?? 'api.platinum.dev'}`;
-    const adminToken = process.env.ADMIN_TOKEN ?? 'dev_admin_token_change_me';
+    const apiUrl = publicApiUrlForHost(c.req.header('host'));
 
     // Mint a bootstrap token first so we can pass it to the script that
     // runs host-install.sh on the new box. install.sh consumes the bootstrap
@@ -155,10 +155,17 @@ export const providersRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
     // Spawn the provider script. Creds go in env (scoped to this child only).
     // The script writes one JSON object to stdout on success.
+    //
+    // An allowlist, never `...process.env`: the script forwards its env to
+    // host-install.sh over SSH, which writes it to /etc/platinum/host.env on a
+    // host that runs tenants' microVMs. The control plane's ADMIN_TOKEN is
+    // never sent — a host registers with the one-shot bootstrap token and gets
+    // its own confined key (host-install.sh, "Per-host keys … are preferred");
+    // a bare ADMIN_TOKEN on a host turns one guest escape into every org.
     const env: NodeJS.ProcessEnv = {
-      ...process.env,
+      ...pickEnv(process.env, PROVISION_ENV_PASSTHROUGH),
       PROVIDER_KIND: p.kind, PROVIDER_ID: p.id,
-      PT_API_URL: apiUrl, PT_ADMIN_TOKEN: adminToken,
+      PT_API_URL: apiUrl,
       PT_BOOTSTRAP_TOKEN: btSecret,
       PROVIDER_REGION: region, PROVIDER_SKU: body.sku,
       ...credsToEnv(p.kind as Kind, creds),
@@ -204,5 +211,23 @@ function randomB32(len: number): string {
   crypto.getRandomValues(bytes);
   let out = '';
   for (const b of bytes) out += alphabet[b % alphabet.length];
+  return out;
+}
+
+/**
+ * What a provider script may read from the control plane's environment
+ * (infra/scripts/providers/*.sh): process basics plus the host install
+ * inputs those scripts forward. Nothing else — in particular no admin token.
+ */
+export const PROVISION_ENV_PASSTHROUGH = [
+  'PATH', 'HOME', 'LANG', 'LC_ALL', 'TMPDIR', 'SSH_AUTH_SOCK',
+  'PT_DATABASE_URL', 'PT_EDGE_HMAC_SECRET', 'PT_SENTRY_DSN', 'PT_SENTRY_ENV',
+  'PT_HEARTBEAT_URL', 'PT_HEARTBEAT_INTERVAL_S', 'PT_ONFAILURE_URL',
+  'PT_AWS_KEY_NAME', 'PT_AWS_PEM_PATH', 'PT_AWS_SG_ID', 'PT_AWS_SUBNET_ID', 'PT_SCW_SSH_KEY_PATH', 'SCRIPT_REPO',
+] as const;
+
+export function pickEnv(src: NodeJS.ProcessEnv, keys: readonly string[]): NodeJS.ProcessEnv {
+  const out: NodeJS.ProcessEnv = {};
+  for (const k of keys) if (src[k] !== undefined) out[k] = src[k];
   return out;
 }

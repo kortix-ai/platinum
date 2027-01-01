@@ -11,7 +11,7 @@
 // the clock is moved rather than the cache poked, so the test proves the gate's
 // behaviour and not a setter's.
 import { expect, afterAll } from 'bun:test';
-import { dbTest, intPg, DB_READY } from './test/integration';
+import { dbTest, intPg } from './test/integration';
 import { makeOrg, makeCreditAccount, cleanupOrg } from './test/factories';
 import { ulid } from 'ulid';
 

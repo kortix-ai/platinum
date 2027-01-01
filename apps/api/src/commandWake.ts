@@ -52,6 +52,10 @@ export function wakeHost(hostId: string): void {
   // nudge to peerWake.ts, which knows whether that applies. Absent in tests and
   // on a single-region CP, where behaviour is exactly as before.
   if (remoteHook) { try { remoteHook(hostId); } catch { /* a nudge must never fail an enqueue */ } }
+  // The same host may be long-polling another process of THIS region (the
+  // other blue-green colour, a second CP): dbWake.ts hands the wake to every
+  // process through Postgres, and each resolves its own waiters (wakeLocal).
+  if (crossProcessHook) { try { crossProcessHook(hostId); } catch { /* a nudge must never fail an enqueue */ } }
 }
 
 /**
@@ -82,6 +86,39 @@ export function setRemoteWakeHook(fn: ((hostId: string) => void) | null): void {
   remoteHook = fn;
 }
 
+// The cross-process hand-off within a region, injected for the same reason.
+let crossProcessHook: ((hostId: string) => void) | null = null;
+
+/** Installed once at startup by dbWake.ts; null = none (behaviour as before). */
+export function setCrossProcessWakeHook(fn: ((hostId: string) => void) | null): void {
+  crossProcessHook = fn;
+}
+
+// ── BETWEEN TWO POLLS ─────────────────────────────────────────────────────────
+//
+// A host's agent answers every poll by asking again at once: it runs the commands
+// it got in goroutines (host-agent pollLoop / dispatchHostCommand) and re-polls,
+// so after ANY answer (a timeout with no work, a wake, a claim that found work) it
+// holds no waiter for tens of ms (20-40 on us-east prod). waitingHostIds() counts a
+// host as waiting for `graceMs` after its last answer, or placement
+// (placement.prefer_polling_hosts) ranks it below the other hosts for every create
+// built in that gap. On prod 2026-12-23 15:21Z a 100-create burst built its
+// placement inside one host's gap and sent 71 creates to the other host, until its
+// RAM booking was full; its restores slowed from 721 to 977 ms p50.
+//
+// An aborted poll (agent gone, drain) leaves no mark. A host that stops polling,
+// the case the preference exists for (d4c8bd4ba: a poll loop stalled behind heavy
+// work), drops out `graceMs` after its last answer.
+//
+// The grace is the caller's (scheduler.ts reads placement.repoll_grace_ms, default 0 =
+// off: only hosts with a live waiter count, as before), so this module stays a leaf.
+const answeredAt = new Map<string, number>();
+
+/** `hostId`'s poll is being answered now: it asks again within tens of ms. */
+export function markAnswered(hostId: string): void {
+  if (!draining) answeredAt.set(hostId, Date.now());
+}
+
 /**
  * Wait until `hostId` has work, or `timeoutMs` elapses. Resolves true if woken by an
  * enqueue, false on timeout — the caller re-runs the claim query either way, because a
@@ -107,18 +144,93 @@ export function waitForWork(hostId: string, timeoutMs: number, signal?: AbortSig
       signal?.removeEventListener('abort', onAbort);
       resolve(woken);
     };
-    const fire = () => finish(true);
+    const fire = () => { markAnswered(hostId); finish(true); };
     const onAbort = () => finish(false);
-    const timer = setTimeout(() => finish(false), timeoutMs);
+    const timer = setTimeout(() => { markAnswered(hostId); finish(false); }, timeoutMs);
 
     set.add(fire);
     signal?.addEventListener('abort', onAbort, { once: true });
   });
 }
 
+/**
+ * Start listening for work on `hostId` NOW, before the caller looks for it.
+ *
+ * waitForWork() alone has a lost-wakeup window: the poll's claim finds nothing,
+ * a command is enqueued and wakeHost() fires with no waiter registered yet, and
+ * only then does the poll start waiting, for the whole window (measured on the
+ * rig: one volume pull in twenty took 20 s). Arming first closes it: a wake
+ * that lands between the claim and the wait is remembered, and wait() returns
+ * at once. Call cancel() when the claim found work and wait() will not run.
+ */
+export function armWork(hostId: string): { wait(timeoutMs: number, signal?: AbortSignal): Promise<boolean>; cancel(): void } {
+  let fired = false;
+  let resolveWait: ((woken: boolean) => void) | null = null;
+  const set = waiters.get(hostId) ?? new Set();
+  if (!waiters.has(hostId)) waiters.set(hostId, set);
+  const remove = () => {
+    set.delete(fire);
+    if (set.size === 0 && waiters.get(hostId) === set) waiters.delete(hostId);
+  };
+  const fire = () => {
+    fired = true;
+    markAnswered(hostId);
+    remove();
+    resolveWait?.(true);
+  };
+  set.add(fire);
+  return {
+    // The poll answers without waiting (its claim found work, or no wait was asked):
+    // the agent asks again at once.
+    cancel: () => { markAnswered(hostId); remove(); },
+    wait(timeoutMs: number, signal?: AbortSignal) {
+      if (fired) return Promise.resolve(true);
+      if (signal?.aborted) { remove(); return Promise.resolve(false); }
+      return new Promise<boolean>((resolve) => {
+        let done = false;
+        const finish = (woken: boolean) => {
+          if (done) return;
+          done = true;
+          remove();
+          clearTimeout(timer);
+          signal?.removeEventListener('abort', onAbort);
+          resolve(woken);
+        };
+        const onAbort = () => finish(false);
+        const timer = setTimeout(() => { markAnswered(hostId); finish(false); }, timeoutMs);
+        resolveWait = finish;
+        signal?.addEventListener('abort', onAbort, { once: true });
+      });
+    },
+  };
+}
+
 /** Waiting hosts, for /metrics and tests. */
 export function waitingHostCount(): number {
   return waiters.size;
+}
+
+/**
+ * The host ids that THIS process is currently long-polling for (each has at
+ * least one armed waiter), plus, when `graceMs` > 0, those whose poll it answered
+ * within the last `graceMs`: their agent is asking again (see BETWEEN TWO POLLS).
+ *
+ * Read by the scheduler (placement.prefer_polling_hosts): a host in this set is
+ * holding an open /commands/poll, so a create's post-commit wakeHost() lands
+ * immediately and it is claimed with ~no queue wait. A host NOT in this set is
+ * between polls or mid-execution of a heavy op, where the wake is lost and the
+ * create waits a whole poll window. It is a best-effort, point-in-time hint —
+ * placement only REORDERS on it, never filters — so a stale read costs at most
+ * the pre-existing wait, never a correctness problem.
+ */
+export function waitingHostIds(graceMs = 0, now = Date.now()): string[] {
+  if (!(graceMs > 0) || answeredAt.size === 0) return [...waiters.keys()];
+  const ids = new Set(waiters.keys());
+  for (const [hostId, at] of answeredAt) {
+    if (now - at < graceMs) ids.add(hostId);
+    else answeredAt.delete(hostId);
+  }
+  return [...ids];
 }
 
 // Drain. Owned here rather than imported from server.ts, which would be a cycle
@@ -136,6 +248,7 @@ let draining = false;
 export function drainWaiters(): void {
   draining = true;
   resetWaiters();
+  answeredAt.clear();
 }
 
 /** True once SIGTERM has been seen: new waits return immediately. */
@@ -147,4 +260,5 @@ export function waitsDisabled(): boolean {
 export function resetWaiters(): void {
   for (const set of waiters.values()) for (const resolve of [...set]) { try { resolve(); } catch {} }
   waiters.clear();
+  answeredAt.clear();
 }

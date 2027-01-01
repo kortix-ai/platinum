@@ -1,0 +1,105 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "vol-replica-lock-open-close-only",
+  "pr": 3306,
+  "commit": "7528299c3219ff643a0caf5b3987e5cefe7857cc",
+  "claim": "Node attaches to a replica already open on the host take the volume's replica lock shared: 200 concurrent attaches went from 101 refused 503 volume_locked and 10.5 s to 0 refused and 0.62 s.",
+  "metrics": [
+    {
+      "name": "attaches refused 503 volume_locked, 200 concurrent attaches to an open replica, 40 connections",
+      "unit": "count",
+      "before": 101,
+      "after": 0,
+      "n": 200,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://platinum@localhost:55432/platinum_rl bun test src/vol/nodeReplicaLock.int.test.ts (throwaway Postgres 16, both migration lanes; each attach: lock_timeout 2 s, nodeShareColumns, mount row, 100 ms more in the transaction); before = nodeReplicas.ts and createMounts.ts at origin/main; [replica-lock] line volume_locked="
+    },
+    {
+      "name": "wall time of the 200 attaches, 40 connections",
+      "unit": "ms",
+      "before": 10455,
+      "after": 614,
+      "n": 200,
+      "where": "local",
+      "source": "same run as above, [replica-lock] line wall="
+    },
+    {
+      "name": "max wait in the share step (lock included) of one attach, 40 connections",
+      "unit": "ms",
+      "before": 2004.4,
+      "after": 43.2,
+      "n": 200,
+      "where": "local",
+      "source": "same run as above, [replica-lock] line max= (before: the attaches that got the lock; the rest timed out at 2000 ms)"
+    },
+    {
+      "name": "attaches refused 503 volume_locked, 200 attaches all at once (200 connections)",
+      "unit": "count",
+      "before": 180,
+      "after": 0,
+      "n": 200,
+      "where": "local",
+      "source": "PT_TEST_REPLICA_ATTACH_CONC=200 bun test src/vol/nodeReplicaLock.int.test.ts on a throwaway Postgres started with max_connections=300; before wall 2391 ms, after wall 612 ms, after max share step 303 ms"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/nodeReplicaLock.int.test.ts: 200 attaches to a replica already open on the host do not queue behind one another",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/nodeReplicaLock.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With nodeReplicas.ts and createMounts.ts at origin/main: [replica-lock] n=200 conc=40 hold=100ms wall=10455ms share_step_p50=1969.4ms max=2004.4ms volume_locked=101; expect(received).toBe(expected) Expected: 0 Received: 101. With the change: volume_locked=0, wall=614ms, max=43.2ms, 1 pass."
+    },
+    {
+      "id": "apps/api/src/vol/nodeReplicaLock.int.test.ts: attach vs close x60, double first-open x20 (one host and two hosts, P2 off), attach vs volume delete x40",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/nodeReplicaLock.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api: node share, xnode, share fallback, optional mounts, move, exclusive mounts, start pins, fork mounts and keyed-wave integration tests; typecheck",
+      "kind": "integration",
+      "command": "cd apps/api && for f in src/api/volumes.nodeShare*.int.test.ts src/api/volumes.shareFallback.int.test.ts src/vol/{optionalMounts,nodeShareMove,exclusiveMounts,startMountPins,rootVolumeForkMounts}.int.test.ts; do bun test $f; done && bunx tsc --noEmit",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_node_share_attach.py::volume.node_share.parallel_attach",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target lane --check volume.node_share.parallel_attach (the bench load lane, Benchmaxxer / dynamic on 59da4bd5d)",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Not run without the change on the lane. On 59da4bd5d: 8 node creates joining an open replica at once, all running, none 503 volume_locked, each reads the seed; create wall 896-1635 ms (lane run 2026-11-19 14:10 UTC)."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "7528299c3219ff643a0caf5b3987e5cefe7857cc",
+      "result": "pass",
+      "detail": "Tests workflow on 7528299c3: nodeReplicaLock.int passed in api-int (200 attaches, 40 connections: wall 730 ms, max share step 68 ms, 0 volume_locked; the three race tests passed); api-unit, api-typecheck, api-coverage, route-coverage and test-guards pass. The one api-int failure, supersededJobAnswer.int (merge job state), touches no node-share code and passes 3 of 3 runs locally.",
+      "source": "gh pr checks 3306; https://github.com/kortix-ai/platinum/actions/runs/43355148804"
+    },
+    {
+      "kind": "giga",
+      "commit": "59da4bd5d50a03494245c886489ca3cabf08cb32",
+      "result": "pass",
+      "detail": "Load lane run of 59da4bd5d: volume.node_share.parallel_attach passed, 8 concurrent node creates on one open replica, 0 refused volume_locked, create wall 896-1635 ms; light suite 184/184.",
+      "source": "commit status Benchmaxxer / dynamic on 59da4bd5d50a03494245c886489ca3cabf08cb32 and the PR report comment's pr-dynamic block (checks.volume.node_share.parallel_attach)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "live-dev eval and pre-prod gate run",
+      "why": "Not deployed: the owner merges and deploys."
+    }
+  ],
+  "rollback": "Revert the PR. No schema change and no flag.",
+  "links": [
+    "apps/api/src/vol/nodeReplicas.ts",
+    "apps/api/src/vol/nodeReplicaLock.int.test.ts",
+    "verify/giga/checks_node_share_attach.py"
+  ]
+}

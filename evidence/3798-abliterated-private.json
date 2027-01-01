@@ -1,0 +1,114 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "abliterated-private",
+  "pr": 3798,
+  "commit": "cbc6515fedd3c9c658a2842e7f8e354282c5d890",
+  "claim": "Kimi K3.1 Pro and DeepSeek V4.1 Flash Abliterated on /v1/inference as private models: Morph only, granted per org, 404 for every other org, about 20% above Morph's list.",
+  "metrics": [
+    {
+      "name": "abliterated completions an org without the grant is refused with 404 model_not_found",
+      "unit": "requests",
+      "before": 0,
+      "after": 2,
+      "n_before": 2,
+      "n_after": 2,
+      "where": "local",
+      "source": "bun scratch script mounting apps/api/src/api/inference.ts inferenceRoute, role member org_plain, POST chat/completions for both ids, 2026-11-27: origin/main inferenceModels.ts 503 not_configured on both (the GPU box route); this commit 404 model_not_found on both, keyless and with the prod Morph key"
+    },
+    {
+      "name": "abliterated requests the real router served from Morph for an operator",
+      "unit": "HTTP 200s",
+      "before": 0,
+      "after": 2,
+      "n_before": 2,
+      "n_after": 2,
+      "where": "local",
+      "source": "same script, role admin, PT_INFERENCE_MORPH_API_KEY = the prod key (read by infra/env.sh, never printed), max_tokens 64 effort low: origin/main 503 not_configured; this commit 200 'OK' from upstream=morph attempts=1, ttft 1,482 ms (Kimi) and 625 ms (DeepSeek)"
+    },
+    {
+      "name": "Kimi K3.1 Pro Abliterated charge minus Morph's cost, one 93-in / 27-out request",
+      "unit": "µ$",
+      "after": 255,
+      "n": 1,
+      "where": "local",
+      "source": "same run, the router's served log line: charge_micros=1476 upstream_cost_micros=1221 (20.9%)"
+    },
+    {
+      "name": "DeepSeek V4.1 Flash Abliterated charge minus Morph's cost, one 34-in / 16-out request",
+      "unit": "µ$",
+      "after": 5.88,
+      "n": 1,
+      "where": "local",
+      "source": "same run, the router's served log line: charge_micros=35.28 upstream_cost_micros=29.4 (20.0%)"
+    },
+    {
+      "name": "Platinum's prod Morph key on both abliterated Morph ids (privileged access approved)",
+      "unit": "HTTP 200s",
+      "after": 2,
+      "n": 2,
+      "where": "prod",
+      "source": "curl https://api.morphllm.com/v1/chat/completions with the prod key from stdin, models morph-kimik3-abliterated and morph-dsv41flash-abliterated, max_tokens 4, 2026-11-27: 200 in 1.55 s and 0.39 s"
+    },
+    {
+      "name": "abliterated Morph ids reading an 8x8 red PNG (vision)",
+      "unit": "correct answers",
+      "after": 2,
+      "n": 2,
+      "where": "prod",
+      "source": "same key, image_url data URL, 'What single color fills this image? One word.', 2026-11-27: both answered 'Red'"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/inference.private.test.ts: the abliterated models are served by Morph under its ids, priced above Morph, claiming no zero retention",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/api/inference.private.test.ts src/inferenceVendorHealth.test.ts (bun 1.4.2): 50 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with origin/main's inferenceModels.ts: 47 pass, 3 fail (this test, the 2-vendor rule's singleVendor exception, the single-vendor warning)"
+    },
+    {
+      "id": "apps/api/src/inferenceVendorHealth.test.ts: a single-vendor model is warned only when its one vendor is unusable",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/inferenceVendorHealth.test.ts: pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with origin/main's inferenceModels.ts the abliterated ids are absent from the warning: fail"
+    },
+    {
+      "id": "verify/giga/checks_inference.py::inference.abliterated_private",
+      "kind": "giga",
+      "command": "the check function run against a stub returning the real router's answers: keyless lane PASS (refused 2 without the grant, operator 503 model_unavailable), keyed PASS (listed private, zdr false, priced, usage.cost); the real router gave those answers to the same requests",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "origin/main's answers (503 not_configured for an id the catalog lacks): Fail at the first completion of the org without the grant"
+    },
+    {
+      "id": "apps/api every src/api/inference*.test.ts and src/inference*.test.ts outside int/live; tsc",
+      "kind": "unit",
+      "command": "cd apps/api && bun test of those files: 118 pass, 0 fail; bunx tsc --noEmit -p .: 0 errors",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "cbc6515fedd3c9c658a2842e7f8e354282c5d890",
+      "result": "pass",
+      "detail": "every inference unit suite (118 pass) and tsc --noEmit are clean on this commit, and the real router refuses both ids to an org without the grant and serves both from Morph to an operator",
+      "source": "bun test and bunx tsc --noEmit in apps/api of worktree platinum-abl; the bun scratch script above"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the giga check's keyed branch on Development",
+      "why": "Development's Morph key answers 401, so there both ids are unlisted for the operator and the check takes its no-key branch"
+    },
+    {
+      "what": "the pre-prod gate on this head",
+      "why": "two private catalog entries and a vendor-health count: no change to the router, the meter or any latency path; the release gate runs the check on the lane"
+    }
+  ],
+  "rollback": "git revert this PR's merge commit: both ids leave the catalog and a granted org's requests answer 404; no migration"
+}

@@ -6,21 +6,15 @@
 // the network surface actually writes (metadata.network AND legacy metadata.egress).
 import { ALL_TRAFFIC, isSecretBootstrapPolicy, storedPolicy } from '../../api/network';
 import type { NeutralCreateSpec, NeutralSandbox, NeutralState } from '../core/types';
+import { callerMetadata } from '../core/userMetadata';
 
-/** The create spec plus fields the neutral spec does not carry yet.
- *
- *  `volumeIds` is the native create body's `volume_ids`. Mapping it is this
- *  file's half of the job; forwarding it needs `volumeIds?: string[]` on
- *  NeutralCreateSpec and one line in core/sandboxService.createSandbox
- *  (`if (spec.volumeIds?.length) body.volume_ids = spec.volumeIds`), both of
- *  which live outside this file. Until those land the ids are mapped but not
- *  sent. */
-export type DaytonaCreateSpec = NeutralCreateSpec & { volumeIds?: string[] };
+/** The create spec as this surface builds it. */
+type DaytonaCreateSpec = NeutralCreateSpec;
 
 /** What the response mapper reads: a neutral sandbox plus row columns the
  *  neutral DTO does not carry yet (see `gpus`). Optional, so a plain
  *  NeutralSandbox is still a valid argument. */
-export type DaytonaSandboxView = NeutralSandbox & {
+type DaytonaSandboxView = NeutralSandbox & {
   /** `sandboxes.gpus` — a real column (0-8, org-gated). Not on NeutralSandbox:
    *  core/sandboxService.rowToNeutral drops it. */
   gpus?: number | null;
@@ -67,39 +61,6 @@ export function toNetworkPolicy(body: any): { allow_out?: string[]; deny_out: st
   return { allow_out: allowOut, deny_out: [ALL_TRAFFIC] };
 }
 
-// Daytona's object form is an explicit attachment, not a hint. Preserve
-// mountPath, subpath, and mode so an isolated/RO Shared Volume mount can never
-// degrade into a whole-volume RW mount. Bare strings remain the historical
-// Local Volume shorthand and are deliberately kept separate.
-function toVolumeIds(v: unknown): string[] {
-  if (!Array.isArray(v)) return [];
-  return v
-    .filter((e): e is string => typeof e === 'string')
-    .filter((id): id is string => typeof id === 'string' && id.length > 0);
-}
-
-function toVolumeAttachments(v: unknown): DaytonaCreateSpec['volumeAttachments'] {
-  if (!Array.isArray(v)) return undefined;
-  const out: NonNullable<DaytonaCreateSpec['volumeAttachments']> = [];
-  for (const raw of v) {
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) continue;
-    const e = raw as Record<string, unknown>;
-    const volumeId = e.volumeId ?? e.volume_id ?? e.id;
-    const mountPath = e.mountPath ?? e.mount_path;
-    const subpath = e.subpath ?? e.sub_path ?? e.subPath;
-    const mode = e.mode;
-    // Router validation explains malformed descriptors before we make an
-    // internal create call. Do not turn them into legacy ids here.
-    if (typeof volumeId !== 'string' || typeof mountPath !== 'string') continue;
-    out.push({
-      volumeId, mountPath,
-      ...(typeof subpath === 'string' ? { subpath } : {}),
-      ...(mode === 'rw' || mode === 'ro' ? { mode } : {}),
-    });
-  }
-  return out.length ? out : undefined;
-}
-
 // Daytona create params (CreateSandboxFromSnapshot|FromImage) → neutral spec.
 //   snapshot → our template name; image → inline image spec (passed through).
 //   memory is GiB → ram_mb ×1024; disk is GiB. auto* intervals are MINUTES on
@@ -125,10 +86,6 @@ export function toNeutralCreate(body: any): DaytonaCreateSpec {
   }
   const network = toNetworkPolicy(body);
   if (network) spec.network = network;
-  const volumeIds = toVolumeIds(body?.volumes);
-  if (volumeIds.length) spec.volumeIds = volumeIds;
-  const volumeAttachments = toVolumeAttachments(body?.volumes);
-  if (volumeAttachments?.length) spec.volumeAttachments = volumeAttachments;
   return spec;
 }
 
@@ -235,14 +192,11 @@ const GUEST_USER = 'root';
 export function toDaytonaSandbox(
   sbx: DaytonaSandboxView, runnerDomain: string, toolboxProxyUrl: string, orgId: string,
 ): Record<string, unknown> {
-  // Daytona `labels` is Dict[str,str] — coerce every metadata value to a string
-  // (Platinum metadata can hold nested telemetry objects like res/agent/vmDisk).
-  // Nothing is injected: a label we did not receive is a label we do not know,
-  // and guessing one (a toolbox language, say) misreports the sandbox's runtime.
-  const labels: Record<string, string> = {};
-  for (const [k, v] of Object.entries(sbx.metadata ?? {})) {
-    labels[k] = typeof v === 'string' ? v : JSON.stringify(v);
-  }
+  // Daytona `labels` is Dict[str,str] and means what the caller set: the
+  // platform's own keys (res/agent/vmDisk/exposures/…) are not labels.
+  // Nothing is injected either: a label we did not receive is a label we do not
+  // know, and guessing one (a toolbox language, say) misreports the runtime.
+  const labels = callerMetadata(sbx.metadata);
 
   return {
     id: sbx.id,
@@ -260,6 +214,10 @@ export function toDaytonaSandbox(
     memory: sbx.ramMb != null ? Math.round(sbx.ramMb / 1024) : 0,
     disk: sbx.diskGb ?? 0,
     networkBlockAll: isNetworkBlockAll(sbx),
+    // Required by the Python SDK's Sandbox model (daytona >= 0.22x rejects a
+    // response without it). Guests are microVMs without nested virtualization:
+    // no /dev/kvm inside, ever.
+    kvm: false,
     ...networkLists(sbx),
     autoStopInterval: sbx.autoStopMinutes ?? 0,
     autoArchiveInterval: sbx.autoArchiveDays != null ? sbx.autoArchiveDays * 1440 : 0,
@@ -271,5 +229,9 @@ export function toDaytonaSandbox(
     updatedAt: sbx.updatedAt,
     runnerDomain,
     toolboxProxyUrl,
+    // Only on a start's answer: whether the start restored the guest's memory or
+    // cold-booted its kept disk (startRestore.ts). Unknown keys are ignored by
+    // both Daytona SDKs' models.
+    ...(sbx.lastRestore ? { restore: sbx.lastRestore.restore, ramRestored: sbx.lastRestore.ramRestored } : {}),
   };
 }

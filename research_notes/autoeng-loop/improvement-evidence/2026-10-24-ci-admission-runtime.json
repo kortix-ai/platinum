@@ -1,0 +1,153 @@
+{
+  "schema": 1,
+  "before": {
+    "exit": 0,
+    "stdout": "{\"tests\":\"tests-Tests-refs/pull/1930/merge-true\",\"quality\":\"quality-refs/pull/1930/merge-true\",\"secret-scan\":\"secret-scan-refs/pull/1930/merge-true\"}\n",
+    "stderr": "",
+    "program": "import { interpolate } from '/Users/vukasinkubet/dev/platinum-retention-integrity/infra/ci/expr.ts';\nconst groups={\"tests\": \"tests-${{ github.workflow }}-${{ github.ref }}-${{\\n  (((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ready-for-test') ||\\n   (github.event.action == 'opened' && !contains(github.event.pull_request.labels.*.name, 'ready-for-test'))) &&\\n  github.run_id || 'checks' }}\", \"quality\": \"quality-${{ github.ref }}-${{\\n  (((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ready-for-test') ||\\n   (github.event.action == 'opened' && !contains(github.event.pull_request.labels.*.name, 'ready-for-test'))) &&\\n  github.run_id || 'checks' }}\", \"secret-scan\": \"secret-scan-${{ github.ref }}-${{\\n  (((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ready-for-test') ||\\n   (github.event.action == 'opened' && !contains(github.event.pull_request.labels.*.name, 'ready-for-test'))) &&\\n  github.run_id || 'checks' }}\"};\nconst ctx={github:{workflow:'Tests',ref:'refs/pull/1930/merge',run_id:42,event:{action:'opened',pull_request:{labels:[]}}}};\nconsole.log(JSON.stringify(Object.fromEntries(Object.entries(groups).map(([k,v])=>[k,interpolate(v,ctx)]))));\n"
+  },
+  "after": {
+    "exit": 0,
+    "observations": [
+      {
+        "workflow": "tests",
+        "scenario": "unadmitted-open-1",
+        "group": "tests-Tests-refs/pull/1930/merge-173"
+      },
+      {
+        "workflow": "quality",
+        "scenario": "unadmitted-open-1",
+        "group": "quality-refs/pull/1930/merge-173"
+      },
+      {
+        "workflow": "secret-scan",
+        "scenario": "unadmitted-open-1",
+        "group": "secret-scan-refs/pull/1930/merge-173"
+      },
+      {
+        "workflow": "tests",
+        "scenario": "unadmitted-open-2",
+        "group": "tests-Tests-refs/pull/1930/merge-174"
+      },
+      {
+        "workflow": "quality",
+        "scenario": "unadmitted-open-2",
+        "group": "quality-refs/pull/1930/merge-174"
+      },
+      {
+        "workflow": "secret-scan",
+        "scenario": "unadmitted-open-2",
+        "group": "secret-scan-refs/pull/1930/merge-174"
+      },
+      {
+        "workflow": "tests",
+        "scenario": "first-admission",
+        "group": "tests-Tests-refs/pull/1930/merge-checks"
+      },
+      {
+        "workflow": "quality",
+        "scenario": "first-admission",
+        "group": "quality-refs/pull/1930/merge-checks"
+      },
+      {
+        "workflow": "secret-scan",
+        "scenario": "first-admission",
+        "group": "secret-scan-refs/pull/1930/merge-checks"
+      },
+      {
+        "workflow": "tests",
+        "scenario": "already-admitted-open",
+        "group": "tests-Tests-refs/pull/1930/merge-checks"
+      },
+      {
+        "workflow": "quality",
+        "scenario": "already-admitted-open",
+        "group": "quality-refs/pull/1930/merge-checks"
+      },
+      {
+        "workflow": "secret-scan",
+        "scenario": "already-admitted-open",
+        "group": "secret-scan-refs/pull/1930/merge-checks"
+      },
+      {
+        "workflow": "tests",
+        "scenario": "new-source",
+        "group": "tests-Tests-refs/pull/1930/merge-checks"
+      },
+      {
+        "workflow": "quality",
+        "scenario": "new-source",
+        "group": "quality-refs/pull/1930/merge-checks"
+      },
+      {
+        "workflow": "secret-scan",
+        "scenario": "new-source",
+        "group": "secret-scan-refs/pull/1930/merge-checks"
+      },
+      {
+        "workflow": "tests",
+        "scenario": "explicit-label-stop",
+        "group": "tests-Tests-refs/pull/1930/merge-checks"
+      },
+      {
+        "workflow": "quality",
+        "scenario": "explicit-label-stop",
+        "group": "quality-refs/pull/1930/merge-checks"
+      },
+      {
+        "workflow": "secret-scan",
+        "scenario": "explicit-label-stop",
+        "group": "secret-scan-refs/pull/1930/merge-checks"
+      },
+      {
+        "workflow": "tests",
+        "scenario": "draft-stop",
+        "group": "tests-Tests-refs/pull/1930/merge-checks"
+      },
+      {
+        "workflow": "quality",
+        "scenario": "draft-stop",
+        "group": "quality-refs/pull/1930/merge-checks"
+      },
+      {
+        "workflow": "secret-scan",
+        "scenario": "draft-stop",
+        "group": "secret-scan-refs/pull/1930/merge-checks"
+      },
+      {
+        "workflow": "tests",
+        "scenario": "unrelated-label",
+        "group": "tests-Tests-refs/pull/1930/merge-180"
+      },
+      {
+        "workflow": "quality",
+        "scenario": "unrelated-label",
+        "group": "quality-refs/pull/1930/merge-180"
+      },
+      {
+        "workflow": "secret-scan",
+        "scenario": "unrelated-label",
+        "group": "secret-scan-refs/pull/1930/merge-180"
+      }
+    ],
+    "program": "import { interpolate } from '/Users/vukasinkubet/dev/platinum-retention-integrity/infra/ci/expr.ts';\nconst groups={\"tests\": \"tests-${{ github.workflow }}-${{ github.ref }}-${{\\n  (((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ready-for-test') ||\\n   (github.event.action == 'opened' && !contains(github.event.pull_request.labels.*.name, 'ready-for-test'))) &&\\n  github.run_id || 'checks' }}\", \"quality\": \"quality-${{ github.ref }}-${{\\n  (((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ready-for-test') ||\\n   (github.event.action == 'opened' && !contains(github.event.pull_request.labels.*.name, 'ready-for-test'))) &&\\n  github.run_id || 'checks' }}\", \"secret-scan\": \"secret-scan-${{ github.ref }}-${{\\n  (((github.event.action == 'labeled' || github.event.action == 'unlabeled') && github.event.label.name != 'ready-for-test') ||\\n   (github.event.action == 'opened' && !contains(github.event.pull_request.labels.*.name, 'ready-for-test'))) &&\\n  github.run_id || 'checks' }}\"};\nconst cases = [\n {name:'unadmitted-open-1',action:'opened',labels:[],label:'',run:173,expected:'173'},\n {name:'unadmitted-open-2',action:'opened',labels:[],label:'',run:174,expected:'174'},\n {name:'first-admission',action:'labeled',labels:['ready-for-test'],label:'ready-for-test',run:175,expected:'checks'},\n {name:'already-admitted-open',action:'opened',labels:['ready-for-test'],label:'',run:176,expected:'checks'},\n {name:'new-source',action:'synchronize',labels:['ready-for-test'],label:'',run:177,expected:'checks'},\n {name:'explicit-label-stop',action:'unlabeled',labels:[],label:'ready-for-test',run:178,expected:'checks'},\n {name:'draft-stop',action:'converted_to_draft',labels:['ready-for-test'],label:'',run:179,expected:'checks'},\n {name:'unrelated-label',action:'labeled',labels:['ready-for-test','docs'],label:'docs',run:180,expected:'180'},\n];\nconst observations=[];\nfor (const scenario of cases) {\n const github={workflow:'Tests',ref:'refs/pull/1930/merge',run_id:scenario.run,event:{action:scenario.action,label:{name:scenario.label},pull_request:{labels:scenario.labels.map(name=>({name}))}}};\n for(const [workflow,source] of Object.entries(groups)) {\n  const group=interpolate(source,{github});\n  if(!group.endsWith('-'+scenario.expected)) throw new Error(`${workflow} ${scenario.name}: wrong group`);\n  observations.push({workflow,scenario:scenario.name,group});\n }\n}\nconsole.log(JSON.stringify(observations));\n"
+  },
+  "permanentGuardSuite": {
+    "passed": 127,
+    "failed": 0,
+    "testsFiles": 13,
+    "expectations": 523,
+    "runtimeBun": "1.3.14",
+    "tool": "bg630"
+  },
+  "workflowValidation": {
+    "validator": "actionlint1.7.12",
+    "exit": 0,
+    "scope": "workflow/YAML/expressions; optional shellcheck and pyflakes not invoked",
+    "tool": "bg631",
+    "older1_7_7": "UNSUPPORTED_EXISTING_YAML_ALIASES_NOT_SOURCE_FAILURE"
+  },
+  "observerSyntax": "py_compile_success",
+  "nativeFirstAdmission": "PENDING_NEW_HEAD",
+  "serviceRestarted": false
+}

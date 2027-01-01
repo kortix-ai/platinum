@@ -103,13 +103,15 @@ describe('an UNCLASSIFIED host is not a wildcard', () => {
     expect(r).toContain('neither source legacy-1 nor target legacy-2 has');
   });
 
-  test('the refusal quotes the raw family values and points at the upgrade path', () => {
+  test('the refusal quotes the raw family values and names both remedies', () => {
     const r = migrationCompatReason(known, unknown)!;
     expect(r).toContain("src family='amd-siena-fr-par'");
     expect(r).toContain("tgt family=''");
-    // Self-clearing: the heartbeat adopts a reported family whenever the stored
-    // one is empty, so the remedy is an agent upgrade, not a schema edit.
+    // An old agent self-clears: the heartbeat adopts a reported family whenever
+    // the stored one is empty. A current agent on an unlisted CPU does not, and
+    // the fix is the family table.
     expect(r).toContain('heartbeat');
+    expect(r).toContain('hosts/host-agent/internal/family');
   });
 
   test('a NULL family is the same unknown as an empty string', () => {

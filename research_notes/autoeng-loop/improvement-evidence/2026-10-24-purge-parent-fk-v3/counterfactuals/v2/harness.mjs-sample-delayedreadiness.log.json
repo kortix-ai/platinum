@@ -1,0 +1,29 @@
+{
+  "command": [
+    "docker",
+    "run",
+    "--rm",
+    "--network",
+    "pt-pfk2-net",
+    "--cpus",
+    "1",
+    "--memory",
+    "1g",
+    "-v",
+    "/Users/vukasinkubet/dev:/Users/vukasinkubet/dev:ro",
+    "-v",
+    "/tmp/pt-purge-fk-20261024-v2:/proof",
+    "-e",
+    "PFK_SETUP_DELAY_MS=6000",
+    "oven/bun@sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895",
+    "bun",
+    "/proof/harness.mjs",
+    "sample",
+    "delayedreadiness"
+  ],
+  "started": 1792798774.676157,
+  "completed": 1792798791.709014,
+  "exit": 1,
+  "stdout": "",
+  "stderr": " 5 | const mk = (db, max = 4) => postgres(url + db, { max, prepare: false, onnotice: () => {}, connection: { application_name: \"pfk-owned-producer\" } });\n 6 | const admin = mk(\"postgres\", 1);\n 7 | const mode = process.argv[2];\n 8 | const assert = (v, msg) => {\n 9 |   if (!v)\n10 |     throw Error(msg);\n               ^\nerror: write p95 guard failure\n      at assert (/proof/harness.mjs:10:11)\n      at /proof/harness.mjs:196:3\n\nBun v1.4.2 (Linux arm64)\n"
+}

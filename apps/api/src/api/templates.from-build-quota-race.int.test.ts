@@ -2,11 +2,12 @@ import { afterAll, beforeAll, expect } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import type { AuthCtx } from '../auth';
+import { flushAudit, stopAuditFlush } from '../audit';
 import { orgLimits } from '../config';
 import { cleanupOrg, makeHost, makeOrg } from '../test/factories';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { db } from '../db/client';
-import { resolveImageSpecToTemplate, templatesRoute } from './templates';
+import { InlineSpecRejectedError, resolveImageSpecToTemplate, templatesRoute } from './templates';
 
 let pg: ReturnType<typeof postgres> | null = null;
 const orgIds: string[] = [];
@@ -27,6 +28,10 @@ beforeAll(async () => {
 
 afterAll(async () => {
   if (!pg) return;
+  // Route completion only enqueues audit rows. Join the real writer before
+  // cleanupOrg removes them, or its timer can recreate the NO ACTION FK.
+  stopAuditFlush();
+  await flushAudit();
   if (orgIds.length > 0) {
     await pg`DELETE FROM host_commands
       WHERE payload->>'templateId' IN (
@@ -264,8 +269,8 @@ dbTest('same-name admission rechecks under its lock after a prelude collision mi
     return (originalExecute as any)(...args);
   };
 
+  const delayed = fromBuild('coordinated-same-name');
   try {
-    const delayed = fromBuild('coordinated-same-name');
     await bReachedNextDbPromise;
     const creator = await fromSpec('coordinated-same-name');
     releaseB();
@@ -278,6 +283,8 @@ dbTest('same-name admission rechecks under its lock after a prelude collision mi
     expect(await buildCommandCount(orgId)).toBe(1);
   } finally {
     (db as any).execute = originalExecute;
+    releaseB();
+    await delayed;
   }
 });
 
@@ -407,8 +414,11 @@ dbTest('parallel unique inline image builds cannot exceed the organization templ
 
   expect(outcomes.filter(({ status }) => status === 'fulfilled')).toHaveLength(1);
   expect(outcomes.filter(({ status }) => status === 'rejected')).toHaveLength(5);
-  expect(outcomes.filter(({ status }) => status === 'rejected').every((outcome) =>
-    String((outcome as PromiseRejectedResult).reason).includes('org_template_quota_exceeded'))).toBe(true);
+  // A refusal the create answers as 429 org_template_quota_exceeded, never its 502 catch-all.
+  expect(outcomes.filter(({ status }) => status === 'rejected').every((outcome) => {
+    const reason = (outcome as PromiseRejectedResult).reason;
+    return reason instanceof InlineSpecRejectedError && reason.status === 429 && reason.body.code === 'org_template_quota_exceeded';
+  })).toBe(true);
   expect(await baseTemplateCount(orgId)).toBe(cap);
   expect(await buildCommandCount(orgId)).toBe(1);
 });

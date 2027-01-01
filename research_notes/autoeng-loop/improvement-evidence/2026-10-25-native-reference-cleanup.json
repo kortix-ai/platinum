@@ -1,0 +1,193 @@
+{
+  "scope": "OWNED_REFERENCE_EXPERIMENT_ONLY",
+  "planSHA256": "b9d22c38a6fd5631fc0aafc73914ffbd5c21b1e673edce8609ca7ddb0c8a8866",
+  "capturedSourceRawFilesReverified": 188,
+  "selectedRuntimeSourceChecks": [
+    {
+      "pairIndex": 0,
+      "selectedFiles": 580,
+      "allSHA256Match": true
+    }
+  ],
+  "pinnedVendorBinaryChecks": [
+    "/tmp/native-reference-20261025-izn4gypl/bun"
+  ],
+  "ownedUnitsBefore": {
+    "argv": [
+      "systemctl",
+      "list-units",
+      "--all",
+      "--no-legend",
+      "--plain",
+      "native-reference-20261025-izn4gypl-*"
+    ],
+    "exitCode": 0,
+    "stdout": "",
+    "stderr": ""
+  },
+  "ownedUnitsAfter": {
+    "argv": [
+      "systemctl",
+      "list-units",
+      "--all",
+      "--no-legend",
+      "--plain",
+      "native-reference-20261025-izn4gypl-*"
+    ],
+    "exitCode": 0,
+    "stdout": "",
+    "stderr": ""
+  },
+  "ownedProcessCWDs": [],
+  "removedRoots": [
+    {
+      "path": "/tmp/native-reference-20261025-izn4gypl",
+      "regularFiles": 15,
+      "logicalRegularBytes": 90387299,
+      "symlinks": 0,
+      "absent": true
+    },
+    {
+      "path": "/tmp/native-reference-20261025-izn4gypl-pair0",
+      "regularFiles": 36038,
+      "logicalRegularBytes": 313823484,
+      "symlinks": 187,
+      "absent": true
+    },
+    {
+      "path": "/tmp/native-reference-20261025-izn4gypl-pair1",
+      "regularFiles": 9,
+      "logicalRegularBytes": 70578,
+      "symlinks": 0,
+      "absent": true
+    },
+    {
+      "path": "/tmp/native-reference-20261025-izn4gypl-pair2",
+      "regularFiles": 9,
+      "logicalRegularBytes": 70578,
+      "symlinks": 0,
+      "absent": true
+    },
+    {
+      "path": "/tmp/native-reference-20261025-izn4gypl-pair3",
+      "regularFiles": 9,
+      "logicalRegularBytes": 70584,
+      "symlinks": 0,
+      "absent": true
+    },
+    {
+      "path": "/tmp/native-reference-20261025-izn4gypl-pair4",
+      "regularFiles": 9,
+      "logicalRegularBytes": 70584,
+      "symlinks": 0,
+      "absent": true
+    },
+    {
+      "path": "/tmp/native-reference-20261025-izn4gypl-pair5",
+      "regularFiles": 9,
+      "logicalRegularBytes": 70578,
+      "symlinks": 0,
+      "absent": true
+    },
+    {
+      "path": "/tmp/native-reference-20261025-izn4gypl-pair6",
+      "regularFiles": 9,
+      "logicalRegularBytes": 70578,
+      "symlinks": 0,
+      "absent": true
+    },
+    {
+      "path": "/tmp/native-reference-20261025-izn4gypl-pair7",
+      "regularFiles": 9,
+      "logicalRegularBytes": 70584,
+      "symlinks": 0,
+      "absent": true
+    },
+    {
+      "path": "/tmp/native-reference-20261025-izn4gypl-pg0",
+      "regularFiles": 2,
+      "logicalRegularBytes": 745,
+      "symlinks": 0,
+      "absent": true
+    },
+    {
+      "path": "/tmp/native-reference-20261025-izn4gypl-pg1",
+      "regularFiles": 0,
+      "logicalRegularBytes": 0,
+      "symlinks": 0,
+      "absent": true
+    },
+    {
+      "path": "/tmp/native-reference-20261025-izn4gypl-pg2",
+      "regularFiles": 0,
+      "logicalRegularBytes": 0,
+      "symlinks": 0,
+      "absent": true
+    },
+    {
+      "path": "/tmp/native-reference-20261025-izn4gypl-pg3",
+      "regularFiles": 0,
+      "logicalRegularBytes": 0,
+      "symlinks": 0,
+      "absent": true
+    },
+    {
+      "path": "/tmp/native-reference-20261025-izn4gypl-pg4",
+      "regularFiles": 0,
+      "logicalRegularBytes": 0,
+      "symlinks": 0,
+      "absent": true
+    },
+    {
+      "path": "/tmp/native-reference-20261025-izn4gypl-pg5",
+      "regularFiles": 0,
+      "logicalRegularBytes": 0,
+      "symlinks": 0,
+      "absent": true
+    },
+    {
+      "path": "/tmp/native-reference-20261025-izn4gypl-pg6",
+      "regularFiles": 0,
+      "logicalRegularBytes": 0,
+      "symlinks": 0,
+      "absent": true
+    },
+    {
+      "path": "/tmp/native-reference-20261025-izn4gypl-pg7",
+      "regularFiles": 0,
+      "logicalRegularBytes": 0,
+      "symlinks": 0,
+      "absent": true
+    }
+  ],
+  "canonicalBefore": {
+    "argv": [
+      "systemctl",
+      "is-active",
+      "bench-suite.timer",
+      "bench-rate.timer",
+      "platinum-bench-cp"
+    ],
+    "exitCode": 0,
+    "stdout": "active\nactive\nactive\n",
+    "stderr": ""
+  },
+  "canonicalAfter": {
+    "argv": [
+      "systemctl",
+      "is-active",
+      "bench-suite.timer",
+      "bench-rate.timer",
+      "platinum-bench-cp"
+    ],
+    "exitCode": 0,
+    "stdout": "active\nactive\nactive\n",
+    "stderr": ""
+  },
+  "globalBunBeforeSHA256": "7ce7d6b654eddeec20afddf2396317fba6dc19ab52788a27e894e1806bf8f24b",
+  "globalBunAfterSHA256": "7ce7d6b654eddeec20afddf2396317fba6dc19ab52788a27e894e1806bf8f24b",
+  "globalRuntimeUnchanged": true,
+  "canonicalTimersOrServicesChanged": false,
+  "physicalReclaimedBytes": null,
+  "allRegisteredRootsAbsent": true
+}

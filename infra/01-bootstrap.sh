@@ -4,6 +4,12 @@
 
 set -euo pipefail
 [ "$(id -u)" -eq 0 ] || { echo "Run as root (sudo)"; exit 1; }
+# Root's HOME, even when the caller provides none: a transient systemd unit
+# (systemd-run) and cloud-init both run this with HOME unset, and the Bun
+# installer below dereferences $HOME under `set -u` — every attempt died with
+# "HOME: unbound variable" and the host install aborted at stage 2.
+export HOME="${HOME:-$(getent passwd root | cut -d: -f6)}"
+export HOME="${HOME:-/root}"
 
 log()  { printf "\n\033[36m▶ %s\033[0m\n" "$*"; }
 ok()   { printf "\033[32m✓ %s\033[0m\n" "$*"; }
@@ -11,6 +17,17 @@ warn() { printf "\033[33m⚠ %s\033[0m\n" "$*"; }
 
 log "1/10 apt update + install base packages"
 export DEBIAN_FRONTEND=noninteractive
+# /boot space preflight before the first apt-get: a full /boot turns it into a
+# mid-install dpkg error (mkinitramfs ENOSPC on a pending configure). Removes only
+# kernels that are not running / GRUB default / PIN_KVER; no-op on a healthy box.
+# The one-command /install.sh already ran it before its own first apt-get; this
+# covers host-install.sh and re-runs. A non-zero exit here is the actionable stop.
+BOOT_PREFLIGHT="$(dirname "$0")/scripts/boot-space-preflight.sh"
+if [ -f "$BOOT_PREFLIGHT" ]; then
+  PIN_KVER="${PIN_KVER:-6.8.0-88-generic}" bash "$BOOT_PREFLIGHT"
+else
+  warn "scripts/boot-space-preflight.sh not found alongside bootstrap — /boot space not checked"
+fi
 apt-get update -qq
 # Role split: sandbox hosts don't need Postgres (only the control plane
 # does). Skip the DB packages + setup when PT_HOST_ROLE=sandbox. Default
@@ -102,17 +119,32 @@ EOF
 sysctl --system >/dev/null 2>&1 || true
 ok "sysctls applied"
 
-log "3/10 hugepages reserve (8 GB worth of 2 MB pages)"
-echo "vm.nr_hugepages = 4096" > /etc/sysctl.d/99-platinum-hugepages.conf
-# The /etc/sysctl.d entry is what matters at boot. The live `sysctl -p` only
-# applies the new value to the running kernel — that fails in unprivileged
-# / containerised environments because /proc/sys/vm/nr_hugepages isn't
-# exposed. On real bare metal the file always exists and this succeeds.
-if [ -e /proc/sys/vm/nr_hugepages ]; then
-  sysctl -p /etc/sysctl.d/99-platinum-hugepages.conf >/dev/null
-  ok "hugepages reserved (will fully apply on reboot)"
+# Hugepages back microVM guest RAM — a control-plane-only box runs no VMs, and
+# reserving them there pins 8 GB the CP and Postgres can never use (the bench
+# CP, 8 GB total, came up with 6 GB in hugetlb and 1.3 GB available).
+if [ "$HOST_ROLE" = "cp" ]; then
+  log "3/10 hugepages skipped (PT_HOST_ROLE=cp runs no microVMs)"
+  rm -f /etc/sysctl.d/99-platinum-hugepages.conf
 else
-  warn "/proc/sys/vm/nr_hugepages absent (containerised env?) — sysctl.d entry written for next boot"
+  log "3/10 hugepages reserve (8 GB worth of 2 MB pages)"
+  echo "vm.nr_hugepages = 4096" > /etc/sysctl.d/99-platinum-hugepages.conf
+  # The /etc/sysctl.d entry is what matters at boot. The live `sysctl -p` only
+  # applies the new value to the running kernel — that fails in unprivileged
+  # / containerised environments because /proc/sys/vm/nr_hugepages isn't
+  # exposed. On real bare metal the file always exists and this succeeds.
+  if [ -e /proc/sys/vm/nr_hugepages ]; then
+    sysctl -p /etc/sysctl.d/99-platinum-hugepages.conf >/dev/null
+    ok "hugepages reserved (will fully apply on reboot)"
+  else
+    warn "/proc/sys/vm/nr_hugepages absent (containerised env?) — sysctl.d entry written for next boot"
+  fi
+  # The served installer reaches this script, not host-install.sh: without the
+  # pin the NVMe default `none` scheduler makes every host-agent ionice a no-op.
+  log "3b/10 NVMe I/O scheduler = mq-deadline (makes ionice load-bearing)"
+  bash "$(dirname "$0")/scripts/pin-io-scheduler.sh" || warn "could not pin the NVMe I/O scheduler"
+  # The CPU governor host.env asks for (PT_CPU_GOVERNOR, unset = the kernel's: off by default), now and at each boot.
+  log "3c/10 CPU frequency governor boot unit (infra/scripts/pin-cpu-performance.sh, PT_CPU_GOVERNOR)"
+  sh "$(dirname "$0")/scripts/pin-cpu-performance.sh" || warn "could not pin the CPU frequency governor"
 fi
 
 log "4/10 GRUB cmdline (SMT off, IOMMU on, lockdown, mitigations)"
@@ -120,7 +152,7 @@ mkdir -p /etc/default/grub.d
 cat > /etc/default/grub.d/platinum.cfg << 'EOF'
 GRUB_CMDLINE_LINUX_DEFAULT="$GRUB_CMDLINE_LINUX_DEFAULT \
   nosmt \
-  amd_iommu=on iommu=pt \
+  intel_iommu=on amd_iommu=on iommu=pt \
   lockdown=integrity \
   systemd.unified_cgroup_hierarchy=1 \
   spec_store_bypass_disable=on \
@@ -150,80 +182,53 @@ log "6/10 platinum system user"
 id platinum >/dev/null 2>&1 || useradd --system --shell /bin/bash --home /var/platinum --create-home platinum
 usermod -a -G kvm platinum || true
 ok "user 'platinum' present (in kvm group)"
+# ── BEGIN ch-uid (PT_CH_UID dedicated Cloud Hypervisor user) ──────────────────
+# Self-contained block (another change edits nearby). Create the unprivileged
+# user CH runs as when host.env carries PT_CH_UID; harmless when it does not.
+CH_VMM_SETUP="$(dirname "$0")/scripts/ensure-ch-vmm-user.sh"
+[ -f "$CH_VMM_SETUP" ] && { bash "$CH_VMM_SETUP" || warn "ch-vmm user setup failed"; }
+# ── END ch-uid ───────────────────────────────────────────────────────────────
+
+# root's subordinate ids for template builds whose package-install chroot runs
+# in a user namespace (PT_BUILD_USERNS=1). Inert until that flag is set. The
+# served installer reaches this script, not host-install.sh.
+bash "$(dirname "$0")/scripts/ensure-build-userns.sh" || warn "could not provision the build user-namespace range"
 
 log "7/10 Data dir at /var/platinum/data (reflink=1 for sub-second CoW template clones)"
-# Disk strategy — use the FULL disk, two auto-detected paths (docs/host-disk-layout.md):
-#
-#  (A) NATIVE (preferred — full 2-drive capacity): if the OS was installed with a
-#      dedicated data volume labelled `pt-data` (the bulk of BOTH NVMes as one
-#      partition / md-RAID0 / lvm), use it directly as xfs reflink=1 — no loop, best
-#      I/O, the WHOLE disk. New nodes SHOULD ship this way: a tiny mirrored OS slice +
-#      the rest of both drives as one big `pt-data` volume = ~7.5 TB usable.
-#
-#  (B) LOOP FALLBACK (stock Scaleway install): the default Elastic Metal install
-#      RAID1-mirrors both NVMes into one ext4 root, and ext4 has NO reflink. Rather
-#      than reinstall, host one xfs(reflink=1) image on the root fs, loop-mount it, and
-#      size it to the WHOLE filesystem minus a 10% (>=80 GB) OS reserve. NO hardcoded
-#      cap (the old fixed 1 TiB stranded most of a multi-TB host — 957 GB of 3.5 TB);
-#      a re-run grows it online. This uses all the install exposes (~half the raw disk,
-#      since RAID1 mirrors it) — reclaiming the mirrored half = reinstall with the (A)
-#      layout. Override the loop size with DATA_DISK_SIZE_GB only to pin smaller.
-mkdir -p /var/platinum/data
-# (A0) One-command full-disk: if the data drives shipped as FREE partitions (the
-# recommended small-OS layout — see docs/host-disk-layout.md) and pt-data isn't
-# built yet, build it NOW so `curl …/install.sh | sudo bash` (which calls this
-# script) lands on the WHOLE disk with NO manual setup-data-raid0 step. This is the
-# fix for "the one-command install only gave half the disk": the installer never
-# called setup-data-raid0, so a small-OS host silently fell to the loop fallback.
-# No-op when pt-data already exists OR there are no free data parts (stock whole-
-# disk RAID1 install → path (B) loop below, unchanged).
-if ! blkid -L pt-data >/dev/null 2>&1; then
-  _sdr_dir="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
-  if [ -f "$_sdr_dir/setup-data-raid0.sh" ]; then
-    bash "$_sdr_dir/setup-data-raid0.sh" --yes 2>&1 | grep -iE "Done:|No free|reflink|Building" || true
-  fi
-fi
-DATA_DEV="$(blkid -L pt-data 2>/dev/null || true)"
-if [ -n "$DATA_DEV" ]; then
-  # ── (A) native dedicated data volume — full disk, no loop ──
-  blkid "$DATA_DEV" 2>/dev/null | grep -q 'TYPE="xfs"' || { mkfs.xfs -m reflink=1 -f "$DATA_DEV" >/dev/null; ok "Formatted $DATA_DEV (xfs reflink=1)"; }
-  grep -q " /var/platinum/data " /etc/fstab || echo "LABEL=pt-data /var/platinum/data xfs defaults,noatime,nodiratime 0 0" >> /etc/fstab
-  mountpoint -q /var/platinum/data || mount /var/platinum/data
-  ok "/var/platinum/data on NATIVE xfs reflink ($DATA_DEV — full disk)"
-else
-  # ── (B) auto-full xfs loop image on the root fs ──
-  DATA_IMG="/var/platinum/data.xfs"
-  data_parent=$(dirname "$DATA_IMG")
-  fs_total_gb=$(df --block-size=G --output=size "$data_parent" 2>/dev/null | tail -1 | tr -dc '0-9')
-  os_reserve_gb=$(( ${fs_total_gb:-0} / 10 )); [ "$os_reserve_gb" -lt 80 ] && os_reserve_gb=80
-  auto_gb=$(( ${fs_total_gb:-0} - os_reserve_gb ))
-  [ "${auto_gb:-0}" -lt 256 ] && auto_gb=512   # df failed / tiny fs -> safe floor, never a sliver
-  DATA_SIZE_GB="${DATA_DISK_SIZE_GB:-$auto_gb}"
-  if ! mountpoint -q /var/platinum/data; then
-    if [ ! -f "$DATA_IMG" ]; then
-      truncate -s "${DATA_SIZE_GB}G" "$DATA_IMG"
-      mkfs.xfs -m reflink=1 -f "$DATA_IMG" >/dev/null
-      ok "Created ${DATA_SIZE_GB} GB xfs loop image (reflink=1; no native data vol present)"
-    fi
-    grep -q "$DATA_IMG /var/platinum/data " /etc/fstab || \
-      echo "$DATA_IMG /var/platinum/data xfs loop,defaults,noatime,nodiratime 0 0" >> /etc/fstab
-    mount /var/platinum/data || mount -o loop "$DATA_IMG" /var/platinum/data
-    ok "/var/platinum/data mounted (xfs reflink=1 loop, ${DATA_SIZE_GB}G)"
-  fi
-  # Online auto-grow to the full fs on every re-run.
-  if mountpoint -q /var/platinum/data; then
-    cur_bytes=$(stat -c %s "$DATA_IMG" 2>/dev/null || echo 0)
-    want_bytes=$(( DATA_SIZE_GB * 1024 * 1024 * 1024 ))
-    if [ "$cur_bytes" -lt "$want_bytes" ]; then
-      log "Growing $DATA_IMG: $((cur_bytes / 1024 / 1024 / 1024))G -> ${DATA_SIZE_GB}G (online)"
-      truncate -s "${DATA_SIZE_GB}G" "$DATA_IMG"
-      loop_dev=$(losetup -j "$DATA_IMG" | head -1 | cut -d: -f1)
-      if [ -n "$loop_dev" ]; then losetup -c "$loop_dev"; xfs_growfs /var/platinum/data >/dev/null; ok "XFS grown to ${DATA_SIZE_GB}G on $loop_dev"; else warn "no loop device for $DATA_IMG — re-mount may be needed"; fi
-    fi
-  fi
-fi
+# Disk strategy and the two layouts: infra/scripts/setup-data-dir.sh.
+bash "$(dirname "$0")/scripts/setup-data-dir.sh"
 mkdir -p /var/platinum/data/{cas-chunks,vms,templates,snapshots,volumes,logs,wireguard,builds}
-chown -R platinum:platinum /var/platinum
+# Everything but pt-builder's image store, which belongs to pt-builder and its
+# subordinate ids: a re-run that chowned it too left rootless podman unable to
+# open its own database (storage/libpod/bolt_state.db: permission denied).
+# Nor /var/platinum/data/os: /tmp, /var/tmp and the journal of a host with an
+# encrypted data volume (setup-data-crypt.sh bind-os-dirs), root's.
+# Nor anything mounted below the data dir: a re-run on a host that serves volumes
+# has them mounted there, and chowning through a mount changes the owner of the
+# users' own files.
+mounts=()
+while read -r m; do
+  case "$m" in /var/platinum/data) ;; /var/platinum/*) mounts+=(-path "$m" -prune -o) ;; esac
+done < <(findmnt -rno TARGET)
+find /var/platinum \( -path /var/platinum/data/pt-builder -o -path /var/platinum/data/os \) -prune -o ${mounts[@]+"${mounts[@]}"} -exec chown -h platinum:platinum {} +
+# Podman's image store and layer staging dir (podman_storage.go), root's: on the
+# data volume, so they exist only once it is mounted.
+install -d -m 0700 /var/platinum/data/podman-storage /var/platinum/data/podman-tmp
+# ── BEGIN build-rootless (PT_BUILD_ROOTLESS pt-builder user + store) ─────────
+# The unprivileged user, subordinate range and data-volume image store that a
+# PT_BUILD_ROOTLESS=1 template build runs `podman build` as. After the data dir
+# and its chown: the store holds pt-builder's own ids. Inert until the flag is set,
+# so a failure stops the install only where the flag will be on: the fleet profile
+# sets it on every sandbox host the served installer enrolls.
+if ! bash "$(dirname "$0")/scripts/ensure-build-rootless.sh"; then
+  if [ "$HOST_ROLE" = sandbox ] && [ "${PT_BUILD_ROOTLESS:-}" != 0 ] \
+     && { [ "${PT_FLEET_PROFILE:-1}" != 0 ] || [ "${PT_BUILD_ROOTLESS:-}" = 1 ]; }; then
+    echo "FAILED: could not provision the rootless build user, so every template build on this host would be refused. Fix the error above and re-run the installer." >&2
+    exit 1
+  fi
+  warn "could not provision the rootless build user (PT_BUILD_ROOTLESS=1 builds will refuse)"
+fi
+# ── END build-rootless ───────────────────────────────────────────────────────
 
 log "8/10 disable services we don't need"
 systemctl mask snapd.service snapd.socket snapd.seeded.service 2>/dev/null || true
@@ -243,58 +248,11 @@ else
 fi
 
 log "9/10 nftables base (placeholder — CubeVS BPF takes over later)"
-cat > /etc/nftables.conf << 'EOF'
-#!/usr/sbin/nft -f
-# Declare the guard chain and flush it BEFORE the real definition below. This
-# file is applied with `nft -f` and has no `flush ruleset`, so a reload MERGES
-# into live state and the guard rules would otherwise accumulate a duplicate set
-# on every reload. Declaring a base chain that already exists with the same spec
-# is a no-op, so this is safe on a first load too. The flush is scoped to the
-# guard chain on purpose: a `delete table` here would take the host-agent's live
-# per-sandbox egress chains with it.
-table inet platinum_filter {
-    chain guard {
-        type filter hook forward priority -10; policy accept;
-    }
-}
-flush chain inet platinum_filter guard
-
-table inet platinum_filter {
-    # Always-on metadata / link-local guard, evaluated before the priority-0
-    # forward chain. Destination-only, so a guest cannot spoof its way past it.
-    # The host-agent is AUTHORITATIVE for this chain at runtime (it re-applies
-    # it every 60s and can switch it to drop); this declarative copy only covers
-    # boot, before the agent starts. Counter-only here by design.
-    chain guard {
-        type filter hook forward priority -10; policy accept;
-        ip daddr 169.254.0.0/16 counter
-        ip6 daddr fe80::/10 counter
-        ip6 daddr 64:ff9b::/96 counter
-        ip6 daddr 2002:a9fe::/32 counter
-        ip6 daddr fd00:ec2::/64 counter
-        ip daddr 192.0.0.192/32 counter
-        ip daddr 127.0.0.0/8 counter
-        ct state established,related accept
-    }
-    chain input {
-        type filter hook input priority 0;
-        ct state {established, related} accept
-        iifname "lo" accept
-        ip protocol icmp accept
-        ip6 nexthdr icmpv6 accept
-        tcp dport {22, 80, 443, 3000, 8080} accept
-        ct state new drop
-    }
-    chain forward {
-        type filter hook forward priority 0;
-        # CubeVS takes over per-VM forwarding — leave default policy permissive for now
-        accept
-    }
-    chain output {
-        type filter hook output priority 0; policy accept;
-    }
-}
-EOF
+# The base ruleset lives in scripts/nftables-base.nft, so setup-vsock-rpc.sh can
+# restore it too. Only Platinum's own table: never a `flush ruleset` or a dump of
+# the live ruleset, which on a host running Docker or Tailscale holds iptables-nft
+# rules that `nft -f` cannot load at boot.
+install -m 0600 "$(dirname "$0")/scripts/nftables-base.nft" /etc/nftables.conf
 systemctl enable --now nftables >/dev/null 2>&1
 nft -f /etc/nftables.conf
 ok "nftables base rules loaded"
@@ -339,18 +297,27 @@ fi
 # branch did to node-2 (pt-host-ams-2). Never skip it: install bun on every host.
 log "11/11 install Bun (control-plane + per-host edge-proxy runtime)"
 if ! command -v bun >/dev/null 2>&1; then
+  # The pinned, checksum-verified Bun from scripts/install-host-bun.sh — the same
+  # one every host roll and CP deploy installs. This used to be
+  # `curl -fsSL https://bun.sh/install | bash`: an unverified script run as root
+  # that installs whatever Bun is newest (it installed 1.4.4 on 2026-10-22, while
+  # the fleet, deploy-bundle.sh and tests.yml all pin 1.4.2).
   # Three attempts, and the failure is shown, not swallowed: the first US node
-  # hit a transient bun.sh error here, saw only this one line, and the stage
+  # hit a transient download error here, saw only this one line, and the stage
   # exited 4 — which the wrapping installer did not surface as a failed install.
+  BUN_INSTALLER="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)/scripts/install-host-bun.sh"
   bun_ok=0
   for attempt in 1 2 3; do
-    if curl -fsSL https://bun.sh/install | bash > /tmp/bun-install.log 2>&1; then bun_ok=1; break; fi
+    if bash "$BUN_INSTALLER" > /tmp/bun-install.log 2>&1; then bun_ok=1; break; fi
     echo "[!] Bun install attempt $attempt/3 failed:"; tail -5 /tmp/bun-install.log | sed 's/^/    bun-install: /'; sleep 5
   done
-  if [ "$bun_ok" != 1 ] || [ ! -x ~/.bun/bin/bun ]; then
-    echo "[!] Bun install failed three times — install manually: https://bun.sh/install (curl -fsSL https://bun.sh/install | bash; install -m 0755 ~/.bun/bin/bun /usr/local/bin/bun)"; exit 4;
+  if [ "$bun_ok" != 1 ] || [ ! -x /usr/local/bin/bun ]; then
+    echo "[!] Bun install failed three times — re-run: sudo bash $BUN_INSTALLER"; exit 4;
   fi
-  install -m 0755 ~/.bun/bin/bun /usr/local/bin/bun
+  # The control-plane units run /root/.bun/bin/bun, the path the bun.sh
+  # installer used to leave behind; keep it (deploy-bundle.sh re-pins it).
+  install -d -m 0755 "$HOME/.bun/bin"
+  install -m 0755 /usr/local/bin/bun "$HOME/.bun/bin/bun"
   ok "Bun installed → /usr/local/bin/bun ($(/usr/local/bin/bun --version))"
 else
   ln -sf "$(command -v bun)" /usr/local/bin/bun 2>/dev/null || true
@@ -368,7 +335,7 @@ cat <<EOF
 
       sudo bash infra/02-verify.sh        # confirms SMT off, lockdown, /dev/kvm
       sudo bash infra/03-network.sh       # bridge + nft NAT + systemd unit
-      sudo bash infra/ch/install.sh       # cloud-hypervisor + virtiofsd
+      sudo bash infra/ch/install.sh       # cloud-hypervisor
 
    Then write /etc/platinum/control-plane.env (template in
    infra/systemd/platinum-control-plane.service) using:

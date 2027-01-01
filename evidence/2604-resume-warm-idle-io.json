@@ -1,0 +1,61 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "resume-warm-idle-io",
+ "pr": 2604,
+ "commit": "4dc88a4e2c8f2bc6a98ae9626d4f709776fa2b70",
+ "claim": "A resumed image's background readahead runs at the idle I/O class: in lane bursts of 6 cold resumes the resume was faster in 4 of 4 old/new pairs (-2, -24, -3, -8 %), via the hot-set read.",
+ "metrics": [
+  {
+   "name": "lane: resume total p50, 6 cold resumes at once (5.7 GB images, 5.2 GB guest cache), old class vs idle",
+   "unit": "ms",
+   "before": 1990,
+   "after": 1819,
+   "n": 48,
+   "where": "lane",
+   "source": "4 old/new pairs on the load lane (prod kernel + CH), same binary, PT_RESUME_WARM_IDLE_IO=0 vs unset, host page cache dropped before the starts: idle guest 1,945->1,905 and 1,915->1,463; faulting guest (detached loop re-reading 5 GB) 2,043->1,985 and 2,336->2,152; means of the arm p50s 2,060 -> 1,876"
+  },
+  {
+   "name": "prod: guest_ready p50 of a resume with 6+ other resumes within 10 s on its host (the burst tail targeted)",
+   "unit": "ms",
+   "before": 467,
+   "n": 106,
+   "where": "prod",
+   "window": "2026-11-03T21:00Z/2026-11-04T00:00Z",
+   "source": "host-agent [resume-timing] (read-only), all 5 general hosts, 3 h: 6+ others p50 467 / p90 1,988 (n 106) vs 1-2 others p50 122 / p90 546 (n 97); after value from the same split once it is rolled"
+  }
+ ],
+ "tests": [
+  {
+   "id": "resume_warm_idle_test.go: TestResumeWarmLowersItsOwnThreadBeforeTheReadahead",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go test ./cmd/host-agent/ -run TestResumeWarm (linux, go1.26.10)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "main's warmStopSnapMemoryAsync issues FADV_WILLNEED without ioprioSetIdleSelf"
+  },
+  {
+   "id": "resume_warm_idle_test.go: TestResumeWarmIdleIODefaultsOnAndHasAKillSwitch + existing warm tests",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go test ./cmd/host-agent/ -run 'TestResumeWarm|TestWarm|Prefault|DataExtents'",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "the kill switch PT_RESUME_WARM_IDLE_IO=0 restores the default class"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "load",
+   "commit": "4dc88a4e2c8f2bc6a98ae9626d4f709776fa2b70",
+   "result": "pass",
+   "detail": "lane bursts: idle class faster in 4/4 pairs (-2..-24 %); single cold resume under 4 direct-read loaders identical (old ~910, new ~913 ms); guest_ready ~33-42 ms in every lane arm (the prod post-hot-set tail is not reproduced there)",
+   "source": "/var/lib/giga/warm-ab/{results.jsonl,results-burst-idle.jsonl,results-burst.jsonl} on the bench CP"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "prod guest_ready in resume bursts after the roll",
+   "why": "host-side change: measured per host from [resume-timing] after the host roll (same 6+ concurrent split)"
+  }
+ ],
+ "rollback": "PT_RESUME_WARM_IDLE_IO=0 in host.env and restart the agent: the readahead runs at the default class again."
+}

@@ -1,0 +1,73 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "netusage-ran-here-probe",
+ "pr": 2656,
+ "commit": "595552ef44cd1559094c567382222f9bc2afc638",
+ "claim": "The net-usage ingest checks ran_here with a per-sandbox probe for every host, so a new host's report no longer hashes all of that host's commands.",
+ "metrics": [
+  {
+   "name": "prod: node-7 net-usage POST latency, 30 min",
+   "unit": "ms",
+   "before": 1144,
+   "n": 61,
+   "where": "prod",
+   "window": "2026-11-04T14:00Z/14:30Z",
+   "source": "pt-cp journal (read-only): [req] POST /internal/hosts/host_3V62TN4D1X5QXRK6DV9J344972/net-usage, avg 1,144 ms, max 12,823, 29 of 61 over 1 s; the six older hosts avg 109-131 ms, max 338, 0 over 1 s"
+  },
+  {
+   "name": "prod: owners statement samples in IO/DataFileRead",
+   "unit": "count",
+   "before": 45,
+   "n": 47,
+   "where": "prod",
+   "window": "2026-11-04T14:31Z/14:33Z",
+   "source": "read-only pg_stat_activity sampler on pt-cp every 0.2 s (sample-sbx.sh): SELECT id, org_id, created_by, host_id ... age_secs, up to 4,840 ms, request-pool backends platinum-cp-1181684"
+  },
+  {
+   "name": "prod: host_commands rows the node-7 plan reads for ran_here",
+   "unit": "rows",
+   "before": 4217,
+   "n": 1,
+   "where": "prod",
+   "source": "read-only EXPLAIN (ANALYZE, BUFFERS) of the owners statement with node-7's two spooled finals: Index Scan using cmd_host_status_idx, Index Cond host_id = node-7, rows=4217; host_A3Z35W custom plan: host_commands_sbx_idx, 0.85 ms"
+  }
+ ],
+ "tests": [
+  {
+   "id": "egressMeteringPlan.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/egressMeteringPlan.int.test.ts (Postgres 16)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "without OFFSET 0 the plan's host_commands access is Index Cond (host_id = 'host_netplan_new_20709'::text), the prod plan; the test fails on 'toContain sandbox_id'"
+  },
+  {
+   "id": "egressMetering.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/egressMetering.int.test.ts",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "passes either way: same results, only the plan changes"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "595552ef44cd1559094c567382222f9bc2afc638",
+   "result": "pass",
+   "detail": "egressMeteringPlan.int 1/1 + egressMetering.int 4/4 on pinned Bun 1.4.2, tsc clean",
+   "source": "local bun test against postgres:16"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "node-7 net-usage latency after the deploy",
+   "why": "measured from the pt-cp journal once live and added in a follow-up commit"
+  },
+  {
+   "what": "pre-prod gate on the PR head",
+   "why": "the lane is in use by the #2639/#2647 trains; the gate runs on the release SHA before prod"
+  }
+ ],
+ "rollback": "Revert the PR: a new host's ran_here goes back to the hashed plan until ANALYZE."
+}

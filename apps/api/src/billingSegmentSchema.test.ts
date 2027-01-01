@@ -64,21 +64,16 @@ test('the migration keeps the fillfactor that makes those updates HOT', () => {
   expect(sql).toContain('autovacuum_vacuum_scale_factor');
 });
 
-// The table is deliberately NOT in HOT_TABLES while it has no writer in the
-// default mode: it is empty everywhere, so its indexes ship in the transactional
-// migrator where they build instantly. The moment a default is chosen that
-// writes segments, that stops being true and later indexes must be routed to the
-// concurrent hand-applied lane instead. Stated as a test so the note cannot rot.
-test('billing_usage_segments joins HOT_TABLES if the default write mode ever records segments', async () => {
-  const { HOT_TABLES } = await import('./db/lint-migrations');
-  const config = readFileSync(new URL('./config.ts', import.meta.url), 'utf8');
-  const m = config.match(/'billing\.write_mode':\s*\{\s*type:\s*'string',\s*default:\s*'([a-z]+)'/);
-  expect(m, 'billing.write_mode must have a declared default').not.toBeNull();
-  const writesSegments = m![1] === 'dual' || m![1] === 'accumulators';
-  if (writesSegments) {
-    expect(HOT_TABLES.has('billing_usage_segments'),
-      `billing.write_mode now defaults to '${m![1]}', which writes segments, so ` +
-      'billing_usage_segments is a hot table and every future index on it must be built ' +
-      'CONCURRENTLY from apps/api/migrations/. Add it to HOT_TABLES.').toBe(true);
-  }
+// The table had no writer in the default mode, so it was deliberately left out
+// of the old HOT_TABLES list and its indexes shipped in the transactional
+// migrator. That list is gone: the lint now holds EVERY existing table to the
+// concurrent hand lane, so a later index on this one is routed there whatever
+// the write mode becomes. Stated as a test so the note cannot rot.
+test('a later index on billing_usage_segments is routed to the concurrent lane', async () => {
+  const { lintMigrations } = await import('./db/lint-migrations');
+  const p = lintMigrations([{
+    path: 'apps/api/drizzle/migrations/0999_x.sql',
+    sql: 'CREATE INDEX "seg_x_idx" ON "billing_usage_segments" ("org_id");',
+  }]);
+  expect(p.map((x) => x.rule)).toEqual(['R1']);
 });

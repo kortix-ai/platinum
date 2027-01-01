@@ -1,0 +1,80 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "durable-create-audit-tail",
+  "pr": 3202,
+  "commit": "aadd041d6fc4639849be7dc0a293511bc648ed9e",
+  "claim": "Named unkeyed and named keyed creates take3 rather than4 sequential database round trips while retaining durable synchronous audit before response.",
+  "metrics": [
+    {
+      "name": "named unkeyed create sequential database round trips",
+      "unit": "RT",
+      "before": 4,
+      "after": 3,
+      "n": 1,
+      "where": "bench",
+      "source": "bin/rt base20261109T234433-4d0dd76dc1fe-7974 candidate20261110T001330-aadd041d6fc4-542"
+    },
+    {
+      "name": "named keyed create sequential database round trips",
+      "unit": "RT",
+      "before": 4,
+      "after": 3,
+      "n": 1,
+      "where": "bench",
+      "source": "Same official all13 run; base covered default9 plus remaining4. No scenario regresses."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/db/commitTail.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/db/commitTail.int.test.ts src/createAuditTail.int.test.ts src/db/pipeline.int.test.ts src/db/pipelinedTransaction.int.test.ts src/db/pipelinedTransactionLeak.int.test.ts src/db/pipelinedGroupReuse.int.test.ts src/db/prepare.test.ts src/audit.test.ts src/auditOutbox*.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Run on the bench CP (bun 1.4.2, PostgreSQL 16 in podman, migrated): the PR head passes 10/10. The same tree with only apps/api/src/db/pipeline.ts at base 99247143 (no setCommitTail): 2 pass, 8 fail, including 'cold tail commits durably with prepare=true/false', 'tail SQL errors cannot fail or roll back an acknowledged COMMIT' and 'tail timeout is an audit failure, not a creation failure'."
+    },
+    {
+      "id": "verify/giga/checks_keyed_create.py::lifecycle.create_named_unkeyed",
+      "kind": "giga",
+      "command": "bench giga-request lifecycle.create_named_unkeyed b0f18a6a14db2abecc2a31ccc7613331906c6137",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "PASS lifecycle.create_named_unkeyed; giga run20261109T233105-a69c78. Development runs main, proving the test not candidate effect."
+    },
+    {
+      "id": "verify/giga/checks_keyed_create.py::lifecycle.keyed_create_named",
+      "kind": "giga",
+      "command": "bench giga-request lifecycle.keyed_create_named b0f18a6a14db2abecc2a31ccc7613331906c6137",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "PASS lifecycle.keyed_create_named; giga run20261109T233625-4f6807. Development runs main, proving the test not candidate effect."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "aadd041d6fc4639849be7dc0a293511bc648ed9e",
+      "result": "pass",
+      "detail": "Official all13 covered with default9 and remaining4: named plain/keyed4→3, unnamed plain5→4 and unnamed keyed6→5; others unchanged, all pre-enqueue unchanged. Host/guest identical; tests99/0 and typecheck pass.",
+      "source": "base20261109T231311-4d0dd76dc1fe-15309 +20261109T234433-4d0dd76dc1fe-7974; candidate20261110T001330-aadd041d6fc4-542"
+    },
+    {
+      "kind": "live-dev",
+      "commit": "aadd041d6fc4639849be7dc0a293511bc648ed9e",
+      "result": "pass",
+      "detail": "Candidate's existing contract tests executed against Development MAIN, not candidate runtime. Checks ran from preceding code-identical b0f18a6a; aadd041d only repairs the idempotency test mock. Named unkeyed create/duplicate and named keyed create/replay pass.",
+      "source": "giga runs20261109T233105-a69c78 and20261109T233625-4f6807; bench giga-status PASS"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Candidate live Development runtime or production latency",
+      "why": "Dev runner uses main. Official isolated bench RT counts establish candidate effect; no deployed candidate or production timing claim."
+    },
+    {
+      "what": "Separate-regional-database tail integration under live network failure",
+      "why": "Local integration database is shared audit topology. Existing outbox suites and source review cover routing/fallback; release lane must exercise candidate regional runtime."
+    }
+  ],
+  "rollback": "Revert this PR to standalone synchronous audit; no schema/data migration or host/guest changes."
+}

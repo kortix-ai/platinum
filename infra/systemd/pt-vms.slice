@@ -17,7 +17,7 @@ Before=slices.target
 
 [Slice]
 # Memory: never let the sandbox workload exceed 90% of host RAM.
-# Leaves headroom for kernel, host-agent, virtiofsd, control-plane RPC.
+# Leaves headroom for kernel, host-agent, control-plane RPC.
 MemoryHigh=80%
 MemoryMax=90%
 

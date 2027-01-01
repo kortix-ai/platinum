@@ -1,0 +1,70 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "archive-provider",
+  "pr": 4531,
+  "commit": "cd275fe32fb236afe2ac97df11d2c627ae560fb8",
+  "claim": "An operator can bind the locked S3 archive to 2 storage providers instead of 1, and 9 of 9 incomplete or mismatched bindings are refused.",
+  "metrics": [
+    {
+      "name": "Storage providers a binding can reach",
+      "unit": "providers",
+      "before": 1,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "cd apps/api && bun test src/vol/s3Archive.test.ts on d3ed4f07d and on this branch"
+    },
+    {
+      "name": "Incomplete or mismatched bindings refused",
+      "unit": "bindings",
+      "after": 9,
+      "n": 9,
+      "where": "local",
+      "source": "cd apps/api && bun test src/vol/s3Archive.test.ts"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/s3Archive.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/s3Archive.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On d3ed4f07d the Scaleway binding was rejected with 503 archive unavailable, so the origin test failed."
+    },
+    {
+      "id": "apps/api/src/api/volumeS3.objectStore.int.test.ts archive versions",
+      "kind": "integration",
+      "command": "cd apps/api && PT_TEST_MINIO=$MINIO_BINARY bun test src/api/volumeS3.objectStore.int.test.ts -t 'archive versions'",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_volume_s3.py::volume.s3.archive_boundary",
+      "kind": "giga",
+      "command": "Run checks_volume_s3.archive_boundary(ctx) against a local HTTP API with isolated Postgres, sharedfs metad and MinIO.",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "cd275fe32fb236afe2ac97df11d2c627ae560fb8",
+      "result": "pass",
+      "source": "cd apps/api && PT_TEST_MINIO=$MINIO_BINARY bun test src/api/volumeS3.objectStore.int.test.ts -t 'archive versions'",
+      "detail": "Migrated Postgres 16, real sharedfs metad and an isolated MinIO server with Object Lock. Deleting a COMPLIANCE version and shortening its lock were refused through the archive and directly on the storage server. Extending the lock worked."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "A live Scaleway bucket",
+      "why": "None has been created. Its documentation lists Object Lock, legal hold, conditional writes and SSE-KMS as supported."
+    },
+    {
+      "what": "A dynamic test of the second provider on the lane",
+      "why": "The lane has no locked bucket, and a COMPLIANCE object cannot be cleaned up before its lock ends."
+    }
+  ],
+  "rollback": "Revert the commit. Bindings without a provider keep working. A Scaleway binding then answers 503, and its locked objects stay readable at the provider."
+}

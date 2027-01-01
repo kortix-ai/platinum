@@ -44,8 +44,8 @@ const FOREIGN_CALLS: Record<string, Record<string, unknown>> = {
   sandbox_set_egress: { sandbox_id: B, policy: { action: 'block_all' } },
   sandbox_secrets_list: { sandbox_id: B },
   secret_bind: { sandbox_id: B, secret: 'stripe', alias: 'stripe' },
-  volume_attach: { volume_id: 'vol_1', sandbox_id: B, mount_path: '/mnt/data' },
-  volume_detach: { volume_id: 'vol_1', sandbox_id: B, mount_path: '/mnt/data' },
+  sandbox_volume_commit: { sandbox_id: B, mount_path: '/data' },
+  sandbox_volume_pull: { sandbox_id: B, mount_path: '/data' },
 };
 
 describe('T2 confinement', () => {
@@ -60,7 +60,7 @@ describe('T2 confinement', () => {
   });
 
   it('T2.2 every id-taking tool rejects a foreign id pre-SDK (parameterized)', async () => {
-    for (const tool of SANDBOX_BOUND_TOOLS.filter((name) => name !== 'volume_attach' && name !== 'volume_detach')) {
+    for (const tool of SANDBOX_BOUND_TOOLS) {
       const m = routeMock([]); // any SDK call throws "no route"
       const { client, close } = await connectServer(pt(m.fetch), { confinedSandboxId: A, permissions: ALL_PERMISSIONS });
       const res = await callTool(client, tool, FOREIGN_CALLS[tool]);
@@ -126,11 +126,10 @@ describe('T2 confinement', () => {
     expect(names).toContain('sandbox_revoke_exposure');
     expect(names).toContain('sandbox_set_egress');
     expect(names).not.toContain('secret_delete'); // revokes bindings org-wide → escapes the scope
-    // Mounting an org volume imports data/capability into the sandbox, so even
-    // attach/detach are operator-owned and absent under hard confinement.
-    expect(names).not.toContain('volume_attach');
-    expect(names).not.toContain('volume_detach');
-    expect(names.length).toBe(20);
+    // Volume tools reach org storage outside the box; only its own mounts stay reachable.
+    expect(names.filter((n) => n.startsWith('volume_'))).toEqual([]);
+    expect(names).toContain('sandbox_volume_commit');
+    expect(names.length).toBe(22);
     await close();
   });
 
@@ -183,12 +182,7 @@ describe('T2 confinement', () => {
     const idTools = (await client.listTools()).tools
       .filter((t) => (t.inputSchema as { properties?: Record<string, unknown> })?.properties?.sandbox_id)
       .map((t) => t.name).sort();
-    // Git workspace creation carries a sandbox ID as control-plane metadata,
-    // but every volume surface is deliberately unregistered for a confined
-    // MCP session. It must not be added to SANDBOX_BOUND_TOOLS unless its
-    // handler itself resolves a guest sandbox through resolveSandbox.
-    const explicitlyNonConfined = ['volume_git_workspace_create'];
-    expect(idTools).toEqual([...SANDBOX_BOUND_TOOLS, ...explicitlyNonConfined].sort());
+    expect(idTools).toEqual([...SANDBOX_BOUND_TOOLS].sort());
     await close();
   });
 });

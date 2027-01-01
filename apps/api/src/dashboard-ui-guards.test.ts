@@ -33,8 +33,10 @@ for (const [name, path] of DASHBOARDS) {
   test(`${name} dashboard submitCreds() only targets valid Better Auth endpoints`, () => {
     const src = readFileSync(path, 'utf8');
     const calls = src.match(/submitCreds\([^)]*\)/g) ?? [];
-    // The form has at least the button + the two Enter-key handlers.
-    expect(calls.length, `${name}: no submitCreds() calls found`).toBeGreaterThanOrEqual(3);
+    // Since the 2026-11 sign-in redesign the fields sit in one <form>: its submit handler is the only call, and
+    // it serves both the button and Enter, so the two paths can no longer differ. Older layouts had the button
+    // plus two Enter-key handlers; every call found is still checked below.
+    expect(calls.length, `${name}: no submitCreds() calls found`).toBeGreaterThanOrEqual(1);
 
     // Pull the string literals that appear as ternary branches (after ? or :)
     // or as the sole argument — i.e. the value actually passed to submitCreds,

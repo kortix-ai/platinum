@@ -13,13 +13,13 @@ import { dbTest, DB_READY, intPg } from '../test/integration';
 import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { sandboxesRoute } from './sandboxes';
 import { hostsRoute } from './hosts';
+import { migrateSandbox } from '../migration';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', TPL = '';
 let seq = 0;
 const hostIds: string[] = [];
 const sbxIds: string[] = [];
-const volumeIds: string[] = [];
 
 const app = new Hono<{ Variables: { auth: any } }>();
 app.use('*', async (c, next) => {
@@ -43,6 +43,7 @@ const reportFailure = (hostId: string, body: any) => {
 };
 
 const start = (id: string) => app.request(`/v1/sandboxes/${id}/start`, { method: 'POST' });
+const resume = (id: string) => app.request(`/v1/sandboxes/${id}/resume`, { method: 'POST' });
 const family = () => `start-ip-${process.pid}-${Date.now().toString(36)}-${seq++}`;
 
 async function host(fam: string, o: { alive?: boolean; s3?: boolean; ramMb?: number } = {}): Promise<string> {
@@ -103,37 +104,19 @@ async function neighbour(hostId: string, state: 'running' | 'stopped', ip = '10.
   return id;
 }
 
-async function localVolume(sandboxId: string, hostId: string) {
-  const volumeId = `vol_start_local_${process.pid}_${Date.now().toString(36)}_${seq++}`;
-  const attachmentId = `vatt_start_local_${process.pid}_${Date.now().toString(36)}_${seq++}`;
-  volumeIds.push(volumeId);
-  await pg!`
-    INSERT INTO volumes
-      (id, org_id, name, type, size_gb, host_id, backing_path, state, attached_to, mount_path, created_at)
-    VALUES
-      (${volumeId}, ${ORG}, ${volumeId}, 'local', 1, ${hostId},
-       ${`/var/platinum/data/volumes/${volumeId}.ext4`}, 'attached', ${sandboxId}, '/mnt/local', now())`;
-  await pg!`
-    INSERT INTO volume_attachments
-      (id, volume_id, sandbox_id, host_id, mount_path, subpath, mode, state, attached_at, updated_at)
-    VALUES
-      (${attachmentId}, ${volumeId}, ${sandboxId}, ${hostId}, '/mnt/local', '', 'rw', 'attached', now(), now())`;
-  return { volumeId, attachmentId };
-}
-
 const arm = (hostId: string) => pg!`
   UPDATE hosts SET state = 'ready', proxy_reachable = true, last_heartbeat = now(),
                    metadata = metadata - 'cordoned'
    WHERE id = ${hostId}`;
 
-function fakeFetch(hostId: string, status: 'done' | 'failed') {
+function fakeFetch(hostId: string, status: 'done' | 'failed', op = 'sandbox.fetch_snap') {
   let stopping = false;
   const loop = (async () => {
     while (!stopping) {
       await pg!`UPDATE host_commands
                    SET status = ${status}, finished_at = now(),
                        error_message = ${status === 'failed' ? 'injected fetch failure' : null}
-                 WHERE host_id = ${hostId} AND op = 'sandbox.fetch_snap'
+                 WHERE host_id = ${hostId} AND op = ${op}
                    AND status IN ('pending', 'in_progress')`;
       await Bun.sleep(10);
     }
@@ -168,10 +151,6 @@ afterAll(async () => {
   if (!pg) return;
   for (const id of sbxIds) {
     await pg`DELETE FROM host_commands WHERE sandbox_id = ${id}`;
-    await pg`DELETE FROM volume_attachments WHERE sandbox_id = ${id}`;
-  }
-  for (const id of volumeIds) {
-    await pg`DELETE FROM volumes WHERE id = ${id}`;
   }
   for (const id of sbxIds) {
     await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`;
@@ -188,6 +167,48 @@ afterAll(async () => {
 });
 
 describe('/start stateful relocation', () => {
+  dbTest('an archived start avoids both its source IP holder and a conflicting alternative', async () => {
+    const fam = family();
+    const src = await host(fam);
+    const occupied = await host(fam);
+    const tgt = await host(fam);
+    const id = await stopped(src);
+    await pg!`UPDATE sandboxes SET state='archived', archive_s3_key=${`archive/${id}.tar.zst`} WHERE id=${id}`;
+    const holder = await neighbour(src, 'running');
+    await neighbour(occupied, 'running');
+    const before = await alloc(src);
+    const finish = fakeFetch(tgt, 'done', 'sandbox.unarchive');
+    try {
+      const res = await start(id);
+      expect(res.status).toBe(200);
+      expect(await row(id)).toMatchObject({ host_id: tgt, state: 'starting' });
+      expect(await row(holder)).toMatchObject({ host_id: src, state: 'running' });
+      expect(await ops(tgt)).toEqual(['sandbox.unarchive', 'sandbox.start']);
+      expect(await ops(src)).not.toContain('sandbox.unarchive');
+      expect(await ops(occupied)).not.toContain('sandbox.unarchive');
+      expect(await alloc(src)).toEqual(before);
+      expect(await alloc(tgt)).toMatchObject({ cpu: 1, ram: 512, disk: 2, gpus: 0 });
+    } finally { await finish(); }
+  });
+
+  dbTest('an archived IP conflict without a compatible S3 target stays archived and books nothing', async () => {
+    const fam = family();
+    const src = await host(fam);
+    const incompatible = await host(`${fam}-other`);
+    const noS3 = await host(fam, { s3: false });
+    const id = await stopped(src);
+    await pg!`UPDATE sandboxes SET state='archived', archive_s3_key=${`archive/${id}.tar.zst`} WHERE id=${id}`;
+    await neighbour(src, 'running');
+    const before = await alloc(src);
+    const res = await start(id);
+    expect(res.status).toBe(503);
+    expect(await res.json()).toMatchObject({ code: 'relocation_unavailable', state: 'archived' });
+    expect(await row(id)).toMatchObject({ host_id: src, state: 'archived' });
+    expect(await alloc(src)).toEqual(before);
+    for (const h of [src, incompatible, noS3]) expect(await ops(h)).not.toContain('sandbox.unarchive');
+    for (const h of [incompatible, noS3]) expect(await alloc(h)).toMatchObject({ cpu: 0, ram: 0, disk: 0, gpus: 0 });
+  });
+
   dbTest('a live IP holder moves the sandbox and preserves the target booking exactly once', async () => {
     const fam = family();
     const src = await host(fam);
@@ -241,6 +262,109 @@ describe('/start stateful relocation', () => {
       await finish();
     }
   });
+
+  // PROD 2026-11-08 00:57-00:58, a Kortix box archived after a guest-IP refusal:
+  // /start unarchived it onto a host that does not hold the address, the restore
+  // outlived the inline wait (202), and the start that followed it read the OLD
+  // host's refusal, still in error_message, as this host's. With its stop-snap
+  // refs older than its stop it could not relocate either: 503
+  // relocation_snapshot_unavailable, the box left stopped on the host that had
+  // just restored it.
+  dbTest('a restore re-homed off a refusing host starts there: the old refusal does not follow it', async () => {
+    const fam = family();
+    const src = await host(fam);
+    const tgt = await host(fam);
+    const id = await stopped(src, {
+      error: 'resume sbx: guest IP 10.42.1.181 is already reserved on this host (live hypervisor or in-flight allocation) — refusing to double-allocate',
+      ip: '10.42.1.181',
+    });
+    await pg!`UPDATE sandboxes SET state = 'archived', archive_s3_key = ${`archive/${id}.tar.zst`},
+                                   snap_refs_uploaded_at = stopped_at - interval '1 minute'
+               WHERE id = ${id}`;
+    process.env.PT_UNARCHIVE_INLINE_WAIT_MS = '250';
+    try {
+      // Nothing completes the unarchive inside the wait: the 202 branch, as on prod.
+      const first = await start(id);
+      expect(first.status).toBe(202);
+    } finally {
+      delete process.env.PT_UNARCHIVE_INLINE_WAIT_MS;
+    }
+    expect(await row(id)).toMatchObject({ host_id: tgt, state: 'unarchiving', error_message: null });
+    expect(await ops(src)).toEqual([]);
+    // The restore lands; startWhenRestored re-enters /start as the caller.
+    await pg!`UPDATE host_commands SET status = 'done', finished_at = now()
+               WHERE host_id = ${tgt} AND sandbox_id = ${id} AND op = 'sandbox.unarchive'`;
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline && !(await ops(tgt)).includes('sandbox.start')) await Bun.sleep(100);
+    // Before the fix: ['sandbox.unarchive'] and the row 'stopped' on tgt.
+    expect(await ops(tgt)).toEqual(['sandbox.unarchive', 'sandbox.start']);
+    expect(await row(id)).toMatchObject({ host_id: tgt, state: 'starting', error_message: null });
+    expect(await ops(src)).toEqual([]);
+  }, 20_000);
+
+  // /resume re-homes an archived box through its own placement (plain schedule()),
+  // and its own start-after-restore re-enters /resume: the same stale refusal.
+  dbTest('/resume: a restore re-homed off its source starts there, the old refusal left behind', async () => {
+    const fam = family();
+    const src = await host(fam);
+    const tgt = await host(fam);
+    const id = await stopped(src, {
+      error: 'resume sbx: guest IP 10.42.1.183 is already reserved on this host (live hypervisor or in-flight allocation) — refusing to double-allocate',
+      ip: '10.42.1.183',
+    });
+    await pg!`UPDATE sandboxes SET state = 'archived', archive_s3_key = ${`archive/${id}.tar.zst`},
+                                   snap_refs_uploaded_at = stopped_at - interval '1 minute'
+               WHERE id = ${id}`;
+    // A full source: /resume's scheduler places the restore on the peer.
+    await pg!`UPDATE hosts SET cpu_allocated = cpu_total WHERE id = ${src}`;
+    process.env.PT_UNARCHIVE_INLINE_WAIT_MS = '250';
+    try {
+      expect((await resume(id)).status).toBe(202);
+    } finally {
+      delete process.env.PT_UNARCHIVE_INLINE_WAIT_MS;
+    }
+    expect(await row(id)).toMatchObject({ host_id: tgt, state: 'unarchiving', error_message: null });
+    await pg!`UPDATE host_commands SET status = 'done', finished_at = now()
+               WHERE host_id = ${tgt} AND sandbox_id = ${id} AND op = 'sandbox.unarchive'`;
+    const deadline = Date.now() + 10_000;
+    while (Date.now() < deadline && !(await ops(tgt)).includes('sandbox.start')) await Bun.sleep(100);
+    expect(await ops(tgt)).toEqual(['sandbox.unarchive', 'sandbox.start']);
+    expect(await row(id)).toMatchObject({ host_id: tgt, state: 'starting', error_message: null });
+    expect(await ops(src)).toEqual([]);
+  }, 20_000);
+
+  // migrateSandbox (rebalance, drain, fast migrate) moves STOPPED boxes too.
+  dbTest('a stopped box migrated off a refusing host starts on its new host, not back on the refuser', async () => {
+    const fam = family();
+    const src = await host(fam);
+    const tgt = await host(fam);
+    // Distinct public IPs: equal ones make migrateSandbox treat the pair as one box.
+    await pg!`UPDATE hosts SET public_ip = '198.51.100.71' WHERE id = ${src}`;
+    await pg!`UPDATE hosts SET public_ip = '198.51.100.72' WHERE id = ${tgt}`;
+    const id = await stopped(src, {
+      error: 'resume sbx: guest IP 10.42.1.184 is already reserved on this host (live hypervisor or in-flight allocation) — refusing to double-allocate',
+      ip: '10.42.1.184',
+    });
+    const finish = fakeFetch(tgt, 'done');
+    try {
+      const out = await migrateSandbox(id, { targetHostId: tgt, keepStopped: true });
+      expect(out).toMatchObject({ ok: true, targetHostId: tgt });
+    } finally {
+      await finish();
+    }
+    expect(await row(id)).toMatchObject({ host_id: tgt, state: 'stopped', error_message: null });
+    // Before the fix the next start relocated off the target, to the only peer:
+    // the source that had refused it (a fetch_snap there, then a 202).
+    process.env.PT_RELOCATION_INLINE_WAIT_MS = '250';
+    try {
+      expect((await start(id)).status).toBe(200);
+    } finally {
+      delete process.env.PT_RELOCATION_INLINE_WAIT_MS;
+    }
+    expect(await row(id)).toMatchObject({ host_id: tgt, state: 'starting' });
+    expect((await ops(tgt)).at(-1)).toBe('sandbox.start');
+    expect(await ops(src)).not.toContain('sandbox.fetch_snap');
+  }, 20_000);
 
   dbTest('no alternate host returns retryable 503 and never retries the refusing source', async () => {
     const fam = family();
@@ -327,37 +451,6 @@ describe('/start stateful relocation', () => {
       expect((await start(id)).status).toBe(200);
       expect(await row(id)).toMatchObject({ host_id: tgt, state: 'starting' });
       expect(await ops(src)).not.toContain('sandbox.start');
-    } finally {
-      await finish();
-    }
-  });
-
-  dbTest('a dead source with a Local Volume refuses relocation before scheduling', async () => {
-    const fam = family();
-    const src = await host(fam, { alive: false });
-    const tgt = await host(fam);
-    const id = await stopped(src);
-    const { volumeId, attachmentId } = await localVolume(id, src);
-    const sourceBefore = await alloc(src);
-    const targetBefore = await alloc(tgt);
-    const [volumeBefore] = await pg!`
-      SELECT state, host_id, attached_to FROM volumes WHERE id = ${volumeId}`;
-    const [attachmentBefore] = await pg!`
-      SELECT state, host_id, detached_at FROM volume_attachments WHERE id = ${attachmentId}`;
-    const finish = fakeFetch(tgt, 'done');
-    try {
-      await arm(tgt);
-      const res = await start(id);
-      expect(res.status).toBe(409);
-      expect(await res.json()).toMatchObject({ code: 'local_volume_relocation_unsupported', state: 'stopped' });
-      expect(await row(id)).toMatchObject({ host_id: src, state: 'stopped' });
-      expect(await alloc(src)).toEqual(sourceBefore);
-      expect(await alloc(tgt)).toEqual(targetBefore);
-      expect((await pg!`SELECT state, host_id, attached_to FROM volumes WHERE id = ${volumeId}`)[0]).toEqual(volumeBefore);
-      expect((await pg!`SELECT state, host_id, detached_at FROM volume_attachments WHERE id = ${attachmentId}`)[0]).toEqual(attachmentBefore);
-      expect(await ops(src)).not.toContain('sandbox.start');
-      expect(await ops(tgt)).not.toContain('sandbox.fetch_snap');
-      expect(await ops(tgt)).not.toContain('sandbox.start');
     } finally {
       await finish();
     }

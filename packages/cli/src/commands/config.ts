@@ -22,8 +22,8 @@ const url = defineCommand({
 });
 
 // Dashboard/web origin `pt login` opens (/cli-auth). Defaults from the api url
-// (api.<dom> → <dom>); set it when the dashboard is a different host — e.g. dev's
-// api-dev.platinum.dev is served by preview.platinum.dev.
+// (api.<dom> → <dom>, api-<lane>.<dom> → <lane>.<dom>: see defaultWebUrl); set
+// it when the dashboard is a different host, e.g. preview.platinum.dev.
 const web = defineCommand({
   meta: { name: 'web', description: 'Set the dashboard/web URL for the current profile (used by `pt login`).' },
   args: { ...GLOBAL_ARGS, url: { type: 'positional', required: true, description: 'e.g. https://preview.platinum.dev' } },

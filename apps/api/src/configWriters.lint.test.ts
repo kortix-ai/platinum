@@ -34,7 +34,10 @@ describe('config writers', () => {
     // config write, and those segments are regional, so the two halves cannot
     // live in two databases. refuseCrossRegionPairedEdit() keeps that path in
     // the home region, where the two databases are the same one.
-    const allowed = 2;   // setConfig's paired branch, resetConfig's paired branch
+    // setBillingMode, the boot policy sync and the dual->accumulators promoter
+    // take the same lock and write the same paired row, and are home-region only
+    // for the same reason (refuseCrossRegionPairedEdit / isHomeRegion).
+    const allowed = 5;   // setConfig's and resetConfig's paired branches, setBillingMode, syncBillingPolicyRows, promoteMeteringIfReady
     expect(offenders.length).toBeLessThanOrEqual(allowed);
   });
 

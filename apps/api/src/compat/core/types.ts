@@ -48,6 +48,10 @@ export interface NeutralSandbox {
   createdAt: string | null; // ISO
   updatedAt: string | null; // ISO
   exposed: Array<{ port: number; url: string; token?: string; public: boolean }>;
+  /** Set only on the answer to a start/resume: what that start restored
+   *  (startRestore.ts). `ramRestored: false` means the box cold-booted its kept
+   *  disk and every process from before the stop is gone. */
+  lastRestore?: { restore: string; ramRestored: boolean };
 }
 
 export interface NeutralCreateSpec {
@@ -69,17 +73,6 @@ export interface NeutralCreateSpec {
    *  vocabulary, so translating here would only add a place to drift. */
   network?: unknown;
   allowInternetAccess?: boolean;
-  /** Legacy Local Volume shorthand. */
-  volumeIds?: string[];
-  /** Explicit attachment descriptors. Unlike `volumeIds`, each carries its
-   * own mount path and can represent a Shared Volume subpath / read-only
-   * mount. Compat adapters must preserve every one of these fields. */
-  volumeAttachments?: Array<{
-    volumeId: string;
-    mountPath: string;
-    subpath?: string;
-    mode?: 'rw' | 'ro';
-  }>;
 }
 
 export interface NeutralExecResult {
@@ -103,9 +96,3 @@ export interface NeutralFileEntry {
   group?: string;
 }
 
-// A compat request carries the resolved Platinum auth context plus the vendor it
-// arrived on (for audit/metrics). Handlers never re-authenticate.
-export interface CompatCtx {
-  auth: AuthCtx;
-  vendor: 'e2b' | 'daytona';
-}

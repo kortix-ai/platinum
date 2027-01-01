@@ -4,7 +4,8 @@
 
 import { describe, it, expect } from 'bun:test';
 import { Platinum } from '@platinum-dev/sdk';
-import { DefaultSandboxManager, DEFAULT_TAG } from '../src/defaultSandbox.js';
+import { GPU_TEMPLATE_NAME as API_GPU_TEMPLATE_NAME } from '../../../apps/api/src/gpuTemplate';
+import { DefaultSandboxManager, DEFAULT_TAG, GPU_TEMPLATE_NAME } from '../src/defaultSandbox.js';
 import { routeMock, type Route } from './helpers.js';
 
 const LIST = '/v1/sandboxes';
@@ -41,6 +42,20 @@ describe('DefaultSandboxManager.find', () => {
     const mgr = new DefaultSandboxManager(client(m.fetch));
     const found = await mgr.find();
     expect(found?.id).toBe('running'); // running wins even though stopped is newer
+  });
+
+  it('reuses a default box in a state this build does not know, and never one that is dead', async () => {
+    const rows = [
+      row('future', 'hibernating', true, '2026-07-01T00:00:00Z'), // a state the API may add later
+      row('lost', 'lost', true, '2026-07-05T00:00:00Z'),
+      row('failed', 'failed-provision', true, '2026-07-06T00:00:00Z'),
+      row('failed-start', 'failed-start', true, '2026-07-07T00:00:00Z'),
+    ];
+    const m = routeMock([
+      { method: 'GET', path: LIST, respond: () => ({ json: { rows, total: rows.length, has_more: false } }) },
+    ]);
+    const mgr = new DefaultSandboxManager(client(m.fetch));
+    expect((await mgr.find())?.id).toBe('future');
   });
 
   it('falls back to a stopped tagged box when no running one exists', async () => {
@@ -176,6 +191,27 @@ describe('DefaultSandboxManager template resolution (FIX 2)', () => {
     const mgr = new DefaultSandboxManager(client(m.fetch));
     await expect(mgr.resolve()).rejects.toThrow(/No ready template/);
     expect(m.count('POST', CREATE)).toBe(0); // never POSTs an unresolvable create
+  });
+
+  it('never picks a GPU template by itself; a pinned one it keeps', async () => {
+    const gpu = ['cuda-pytorch-2.16.0-9d7b363f', 'CUDA', 'own-cuda-pytorch-2.16.0-9d7b363f', 'cuda-pytorch'];
+    const picks = async (names: string[], opts = {}) => {
+      const m = routeMock([
+        { method: 'GET', path: TEMPLATES, respond: () => ({ json: names.map((name, i) => ({ id: `tpl_${i}`, name, version: '1', state: 'ready', defaultCpu: 4, defaultRamMb: 16384 })) }) },
+        { method: 'GET', path: LIST, respond: () => ({ json: { rows: [], total: 0, has_more: false } }) },
+        { method: 'POST', path: CREATE, respond: () => ({ json: { id: 'made', state: 'running' } }) },
+      ]);
+      const error = await new DefaultSandboxManager(client(m.fetch), opts).resolve().then(() => null, (e) => String(e.message));
+      return error ?? m.calls.filter((c) => c.method === 'POST').map((c) => (c.body as any).template);
+    };
+    expect(await picks([...gpu, 'custom-node'])).toEqual(['custom-node']);
+    expect(await picks([gpu[0]!, 'cuda-tools'])).toEqual(['cuda-tools']); // not a GPU template's name
+    expect(await picks(gpu)).toMatch(/^No ready template without a GPU driver/);
+    expect(await picks([...gpu, 'custom-node'], { template: gpu[0] })).toEqual([gpu[0]]);
+  });
+
+  it('knows the GPU templates the API knows', () => {
+    expect(String(GPU_TEMPLATE_NAME)).toBe(String(API_GPU_TEMPLATE_NAME));
   });
 
   it('honors an explicitly pinned template (no templates.list call)', async () => {

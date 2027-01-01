@@ -90,7 +90,7 @@ import { createHash } from 'node:crypto';
  * growing a second adapter here; two shapes of executor is how one of them ends
  * up untested.
  */
-export type Executor = {
+type Executor = {
   execute: (q: any) => Promise<any>;
   transaction?: <T>(fn: (tx: { execute: (q: any) => Promise<any> }) => Promise<T>) => Promise<T>;
 };
@@ -143,7 +143,7 @@ export const CLASSES = {
 
 export type ClassName = keyof typeof CLASSES;
 
-export type ClassInventory = {
+type ClassInventory = {
   class: ClassName;
   table: string;
   what: string;
@@ -245,7 +245,7 @@ export type ArchiveHeader = {
   cutoff: string;
   startedAt: string;
 };
-export type ArchiveTrailer = {
+type ArchiveTrailer = {
   kind: 'trailer';
   rows: number;
   quantity: number | null;
@@ -289,7 +289,7 @@ export class ArchiveWriter {
   }
 }
 
-export type ArchiveVerdict = {
+type ArchiveVerdict = {
   ok: boolean;
   rows: number;
   header: ArchiveHeader | null;
@@ -388,7 +388,7 @@ export function archiveRows(text: string): Record<string, unknown>[] {
 
 // ── the run ────────────────────────────────────────────────────────────────
 
-export type RunOptions = {
+type RunOptions = {
   class: ClassName;
   olderThanDays: number;
   /** Rows per statement. Bounds both the transaction and the lock it holds. */
@@ -420,7 +420,7 @@ export type RunOptions = {
   clock?: () => number;
 };
 
-export type RunResult = {
+type RunResult = {
   class: ClassName;
   cutoff: string;
   archived: number;
@@ -443,7 +443,7 @@ export type RunResult = {
   parity: ParityCheck | null;
 };
 
-export type ParityCheck = {
+type ParityCheck = {
   ok: boolean;
   /** Accounting totals over the selected range, BEFORE anything was deleted. */
   beforeRows: number;

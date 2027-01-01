@@ -1,0 +1,83 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "vol-create-refused-before-copy",
+  "pr": 3324,
+  "commit": "34123c3a4e96dd9b750965518ad3b92edbe34532",
+  "claim": "A volume create over the count limit or onto a taken name is refused before any object-storage call: 2 copies and 2 orphaned objects per refused create before, 0 after.",
+  "metrics": [
+    {
+      "name": "object-storage calls of a create refused 403 quota_exceeded",
+      "unit": "calls",
+      "before": 2,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/vol/createRefusalOrder.int.test.ts against a throwaway DB migrated through both lanes; the in-memory object store records every copy/put/get/stat/delete; before = the same test with apps/api/src/vol/service.ts at origin/main"
+    },
+    {
+      "name": "objects left in the store by a create refused inside its transaction (a concurrent create took the last slot)",
+      "unit": "objects",
+      "before": 2,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "Same file, test 'a create refused inside its transaction ... leaves no objects': the slot is taken during the first copy; keys left after the refusal"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/createRefusalOrder.int.test.ts: a create over the volume-count limit makes no object-storage call and is refused with the same 403; a create onto a taken name makes no object-storage call and is refused with the same 409; a create refused inside its transaction leaves no objects",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://.../pt_createrefusal_NNNNN bun test src/vol/createRefusalOrder.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "service.ts at origin/main: 1 pass, 3 fail. Over quota and taken name: expected no calls, received the image.json and index.bin copies. Late refusal: the 2 copied keys were never deleted. With the change: 4 pass."
+    },
+    {
+      "id": "apps/api: newVolumeFormat, service, volLimits, limitsRoutes and legacyBilling integration tests, typecheck",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/newVolumeFormat.int.test.ts src/vol/service.int.test.ts src/vol/volLimits.int.test.ts src/vol/limitsRoutes.int.test.ts src/vol/legacyBilling.int.test.ts && bunx tsc --noEmit -p .",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.create_refused_leaves_nothing",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=targets-3324.json python3 verify/giga/giga.py run --target evid3324 --check volume.deep.create_refused_leaves_nothing --parallel 1, target = a throwaway control plane on this PR's head git:727716e7d554 driving the test rig's hosts (setup in eval[]); not the load lane; run 20261114T082342-373cce, quota_path_exercised=1",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "34123c3a4e96dd9b750965518ad3b92edbe34532",
+      "result": "pass",
+      "detail": "The new integration test and the volume create, limit and legacy-handoff integration suites pass against a database migrated through both migration lanes; the api package typechecks.",
+      "source": "local: createdb pt_createrefusal_NNNNN; bun run db:migrate; psql -f apps/api/migrations/*.sql; bun test (files above); bunx tsc --noEmit -p ."
+    },
+    {
+      "kind": "giga",
+      "commit": "727716e7d554af75d0f96a5a6f6e97df105d1c4d",
+      "result": "pass",
+      "detail": "Run 20261114T082342-373cce PASS in 1.8 s, quota_path_exercised=1. A create landed in 276 ms. A create onto the taken name: 409 volume_exists in 28 ms, and all 10 parallel in 47-207 ms, used_volumes unchanged. Filled to max_volumes=4, a create: 403 quota_exceeded in 39 ms, and all 10 parallel in 57-84 ms, no volume left behind.",
+      "source": "This PR's head (apps/api, apps/edge, packages/mcp sources over the test rig's server image) in its own container on the rig's CP box, port 39324, own database pt_evid_3324 migrated by infra/scripts/migrate-all.sh (bun run db:migrate, then the hand-written lane). Its leader lease is held, so no singleton loop runs. The rig's two hosts are copied in as volume gateways on the rig's object store. Test org override volMaxCount=4 so the quota half runs."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "giga check verify/giga/checks_deep_volumes.py::volume.deep.create_refused_leaves_nothing on the load lane (taken name always; quota only within 3 of the limit)",
+      "why": "The lane run of this head (Benchmaxxer / dynamic) is still queued; the pass in tests[] is from a control plane running this head against the test rig's hosts, not from the lane."
+    },
+    {
+      "what": "refused-create latency on a live deployment",
+      "why": "Not deployed and no prod access: the owner merges and deploys."
+    }
+  ],
+  "rollback": "Revert the PR; no schema or configuration change.",
+  "links": [
+    "apps/api/src/vol/service.ts",
+    "apps/api/src/vol/createRefusalOrder.int.test.ts",
+    "verify/giga/checks_deep_volumes.py"
+  ]
+}

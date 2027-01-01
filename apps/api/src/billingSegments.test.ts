@@ -70,6 +70,7 @@ function mkComputeSettlement(over: Partial<ResourceSettlement> = {}): ResourceSe
     cpuPriceMicros: 14,
     ramPriceMicros: 4,
     storagePriceMicros: null,
+    truncated: false,
     ...over,
   };
 }
@@ -92,6 +93,7 @@ function mkStorageSettlement(over: Partial<ResourceSettlement> = {}): ResourceSe
     cpuPriceMicros: null,
     ramPriceMicros: null,
     storagePriceMicros: 110,
+    truncated: false,
     ...over,
   };
 }
@@ -158,15 +160,25 @@ describe('closeReasonFor: one reason at a time', () => {
     expect(closeReasonFor(open, s)).toBe('gap');
   });
 
-  test("'cap' exactly at the boundary: 899 clean, 900 and 901 capped", () => {
+  test("'cap_next' only for a TRUNCATED settlement; a long complete one extends", () => {
     const open = mkOpenCompute();
-    const mk = (secs: number) => mkComputeSettlement({
-      fromMs: open.settledThroughMs, secs, toMs: open.settledThroughMs + secs * 1000,
+    const mk = (secs: number, over: Partial<ResourceSettlement> = {}) => mkComputeSettlement({
+      fromMs: open.settledThroughMs, secs, toMs: open.settledThroughMs + secs * 1000, ...over,
     });
+    // Length alone isolates nothing: each of these billed its whole span.
     expect(closeReasonFor(open, mk(899))).toBeNull();
-    expect(closeReasonFor(open, mk(900))).toBe('cap_next');
-    expect(closeReasonFor(open, mk(901))).toBe('cap_next');
-    expect(MAX_SAMPLE_SECS).toBe(900); // pin the constant the whole suite assumes
+    expect(closeReasonFor(open, mk(900))).toBeNull();
+    expect(closeReasonFor(open, mk(901))).toBeNull();
+    expect(closeReasonFor(open, mk(86_400))).toBeNull();
+    expect(MAX_SAMPLE_SECS).toBe(900); // pin the constant the old rule keyed on
+    // The writer's flag isolates, at any length: the sampler carried a remainder.
+    expect(closeReasonFor(open, mk(900, { truncated: true }))).toBe('cap_next');
+    expect(closeReasonFor(open, mk(60, { truncated: true }))).toBe('cap_next');
+    // So does a span a whole second longer than what was billed, flag or not:
+    // a flush that wrote compute's tail off with the watermark at endAt.
+    expect(closeReasonFor(open, mk(900, { toMs: open.settledThroughMs + 901_000 }))).toBe('cap_next');
+    // ...but not the sub-second remainder every ordinary settlement carries.
+    expect(closeReasonFor(open, mk(900, { toMs: open.settledThroughMs + 900_999 }))).toBeNull();
   });
 
   test("'period' when toMs lands in a different UTC month; computed from toMs, not fromMs", () => {
@@ -252,7 +264,7 @@ describe('closeReasonFor: precedence gap > cap > period > resize > price', () =>
     const open = mkOpenCompute();
     const s = mkComputeSettlement({
       fromMs: open.settledThroughMs + 5000, // gap
-      secs: 950, toMs: open.settledThroughMs + 5000 + 950 * 1000, // also capped
+      secs: 950, toMs: open.settledThroughMs + 5000 + 950 * 1000, truncated: true, // also capped
       cpu: 8, cpuPriceMicros: 99, // also resize + price
     });
     expect(closeReasonFor(open, s)).toBe('gap');
@@ -263,9 +275,11 @@ describe('closeReasonFor: precedence gap > cap > period > resize > price', () =>
     const secs = 950; // capped, and crosses into February
     const toMs = fromMs + secs * 1000;
     const open = mkOpenCompute({ settledThroughMs: fromMs, periodStartMs: periodStartMs(fromMs) });
-    const s = mkComputeSettlement({ fromMs, toMs, secs, cpu: 8, cpuPriceMicros: 99 });
+    const s = mkComputeSettlement({ fromMs, toMs, secs, cpu: 8, cpuPriceMicros: 99, truncated: true });
     expect(periodStartMs(toMs)).not.toBe(open.periodStartMs);
     expect(closeReasonFor(open, s)).toBe('cap_next');
+    // The same settlement complete is just a month rollover.
+    expect(closeReasonFor(open, { ...s, truncated: false })).toBe('period');
   });
 
   test('period-crossing AND resized AND repriced (no gap, no cap) => period wins', () => {
@@ -286,7 +300,7 @@ describe('closeReasonFor: precedence gap > cap > period > resize > price', () =>
   test('storage precedence: gap beats cap beats period beats resize beats price', () => {
     const open = mkOpenStorage();
     const gapped = mkStorageSettlement({
-      fromMs: open.settledThroughMs + 3000, secs: 950,
+      fromMs: open.settledThroughMs + 3000, secs: 950, truncated: true,
       toMs: open.settledThroughMs + 3000 + 950 * 1000, diskGb: 999, storagePriceMicros: 1,
     });
     expect(closeReasonFor(open, gapped)).toBe('gap');
@@ -294,7 +308,7 @@ describe('closeReasonFor: precedence gap > cap > period > resize > price', () =>
     const fromMs = Date.UTC(2026, 0, 31, 23, 0, 0);
     const cappedOpen = mkOpenStorage({ settledThroughMs: fromMs, periodStartMs: periodStartMs(fromMs) });
     const capped = mkStorageSettlement({
-      fromMs, secs: 950, toMs: fromMs + 950 * 1000, diskGb: 999, storagePriceMicros: 1,
+      fromMs, secs: 950, toMs: fromMs + 950 * 1000, diskGb: 999, storagePriceMicros: 1, truncated: true,
     });
     expect(closeReasonFor(cappedOpen, capped)).toBe('cap_next');
   });
@@ -409,7 +423,7 @@ describe('planSegments: discontinuity', () => {
 
 describe('planSegments: capped settlement opens and closes in one shot', () => {
   test('opened segment has endedAtMs === toMs and closeReason === cap', () => {
-    const s = mkComputeSettlement({ secs: 900, toMs: BASE + 900 * 1000 });
+    const s = mkComputeSettlement({ secs: 900, toMs: BASE + 900 * 1000, truncated: true });
     const plan = planSegments({
       sandboxId: 'sbx-1', orgId: 'org-1', userId: null,
       open: [], settlements: [s],
@@ -425,7 +439,7 @@ describe('planSegments: capped settlement opens and closes in one shot', () => {
 
   test('capped settlement against an existing open segment: old closes AND new opens+closes', () => {
     const open = mkOpenCompute({ settledThroughMs: BASE });
-    const s = mkComputeSettlement({ fromMs: BASE, secs: 900, toMs: BASE + 900 * 1000 });
+    const s = mkComputeSettlement({ fromMs: BASE, secs: 900, toMs: BASE + 900 * 1000, truncated: true });
     const plan = planSegments({
       sandboxId: 'sbx-1', orgId: 'org-1', userId: null,
       open: [open], settlements: [s],
@@ -585,6 +599,7 @@ describe('settlementsFromRows', () => {
     const out = settlementsFromRows({
       rows, computeFromMs: BASE, computeSecs: 100, storageFromMs: BASE, storageSecs: 100,
       toMs: BASE + 100_000, shape, prices,
+      computeTruncated: false, storageTruncated: false,
     });
     expect(out).toHaveLength(2);
     const compute = out.find((s) => s.kind === 'compute')!;
@@ -601,6 +616,7 @@ describe('settlementsFromRows', () => {
     const out = settlementsFromRows({
       rows, computeFromMs: BASE, computeSecs: 100, storageFromMs: BASE, storageSecs: 100,
       toMs: BASE + 100_000, shape, prices,
+      computeTruncated: false, storageTruncated: false,
     });
     expect(out.find((s) => s.kind === 'compute')).toBeUndefined();
     expect(out).toHaveLength(1);
@@ -611,6 +627,7 @@ describe('settlementsFromRows', () => {
     const out = settlementsFromRows({
       rows, computeFromMs: BASE, computeSecs: 100, storageFromMs: BASE, storageSecs: 100,
       toMs: BASE + 100_000, shape, prices,
+      computeTruncated: false, storageTruncated: false,
     });
     expect(out.find((s) => s.kind === 'storage')).toBeUndefined();
     expect(out).toHaveLength(1);
@@ -624,6 +641,7 @@ describe('settlementsFromRows', () => {
     const out = settlementsFromRows({
       rows, computeFromMs: BASE, computeSecs: 0, storageFromMs: BASE, storageSecs: 100,
       toMs: BASE + 100_000, shape, prices,
+      computeTruncated: false, storageTruncated: false,
     });
     expect(out.find((s) => s.kind === 'compute')).toBeUndefined();
   });
@@ -633,6 +651,7 @@ describe('settlementsFromRows', () => {
     const out = settlementsFromRows({
       rows, computeFromMs: BASE, computeSecs: 100, storageFromMs: BASE, storageSecs: 0,
       toMs: BASE + 100_000, shape, prices,
+      computeTruncated: false, storageTruncated: false,
     });
     expect(out.find((s) => s.kind === 'storage')).toBeUndefined();
   });
@@ -647,6 +666,7 @@ describe('settlementsFromRows', () => {
     const out = settlementsFromRows({
       rows, computeFromMs: BASE, computeSecs: 100, storageFromMs: BASE, storageSecs: 100,
       toMs: BASE + 100_000, shape, prices,
+      computeTruncated: false, storageTruncated: false,
     });
     const compute = out.find((s) => s.kind === 'compute')!;
     const storage = out.find((s) => s.kind === 'storage')!;
@@ -660,6 +680,7 @@ describe('settlementsFromRows', () => {
     const out = settlementsFromRows({
       rows, computeFromMs: BASE, computeSecs: 100, storageFromMs: BASE, storageSecs: 0,
       toMs: BASE + 100_000, shape, prices,
+      computeTruncated: false, storageTruncated: false,
     });
     const compute = out.find((s) => s.kind === 'compute')!;
     expect(compute.cpu).toBe(shape.cpu);
@@ -677,6 +698,7 @@ describe('settlementsFromRows', () => {
     const out = settlementsFromRows({
       rows, computeFromMs: BASE, computeSecs: 0, storageFromMs: BASE, storageSecs: 100,
       toMs: BASE + 100_000, shape, prices,
+      computeTruncated: false, storageTruncated: false,
     });
     const storage = out.find((s) => s.kind === 'storage')!;
     expect(storage.diskGb).toBe(shape.diskGb);
@@ -760,9 +782,13 @@ test('property: ~200-settlement fold preserves totals, uniqueness, and the unifo
         const fromMs = gap ? computeCursor + (rnd() < 0.5 ? 1 : -1) * randInt(500, 5000) : computeCursor;
         if (rnd() < 0.08) computeShape = { ...computeShape, cpu: pick(CPU_OPTS), ramMb: pick(RAM_OPTS) };
         if (rnd() < 0.08) computeShape = { ...computeShape, cpuPrice: pick(CPU_PRICE_OPTS), ramPrice: pick(RAM_PRICE_OPTS) };
-        const durationMs = randInt(1000, 950_999); // secs in [1, 950]: some intentionally over the 900s cap
-        const toMs = fromMs + durationMs;
-        const secs = Math.floor(durationMs / 1000);
+        // secs in [1, 2000]: many over the old 900 s line and complete, and
+        // ~10% truncated -- half carrying the remainder (sampler: settles
+        // through base + secs), half writing it off (flush: through endAt).
+        const durationMs = randInt(1000, 2_000_999);
+        const truncated = rnd() < 0.1 && durationMs > 2000;
+        const secs = truncated ? randInt(1, Math.floor(durationMs / 1000) - 1) : Math.floor(durationMs / 1000);
+        const toMs = truncated && rnd() < 0.5 ? fromMs + secs * 1000 : fromMs + durationMs;
         const cpuSecs = secs * computeShape.cpu;
         const ramGibSecs = secs * computeShape.ramMb;
         const micros = cpuSecs * computeShape.cpuPrice + ramGibSecs * computeShape.ramPrice;
@@ -770,6 +796,7 @@ test('property: ~200-settlement fold preserves totals, uniqueness, and the unifo
           kind: 'compute', fromMs, toMs, secs, cpuSecs, ramGibSecs, storageGibSecs: 0, micros,
           cpu: computeShape.cpu, ramMb: computeShape.ramMb, diskGb: null,
           cpuPriceMicros: computeShape.cpuPrice, ramPriceMicros: computeShape.ramPrice, storagePriceMicros: null,
+          truncated,
         });
         totalGeneratedSecs += secs;
         totalGeneratedMicros += micros;
@@ -787,15 +814,17 @@ test('property: ~200-settlement fold preserves totals, uniqueness, and the unifo
         const fromMs = gap ? storageCursor + (rnd() < 0.5 ? 1 : -1) * randInt(500, 5000) : storageCursor;
         if (rnd() < 0.08) storageShape = { ...storageShape, diskGb: pick(DISK_OPTS) };
         if (rnd() < 0.08) storageShape = { ...storageShape, storagePrice: pick(STORAGE_PRICE_OPTS) };
-        const durationMs = randInt(1000, 950_999);
-        const toMs = fromMs + durationMs;
-        const secs = Math.floor(durationMs / 1000);
+        const durationMs = randInt(1000, 2_000_999);
+        const truncated = rnd() < 0.1 && durationMs > 2000;
+        const secs = truncated ? randInt(1, Math.floor(durationMs / 1000) - 1) : Math.floor(durationMs / 1000);
+        const toMs = truncated && rnd() < 0.5 ? fromMs + secs * 1000 : fromMs + durationMs;
         const storageGibSecs = secs * storageShape.diskGb;
         const micros = storageGibSecs * storageShape.storagePrice;
         settlements.push({
           kind: 'storage', fromMs, toMs, secs, cpuSecs: 0, ramGibSecs: 0, storageGibSecs, micros,
           cpu: null, ramMb: null, diskGb: storageShape.diskGb,
           cpuPriceMicros: null, ramPriceMicros: null, storagePriceMicros: storageShape.storagePrice,
+          truncated,
         });
         totalGeneratedSecs += secs;
         totalGeneratedMicros += micros;
@@ -887,6 +916,8 @@ test('property: ~200-settlement fold preserves totals, uniqueness, and the unifo
   expect(boundedSegments).toBeGreaterThan(0);
   expect(finished.some((s) => s.closeReason === 'cap')).toBe(true);
   expect(finished.some((s) => s.closeReason === 'gap')).toBe(true);
+  // Long complete settlements were folded, not isolated.
+  expect(allSegments.some((s) => s.closeReason !== 'cap' && s.settleCount > 1 && s.billedSecsTotal > 2 * 900)).toBe(true);
 });
 
 describe('closeReasonFor: the coverage boundary is a hard cut', () => {

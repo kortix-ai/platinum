@@ -199,15 +199,40 @@ async function ownCgroupPath(): Promise<string | null> {
   }
 }
 
-export async function readOwnMemory(): Promise<{ usedBytes: number; limitBytes: number } | null> {
+/**
+ * Clean page cache in a cgroup's memory.stat: the file LRU pages less those
+ * dirty or under writeback. The kernel drops these before it kills anything,
+ * so they are not memory the process is at risk of running out of.
+ */
+export function pageCacheBytes(stat: string): number {
+  const v: Record<string, number> = {};
+  for (const line of stat.split('\n')) {
+    const [k, n] = line.split(' ');
+    if (k && n !== undefined) v[k] = Number(n) || 0;
+  }
+  const clean = (v.active_file ?? 0) + (v.inactive_file ?? 0) - (v.file_dirty ?? 0) - (v.file_writeback ?? 0);
+  return Math.max(0, clean);
+}
+
+/**
+ * The cgroup's memory less its clean page cache, which memory.current also
+ * counts. Prod 2026-10-29 22:39: the self-heal handed over at "rss 4.26 GB"
+ * with the process at 1.87 GB; 2.1-2.6 GB of it was page cache, the volume
+ * block sweep's spill files (/tmp/pt-vol-sweep-*). That cache
+ * is reclaimed before any OOM, so counting it handed over a healthy instance
+ * and drained its 127 in-flight requests.
+ */
+export async function readOwnMemory(): Promise<{ usedBytes: number; limitBytes: number; pageCacheBytes: number } | null> {
   const cg = await ownCgroupPath();
   if (!cg) return null;
-  const [used, limit] = await Promise.all([
+  const [used, limit, stat] = await Promise.all([
     readCgroupNumber(`${cg}/memory.current`),
     readCgroupNumber(`${cg}/memory.max`),
+    Bun.file(`${CGROUP_ROOT}/${cg}/memory.stat`).text().catch(() => ''),
   ]);
   if (used === null || limit === null) return null;
-  return { usedBytes: used, limitBytes: limit };
+  const cache = Math.min(used, pageCacheBytes(stat));
+  return { usedBytes: used - cache, limitBytes: limit, pageCacheBytes: cache };
 }
 
 /**
@@ -299,18 +324,67 @@ export function shouldForceCollection(a: {
 // event loop for seconds, which a handover would cost anyway.
 export const HEAP_SNAPSHOT_AT_BYTES = parseBytesEnv('PT_HEAP_SNAPSHOT_AT_BYTES', 2.5 * 1024 ** 3);
 export const HEAP_SNAPSHOT_MIN_INTERVAL_MS = 60 * 60_000;
-export const HEAP_SNAPSHOT_DIR = process.env.PT_HEAP_SNAPSHOT_DIR || '/var/lib/platinum/heap';
-export const HEAP_SNAPSHOT_KEEP = 3;
+const HEAP_SNAPSHOT_DIR = process.env.PT_HEAP_SNAPSHOT_DIR || '/var/lib/platinum/heap';
+
+/**
+ * The same directory, resolved per call.
+ *
+ * HEAP_SNAPSHOT_DIR freezes the env at module load, which is right for the
+ * watcher (one process, one directory, decided at boot) and wrong for anything
+ * that wants to point a single snapshot somewhere else — a test, or an
+ * operator with a bigger disk mounted after the fact.
+ */
+export function heapSnapshotDir(): string {
+  return process.env.PT_HEAP_SNAPSHOT_DIR || '/var/lib/platinum/heap';
+}
+const HEAP_SNAPSHOT_KEEP = 3;
 
 function parseBytesEnv(name: string, dflt: number): number {
   const v = Number(process.env[name]);
   return Number.isFinite(v) && v > 0 ? Math.floor(v) : dflt;
 }
 
-export function shouldSnapshotHeap(a: { externalBytes: number; now: number; lastAt: number; enabled?: boolean }): boolean {
+/**
+ * How close to the handover line RSS must be for the snapshot to be worth
+ * taking on RSS alone.
+ *
+ * WHY AN RSS ARM EXISTS AT ALL. The external-bytes trigger catches a pile of
+ * ArrayBuffers, which is one way a CP fills up and the one this file was
+ * written for. It is not the only way, and it does not catch the leak prod has
+ * now: measured 2026-09-23, external held at ~48% of RSS the whole way up, so a
+ * process walking 0.6 GB -> 3.5 GB in ~23 minutes tops out near 1.6 GB
+ * external — under the 2.5 GB gate, every single cycle. The CP handed itself
+ * over roughly 62 times that day (the comment above calls 48/day "a bug that
+ * must be found") and never once wrote the snapshot that would name the holder.
+ * heapHolders.ts was ready to answer the question and was never given an input.
+ *
+ * 0.9 of the handover trigger, not of the cgroup limit: the snapshot is only
+ * diagnostically interesting when the process is about to be replaced, and
+ * taking it just BEFORE the swap puts the walk's event-loop pause in a window
+ * the handover was going to cost anyway — the same trade the interval comment
+ * above already accepts.
+ */
+export const HEAP_SNAPSHOT_AT_HANDOVER_FRACTION = 0.9;
+
+export function shouldSnapshotHeap(a: {
+  externalBytes: number;
+  now: number;
+  lastAt: number;
+  enabled?: boolean;
+  /** cgroup memory.current. Absent from an older caller, which keeps external-only behaviour. */
+  rssBytes?: number;
+  /** handoverTrigger(limitBytes).triggerBytes for this process. */
+  handoverTriggerBytes?: number;
+}): boolean {
   if (a.enabled === false) return false;
-  if (a.externalBytes < HEAP_SNAPSHOT_AT_BYTES) return false;
-  return a.now - a.lastAt >= HEAP_SNAPSHOT_MIN_INTERVAL_MS;
+  // The interval is the cost control and governs BOTH arms, so it is checked
+  // once, first, rather than duplicated into each.
+  if (a.now - a.lastAt < HEAP_SNAPSHOT_MIN_INTERVAL_MS) return false;
+  if (a.externalBytes >= HEAP_SNAPSHOT_AT_BYTES) return true;
+  const rss = a.rssBytes, trig = a.handoverTriggerBytes;
+  if (Number.isFinite(rss) && Number.isFinite(trig) && (trig as number) > 0
+      && (rss as number) >= (trig as number) * HEAP_SNAPSHOT_AT_HANDOVER_FRACTION) return true;
+  return false;
 }
 
 /** Take the snapshot, write it, prune to the newest HEAP_SNAPSHOT_KEEP. Returns the path or null. */
@@ -348,7 +422,7 @@ async function sweepInProgressSafe(): Promise<boolean> {
  * Run the collection and say what it did. Returns what the next sample should
  * see; the caller logs it on the [mem] stream.
  */
-export async function forceCollection(reason: string, before: { external: number; rss: number }): Promise<void> {
+async function forceCollection(reason: string, before: { external: number; rss: number }): Promise<void> {
   const t0 = performance.now();
   try { Bun.gc(true); } catch { /* not running under Bun — nothing to force */ }
   const pauseMs = Math.round(performance.now() - t0);
@@ -388,7 +462,7 @@ export async function forceCollection(reason: string, before: { external: number
 }
 
 /** Samples used for the growth rate. 10 x 30 s = a 5-minute window. */
-export const SAMPLES_FOR_RATE = 10;
+const SAMPLES_FOR_RATE = 10;
 
 // ── SAMPLING CADENCE vs REPORTING CADENCE ───────────────────────────────────
 //
@@ -453,7 +527,7 @@ export const REPORT_INTERVAL_MS = 30_000;
 export const EXCURSION_BYTES_PER_S = 256 * 1024 ** 2;
 
 /** How often cp.memory.selfheal_exhausted may re-raise while the condition holds. */
-export const BUDGET_ALERT_INTERVAL_MS = 60 * 60_000;
+const BUDGET_ALERT_INTERVAL_MS = 60 * 60_000;
 
 /**
  * MB/min across the sample window, or null if we cannot yet say.
@@ -556,7 +630,7 @@ function stateDir(): string {
 }
 const peakStatePath = (): string => `${stateDir()}/cp-memory-peak.json`;
 
-export interface MemoryPeakRecord {
+interface MemoryPeakRecord {
   peakBytes: number;
   peakAt: string;
   limitBytes: number;
@@ -903,7 +977,10 @@ export function startMemoryWatch(): void {
         lastForcedGcAt = now;
         await forceCollection(fc.reason, { external: heap.external, rss: m.usedBytes });
       }
-      if (shouldSnapshotHeap({ externalBytes: heap.external, now, lastAt: lastHeapSnapshotAt })) {
+      if (shouldSnapshotHeap({
+          externalBytes: heap.external, now, lastAt: lastHeapSnapshotAt,
+          rssBytes: m.usedBytes, handoverTriggerBytes: handoverTrigger(m.limitBytes).triggerBytes,
+        })) {
         lastHeapSnapshotAt = now;
         await writeHeapSnapshot();
       }
@@ -936,9 +1013,11 @@ export function startMemoryWatch(): void {
       // happened.
       if (dueForReport) {
         lastReportAt = now;
-        // `rss=`/`rssPeak=` are the cgroup reading (the keys operators and
-        // alert-cron grep for); `processRss=` is this process alone.
+        // `rss=`/`rssPeak=` are the cgroup reading less its clean page cache
+        // (the keys operators and alert-cron grep for); `pageCache=` is that
+        // cache; `processRss=` is this process alone.
         console.log(`[mem] rss=${gb(m.usedBytes)} rssPeak=${gb(peakBytes)} processRss=${gb(heap.rss)} ` +
+          `pageCache=${gb(m.pageCacheBytes)} ` +
           `maxRate=${(fastestBytesPerS / 1024 ** 2).toFixed(0)}MB/s excursions=${excursions} ` +
           `heapUsed=${gb(heap.heapUsed)} ` +
           `heapTotal=${gb(heap.heapTotal)} external=${gb(heap.external)} ` +

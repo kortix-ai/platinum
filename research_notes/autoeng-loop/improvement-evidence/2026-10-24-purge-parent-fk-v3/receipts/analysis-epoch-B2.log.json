@@ -1,0 +1,11 @@
+{
+  "command": [
+    "/opt/homebrew/opt/python@3.14/bin/python3.14",
+    "/tmp/pt-purge-fk-20261024-v3/analyze.py",
+    "epoch",
+    "B2"
+  ],
+  "exit": 0,
+  "stdout": "{\n  \"label\": \"B2\",\n  \"protocol\": \"isolated-file-copy-local-windows-v3\",\n  \"samples\": 20,\n  \"writes\": 800,\n  \"deleteP95Ms\": 254.00297300000238,\n  \"writeP95Ms\": 11.938177000003634,\n  \"oracleFailures\": 0,\n  \"early\": 0,\n  \"late\": 0,\n  \"completionLate\": 0,\n  \"fixedBarrierSchedulePass\": true,\n  \"cleanup\": 20,\n  \"maxDispatchLagMs\": 12.815807999999379,\n  \"admitted\": true\n}\n",
+  "stderr": ""
+}

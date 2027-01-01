@@ -17,7 +17,7 @@ mock.module('./config', () => ({
 }));
 const { apiOriginForRegion } = await import('./regions');
 
-const OWNED = ['PT_REGIONAL_API', 'PT_API_HOST', 'PT_API_SCHEME'] as const;
+const OWNED = ['PT_REGIONAL_API', 'PT_API_HOST', 'PT_API_SCHEME', 'PT_PUBLIC_API_URL'] as const;
 const saved: Record<string, string | undefined> = {};
 for (const k of OWNED) saved[k] = process.env[k];
 beforeEach(() => { for (const k of OWNED) delete process.env[k]; regionMap = null; });

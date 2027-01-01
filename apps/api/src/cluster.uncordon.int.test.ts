@@ -2,7 +2,7 @@
 // cordon: it clears the cordon keys AND acknowledges the phantom_reaped burst
 // the reconciler derives the cordon from, so the next cycle does not put it
 // back (prod 2026-09-16: cleared by hand twice, re-derived twice).
-import { test, expect, beforeAll, afterAll } from 'bun:test';
+import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from './test/integration';
@@ -24,7 +24,7 @@ beforeAll(async () => {
   if (!DB_READY) return;
   pg = intPg();
   hostId = await makeHost(pg, { state: 'ready' });
-  await pg`UPDATE hosts SET metadata = '{"cordoned":"true","cordonReason":"host_reset","cordonedAt":"x","autoDrainedAt":"y","edgeOk":"true"}'::jsonb WHERE id = ${hostId}`;
+  await pg`UPDATE hosts SET metadata = '{"cordoned":"true","cordonReason":"host_reset","cordonedAt":"x","autoDrainedAt":"y","probationBlocked":"z","probationBlockedAt":"w","edgeOk":"true"}'::jsonb WHERE id = ${hostId}`;
   for (let i = 0; i < 4; i++) {
     await pg`INSERT INTO host_events (id, ts, host_id, sandbox_id, kind, severity, message, context)
              VALUES (${'evt_test_' + hostId + '_' + i}, now(), ${hostId}, ${'sbx_test_' + i}, 'phantom_reaped', 'error', 'test burst', '{}'::jsonb)`;
@@ -51,6 +51,9 @@ dbTest('uncordon clears every cordon key, keeps unrelated metadata, and acknowle
   expect(h.metadata.cordoned).toBeUndefined();
   expect(h.metadata.cordonReason).toBeUndefined();
   expect(h.metadata.autoDrainedAt).toBeUndefined();
+  // A probation block names a cordon that no longer exists once lifted.
+  expect(h.metadata.probationBlocked).toBeUndefined();
+  expect(h.metadata.probationBlockedAt).toBeUndefined();
   expect(h.metadata.edgeOk).toBe('true');
   const [{ n }] = await pg!`SELECT count(*)::int AS n FROM host_events WHERE host_id = ${hostId} AND kind = 'phantom_reaped' AND (context->>'acknowledged')::boolean = true`;
   expect(n).toBe(4);

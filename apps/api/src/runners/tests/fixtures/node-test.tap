@@ -1,0 +1,33 @@
+TAP version 13
+# Subtest: math
+    # Subtest: adds
+    ok 1 - adds
+      ---
+      duration_ms: 0.512
+      ...
+    # Subtest: divides
+    not ok 2 - divides
+      ---
+      duration_ms: 1.204
+      failureType: 'testCodeFailure'
+      error: 'Expected values to be strictly equal: 2 !== 3'
+      code: 'ERR_ASSERTION'
+      ...
+    1..2
+not ok 1 - math
+  ---
+  duration_ms: 3.1
+  failureType: 'subtestsFailed'
+  error: '1 subtest failed'
+  ...
+# Subtest: later
+ok 2 - later # SKIP not on linux
+  ---
+  duration_ms: 0.05
+  ...
+ok 3 - wishlist # TODO
+not ok 4 - known bug # TODO fix in v2
+1..4
+# tests 5
+# pass 1
+# fail 2

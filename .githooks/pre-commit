@@ -22,7 +22,7 @@ root="$(git rev-parse --show-toplevel)"
 # Keep in sync with .gitignore's negations and infra/env.sh check.
 is_allowed_env() {
   case "$1" in
-    apps/api/.env.dev|apps/api/.env.staging|apps/api/.env.prod|apps/api/.env.example|.env.example) return 0 ;;
+    apps/api/.env.dev|apps/api/.env.staging|apps/api/.env.prod|apps/api/.env.example|.env.example|infra/vendors/.env.vendors) return 0 ;;
     *) return 1 ;;
   esac
 }

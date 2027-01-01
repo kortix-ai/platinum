@@ -45,6 +45,7 @@ func main() {
 	}
 	var addr [4]byte
 	copy(addr[:], parseIPv4(gw))
+	lockMemory()
 
 	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_RAW, syscall.IPPROTO_ICMP)
 	if err != nil {

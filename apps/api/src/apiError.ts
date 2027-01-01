@@ -15,6 +15,8 @@
 // The status→code map is intentionally MESSAGE-INDEPENDENT: a code that changed
 // when someone reworded a message would defeat the entire point of having codes.
 
+import { noteReqErr } from './reqErrLog';
+
 // Stable HTTP-status → machine code. Matches the codes app.onError already
 // emits (bad_request/unauthorized/internal) so the whole surface is uniform.
 const STATUS_CODE: Record<number, string> = {
@@ -70,6 +72,9 @@ export const ErrorCodes = {
   INSUFFICIENT_CREDITS: 'insufficient_credits',
   RUNTIME_NOT_IMPLEMENTED: 'runtime_not_implemented',
   GPU_NOT_ENABLED: 'gpu_not_enabled',
+  GPU_UNSUPPORTED: 'gpu_unsupported',
+  GPU_TYPE_UNAVAILABLE: 'gpu_type_unavailable',
+  GPU_TEMPLATE_UNAVAILABLE: 'gpu_template_unavailable',
   // templates
   TEMPLATE_NOT_FOUND: 'template_not_found',
   TEMPLATE_IN_USE: 'template_in_use',
@@ -78,14 +83,24 @@ export const ErrorCodes = {
   FLOATING_TAG_REJECTED: 'floating_tag_rejected',
   // volumes
   VOLUME_NOT_FOUND: 'volume_not_found',
-  VOLUME_IN_USE: 'volume_in_use',
-  VOLUME_ATTACH_FAILED: 'volume_attach_failed',
+  VOLUME_EXISTS: 'volume_exists',
+  VOLUME_BUSY: 'volume_busy',
+  PATH_EXISTS: 'path_exists',
+  NOT_A_DIRECTORY: 'not_a_directory',
+  NOT_A_FILE: 'not_a_file',
+  DISK_FULL: 'disk_full',
+  DIRECTORY_NOT_EMPTY: 'directory_not_empty',
+  QUOTA_EXCEEDED: 'quota_exceeded',
+  READ_ONLY_MOUNT: 'read_only_mount',
+  SUB_PATH_TOO_LARGE: 'sub_path_too_large',
+  COMMIT_FAILED: 'commit_failed',
+  TEMPLATE_LACKS_VOLUME_SUPPORT: 'template_lacks_volume_support',
   // auth
   SCOPE_FORBIDDEN: 'scope_forbidden',
   INVALID_API_KEY: 'invalid_api_key',
 } as const;
 
-export type ErrorCode = (typeof ErrorCodes)[keyof typeof ErrorCodes] | string;
+type ErrorCode = (typeof ErrorCodes)[keyof typeof ErrorCodes] | string;
 
 // err(c, status, code, message, extra?) — the explicit-code helper. Returns the
 // canonical envelope. Prefer this at call sites over a bare c.json({error}).
@@ -106,11 +121,13 @@ export async function ensureErrorCode(c: any, next: any) {
     if (!ct.includes('application/json')) return;
     const body = await c.res.clone().json().catch(() => null);
     if (!body || typeof body !== 'object' || Array.isArray(body)) return;
-    if (body.code != null) return;                 // explicit code wins
-    if (typeof body.error !== 'string') return;     // only our {error} envelope
+    if (body.code != null) { noteReqErr(c, body); return; }   // explicit code wins
+    if (typeof body.error !== 'string') { noteReqErr(c, body); return; }   // only our {error} envelope
     const headers = new Headers(c.res.headers);
     headers.delete('content-length');               // body grows; let it recompute
-    c.res = new Response(JSON.stringify({ ...body, code: deriveErrorCode(status) }), { status, headers });
+    const coded = { ...body, code: deriveErrorCode(status) };
+    noteReqErr(c, coded);                           // the access log's [req-err] line (reqErrLog.ts)
+    c.res = new Response(JSON.stringify(coded), { status, headers });
   } catch {
     /* never let the safety net break a response */
   }

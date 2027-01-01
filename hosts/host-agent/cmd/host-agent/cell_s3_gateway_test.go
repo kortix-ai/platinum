@@ -69,27 +69,27 @@ func resetCellS3(t *testing.T) {
 
 // ── the prefix fence ────────────────────────────────────────────────────────
 
-func TestCellS3ScopeKeyPinsEveryKeyUnderItsOrg(t *testing.T) {
+func TestCellS3ScopeKeyPinsEveryKeyUnderItsFleet(t *testing.T) {
 	for _, raw := range []string{
-		"deploy/current.json",
-		"/deploy/current.json",
-		"log/node-a/000001.ltx",
-		"a//b",
-		"a/./b",
-		"",
+		gk("deploy/current.json"),
+		"/" + gk("deploy/current.json"),
+		gk("log/node-a/000001.ltx"),
+		gk("a//b"),
+		gk("a/./b"),
+		"workers//" + testCellWorker + "/./k",
 	} {
-		got, err := cellS3ScopeKey("org_1", raw)
+		got, err := cellS3ScopeKey(tf("org_1"), raw)
 		if err != nil {
 			t.Fatalf("scope %q: %v", raw, err)
 		}
-		if !strings.HasPrefix(got, "orgs/org_1/") {
-			t.Fatalf("scope %q produced %q, which is outside the org prefix", raw, got)
+		if !strings.HasPrefix(got, "orgs/org_1/workers/"+testCellWorker+"/") {
+			t.Fatalf("scope %q produced %q, which is outside the fleet's folder", raw, got)
 		}
 	}
 	// The three spellings of one object really do land on one key.
-	a, _ := cellS3ScopeKey("org_1", "a/b")
-	b, _ := cellS3ScopeKey("org_1", "a//b")
-	c, _ := cellS3ScopeKey("org_1", "/a/./b")
+	a, _ := cellS3ScopeKey(tf("org_1"), gk("a/b"))
+	b, _ := cellS3ScopeKey(tf("org_1"), gk("a//b"))
+	c, _ := cellS3ScopeKey(tf("org_1"), "/"+gk("./a/./b"))
 	if a != b || b != c {
 		t.Fatalf("equivalent keys diverged: %q %q %q", a, b, c)
 	}
@@ -105,14 +105,16 @@ func TestCellS3ScopeKeyRefusesEveryEscape(t *testing.T) {
 		"/../org_2/",
 		"a/b/..",
 	} {
-		if got, err := cellS3ScopeKey("org_1", raw); err == nil {
-			t.Fatalf("escape %q was ACCEPTED as %q", raw, got)
+		for _, k := range []string{raw, gk(raw)} {
+			if got, err := cellS3ScopeKey(tf("org_1"), k); err == nil {
+				t.Fatalf("escape %q was ACCEPTED as %q", k, got)
+			}
 		}
 	}
-	if _, err := cellS3ScopeKey("org_1", "a\x00b"); err == nil {
+	if _, err := cellS3ScopeKey(tf("org_1"), gk("a\x00b")); err == nil {
 		t.Fatal("a NUL in a key must be refused, not truncated by something downstream")
 	}
-	if _, err := cellS3ScopeKey("", "a"); err == nil {
+	if _, err := cellS3ScopeKey(tf(""), gk("a")); err == nil {
 		t.Fatal("no org means no prefix to fence against — must refuse")
 	}
 }
@@ -121,7 +123,7 @@ func TestCellS3ScopeKeyRefusesEveryEscape(t *testing.T) {
 // it would break real callers for nothing.
 func TestCellS3ScopeKeyOnlyRefusesTheDotDotSEGMENT(t *testing.T) {
 	for _, raw := range []string{"..bar", "foo..bar", "a/..b/c", "a/b../c"} {
-		if _, err := cellS3ScopeKey("org_1", raw); err != nil {
+		if _, err := cellS3ScopeKey(tf("org_1"), gk(raw)); err != nil {
 			t.Fatalf("%q is a legal key, not an escape: %v", raw, err)
 		}
 	}
@@ -130,12 +132,12 @@ func TestCellS3ScopeKeyOnlyRefusesTheDotDotSEGMENT(t *testing.T) {
 func TestCellS3OrgsCannotCollideThroughTheirIDs(t *testing.T) {
 	// org_1 must not be able to reach anything belonging to org_10, which a
 	// naive HasPrefix on "orgs/org_1" would allow.
-	full, _ := cellS3ScopeKey("org_10", "secret")
-	if _, ok := cellS3UnscopeKey("org_1", full); ok {
+	full, _ := cellS3ScopeKey(tf("org_10"), gk("secret"))
+	if _, ok := cellS3UnscopeKey(tf("org_1"), full); ok {
 		t.Fatalf("org_1 unscoped org_10's key %q — the separator is load-bearing", full)
 	}
-	own, _ := cellS3ScopeKey("org_1", "secret")
-	if got, ok := cellS3UnscopeKey("org_1", own); !ok || got != "secret" {
+	own, _ := cellS3ScopeKey(tf("org_1"), gk("secret"))
+	if got, ok := cellS3UnscopeKey(tf("org_1"), own); !ok || got != gk("secret") {
 		t.Fatalf("round trip failed: %q %v", got, ok)
 	}
 }
@@ -144,30 +146,35 @@ func TestCellS3OrgsCannotCollideThroughTheirIDs(t *testing.T) {
 // path is broken. Passing it through would leak a neighbour's key into a
 // listing, which is exactly the failure this gateway prevents.
 func TestCellS3UnscopeRefusesAForeignKey(t *testing.T) {
-	if _, ok := cellS3UnscopeKey("org_1", "orgs/org_2/secret"); ok {
-		t.Fatal("a foreign key must never survive the return path")
-	}
-	if _, ok := cellS3UnscopeKey("org_1", "chunks/deadbeef"); ok {
-		t.Fatal("a key outside the org namespace entirely must not survive either")
+	for _, foreign := range []string{
+		"orgs/org_2/workers/" + testCellWorker + "/secret", // another org, same Worker name
+		"orgs/org_1/workers/other/secret",                  // a sibling Worker in the same org
+		"orgs/org_1/deploy/current.json",                   // the org root
+		"orgs/org_1/workers/" + testCellWorker,             // the folder's own name, not inside it
+		"chunks/deadbeef",                                  // outside every org
+	} {
+		if got, ok := cellS3UnscopeKey(tf("org_1"), foreign); ok {
+			t.Fatalf("a foreign key survived the return path: %q -> %q", foreign, got)
+		}
 	}
 }
 
 func TestCellS3ListPrefixKeepsPartialSegments(t *testing.T) {
 	// "logs/2026-08-2" must stay a partial-segment prefix, or a listing that
 	// walks a date range silently returns everything.
-	got, err := cellS3CleanPrefixArg("org_1", "log/2026-08-2")
+	got, err := cellS3CleanPrefixArg(tf("org_1"), gk("log/2026-08-2"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if got != "orgs/org_1/log/2026-08-2" {
+	if got != "orgs/org_1/workers/"+testCellWorker+"/log/2026-08-2" {
 		t.Fatalf("partial segment lost: %q", got)
 	}
-	// An empty prefix is the ORG's namespace, never the bucket root.
-	empty, _ := cellS3CleanPrefixArg("org_1", "")
-	if empty != "orgs/org_1/" {
-		t.Fatalf("empty prefix must scope to the org, got %q", empty)
+	// An empty prefix is the FLEET's folder, never the org root or the bucket.
+	empty, _ := cellS3CleanPrefixArg(tf("org_1"), "")
+	if empty != "orgs/org_1/workers/"+testCellWorker+"/" {
+		t.Fatalf("empty prefix must scope to the fleet, got %q", empty)
 	}
-	if _, err := cellS3CleanPrefixArg("org_1", "../org_2/"); err == nil {
+	if _, err := cellS3CleanPrefixArg(tf("org_1"), "../org_2/"); err == nil {
 		t.Fatal("a traversing prefix must be refused like a traversing key")
 	}
 }
@@ -176,11 +183,11 @@ func TestCellS3ListPrefixKeepsPartialSegments(t *testing.T) {
 
 func TestMintCellS3IdentityIsIdempotentPerSandbox(t *testing.T) {
 	resetCellS3(t)
-	a, err := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	a, err := mintCellS3Identity("sbx_A", "org_1", testCellWorker, "10.42.0.5")
 	if err != nil {
 		t.Fatal(err)
 	}
-	b, err := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	b, err := mintCellS3Identity("sbx_A", "org_1", testCellWorker, "10.42.0.5")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,7 +195,7 @@ func TestMintCellS3IdentityIsIdempotentPerSandbox(t *testing.T) {
 		t.Fatal("a second mint rotated a credential the guest is already using")
 	}
 	// And a second sandbox gets a genuinely different one.
-	c, err := mintCellS3Identity("sbx_B", "org_1", "10.42.0.6")
+	c, err := mintCellS3Identity("sbx_B", "org_1", testCellWorker, "10.42.0.6")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -199,11 +206,16 @@ func TestMintCellS3IdentityIsIdempotentPerSandbox(t *testing.T) {
 
 func TestMintCellS3IdentityRefusesToRebindAnOrg(t *testing.T) {
 	resetCellS3(t)
-	if _, err := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5"); err != nil {
+	if _, err := mintCellS3Identity("sbx_A", "org_1", testCellWorker, "10.42.0.5"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := mintCellS3Identity("sbx_A", "org_2", "10.42.0.5"); err == nil {
+	if _, err := mintCellS3Identity("sbx_A", "org_2", testCellWorker, "10.42.0.5"); err == nil {
 		t.Fatal("re-binding a live credential to another org would move the prefix it can reach")
+	}
+	// The same credential moving to a sibling Worker is the same failure inside
+	// one org: the folder it reaches would change under a running guest.
+	if _, err := mintCellS3Identity("sbx_A", "org_1", "other", "10.42.0.5"); err == nil {
+		t.Fatal("re-binding a live credential to another Worker would move the folder it can reach")
 	}
 }
 
@@ -232,7 +244,7 @@ func TestReleaseCellS3IdentityRevokesImmediately(t *testing.T) {
 	// Reissuing is what makes restart recovery possible at all, and it is safe
 	// because a sandbox id is a ULID that is never reused: the only thing that
 	// can re-mint sbx_A's credential is sbx_A coming back, which is recovery.
-	again, err := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	again, err := mintCellS3Identity("sbx_A", "org_1", testCellWorker, "10.42.0.5")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -249,7 +261,7 @@ func TestCellS3AccessKeysAreIdentifiableAndUnguessable(t *testing.T) {
 	resetCellS3(t)
 	seen := map[string]bool{}
 	for i := 0; i < 64; i++ {
-		id, err := mintCellS3Identity(fmt.Sprintf("sbx_%d", i), "org_1", "")
+		id, err := mintCellS3Identity(fmt.Sprintf("sbx_%d", i), "org_1", testCellWorker, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -327,7 +339,7 @@ func TestAuthenticateCellS3AcceptsAProperlySignedRequest(t *testing.T) {
 func TestAuthenticateCellS3ResolvesTheOrgFromTheKeyNotTheRequest(t *testing.T) {
 	resetCellS3(t)
 	a := mustMintCellS3(t, "sbx_A", "org_1", "10.42.0.5")
-	mintCellS3Identity("sbx_B", "org_2", "10.42.0.6")
+	mustMintCellS3(t, "sbx_B", "org_2", "10.42.0.6")
 	now := time.Now().UTC()
 	// org_1's key, asking for a path that names org_2. The identity must still
 	// be org_1 — the prefix is applied from it, so the path cannot influence it.
@@ -338,9 +350,13 @@ func TestAuthenticateCellS3ResolvesTheOrgFromTheKeyNotTheRequest(t *testing.T) {
 	if got.OrgID != "org_1" {
 		t.Fatalf("the request path changed the resolved org to %q", got.OrgID)
 	}
-	scoped, _ := cellS3ScopeKey(got.OrgID, "orgs/org_2/secret")
-	if !strings.HasPrefix(scoped, "orgs/org_1/") {
-		t.Fatalf("a path naming another org escaped: %q", scoped)
+	if scoped, err := cellS3ScopeKey(got.fleet(), "orgs/org_2/secret"); err == nil {
+		t.Fatalf("a path naming another org was accepted as %q", scoped)
+	}
+	// Spelled inside its own folder it is just an odd key name, and stays there.
+	scoped, err := cellS3ScopeKey(got.fleet(), gk("orgs/org_2/secret"))
+	if err != nil || !strings.HasPrefix(scoped, "orgs/org_1/workers/"+testCellWorker+"/") {
+		t.Fatalf("a path naming another org escaped: %q (%v)", scoped, err)
 	}
 }
 
@@ -492,7 +508,7 @@ func TestCellS3RegistryUnderConcurrentUse(t *testing.T) {
 	const n = 24
 	ids := make([]*cellS3Identity, 0, n)
 	for i := 0; i < n; i++ {
-		id, err := mintCellS3Identity(fmt.Sprintf("sbx_%02d", i), fmt.Sprintf("org_%02d", i%4), "")
+		id, err := mintCellS3Identity(fmt.Sprintf("sbx_%02d", i), fmt.Sprintf("org_%02d", i%4), testCellWorker, "")
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -537,7 +553,7 @@ func TestCellS3RegistryUnderConcurrentUse(t *testing.T) {
 				bindCellS3IdentityIP(sid, fmt.Sprintf("10.42.0.%d", j%250+1))
 				if j%17 == 0 {
 					releaseCellS3Identity(sid)
-					_, _ = mintCellS3Identity(sid, fmt.Sprintf("org_%02d", (k*6+j)%4), "")
+					_, _ = mintCellS3Identity(sid, fmt.Sprintf("org_%02d", (k*6+j)%4), testCellWorker, "")
 				}
 			}
 		}(i)
@@ -580,14 +596,16 @@ func TestCellS3RegistryUnderConcurrentUse(t *testing.T) {
 // cross-tenant read.
 func FuzzCellS3ScopeKeyNeverEscapes(f *testing.F) {
 	for _, seed := range []string{
-		"deploy/current.json", "", "/", "..", "../x", "a/../../b", "a//b", "a/./b",
+		"deploy/current.json", gk("deploy/current.json"), "workers/" + testCellWorker, "workers/" + testCellWorker + "x/k",
+		"workers/" + testCellWorker + "/../other/k", "workers/other/k",
+		"", "/", "..", "../x", "a/../../b", "a//b", "a/./b",
 		"..bar", "a\x00b", "%2e%2e/x", "....//x", "./../.", "\\..\\x", "a/..%2f..%2fb",
 		"日本/../x", "a/⁄../b", "//////", "a/../", ".../..",
 	} {
 		f.Add(seed)
 	}
 	f.Fuzz(func(t *testing.T, raw string) {
-		const org = "org_1"
+		org := tf("org_1")
 		prefix := cellS3Prefix(org)
 		got, err := cellS3ScopeKey(org, raw)
 		if err != nil {
@@ -628,12 +646,12 @@ func TestCellS3PrefixRefusesAnOrgIdThatCouldEscape(t *testing.T) {
 	for _, bad := range []string{
 		"", "..", "a/../b", "a/b", "/leading", "trailing/", "a\x00b", ".", "..a/../..",
 	} {
-		if _, err := cellS3ScopeKey(bad, "k"); err == nil {
+		if _, err := cellS3ScopeKey(tf(bad), gk("k")); err == nil {
 			t.Fatalf("org id %q was accepted — the prefix it builds is not a fence", bad)
 		}
 	}
 	for _, ok := range []string{"org_1", "org_01KZP370WDB8DGYNAQM1B875VR", "o", "A-b_9"} {
-		if _, err := cellS3ScopeKey(ok, "k"); err != nil {
+		if _, err := cellS3ScopeKey(tf(ok), gk("k")); err != nil {
 			t.Fatalf("legitimate org id %q was refused: %v", ok, err)
 		}
 	}
@@ -664,7 +682,7 @@ func TestACredentialSurvivesAnAgentRestart(t *testing.T) {
 		cellS3SecretMu.Unlock()
 	})
 
-	before, err := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	before, err := mintCellS3Identity("sbx_A", "org_1", testCellWorker, "10.42.0.5")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -682,7 +700,7 @@ func TestACredentialSurvivesAnAgentRestart(t *testing.T) {
 		t.Fatal("the restart did not actually clear the registry")
 	}
 
-	after, err := mintCellS3Identity("sbx_A", "org_1", "10.42.0.5")
+	after, err := mintCellS3Identity("sbx_A", "org_1", testCellWorker, "10.42.0.5")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -776,7 +794,7 @@ func TestDerivationDoesNotWeakenRevocation(t *testing.T) {
 // Now it says "cell s3: secret dir: permission denied", at the line that asked.
 func mustMintCellS3(t *testing.T, sandboxID, orgID, guestIP string) *cellS3Identity {
 	t.Helper()
-	id, err := mintCellS3Identity(sandboxID, orgID, guestIP)
+	id, err := mintCellS3Identity(sandboxID, orgID, testCellWorker, guestIP)
 	if err != nil {
 		t.Fatalf("mint %s: %v", sandboxID, err)
 	}

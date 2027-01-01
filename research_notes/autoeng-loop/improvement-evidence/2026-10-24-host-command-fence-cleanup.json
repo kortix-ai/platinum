@@ -1,0 +1,35 @@
+{
+  "at": "2026-10-24T22:07:06.432812+00:00",
+  "ownedRootRemoved": "/var/folders/0p/9pldd_9x1gnd6b7vxmzm1khh0000gn/T/host-fence-20261024-2hfzogd1",
+  "rootAbsent": true,
+  "logicalFootprintBeforeRemoval": {
+    "regularFiles": 21092,
+    "logicalFileBytes": 242490752,
+    "symlinks": 10
+  },
+  "physicalFreedBytesClaimed": null,
+  "archiveVerifiedBeforeRemoval": {
+    "path": "research_notes/autoeng-loop/improvement-evidence/2026-10-24-host-command-fence-evidence.tar.xz",
+    "sha256": "5b775d44f81bfcc8099ba4fe439fe6561a5f6623eba1ddce928fc184080cd495",
+    "bytes": 10766540,
+    "regularMembers": 760,
+    "memberBytes": 65139682,
+    "allMembersHashVerified": true
+  },
+  "runtime": "exactownedPostgreSQL+internalnetworkremoved; correctedlabelqueriesfoundzeroownedcontainers/networks",
+  "nativeFixturesAfterFinalOwningRun": {
+    "commands": 0,
+    "hosts": 0,
+    "sandboxes": 0,
+    "templates": 0,
+    "orgs": 0,
+    "watermarks": 0,
+    "deletions": 0
+  },
+  "privateProfilesAndProtectedWorktreesTouched": false,
+  "pathGuard": "Firstliteral-vs-canonicalcomparisonrejected/varvs/private/varbeforemutation; correctedbothsidestoexactresolvedownedpath, no scopewidening",
+  "parserCause": "UNKNOWN; failure retained",
+  "timingResult": "TIMING_UNQUALIFIED; no candidate/index/query/schema/migration; no retry",
+  "guestFleetOrFullMatrixCertification": false,
+  "humanQaResourcesCreated": 0
+}

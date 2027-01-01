@@ -1,1 +1,0 @@
-10	PASS	creation stopped after 1998 files against a 2000-inode quota with 'touch: cannot touch '/mnt/shared/inodes/f1998': Disk quota exceeded '; the canary sha256 47aef78024b28fc2701f5d4ddfc567163023677e20ed3916ce50e0d139793a29 still read back, 1998 files were listable, and deleting one file let a new create succeed (rc 0)

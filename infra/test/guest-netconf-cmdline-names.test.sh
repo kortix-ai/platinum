@@ -34,4 +34,10 @@ for f in ../hosts/invm-agent/cmd/invm-agent/netconf.go scripts/build-guest-rootf
   fi
 done
 [ "$fail" = 0 ] && echo "  PASS no side still knows the dnah_* parameter names"
+# Guest IPv6 has one writer (guestip6.go) and one parser (the in-VM agent; pt-init
+# never reads it). Same contract, its own pair of names.
+names6() { grep -oE 'pt_(ip6|gw6)=' "$1" | sort -u | tr -d '=' | tr '\n' ' ' | sed 's/ $//'; }
+W6=$(names6 ../hosts/host-agent/cmd/host-agent/guestip6.go)
+P6=$(names6 ../hosts/invm-agent/cmd/invm-agent/netconf.go)
+if [ "$W6" = "pt_gw6 pt_ip6" ] && [ "$P6" = "$W6" ]; then echo "  PASS guest IPv6 writer and parser both name: $W6"; else echo "  FAIL guest IPv6 writer [$W6] parser [$P6], want [pt_gw6 pt_ip6]"; fail=1; fi
 exit $fail

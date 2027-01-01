@@ -4,12 +4,11 @@
 // MAX_REQUEST_BODY_BYTES is the hard cap on Bun.serve (server.ts). Without it
 // Bun applies its built-in 128 MiB default; we set it explicitly so the cap is
 // documented and operator-tunable. When a request body EXCEEDS this, Bun aborts
-// it mid-stream — and for a route that streams the body straight upstream (the
-// share upload proxies c.req.raw.body to the host-agent), that abort surfaces to
-// the caller as a confusing 500, not a 413, because the upstream fetch breaks
-// while the proxy is still forwarding bytes. So any streamed-body route should
-// reject oversize UP FRONT on the Content-Length header and return a clean 413,
-// before a single byte is read — that is what SHARE_MAX_PUT_BYTES is for.
+// it mid-stream — and for a route that streams the body straight upstream, that
+// abort surfaces to the caller as a confusing 500, not a 413, because the
+// upstream fetch breaks while the proxy is still forwarding bytes. So any
+// streamed-body route should reject oversize UP FRONT on the Content-Length
+// header and return a clean 413, before a single byte is read.
 // Parse a byte-count env var: accept only a finite, positive integer; anything
 // else (unset, non-numeric, 0, negative, fractional) falls back to the default.
 // Guards against footguns like PT_MAX_REQUEST_BODY_BYTES=-1, which is truthy and
@@ -21,25 +20,28 @@ function byteEnv(name: string, def: number): number {
 
 export const MAX_REQUEST_BODY_BYTES = byteEnv('PT_MAX_REQUEST_BODY_BYTES', 128 * 1024 * 1024);
 
+// Bun.serve's own cap (server.ts): the largest body a route exempt from
+// MAX_REQUEST_BODY_BYTES takes, a shared volume's file PUT, which streams to
+// the volume and is bounded by the volume's size. Every other route is held to
+// MAX_REQUEST_BODY_BYTES at ingress (requestBodyCap.ts).
+export const STREAMED_BODY_MAX_BYTES = Math.max(MAX_REQUEST_BODY_BYTES, byteEnv('PT_MAX_STREAMED_BODY_BYTES', 1024 ** 4));
+
 // Bun.serve idleTimeout (server.ts). A connection that reads or writes nothing
 // for this long is closed, so every route-level receive idle limit must sit
 // below it or it can never answer (see fileUploadSpool.ts).
 export const SERVER_IDLE_TIMEOUT_S = 60;
 
-// Per-request cap for POST /v1/sandboxes/:id/share/put. Defaults to the global
-// transport cap and is clamped to it: promising more than Bun will actually
-// read would just move the failure back to a mid-stream 500, defeating the
-// clean 413. To allow genuinely larger share uploads, raise BOTH this and
-// PT_MAX_REQUEST_BODY_BYTES.
-//
-// NOTE: this caps a single HTTP upload only. It is NOT a defense against a
-// tenant filling the host disk — a process inside the guest writes to the
-// virtio-fs share directly (no quota), bypassing the control plane entirely.
-// That requires a filesystem quota on the share, tracked separately.
-export const SHARE_MAX_PUT_BYTES = Math.min(
-  byteEnv('PT_SHARE_MAX_PUT_BYTES', MAX_REQUEST_BODY_BYTES),
-  MAX_REQUEST_BODY_BYTES,
-);
+// The Keep-Alive hint on every Bun response (automationPolicy.ts): how long a
+// client may keep an idle HTTP/1.1 connection to this server. Node's fetch
+// keeps one only 4 s without a hint, so a client calling every 5 s or more
+// reconnected each time. Below SERVER_IDLE_TIMEOUT_S, so Bun never closes a
+// connection a client still trusts. Caddy drops it (hop-by-hop) and sends its
+// own on the public API names (infra/caddy/install-api-keepalive.sh).
+// A per-request server.timeout() (responseStream.ts setServerRequestTimeout)
+// outlives its request and becomes the connection's idle timeout: a healthy
+// response must never leave it below this hint (today 85, 150 or 255 s; 1 s
+// only after a failed stream, whose connection the client drops anyway).
+export const KEEP_ALIVE_HINT_S = SERVER_IDLE_TIMEOUT_S - 10;
 
 // Per-request cap for a single ranged file read (GET /v1/sandboxes/:id/files with
 // offset/limit). A ranged read exists to fetch a small window cheaply, so the cap

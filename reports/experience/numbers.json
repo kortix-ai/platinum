@@ -1,0 +1,26 @@
+{
+  "label": "Kortix benchmark",
+  "date": "2026-10-24",
+  "where": "api.platinum.dev · eu-west",
+  "box": "box 4 vCPU · 8 GB",
+  "source": "reports/experience/kortix-2026-10-24T11-09-05.md",
+  "note": "One run of verify/experience/bench.ts (ptxp 0.1.0, the Rust binary) against production, from Belgrade (region RTT 58 ms). Node share off: boxes see each other’s home after a sync.",
+  "stats": [
+    { "v": "57", "unit": "ms", "k": "Keystroke echo, p50", "d": "p90 59 ms, p99 74 ms over 200 keys; the region’s RTT is 58 ms" },
+    { "v": "9.0", "unit": "s", "k": "Onboarding to a working box", "d": "home volume, box key, home move, boot, setup; repos not included" },
+    { "v": "0.6", "unit": "s", "k": "New window → prompt", "d": "on a running box, cached; 0.7 s for the first" },
+    { "v": "6.2", "unit": "s", "k": "Scale to 3, in parallel", "d": "three boxes from main, every one running" }
+  ],
+  "phases": [
+    { "k": "Onboarding total", "v": "9.0 s", "d": "boot 3.4 · setup 2.3 · home 2.2; no repos" },
+    { "k": "Move suna", "v": "83.8 s", "d": "2,056 branches, 2,836 local-only commits; same HEAD and git status" },
+    { "k": "Move platinum", "v": "14.7 s" },
+    { "k": "Keystroke echo", "v": "57 ms", "d": "p50 · p90 59 ms · p99 74 ms · n = 200" },
+    { "k": "New window → prompt", "v": "0.6 s", "d": "cached · 0.7 s the first" },
+    { "k": "Fork one box", "v": "9.1 s", "d": "commit 4.5 s + boot 3.7 s" },
+    { "k": "Scale 3", "v": "6.2 s", "d": "per box 3.9–5.3 s" },
+    { "k": "Resize 4c/8g → 8c/16g", "v": "8.4 s", "d": "stop, resize, start" },
+    { "k": "Start a stopped box", "v": "3.9 s", "d": "cold boot of its root volume" },
+    { "k": "Home write → visible on another box", "v": "0.5 s", "d": "private mounts; 0.4–5.2 s over three runs" }
+  ]
+}

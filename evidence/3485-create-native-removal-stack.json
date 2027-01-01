@@ -1,0 +1,66 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "create-native-removal-stack",
+  "pr": 3485,
+  "commit": "08f7b4dbb42988d2fcf127bb7b67a7ed527899aa",
+  "claim": "Complementary CREATE native reflink, verified PID1 scope admission and atomic meter binding reduce whole host-excluding-materialize time; full-population gate decides shipping.",
+  "metrics": [
+    {
+      "name": "create_phase_host_excl_materialize_ms",
+      "unit": "ms",
+      "before": 427,
+      "after": 421,
+      "n_before": 6,
+      "n_after": 6,
+      "where": "bench",
+      "source": "climb g-reduce-whole-create-host x1 KEPT; six interleaved pairs, failures0; measured08f7b4db against71738faf. Gate judges full population."
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/netmeter_native_test.go::TestMeterNativeACKAndFallback",
+      "kind": "unit",
+      "command": ". /workspace/bin/env.sh && cd hosts/host-agent && go test ./cmd/host-agent -run ^TestMeterNativeACKAndFallback$ -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Disable only native dispatch while preserving tests: FAIL successful native used CLI. Restore exact shipping code: PASS."
+    },
+    {
+      "id": "hosts/host-agent full guard",
+      "kind": "unit",
+      "command": ". /workspace/bin/env.sh && cd hosts/host-agent && go vet ./... && go test ./...",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_lifecycle.py::lifecycle.resume_keeps_a_live_process_and_its_memory",
+      "kind": "giga",
+      "command": "bench giga-status lifecycle.resume_keeps_a_live_process_and_its_memory edf378361549",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "08f7b4dbb42988d2fcf127bb7b67a7ed527899aa",
+      "result": "pass",
+      "detail": "x1 KEPT paired2.0% beyond1% noise. Three additional runs each for resume, remote restore and cold-load; every failure metric0. Gate decides host totals, no phase claim.",
+      "source": "CREATE diff054227/053749. Shipping holds055051/060109,061235/062250,065006/070224 on20261116."
+    },
+    {
+      "kind": "giga",
+      "commit": "edf378361549658f039382af1a52eb88f58b1c8d",
+      "result": "pass",
+      "detail": "PASS lifecycle.resume_keeps_a_live_process_and_its_memory26.1s stop_start_resume311ms. Development main proves the oracle, not candidate effect. CREATE oracle requested separately; not claimed passed.",
+      "source": "giga run20261116T024949-37a4db"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Production latency",
+      "why": "No production access; no guest boot speedup claimed. Native scope applies only to CREATE, while metering is shared."
+    }
+  ],
+  "rollback": "Revert shipping commits14e12cb1,242653b9,4f1a6c8d in reverse order. No format/config migration; original cp, scoped CLI and nft CLI fallbacks remain."
+}

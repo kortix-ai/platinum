@@ -9,6 +9,8 @@ import base64
 import inspect
 import json
 import os
+import re
+import time
 
 import httpx
 import pytest
@@ -28,7 +30,6 @@ from platinum import (
     PlatinumConnectionError,
     PlatinumError,
     PlatinumTimeoutError,
-    JuicefsManualRecoveryRequiredError,
     Process,
     ProcessEvent,
     ProcessLogs,
@@ -55,7 +56,7 @@ def run(coro):
 
 
 @pytest.mark.parametrize("resource_id", [
-    ".", "..", "../volumes/vol_victim", "%2e%2e", "%252e%252e",
+    ".", "..", "../templates/tpl_victim", "%2e%2e", "%252e%252e",
     "a/b", "a\\b", "a?b", "a#b", "a\n", "a\0", "", "a" * 129,
 ])
 def test_sync_resource_ids_reject_before_http(resource_id):
@@ -108,8 +109,33 @@ def test_resource_ids_preserve_valid_routes_and_low_level_escape_hatch():
 
     with make_client(handler) as dn:
         dn.sandboxes.delete("sbx_valid-1")
-        dn.request("GET", "/v1/volumes/by-name", query={"name": "x"})
-    assert paths == ["/v1/sandboxes/sbx_valid-1", "/v1/volumes/by-name"]
+        dn.request("GET", "/v1/templates/by-name", query={"name": "x"})
+    assert paths == ["/v1/sandboxes/sbx_valid-1", "/v1/templates/by-name"]
+
+
+def test_events_sends_limit_and_before_and_omits_them_when_unset():
+    seen = []
+    page = {"events": [], "next_cursor": None}
+
+    def handler(request):
+        seen.append((request.url.path, dict(request.url.params)))
+        return httpx.Response(200, json=page)
+
+    with make_client(handler) as dn:
+        sbx = Sandbox(dn, "sbx_1")
+        assert sbx.events(limit=2, before="evt_9") == page
+        sbx.events()
+
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as adn:
+            assert await AsyncSandbox(adn, "sbx_1").events(limit=3) == page
+
+    run(scenario())
+    assert seen == [
+        ("/v1/sandboxes/sbx_1/events", {"limit": "2", "before": "evt_9"}),
+        ("/v1/sandboxes/sbx_1/events", {}),
+        ("/v1/sandboxes/sbx_1/events", {"limit": "3"}),
+    ]
 
 
 def test_async_resource_id_rejects_before_http():
@@ -122,7 +148,7 @@ def test_async_resource_id_rejects_before_http():
     async def scenario():
         async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
             with pytest.raises(ValidationError):
-                await dn.volumes.git.delete_project("../volumes/vol_victim")
+                await dn.sandboxes.delete("../templates/tpl_victim")
             with pytest.raises(ValidationError) as error:
                 await AsyncSandbox(dn, "sbx_1").unexpose("..")  # type: ignore[arg-type]
             assert error.value.code == "invalid_port"
@@ -145,508 +171,12 @@ def test_api_url_trailing_slash():
     assert Platinum(token="t", api_url="http://a//").api_url == "http://a"
 
 
-def test_share_removed_from_surface():
-    """virtio-fs share is disabled — neither client exposes `.share`."""
-    assert not hasattr(Sandbox(Platinum(token="t", api_url="http://t"), "sbx_x"), "share")
-    assert not hasattr(AsyncSandbox(AsyncPlatinum(token="t", api_url="http://t"), "sbx_x"), "share")
-
-
-def test_volume_capacity_policy_is_read_not_assumed():
-    """A client constant drifts the moment an operator moves the limit."""
-    seen = []
-    def handler(req):
-        seen.append((req.method, req.url.path))
-        return httpx.Response(200, json={
-            "capacity": {"default_gib": 5, "max_gib": 64, "unit": "GiB",
-                         "default_bytes": 5368709120, "max_bytes": 68719476736},
-            "permitted": {"local": True, "shared": True, "juicefs": False},
-        })
-    dn = make_client(handler)
-    policy = dn.volumes.limits()
-    assert seen[0] == ("GET", "/v1/volumes/limits")
-    assert policy["capacity"]["max_gib"] == 64
-    # A GiB is 2**30 bytes, everywhere.
-    assert platinum.VOLUME_GIB_BYTES == 1073741824
-    assert platinum.volume_gib_to_bytes(5) == 5368709120
-    assert policy["capacity"]["default_bytes"] == platinum.volume_gib_to_bytes(5)
-
-
-def test_volume_size_gib_and_create_alias():
-    seen = []
-    def handler(req):
-        seen.append(json.loads(req.content) if req.content else None)
-        return httpx.Response(201, json={"id": "vol_1", "size_gb": 5, "capacity": {"gib": 5, "bytes": 5368709120}})
-    dn = make_client(handler)
-    dn.volumes.create("data", type="local", size_gib=5)
-    assert seen[0] == {"name": "data", "type": "local", "size_gb": 5}
-    # Both spellings, disagreeing, is a volume of the wrong size: refuse it
-    # rather than silently picking a winner.
-    with pytest.raises(PlatinumError):
-        dn.volumes.create("data", type="local", size_gb=4, size_gib=5)
-    assert platinum.volume_size_gib({"capacity": {"gib": 20}, "size_gb": 20}) == 20
-    # An older control plane sends only the frozen field; it means the same.
-    assert platinum.volume_size_gib({"size_gb": 20}) == 20
-
-
-def test_async_volume_limits_mirrors_the_sync_client():
-    """The two halves must not drift: same route, same shape."""
-    seen = []
-    def handler(req):
-        seen.append((req.method, req.url.path))
-        return httpx.Response(200, json={"capacity": {"default_gib": 5, "max_gib": 5, "unit": "GiB",
-                                                      "default_bytes": 5368709120, "max_bytes": 5368709120},
-                                         "permitted": {"local": True, "shared": False, "juicefs": False}})
-    async def go():
-        async with AsyncPlatinum(token="tok", api_url="http://t",
-                                 transport=httpx.MockTransport(handler)) as dn:
-            return await dn.volumes.limits()
-    policy = run(go())
-    assert seen[0] == ("GET", "/v1/volumes/limits")
-    assert policy["capacity"]["unit"] == "GiB"
-    assert inspect.signature(AsyncPlatinum(token="t", api_url="http://t").volumes.create).parameters.keys() \
-        == inspect.signature(Platinum(token="t", api_url="http://t").volumes.create).parameters.keys()
-
-
-def test_shared_volumes_named_create_attachment_and_file_routes():
-    seen = []
-    def handler(req):
-        body = json.loads(req.content) if req.content else None
-        seen.append((req.method, req.url.path, dict(req.url.params), body))
-        if req.url.path.endswith("/download"):
-            return httpx.Response(200, content=b"dataset")
-        return httpx.Response(200, json={"id": "vol_1", "name": "project", "type": "shared", "size_gb": 20, "state": "available"})
-    dn = make_client(handler)
-    dn.volumes.create("project", type="shared", size_gb=20)
-    dn.volumes.resize("vol_1", 25)
-    dn.sandboxes.create(template="pt-base", volumes=[{
-        "volume_id": "vol_1", "mount_path": "/mnt/project", "subpath": "alice", "mode": "ro",
-    }])
-    dn.volumes.attach("vol_1", "sbx_1", "/mnt/project", subpath="alice", mode="ro")
-    dn.volumes.mkdir("vol_1", "datasets")
-    assert dn.volumes.download("vol_1", "datasets/a") == b"dataset"
-    assert seen[0][3] == {"name": "project", "type": "shared", "size_gb": 20}
-    assert seen[1][3] == {"size_gb": 25}
-    assert seen[2][3]["volumes"] == [{"volume_id": "vol_1", "mount_path": "/mnt/project", "subpath": "alice", "mode": "ro"}]
-    assert seen[3][3] == {"sandbox_id": "sbx_1", "mount_path": "/mnt/project", "subpath": "alice", "mode": "ro"}
-    assert seen[5][2]["path"] == "datasets/a"
-
-
-def test_async_shared_volumes_attachment_mapping():
-    seen = []
-    def handler(req):
-        seen.append(json.loads(req.content) if req.content else None)
-        return httpx.Response(200, json={"id": "sbx_1", "state": "running"})
-    async def scenario():
-        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
-            await dn.sandboxes.create(template="pt-base", volumes=[{"volume_id": "vol_1", "mount_path": "/mnt/project", "subpath": "alice", "mode": "ro"}])
-    run(scenario())
-    assert seen[0]["volumes"] == [{"volume_id": "vol_1", "mount_path": "/mnt/project", "subpath": "alice", "mode": "ro"}]
-
-
-def test_shared_volume_upload_lengths_are_admitted_without_buffering_iterators():
-    seen = []
-    def handler(req):
-        seen.append((dict(req.headers), req.content))
-        return httpx.Response(200, json={"path": "dataset.bin", "size_bytes": 3})
-
-    def chunks():
-        yield b"ab"
-        yield b"c"
-
-    dn = make_client(handler)
-    dn.volumes.upload("vol_1", "dataset.bin", b"abc")
-    assert seen[0][0]["content-length"] == "3"
-    assert seen[0][1] == b"abc"
-    dn.volumes.upload("vol_1", "stream.bin", chunks(), content_length=3)
-    assert seen[1][0]["content-length"] == "3"
-    assert seen[1][1] == b"abc"
-    with pytest.raises(ValueError, match="content_length"):
-        dn.volumes.upload("vol_1", "missing.bin", chunks())
-
-
-def test_async_shared_volume_upload_lengths_are_admitted_without_buffering_iterators():
-    seen = []
-    async def chunks():
-        yield b"ab"
-        yield b"c"
-
-    def handler(req):
-        seen.append((dict(req.headers), req.content))
-        return httpx.Response(200, json={"path": "dataset.bin", "size_bytes": 3})
-
-    async def scenario():
-        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
-            await dn.volumes.upload("vol_1", "stream.bin", chunks(), content_length=3)
-            with pytest.raises(ValueError, match="content_length"):
-                await dn.volumes.upload("vol_1", "missing.bin", chunks())
-
-    run(scenario())
-    assert seen[0][0]["content-length"] == "3"
-    assert seen[0][1] == b"abc"
-
-
-def test_shared_volume_snapshot_routes_sync_and_async():
-    seen = []
-    def handler(req):
-        seen.append((req.method, req.url.path))
-        return httpx.Response(200, json={"id": "vsnap_1", "volume_id": "vol_1", "state": "ready"})
-    dn = make_client(handler)
-    dn.volumes.create_snapshot("vol_1")
-    dn.volumes.list_snapshots("vol_1")
-    dn.volumes.restore_snapshot("vol_1", "vsnap_1")
-    dn.volumes.delete_snapshot("vol_1", "vsnap_1")
-    assert seen == [
-        ("POST", "/v1/volumes/vol_1/snapshots"),
-        ("GET", "/v1/volumes/vol_1/snapshots"),
-        ("POST", "/v1/volumes/vol_1/snapshots/vsnap_1/restore"),
-        ("DELETE", "/v1/volumes/vol_1/snapshots/vsnap_1"),
-    ]
-
-
-def test_juicefs_sync_surface_sends_stable_recovery_keys_and_polls_operations():
-    seen = []
-    polls = 0
-
-    def handler(req):
-        nonlocal polls
-        body = json.loads(req.content) if req.content else None
-        seen.append((req.method, req.url.path, body, req.headers.get("idempotency-key")))
-        if req.url.path == "/v1/volume-operations/jop_1":
-            polls += 1
-            return httpx.Response(200, json={
-                "id": "jop_1", "operation_id": "jop_1", "kind": "usage",
-                "state": "succeeded" if polls > 1 else "running", "poll_after_ms": 0,
-            })
-        return httpx.Response(202, json={"id": "jop_1", "operation_id": "jop_1", "kind": "usage", "state": "dispatched"})
-
-    dn = make_client(handler)
-    dn.volumes.create("project", type="shared", driver="juicefs", size_gb=20, inode_quota=1000,
-                      idempotency_key="create-recovery")
-    dn.volumes.reconcile_usage("vol_1", idempotency_key="usage-recovery")
-    dn.volumes.reconcile_usage("vol_1", idempotency_key="usage-recovery")
-    dn.volumes.restore_snapshot("vol_1", "vsnap_1", name="fork", idempotency_key="restore-recovery")
-    operation = dn.volumes.wait_operation("jop_1", timeout=1)
-
-    assert seen[0][2] == {"name": "project", "type": "shared", "driver": "juicefs", "size_gb": 20, "inode_quota": 1000}
-    assert [call[3] for call in seen[:4]] == ["create-recovery", "usage-recovery", "usage-recovery", "restore-recovery"]
-    assert operation["state"] == "succeeded"
-    assert seen[-1][1] == "/v1/volume-operations/jop_1"
-    assert seen[-1][3] is None
-
-
-def test_juicefs_async_surface_sends_one_key_and_polls_operations():
-    seen = []
-    polls = 0
-
-    def handler(req):
-        nonlocal polls
-        seen.append((req.method, req.url.path, req.headers.get("idempotency-key")))
-        if req.url.path == "/v1/volume-operations/jop_2":
-            polls += 1
-            return httpx.Response(200, json={
-                "id": "jop_2", "operation_id": "jop_2", "kind": "checkpoint",
-                "state": "succeeded" if polls > 1 else "running", "poll_after_ms": 0,
-            })
-        return httpx.Response(202, json={"id": "jop_2", "operation_id": "jop_2", "kind": "checkpoint", "state": "dispatched"})
-
-    async def scenario():
-        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
-            await dn.volumes.create("project", type="shared", driver="juicefs", size_gb=20, inode_quota=1000,
-                                    idempotency_key="create-recovery")
-            await dn.volumes.create_snapshot("vol_1", idempotency_key="checkpoint-recovery")
-            await dn.volumes.create_snapshot("vol_1", idempotency_key="checkpoint-recovery")
-            return await dn.volumes.wait_operation("jop_2", timeout=1)
-
-    operation = run(scenario())
-    assert operation["state"] == "succeeded"
-    assert seen[0][2] == "create-recovery"
-    assert [call[2] for call in seen[1:3]] == ["checkpoint-recovery", "checkpoint-recovery"]
-    assert seen[-1][1] == "/v1/volume-operations/jop_2"
-    assert seen[-1][2] is None
-
-
-import re as _re
-
-_UUID = _re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$")
-
-
-def _keyless_mutations(vols):
-    """Every volume lifecycle mutation, called without an idempotency key."""
-    return [
-        lambda: vols.create("j", type="shared", driver="juicefs", size_gib=4, inode_quota=1000),
-        lambda: vols.attach("vol_j", "sbx_1", "/mnt/j"),
-        lambda: vols.detach("vol_j", "sbx_1", "/mnt/j"),
-        lambda: vols.resize("vol_j", 8),
-        lambda: vols.create_snapshot("vol_j"),
-        lambda: vols.restore_snapshot("vol_j", "vsnap_1"),
-        lambda: vols.delete_snapshot("vol_j", "vsnap_1"),
-        lambda: vols.reconcile_usage("vol_j"),
-        lambda: vols.delete("vol_j"),
-    ]
-
-
-def test_keyless_mutations_send_a_minted_uuid_per_call_sync():
-    keys = []
-    def handler(req):
-        keys.append(req.headers.get("idempotency-key"))
-        return httpx.Response(202, json={"id": "vol_j", "operation_id": "op_1"})
-    dn = make_client(handler)
-    for call in _keyless_mutations(dn.volumes):
-        call()
-    # No hidden retry: one request per call, each with its own key.
-    assert len(keys) == 9
-    assert all(k and _UUID.match(k) for k in keys)
-    assert len(set(keys)) == 9
-
-
-def test_keyless_mutations_send_a_minted_uuid_per_call_async():
-    keys = []
-    def handler(req):
-        keys.append(req.headers.get("idempotency-key"))
-        return httpx.Response(202, json={"id": "vol_j", "operation_id": "op_1"})
-    async def scenario():
-        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
-            for call in _keyless_mutations(dn.volumes):
-                await call()
-    run(scenario())
-    assert len(keys) == 9
-    assert all(k and _UUID.match(k) for k in keys)
-    assert len(set(keys)) == 9
-
-
-def test_caller_key_is_sent_verbatim_sync_and_async():
-    keys = []
-    def handler(req):
-        keys.append(req.headers.get("idempotency-key"))
-        return httpx.Response(202, json={"id": "vol_j", "operation_id": "op_1"})
-    make_client(handler).volumes.create("j", type="shared", driver="juicefs", size_gib=4, inode_quota=1000,
-                                        idempotency_key="order-42:create-volume")
-    async def scenario():
-        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
-            await dn.volumes.create("j", type="shared", driver="juicefs", size_gib=4, inode_quota=1000,
-                                    idempotency_key="order-42:create-volume")
-    run(scenario())
-    assert keys == ["order-42:create-volume", "order-42:create-volume"]
-
-
-def test_failed_create_carries_the_minted_key_for_recovery_sync():
-    keys = []
-    def handler(req):
-        keys.append(req.headers.get("idempotency-key"))
-        if len(keys) == 1:
-            return httpx.Response(503, json={"error": "upstream reset", "code": "unavailable"})
-        return httpx.Response(202, json={"id": "vol_j", "operation_id": "op_1"})
-    dn = make_client(handler)
-    with pytest.raises(platinum.ServerError) as info:
-        dn.volumes.create("j", type="shared", driver="juicefs", size_gib=4, inode_quota=1000)
-    assert _UUID.match(info.value.idempotency_key)
-    assert len(keys) == 1  # the SDK did not retry on its own
-    dn.volumes.create("j", type="shared", driver="juicefs", size_gib=4, inode_quota=1000,
-                      idempotency_key=info.value.idempotency_key)
-    assert keys[1] == keys[0] == info.value.idempotency_key
-
-
-def test_failed_create_carries_the_minted_key_for_recovery_async():
-    keys = []
-    def handler(req):
-        keys.append(req.headers.get("idempotency-key"))
-        if len(keys) == 1:
-            raise httpx.ConnectError("socket hang up", request=req)
-        return httpx.Response(202, json={"id": "vol_j", "operation_id": "op_1"})
-    async def scenario():
-        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
-            try:
-                await dn.volumes.create("j", type="shared", driver="juicefs", size_gib=4, inode_quota=1000)
-            except platinum.PlatinumConnectionError as e:
-                await dn.volumes.create("j", type="shared", driver="juicefs", size_gib=4, inode_quota=1000,
-                                        idempotency_key=e.idempotency_key)
-                return e
-    err = run(scenario())
-    assert _UUID.match(err.idempotency_key)
-    assert keys == [err.idempotency_key, err.idempotency_key]
-
-
-def test_error_without_a_key_leaves_idempotency_key_unset():
-    dn = make_client(lambda req: httpx.Response(404, json={"error": "nope", "code": "not_found"}))
-    with pytest.raises(NotFoundError) as info:
-        dn.volumes.get("vol_x")
-    assert info.value.idempotency_key is None
-
-
-_RECEIPT = {
-    "barrier_id": "vbar_1", "volume_id": "vol_1", "generation": 1, "state": "settled",
-    "covers": {}, "attachments_at_barrier": [], "reason": None,
-    "created_at": "2026-09-19T00:00:00.000Z", "settled_at": "2026-09-19T00:00:00.000Z",
-}
-
-
-def test_barrier_without_a_key_mints_and_returns_it_sync():
-    keys = []
-    def handler(req):
-        keys.append(req.headers.get("idempotency-key"))
-        return httpx.Response(201, json=_RECEIPT)
-    dn = make_client(handler)
-    got = dn.volumes.barrier("vol_1")
-    assert got["barrier_id"] == "vbar_1"
-    assert _UUID.match(got["idempotency_key"]) and got["idempotency_key"] == keys[0]
-    # Resending the returned key is how a caller recovers the same receipt.
-    dn.volumes.barrier("vol_1", idempotency_key=got["idempotency_key"])
-    assert keys[1] == keys[0]
-    assert dn.volumes.barrier("vol_1", idempotency_key="keep-this-key-01")["idempotency_key"] == "keep-this-key-01"
-    assert keys[2] == "keep-this-key-01"
-    with pytest.raises(ValueError):
-        dn.volumes.barrier("vol_1", idempotency_key="  ")
-    assert len(keys) == 3
-
-
-def test_barrier_without_a_key_mints_and_returns_it_async():
-    keys = []
-    def handler(req):
-        keys.append(req.headers.get("idempotency-key"))
-        if len(keys) == 1:
-            raise httpx.ReadTimeout("lost", request=req)
-        return httpx.Response(201, json=_RECEIPT)
-    async def scenario():
-        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
-            try:
-                await dn.volumes.barrier("vol_1")
-            except platinum.PlatinumTimeoutError as e:
-                return e, await dn.volumes.barrier("vol_1", idempotency_key=e.idempotency_key)
-    err, got = run(scenario())
-    assert _UUID.match(err.idempotency_key)
-    assert keys == [err.idempotency_key, err.idempotency_key]
-    assert got["idempotency_key"] == err.idempotency_key
-
-
-_VOL = {"id": "vol_j", "name": "data", "type": "shared", "driver": "juicefs", "size_gb": 4,
-        "inode_quota": 1000, "state": "available"}
-
-
-def _get_or_create_handler(mode, seen):
-    lookups = 0
-    def handler(req):
-        nonlocal lookups
-        seen.append(f"{req.method} {req.url.path}")
-        if req.url.path == "/v1/volumes/by-name":
-            lookups += 1
-            if mode == "exists" or (mode == "race" and lookups > 1):
-                return httpx.Response(200, json=_VOL)
-            return httpx.Response(404, json={"error": "volume not found"})
-        if req.method == "POST":
-            if mode == "race":
-                return httpx.Response(409, json={"error": "a volume with this name already exists", "code": "duplicate_name"})
-            return httpx.Response(202, json={**_VOL, "state": "pending", "operation_id": "op_c"})
-        if req.url.path == "/v1/volume-operations/op_c":
-            state = "failed" if mode == "fail" else "succeeded"
-            return httpx.Response(200, json={"id": "op_c", "operation_id": "op_c", "kind": "create",
-                                             "state": state, "volume_id": "vol_j", "error": "format failed",
-                                             "poll_after_ms": None})
-        return httpx.Response(200, json=_VOL)
-    return handler
-
-
-_SPEC = dict(type="shared", driver="juicefs", size_gib=4, inode_quota=1000)
-
-
-@pytest.mark.parametrize("mode,expected", [
-    ("exists", ["GET /v1/volumes/by-name"]),
-    ("absent", ["GET /v1/volumes/by-name", "POST /v1/volumes", "GET /v1/volume-operations/op_c", "GET /v1/volumes/vol_j"]),
-    ("race", ["GET /v1/volumes/by-name", "POST /v1/volumes", "GET /v1/volumes/by-name"]),
-])
-def test_get_or_create_sync_and_async(mode, expected):
-    seen = []
-    got = make_client(_get_or_create_handler(mode, seen)).volumes.get_or_create("data", **_SPEC)
-    assert got["id"] == "vol_j" and seen == expected
-
-    seen_async = []
-    async def scenario():
-        async with AsyncPlatinum(token="tok", api_url="http://t",
-                                 transport=httpx.MockTransport(_get_or_create_handler(mode, seen_async))) as dn:
-            return await dn.volumes.get_or_create("data", **_SPEC)
-    assert run(scenario())["id"] == "vol_j" and seen_async == expected
-
-
-def test_get_or_create_raises_on_a_failed_create_operation():
-    with pytest.raises(PlatinumError) as info:
-        make_client(_get_or_create_handler("fail", [])).volumes.get_or_create("data", **_SPEC)
-    assert info.value.code == "volume_create_failed"
-    async def scenario():
-        async with AsyncPlatinum(token="tok", api_url="http://t",
-                                 transport=httpx.MockTransport(_get_or_create_handler("fail", []))) as dn:
-            await dn.volumes.get_or_create("data", **_SPEC)
-    with pytest.raises(PlatinumError, match="format failed"):
-        run(scenario())
-
-
-def test_juicefs_wait_surfaces_manual_recovery_without_claiming_terminal_completion():
-    def handler(req):
-        assert req.url.path == "/v1/volume-operations/jop_manual"
-        return httpx.Response(200, json={
-            "id": "jop_manual", "operation_id": "jop_manual", "kind": "attach",
-            "state": "uncertain", "manual_required": True,
-            "manual_resolution": "attachment_transport", "poll_after_ms": None,
-        })
-
-    with pytest.raises(JuicefsManualRecoveryRequiredError) as raised:
-        make_client(handler).volumes.wait_operation("jop_manual", timeout=1)
-    assert raised.value.operation["manual_required"] is True
-    assert raised.value.code == "juicefs_manual_recovery_required"
-
-
-def test_juicefs_git_sync_and_async_surface_has_only_public_workspace_contract():
-    seen = []
-    def handler(req):
-        body = json.loads(req.content) if req.content else None
-        seen.append((req.method, req.url.path, body, req.headers.get("idempotency-key")))
-        if req.method == "GET":
-            if req.url.path == "/v1/git-projects":
-                return httpx.Response(200, json=[{"id": "proj_1", "logical_bytes": 7, "logical_inodes": 2}])
-            if req.url.path.endswith("/status"): return httpx.Response(200, json={"status": "clean"})
-            if req.url.path.endswith("/checkpoints"): return httpx.Response(200, json=[{"id": "jfgcp_1", "state": "ready"}])
-            if req.url.path.endswith("/merges"): return httpx.Response(200, json=[{"id": "jfgm_1", "state": "conflicted"}])
-            return httpx.Response(200, json={"id": "jfgw_1", "state": "ready"})
-        if req.url.path.endswith("/git/workspaces"):
-            return httpx.Response(202, json={"workspace_id": "jfgw_1", "operation": {"id": "op_create", "kind": "git_workspace_create", "state": "dispatched"}})
-        if req.url.path.endswith("/usage/reconcile"):
-            return httpx.Response(202, json={"project_id": "proj_1", "operation": {"id": "op_usage", "kind": "git_project_usage", "state": "dispatched"}})
-        if req.url.path.endswith("/checkpoints"):
-            return httpx.Response(202, json={"checkpoint_id": "jfgcp_1", "operation": {"id": "op_checkpoint", "kind": "git_checkpoint", "state": "dispatched"}})
-        if req.url.path.endswith("/restore"):
-            return httpx.Response(202, json={"checkpoint_id": "jfgcp_1", "operation": {"id": "op_restore", "kind": "git_restore", "state": "dispatched"}})
-        if req.method == "DELETE":
-            return httpx.Response(202, json={"operation": {"id": "op_delete", "kind": "git_workspace_delete", "state": "dispatched"}})
-        return httpx.Response(202, json={"merge_id": "jfgm_1", "operation": {"id": "op_merge", "kind": "git_merge", "state": "dispatched"}})
-
-    dn = make_client(handler)
-    assert dn.volumes.git.list_projects()[0]["logical_bytes"] == 7
-    usage = dn.volumes.git.reconcile_project_usage("proj_1", idempotency_key="git-usage")
-    assert usage["project_id"] == "proj_1"
-    assert usage["operation"]["kind"] == "git_project_usage"
-    assert dn.volumes.git.create_workspace("vol_j", "proj_1", "sbx_1", branch="feature", mount_path="/mnt/git", idempotency_key="git-create")["workspace_id"] == "jfgw_1"
-    dn.volumes.git.get_workspace("jfgw_1"); assert dn.volumes.git.status("jfgw_1") == {"status": "clean"}; dn.volumes.git.diff("jfgw_1"); dn.volumes.git.log("jfgw_1"); dn.volumes.git.branches("jfgw_1")
-    unavailable = make_client(lambda req: httpx.Response(503, json={"error": "Git workspace read did not complete within the bounded host wait", "code": "git_read_unavailable"}))
-    with pytest.raises(ServerError) as unavailable_error:
-        unavailable.volumes.git.status("jfgw_1")
-    assert unavailable_error.value.code == "git_read_unavailable"
-    dn.volumes.git.list_checkpoints("jfgw_1"); dn.volumes.git.checkpoint("jfgw_1", message="checkpoint", idempotency_key="git-checkpoint")
-    dn.volumes.git.restore("jfgw_1", "jfgcp_1", idempotency_key="git-restore"); dn.volumes.git.delete_workspace("jfgw_1", retention_days=0, idempotency_key="git-delete")
-    dn.volumes.git.project_workspaces("proj_1"); dn.volumes.git.project_merges("proj_1"); dn.volumes.git.merge("proj_1", "feature", "main", idempotency_key="git-merge")
-
-    async def scenario():
-        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as async_dn:
-            assert (await async_dn.volumes.git.list_projects())[0]["id"] == "proj_1"
-            await async_dn.volumes.git.reconcile_project_usage("proj_1", idempotency_key="async-git-usage")
-            await async_dn.volumes.git.create_workspace("vol_j", "proj_1", "sbx_1", idempotency_key="async-git-create")
-            await async_dn.volumes.git.status("jfgw_1")
-            await async_dn.volumes.git.checkpoint("jfgw_1", idempotency_key="async-git-checkpoint")
-            await async_dn.volumes.git.restore("jfgw_1", "jfgcp_1", idempotency_key="async-git-restore")
-            await async_dn.volumes.git.delete_workspace("jfgw_1", idempotency_key="async-git-delete")
-            await async_dn.volumes.git.merge("proj_1", "feature", "main", idempotency_key="async-git-merge")
-    run(scenario())
-    keys = [row[3] for row in seen if row[3]]
-    assert keys == ["git-usage", "git-create", "git-checkpoint", "git-restore", "git-delete", "git-merge", "async-git-usage", "async-git-create", "async-git-checkpoint", "async-git-restore", "async-git-delete", "async-git-merge"]
-    assert "remote" not in json.dumps(seen)
-    assert "gitdir" not in json.dumps(seen)
+def test_api_url_defaults_to_hosted(monkeypatch):
+    monkeypatch.delenv("PT_API_URL", raising=False)
+    monkeypatch.delenv("PLATINUM_API_URL", raising=False)
+    assert Platinum(token="t").api_url == "https://api.platinum.dev"
+    monkeypatch.setenv("PLATINUM_API_URL", "http://p/")
+    assert Platinum(token="t").api_url == "http://p"
 
 
 # ── error mapping ──────────────────────────────────────────────────────────
@@ -832,6 +362,56 @@ def test_in_budget_exec_is_unchanged_and_reports_no_clamp():
     assert bodies[1]["timeout_ms"] == 30_000
 
 
+# Since 2026-12-05 the API answers an exec whose timeout_ms is over
+# MAX_EXEC_TIMEOUT_MS as a stream: 200 at once, a space every 15 s while the
+# command runs, then the JSON body (header x-pt-exec-streamed: 1). JSON allows
+# leading whitespace, so the SDK reads it like any other answer; pinned here so
+# a stricter parser cannot creep in.
+_STREAMED_HEADERS = {"content-type": "application/json", "x-pt-exec-streamed": "1"}
+_STREAMED_BODY = json.dumps({"result": {"ok": True, "stdout": "done\n", "exit_code": 0}}).encode()
+
+
+def test_streamed_exec_answer_parses_as_the_result():
+    bodies = []
+
+    def handler(req):
+        bodies.append(json.loads(req.content))
+        return httpx.Response(200, headers=_STREAMED_HEADERS, content=iter([b" ", b" ", b" ", _STREAMED_BODY]))
+
+    r = Sandbox(make_client(handler), "sbx_1").sh("sleep 100; echo done", timeout_ms=150_000)
+    assert bodies[0]["timeout_ms"] == 150_000
+    assert r.stdout == "done\n"
+    assert r.exit_code == 0
+    assert r.timeout_ms_clamped is None
+
+
+def test_streamed_exec_error_body_raises_with_the_body():
+    def handler(req):
+        return httpx.Response(200, headers=_STREAMED_HEADERS, content=iter([b" ", json.dumps(
+            {"error": "the command ran, but its output is larger", "code": "output_too_large", "max_bytes": 16777216}).encode()]))
+
+    with pytest.raises(PlatinumError) as ei:
+        Sandbox(make_client(handler), "sbx_1").exec(["sh", "-c", "yes"], timeout_ms=150_000)
+    assert ei.value.code == "exec_failed"
+    assert ei.value.body["code"] == "output_too_large"
+
+
+def test_async_streamed_exec_answer_parses_as_the_result():
+    async def chunks():
+        for c in (b" ", b" ", _STREAMED_BODY):
+            yield c
+
+    def handler(req):
+        return httpx.Response(200, headers=_STREAMED_HEADERS, content=chunks())
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as dn:
+            r = await AsyncSandbox(dn, "sbx_1").exec(["sh", "-c", "sleep 100; echo done"], timeout_ms=150_000)
+            assert r.stdout == "done\n"
+            assert r.exit_code == 0
+    run(go())
+
+
 # ── waits ──────────────────────────────────────────────────────────────────
 
 def test_wait_running_polls_at_least_once():
@@ -848,6 +428,164 @@ def test_wait_state_timeout_and_terminal():
     with pytest.raises(PlatinumError) as ei:
         Sandbox(dn2, "sbx_1").wait_running(timeout=0.2)
     assert ei.value.code == "terminal_state"
+
+
+# The API caps a ``?wait_for_state=`` hold at 60s and then answers with whatever
+# state the row is in. Found on a rig (2026-10-14): a first boot of an
+# S3-chunked template took longer than that, so a waited create returned a
+# ``provisioning`` sandbox and the next files.write got 409 sandbox_not_running.
+# Each mocked response advances a fake clock by the time that call would have
+# taken, and sleeps advance it instead of blocking, so minutes of simulated
+# time run instantly.
+
+class _Clock:
+    def __init__(self, monkeypatch, script):
+        self.now = 1_000_000.0
+        self.script = script
+        self.calls = []
+        real_async_sleep = asyncio.sleep
+
+        def _sleep(sec):
+            self.now += sec
+
+        async def _async_sleep(sec, *a, **k):
+            self.now += sec
+            await real_async_sleep(0)
+
+        monkeypatch.setattr(platinum.time, "time", lambda: self.now)
+        monkeypatch.setattr(platinum.time, "sleep", _sleep)
+        monkeypatch.setattr(platinum.aio.asyncio, "sleep", _async_sleep)
+
+    def handler(self, req):
+        step = self.script[min(len(self.calls), len(self.script) - 1)]
+        self.calls.append(f"{req.method} {req.url.path}")
+        self.now += step[1]
+        row = {"id": "sbx_1", "state": step[0], "hostId": "h", "host_id": "h",
+               "errorMessage": step[2] if len(step) > 2 else None}
+        return httpx.Response(201 if req.method == "POST" else 200, json=row)
+
+
+def _async_client(handler):
+    return AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler))
+
+
+def test_waited_create_running_within_first_hold(monkeypatch):
+    clk = _Clock(monkeypatch, [("running", 5)])
+    make_client(clk.handler).sandboxes.create(template="t", wait_for_running=True, wait_timeout_ms=180_000)
+    assert clk.calls == ["POST /v1/sandboxes"]
+
+
+def test_waited_create_keeps_waiting_past_the_60s_hold(monkeypatch):
+    script = [("provisioning", 60), ("provisioning", 50), ("running", 10)]
+    clk = _Clock(monkeypatch, script)
+    make_client(clk.handler).sandboxes.create(template="t", wait_for_running=True, wait_timeout_ms=180_000)
+    assert clk.calls == ["POST /v1/sandboxes", "GET /v1/sandboxes/sbx_1", "GET /v1/sandboxes/sbx_1"]
+
+    clk = _Clock(monkeypatch, script)
+
+    async def main():
+        async with _async_client(clk.handler) as dn:
+            await dn.sandboxes.create(template="t", wait_for_running=True, wait_timeout_ms=180_000)
+    run(main())
+    assert clk.calls == ["POST /v1/sandboxes", "GET /v1/sandboxes/sbx_1", "GET /v1/sandboxes/sbx_1"]
+
+
+def test_waited_create_times_out_with_a_typed_error(monkeypatch):
+    clk = _Clock(monkeypatch, [("provisioning", 60)])
+    with pytest.raises(PlatinumTimeoutError) as ei:
+        make_client(clk.handler).sandboxes.create(template="t", wait_for_running=True, wait_timeout_ms=180_000)
+    assert "sbx_1" in str(ei.value) and "provisioning" in str(ei.value)
+
+
+def test_waited_create_terminal_state_raises_at_once(monkeypatch):
+    clk = _Clock(monkeypatch, [("provisioning", 60), ("failed-provision", 0.1, "image pull failed")])
+    with pytest.raises(PlatinumError) as ei:
+        make_client(clk.handler).sandboxes.create(template="t", wait_for_running=True, wait_timeout_ms=180_000)
+    assert not isinstance(ei.value, PlatinumTimeoutError)
+    assert ei.value.code == "terminal_state"
+    assert "failed-provision: image pull failed" in str(ei.value)
+    assert len(clk.calls) == 2
+
+
+def test_waited_start_keeps_waiting_past_the_60s_hold(monkeypatch):
+    clk = _Clock(monkeypatch, [("starting", 60), ("running", 10)])
+    out = Sandbox(make_client(clk.handler), "sbx_1").start(wait_for_running=True, wait_timeout_ms=120_000)
+    assert out["state"] == "running"
+    assert clk.calls == ["POST /v1/sandboxes/sbx_1/start", "GET /v1/sandboxes/sbx_1"]
+
+    clk = _Clock(monkeypatch, [("starting", 60), ("running", 10)])
+
+    async def main():
+        async with _async_client(clk.handler) as dn:
+            return await AsyncSandbox(dn, "sbx_1").start(wait_for_running=True, wait_timeout_ms=120_000)
+    assert run(main())["state"] == "running"
+
+
+# The total wait is bounded by wait_timeout_ms: each poll's request timeout is
+# the time left, and a POST that already spent the budget does not poll again.
+
+def test_waited_create_poll_timeout_is_clamped_to_the_time_left(monkeypatch):
+    clk = _Clock(monkeypatch, [("provisioning", 60), ("running", 1)])
+    timeouts = []
+
+    def handler(req):
+        if req.method == "GET":
+            timeouts.append(req.extensions["timeout"]["read"])
+        return clk.handler(req)
+    make_client(handler).sandboxes.create(template="t", wait_for_running=True, wait_timeout_ms=90_000)
+    assert timeouts == [pytest.approx(30.0)]  # 90 s budget - 60 s POST hold, not the client's 60 s default
+
+
+def test_waited_lifecycle_call_that_spent_its_budget_raises_without_polling(monkeypatch):
+    clk = _Clock(monkeypatch, [("starting", 30)])
+    with pytest.raises(PlatinumTimeoutError) as ei:
+        Sandbox(make_client(clk.handler), "sbx_1").start(wait_for_running=True, wait_timeout_ms=30_000)
+    assert "starting" in str(ei.value)
+    assert clk.calls == ["POST /v1/sandboxes/sbx_1/start"]
+
+    clk = _Clock(monkeypatch, [("starting", 30)])
+
+    async def main():
+        async with _async_client(clk.handler) as dn:
+            await AsyncSandbox(dn, "sbx_1").start(wait_for_running=True, wait_timeout_ms=30_000)
+    with pytest.raises(PlatinumTimeoutError):
+        run(main())
+    assert clk.calls == ["POST /v1/sandboxes/sbx_1/start"]
+
+
+def _slow_get_handler(delay):
+    async def handler(req):
+        if req.method == "POST":
+            return httpx.Response(201, json={"id": "sbx_1", "state": "provisioning", "host_id": "h"})
+        await asyncio.sleep(delay)  # answers `running`, but too late
+        return httpx.Response(200, json={"id": "sbx_1", "state": "running", "hostId": "h"})
+    return handler
+
+
+def test_async_waited_create_slow_poll_cannot_overrun_the_budget():
+    async def main():
+        async with _async_client(_slow_get_handler(0.3)) as dn:
+            t0 = time.monotonic()
+            with pytest.raises(PlatinumTimeoutError) as ei:
+                await dn.sandboxes.create(template="t", wait_for_running=True, wait_timeout_ms=40)
+            return time.monotonic() - t0, ei.value
+    elapsed, err = run(main())
+    assert elapsed < 0.2
+    assert "provisioning" in str(err)
+
+
+def test_async_waited_create_cancellation_stops_the_wait():
+    async def main():
+        async with _async_client(_slow_get_handler(5)) as dn:
+            task = asyncio.ensure_future(
+                dn.sandboxes.create(template="t", wait_for_running=True, wait_timeout_ms=10_000))
+            await asyncio.sleep(0.05)
+            t0 = time.monotonic()
+            task.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await task
+            return time.monotonic() - t0
+    assert run(main()) < 0.1
 
 
 # ── create / list / connect ────────────────────────────────────────────────
@@ -1037,6 +775,22 @@ def test_expose_optional_params():
     assert bodies[1] == {"port": 8080}
 
 
+def test_expose_tcp_sends_protocol_and_caches_the_tcp_address():
+    bodies = []
+    res = {"url": "tcp://25565-x.sbx.platinum.dev:20001", "port": 25565, "sandbox_id": "sbx_1", "public": True,
+           "protocol": "tcp", "host": "25565-x.sbx.platinum.dev", "public_port": 20001}
+    def handler(req):
+        bodies.append(json.loads(req.content))
+        return httpx.Response(200, json=res)
+    sbx = Sandbox(make_client(handler), "sbx_1")
+    out = sbx.expose(25565, protocol="tcp")
+    assert bodies[0] == {"port": 25565, "protocol": "tcp"}
+    assert (out["host"], out["public_port"]) == ("25565-x.sbx.platinum.dev", 20001)
+    assert sbx.exposed_url(25565) == "tcp://25565-x.sbx.platinum.dev:20001"
+    sbx.expose(25565, protocol="tcp", proxy_protocol=True)
+    assert bodies[1] == {"port": 25565, "protocol": "tcp", "proxy_protocol": True}
+
+
 def test_files_watch_parses_sse():
     sse = (b"event: ready\nid: 1\ndata: ok\n\n"
            b"event: change\nid: 2\ndata: {\"ts\":1,\"type\":\"file\",\"path\":\"/w/a.txt\"}\n\n"
@@ -1056,6 +810,84 @@ def test_template_specs_never_emit_none():
     with_ep = Template.from_alpine_image("3.20").entrypoint("sleep inf")
     assert with_ep.to_image_spec()["entrypoint"] == "sleep inf"
     assert "ready_cmd" not in with_ep.to_image_spec()
+
+
+def test_run_code_context_sends_context_and_reads_results():
+    seen = []
+    def handler(req):
+        seen.append(json.loads(req.content))
+        return httpx.Response(200, json={
+            "stdout": "", "stderr": "", "exit_code": 1, "lang": "python", "context": "main",
+            "context_started": True, "results": [{"type": "text/plain", "data": "42"}],
+            "exception": {"name": "NameError", "value": "y", "traceback": "tb"}})
+    sbx = Sandbox(make_client(handler), "sbx_1")
+    r = sbx.run_code("x + 1", context="main", reset=True)
+    assert seen[0] == {"code": "x + 1", "timeout_ms": 30000, "context": "main", "reset": True}
+    assert r.results == [{"type": "text/plain", "data": "42"}]
+    assert r.exception["name"] == "NameError"
+    assert r.context_started is True
+    sbx.run_code("print(1)")
+    assert seen[1] == {"code": "print(1)", "timeout_ms": 30000}
+
+
+def test_sandbox_keys_routes():
+    import datetime as _dt
+    seen = []
+    key = {"id": "key_1", "name": "child", "prefix": "pt_live_ab", "scopes": ["sandbox:sbx_1"],
+           "sandbox_id": "sbx_1", "parent_key_id": "key_0",
+           "created_at": "2026-11-28T00:00:00Z", "expires_at": "2026-11-29T00:00:00Z"}
+    def handler(req):
+        seen.append((req.method, req.url.path, json.loads(req.content) if req.content else None))
+        if req.method == "POST":
+            return httpx.Response(201, json={**key, "token": "pt_live_ab_cd"})
+        if req.method == "GET":
+            return httpx.Response(200, json={"keys": [key]})
+        return httpx.Response(200, json={"id": "key_1", "revoked": True})
+    sbx = Sandbox(make_client(handler), "sbx_1")
+    when = _dt.datetime(2026, 11, 29, tzinfo=_dt.timezone.utc)
+    assert sbx.create_key("child", expires_at=when)["token"] == "pt_live_ab_cd"
+    assert seen[0] == ("POST", "/v1/sandboxes/sbx_1/keys", {"name": "child", "expires_at": "2026-11-29T00:00:00+00:00"})
+    sbx.create_key()
+    assert seen[1][2] == {}
+    assert [k["id"] for k in sbx.list_keys()] == ["key_1"]
+    assert sbx.revoke_key("key_1") == {"id": "key_1", "revoked": True}
+    assert seen[3][:2] == ("DELETE", "/v1/sandboxes/sbx_1/keys/key_1")
+    with pytest.raises(ValueError, match="timezone-aware"):
+        sbx.create_key(expires_at=_dt.datetime(2026, 11, 29))
+
+
+def test_template_stateful_sends_capture_fields():
+    plain = Template.from_alpine_image("3.20").to_spec("plain")
+    assert "capture" not in plain and "capture_condition" not in plain
+    spec = (Template.from_alpine_image("3.20")
+            .entrypoint("sh /app/serve.sh")
+            .stateful({"cmd": "test -f /tmp/ready", "timeoutSec": 300}, {"PROJECT": "p1"})
+            .to_spec("warm"))
+    assert spec["capture"] == "stateful"
+    assert spec["capture_condition"] == {"cmd": "test -f /tmp/ready", "timeoutSec": 300}
+    assert spec["capture_env"] == {"PROJECT": "p1"}
+    bare = Template.from_alpine_image("3.20").stateful().to_spec("warm-now")
+    assert bare["capture"] == "stateful" and "capture_condition" not in bare
+
+    seen = {}
+    def handler(req):
+        if req.method == "POST":
+            seen["path"] = req.url.path
+            seen["body"] = json.loads(req.content)
+            return httpx.Response(202, json={"id": "tpl_w"})
+        if req.url.path == "/v1/templates/tpl_w":
+            return httpx.Response(200, json={"id": "tpl_w", "state": "ready"})
+        return httpx.Response(200, json=[{"id": "tpl_w", "state": "ready"}])
+    (Template.from_alpine_image("3.20")
+     .stateful({"http": {"port": 8000, "path": "/health"}})
+     .build(make_client(handler), "warm-http", wait_ms=60_000))
+    assert seen["path"] == "/v1/templates/from-spec"
+    assert seen["body"]["capture_condition"] == {"http": {"port": 8000, "path": "/health"}}
+
+
+def test_template_stateful_refuses_inline_image():
+    with pytest.raises(ValueError, match="inline image cannot be captured"):
+        Template.from_alpine_image("3.20").stateful().to_image_spec()
 
 
 def test_template_container_runtime_emits_kernel_module_capability():
@@ -2296,9 +2128,10 @@ def test_async_process_stream_stops_when_the_caller_stops():
     assert len(calls) == 1
 
 
-def test_process_stream_gives_up_after_the_reconnect_budget():
-    """The control plane's `error` frame is a lost-contact report, so it is
-    retried like a dropped socket — but not forever."""
+def test_process_stream_raises_the_servers_error_frame():
+    """The control plane's `error` frame comes after it retried the guest
+    itself: raised at once (`process_stream_error`), as in the TS SDK, never
+    retried and never a quiet end."""
     calls = []
 
     def handler(req):
@@ -2306,9 +2139,24 @@ def test_process_stream_gives_up_after_the_reconnect_budget():
         return httpx.Response(200, content=sse(
             ("error", {"type": "error", "error": "lost contact with the in-VM agent"})))
 
+    with pytest.raises(PlatinumError) as ei:
+        list(Process(make_client(handler), "sbx_1", RECORD).stream(max_reconnects=5))
+    assert ei.value.code == "process_stream_error"
+    assert "lost contact" in str(ei.value)
+    assert len(calls) == 1
+
+
+def test_process_stream_gives_up_after_the_reconnect_budget():
+    """A stream that keeps dropping empty raises once the budget is spent."""
+    calls = []
+
+    def handler(req):
+        calls.append(1)
+        return httpx.Response(200, content=sse())
+
     with pytest.raises(PlatinumConnectionError) as ei:
         list(Process(make_client(handler), "sbx_1", RECORD).stream(max_reconnects=0))
-    assert "lost contact" in str(ei.value)
+    assert "kept dropping" in str(ei.value)
     assert len(calls) == 1
 
 
@@ -2447,6 +2295,9 @@ _ASYNC_PARAM_EXEMPT: dict[str, str] = {}
 # request and so have nothing to await on either side.
 _ASYNC_SYNC_TWIN_OK = {
     "sandbox.exposed_url": "reads the handle's own state — makes no request",
+    "sandbox.volumes.get": "builds a mount handle — makes no request",
+    "client.volumes.list": "returns a listing that is awaitable (first page) and async-iterable (every volume)",
+    "client.volumes.temp": "returns an object that is awaitable and an async context manager (`async with dn.volumes.temp()`)",
 }
 
 
@@ -2669,3 +2520,769 @@ def test_create_runtime_reaches_the_body_and_is_omitted_when_unset():
         dn.sandboxes.create(template="pt-base")
     assert seen[0]["runtime"] == "cell"
     assert "runtime" not in seen[1]
+
+
+def test_serialize_network_residential_proxy():
+    from platinum import serialize_network
+    assert serialize_network({"residential_proxy": True}) == {"residential_proxy": True}
+    assert serialize_network({"residentialProxy": {"country": "us"}}) == {"residential_proxy": {"country": "us"}}
+    assert "residential_proxy" not in serialize_network({"allow_out": ["1.1.1.1"]})
+
+
+def test_browser_create_pause_resume_wait_out_the_server():
+    # The server may take ~120 s for the sandbox plus ~90 s for CDP, inside its
+    # 255 s request cap; a client deadline under that turns a slow success into an error.
+    for client_s, want in ((60.0, 260.0), (600.0, 600.0)):
+        dn = Platinum(token="tok", api_url="http://t", timeout=client_s,
+                      transport=httpx.MockTransport(lambda req: httpx.Response(200, json={})))
+        seen = []
+        real = dn.request
+
+        def spy(method, path, *a, timeout=None, **kw):
+            seen.append(timeout)
+            return {}
+
+        dn.request = spy
+        dn.browsers.create()
+        dn.browsers.pause("brw_1")
+        dn.browsers.resume("brw_1")
+        dn.request = real
+        assert seen == [want, want, want]
+
+
+def test_browsers_namespace_routes_and_idempotency_header():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, req.url.query.decode(), req.content, req.headers.get("idempotency-key")))
+        return httpx.Response(200, json={"id": "brw_1"})
+
+    dn = make_client(handler)
+    dn.browsers.create(name="x", idle_timeout_minutes=5, idempotency_key="key-12345")
+    dn.browsers.list(limit=2, offset=4)
+    dn.browsers.get("brw_1")
+    dn.browsers.pause("brw_1")
+    dn.browsers.resume("brw_1")
+    dn.browsers.cdp_url("brw_1", ttl_seconds=120, rotate=True)
+    dn.browsers.delete("brw_1")
+    assert [(m, p) for m, p, *_ in seen] == [
+        ("POST", "/v1/browsers"), ("GET", "/v1/browsers"), ("GET", "/v1/browsers/brw_1"),
+        ("POST", "/v1/browsers/brw_1/pause"), ("POST", "/v1/browsers/brw_1/resume"),
+        ("POST", "/v1/browsers/brw_1/cdp-url"), ("DELETE", "/v1/browsers/brw_1"),
+    ]
+    assert json.loads(seen[0][3]) == {"name": "x", "idle_timeout_minutes": 5}
+    assert seen[0][4] == "key-12345"
+    assert seen[1][2] == "limit=2&offset=4"
+    assert json.loads(seen[5][3]) == {"ttl_seconds": 120, "rotate": True}
+
+
+def test_browser_profiles_routes_and_bodies():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, req.url.query.decode(), req.content))
+        return httpx.Response(200, json={"id": "bpf_1"})
+
+    dn = make_client(handler)
+    state = {"cookies": [{"name": "a", "value": "b", "domain": "x.test"}], "origins": []}
+    dn.browsers.profiles.create("work")
+    dn.browsers.profiles.list(limit=3)
+    dn.browsers.profiles.get("bpf_1")
+    dn.browsers.profiles.upload("bpf_1", state)
+    dn.browsers.profiles.download("bpf_1")
+    dn.browsers.save_profile("brw_1", "bpf_1")
+    dn.browsers.create(profile_id="bpf_1", headful=True)
+    dn.browsers.profiles.delete("bpf_1")
+    assert [(m, p) for m, p, *_ in seen] == [
+        ("POST", "/v1/browsers/profiles"), ("GET", "/v1/browsers/profiles"), ("GET", "/v1/browsers/profiles/bpf_1"),
+        ("PUT", "/v1/browsers/profiles/bpf_1/state"), ("GET", "/v1/browsers/profiles/bpf_1/state"),
+        ("POST", "/v1/browsers/brw_1/save-profile"), ("POST", "/v1/browsers"), ("DELETE", "/v1/browsers/profiles/bpf_1"),
+    ]
+    assert json.loads(seen[0][3]) == {"name": "work"}
+    assert seen[1][2] == "limit=3"
+    assert json.loads(seen[3][3]) == state
+    assert json.loads(seen[5][3]) == {"profile_id": "bpf_1"}
+    assert json.loads(seen[6][3]) == {"profile_id": "bpf_1", "headful": True}
+    with pytest.raises(ValidationError) as error:
+        dn.browsers.profiles.get("../x")
+    assert error.value.code == "invalid_resource_id"
+    assert len(seen) == 8
+
+
+def test_browser_start_url_and_guarded_save():
+    seen = []
+    refuse = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, json.loads(req.content)))
+        if refuse:
+            return httpx.Response(409, json={"code": "profile_save_refused", "error": "save refused",
+                                             "missing_origins": ["https://app.example.com"], "cookie_count": 0})
+        return httpx.Response(200, json={"id": "bpf_1"})
+
+    dn = make_client(handler)
+    dn.browsers.create(profile_id="bpf_1", start_url="https://app.example.com/login")
+    dn.browsers.save_profile("brw_1", "bpf_1", require_origins=["https://app.example.com"], min_cookies=2)
+    dn.browsers.save_profile("brw_1", "bpf_1")
+    assert seen[0][2] == {"profile_id": "bpf_1", "start_url": "https://app.example.com/login"}
+    assert seen[1][2] == {"profile_id": "bpf_1", "require_origins": ["https://app.example.com"], "min_cookies": 2}
+    assert seen[2][2] == {"profile_id": "bpf_1"}
+    refuse.append(1)
+    with pytest.raises(ConflictError) as error:
+        dn.browsers.save_profile("brw_1", "bpf_1", require_origins=["https://app.example.com"])
+    assert error.value.code == "profile_save_refused"
+    assert error.value.body["missing_origins"] == ["https://app.example.com"]
+
+
+def test_full_browser_profiles_sync_and_async():
+    archive = bytes([0x28, 0xB5, 0x2F, 0xFD, 1, 2, 3])
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, req.headers.get("content-type"), req.content))
+        if req.method == "GET" and req.url.path.endswith("/archive"):
+            return httpx.Response(200, content=archive, headers={"content-type": "application/zstd"})
+        return httpx.Response(200, json={"id": "bpf_1", "format": "full", "current": None, "versions": []})
+
+    def check(down):
+        assert [(m, p) for m, p, *_ in seen] == [
+            ("POST", "/v1/browsers/profiles"), ("POST", "/v1/browsers/brw_1/save-profile"),
+            ("PUT", "/v1/browsers/profiles/bpf_1/archive"), ("GET", "/v1/browsers/profiles/bpf_1/archive"),
+            ("GET", "/v1/browsers/profiles/bpf_1/versions"), ("POST", "/v1/browsers/profiles/bpf_1/rollback"),
+        ]
+        assert json.loads(seen[0][3]) == {"name": "work", "format": "full"}
+        assert json.loads(seen[1][3]) == {"profile_id": "bpf_1", "format": "full", "service_worker_cache": True}
+        assert seen[2][2] == "application/zstd" and seen[2][3] == archive
+        assert down == archive
+        assert json.loads(seen[5][3]) == {"version": 2}
+
+    dn = make_client(handler)
+    dn.browsers.profiles.create("work", format="full")
+    dn.browsers.save_profile("brw_1", "bpf_1", format="full", service_worker_cache=True)
+    dn.browsers.profiles.upload_archive("bpf_1", archive)
+    down = dn.browsers.profiles.download_archive("bpf_1")
+    dn.browsers.profiles.versions("bpf_1")
+    dn.browsers.profiles.rollback("bpf_1", 2)
+    check(down)
+    seen.clear()
+
+    async def go():
+        async with make_async_client(handler) as adn:
+            await adn.browsers.profiles.create("work", format="full")
+            await adn.browsers.save_profile("brw_1", "bpf_1", format="full", service_worker_cache=True)
+            await adn.browsers.profiles.upload_archive("bpf_1", archive)
+            d = await adn.browsers.profiles.download_archive("bpf_1")
+            await adn.browsers.profiles.versions("bpf_1")
+            await adn.browsers.profiles.rollback("bpf_1", 2)
+            return d
+
+    check(run(go()))
+
+
+def test_browser_persist_and_load_profile_sync_and_async():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, req.content))
+        return httpx.Response(200, json={"id": "brw_1", "chromium_restarted": False})
+
+    def check():
+        assert [(m, p) for m, p, _ in seen] == [
+            ("POST", "/v1/browsers"), ("POST", "/v1/browsers/brw_1/load-profile"), ("DELETE", "/v1/browsers/brw_1"),
+            ("DELETE", "/v1/browsers/profiles/bpf_1/lease"),
+        ]
+        assert json.loads(seen[0][2]) == {"profile_id": "bpf_1", "persist": True}
+        assert json.loads(seen[1][2]) == {"profile_id": "bpf_2"}
+
+    dn = make_client(handler)
+    dn.browsers.create(profile_id="bpf_1", persist=True)
+    assert dn.browsers.load_profile("brw_1", "bpf_2")["chromium_restarted"] is False
+    dn.browsers.delete("brw_1")
+    dn.browsers.profiles.release_lease("bpf_1")
+    check()
+    seen.clear()
+
+    async def go():
+        async with make_async_client(handler) as adn:
+            await adn.browsers.create(profile_id="bpf_1", persist=True)
+            await adn.browsers.load_profile("brw_1", "bpf_2")
+            await adn.browsers.delete("brw_1")
+            await adn.browsers.profiles.release_lease("bpf_1")
+
+    run(go())
+    check()
+    with pytest.raises(ValidationError):
+        dn.browsers.load_profile("../x", "bpf_1")
+
+
+def test_browser_create_sends_proxy():
+    seen = []
+
+    def handler(req):
+        seen.append(json.loads(req.content))
+        return httpx.Response(201, json={"id": "brw_1"})
+
+    dn = make_client(handler)
+    dn.browsers.create(proxy={"server": "socks5://p.example:1080", "username": "u", "password": "pw", "country": "DE"})
+    dn.browsers.create(proxy={"type": "managed", "country": "US"})
+    dn.browsers.create(name="n")
+
+    async def go():
+        async with make_async_client(handler) as adn:
+            await adn.browsers.create(proxy={"type": "managed", "country": "US"})
+
+    run(go())
+    assert seen == [
+        {"proxy": {"server": "socks5://p.example:1080", "username": "u", "password": "pw", "country": "DE"}},
+        {"proxy": {"type": "managed", "country": "US"}},
+        {"name": "n"},
+        {"proxy": {"type": "managed", "country": "US"}},
+    ]
+
+
+KID = "poqkLGiymh_W0uP6PZFw-dvez3QJT5SolqXBCW38r0U"
+
+
+def _signing_key_calls(seen):
+    assert [(m, p) for m, p, _ in seen] == [
+        ("POST", "/v1/browsers/signing-keys"), ("POST", "/v1/browsers/signing-keys"), ("GET", "/v1/browsers/signing-keys"),
+        ("GET", f"/v1/browsers/signing-keys/{KID}"), ("POST", f"/v1/browsers/signing-keys/{KID}/rotate"),
+        ("POST", "/v1/browsers"), ("DELETE", f"/v1/browsers/signing-keys/{KID}"),
+    ]
+    assert json.loads(seen[0][2]) == {}
+    assert json.loads(seen[1][2]) == {"name": "agent", "signature_agent": "https://bots.example", "private_key": {"kty": "OKP", "crv": "Ed25519", "d": "dd"}}
+    assert json.loads(seen[4][2]) == {"overlap_seconds": 3600}
+    assert json.loads(seen[5][2]) == {"web_bot_auth": {"key_id": KID}}
+
+
+def test_browser_signing_keys_routes_and_bodies():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, req.content))
+        return httpx.Response(200, json={"id": KID})
+
+    with make_client(handler) as dn:
+        dn.browsers.signing_keys.create()
+        dn.browsers.signing_keys.create(name="agent", signature_agent="https://bots.example",
+                                        private_key={"kty": "OKP", "crv": "Ed25519", "d": "dd"})
+        dn.browsers.signing_keys.list()
+        dn.browsers.signing_keys.get(KID)
+        dn.browsers.signing_keys.rotate(KID, overlap_seconds=3600)
+        dn.browsers.create(web_bot_auth={"key_id": KID})
+        dn.browsers.signing_keys.delete(KID)
+        with pytest.raises(ValidationError):
+            dn.browsers.signing_keys.get("../x")
+    _signing_key_calls(seen)
+
+
+def test_async_browser_signing_keys_routes():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, req.content))
+        return httpx.Response(200, json={"id": KID})
+
+    async def go():
+        async with make_async_client(handler) as dn:
+            await dn.browsers.signing_keys.create()
+            await dn.browsers.signing_keys.create(name="agent", signature_agent="https://bots.example",
+                                                  private_key={"kty": "OKP", "crv": "Ed25519", "d": "dd"})
+            await dn.browsers.signing_keys.list()
+            await dn.browsers.signing_keys.get(KID)
+            await dn.browsers.signing_keys.rotate(KID, overlap_seconds=3600)
+            await dn.browsers.create(web_bot_auth={"key_id": KID})
+            await dn.browsers.signing_keys.delete(KID)
+
+    run(go())
+    _signing_key_calls(seen)
+
+
+def test_async_browser_profiles_routes():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, req.content))
+        return httpx.Response(200, json={"id": "bpf_1"})
+
+    async def go():
+        async with make_async_client(handler) as dn:
+            await dn.browsers.profiles.create("work")
+            await dn.browsers.profiles.list()
+            await dn.browsers.profiles.get("bpf_1")
+            await dn.browsers.profiles.upload("bpf_1", {"cookies": [], "origins": []})
+            await dn.browsers.profiles.download("bpf_1")
+            await dn.browsers.save_profile("brw_1", "bpf_1")
+            await dn.browsers.create(profile_id="bpf_1")
+            await dn.browsers.profiles.delete("bpf_1")
+
+    run(go())
+    assert [(m, p) for m, p, _ in seen] == [
+        ("POST", "/v1/browsers/profiles"), ("GET", "/v1/browsers/profiles"), ("GET", "/v1/browsers/profiles/bpf_1"),
+        ("PUT", "/v1/browsers/profiles/bpf_1/state"), ("GET", "/v1/browsers/profiles/bpf_1/state"),
+        ("POST", "/v1/browsers/brw_1/save-profile"), ("POST", "/v1/browsers"), ("DELETE", "/v1/browsers/profiles/bpf_1"),
+    ]
+    assert json.loads(seen[5][2]) == {"profile_id": "bpf_1"}
+    assert json.loads(seen[6][2]) == {"profile_id": "bpf_1"}
+
+
+def _files_handler(seen):
+    def handler(req):
+        seen.append((req.method, req.url.raw_path.decode(), req.content, req.headers.get("content-type")))
+        if req.method == "GET" and "/downloads/" in req.url.path:
+            return httpx.Response(200, content=b"%PDF\x00\xff", headers={"content-type": "application/pdf"})
+        return httpx.Response(200, json={"name": "x", "deleted": True, "downloads": [], "uploads": [],
+                                         "path": "/var/lib/pt-browser-files/uploads/cv.pdf"})
+    return handler
+
+
+_FILES_CALLS = [
+    ("GET", "/v1/browsers/brw_1/downloads"), ("GET", "/v1/browsers/brw_1/downloads/Q3%20report%20%281%29.pdf"),
+    ("DELETE", "/v1/browsers/brw_1/downloads/r%C3%A9sum%C3%A9.pdf"), ("POST", "/v1/browsers/brw_1/uploads?name=cv+2026.pdf"),
+    ("GET", "/v1/browsers/brw_1/uploads"), ("DELETE", "/v1/browsers/brw_1/uploads/cv%202026.pdf"),
+]
+_BAD_NAMES = ["../x", ".bashrc", "a/b", "", "a\nb", "a" * 256]
+
+
+class _FakeCdp:
+    def __init__(self):
+        self.sent = []
+
+    def send(self, method, params=None):
+        self.sent.append((method, params))
+        if method == "DOM.getDocument":
+            return {"root": {"nodeId": 1}}
+        if method == "DOM.querySelector":
+            return {"nodeId": 7 if params["selector"] == "#cv" else 0}
+        return {}
+
+
+class _AsyncFakeCdp(_FakeCdp):
+    async def send(self, method, params=None):  # type: ignore[override]
+        return _FakeCdp.send(self, method, params)
+
+
+def test_browser_files_and_set_file_input():
+    seen = []
+    dn = make_client(_files_handler(seen))
+    dn.browsers.downloads.list("brw_1")
+    assert dn.browsers.downloads.read("brw_1", "Q3 report (1).pdf") == b"%PDF\x00\xff"
+    dn.browsers.downloads.delete("brw_1", "résumé.pdf")
+    assert dn.browsers.uploads.create("brw_1", "cv 2026.pdf", b"%PDF")["path"] == "/var/lib/pt-browser-files/uploads/cv.pdf"
+    dn.browsers.uploads.list("brw_1")
+    dn.browsers.uploads.delete("brw_1", "cv 2026.pdf")
+    assert [(m, p) for m, p, *_ in seen] == _FILES_CALLS
+    assert seen[3][2:] == (b"%PDF", "application/octet-stream")
+    for bad in _BAD_NAMES:
+        for call in (lambda: dn.browsers.downloads.read("brw_1", bad), lambda: dn.browsers.downloads.delete("brw_1", bad),
+                     lambda: dn.browsers.uploads.create("brw_1", bad, b"x"), lambda: dn.browsers.uploads.delete("brw_1", bad)):
+            with pytest.raises(ValidationError) as error:
+                call()
+            assert error.value.code == "invalid_file_name"
+    assert len(seen) == 6
+    cdp = _FakeCdp()
+    dn.browsers.set_file_input(cdp, "#cv", "/var/lib/pt-browser-files/uploads/cv.pdf")
+    assert cdp.sent == [("DOM.getDocument", {"depth": 0}), ("DOM.querySelector", {"nodeId": 1, "selector": "#cv"}),
+                        ("DOM.setFileInputFiles", {"nodeId": 7, "files": ["/var/lib/pt-browser-files/uploads/cv.pdf"]})]
+    with pytest.raises(ValueError):
+        dn.browsers.set_file_input(cdp, "#nope", ["/x"])
+
+
+def test_async_browser_files_and_set_file_input():
+    seen = []
+    cdp = _AsyncFakeCdp()
+
+    async def go():
+        async with make_async_client(_files_handler(seen)) as dn:
+            await dn.browsers.downloads.list("brw_1")
+            assert await dn.browsers.downloads.read("brw_1", "Q3 report (1).pdf") == b"%PDF\x00\xff"
+            await dn.browsers.downloads.delete("brw_1", "résumé.pdf")
+            await dn.browsers.uploads.create("brw_1", "cv 2026.pdf", b"%PDF")
+            await dn.browsers.uploads.list("brw_1")
+            await dn.browsers.uploads.delete("brw_1", "cv 2026.pdf")
+            await dn.browsers.set_file_input(cdp, "#cv", ["/var/lib/pt-browser-files/uploads/cv.pdf"])
+
+    run(go())
+    assert [(m, p) for m, p, *_ in seen] == _FILES_CALLS
+    assert cdp.sent[-1] == ("DOM.setFileInputFiles", {"nodeId": 7, "files": ["/var/lib/pt-browser-files/uploads/cv.pdf"]})
+
+
+def test_browser_metadata_and_sealed_profiles_sync_and_async():
+    seen = []
+
+    def handler(req):
+        seen.append((req.method, req.url.path, req.url.params, req.content))
+        return httpx.Response(200, json={"id": "bpf_1", "rows": [], "total": 0, "has_more": False})
+
+    def calls(dn):
+        dn.browsers.create(name="x", metadata={"owner": "u1"})
+        dn.browsers.list(limit=5, metadata={"owner": "u 1&x", "team": "t"})
+        dn.browsers.profiles.create("work", exportable=False, metadata={"owner": "u1"})
+        dn.browsers.profiles.list(metadata={"owner": "u1"})
+        dn.browsers.profiles.update("bpf_1", exportable=False)
+        dn.browsers.profiles.update("bpf_1", metadata={"owner": "u2"})
+
+    def check():
+        assert [(m, p) for m, p, *_ in seen] == [
+            ("POST", "/v1/browsers"), ("GET", "/v1/browsers"), ("POST", "/v1/browsers/profiles"),
+            ("GET", "/v1/browsers/profiles"), ("PATCH", "/v1/browsers/profiles/bpf_1"), ("PATCH", "/v1/browsers/profiles/bpf_1"),
+        ]
+        assert json.loads(seen[0][3]) == {"name": "x", "metadata": {"owner": "u1"}}
+        assert dict(seen[1][2]) == {"limit": "5", "metadata[owner]": "u 1&x", "metadata[team]": "t"}
+        assert json.loads(seen[2][3]) == {"name": "work", "exportable": False, "metadata": {"owner": "u1"}}
+        assert dict(seen[3][2]) == {"metadata[owner]": "u1"}
+        assert json.loads(seen[4][3]) == {"exportable": False}
+        assert json.loads(seen[5][3]) == {"metadata": {"owner": "u2"}}
+
+    calls(make_client(handler))
+    check()
+    # An empty value would be dropped from the query and the list would answer with every row.
+    with pytest.raises(ValueError):
+        make_client(handler).browsers.list(metadata={"owner": ""})
+    seen.clear()
+
+    async def go():
+        async with make_async_client(handler) as adn:
+            await adn.browsers.create(name="x", metadata={"owner": "u1"})
+            await adn.browsers.list(limit=5, metadata={"owner": "u 1&x", "team": "t"})
+            await adn.browsers.profiles.create("work", exportable=False, metadata={"owner": "u1"})
+            await adn.browsers.profiles.list(metadata={"owner": "u1"})
+            await adn.browsers.profiles.update("bpf_1", exportable=False)
+            await adn.browsers.profiles.update("bpf_1", metadata={"owner": "u2"})
+
+    run(go())
+    check()
+
+
+def test_get_blocked_connections_reads_the_blocked_route_sync_and_async():
+    seen = []
+    body = {"sandbox_id": "sbx_1", "live": True, "state": "running", "capacity": 200, "evicted": 0,
+            "entries": [{"destination": "example.org", "port": 443, "protocol": "tcp", "via": "proxy",
+                         "count": 1, "first_seen": "2026-11-30T00:00:00.000Z", "last_seen": "2026-11-30T00:00:00.000Z"}]}
+
+    def handler(request):
+        seen.append((request.method, request.url.path))
+        return httpx.Response(200, json=body)
+
+    with make_client(handler) as dn:
+        assert Sandbox(dn, "sbx_1").get_blocked_connections() == body
+
+    async def scenario():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as adn:
+            assert await AsyncSandbox(adn, "sbx_1").get_blocked_connections() == body
+
+    run(scenario())
+    assert seen == [("GET", "/v1/sandboxes/sbx_1/network/blocked")] * 2
+
+
+def _from_snapshot_handler(seen):
+    def handler(request):
+        seen.append(request)
+        if request.method == "POST":
+            return httpx.Response(201, json={"id": "sbx_new", "snapshot_id": "snap_1", "snapshot_of": "sbx_gone", "state": "resuming"})
+        gets = sum(1 for r in seen if r.method == "GET")
+        return httpx.Response(200, json={"id": "sbx_new", "state": "resuming" if gets < 2 else "running"})
+    return handler
+
+
+def test_from_snapshot_posts_the_id_waits_and_polls_until_running():
+    seen = []
+    sbx = make_client(_from_snapshot_handler(seen)).sandboxes.from_snapshot("snap_1", wait_for_running=True, wait_timeout_ms=5_000)
+    assert sbx.id == "sbx_new"
+    post = seen[0]
+    assert post.method == "POST" and post.url.path == "/v1/sandboxes/from-snapshot"
+    assert json.loads(post.content) == {"snapshot_id": "snap_1"}
+    assert post.url.params["wait_for_state"] == "running"
+    assert [r.method for r in seen].count("GET") == 2
+
+
+def test_async_from_snapshot_and_snapshots_by_id():
+    seen = []
+
+    def handler(request):
+        if request.url.path.endswith("/from-snapshot"):
+            return _from_snapshot_handler(seen)(request)
+        seen.append(request)
+        if request.method == "DELETE":
+            return httpx.Response(200, json={"id": "snap_1", "deleted": True})
+        if "/snapshots/" in request.url.path:
+            return httpx.Response(200, json={"id": "snap_1", "durable": True, "sandbox_deleted": True})
+        return _from_snapshot_handler(seen)(request)
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as adn:
+            sbx = await adn.sandboxes.from_snapshot("snap_1", wait_for_running=True, wait_timeout_ms=5_000)
+            got = await adn.snapshots.get("snap_1")
+            gone = await adn.snapshots.delete("snap_1")
+            return sbx.id, got["durable"], gone["deleted"]
+    assert run(go()) == ("sbx_new", True, True)
+    paths = [f"{r.method} {r.url.path}" for r in seen if "/snapshots/" in r.url.path]
+    assert paths == ["GET /v1/sandboxes/snapshots/snap_1", "DELETE /v1/sandboxes/snapshots/snap_1"]
+
+
+def test_snapshots_by_id_refuse_a_path_in_the_id():
+    seen = []
+    dn = make_client(lambda r: seen.append(r) or httpx.Response(200, json={}))
+    with pytest.raises(ValidationError):
+        dn.snapshots.delete("../sbx_x")
+    with pytest.raises(ValidationError):
+        dn.snapshots.get("a/b")
+    assert seen == []
+
+
+def _resume_handler(seen):
+    def handler(request):
+        seen.append(request)
+        if request.method == "POST":
+            return httpx.Response(202, json={"id": "sbx_1", "state": "starting"})
+        gets = sum(1 for r in seen if r.method == "GET")
+        return httpx.Response(200, json={"id": "sbx_1", "state": "starting" if gets < 2 else "running"})
+    return handler
+
+
+def test_resume_waits_for_running_like_pause_waits_for_stopped():
+    # resume() used to return on the POST's `starting`, so a command sent right
+    # after it got 409 sandbox_not_running.
+    seen = []
+    dn = make_client(_resume_handler(seen))
+    platinum.Sandbox(dn, "sbx_1").resume()
+    post = seen[0]
+    assert post.method == "POST" and post.url.path == "/v1/sandboxes/sbx_1/resume"
+    assert post.url.params["wait_for_state"] == "running"
+    assert post.url.params["wait_timeout_ms"] == "30000"
+    assert [r.method for r in seen].count("GET") == 2
+
+
+def test_async_resume_waits_for_running():
+    seen = []
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(_resume_handler(seen))) as adn:
+            await AsyncSandbox(adn, "sbx_1").resume()
+    run(go())
+    assert seen[0].url.params["wait_for_state"] == "running"
+    assert [r.method for r in seen].count("GET") == 2
+
+# files.write of any size: the edge refuses a request body over 100 MB before it
+# reaches the API, and a control plane may state a lower per-write limit.
+def _parts_fake(put=None, exit_code=0):
+    seen = []
+
+    def handler(req):
+        body = req.read()
+        seen.append((req.method, req.url.params.get("path"), body))
+        if req.method == "PUT":
+            r = put(req) if put else None
+            return r or httpx.Response(200, json={"ok": True})
+        return httpx.Response(200, json={"result": {"stdout": "", "stderr": "cat: write error" if exit_code else "",
+                                                   "exit_code": exit_code}})
+    return seen, handler
+
+
+def _part_puts(seen):
+    return sorted((p, b) for m, p, b in seen if m == "PUT" and ".pt-part-" in p)
+
+
+def _execs(seen):
+    return [json.loads(b)["cmd"] for m, _, b in seen if m == "POST"]
+
+
+def test_files_write_413_with_max_bytes_resends_in_parts_joined_in_place():
+    def put(req):
+        if req.url.params.get("path") == "/w/out.txt":
+            return httpx.Response(413, json={"code": "payload_too_large", "max_bytes": 4})
+        return None
+    seen, handler = _parts_fake(put)
+    Sandbox(make_client(handler), "sbx_1").files.write("/w/out.txt", "abcdefghij")
+    parts = _part_puts(seen)
+    assert [b for _, b in parts] == [b"abcd", b"efgh", b"ij"]
+    for i, (p, _) in enumerate(parts):
+        assert re.fullmatch(rf"/w/\.pt-part-[0-9a-f]{{12}}-{i}", p)
+    [join] = _execs(seen)
+    assert join[:2] == ["sh", "-c"] and 'cat -- "$@" > "$d"' in join[2]
+    assert join[3:] == ["sh", "/w/out.txt", *[p for p, _ in parts]]
+
+
+def test_files_write_over_one_part_skips_the_single_request_and_atomic_renames():
+    seen, handler = _parts_fake()
+    Sandbox(make_client(handler), "sbx_1").files.write("/big.bin", bytes(platinum.FILE_WRITE_PART_BYTES + 5), atomic=True)
+    assert not any(p == "/big.bin" for m, p, _ in seen if m == "PUT")
+    assert sorted(len(b) for _, b in _part_puts(seen)) == [5, platinum.FILE_WRITE_PART_BYTES]
+    [join] = _execs(seen)
+    assert 'mv -f -- "$t" "$d"' in join[2] and join[4] == "/big.bin"
+    assert re.fullmatch(r"/\.pt-part-[0-9a-f]{12}-all", join[5])
+    assert join[6:] == [p for p, _ in _part_puts(seen)]
+
+
+def test_files_write_failed_part_removes_the_parts_and_raises():
+    seen, handler = _parts_fake(lambda req: httpx.Response(500, json={"error": "boom"})
+                                if req.url.params.get("path", "").endswith("-1") else None)
+    with pytest.raises(PlatinumError):
+        Sandbox(make_client(handler), "sbx_1").files.write("rel.bin", bytes(platinum.FILE_WRITE_PART_BYTES * 2 + 1))
+    [rm] = _execs(seen)
+    assert rm[:3] == ["rm", "-f", "--"]
+    # Every part is removed, whether or not its upload started (the first failure stops the rest).
+    assert sorted(int(p.rsplit("-", 1)[1]) for p in rm[3:] if not p.endswith("-all")) == [0, 1, 2]
+    assert {p for m, p, _ in seen if m == "PUT"} <= set(rm[3:])
+    assert all(re.fullmatch(r"\.pt-part-[0-9a-f]{12}-([0-2]|all)", p) for p in rm[3:])
+
+
+def test_files_write_join_failure_raises_file_write_join_failed():
+    seen, handler = _parts_fake(exit_code=1)
+    with pytest.raises(PlatinumError) as e:
+        Sandbox(make_client(handler), "sbx_1").files.write("/x", bytes(platinum.FILE_WRITE_PART_BYTES + 1))
+    assert e.value.code == "file_write_join_failed"
+    join, rm = _execs(seen)
+    assert join[0] == "sh" and rm[:3] == ["rm", "-f", "--"]
+    assert sorted(p for p in rm[3:] if not p.endswith("-all")) == [p for p, _ in _part_puts(seen)]
+
+
+def test_files_write_over_the_part_cap_is_refused_before_more_requests():
+    seen, handler = _parts_fake(lambda req: httpx.Response(413, json={"code": "payload_too_large", "max_bytes": 1024}))
+    with pytest.raises(PlatinumError) as e:
+        Sandbox(make_client(handler), "sbx_1").files.write("/x", bytes(1024 * 257))
+    assert e.value.status == 413 and len(seen) == 1
+
+
+def test_async_files_write_join_failure_removes_the_parts():
+    seen, handler = _parts_fake(lambda req: httpx.Response(413, json={"code": "payload_too_large", "max_bytes": 4})
+                                if req.url.params.get("path") == "/x" else None, exit_code=1)
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as adn:
+            await AsyncSandbox(adn, "sbx_1").files.write("/x", b"abcdefghij")
+    with pytest.raises(PlatinumError) as e:
+        run(go())
+    assert e.value.code == "file_write_join_failed"
+    join, rm = _execs(seen)
+    assert rm[:3] == ["rm", "-f", "--"]
+    assert sorted(p for p in rm[3:] if not p.endswith("-all")) == [p for p, _ in _part_puts(seen)]
+
+
+def test_files_write_edge_html_413_is_raised_as_before():
+    seen, handler = _parts_fake(lambda req: httpx.Response(413, text="<html>413 Payload Too Large</html>"))
+    with pytest.raises(PlatinumError) as e:
+        Sandbox(make_client(handler), "sbx_1").files.write("/x", b"hi")
+    assert e.value.status == 413 and len(seen) == 1
+
+
+def test_async_files_write_resends_in_parts_after_a_413_with_max_bytes():
+    def put(req):
+        if req.url.params.get("path") == "/w/out.txt":
+            return httpx.Response(413, json={"code": "payload_too_large", "max_bytes": 4})
+        return None
+    seen, handler = _parts_fake(put)
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as adn:
+            await AsyncSandbox(adn, "sbx_1").files.write("/w/out.txt", b"abcdefghij", atomic=True)
+    run(go())
+    assert [b for _, b in _part_puts(seen)] == [b"abcd", b"efgh", b"ij"]
+    [join] = _execs(seen)
+    assert 'mv -f -- "$t" "$d"' in join[2] and join[4] == "/w/out.txt"
+
+
+# ── exec_reply_cut: the command ran, so it is never sent again ─────────────
+# The API answers 500 exec_reply_cut when the command ran and its reply was cut
+# on the way back. Sending the call again runs the command again, so
+# ``command_ran: True`` wins over any other retry signal (_retry.should_retry).
+
+_REPLY_CUT = {
+    "error": "the command ran in the sandbox, but its reply was cut off on the way back",
+    "code": "exec_reply_cut", "retryable": False, "command_ran": True,
+}
+
+
+def test_exec_reply_cut_is_raised_after_one_request():
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(500, json=_REPLY_CUT)
+    with pytest.raises(ServerError) as ei:
+        Sandbox(make_client(handler), "sbx_1").sh("echo run >> /tmp/runs")
+    assert len(calls) == 1
+    assert ei.value.code == "exec_reply_cut"
+    assert ei.value.body["command_ran"] is True
+
+
+@pytest.mark.parametrize("status,body,headers", [
+    (503, {"code": "exec_reply_cut", "command_ran": True}, {}),
+    (500, _REPLY_CUT, {"should-retry": "true"}),
+    (500, {**_REPLY_CUT, "retryable": True}, {}),
+])
+def test_command_ran_is_not_retried_where_status_or_header_alone_would_be(status, body, headers):
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(status, json=body, headers=headers)
+    with pytest.raises(PlatinumError):
+        Sandbox(make_client(handler), "sbx_1").exec(["sh", "-c", "echo run >> /tmp/runs"])
+    assert len(calls) == 1
+
+    async def go():
+        async with AsyncPlatinum(token="tok", api_url="http://t", transport=httpx.MockTransport(handler)) as c:
+            await AsyncSandbox(c, "sbx_1").exec(["sh", "-c", "echo run >> /tmp/runs"])
+    calls.clear()
+    with pytest.raises(PlatinumError):
+        run(go())
+    assert len(calls) == 1
+
+
+_TRANSPORT_LOST = {
+    "error": "exec lost its connection to the sandbox after the command was sent",
+    "code": "exec_transport", "retryable": False, "command_ran": None,
+}
+
+
+@pytest.mark.parametrize("status,body,headers", [
+    (500, _TRANSPORT_LOST, {}),
+    (503, {"code": "exec_transport", "command_ran": None}, {}),
+    (500, _TRANSPORT_LOST, {"should-retry": "true"}),
+])
+def test_exec_transport_command_ran_null_is_sent_once(status, body, headers):
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(status, json=body, headers=headers)
+    with pytest.raises(PlatinumError) as ei:
+        Sandbox(make_client(handler), "sbx_1").exec(["sh", "-c", "echo run >> /tmp/runs"])
+    assert len(calls) == 1
+    assert ei.value.code == "exec_transport"
+
+
+def test_a_500_on_post_exec_is_never_retried():
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(500, json={"error": "internal error", "code": "internal"})
+    with pytest.raises(ServerError):
+        Sandbox(make_client(handler), "sbx_1").exec("true")
+    assert len(calls) == 1
+
+
+def test_command_ran_true_on_an_idempotent_502_is_not_retried():
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        return httpx.Response(502, json=_REPLY_CUT)
+    with pytest.raises(ServerError):
+        make_client(handler).request("GET", "/v1/sandboxes/sbx_1")
+    assert len(calls) == 1
+
+
+def test_command_ran_false_keeps_its_retry():
+    calls = []
+
+    def handler(req):
+        calls.append(req)
+        if len(calls) == 1:
+            return httpx.Response(503, json={"code": "exec_output_budget_exhausted", "retryable": True, "command_ran": False},
+                                  headers={"retry-after": "0"})
+        return httpx.Response(200, json={"result": {"ok": True, "stdout": "once\n", "exit_code": 0}})
+    assert Sandbox(make_client(handler), "sbx_1").exec("true").stdout == "once\n"
+    assert len(calls) == 2

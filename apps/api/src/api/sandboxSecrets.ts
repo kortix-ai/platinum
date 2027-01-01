@@ -58,23 +58,44 @@ import {
   LEASEABLE_SANDBOX_STATES,
   SECRETS_WIRE_VERSION,
   hostSecretsWireV,
-  hostSupportsSecrets,
+  hostCarriesSecretsAt,
+  requiredSecretsWireV,
 } from '../orgSecrets/lease';
 import {
-  ALL_TRAFFIC, boundSecretHosts, derivedForSandbox, lockSandboxPolicy,
+  defaultPlaceholderEnvName, placeholderEnvConflictMessage, syncPlaceholderEnv,
+} from '../orgSecrets/placeholderEnv';
+import { fallbackAlias } from '../orgSecrets/keyFailover';
+import {
+  ALL_TRAFFIC, boundSecretHosts, deriveRules, derivedForSandbox, lockSandboxPolicy,
   secretTrustEnvConflicts, storedPolicy, unplacedBindings, withDerivedRules,
   PolicyCapError, policyCapCode,
   type DerivedForSandbox, type NetworkPolicy,
 } from './network';
 import {
   MAX_BINDINGS_PER_SANDBOX, SecretInputError, armWhenRunning, bumpSecretsEpoch,
-  canManageSecrets, confirmRestoredPolicy, denyUnlessManager, handle, hasSecretsUse,
-  isSecretId, jsonBody, parseAlias, policyTarget, pushEffectivePolicy,
+  confirmRestoredPolicy, denyUnlessManager, handle, hasSecretsUse,
+  isSecretId, jsonBody, parseAlias, parsePlaceholderEnvName, policyTarget, pushEffectivePolicy,
   POLICY_APPLY_WAIT_MS, readAlias, UNKNOWN_POLICY_STATE_MESSAGE,
 } from './secrets';
+import { agentProfilesEnabled } from '../config';
 import { orgScope } from './_helpers';
 import { audit } from '../audit';
 import type { AuthCtx } from '../auth';
+import { secretBindPaceWait, secretBindPacedResponse, spendSecretBindPace } from '../secretBindPace';
+
+/**
+ * Drop this control plane's cached row and env for a sandbox whose env a committed transaction here just changed
+ * (syncPlaceholderEnv adds or removes a placeholder-mode binding's variable). /exec reads env_version and
+ * metadata.envUnset from loadSbxCached's row (sandboxes.ts, 1 s), so a command sent right after a detach still saw the
+ * removed variable, and right after an attach did not see the new one: the release gate on 1fa9ae80b (2026-12-07)
+ * failed secrets.placeholder_env_substituted_on_egress on exactly that ("GIGA_PM_KEY is still in new commands' env
+ * after detach"). Every other env write in sandboxes.ts calls invalidateSbx; these did not. Imported at call time:
+ * sandboxes.ts imports this module.
+ */
+async function forgetCachedSandbox(id: string): Promise<void> {
+  const { invalidateSbx } = await import('./sandboxes');
+  invalidateSbx(id);
+}
 
 // ---------------------------------------------------------------------------
 // The attach spec — ONE parser, shared with POST /v1/sandboxes
@@ -87,6 +108,11 @@ export type AttachSpec = {
   /** Absent ⇒ default to the secret's own name once it is resolved. */
   alias: string | null;
   header: string | null;
+  /** The alias of another entry this one is a further key for. Array order is
+   *  the order the keys are used in (orgSecrets/keyFailover.ts). As the caller
+   *  sent it: resolveAttachSet checks it, and drops it like any unknown field
+   *  for an org without agent profiles, the only thing that asks for it. */
+  fallbackFor?: unknown;
 };
 
 /** A spec whose `ref` resolved to a live secret in the caller's org. */
@@ -94,7 +120,9 @@ export type ResolvedAttach = {
   spec: AttachSpec;
   alias: string;
   header: string | null;
-  secret: { id: string; name: string; allow: string[]; headers: string[]; currentGen: number; onEcho: string };
+  fallbackFor?: string | null;
+  fallbackRank?: number | null;
+  secret: { id: string; name: string; allow: string[]; headers: string[]; currentGen: number; onEcho: string; mode: string };
 };
 
 /**
@@ -146,8 +174,10 @@ export function parseAttachSpecs(raw: unknown, field = 'secrets'): AttachSpec[] 
     if (header !== undefined && header !== null && typeof header !== 'string') {
       throw new SecretInputError(`${field}: header must be a string`);
     }
+    const fallbackFor = e.fallback_for ?? e.fallbackFor;
     out.push({
       ref: ref.trim(),
+      ...(fallbackFor === undefined || fallbackFor === null ? {} : { fallbackFor }),
       alias: aliasRaw === undefined ? null : parseAlias(aliasRaw),
       // Lowercased because HTTP field names are case-insensitive and the
       // secret's `headers[]` is stored lowercased — comparing the two without
@@ -232,23 +262,46 @@ export async function resolveAttachSet(
   const idMap = new Map(byIdRows.map((r) => [r.id, r]));
   const nameMap = new Map(byNameRows.map((r) => [r.name, r]));
 
+  const profiles = agentProfilesEnabled(orgId);
   const out: ResolvedAttach[] = [];
   const seenSecret = new Set<string>();
   const seenAlias = new Set<string>();
+  const ranks = new Map<string, number>();
   for (const spec of specs) {
     const row = isSecretId(spec.ref) ? idMap.get(spec.ref) : nameMap.get(spec.ref);
     if (!row) {
       throw new SecretInputError(`no such secret in this organization: ${JSON.stringify(spec.ref)}`, 'secret_not_found', 404);
     }
-    if (seenSecret.has(row.id)) {
+    if (seenSecret.has(row.id) && !(row.mode === 'placeholder' && profiles)) {
       // Two bindings of ONE secret on one sandbox is never what the caller
       // meant: the host substitutes each binding at most once per request, so
       // the second one lands in a second header on the same hosts and every
-      // origin sees two copies of the same credential.
+      // origin sees two copies of the same credential. Placeholder mode is
+      // exempt: the proxy writes nothing there, so a second alias is the same
+      // key under another env name, for a client that reads that one. Only
+      // agent profiles ask for it, so without them it stays refused.
       throw new SecretInputError(`secret ${JSON.stringify(spec.ref)} is listed twice`, 'duplicate_secret');
     }
     seenSecret.add(row.id);
-    const alias = spec.alias ?? row.name;
+    const placeholderMode = row.mode === 'placeholder';
+    // In placeholder mode the alias IS the env var the guest reads, so its
+    // default is the secret's name as one (`openai-key` → OPENAI_KEY) and an
+    // explicit one has to be a valid, unreserved env var name.
+    const fallbackFor = profiles && spec.fallbackFor !== undefined ? parseAlias(spec.fallbackFor, 'fallback_for') : null;
+    const fallbackRank = fallbackFor ? (ranks.get(fallbackFor) ?? 0) + 1 : null;
+    if (fallbackFor) ranks.set(fallbackFor, fallbackRank!);
+    const alias = fallbackFor ? spec.alias ?? fallbackAlias(fallbackFor, fallbackRank!) : placeholderMode
+      ? parsePlaceholderEnvName(spec.alias ?? defaultPlaceholderEnvName(row.name))
+      : spec.alias ?? row.name;
+    if (placeholderMode && spec.header) {
+      // A header claim says which header the PROXY writes into. In placeholder
+      // mode the proxy writes nothing — the client decides where its own
+      // variable goes, among the secret's headers — so a claim has no meaning.
+      throw new SecretInputError(
+        `secret ${JSON.stringify(row.name)} is placeholder mode: the client puts the variable in a header itself, so \`header\` does not apply`,
+        'header_not_applicable',
+      );
+    }
     if (seenAlias.has(alias)) {
       throw new SecretInputError(
         `two entries resolve to the alias ${JSON.stringify(alias)} — give one of them an explicit alias`,
@@ -267,12 +320,22 @@ export async function resolveAttachSet(
       );
     }
     out.push({
-      spec, alias, header: spec.header,
+      spec, alias, header: spec.header, fallbackFor, fallbackRank,
       secret: {
         id: row.id, name: row.name, allow: (row.allow ?? []) as string[],
-        headers, currentGen: row.currentGen, onEcho: row.onEcho,
+        headers, currentGen: row.currentGen, onEcho: row.onEcho, mode: row.mode ?? 'header',
       },
     });
+  }
+  for (const r of out) {
+    if (!r.fallbackFor) continue;
+    const first = out.find((o) => o.alias === r.fallbackFor && !o.fallbackFor);
+    if (!first || first.secret.mode !== 'placeholder' || r.secret.mode !== 'placeholder') {
+      throw new SecretInputError(
+        `secret ${JSON.stringify(r.secret.name)}: fallback_for must name the alias of another entry in this list, and both secrets must be in placeholder mode`,
+        'invalid_fallback',
+      );
+    }
   }
   return out;
 }
@@ -282,7 +345,7 @@ export async function resolveAttachSet(
 // ---------------------------------------------------------------------------
 
 /** Is this credential in force on the datapath, on its way, or not going to be? */
-export type BindingState = 'armed' | 'arming' | 'unavailable';
+type BindingState = 'armed' | 'arming' | 'unavailable';
 
 /** Sandbox states in which a credential can be armed at all. Anything else means
  *  there is no live TAP and no proxy, so nothing is or will shortly be carrying
@@ -344,15 +407,18 @@ function rollUp(states: readonly BindingState[]): BindingState {
  * understand why a request is or is not being intercepted, and which the
  * read-back of /:id/network already exposes.
  */
-export function describeSandboxSecrets(args: {
+function describeSandboxSecrets(args: {
   sandboxId: string;
   sandboxState: string;
   epoch: number;
   leasedEpoch: number;
   policy: NetworkPolicy | null;
   derived: DerivedForSandbox;
-  bindings: Array<{ id: string; secretId: string; envName: string; headerName: string | null; placeholder: string }>;
-  secrets: Map<string, { name: string; allow: string[]; headers: string[]; currentGen: number; onEcho: string }>;
+  bindings: Array<{
+    id: string; secretId: string; envName: string; headerName: string | null; placeholder: string;
+    fallbackFor: string | null; fallbackRank: number | null; exhaustedUntil: Date | null;
+  }>;
+  secrets: Map<string, { name: string; allow: string[]; headers: string[]; currentGen: number; onEcho: string; mode?: string | null }>;
 }): Record<string, unknown> {
   // Secret transforms are valid on both default-open and restricted bases.
   // Network reachability is represented by the composed overlay, not as a
@@ -376,14 +442,26 @@ export function describeSandboxSecrets(args: {
     const resolved = args.derived.rules
       .map((r) => Object.entries(r.headers).find(([, v]) => v === b.placeholder)?.[0])
       .find((h) => h !== undefined) ?? null;
+    const placeholderMode = s?.mode === 'placeholder';
     return {
       binding_id: b.id,
       secret_id: b.secretId,
       secret_name: s?.name ?? null,
       alias: b.envName,
       env_name: b.envName,              // same field, the spelling SDKs ship
+      mode: s?.mode ?? 'header',
+      // Placeholder mode: the variable the guest reads. Never its value — the
+      // placeholder is a capability for this sandbox and the sandbox already
+      // has it in its own env.
+      ...(placeholderMode && !b.fallbackFor ? { env: b.envName } : {}),
+      // A further key for another alias, and its order.
+      ...(b.fallbackFor ? { fallback_for: b.fallbackFor, fallback_rank: b.fallbackRank } : {}),
+      ...(b.exhaustedUntil && b.exhaustedUntil > new Date() ? { exhausted_until: b.exhaustedUntil.toISOString() } : {}),
       hosts: s?.allow ?? [],
-      header: resolved ?? b.headerName ?? null,
+      // Header mode: the one header the proxy writes. Placeholder mode: none —
+      // the client picks among `headers`.
+      header: placeholderMode ? null : resolved ?? b.headerName ?? null,
+      ...(placeholderMode ? { headers: s?.headers ?? [] } : {}),
       on_echo: s?.onEcho ?? null,
       gen: s?.currentGen ?? null,
       state,
@@ -410,6 +488,11 @@ export function describeSandboxSecrets(args: {
       // exceptions, not every destination carrying a transform.
       domains: args.policy?.deny.includes(ALL_TRAFFIC) ? boundSecretHosts(args.derived) : [],
       rules: Object.fromEntries(args.derived.rules.map((r) => [r.host, Object.keys(r.headers).sort()])),
+      // Placeholder mode: per host, the header names a guest-written placeholder
+      // may be swapped in. Absent when no binding is placeholder mode.
+      ...(args.derived.rules.some((r) => r.substitute?.length)
+        ? { substitute: Object.fromEntries(args.derived.rules.filter((r) => r.substitute?.length).map((r) => [r.host, r.substitute])) }
+        : {}),
       proxy: args.derived.rules.length > 0,
     },
     secrets: items,
@@ -470,6 +553,8 @@ async function liveSet(dbOrTx: any, sandboxId: string) {
     id: sandboxSecretBindings.id, secretId: sandboxSecretBindings.secretId,
     envName: sandboxSecretBindings.envName, headerName: sandboxSecretBindings.headerName,
     placeholder: sandboxSecretBindings.placeholder,
+    fallbackFor: sandboxSecretBindings.fallbackFor, fallbackRank: sandboxSecretBindings.fallbackRank,
+    exhaustedUntil: sandboxSecretBindings.exhaustedUntil,
   }).from(sandboxSecretBindings)
     .where(and(eq(sandboxSecretBindings.sandboxId, sandboxId), isNull(sandboxSecretBindings.revokedAt)));
   const ids: string[] = [...new Set(bindings.map((b: { secretId: string }) => b.secretId))] as string[];
@@ -477,12 +562,13 @@ async function liveSet(dbOrTx: any, sandboxId: string) {
     ? await dbOrTx.select({
         id: orgSecrets.id, name: orgSecrets.name, allow: orgSecrets.allow,
         headers: orgSecrets.headers, currentGen: orgSecrets.currentGen, onEcho: orgSecrets.onEcho,
+        mode: orgSecrets.mode,
       }).from(orgSecrets).where(and(inArray(orgSecrets.id, ids), isNull(orgSecrets.deletedAt)))
     : [];
-  const secrets = new Map<string, { name: string; allow: string[]; headers: string[]; currentGen: number; onEcho: string }>(
+  const secrets = new Map<string, { name: string; allow: string[]; headers: string[]; currentGen: number; onEcho: string; mode: string }>(
     rows.map((r: any) => [r.id, {
       name: r.name, allow: (r.allow ?? []) as string[], headers: (r.headers ?? []) as string[],
-      currentGen: r.currentGen, onEcho: r.onEcho,
+      currentGen: r.currentGen, onEcho: r.onEcho, mode: r.mode ?? 'header',
     }]),
   );
   return { bindings, secrets };
@@ -491,14 +577,15 @@ async function liveSet(dbOrTx: any, sandboxId: string) {
 /** The diff key. Two entries are THE SAME BINDING iff all three agree — the
  *  secret (what is spent), the alias (how it is addressed) and the header (where
  *  it lands). Any difference is a different attachment and gets a fresh row and
- *  a fresh placeholder.
+ *  a fresh placeholder. A fallback key also differs by what it stands in for and
+ *  its order.
  *
  *  NUL separated, not space or colon separated: alias accepts '-' and '_' and
  *  header accepts every RFC 7230 token character, so a printable separator can
  *  be produced by the fields themselves and two different triples would collide
  *  onto one key — which in a set-replace means silently keeping the wrong row. */
-const attachKey = (secretId: string, alias: string, header: string | null) =>
-  `${secretId}\u0000${alias}\u0000${header ?? ''}`;
+const attachKey = (secretId: string, alias: string, header: string | null, fallbackFor?: string | null, rank?: number | null) =>
+  `${secretId}\u0000${alias}\u0000${header ?? ''}${fallbackFor ? `\u0000${fallbackFor}\u0000${rank}` : ''}`;
 
 // ---------------------------------------------------------------------------
 // Routes
@@ -564,6 +651,8 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth');
     const deny = denyMutation(c, auth);
     if (deny) return deny;
+    const paced = secretBindPaceWait(auth);
+    if (paced !== null) return secretBindPacedResponse(paced);
 
     const body = await jsonBody(c);
     const specs = parseAttachSpecs(Array.isArray(body.secrets) ? body.secrets : body.secrets ?? [], 'secrets');
@@ -607,29 +696,33 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // sandbox's host will apply; a host with no substitution layer applies it
       // verbatim and puts the literal placeholder on the wire. Refuse the bind
       // rather than accept it and quietly never arm.
+      // A placeholder-mode binding needs a host that resolves guest-written
+      // placeholders (v3); any other the header-mode floor.
+      const requiredV = requiredSecretsWireV(resolved.map((r) => (r.secret.mode === 'placeholder' ? 'placeholder' : 'header')));
       if (specs.length > 0 && row.hostId) {
         const [h] = await tx.select({ secretPolicyV: hosts.secretPolicyV })
           .from(hosts).where(eq(hosts.id, row.hostId)).limit(1);
-        if (!hostSupportsSecrets(h)) {
+        if (!hostCarriesSecretsAt(h, requiredV)) {
           return {
             kind: 'host_unsupported' as const,
             hostId: row.hostId,
             observedSecretsV: hostSecretsWireV(h),
+            requiredV,
           };
         }
       }
 
       const { bindings: live } = await liveSet(tx, id);
 
-      const want = new Map(resolved.map((r) => [attachKey(r.secret.id, r.alias, r.header), r]));
+      const want = new Map(resolved.map((r) => [attachKey(r.secret.id, r.alias, r.header, r.fallbackFor, r.fallbackRank), r]));
       const keep = new Map<string, { id: string; placeholder: string }>();
       const revoke: string[] = [];
-      for (const b of live as Array<{ id: string; secretId: string; envName: string; headerName: string | null; placeholder: string }>) {
-        const k = attachKey(b.secretId, b.envName, b.headerName ?? null);
+      for (const b of live as Parameters<typeof describeSandboxSecrets>[0]['bindings']) {
+        const k = attachKey(b.secretId, b.envName, b.headerName ?? null, b.fallbackFor, b.fallbackRank);
         if (want.has(k) && !keep.has(k)) keep.set(k, { id: b.id, placeholder: b.placeholder });
         else revoke.push(b.id);
       }
-      const insert = resolved.filter((r) => !keep.has(attachKey(r.secret.id, r.alias, r.header)));
+      const insert = resolved.filter((r) => !keep.has(attachKey(r.secret.id, r.alias, r.header, r.fallbackFor, r.fallbackRank)));
 
       // Existing bindings remain operable for backwards compatibility, but a
       // new attachment may not enter a guest whose user env overrides the
@@ -660,9 +753,15 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         await tx.insert(sandboxSecretBindings).values({
           id: bindingId, sandboxId: id, orgId: row.orgId, secretId: r.secret.id,
           envName: r.alias, headerName: r.header, placeholder: mint(),
+          fallbackFor: r.fallbackFor, fallbackRank: r.fallbackRank,
         });
         insertedBindingIds.push(bindingId);
       }
+      // The placeholder-mode env vars follow the new set: added for new rows,
+      // removed for revoked ones. A conflict with a variable the tenant set
+      // rolls the whole replace back.
+      const envSync = await syncPlaceholderEnv(tx, id);
+      if (envSync.conflict) throw new SecretInputError(placeholderEnvConflictMessage(envSync.conflict), 'env_name_conflict', 409);
       // ONE bump for the whole replace.
       await bumpSecretsEpoch(tx, [id]);
       const [epochRow] = await tx.select({ secretsEpoch: sandboxes.secretsEpoch })
@@ -703,6 +802,8 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       };
     });
 
+    if (out.kind === 'ok') await forgetCachedSandbox(out.id);
+    if (out.kind === 'ok' && out.insertedBindingIds.length) spendSecretBindPace(auth);
     if (out.kind === 'no_sandbox') return noSandbox(c);
     if (out.kind === 'host_unsupported') {
       // 409, not 503: unlike create, there is no other host to try — this
@@ -713,7 +814,7 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         code: 'secrets_unsupported_host',
         host_id: out.hostId,
         observed_secrets_v: out.observedSecretsV,
-        required_secrets_v: SECRETS_WIRE_VERSION,
+        required_secrets_v: out.requiredV,
       }, 409);
     }
     if (out.kind === 'trust_env') {
@@ -801,6 +902,11 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             ) {
               throw new Error('replace rollback lost its mutation fence; refusing a partial restore');
             }
+            // The env follows the restored set, exactly as it followed the
+            // replace. A conflict here cannot arise (it is the set that was in
+            // force a moment ago), and if one did it refuses the rollback.
+            const envBack = await syncPlaceholderEnv(tx, id);
+            if (envBack.conflict) throw new Error('replace rollback could not restore the placeholder env');
             await bumpSecretsEpoch(tx, [id]);
           });
         } catch (e: any) {
@@ -810,6 +916,7 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           restored = false;
           console.error(`[secrets] rolling back the set-replace on ${id} FAILED: ${e?.message ?? e}`);
         }
+        await forgetCachedSandbox(id);
         if (restored) restored = await confirmRestoredPolicy(id);
 
         await audit(c, 'sandbox.secrets.replace', {
@@ -860,6 +967,8 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (!b) return { kind: 'not_found' as const };
       await tx.update(sandboxSecretBindings).set({ revokedAt: new Date() })
         .where(eq(sandboxSecretBindings.id, b.id));
+      // A placeholder-mode binding's env var leaves with it.
+      await syncPlaceholderEnv(tx, id);
       // Same transaction as the revoke: an epoch that lags it is a window in
       // which the host keeps serving the credential.
       await bumpSecretsEpoch(tx, [id]);
@@ -870,6 +979,7 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (out.kind === 'not_found') {
       return c.json({ error: `no live secret is attached to this sandbox as ${JSON.stringify(alias)}`, code: 'not_found' }, 404);
     }
+    await forgetCachedSandbox(out.id);
 
     // Re-push so the placeholder LEAVES the applied policy. The epoch bump is
     // what strips the credential; the dead rule is not merely untidy, because the
@@ -895,6 +1005,59 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json({ ...(await readState(out.id, out.row)), ...(warning ? { warning } : {}) });
   }));
 
+/** One committed snapshot of bindings and descriptors on the local database.
+ * LEFT JOIN is deliberate: an erased/deleted secret must leave its live binding
+ * visible as unavailable, not silently remove it from the response. Keep the
+ * deletion predicate in ON, and derive header claims from these exact same rows.
+ * No secret value or version ciphertext is selected.
+ */
+function committedSecretSetQuery(sandboxId: string, readFrom = db) {
+  return readFrom.select({
+    binding: {
+      id: sandboxSecretBindings.id, secretId: sandboxSecretBindings.secretId,
+      envName: sandboxSecretBindings.envName, headerName: sandboxSecretBindings.headerName,
+      placeholder: sandboxSecretBindings.placeholder,
+      fallbackFor: sandboxSecretBindings.fallbackFor, fallbackRank: sandboxSecretBindings.fallbackRank,
+      exhaustedUntil: sandboxSecretBindings.exhaustedUntil,
+    },
+    secret: {
+      id: orgSecrets.id, name: orgSecrets.name, allow: orgSecrets.allow,
+      headers: orgSecrets.headers, currentGen: orgSecrets.currentGen, onEcho: orgSecrets.onEcho,
+      mode: orgSecrets.mode,
+    },
+  }).from(sandboxSecretBindings).leftJoin(orgSecrets, and(
+    eq(orgSecrets.id, sandboxSecretBindings.secretId), isNull(orgSecrets.deletedAt),
+  )).where(and(eq(sandboxSecretBindings.sandboxId, sandboxId), isNull(sandboxSecretBindings.revokedAt)));
+}
+
+function describeCommittedSet(rows: Awaited<ReturnType<typeof committedSecretSetQuery>>) {
+  const bindings = rows.map(r => r.binding);
+  const secrets = new Map(rows.flatMap(r => r.secret ? [[r.secret.id, r.secret] as const] : []));
+  const secretRows = [...secrets.values()];
+  return { bindings, secrets, derived: { bindings, secrets: secretRows, rules: deriveRules(bindings, secretRows) } };
+}
+
+/** Builders only: the terminal driver sends these AFTER COMMIT on its owned
+ * checkout. Never execute them as part of the create transaction. */
+export function committedCreateSecretsQueries(readFrom: typeof db, sandboxId: string) {
+  return [readFrom.select({
+    state: sandboxes.state, secretsEpoch: sandboxes.secretsEpoch,
+    secretsLeasedEpoch: sandboxes.secretsLeasedEpoch, metadata: sandboxes.metadata,
+  }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1),
+  committedSecretSetQuery(sandboxId, readFrom)] as const;
+}
+
+/** Same projection as ordinary readback, but from successful post-COMMIT rows.
+ * A missing sandbox is not a reusable projection: let the caller read again. */
+export function committedCreateSecretsState(sandboxId: string, [fresh]: Awaited<ReturnType<typeof committedCreateSecretsQueries>[0]>, rows: Awaited<ReturnType<typeof committedCreateSecretsQueries>[1]>) {
+  if (!fresh) throw new Error('missing committed sandbox secret state');
+  return describeSandboxSecrets({
+    sandboxId, sandboxState: fresh.state,
+    epoch: Number(fresh.secretsEpoch), leasedEpoch: Number(fresh.secretsLeasedEpoch),
+    policy: storedPolicy(fresh), ...describeCommittedSet(rows),
+  });
+}
+
 /**
  * The GET body, recomputed from committed rows.
  *
@@ -910,13 +1073,18 @@ export const sandboxSecretsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 export async function sandboxSecretsState(
   sandboxId: string, row?: any,
 ): Promise<Record<string, unknown>> {
-  const [fresh] = await db.select({
-    state: sandboxes.state, secretsEpoch: sandboxes.secretsEpoch,
-    secretsLeasedEpoch: sandboxes.secretsLeasedEpoch, metadata: sandboxes.metadata,
-  }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
-  const [{ bindings, secrets }, derived] = await Promise.all([
-    liveSet(db, sandboxId),
-    derivedForSandbox(db, sandboxId),
+  // All branches read committed rows; none depends on the sandbox SELECT's
+  // answer. Start them together so CREATE's response does not serialize a
+  // state/epoch round trip ahead of the live credential readback.
+  const [[fresh], { bindings, secrets, derived }] = await Promise.all([
+    db.select({
+      state: sandboxes.state, secretsEpoch: sandboxes.secretsEpoch,
+      secretsLeasedEpoch: sandboxes.secretsLeasedEpoch, metadata: sandboxes.metadata,
+    }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1),
+    GLOBAL_DB_IS_SEPARATE
+      ? Promise.all([liveSet(db, sandboxId), derivedForSandbox(db, sandboxId)])
+        .then(([live, derived]) => ({ ...live, derived }))
+      : committedSecretSetQuery(sandboxId).then(describeCommittedSet),
   ]);
   return describeSandboxSecrets({
     sandboxId,
@@ -931,4 +1099,4 @@ const readState = sandboxSecretsState;
 
 /** Re-exported so the create path can refuse a body carrying `secrets:` without
  *  the scope that authorizes it, using the same three checks. */
-export { denyMutation as denySecretsMutation, canManageSecrets };
+export { denyMutation as denySecretsMutation };

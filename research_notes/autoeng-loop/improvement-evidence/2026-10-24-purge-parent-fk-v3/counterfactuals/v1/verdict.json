@@ -1,0 +1,33 @@
+{
+  "status": "INVALID_REJECTED",
+  "accepted": false,
+  "reason": "Frozen first A/A epoch failed fixed sample preparation deadline. Three of required twenty samples completed; sample3 clone/full-row warmup completed after its fixed 5-second slot, so producer threw before dispatching sample3. No A/A admission or candidate comparison exists.",
+  "source": "Common production descriptor projection + audit154 trigger; canonical operational baseline and identical read-only full-row warmup.",
+  "fixedSchedulePreserved": true,
+  "originalSamplesRequired": 20,
+  "completedSamples": 3,
+  "completedWriteMutations": 120,
+  "completedParentDeletes": 57,
+  "completedWriteOraclesPass": true,
+  "completedDeleteOraclesPass": true,
+  "earlyDispatches": 0,
+  "lateDispatches": 0,
+  "candidateCreated": false,
+  "aaAdmitted": false,
+  "abbaRun": false,
+  "retries": 0,
+  "rescoring": false,
+  "performanceClaim": null,
+  "productDisposition": "Reject sparse parent FK index prerequisite60ee90a8c. Parent shared-schema integration must remove unshipped153 candidate and rechain/renumber audit154 before any merge. Diagnostic missing-FK observation remains only diagnostic.",
+  "cleanup": "Every sampled database independently absent, final template and failed preparation clone state read back before destruction, audit preserved until owned database destruction; all owned databases, container, network and anonymous volume independently absent. No S3 objects or external credentials were created by this component experiment.",
+  "receipts": {
+    "raw": "AA1.json",
+    "invalidProcess": "comparison-epoch-AA1.log.json",
+    "originalPlan": "preregistration.json",
+    "finalSourceAmendment": "preregistration-audit154-amendment.json",
+    "cacheAmendment": "preregistration-identical-warmup-amendment.json",
+    "databases": "database-cleanup.json",
+    "finalModel": "invalid-final-model-readbacks.json",
+    "physical": "physical-cleanup-readback.json"
+  }
+}

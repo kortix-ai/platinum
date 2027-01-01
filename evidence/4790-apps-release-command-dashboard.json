@@ -1,0 +1,60 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-release-command-dashboard",
+  "pr": 4790,
+  "commit": "188673e1a4efed6604dd3b476d7f4e3dc196f718",
+  "claim": "The owner of an app can set a release command in the dashboard and see how it went: the pages of 2 of 2 deployments whose command ran show a Release step with its result, where main's page shows none.",
+  "metrics": [
+    {
+      "name": "deployment pages that show the release command's step",
+      "unit": "pages",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "after: a browser on this commit's pages, reading two deployments whose command ran on real VMs (one done in 6 s, one failed in 2 s); before: the same step looked for with apps/web/app and lib of main c2a78e3fda54 by apps/web/test/apps-pages.test.tsx, which found Build, Start, Health check and Go live only"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with apps/web of main c2a78e3fda54: the dashboard lacks ['Release command']"
+    },
+    {
+      "id": "apps/web/test/apps-pages.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/apps-pages.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with app and lib of main c2a78e3fda54: the steps lack Release, and Settings has no such field"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "188673e1a4efed6604dd3b476d7f4e3dc196f718",
+      "result": "pass",
+      "detail": "web.apps_pages passed on a production build of this commit. In a browser on a running control plane: Settings showed the command as it was typed, and the pages of a finished and a failed one showed the step and its log.",
+      "source": "the commands in tests[], and the runs of metrics[]"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "saving the command from this build on an API of main",
+      "why": "the running control plane is a build from before #4760 was merged, and a save deploys on a machine that was busy with timed disk runs; the unit test covers what is sent"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit. An app keeps its release command and runs it; PATCH /v1/apps/:id with release_cmd null takes it off."
+}

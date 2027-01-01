@@ -1,0 +1,16 @@
+{
+  "label": "AA2",
+  "protocol": "isolated-file-copy-local-windows-v3",
+  "samples": 20,
+  "writes": 800,
+  "deleteP95Ms": 1382.1227669999935,
+  "writeP95Ms": 9.163135000009788,
+  "oracleFailures": 0,
+  "early": 0,
+  "late": 0,
+  "completionLate": 0,
+  "fixedBarrierSchedulePass": true,
+  "cleanup": 20,
+  "maxDispatchLagMs": 10.658982000022661,
+  "admitted": true
+}

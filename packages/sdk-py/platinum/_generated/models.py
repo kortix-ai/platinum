@@ -4,9 +4,1277 @@
 from __future__ import annotations
 
 from enum import Enum
-from typing import Any
+from typing import Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field, RootModel, conint
+from pydantic import (AwareDatetime, BaseModel, ConfigDict, Field, RootModel,
+                      conint, constr)
+
+
+class Kind(Enum):
+    app_down = 'app_down'
+    deploy_failed = 'deploy_failed'
+    cpu = 'cpu'
+    memory = 'memory'
+    disk = 'disk'
+
+
+class State(Enum):
+    """
+    `no_data`: nothing has been measured yet to judge by.
+    """
+    ok = 'ok'
+    firing = 'firing'
+    off = 'off'
+    no_data = 'no_data'
+
+
+class AppAlert(BaseModel):
+    kind: Kind
+    on: bool
+    is_default: bool = Field(..., description='Nothing about it was changed, or it was changed back.')
+    threshold: float | None = Field(..., description='The limit, in `unit`; null for a kind that measures no number.')
+    unit: str | None
+    for_minutes: int | None = Field(..., description='How long it lasts before it is told of; null for a kind that is a moment.')
+    email: bool = Field(..., description="Told to the organization's owners and admins by mail.")
+    webhook: bool = Field(..., description="Told to the organization's webhooks.")
+    state: State = Field(..., description='`no_data`: nothing has been measured yet to judge by.')
+    since: AwareDatetime | None = Field(..., description='Since when it is in that state, where that is known.')
+    value: float | None = Field(..., description='What was measured when it fired.')
+
+
+class Resolution(Enum):
+    """
+    Why it is over; null while it lasts.
+    """
+    recovered = 'recovered'
+    asleep = 'asleep'
+    stopped = 'stopped'
+    off = 'off'
+    NoneType_None = None
+
+
+class Channel(Enum):
+    email = 'email'
+    webhook = 'webhook'
+
+
+class Of(Enum):
+    fired = 'fired'
+    resolved = 'resolved'
+
+
+class Notice(BaseModel):
+    channel: Channel
+    of: Of
+    at: AwareDatetime
+    to: int = Field(..., description='How many it is for.')
+    sent: int = Field(..., description='How many of them it was sent to. A webhook counts once its delivery is written; `GET /v1/webhooks/{id}/deliveries` says how that went.')
+    skipped: str | None = Field(..., description='Why it is not sent, or not to everybody: `over` before it went out, `newer` when a later alert tells it, `off`, `stopped`, `late` after 24 hours of trying, `no_mail` where mail is not set up, `nobody` to send it to, `untold` when nobody was told that it fired.')
+
+
+class AppAlertEvent(BaseModel):
+    id: str
+    kind: Kind
+    ref: str | None = Field(..., description='For `deploy_failed`, the deployment that failed.')
+    fired_at: AwareDatetime
+    resolved_at: AwareDatetime | None
+    resolution: Resolution | None = Field(..., description='Why it is over; null while it lasts.')
+    value: float | None = Field(..., description='For `cpu`, `memory` and `disk`, percent as it fired. When a VM reported nothing it is the least it can be, and `detail` says so.')
+    limit: float | None
+    detail: str | None
+    notices: list[Notice] = Field(..., description='What was told of it.')
+
+
+class Format(Enum):
+    otlp = 'otlp'
+    jsonl = 'jsonl'
+
+
+class Status(Enum):
+    """
+    `failing`: the last try failed; lines wait and are sent later. `off`: it took nothing for 3 days and is not tried any more, until it is changed. `no_data`: there was no line for it yet.
+    """
+    ok = 'ok'
+    failing = 'failing'
+    off = 'off'
+    no_data = 'no_data'
+
+
+class Error(Enum):
+    """
+    Why there was no answer. `address`: it leads to an address that is private, or ours. `name`: its name was not found. `key`: we cannot read the stored address any more; send it again.
+    """
+    address = 'address'
+    name = 'name'
+    timeout = 'timeout'
+    certificate = 'certificate'
+    unreachable = 'unreachable'
+    key = 'key'
+    NoneType_None = None
+
+
+class AppLogTarget(BaseModel):
+    """
+    A place the log lines of apps are sent to. Its address and headers are not shown again: `host` and `header_names` say which it is. The counts are of the region that is asked.
+    """
+    id: str
+    format: Format
+    host: str
+    header_names: list[str]
+    app_id: str | None = Field(..., description='Null: all apps of the organization, also those to come.')
+    status: Status = Field(..., description='`failing`: the last try failed; lines wait and are sent later. `off`: it took nothing for 3 days and is not tried any more, until it is changed. `no_data`: there was no line for it yet.')
+    since: AwareDatetime | None
+    http_status: int | None = Field(..., description='What the target last answered; null when it gave no answer.')
+    error: Error | None = Field(..., description='Why there was no answer. `address`: it leads to an address that is private, or ours. `name`: its name was not found. `key`: we cannot read the stored address any more; send it again.')
+    last_sent_at: AwareDatetime | None
+    sent_lines: int
+    sent_bytes: int = Field(..., description='Before they were compressed.')
+    dropped_lines: int = Field(..., description='Lines that were never sent: 24 hours or 64 MiB waited already, or the target refused them. A line in the target says so too, where it was our doing.')
+    waiting_bytes: int
+    oldest_waiting_at: AwareDatetime | None
+    created_at: AwareDatetime
+    updated_at: AwareDatetime
+
+
+class Size(Enum):
+    """
+    4 GB of memory per vCPU; disk is the runner image plus 14 GB free per 2 vCPU. A size past the per-sandbox caps (cpu 16, ram 32 GB and disk 100 GB without a root volume, and the plan's) is refused.
+    """
+    field_2vcpu = '2vcpu'
+    field_4vcpu = '4vcpu'
+    field_8vcpu = '8vcpu'
+    field_16vcpu = '16vcpu'
+    field_32vcpu = '32vcpu'
+
+
+class Image(Enum):
+    ubuntu_2404 = 'ubuntu-2404'
+    ubuntu_2204 = 'ubuntu-2204'
+
+
+class RunnerCacheRequest(BaseModel):
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    tag: constr(pattern=r'^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$') = Field(..., description='The cache, per organization. Made on first use (empty).')
+    path: str = Field(..., description='Absolute mount path in the VM (volume mount rules: not under /var, no overlap with other mounts).')
+    size_gb: conint(ge=1, le=1000) | None = Field(None, description="The room this VM's copy has: it is made at (or, from an existing version, grown to) the smallest volume size class that holds size_gb (10, 50, 100, 250, 500 or 1024 GiB). A copy cannot grow while it is mounted. Past the organization's per-volume limit: 400 cache_size_over_limit. Absent: the size a new volume or fork of the organization gets, growing on demand between runs.")
+
+
+class RunnerCache(BaseModel):
+    tag: str
+    path: str
+    volume_id: str | None = Field(..., description="The cache version this VM's copy started from; null when the cache had none (first use).")
+    fork_volume_id: str = Field(..., description="This VM's own copy, mounted at path.")
+
+
+class RunnerInfo(BaseModel):
+    size: str
+    image: str
+    expires_at: AwareDatetime
+    caches: list[RunnerCache]
+
+
+class Outcome(Enum):
+    """
+    promoting: becomes the cache's next version once the VM's mount has saved, unless a later finish already won.
+    """
+    promoting = 'promoting'
+    discarding = 'discarding'
+
+
+class Cache(BaseModel):
+    tag: str | None = None
+    path: str | None = None
+    fork_volume_id: str | None = None
+    outcome: Outcome | None = Field(None, description="promoting: becomes the cache's next version once the VM's mount has saved, unless a later finish already won.")
+    reason: str | None = None
+
+
+class RunnerFinished(BaseModel):
+    id: str
+    success: bool
+    deleted: bool
+    finished_at: AwareDatetime | None = None
+    caches: list[Cache]
+    error: str | None = None
+    code: str | None = Field(None, description='delete_failed (502): the VM could not be deleted; the verdict on its caches stands and its ttl still deletes it.')
+
+
+class RunnerLimits(BaseModel):
+    api_runners: int = Field(..., description='The most API runner VMs live at once (429 runner_limit_reached past it).')
+    api_runner_vcpus: int = Field(..., description='The most vCPUs one API runner VM may have (403 runner_size_over_cap).')
+    runners: int = Field(..., description='The most runner VMs of every kind live at once (429 runner_limit).')
+
+
+class RunnerLiveRegions(BaseModel):
+    """
+    With ?regions=all: the regions that did not answer (their runners are not in the counts).
+    """
+    unavailable: list[str]
+
+
+class RunnerCacheEntry(BaseModel):
+    tag: str | None = None
+    volume_id: str | None = Field(None, description='The current version; null before a first successful finish.')
+    size_gb: int | None = None
+    used_bytes: int | None = None
+    versions: int | None = Field(None, description='Versions promoted so far.')
+    open_copies: int | None = Field(None, description='Copies held by runner VMs, not yet settled.')
+    last_used_at: AwareDatetime | None = None
+    committed_at: AwareDatetime | None = None
+    created_at: AwareDatetime | None = None
+
+
+class BlockedProtocol(Enum):
+    tcp = 'tcp'
+    udp = 'udp'
+    icmp = 'icmp'
+    icmpv6 = 'icmpv6'
+    dns = 'dns'
+    other = 'other'
+
+
+class BlockedVia(Enum):
+    """
+    proxy: refused by name on :80/:443. firewall: dropped by address (recorded at up to 10 per second per deny rule, burst 20). dns: a name the policy does not allow.
+    """
+    proxy = 'proxy'
+    firewall = 'firewall'
+    dns = 'dns'
+
+
+class BlockedReason(Enum):
+    """
+    Why live is false.
+    """
+    sandbox_not_running = 'sandbox_not_running'
+    host_unsupported = 'host_unsupported'
+
+
+class BlockedConnection(BaseModel):
+    """
+    One denied egress destination, aggregated per (destination, port, protocol). Never carries a URL path, a header, a body or a query string.
+    """
+    destination: constr(max_length=253) = Field(..., description='The SNI or Host name the proxy refused, the DNS name the resolver refused, or the IPv4/IPv6 address the firewall dropped.')
+    port: conint(ge=0, le=65535) = Field(..., description='0 for a protocol without ports (ICMP).')
+    protocol: BlockedProtocol
+    via: BlockedVia
+    count: conint(ge=1)
+    first_seen: AwareDatetime
+    last_seen: AwareDatetime
+
+
+class BlockedConnections(BaseModel):
+    """
+    The egress this sandbox's network policy denied, newest first. Held in the host-agent's memory, at most `capacity` entries per sandbox (the least recently seen is evicted); cleared when the sandbox's network interface is created again (start, resume, restore, migrate) and when the host-agent restarts.
+    """
+    sandbox_id: str
+    live: bool = Field(..., description="true when the running sandbox's host answered. false: see reason.")
+    state: str
+    reason: BlockedReason | None = None
+    capacity: int
+    evicted: int = Field(..., description='Entries evicted since the buffer was created.')
+    firewall_recording: bool = Field(..., description='false: this host cannot record firewall drops (they are still enforced); proxy and DNS refusals are recorded either way.')
+    entries: list[BlockedConnection]
+
+
+class SandboxScheduleRunStatus(Enum):
+    """
+    ok=exit 0, failed=nonzero exit, timed_out=killed at timeout_s, error=the run could not start or was lost (see error).
+    """
+    ok = 'ok'
+    failed = 'failed'
+    timed_out = 'timed_out'
+    error = 'error'
+
+
+class SandboxScheduleLastRun(BaseModel):
+    at: AwareDatetime
+    status: SandboxScheduleRunStatus
+    exit_code: int | None
+    duration_ms: int | None
+    error: str | None
+
+
+class SandboxSchedule(BaseModel):
+    """
+    A cron schedule of one sandbox (flags.sandbox_schedules). At each due minute (UTC) the sandbox is started if it is stopped, cmd runs as a managed process with a deadline of timeout_s, and the sandbox is stopped again once the process exits if stop_after is set and the run was what started it. A due minute that finds the last run still going is skipped.
+    """
+    id: str
+    sandbox_id: str
+    cron: str = Field(..., description='Five fields (minute hour day-of-month month day-of-week) or @hourly/@daily/@weekly/@monthly/@yearly, in UTC.')
+    cmd: list[str]
+    timeout_s: int
+    stop_after: bool
+    next_run_at: AwareDatetime
+    running: bool = Field(..., description='A run of this schedule is in progress.')
+    last_run: SandboxScheduleLastRun | None = Field(..., description='The latest finished run (at = when it started); null before the first one finishes.')
+    created_at: AwareDatetime
+
+
+class SandboxKey(BaseModel):
+    """
+    An API key confined to one sandbox (scope sandbox:<id>): it acts on that sandbox and its direct children, and creates sandboxes only as its children. Revoking a key revokes every key minted from it.
+    """
+    id: str
+    name: str
+    prefix: str = Field(..., description='The leading part of the token, to tell keys apart.')
+    scopes: list[str]
+    sandbox_id: str
+    parent_key_id: str | None = Field(..., description='The key that minted this one; null when a session did.')
+    created_at: AwareDatetime
+    expires_at: AwareDatetime
+
+
+class SandboxKeyMinted(SandboxKey):
+    """
+    A new sandbox key with its token. The token is returned once, here, and never again.
+    """
+    token: str
+
+
+class BrowserLiveMode(Enum):
+    """
+    view: watch. control: watch and send mouse, keys and text. drive: control, and open, close and move tabs on the public web (go to an address, back, forward, stop).
+    """
+    view = 'view'
+    control = 'control'
+    drive = 'drive'
+
+
+class BrowserHandoffStatus(Enum):
+    active = 'active'
+    done = 'done'
+    failed = 'failed'
+    timeout = 'timeout'
+
+
+class BrowserHandoffBlock(Enum):
+    """
+    What connections made with the browser's CDP URL (the agent's) lose while a handoff is active. Live links are not held.
+    """
+    input = 'input'
+    all = 'all'
+
+
+class BrowserLiveUrl(BaseModel):
+    """
+    A live link: the browser's screen for someone who must not hold its CDP URL. The scope is enforced by the control plane, not by the page: a view link watches; a control link also sends mouse, keys and text. Neither can run script, read cookies, storage or network traffic, or navigate to a new URL. It dies at expires_at (for new connections), on DELETE, and on POST /cdp-url {rotate}.
+    """
+    id: str = Field(..., description='lvl_<ulid>: DELETE /v1/browsers/{id}/live-url/{link} revokes it.')
+    mode: BrowserLiveMode
+    url: str = Field(..., description='The page to show or embed in an iframe (<web app>/live#<cdp_url>). The link rides in the fragment, which no server sees.')
+    cdp_url: str = Field(..., description='wss://… The same link as a CDP WebSocket URL, for a viewer of your own. Commands outside the scope answer a CDP error.')
+    screen_url: str | None = Field(..., description="wss://… A headful browser's whole screen for the same link: an RFB (VNC) stream inside a WebSocket (subprotocol `binary`), for noVNC or any RFB 3.8 client. It carries the screen only: keys and pointer sent on it never reach the browser; a control link sends input over cdp_url (Input.dispatch*), which reaches the page only. No clipboard either way. null for a headless browser, whose view is the CDP screencast; for a drive link, which can send a tab to a private address that the display would show (mint a view link beside it for the screen); and while display streaming (flags.browser_display_stream, early access) is off for the organization.")
+    expires_at: str
+    allowed_origins: list[str] | None = Field(None, description='Only on a link limited to origins: the origins as you named them, each written as its origin.')
+    allow_subdomains: bool | None = Field(None, description="Only on a link limited to origins: whether each origin's site and its subdomains are allowed.")
+    origin_rules: list[str] | None = Field(None, description='Only on a link limited to origins: what the browser enforces, `https://www.example.com` (that origin) or `https://*.example.com` (the site and every host under it).')
+
+
+class BrowserHandoff(BaseModel):
+    """
+    A person has, or had, the browser. While `active`, connections made with the browser's CDP URL (the agent's) lose what would race the person (block input: Input, navigation, tab and dialog commands; block all: everything but what keeps the browser responsive), answered with a CDP error, and their Network and Fetch events lose bodies, cookies and credentials. Live links are not held.
+    """
+    id: str = Field(..., description='hnd_<ulid>')
+    status: BrowserHandoffStatus
+    block: BrowserHandoffBlock
+    instructions: str | None
+    started_at: str
+    expires_at: str = Field(..., description='When an active handoff ends by itself, as timeout.')
+    ended_at: str | None
+    note: str | None = Field(..., description='What the person or the API said when it ended.')
+
+
+class Status1(Enum):
+    """
+    Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`. `deleting`: deleted (no list shows it), its sandbox still going; only for an organization with instant release.
+    """
+    starting = 'starting'
+    running = 'running'
+    unresponsive = 'unresponsive'
+    pausing = 'pausing'
+    paused = 'paused'
+    resuming = 'resuming'
+    failed = 'failed'
+    deleting = 'deleting'
+    deleted = 'deleted'
+
+
+class LastPersistError(BaseModel):
+    """
+    Why the latest save at a stop failed (the stop happened anyway); null once a save succeeds. code is a save-profile code such as browser_profile_save_failed or not_found.
+    """
+    code: str
+    message: str
+    at: str
+
+
+class Egress(Enum):
+    direct = 'direct'
+    residential = 'residential'
+    fixed = 'fixed'
+
+
+class Auto(BaseModel):
+    """
+    mode "auto" only: the browser's egress now (direct: the datacenter address; residential: the managed exit, proxy then shows it; fixed: the create gave proxy), the exit's country, the hosts it reaches directly while on the exit, and the egress changes it made.
+    """
+    egress: Egress | None = None
+    country: str | None = None
+    direct: list[str] | None = None
+    changes: conint(ge=0) | None = None
+
+
+class Viewport(BaseModel):
+    """
+    The page viewport the create asked for (window.innerWidth x innerHeight); null: the window its fingerprint drew.
+    """
+    width: int
+    height: int
+
+
+class Status2(Enum):
+    """
+    recording: it is still being recorded (its browser runs); the MP4 holds what is stored so far. ready: it ended.
+    """
+    recording = 'recording'
+    ready = 'ready'
+
+
+class EndReason(Enum):
+    """
+    Why it ended: its browser was paused (by the API, its idle timeout or its maximum run time) or deleted; a handoff with block "all" began; it reached its maximum length or size; or the recorder failed. A recording of a browser paused by its idle timeout or maximum run time can gain its last seconds when the browser next runs. null while recording.
+    """
+    paused = 'paused'
+    deleted = 'deleted'
+    handoff = 'handoff'
+    limit = 'limit'
+    error = 'error'
+    NoneType_None = None
+
+
+class ContentType(Enum):
+    video_mp4 = 'video/mp4'
+
+
+class BrowserRecording(BaseModel):
+    """
+    One running period of a browser created with `record: true`, as an H.264 MP4: the pixels of the tab the agent was on, as the live view shows them. A pause ends it; so do a handoff with block "all" (nothing is recorded until it ends), its maximum length or size (the next starts at once) and the browser's delete.
+    """
+    id: str = Field(..., description='brec_<ulid>')
+    browser_id: str
+    status: Status2 = Field(..., description='recording: it is still being recorded (its browser runs); the MP4 holds what is stored so far. ready: it ended.')
+    started_at: str = Field(..., description='When its first frame was taken.')
+    ended_at: str | None = Field(..., description='When its last frame was taken; null while recording.')
+    end_reason: EndReason | None = Field(..., description='Why it ended: its browser was paused (by the API, its idle timeout or its maximum run time) or deleted; a handoff with block "all" began; it reached its maximum length or size; or the recorder failed. A recording of a browser paused by its idle timeout or maximum run time can gain its last seconds when the browser next runs. null while recording.')
+    duration_ms: conint(ge=0) = Field(..., description='From its first frame to its last (or to the last one stored, while recording). A still screen is one frame shown for as long as it was still.')
+    size_bytes: conint(ge=0) = Field(..., description="The MP4's size.")
+    width: int | None = Field(..., description="The video's width in pixels: the tab's, scaled down to fit 1280x800.")
+    height: int | None
+    content_type: ContentType
+    expires_at: str | None = Field(..., description='When it is erased (its retention after it ended). null while recording.')
+
+
+class BrowserAttachedExtension(BaseModel):
+    id: str = Field(..., description='bex_… in your extension store.')
+    name: str
+    version: str
+    chrome_id: str = Field(..., description='The ID Chromium gives it: chrome-extension://<chrome_id>/.')
+
+
+class BrowserExtension(BaseModel):
+    id: str = Field(..., description='bex_<ulid>.')
+    name: str = Field(..., description="The upload's `name`, else the manifest's (localized from its default locale).")
+    version: str
+    description: str | None
+    chrome_id: str = Field(..., description="The ID Chromium gives it in every browser: its manifest `key`'s (a CRX's key is put into the manifest, so a Chrome Web Store extension keeps its store ID), else one derived from the folder it is loaded from, the same for every browser.")
+    permissions: list[str] = Field(..., description='API permissions it asks for, optional ones included.')
+    host_permissions: list[str] = Field(..., description='Host patterns it asks for, optional ones and content script matches included.')
+    allowed_permissions: list[str] = Field(..., description='The dangerous permissions the upload allowed by name (allow_permissions).')
+    restricted_blockers: list[str] = Field(..., description='Why a browser with cdp_access "restricted" or started from a sealed profile refuses it: each permission it asks for that is not on the allowlist those browsers take, file-reaching host patterns, and content scripts that run in an isolated world (without "world": "MAIN"). Computed from today\'s rules on every read and create. Empty: any browser takes it.')
+    size_bytes: int = Field(..., description="The upload's size.")
+    unpacked_bytes: int
+    files: int
+    sha256: str = Field(..., description='SHA-256 of the upload, hex.')
+    created_at: str
+
+
+class Solve(Enum):
+    """
+    auto: the browser solves the CAPTCHAs it meets by itself. manual: only on POST /v1/browsers/{id}/captcha/solve.
+    """
+    auto = 'auto'
+    manual = 'manual'
+    off = 'off'
+
+
+class BrowserCaptcha(BaseModel):
+    """
+    CAPTCHA solving (docs/browsers-captcha.md): "off", or the mode and the caps in force for this browser.
+    """
+    solve: Solve = Field(..., description='auto: the browser solves the CAPTCHAs it meets by itself. manual: only on POST /v1/browsers/{id}/captcha/solve.')
+    max_solves: int | None = Field(None, description="The most solves this browser may ask for in its life (the create's, or the platform default when lower).")
+    max_spend_usd: float | None = Field(None, description='The most this browser may spend on solves, USD.')
+    share_custom_proxy: bool | None = Field(None, description="Whether a custom proxy's address and credentials may go to the solver for IP-bound CAPTCHAs.")
+
+
+class Type(Enum):
+    """
+    datadome: DataDome's "slide right" CAPTCHA, which the browser drags itself (free; never asked of the solver).
+    """
+    recaptcha_v2 = 'recaptcha_v2'
+    recaptcha_v3 = 'recaptcha_v3'
+    turnstile = 'turnstile'
+    cloudflare_challenge = 'cloudflare_challenge'
+    aws_waf = 'aws_waf'
+    geetest = 'geetest'
+    datadome = 'datadome'
+
+
+class Mode(Enum):
+    auto = 'auto'
+    manual = 'manual'
+
+
+class Status3(Enum):
+    pending = 'pending'
+    passed = 'passed'
+    solved = 'solved'
+    failed = 'failed'
+
+
+class Method(Enum):
+    waited = 'waited'
+    solver = 'solver'
+
+
+class BrowserCaptchaSolve(BaseModel):
+    """
+    One CAPTCHA the browser met: passed by waiting (free), solved (billed), or failed (free).
+    """
+    id: str = Field(..., description='cap_<ulid>')
+    type: Type = Field(..., description='datadome: DataDome\'s "slide right" CAPTCHA, which the browser drags itself (free; never asked of the solver).')
+    host: str | None = Field(None, description="The page's host (never its path).")
+    mode: Mode | None = None
+    status: Status3
+    method: Method | None = None
+    code: str | None = Field(None, description='Why it failed: captcha_limit_reached, solver_unavailable, solver_out_of_balance, captcha_unsolvable, captcha_unsupported, needs_own_exit, solver_timeout, ...')
+    via_exit: bool | None = Field(None, description="Solved through the browser's own proxy (IP-bound types, with captcha.share_custom_proxy; a managed exit is never given to the solver).")
+    price_usd: float = Field(..., description='What this solve cost; 0 unless solved.')
+    latency_ms: int | None = None
+    created_at: str
+    settled_at: str | None = None
+
+
+class Type1(Enum):
+    custom = 'custom'
+    managed = 'managed'
+
+
+class Network(Enum):
+    """
+    Managed proxy with targeting only: the exit pool.
+    """
+    residential = 'residential'
+    mobile = 'mobile'
+
+
+class StrictTarget(Enum):
+    """
+    Managed proxy with targeting only, and only when asked for: an exit placed outside the state or city fails the create.
+    """
+    boolean_True = True
+
+
+class BrowserProxyView(BaseModel):
+    type: Type1
+    server: str | None = Field(..., description='scheme://host:port of a custom proxy, never with credentials; null for a managed one.')
+    authenticated: bool = Field(..., description='Whether a username was given.')
+    exit_ip: str | None = Field(..., description='The exit IP an HTTPS lookup through the proxy saw at start, or the one the CAPTCHA ladder moved a managed browser to (same country and timezone offset); null when the lookup did not answer.')
+    country: str | None = Field(..., description='ISO 3166-1 alpha-2 the browser presents as.')
+    timezone: str | None = Field(..., description='IANA zone the browser runs in.')
+    locale: str | None = Field(..., description='BCP 47 locale the browser runs in (navigator.language, Intl, Accept-Language).')
+    state: str | None = Field(None, description='Managed proxy with targeting only: the ISO 3166-2 state asked for, e.g. US-CA.')
+    city: str | None = Field(None, description='Managed proxy with targeting only: the city asked for.')
+    asn: int | None = Field(None, description='Managed proxy with targeting only: the autonomous system number asked for.')
+    network: Network | None = Field(None, description='Managed proxy with targeting only: the exit pool.')
+    exit_city: str | None = Field(None, description='Managed proxy with targeting only: the city an exit-IP lookup placed the exit in; null when it did not say.')
+    strict_target: StrictTarget | None = Field(None, description='Managed proxy with targeting only, and only when asked for: an exit placed outside the state or city fails the create.')
+    exit_region: str | None = Field(None, description='Managed proxy with targeting only: the region (state) the lookup placed the exit in.')
+    exit_asn: int | None = Field(None, description="Managed proxy with targeting only: the autonomous system number of the exit's network, as the lookup named it; null when it did not say.")
+    exit_in_target: bool | None = Field(None, description='Managed proxy with targeting only: true when the lookup placed the exit in the state, city and ASN asked for, false when it did not, null when it did not say or nothing it checks was asked. An ASN outside fails the create (500 proxy_exit_asn_mismatch); a state or city outside only with strict_target (500 proxy_exit_outside_target).')
+
+
+class Type2(Enum):
+    """
+    Optional: a body with `server` is a custom proxy.
+    """
+    custom = 'custom'
+
+
+class BrowserProxy1(BaseModel):
+    """
+    A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, up to three exits, then the create fails with 500 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null. A managed proxy's state, city, asn and network "mobile" are targeting, off until the deployment turns on residential.targeting_enabled (or turns it on for the organization): a combination no residential provider of the deployment serves (or any, while it is off) is refused with 400 residential_targeting_unsupported, naming each provider's limit; a malformed one with 400 proxy_invalid. An exit in another network than the asn is replaced by another exit (up to three, within the same 10 s), and the create fails with 500 proxy_exit_asn_mismatch when none matches; city and state are checked against the exit lookup best effort (exit_city, exit_region, exit_in_target), and with strict_target an exit outside them is replaced the same way, then fails the create with 500 proxy_exit_outside_target.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    type: Type2 | None = Field(None, description='Optional: a body with `server` is a custom proxy.')
+    server: constr(max_length=1024) = Field(..., description='http://, https:// or socks5:// host:port. Credentials may ride in it (user:pass@) instead of beside it, not both.')
+    username: constr(max_length=255) | None = None
+    password: constr(max_length=255) | None = Field(None, description='Sealed at rest; never returned, logged or echoed in an error.')
+    country: constr(pattern=r'^[A-Za-z]{2}$') | None = Field(None, description='ISO 3166-1 alpha-2 the browser presents as: its timezone and languages. It routes nothing: the exit is wherever your proxy sends traffic. Omitted: the country an exit-IP lookup through the proxy reports.')
+
+
+class Type3(Enum):
+    managed = 'managed'
+
+
+class Network1(Enum):
+    """
+    Exit pool: residential (the default) or mobile (exits on mobile carriers).
+    """
+    residential = 'residential'
+    mobile = 'mobile'
+
+
+class BrowserProxy2(BaseModel):
+    """
+    A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, up to three exits, then the create fails with 500 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null. A managed proxy's state, city, asn and network "mobile" are targeting, off until the deployment turns on residential.targeting_enabled (or turns it on for the organization): a combination no residential provider of the deployment serves (or any, while it is off) is refused with 400 residential_targeting_unsupported, naming each provider's limit; a malformed one with 400 proxy_invalid. An exit in another network than the asn is replaced by another exit (up to three, within the same 10 s), and the create fails with 500 proxy_exit_asn_mismatch when none matches; city and state are checked against the exit lookup best effort (exit_city, exit_region, exit_in_target), and with strict_target an exit outside them is replaced the same way, then fails the create with 500 proxy_exit_outside_target.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    type: Type3
+    country: constr(pattern=r'^[A-Za-z]{2}$') | None = Field(None, description="Exit country, e.g. US. Omitted: any (or the state's country).")
+    state: constr(max_length=16) | None = Field(None, description="ISO 3166-2 state or region, e.g. US-CA (or CA with country US). Its country must be `country`. Sets the browser's timezone where the state names one (US, CA, AU).")
+    city: constr(max_length=200) | None = Field(None, description='City name as commonly spelled in English, e.g. "New York". Needs a country or a state. The fingerprint follows the exit the lookup finds.')
+    asn: conint(ge=1, le=4294967295) | constr(max_length=16) | None = Field(None, description='Autonomous system number of the exit\'s network, e.g. 7922 or "AS7922".')
+    network: Network1 | None = Field(None, description='Exit pool: residential (the default) or mobile (exits on mobile carriers).')
+    strict_target: bool | None = Field(None, description='true: fail the create (500 proxy_exit_outside_target) when the exit lookup places the exit outside the state or city, instead of reporting it. Needs a state or a city.')
+
+
+class BrowserProxy(RootModel[BrowserProxy1 | BrowserProxy2]):
+    root: BrowserProxy1 | BrowserProxy2 = Field(..., description='A custom proxy is carried by a forwarder inside the browser VM; a managed one is the sandbox residential proxy (network.residential_proxy: billed per GiB, for organizations that have bought credits; 400 residential_proxy_unavailable, 402 residential_proxy_requires_payment, 503 residential_proxy_budget_exhausted). The timezone and languages follow the proxy `country`, else the exit country; WebRTC never sends UDP around the proxy. A custom proxy that refuses its credentials fails the create with 400 proxy_auth_failed; one that cannot be reached, 500 proxy_unreachable. A managed proxy whose exit answers neither the exit-IP lookup nor a second request fails it with 500 proxy_exit_unreachable, as does one whose exit reaches neither DNS-over-HTTPS resolver. A managed proxy with a country serves only from an exit a lookup places in that country: an exit elsewhere is replaced, up to three exits, then the create fails with 500 proxy_exit_country_mismatch; an exit no lookup can place, asked twice, fails it with 503 proxy_exit_unverified (temporary). Without a country, a failed lookup only leaves exit_ip null. A managed proxy\'s state, city, asn and network "mobile" are targeting, off until the deployment turns on residential.targeting_enabled (or turns it on for the organization): a combination no residential provider of the deployment serves (or any, while it is off) is refused with 400 residential_targeting_unsupported, naming each provider\'s limit; a malformed one with 400 proxy_invalid. An exit in another network than the asn is replaced by another exit (up to three, within the same 10 s), and the create fails with 500 proxy_exit_asn_mismatch when none matches; city and state are checked against the exit lookup best effort (exit_city, exit_region, exit_in_target), and with strict_target an exit outside them is replaced the same way, then fails the create with 500 proxy_exit_outside_target.')
+
+
+class BrowserCdpUrl(BaseModel):
+    cdp_url: str = Field(..., description='wss://… with ?t=<token>. Pass to Playwright `chromium.connectOverCDP(cdp_url)`. Connecting to a paused browser resumes it.')
+    cdp_url_direct: str | None = Field(None, description='Only with direct routing (off by default, per organization): the same URL and token on the host that runs the browser, one network hop shorter per CDP round trip. Refused while a person has control (a handoff) or once the grant is off; cdp_url always works.')
+    expires_at: str
+
+
+class CdpAccess(Enum):
+    """
+    On the create's answer: what a holder of a CDP URL may do, as created. It never changes.
+    """
+    full = 'full'
+    restricted = 'restricted'
+
+
+class Format1(Enum):
+    """
+    state: a Playwright storageState (cookies and localStorage). full: the whole Chromium user-data-dir (IndexedDB, service workers, saved passwords and the rest), kept as sealed tar.zst versions. cookie_count, origins and state_bytes are 0 on a full profile; archive describes it.
+    """
+    state = 'state'
+    full = 'full'
+
+
+class BrowserProfileCostBreakdown(BaseModel):
+    """
+    The network part of the estimate, in US dollars at the list per-GiB prices.
+    """
+    egress: float
+    residential: float
+
+
+class BrowserProfileUsage(BaseModel):
+    """
+    What the browsers started from a saved profile sent: this region's browsers, deleted ones included, over the hourly rows the meter keeps (30 days after they settle). Network only; a browser's compute is in GET /v1/browsers/{id} usage. An estimate, like a browser's: the newest minute or two is not in it.
+    """
+    profile_id: str
+    estimate: bool = Field(..., description='Always true: these numbers are an estimate, not the bill.')
+    browsers: int = Field(..., description="This region's browsers started from the profile, deleted ones included.")
+    egress_bytes: int = Field(..., description="Bytes those browsers sent out, the residential proxy's included.")
+    residential_bytes: int = Field(..., description="Bytes through the residential (managed) proxy, both directions: the profile's exit. Billed on top of egress.")
+    estimated_cost_usd: float = Field(..., description='The sum of breakdown_usd.')
+    breakdown_usd: BrowserProfileCostBreakdown
+
+
+class Source(Enum):
+    capture = 'capture'
+    upload = 'upload'
+
+
+class BrowserProfileArchive(BaseModel):
+    """
+    One kept version of a full profile.
+    """
+    version: conint(ge=1)
+    bytes: int = Field(..., description='The tar.zst, as GET /v1/browsers/profiles/{id}/archive returns it.')
+    unpacked_bytes: int = Field(..., description='The tar stream it decompresses to.')
+    files: int
+    chromium_version: str = Field(..., description='The Chromium that wrote it, from its Last Version file. It never loads into an older one (409 profile_chromium_newer).')
+    sha256: str = Field(..., description='Of the tar.zst.')
+    source: Source
+    browser_id: str | None = Field(..., description='The browser a capture came from.')
+    saved_at: AwareDatetime
+
+
+class BrowserFile(BaseModel):
+    """
+    One file of a browser: a page's download, or an upload. Names are one path part: no slash, no leading dot, no control character, at most 255 bytes.
+    """
+    name: constr(max_length=255)
+    size: int = Field(..., description='Bytes.')
+    mime: str = Field(..., description="The type the name's extension says; application/octet-stream when none.")
+    created_at: AwareDatetime
+    sha256: constr(pattern=r'^[0-9a-f]{64}$') = Field(..., description='Of the bytes, hex.')
+
+
+class BrowserUpload(BrowserFile):
+    path: str = Field(..., description="Where the file is in the browser: give it to DOM.setFileInputFiles (Puppeteer: elementHandle.uploadFile(path)). A restricted browser's clients may name these files, and only these, in a file input.")
+
+
+class RunningItem(BaseModel):
+    name: str
+    received_bytes: int
+    total_bytes: int = Field(..., description='0 when the site gave no length.')
+    started_at: AwareDatetime | None
+
+
+class BrowserDownloads(BaseModel):
+    """
+    What the browser's pages downloaded, newest first. Kept on the browser's disk through pause and resume, until deleted. Needs browsers:write (a site picks the names). A browser started from a sealed profile with full CDP answers 403 profile_sealed.
+    """
+    downloads: list[BrowserFile]
+    running: list[RunningItem] = Field(..., description='Downloads still running. They count toward the caps; one without progress for 3 minutes is cancelled. DELETE of its name cancels it.')
+    total_bytes: int
+    max_file_bytes: int = Field(..., description='A download over it is cancelled and not kept.')
+    max_total_bytes: int = Field(..., description='A download that would take the total over it, running ones counted, is cancelled and not kept.')
+    max_files: int = Field(..., description='Files kept in all; one more is cancelled and not kept.')
+    truncated: bool = Field(..., description='More than 1000 files: the newest 1000 are listed.')
+
+
+class BrowserUploads(BaseModel):
+    """
+    The files put into the browser for its pages to upload, newest first.
+    """
+    uploads: list[BrowserUpload]
+    total_bytes: int
+    max_file_bytes: int
+    max_total_bytes: int
+    truncated: bool
+
+
+class BrowserPlatform(Enum):
+    """
+    The operating system a browser's fingerprint presents: its user agent, client hints, screen, GPU and voices agree with it.
+    """
+    linux = 'linux'
+    windows = 'windows'
+    mac = 'mac'
+
+
+class BrowserProfileMachine(BaseModel):
+    """
+    The machine a saved profile is pinned to. Reads show its platform; the rest of the machine (screen, hardware, GPU) follows from it and the profile.
+    """
+    platform: BrowserPlatform
+
+
+class SameSite(Enum):
+    Strict = 'Strict'
+    Lax = 'Lax'
+    None_ = 'None'
+
+
+class Cookie(BaseModel):
+    name: str
+    value: str
+    domain: str
+    path: str | None = None
+    expires: float | None = Field(None, description='Unix seconds; -1 = a session cookie.')
+    httpOnly: bool | None = None
+    secure: bool | None = None
+    sameSite: SameSite | None = None
+
+
+class LocalStorageItem(BaseModel):
+    name: str
+    value: str
+
+
+class Origin(BaseModel):
+    origin: str = Field(..., description='e.g. https://example.com')
+    localStorage: list[LocalStorageItem]
+
+
+class BrowserStorageState(BaseModel):
+    """
+    Playwright's storageState JSON: what `context.storageState()` writes and `newContext({ storageState })` reads. Cookies and localStorage only.
+    """
+    cookies: list[Cookie] | None = None
+    origins: list[Origin] | None = None
+
+
+class Kty(Enum):
+    OKP = 'OKP'
+
+
+class Crv(Enum):
+    Ed25519 = 'Ed25519'
+
+
+class BrowserSigningKeyJwk(BaseModel):
+    """
+    A public key as a JWK, as the key directory lists it.
+    """
+    kty: Kty
+    crv: Crv
+    x: str = Field(..., description='base64url public key.')
+    kid: str = Field(..., description='Its thumbprint.')
+
+
+class BrowserSigningKeySource(Enum):
+    generated = 'generated'
+    uploaded = 'uploaded'
+
+
+class BrowserSigningKeyStatus(Enum):
+    """
+    `retiring`: rotated, still published and signing until retires_at. `retired`: neither.
+    """
+    active = 'active'
+    retiring = 'retiring'
+    retired = 'retired'
+
+
+class BrowserSigningKey(BaseModel):
+    """
+    An organization's own Web Bot Auth signing key: an Ed25519 pair its browsers sign with instead of the platform's key. Reads show the public key only; the private key is stored sealed and never returned.
+    """
+    id: str = Field(..., description="The key's JWK SHA-256 thumbprint (RFC 7638): the `keyid` sites see, and the `key_id` a browser create takes.")
+    name: str | None
+    public_key: BrowserSigningKeyJwk
+    source: BrowserSigningKeySource
+    signature_agent: str = Field(..., description="The Signature-Agent its signatures carry: Platinum's directory for the organization, or the directory URL given at create.")
+    directory_url: str = Field(..., description="Where Platinum serves this key's signed directory. For a key with your own signature_agent it ends in ?authority=<your host>: proxy your /.well-known/http-message-signatures-directory to it.")
+    status: BrowserSigningKeyStatus
+    replaces: str | None = Field(..., description='The key this one rotated.')
+    replaced_by: str | None = Field(..., description='The key that rotated this one.')
+    retires_at: AwareDatetime | None
+    created_at: AwareDatetime
+
+
+class BrowserCredential(BaseModel):
+    """
+    A login your browsers sign in with: a username, a password and an optional TOTP secret, for exact https origins. Reads never show the username, the password or the secret: they are write-only, stored sealed, and typed only by the browser's own login step, in a tab no CDP client can see (POST /v1/browsers/{id}/login). Managing them needs secrets:read or secrets:write (and secrets:use to change origins or login_url); attaching and signing in need browsers:write. Deleting one detaches it from every browser. Enabled per organization: without the grant every route answers 404 credentials_not_enabled.
+    """
+    id: str = Field(..., description='bcr_<ulid>')
+    name: str = Field(..., description='Unique in the organization; credentials are named by it or by id.')
+    origins: list[str] = Field(..., description='The exact https origins (scheme, host, port) the password may be typed on, canonical and sorted.')
+    login_url: str | None = Field(..., description='Where a login starts when the call names no url; on one of the origins.')
+    has_totp: bool = Field(..., description='Whether it holds a TOTP secret, so a login answers a code step by itself.')
+    last_used_at: AwareDatetime | None
+    last_outcome: str | None = Field(..., description="The last login's status (BrowserLogin.status), or error:<code>.")
+    created_at: AwareDatetime
+    updated_at: AwareDatetime
+
+
+class Algorithm(Enum):
+    SHA1 = 'SHA1'
+    SHA256 = 'SHA256'
+    SHA512 = 'SHA512'
+
+
+class BrowserCredentialTotp1(BaseModel):
+    """
+    A TOTP secret: base32 (as a site shows it beside its QR code), an otpauth://totp/ URI, or an object. SHA1, SHA256 or SHA512; 6-8 digits; a 15-120 s period. Never returned; the browser is sent only the codes of the 30-second windows around a login.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    secret: constr(max_length=512)
+    digits: int | None = 6
+    period: int | None = 30
+    algorithm: Algorithm | None = 'SHA1'
+
+
+class BrowserCredentialTotp(RootModel[constr(max_length=2048) | BrowserCredentialTotp1]):
+    root: constr(max_length=2048) | BrowserCredentialTotp1 = Field(..., description='A TOTP secret: base32 (as a site shows it beside its QR code), an otpauth://totp/ URI, or an object. SHA1, SHA256 or SHA512; 6-8 digits; a 15-120 s period. Never returned; the browser is sent only the codes of the 30-second windows around a login.')
+
+
+class BrowserLoginStatus(Enum):
+    """
+    logged_in: typed, and no login form is left (the session's cookies are now the browser's). no_login_form: nothing to type (already signed in, or the page needs a click to show its form). login_failed: the site showed the same form again after a submit (never retried). needs_code: a code is asked for and the credential has no TOTP secret (hand off to a person, POST /v1/browsers/{id}/handoff). other_origin: the page is on an origin the credential does not name, before or after a step (never a success; no session is copied); nothing was typed there. insecure: the page, or any response in it, is not secure https; nothing more was typed. unexpected_form: a form out of order (a second password form, a code with no password before it); nothing more was typed. cross_origin_form: the form would post to another origin or into another window; nothing was typed into it.
+    """
+    logged_in = 'logged_in'
+    no_login_form = 'no_login_form'
+    login_failed = 'login_failed'
+    needs_code = 'needs_code'
+    other_origin = 'other_origin'
+    insecure = 'insecure'
+    unexpected_form = 'unexpected_form'
+    cross_origin_form = 'cross_origin_form'
+
+
+class Typed(BaseModel):
+    """
+    What was typed (never the values).
+    """
+    username: bool
+    password: bool
+    totp: bool
+
+
+class BrowserLogin(BaseModel):
+    status: BrowserLoginStatus
+    credential_id: str
+    credential: str = Field(..., description="The credential's name.")
+    origin: str | None = Field(..., description='The origin the login tab ended on.')
+    typed: Typed = Field(..., description='What was typed (never the values).')
+    steps: int = Field(..., description='Forms submitted (a username page, a password page and a code page are three).')
+    cookies: int = Field(..., description="Cookies copied into the browser's own context on logged_in.")
+    duration_ms: int
+
+
+class Object(Enum):
+    model = 'model'
+
+
+class OwnedBy(Enum):
+    platinum = 'platinum'
+
+
+class InputEnum(Enum):
+    text = 'text'
+    image = 'image'
+
+
+class Modalities(BaseModel):
+    input: list[InputEnum] | None = None
+    output: list[str] | None = None
+
+
+class Capabilities(BaseModel):
+    tools: bool | None = None
+    reasoning: bool | None = None
+
+
+class DataCollection(Enum):
+    deny = 'deny'
+
+
+class Pricing(BaseModel):
+    """
+    USD per 1M tokens.
+    """
+    input: float
+    cached_input: float
+    output: float
+
+
+class InferenceModel(BaseModel):
+    """
+    A model Inference serves. One fixed price per model at all hours; zero data retention.
+    """
+    id: str = Field(..., description='Pass as `model` in chat completions.')
+    object: Object
+    owned_by: OwnedBy
+    name: str | None = None
+    context_length: int | None = Field(None, description='Maximum prompt + output tokens.')
+    max_output_tokens: int | None = None
+    modalities: Modalities | None = None
+    capabilities: Capabilities | None = None
+    reasoning_efforts: list[str] | None = Field(None, description='Accepted `reasoning_effort` values, in order. Empty: no effort control.')
+    zdr: bool | None = Field(None, description='Zero data retention: prompts and outputs are never stored or used for training.')
+    data_collection: DataCollection | None = None
+    pricing: Pricing = Field(..., description='USD per 1M tokens.')
+
+
+class ChatRole(Enum):
+    system = 'system'
+    user = 'user'
+    assistant = 'assistant'
+    tool = 'tool'
+
+
+class ChatMessage(BaseModel):
+    role: ChatRole
+    content: str | list[dict[str, Any]] | None = Field(None, description='A string, or an array of content parts (`{type: "text", text}` and `{type: "image_url", image_url: {url}}` on vision models).')
+    tool_calls: list[dict[str, Any]] | None = None
+    tool_call_id: str | None = None
+    name: str | None = None
+
+
+class StreamOptions(BaseModel):
+    include_usage: bool | None = Field(None, description='Send a final chunk with `usage` (including `cost`).')
+
+
+class ChatCompletionRequest(BaseModel):
+    """
+    The OpenAI chat completions request. Fields not listed are passed through to the model.
+    """
+    model: str = Field(..., description='A model id from GET /v1/inference/models.')
+    messages: list[ChatMessage]
+    stream: bool | None = Field(None, description='Server-sent events, ending with `data: [DONE]`.')
+    stream_options: StreamOptions | None = None
+    max_tokens: int | None = None
+    temperature: float | None = None
+    top_p: float | None = None
+    stop: str | list[str] | None = None
+    tools: list[dict[str, Any]] | None = None
+    tool_choice: str | dict[str, Any] | None = None
+    response_format: dict[str, Any] | None = None
+    reasoning_effort: str | None = Field(None, description="One of the model's `reasoning_efforts`.")
+
+
+class PromptTokensDetails(BaseModel):
+    cached_tokens: int | None = None
+
+
+class CompletionTokensDetails(BaseModel):
+    reasoning_tokens: int | None = None
+
+
+class InferenceUsageCounts(BaseModel):
+    prompt_tokens: int | None = None
+    completion_tokens: int | None = None
+    total_tokens: int | None = None
+    prompt_tokens_details: PromptTokensDetails | None = None
+    completion_tokens_details: CompletionTokensDetails | None = None
+    cost: float | None = Field(None, description='What this request costs, in USD, at the listed price.')
+
+
+class Object1(Enum):
+    chat_completion = 'chat.completion'
+
+
+class Message(BaseModel):
+    role: str | None = None
+    content: str | None = None
+    reasoning_content: str | None = None
+    tool_calls: list[dict[str, Any]] | None = None
+
+
+class Choice(BaseModel):
+    index: int | None = None
+    message: Message | None = None
+    finish_reason: str | None = None
+
+
+class ChatCompletion(BaseModel):
+    id: str
+    object: Object1
+    created: int | None = None
+    model: str
+    choices: list[Choice]
+    usage: InferenceUsageCounts | None = None
+
+
+class InferenceUsageTotals(BaseModel):
+    requests: int
+    input_tokens: float
+    cached_input_tokens: float
+    output_tokens: float
+    cost_usd: float
+
+
+class Bucket(Enum):
+    """
+    Hourly up to 48 h, daily beyond.
+    """
+    hour = 'hour'
+    day = 'day'
+
+
+class Model(InferenceUsageTotals):
+    model: str
+
+
+class Series(InferenceUsageTotals):
+    start: AwareDatetime
+
+
+class InferenceUsage(BaseModel):
+    hours: int
+    days: int | None = None
+    bucket: Bucket = Field(..., description='Hourly up to 48 h, daily beyond.')
+    totals: InferenceUsageTotals
+    models: list[Model]
+    series: list[Series]
+
+
+class Error1(BaseModel):
+    message: str
+    type: str | None = None
+    code: int | str | None = None
+
+
+class InferenceError(BaseModel):
+    """
+    OpenAI error shape.
+    """
+    error: Error1
+
+
+class BrowserEventType(Enum):
+    """
+    Also the webhook event name (x-pt-event).
+    """
+    browser_created = 'browser.created'
+    browser_ready = 'browser.ready'
+    browser_failed = 'browser.failed'
+    browser_paused = 'browser.paused'
+    browser_resumed = 'browser.resumed'
+    browser_deleted = 'browser.deleted'
+
+
+class BrowserEvent(BaseModel):
+    """
+    One browser lifecycle event. A browser.* webhook delivery carries the same object as its `data`.
+    """
+    id: str = Field(..., description='bev_… The same id in the list and in the webhook delivery: dedupe on it.')
+    type: BrowserEventType
+    browser_id: str
+    org_id: str
+    status: str = Field(..., description='The browser status when the event was recorded (a Browser `status` value).')
+    sandbox_id: str | None
+    region: str | None
+    seq: conint(ge=1) = Field(..., description='1, 2, 3… per browser, in the order its events were recorded. Deliveries can arrive out of order: sort by seq. A gap means a missed event: read the list.')
+    occurred_at: AwareDatetime
+    reason: str | None = Field(None, description='Why the browser failed. browser.failed only.')
+
+
+class BrowserEventPage(BaseModel):
+    """
+    Oldest first. Pass next_cursor back as cursor for the next page; null when nothing more is stored.
+    """
+    rows: list[BrowserEvent]
+    has_more: bool
+    next_cursor: str | None
+    retention_days: int = Field(..., description='Events older than this are not returned.')
+
+
+class StoredResourceKind(Enum):
+    """
+    What the volume meter bills.
+    """
+    volume = 'volume'
+    volume_snapshot = 'volume_snapshot'
+    scratch = 'scratch'
+    worker_storage = 'worker_storage'
+
+
+class MountImagePinCommit(BaseModel):
+    commit_id: str
+    sub_paths: list[str]
+    last_used_at: AwareDatetime
+    pinned_until: AwareDatetime
+    logical_bytes: int
+    beyond_retention: bool = Field(..., description="True when the volume's retention alone would have expired this commit (its own retention setting, else the default policy). Always false on a volume whose retention is never_expire.")
+
+
+class BillingEventResource(BaseModel):
+    """
+    The stored resource a `volume.storage` event bills: one volume, scratch disk or Worker storage folder over one span inside one UTC day.
+    """
+    kind: StoredResourceKind
+    id: str = Field(..., description='The volume id; the sandbox id for a scratch disk; `<org>/<worker>` for Worker storage.')
+    name: str | None = Field(..., description='The volume or Worker name when the event was written.')
+    region: str | None = Field(..., description='The region whose meter settled the event.')
+    bytes: int = Field(..., description='The billed bytes over the span: compressed unique bytes for a volume, allocated bytes for a scratch disk, listed bytes for Worker storage.')
+    started_at: AwareDatetime
+    ended_at: AwareDatetime
+    debited_micros: int = Field(..., description='The part of amount_micros taken from the balance. 0 while the org is not enforced.')
+
+
+class Browser1(BaseModel):
+    """
+    Only with include=browser: the browser whose sandbox the charge is for, with its owner tags and saved profile; null for any other sandbox.
+    """
+    id: str
+    metadata: dict[str, str]
+    profile_id: str | None = Field(..., description='The saved profile (bpf_…) the browser started from; null when none.')
+
+
+class App(BaseModel):
+    """
+    Only with include=app: the app whose VM the charge is for, deleted apps included; null for any other sandbox, a build and a volume. A deleted VM still names its app for 30 days.
+    """
+    id: str
+    slug: str
+    pull_request: int | None = Field(None, description='Only when the VM ran a preview of the app: the number of the pull request it was for.')
+
+
+class BillingEvent(BaseModel):
+    """
+    One settled charge. Immutable: use `id` as the idempotency key.
+    """
+    id: str
+    cursor: str = Field(..., description='Pass back as `?cursor=` to read the events after this one.')
+    sandbox_id: str | None
+    event_type: str = Field(..., description='The meter, e.g. `sandbox.uptime`, `sandbox.egress`, `template.build`, `volume.storage`.')
+    size_class: str | None = Field(..., description='The priced unit (`cpu`, `ram_gib`, `gpu`, `storage`, ...). For `volume.storage`, the resource kind.')
+    quantity: float = Field(..., description='Units of size_class. GiB-hours for `volume.storage`.')
+    unit_price_micros: float = Field(..., description='µ$ per unit (per GiB-hour for `volume.storage`).')
+    amount_micros: int = Field(..., description='The metered charge in µ$.')
+    ts: AwareDatetime = Field(..., description='When the charge settled.')
+    resource: BillingEventResource | None = Field(..., description='Set on `volume.storage` events; null on the others.')
+    browser: Browser1 | None = Field(None, description='Only with include=browser: the browser whose sandbox the charge is for, with its owner tags and saved profile; null for any other sandbox.')
+    app: App | None = Field(None, description='Only with include=app: the app whose VM the charge is for, deleted apps included; null for any other sandbox, a build and a volume. A deleted VM still names its app for 30 days.')
+
+
+class BillingEventPage(BaseModel):
+    events: list[BillingEvent]
+    next_cursor: str | None = Field(..., description='null when every available event has been read. Events appear 2 minutes after they settle.')
+
+
+class MountImagePins(BaseModel):
+    """
+    What a volume's derived sub_path images keep retained and billed. Each image pins its source commit for 7 days after its last use.
+    """
+    mount_images: int
+    mount_image_bytes: int = Field(..., description='The stored size of the images themselves.')
+    retained_commits: int = Field(..., description='Commits retention would have expired, kept only by an image.')
+    retained_logical_bytes: int = Field(..., description='Logical size of those commits: an upper bound on the bytes they keep billed.')
+    pinned_until: AwareDatetime | None
+    commits: list[MountImagePinCommit]
+
+
+class VolumeUsageKindTotal(BaseModel):
+    resource_kind: str
+    gib_hours: float
+    metered_micros: int
+    debited_micros: int
+
+
+class VolumeUsageResource(BaseModel):
+    resource_kind: StoredResourceKind
+    resource_id: str
+    gib_hours: float
+    metered_micros: int = Field(..., description='What the meter computed, whether or not anyone was charged.')
+    debited_micros: int = Field(..., description='What was charged. 0 while the org is not enforced.')
+    uniform: bool = Field(..., description='False when a day was not one run at one size and one price.')
+    days: int
+    mount_image_pins: MountImagePins | None = Field(None, description='Volumes only. null when no mount image was used in 7 days.')
+
+
+class VolumeUsage(BaseModel):
+    """
+    Stored-resource metering (volumes, scratch disks, Worker storage) per UTC day receipts. Metered and debited are separate numbers.
+    """
+    from_day: str | None
+    to_day: str | None
+    total_gib_hours: float
+    total_metered_micros: int
+    total_debited_micros: int = Field(..., description='Taken from the balance.')
+    total_pending_micros: int = Field(..., description='Charged on the receipts, not yet taken from the balance.')
+    by_kind: list[VolumeUsageKindTotal]
+    resources: list[VolumeUsageResource]
 
 
 class Worker(BaseModel):
@@ -38,14 +1306,40 @@ class WorkerActivation(BaseModel):
     script_name: str
     version: str
     cells: list[Cell]
-    restart_required: bool = Field(..., description='celld 0.3.0 loads a deployment at startup: stop/start each cell. 0.4.0 adopts the pointer in place.')
+    restart_required: bool = Field(..., description='Always false on celld 0.6: running cells adopt the new pointer in place within 30 s (CELLD_DEPLOY_POLL_S) — in-flight requests finish on the old version.')
+
+
+class WorkerStorageCredentials(BaseModel):
+    """
+    An S3 credential for one worker's folder, for stock celld tooling: `celld deploy . --bucket <bucket> --endpoint <endpoint> --region <region>` with AWS_ACCESS_KEY_ID/AWS_SECRET_ACCESS_KEY set. Also `celld r2 …`, `celld cell list`, `celld cell gc --dry-run`.
+    """
+    worker: str
+    access_key_id: str
+    secret_access_key: str
+    region: str
+    endpoint: str
+    bucket: str = Field(..., description='s3://<worker> — the worker is the bucket.')
+    expires_at: AwareDatetime = Field(..., description='Stateless and short-lived; it also dies with the API key that minted it.')
+
+
+class Protocol(Enum):
+    http = 'http'
+    tcp = 'tcp'
 
 
 class ExposedPort(BaseModel):
     port: int
-    url: str
+    url: str = Field(..., description='http: the preview URL. tcp: `tcp://<host>:<public_port>`.')
     token: str | None = None
     public: bool
+    protocol: Protocol | None = None
+    host: str | None = Field(None, description='tcp only: the hostname to connect to.')
+    public_port: int | None = Field(None, description='tcp only: the port to connect to. Stable across re-exposes of the same port.')
+    proxy_protocol: bool | None = Field(None, description='tcp only: the guest receives a PROXY v1 line with the client address.')
+    direct: bool | None = Field(None, description='tcp only: the port is also open on the host that runs the sandbox.')
+    direct_host: str | None = Field(None, description='tcp + direct only: the host address, present once the sandbox is placed. It changes if the sandbox moves to another host; `host` stays stable.')
+    direct_url: str | None = Field(None, description='tcp + direct only: `tcp://<direct_host>:<public_port>` — one hop to the host, no control plane in the path.')
+    url_direct: str | None = Field(None, description='http, private, only with direct routing (off by default, per organization): the same URL and token on the host that runs the sandbox. `url` always works.')
 
 
 class ExecResult(BaseModel):
@@ -53,6 +1347,37 @@ class ExecResult(BaseModel):
     stderr: str
     exit_code: int
     error: str | None = None
+
+
+class CellResult(BaseModel):
+    """
+    One output of a context cell: the last expression's value (text/plain, plus text/html, text/markdown or image/png when the object offers them) or a matplotlib figure (image/png, base64).
+    """
+    type: str
+    data: str
+
+
+class CellException(BaseModel):
+    """
+    The exception a context cell raised. ContextLost: the interpreter exited during the cell.
+    """
+    name: str
+    value: str
+    traceback: str
+
+
+class RunCodeResult(BaseModel):
+    stdout: str
+    stderr: str
+    exit_code: int
+    error: str | None = None
+    duration_ms: int | None = None
+    lang: str | None = None
+    context: str | None = Field(None, description='With a context: its name.')
+    results: list[CellResult] | None = Field(None, description="With a context: the cell's outputs.")
+    exception: CellException | None = Field(None, description='With a context: what the cell raised, or null.')
+    context_started: bool | None = Field(None, description='With a context: this call started its interpreter, so earlier state is gone (first use, reset, or a cold boot).')
+    timed_out: bool | None = Field(None, description='With a context: the cell was interrupted at timeout_ms; the context keeps its state.')
 
 
 class FsEntry(BaseModel):
@@ -108,7 +1433,30 @@ class SandboxLogs(BaseModel):
     truncated: bool = Field(..., description='The file has more lines than were returned.')
 
 
-class State(Enum):
+class Severity(Enum):
+    info = 'info'
+    warn = 'warn'
+    error = 'error'
+
+
+class SandboxEvent(BaseModel):
+    """
+    One thing that happened to a sandbox. Fixed wording; nothing about the machines it ran on.
+    """
+    id: str = Field(..., description='Opaque event id; pass the last one as ?before= for the next page.')
+    time: AwareDatetime
+    type: str = Field(..., description='start_failed | start_retried | restore_refused | vm_exited | vm_lost | agent_unreachable | resume_deferred | resume_retried | memory_not_restored | memory_not_saved | stop_not_saved | archived | disk_pressure | disk_space_freed | disk_resized | resized_live | unsaved_writes_lost. New types may be added; treat an unknown one as informational.')
+    severity: Severity
+    message: str = Field(..., description='A short sentence for people. Do not parse it; use `type`.')
+    detail: dict[str, float] = Field(..., description='Numeric facts for some types, e.g. used_pct and avail_bytes on disk_pressure, disk_gb and from_gb on disk_resized, freed_bytes on disk_space_freed. Empty otherwise.')
+
+
+class SandboxEvents(BaseModel):
+    events: list[SandboxEvent] = Field(..., description='Newest first.')
+    next_cursor: str | None = Field(..., description='Pass as ?before= to read older events; null when there are none.')
+
+
+class State1(Enum):
     pending = 'pending'
     provisioning = 'provisioning'
     starting = 'starting'
@@ -116,26 +1464,37 @@ class State(Enum):
     stopping = 'stopping'
     stopped = 'stopped'
     resuming = 'resuming'
+    restoring = 'restoring'
+    migrating = 'migrating'
+    archiving = 'archiving'
     archived = 'archived'
+    unarchiving = 'unarchiving'
     failed_provision = 'failed-provision'
     failed_start = 'failed-start'
     lost = 'lost'
     deleted = 'deleted'
 
 
-class Type(Enum):
+class Type4(Enum):
     persistent = 'persistent'
     ephemeral = 'ephemeral'
 
 
-class SandboxCreated(BaseModel):
-    id: str
-    name: str | None = None
-    state: str
-    host_id: str | None = None
-    via: str | None = None
-    warm: bool | None = None
-    exposed: list[ExposedPort] | None = None
+class ScratchDisk(BaseModel):
+    """
+    A never-saved, never-replicated local disk at /scratch for rebuildable data: caches, package stores, node_modules, build output, Docker and dev databases. Lost when its host is lost or it is evicted; the sandbox rebuilds it.
+    """
+    size_gb: int = Field(..., description='Its size in GiB (the most it can hold).')
+    allocated_bytes: int = Field(..., description='What it is billed on: the bytes it holds on its host, rounded up to a whole GiB, refreshed at most every 15 minutes unless it moves by 10% or more.')
+    host_id: str | None = Field(..., description='The host that holds it. A start prefers this host; a start elsewhere begins with an empty disk.')
+    state: str = Field(..., description='pending, present or evicted. pending: not yet reported by its host; present: on its host; evicted: gone (stopped 7 days, host disk pressure, or a start elsewhere), the next start makes a new empty one.')
+    expires_at: str | None = Field(..., description="When a stopped sandbox's disk is evicted (7 days after the stop), ISO 8601; null while it runs.")
+
+
+class RootDiskWarning(BaseModel):
+    code: str = Field(..., description="Machine-readable: the host error's leading token (e.g. tree_too_large), commit_failed, unflushed, or unsaved_age (changes older than the RPO limit are not saved yet).")
+    message: str = Field(..., description='A sentence for humans that leads with the consequence and says how to recover.')
+    detail: str | None = Field(..., description='The raw error the host reported.')
 
 
 class ExecResponse(BaseModel):
@@ -147,6 +1506,27 @@ class Region(BaseModel):
     region: str
     label: str | None = None
     gpuAvailable: bool | None = None
+    api_url: str | None = Field(None, description='The API host that serves this region, e.g. https://us-east.api.platinum.dev; the default API host for a region without one of its own. Calls about a sandbox or browser in the region may go straight to it.')
+
+
+class Model1(BaseModel):
+    type: str = Field(..., description='What to pass as `gpu_type`: a name such as `h100`, or a PCI vendor:device id for a model without one.')
+    total: int
+    allocated: int
+    free: int
+    price_usd_hour: float | None = Field(..., description='USD per GPU-hour, on top of vCPU, RAM and disk. 0: not charged. null: the boards of this type are not all one price; see price_usd_hour_min and price_usd_hour_max.')
+    price_usd_hour_min: float = Field(..., description='The lowest price of a board of this type.')
+    price_usd_hour_max: float = Field(..., description='The highest price of a board of this type.')
+
+
+class GpuCapacity(BaseModel):
+    """
+    GPUs a sandbox can be placed on in this region now.
+    """
+    gpuTotal: int
+    gpuAllocated: int
+    gpuFree: int
+    models: list[Model1]
 
 
 class TemplateInfo(BaseModel):
@@ -156,12 +1536,740 @@ class TemplateInfo(BaseModel):
     state: str
 
 
+class VolumeRetention1(BaseModel):
+    """
+    A Disk's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4 (vol.stored_bytes_factor), or max_stored_bytes when that is smaller. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A Drive takes none (400), and a Disk with one is never converted to a Drive.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    mode: Literal['never_expire']
+    max_stored_bytes: conint(ge=1073741824) | None = Field(None, description='A lower stored-bytes budget for this volume, history and pending uploads included: 1 GiB up to limits.vol_never_expire_stored_bytes (400 GiB by default). The budget is the smaller of this and the budget without it (the larger of that setting and size_bytes x 4, vol.stored_bytes_factor), so it never raises a budget. Absent or null: the budget without it.')
+
+
+class VolumeRetention2(BaseModel):
+    """
+    A Disk's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4 (vol.stored_bytes_factor), or max_stored_bytes when that is smaller. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A Drive takes none (400), and a Disk with one is never converted to a Drive.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    mode: Literal['window']
+    days: conint(ge=1, le=3650) = Field(..., description="Every commit younger than this many days is kept (the head's thinned to one per 10 minutes once older than an hour, except a write, restore or fork, and any commit that names on_behalf_of or message).")
+    keep_last: conint(ge=1, le=100000) = Field(..., description='The newest this many head commits are kept, however old.')
+
+
+class VolumeRetention(RootModel[VolumeRetention1 | VolumeRetention2]):
+    root: VolumeRetention1 | VolumeRetention2 = Field(..., description="A Disk's own history retention, in place of the default policy (the newest 50 commits and every commit of the last 7 days, thinned to one per 10 minutes once older than an hour). never_expire: no commit ever expires or is thinned; the volume's stored-bytes budget is the larger of limits.vol_never_expire_stored_bytes (400 GiB by default) and size_bytes x 4 (vol.stored_bytes_factor), or max_stored_bytes when that is smaller. window: the default rule with these numbers. A change by PATCH applies at the next hourly retention run; from never_expire to a window, that run expires the history outside the window. A Drive takes none (400), and a Disk with one is never converted to a Drive.")
+
+
+class Kind2(Enum):
+    volume = 'volume'
+
+
+class Type5(Enum):
+    """
+    How the volume is mounted, fixed at create. sharedfs is a Drive: one live file system every mount reads and writes at once. block is a Disk: a private copy per mount, shared by commits.
+    """
+    sharedfs = 'sharedfs'
+    block = 'block'
+
+
+class ForkedFrom(BaseModel):
+    volume_id: str | None = None
+    commit_id: str | None = None
+
+
+class MountedByItem(BaseModel):
+    id: str
+    name: str | None
+
+
+class User(BaseModel):
+    id: str
+    name: str | None
+    email: str | None
+    image: str | None
+    sandboxes: int
+
+
+class MountSummary(BaseModel):
+    """
+    GET /v1/volumes only: who has the volume mounted now. sandboxes: distinct sandboxes; read_only: read-only live mounts; user_count: distinct people who created those sandboxes (an API key's sandbox counts its key's creator); users: up to five of them, most sandboxes first. A creator who left the organization has null name, email and image.
+    """
+    sandboxes: int
+    read_only: int
+    user_count: int
+    users: list[User]
+
+
+class Direction(Enum):
+    import_ = 'import'
+    export = 'export'
+    verify = 'verify'
+
+
+class State2(Enum):
+    queued = 'queued'
+    running = 'running'
+    done = 'done'
+    failed = 'failed'
+    canceled = 'canceled'
+
+
+class Problem(BaseModel):
+    path: str
+    reason: str
+
+
+class Error2(BaseModel):
+    code: str | None = None
+    message: str | None = None
+
+
+class VolumeSourceRun(BaseModel):
+    """
+    One sync run of a connected bucket: what it copied, kept and refused.
+    """
+    id: str = Field(..., description='vsr_<ulid>')
+    direction: Direction
+    state: State2
+    created_at: str
+    started_at: str | None = None
+    finished_at: str | None = None
+    copied: int
+    copied_bytes: int | None = None
+    unchanged: int | None = None
+    skipped: int | None = Field(None, description='Keys that cannot be files, and paths only on one side (deletes are never copied).')
+    conflicts: int = Field(..., description='Changed in both the bucket and the volume since the last sync; neither side was written.')
+    failed: int | None = Field(None, description='Copies that failed; for a verify run, objects missing from the volume or different in size or content.')
+    scanned: int | None = Field(None, description='Objects of the bucket listing an import or verify has gone through.')
+    scanned_bytes: int | None = Field(None, description='The listed sizes of those objects.')
+    resumable: bool | None = Field(None, description='A failed or cancelled import that POST .../source/sync with resume: true continues from where it stopped.')
+    summary: dict[str, float] | None = Field(None, description="A verify run's counts: objects, bytes, missing, not_a_file, size_mismatch, content_mismatch, md5_checked, sha256_checked, gone, changed.")
+    problems: list[Problem] | None = Field(None, max_length=100)
+    error: Error2 | None = None
+
+
+class Provider(Enum):
+    aws = 'aws'
+    r2 = 'r2'
+    gcs = 'gcs'
+    tigris = 'tigris'
+    custom = 'custom'
+
+
+class State3(Enum):
+    importing = 'importing'
+    exporting = 'exporting'
+    verifying = 'verifying'
+    ready = 'ready'
+    error = 'error'
+
+
+class VolumeSource(BaseModel):
+    """
+    A bucket connected to a volume. Its access keys are never returned.
+    """
+    id: str = Field(..., description='vsrc_<ulid>')
+    provider: Provider
+    endpoint: str
+    region: str
+    bucket: str
+    prefix: str = Field(..., description='Keys under it are the volume files; empty for the whole bucket.')
+    state: State3
+    error: Error2 | None = None
+    last_import_at: str | None = None
+    last_export_at: str | None = None
+    created_at: str
+    last_run: VolumeSourceRun | None = None
+
+
+class VolumeSourceInput(BaseModel):
+    """
+    A bucket to connect. Amazon S3, Google Cloud Storage and Tigris fill the endpoint; Cloudflare R2 takes the account endpoint; custom takes any https S3 endpoint.
+    """
+    provider: Provider
+    bucket: str
+    prefix: str | None = None
+    region: str | None = Field(None, description='Default us-east-1 for aws, auto otherwise.')
+    endpoint: str | None = Field(None, description='r2: the https account origin. custom: an https origin, optionally with the path the S3 API is served under (https://host/storage/v1/s3).')
+    access_key_id: str
+    secret_access_key: str
+    session_token: str | None = Field(None, description="Temporary credentials' session token; sealed with the keys.")
+
+
+class Legacy(Enum):
+    boolean_True = True
+
+
+class ReadOnly(Enum):
+    boolean_True = True
+
+
+class LegacyVolume(BaseModel):
+    """
+    A volume of a retired storage engine. Read-only and not billed; listed until an operator imports it into a v1 volume and retires it.
+    """
+    id: str
+    name: str
+    legacy: Legacy
+    read_only: ReadOnly
+    engine: str | None = Field(..., description='The retired engine: local, object_fuse or juicefs.')
+    size_limit_bytes: int
+    state: str
+    retired: bool = Field(..., description='Its data was imported (or given up) and the row is kept for the record.')
+    created_at: str | None
+
+
+class Type6(Enum):
+    file = 'file'
+    dir = 'dir'
+    symlink = 'symlink'
+    other = 'other'
+
+
+class VolumeDiffSide(BaseModel):
+    type: Type6
+    size: int
+    mode: int = Field(..., description='Permission bits (mode & 07777).')
+    mtime: int = Field(..., description='Unix milliseconds.')
+
+
+class Status4(Enum):
+    added = 'added'
+    modified = 'modified'
+    deleted = 'deleted'
+    renamed = 'renamed'
+
+
+class VolumeDiffChange(BaseModel):
+    status: Status4
+    path: str = Field(..., description='Path in `to` (in `from` for a delete).')
+    old_path: str | None = Field(..., description='Path in `from`, for a rename.')
+    type: Type6
+    before: VolumeDiffSide | None
+    after: VolumeDiffSide | None
+
+
+class FileEntry(BaseModel):
+    path: str = Field(..., description='Absolute path within the volume.')
+    type: Type6
+    size: int
+    mtime: int = Field(..., description='Unix milliseconds.')
+    version: str | None = Field(None, description="Drives: the file's version, its read ETag and the If-Match a write names. Equal versions are the same bytes.")
+
+
+class VolumeStat(FileEntry):
+    mode: int | None = None
+    uid: int | None = None
+    gid: int | None = None
+    symlink_target: str | None = None
+    version: str | None = Field(None, description='Id of the commit that last changed this entry.')
+    commit_id: str | None = Field(None, description='The commit that was read.')
+
+
+class PathReport(BaseModel):
+    path: str
+    reason: str
+
+
+class OnBehalfOf(BaseModel):
+    """
+    Who the authenticated caller wrote a commit for, in the caller's own vocabulary. Stored and returned as given, never interpreted, and recorded beside `author`, never in its place. Each field: not blank, no control characters, no bidirectional controls (U+202A-U+202E, U+2066-U+2069) and no line or paragraph separator (U+2028, U+2029). A value is blank when nothing is left after every code point of Unicode general category C (control, format, unassigned, private use, surrogate) or Z (separators) and the filler characters U+115F, U+1160, U+3164, U+FFA0 and U+2800 are taken out: spaces, zero-width spaces, word joiners or soft hyphens alone, for example. Beside a visible character, the direction marks (U+200E, U+200F, U+061C) and the joiners (U+200C, U+200D) are accepted.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    kind: constr(min_length=1, max_length=32) = Field(..., description='e.g. user, agent, system.')
+    id: constr(min_length=1, max_length=128) = Field(..., description="An opaque id in the caller's system.")
+    label: constr(min_length=1, max_length=200) = Field(..., description='A display name.')
+
+
+class To(Enum):
+    shared = 'shared'
+    block = 'block'
+
+
+class State4(Enum):
+    """
+    none: never asked. running: being converted. done: see result. interrupted: the control plane running it stopped; the volume is unchanged unless type says it flipped, and a new POST resumes.
+    """
+    none = 'none'
+    running = 'running'
+    done = 'done'
+    interrupted = 'interrupted'
+
+
+class Result(Enum):
+    """
+    converted: the volume is now what to names. busy: a sandbox held the mount (a process had a file or its cwd there, or its image cannot seal the mount path); the volume stayed as it was and converts on a later POST, once that sandbox is stopped. blocked or failed: stayed as it was, detail says why. rolled_back (to shared only): the Drive mounts could not be attached, so the volume went back to a Disk. null while running.
+    """
+    converted = 'converted'
+    already = 'already'
+    blocked = 'blocked'
+    busy = 'busy'
+    failed = 'failed'
+    rolled_back = 'rolled_back'
+    NoneType_None = None
+
+
+class Type9(Enum):
+    """
+    The volume's type now (GET only).
+    """
+    block = 'block'
+    sharedfs = 'sharedfs'
+
+
+class VolumeConvertRun(BaseModel):
+    """
+    A volume's latest conversion between a Disk and a Drive (POST /v1/volumes/{v}/convert). Kept by the control plane, so any of them answers it, after a restart too.
+    """
+    id: str | None = Field(None, description='vcr_…; absent when state is none.')
+    volume_id: str
+    to: To | None = None
+    state: State4 = Field(..., description='none: never asked. running: being converted. done: see result. interrupted: the control plane running it stopped; the volume is unchanged unless type says it flipped, and a new POST resumes.')
+    result: Result | None = Field(None, description='converted: the volume is now what to names. busy: a sandbox held the mount (a process had a file or its cwd there, or its image cannot seal the mount path); the volume stayed as it was and converts on a later POST, once that sandbox is stopped. blocked or failed: stayed as it was, detail says why. rolled_back (to shared only): the Drive mounts could not be attached, so the volume went back to a Disk. null while running.')
+    step: str | None = Field(None, description='Where it stopped: check, copy, seal, fence, settle, final, flip, attach (to shared); check, fence, write_back, flip, reattach (to block).')
+    detail: str | None = Field(None, description='Why it stopped; for a finished run to a Disk, what the Disk could not carry (links, hard links as separate files, skipped special entries).')
+    live_mounts: int | None = Field(None, description='Running sandboxes switched without a restart.')
+    pause_ms: int | None = Field(None, description='How long writes under the mount path were refused (EPERM) while the mounts were switched.')
+    started_at: AwareDatetime | None = None
+    finished_at: AwareDatetime | None = None
+    type: Type9 | None = Field(None, description="The volume's type now (GET only).")
+
+
+class Kind3(Enum):
+    init = 'init'
+    fast = 'fast'
+    side = 'side'
+    merge = 'merge'
+    api = 'api'
+    restore = 'restore'
+    fork = 'fork'
+    import_ = 'import'
+    orphan = 'orphan'
+
+
+class Author(BaseModel):
+    kind: str | None = None
+    id: str | None = None
+    mount_id: str | None = None
+
+
+class VolumeCommit(BaseModel):
+    id: str
+    volume_id: str
+    seq: int | None = Field(None, description='Position on the head chain; null for a side commit.')
+    on_head: bool
+    kind: Kind3
+    parent_id: str | None = None
+    base_id: str | None = None
+    merged_from: list[str] | None = None
+    author: Author | None = None
+    on_behalf_of: OnBehalfOf | None = Field(None, description="Who the author wrote this commit for, as the file write, upload, copy, move, removal, new folder or restore named it; null when it named none. A merge commit carries the pair of the side commits it merged when every one carries the same pair, else null (each side commit keeps its own: include_side=true). Null on a Drive's own commits, and on commits no API call names (fork, a sandbox mount's commit, bucket-source sync, internal rewind, a conversion). A volume that was converted from a Disk to a Drive keeps its earlier Disk commits in its history, each with the pair it was recorded with.")
+    message: str | None = Field(None, description="Why, paired with on_behalf_of: same sources and the same merge rule. Null on a Drive's own commits; the earlier Disk commits of a volume converted from a Disk to a Drive keep theirs.")
+    created_at: str
+    logical_bytes: int | None = None
+    file_count: int | None = None
+    overwritten_count: int | None = None
+    tags: list[str] | None = None
+    redacted_at: str | None = Field(None, description='When the version was redacted (POST …/redactions): its files are deleted, its message is the fixed text "This version was redacted.", author and on_behalf_of stay. Every other read of it answers 410 version_redacted. Null otherwise.')
+    stats: dict[str, Any] | None = None
+    overwritten: list[PathReport] | None = Field(None, description='Only on GET …/commits/{ref}.')
+    skipped: list[PathReport] | None = Field(None, description='Only on GET …/commits/{ref}.')
+
+
+class State5(Enum):
+    """
+    running: the host computes or scrubs. cleaning: the versions are redacted; the bucket writes and deletes are retried until they land. done. failed: see error; nothing was changed.
+    """
+    running = 'running'
+    cleaning = 'cleaning'
+    done = 'done'
+    failed = 'failed'
+
+
+class RequestedBy(BaseModel):
+    api_key_id: str | None = None
+    user_id: str | None = None
+
+
+class RemovedPath(BaseModel):
+    commit_id: str | None = None
+    paths: list[str] | None = None
+
+
+class Version(BaseModel):
+    commit_id: str | None = None
+    base_id: str | None = Field(None, description='The version its content is measured against.')
+    sub_path: str | None = None
+
+
+class Owner(Enum):
+    file = 'file'
+    journal = 'journal'
+    metadata = 'metadata'
+
+
+class LiveItem(BaseModel):
+    path: str | None = None
+    owner: Owner | None = None
+    units: int | None = None
+
+
+class Holder(BaseModel):
+    commit_id: str | None = None
+    live: list[LiveItem] | None = None
+    residue_units: int | None = None
+    journal_units: int | None = None
+
+
+class Fork(BaseModel):
+    volume_id: str | None = None
+    name: str | None = None
+    commit_id: str | None = None
+
+
+class Plan(BaseModel):
+    versions: list[Version] | None = None
+    holders: list[Holder] | None = Field(None, description='Kept versions that hold the content: live (a file, a journal that needs recovery, filesystem metadata) blocks the redaction; residue and clean-journal units are zeroed.')
+    scrub: list[str] | None = Field(None, description='The holders that get a new image with the units zeroed; every file reads as before.')
+    units: int | None = Field(None, description='4 KiB units of redacted content.')
+    journal_units: int | None = None
+    forks: list[Fork] | None = None
+    blockers: dict[str, Any] | None = Field(None, description='mounts, replicas, uploads, merges, unflushed, sub_path_versions.')
+    refusal: dict[str, Any] | None = Field(None, description='The refusal the redaction would get (dry run) or got.')
+
+
+class VolumeRedaction(BaseModel):
+    """
+    One redaction of a Disk's versions. Never holds file content: removed_paths are the paths each redacted version added or changed.
+    """
+    id: str
+    volume_id: str
+    state: State5 = Field(..., description='running: the host computes or scrubs. cleaning: the versions are redacted; the bucket writes and deletes are retried until they land. done. failed: see error; nothing was changed.')
+    dry_run: bool
+    commits: list[str]
+    reason: str
+    requested_by: RequestedBy | None = None
+    created_at: str
+    finished_at: str | None = None
+    removed_paths: list[RemovedPath] | None = None
+    plan: Plan
+    error: dict[str, Any] | None = None
+
+
+class Outcome1(Enum):
+    fast = 'fast'
+    merged = 'merged'
+    queued = 'queued'
+    noop = 'noop'
+
+
+class CommitResult(BaseModel):
+    """
+    The outcome of one commit. `merged`: someone committed first and the changed paths were laid over the new head (per-file last write wins); `overwritten` lists newer paths this commit replaced, `skipped` the deletes that lost.
+    """
+    commit_id: str
+    outcome: Outcome1
+    head_commit_id: str
+    overwritten: list[PathReport]
+    skipped: list[PathReport]
+    overwritten_count: int | None = None
+    duration_ms: int | None = None
+
+
+class Outcome2(Enum):
+    created = 'created'
+    moved = 'moved'
+    removed = 'removed'
+    updated = 'updated'
+
+
+class SharedfsFileWrite(BaseModel):
+    """
+    A Drive's answer to a new folder or link, a move, a removal or an attribute change: the write is live on every mount, and stamp names the Drive's version that holds it.
+    """
+    outcome: Outcome2
+    commit_id: str = Field(..., description='The same value as stamp.')
+    stamp: str
+    path: str = Field(..., description='The folder created, the path moved to, or the path removed.')
+
+
+class State6(Enum):
+    pending = 'pending'
+    mounted = 'mounted'
+    pulling = 'pulling'
+    unmounting = 'unmounting'
+    unmounted = 'unmounted'
+    unflushed = 'unflushed'
+    parked = 'parked'
+    lost = 'lost'
+    failed = 'failed'
+
+
+class Share(Enum):
+    """
+    The share mode the attach asked for ("private" when it named none).
+    """
+    node = 'node'
+    private = 'private'
+
+
+class ShareEffective(Enum):
+    """
+    What the mount runs: "node" for a Drive (shared live), "private" for a Disk (its own copy).
+    """
+    node = 'node'
+    private = 'private'
+
+
+class Durability(Enum):
+    """
+    When a write through the mount is safe from the loss of its host. "commit": once a commit carrying it is stored, not when fsync returns. "peer": an acknowledged fsync is already off the host; only a root disk or exclusive mount of a volume with durability "fsync", on a host that supports it. The level the mount was opened with: a change to the volume's durability reaches a running mount at its next start.
+    """
+    commit = 'commit'
+    node = 'node'
+    peer = 'peer'
+
+
+class VolumeMount(BaseModel):
+    id: str = Field(..., description='vm_<ulid>')
+    sandbox_id: str
+    volume_id: str
+    volume_name: str | None = None
+    mount_path: str
+    read_only: bool
+    subdir: str | None = Field(None, description='"/" for the whole volume.')
+    state: State6
+    generation: int | None = None
+    base_commit_id: str | None = None
+    mounted_commit_id: str | None = None
+    pinned_commit_id: str | None = Field(None, description='Set when the mount was opened at a ref: it serves this commit for its whole life.')
+    last_commit_id: str | None = None
+    last_commit_at: str | None = None
+    dirty_bytes: int | None = None
+    unflushed: bool | None = None
+    error: str | None = Field(None, description='Why the mount could not last catch up, commit or pull; null when the last attempt worked.')
+    share: Share | None = Field(None, description='The share mode the attach asked for ("private" when it named none).')
+    share_effective: ShareEffective | None = Field(None, description='What the mount runs: "node" for a Drive (shared live), "private" for a Disk (its own copy).')
+    share_fallback_reason: str | None = Field(None, description='Why a "node" request runs private: "block_private" (a Disk mount is always private). Mounts made earlier may show an older reason. null otherwise.')
+    stale: bool | None = Field(None, description="The volume's head holds a commit after the one this mount shows that the mount did not write: it does not see that change until a pull. A commit from a stale private mount is merged. Always false for node-shared, pinned and ended mounts.")
+    durability: Durability | None = Field(None, description='When a write through the mount is safe from the loss of its host. "commit": once a commit carrying it is stored, not when fsync returns. "peer": an acknowledged fsync is already off the host; only a root disk or exclusive mount of a volume with durability "fsync", on a host that supports it. The level the mount was opened with: a change to the volume\'s durability reaches a running mount at its next start.')
+    durability_fallback_reason: str | None = Field(None, description='Why a mount of a volume with durability "fsync" runs "commit": read_only, sub_path, shared_mount (not the volume\'s single writer: only a root disk or exclusive mount can be), no_host, host_too_old, restart_pending (opened before the volume asked for "fsync"; its next start runs "peer"). null otherwise.')
+    exclusive: bool | None = Field(None, description="The volume's one writer (create option exclusive): no other mount of the volume exists while this one does, and its commits only move the head forward.")
+    required: bool | None = Field(None, description='false: the mount was asked for with required: false, and never fails its create or attach. While it cannot be mounted it is held by the platform: state "pending" or "failed" with a code.')
+    code: str | None = Field(None, description='Machine code of the mount\'s last failure; null when it never failed or is mounted since. For an optional mount held "pending" (retried with backoff): sub_path_deriving, sub_path_derive_failed, volume_head_missing, gateway_unavailable, volume_flushing, volume_busy, volume_locked, volume_in_use, root_volume_in_use, quota_exceeded, host_cannot_mount, device_open_failed, guest_mount_failed, volume_daemon_unavailable, attach_failed, unavailable. Held "failed" (retried when the volume\'s head or the size cap changes): sub_path_too_large, sub_path_not_found, not_a_directory, ref_not_found, ref_expired, conflict, template_lacks_volume_support, volume_store_mismatch, mount_path_in_use, mount_path_not_directory, mount_path_invalid. An optional mount whose volume does not resolve (volume_not_found, volume_in_other_region) has no mount: see the create response\'s volume_mount_failures.')
+    retry_at: str | None = Field(None, description='When the platform next tries a held "pending" optional mount; null otherwise.')
+    attempts: int | None = Field(None, description='How many times the platform has tried a held optional mount again.')
+    bytes: int | None = Field(None, description='Older mounts only (sub_path_too_large): the size of the folder.')
+    max_bytes: int | None = Field(None, description='Older mounts only (sub_path_too_large): the folder cap they were judged by.')
+    created_at: str | None = None
+
+
+class VolumeMountFailure(BaseModel):
+    """
+    An optional mount (required: false) of a create that has no mount at all, because its volume did not resolve. Only in the create response; the sandbox boots without it.
+    """
+    mount_path: str
+    volume: str = Field(..., description='The volume as the request named it.')
+    subdir: str | None = None
+    read_only: bool | None = None
+    required: bool | None = Field(None, description='Always false.')
+    state: str = Field(..., description='Always "failed".')
+    code: str = Field(..., description='volume_not_found or volume_in_other_region.')
+    error: str
+
+
+class VolumeTag(BaseModel):
+    name: str
+    commit_id: str
+    created_at: str | None = None
+
+
+class Share1(Enum):
+    """
+    Accepted for compatibility and ignored: a Disk mount is always private (its own copy) and counts toward max_mounts_per_sandbox, "node" included; a Drive mount is always shared. share_effective says what runs.
+    """
+    node = 'node'
+    private = 'private'
+
+
+class ShareFallback(Enum):
+    """
+    Accepted for compatibility and ignored.
+    """
+    refuse = 'refuse'
+    private = 'private'
+
+
+class SandboxVolumeSpec(BaseModel):
+    volume: str = Field(..., description='Volume name or id.')
+    read_only: bool | None = False
+    subdir: str | None = Field(None, description='Mount only this directory of the volume; created if missing. "/" or empty = the whole volume.')
+    ref: str | None = Field(None, description='Read-only mounts only: a tag or commit id to serve instead of the head. The mount stays at that commit across stop, start and resume.')
+    exclusive: bool | None = Field(False, description="Preview, off unless enabled for the organization; with or without root_volume. Mount the volume as its one writer: the create is refused while the volume has any other mount (409 volume_in_use) and every later mount of it is refused while this one lives; its commits only move the head forward, never merge; a start waits for the last session's writes; a fork of a root_volume sandbox mounts a copy of it, and a sandbox without one is never snapshotted, cloned, forked, migrated or restored from a memory image (409 exclusive_volume). Read/write, the whole volume (no subdir, no ref). Map form only.")
+    delete_with_sandbox: bool | None = Field(False, description='With exclusive only: the volume belongs to this sandbox and is deleted when the sandbox is.')
+    required: bool | None = Field(True, description='false: the mount never fails the create (or attach). When it cannot be prepared or attached (a sub_path image still being derived or failing, the folder too large, the volume busy, flushing, missing or in another region, the host or guest refusing it), the sandbox boots without it and the mount is held: state "pending" (retried automatically with backoff, 2 s doubling to 5 min) or "failed" (retried when the volume\'s head or the size cap changes), with `code`, `error` and, for sub_path_too_large, `bytes` and `max_bytes`. Nothing is left at the mount path until it is mounted. true (the default): any failure fails the request, as always. An exclusive mount is always required.')
+    share: Share1 | None = Field('private', description='Accepted for compatibility and ignored: a Disk mount is always private (its own copy) and counts toward max_mounts_per_sandbox, "node" included; a Drive mount is always shared. share_effective says what runs.')
+    share_fallback: ShareFallback | None = Field(None, description='Accepted for compatibility and ignored.')
+
+
 class ApiError(BaseModel):
     error: str
     code: str
+    limit: str | None = Field(None, description='On a refusal of a limit: which one. Stable names: volumes, bytes, stored_bytes, mounts, total_mounts, tags, sub_path_bytes, file_bytes, transfer_bytes.')
+    max: int | None = Field(None, description='On a refusal of a limit: the limit.')
+    used: int | None = Field(None, description='On a refusal of a limit: what is held now, when known.')
+    requested: int | None = Field(None, description='On a refusal of a limit: what the call would add, when known.')
+    max_without_max_stored_bytes: int | None = Field(None, description='On a stored_bytes refusal of a never_expire volume whose retention.max_stored_bytes holds its budget down, when the budget without that value takes the refused write: that budget, which a PATCH that removes the value gives (a PATCH that raises it goes at most to limits.vol_never_expire_stored_bytes). Absent when no PATCH of the value lets the write pass.')
+    reason: str | None = Field(None, description='A finer reason under a code older clients already handle. With commit_failed: commit_pending (pull_pending) means nothing failed, the commit (pull) is still running; POST again with command_id or command_ids to keep waiting.')
 
 
-class Status(Enum):
+class VolumeLimitsOfVolume(BaseModel):
+    """
+    The limits of one volume. sub_path_max_bytes is the most the file API puts into a folder a sandbox mounts by sub_path: a write that would take a mounted folder past it is refused 422 sub_path_too_large. A folder past it still mounts.
+    """
+    size_bytes: int = Field(..., description='The filesystem size. A write past it: 403 quota_exceeded, limit "bytes".')
+    stored_bytes: int = Field(..., description='Object-storage budget, history and pending uploads included: size_bytes x vol.stored_bytes_factor; for a volume whose retention is never_expire, the larger of limits.vol_never_expire_stored_bytes and size_bytes x vol.stored_bytes_factor, or its max_stored_bytes when that is smaller. Past it, a file API change and an upload plan: 403 quota_exceeded, limit "stored_bytes".')
+    sub_path_max_bytes: int = Field(..., description='The folder cap: the sum of file sizes the file API puts into a folder a sandbox mounts by sub_path. A larger folder still mounts.')
+    max_file_bytes: int = Field(..., description='One file, at most. Past it an upload plan answers 413 file_too_large.')
+    single_put_max_bytes: int = Field(..., description='One PUT files/content body, at most (413 payload_too_large); larger files use the upload protocol.')
+
+
+class Scope(Enum):
+    process = 'process'
+
+
+class VolumeTransfer(BaseModel):
+    """
+    Request bytes on the /v1 file API in the control-plane process that answered (scope "process"; counters start at "since"). Writes are admitted against max_inflight_bytes before their body is read; past it 429 transfer_limit_exceeded with Retry-After: 1.
+    """
+    scope: Scope
+    since: str
+    max_inflight_bytes: int | None = Field(..., description='null = no cap.')
+    inflight_bytes: int
+    inflight_requests: int
+    bytes_in: int = Field(..., description='Body bytes of writes and upload blocks received.')
+    bytes_out: int = Field(..., description='Declared bytes of file reads sent.')
+    requests: int
+    refused: int
+    max_inflight_bytes_per_volume: int | None = Field(None, description='Organization view only: the per-volume cap.')
+
+
+class Branch(BaseModel):
+    """
+    Where a shared volume sits among its branches: how many volumes it was branched through (0: an original), and the depth at which it can no longer be branched. null: no such limit, or not known right now.
+    """
+    depth: int
+    max_depth: int
+
+
+class Scan(BaseModel):
+    """
+    Only with include=usage: counted from the files. used_bytes and file_count are null with too_large past 20,000 entries on a Drive.
+    """
+    used_bytes: int | None = None
+    file_count: int | None = None
+    last_change_at: str | None = None
+    too_large: bool | None = None
+
+
+class Usage(BaseModel):
+    logical_bytes: int
+    free_bytes: int = Field(..., description='size_bytes - logical_bytes; the filesystem keeps some of it for metadata.')
+    stored_bytes: int = Field(..., description='Estimate against limits.stored_bytes: the last sweep plus uploads since plus open reservations. A format conversion shows at the next block sweep, which measures its packs and drops the blocks they replace; until then this reads as before the conversion. A branch counts only what it adds: what it shares is counted on the volume it was branched from.')
+    file_count: int
+    scan: Scan | None = Field(None, description='Only with include=usage: counted from the files. used_bytes and file_count are null with too_large past 20,000 entries on a Drive.')
+
+
+class Folder(BaseModel):
+    path: str
+    bytes: int | None
+    commit_id: str | None = None
+    measured_at: str | None = None
+    max_bytes: int
+    mountable: bool | None
+
+
+class Type10(Enum):
+    """
+    null: nothing at the path (a sub_path mount of it starts empty).
+    """
+    dir = 'dir'
+    file = 'file'
+    NoneType_None = None
+
+
+class Stopped(Enum):
+    """
+    Why the walk ended early: past the cap, or past 200,000 entries.
+    """
+    cap = 'cap'
+    entries = 'entries'
+    NoneType_None = None
+
+
+class VolumeFolderUsage(BaseModel):
+    """
+    A folder's size at one commit, summed as a sub_path mount counts it (the sizes of its regular files), against the folder-mount cap.
+    """
+    path: str
+    commit_id: str
+    type: Type10 | None = Field(..., description='null: nothing at the path (a sub_path mount of it starts empty).')
+    bytes: int = Field(..., description='A lower bound when complete is false.')
+    files: int
+    dirs: int
+    complete: bool
+    stopped: Stopped | None = Field(..., description='Why the walk ended early: past the cap, or past 200,000 entries.')
+    sub_path_max_bytes: int
+    mountable: bool | None = Field(..., description='Whether a sub_path mount of this folder fits; null when the walk ended at the entry budget under the cap.')
+
+
+class State7(Enum):
+    ready = 'ready'
+
+
+class Status5(Enum):
+    ready = 'ready'
+
+
+class TemplatePreparationReady(BaseModel):
+    """
+    The exact CAS template is resident in the requested public region. No VM is started.
+    """
+    template_id: str
+    region: str
+    state: State7
+    status: Status5
+
+
+class State8(Enum):
+    absent = 'absent'
+    replicating = 'replicating'
+    failed = 'failed'
+
+
+class Status6(Enum):
+    queued = 'queued'
+    copying = 'copying'
+    cooling_down = 'cooling_down'
+
+
+class TemplatePreparationPending(BaseModel):
+    """
+    Not ready. Poll prepare after retry_after_ms; queued never means resident.
+    """
+    template_id: str
+    region: str
+    state: State8
+    status: Status6
+    retry_after_ms: conint(ge=1)
+
+
+class Status7(Enum):
     ready = 'ready'
     in_progress = 'in_progress'
     failed = 'failed'
@@ -170,7 +2278,7 @@ class Status(Enum):
 
 class TemplateMaterialization(BaseModel):
     template_id: str
-    status: Status
+    status: Status7
     queued: conint(ge=0, le=1)
     host_id: str | None = None
     command_id: str | None = None
@@ -194,277 +2302,19 @@ class Identity(BaseModel):
     role: Role
     userId: str | None = None
     orgRole: OrgRole | None = None
+    create_region: str | None = Field(None, description="The region a sandbox create that names no region and no template lands in for this caller (the organization's default template's region, else the region of the API host that answered). Left out when not known, or when such a create would be refused.")
+    browser_create_region: str | None = Field(None, description="The region a browser create that names no region lands in for this caller: the organization's default browser region. Left out when the organization has none it may use.")
+    image_create_region: str | None = Field(None, description="The region a sandbox create from an `image` lands in for this caller while the organization's image creates follow its placement (the region of its own default template): a create that names no region, no template and no other field that places it (volumes, a parent, a pool, a runtime, a runner, a worker, GPUs), sent without an Idempotency-Key. Left out when not known, or when such a create lands on the control plane that receives it.")
 
 
 class Health(BaseModel):
     status: str
     ts: str
+    version: str | None = Field(None, description='The build this process runs, as `git:<sha>`.')
+    commit: str | None = Field(None, description='The git commit of that build; null when not a git build.')
 
 
-class Mode(Enum):
-    """
-    Shared Volume access mode. Local Volumes are read/write.
-    """
-    rw = 'rw'
-    ro = 'ro'
-
-
-class VolumeAttachmentRequest(BaseModel):
-    """
-    A volume mount requested when a sandbox is created. `volume_ids` remains the legacy shorthand for Local Volumes; use this shape for per-attachment paths, Shared Volume subpaths, and read-only mounts.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    volume_id: str
-    mount_path: str = Field(..., description='Absolute guest path. System directories and conflicting mount paths are refused.')
-    subpath: str | None = Field(None, description='Relative Shared Volume subtree. Empty means the volume root.')
-    mode: Mode | None = Field(None, description='Shared Volume access mode. Local Volumes are read/write.')
-
-
-class Mode1(Enum):
-    rw = 'rw'
-    ro = 'ro'
-
-
-class Driver(Enum):
-    local = 'local'
-    object_fuse = 'object_fuse'
-    juicefs = 'juicefs'
-    NoneType_None = None
-
-
-class State1(Enum):
-    pending = 'pending'
-    attached = 'attached'
-    detaching = 'detaching'
-    detached = 'detached'
-    failed = 'failed'
-
-
-class Model(Enum):
-    close_to_open = 'close-to-open'
-    whole_object_replace = 'whole-object-replace'
-    posix = 'posix'
-
-
-class SharedFileWrites(Enum):
-    unsafe = 'unsafe'
-    single_writer = 'single-writer'
-
-
-class AttachmentModel(Enum):
-    """
-    Whether more than one live read-write attachment can exist at once. This reflects the organization’s effective policy, not just the storage engine: a second concurrent read-write attachment is refused by default and is admitted only where an operator has granted it.
-    """
-    single_writer = 'single-writer'
-    multi_writer = 'multi-writer'
-
-
-class VolumeAttachmentConsistency(BaseModel):
-    """
-    What this mount actually guarantees. Emitted for EVERY storage implementation, because a missing answer was being read as a guarantee. On the shared paths two sandboxes writing one file silently lose and tear writes: appends are not atomic between clients, and flock/fcntl never reach the guest because the virtio-fs re-export does not negotiate the FUSE lock operations. The shared paths also refuse shared mappings (mmap(MAP_SHARED) fails with ENODEV, for reads as well as writes; MAP_PRIVATE works) and carry no extended attributes (setxattr/getxattr fail with ENOTSUP), so a workload that memory-maps its data file — most embedded databases do — belongs on a host-local volume. A host-local volume is an ordinary POSIX filesystem inside its one guest, and reports attachment_model=single-writer rather than a sharing guarantee it does not offer: exactly one live read-write attachment exists per volume.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    model: Model
-    atomic_append: bool
-    advisory_locks: bool
-    shared_mmap: bool = Field(..., description='Whether mmap(MAP_SHARED) works on this mount. False on the shared paths, where it fails with ENODEV for reads as well as writes; MAP_PRIVATE is unaffected.')
-    extended_attributes: bool = Field(..., description='Whether extended attributes are carried. False on the shared paths, where setxattr/getxattr fail with ENOTSUP.')
-    shared_file_writes: SharedFileWrites
-    attachment_model: AttachmentModel = Field(..., description='Whether more than one live read-write attachment can exist at once. This reflects the organization’s effective policy, not just the storage engine: a second concurrent read-write attachment is refused by default and is admitted only where an operator has granted it.')
-    safe_pattern: str
-
-
-class Class(Enum):
-    remote_object_store = 'remote-object-store'
-    single_machine_disk = 'single-machine-disk'
-
-
-class AcknowledgedWrites(Enum):
-    """
-    What is true the moment close()/fsync() returns. No write-back tier runs on this deployment, so an acknowledged write is already accepted by the durable store rather than queued on a machine.
-    """
-    accepted_by_the_remote_object_store = 'accepted-by-the-remote-object-store'
-    written_to_one_machines_disk = 'written-to-one-machines-disk'
-
-
-class Replicated(Enum):
-    unavailable = 'unavailable'
-
-
-class Scope(Enum):
-    single_region_single_bucket = 'single-region-single-bucket'
-    single_machine = 'single-machine'
-
-
-class BufferedWrites(Enum):
-    not_observable = 'not-observable'
-
-
-class AtomicMultiFileSnapshot(Enum):
-    boolean_False = False
-
-
-class Verification(Enum):
-    barrier = 'barrier'
-    unavailable = 'unavailable'
-
-
-class VolumeDurability(BaseModel):
-    """
-    Where an acknowledged write to this volume has actually landed, and what is deliberately NOT true of it. Published on every volume: silence here was being read as "it is replicated somewhere". `replicated` is the state `unavailable` — one region, one bucket, one copy — reported as a state rather than as 0 or by omission, because an omitted field reads as fine and a 0 reads as a counter that might move. `buffered_writes` is `not-observable`: nothing in the API can see a sandbox’s page cache, so bytes written but not yet closed or fsynced are never counted, never covered, and never reported as zero. `atomic_multi_file_snapshot` is always false: no barrier, checkpoint or restore point captures every file of a volume at one instant, and none of them makes a database data directory on a shared volume crash-safe.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    class_: Class = Field(..., alias='class')
-    acknowledged_writes: AcknowledgedWrites = Field(..., description='What is true the moment close()/fsync() returns. No write-back tier runs on this deployment, so an acknowledged write is already accepted by the durable store rather than queued on a machine.')
-    replicated: Replicated
-    scope: Scope
-    buffered_writes: BufferedWrites
-    atomic_multi_file_snapshot: AtomicMultiFileSnapshot
-    barrier_supported: bool = Field(..., description='False when there is no remote durable store to verify against; POST /v1/volumes/{id}/barriers then returns 409 volume_barrier_unsupported rather than inventing a receipt.')
-    verification: Verification
-
-
-class State2(Enum):
-    """
-    `uncertain` is a first-class outcome: a check that could not be completed — including a timeout — is reported as uncertain, never as failed and never as success.
-    """
-    pending = 'pending'
-    settled = 'settled'
-    failed = 'failed'
-    uncertain = 'uncertain'
-
-
-class Reason(Enum):
-    """
-    A stable code, never prose and never machine detail. Null once settled.
-    """
-    storage_binding_unconfirmed = 'storage_binding_unconfirmed'
-    machine_unreachable = 'machine_unreachable'
-    storage_recovery_in_progress = 'storage_recovery_in_progress'
-    generation_advanced = 'generation_advanced'
-    volume_deleted = 'volume_deleted'
-    settle_window_elapsed = 'settle_window_elapsed'
-    NoneType_None = None
-
-
-class Verification1(Enum):
-    confirmed = 'confirmed'
-    unconfirmed = 'unconfirmed'
-
-
-class VolumeBarrierAttachment(BaseModel):
-    """
-    One covered attachment, frozen at admission. `verification` is filled in when the receipt settles and says whether the machine serving it still reports the same storage binding the control plane holds — machine-reported evidence, not an assumption from configuration.
-    """
-    attachment_id: str
-    sandbox_id: str
-    host_id: str | None = None
-    mount_path: str
-    mode: str
-    state_at_barrier: str
-    verification: Verification1 | None = None
-    reason: str | None = None
-
-
-class State3(Enum):
-    verified = 'verified'
-    verifying = 'verifying'
-    unverified = 'unverified'
-    uncertain = 'uncertain'
-    unverifiable = 'unverifiable'
-
-
-class Buffered(Enum):
-    not_observable = 'not-observable'
-
-
-class Durable(Enum):
-    on_close = 'on-close'
-    unconfirmed = 'unconfirmed'
-
-
-class Writes(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    buffered: Buffered
-    durable: Durable
-    replicated: Replicated
-
-
-class VolumeSyncAttachment(BaseModel):
-    """
-    One live read-write attachment. `writes` uses the same three words everywhere a durability state is reported, so one cannot be taken for another: buffered (not observable from here), durable (on-close when the machine confirms its binding, unconfirmed when it does not), replicated (unavailable).
-    """
-    attachment_id: str
-    sandbox_id: str
-    host_id: str | None = None
-    mount_path: str
-    mode: str
-    state: str
-    writes: Writes
-    verification: Verification1
-    reason: str | None = None
-
-
-class Type1(Enum):
-    local = 'local'
-    shared = 'shared'
-
-
-class Driver1(Enum):
-    local = 'local'
-    object_fuse = 'object_fuse'
-    juicefs = 'juicefs'
-
-
-class State4(Enum):
-    """
-    Attachment health. `failed` here means failed in place: the mount path is still held by this attachment and its transport is not usable, so detach it before relying on the path.
-    """
-    pending = 'pending'
-    attached = 'attached'
-    detaching = 'detaching'
-    detached = 'detached'
-    failed = 'failed'
-
-
-class SandboxVolumeAttachment(BaseModel):
-    """
-    Attachment metadata recorded on a sandbox. Volume contents are never part of a sandbox snapshot.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    volume_id: str
-    type: Type1
-    driver: Driver1 | None = None
-    mount_path: str
-    subpath: str
-    mode: Mode1
-    state: State4 | None = Field(None, description='Attachment health. `failed` here means failed in place: the mount path is still held by this attachment and its transport is not usable, so detach it before relying on the path.')
-    error: str | None = Field(None, description='Why the attachment failed, when state is failed. Null otherwise.')
-
-
-class VolumePolicyError(BaseModel):
-    """
-    A clone or fork volume-policy admission error. Set volume_policy explicitly when attachments are recorded.
-    """
-    model_config = ConfigDict(
-        extra='allow',
-    )
-    error: str
-    code: str = Field(..., description='For example volume_policy_required, volume_clone_unsupported, local_volume_snapshot_unsupported, or local_volume_reattach_unsupported.')
-    snapshot_id: str | None = None
-
-
-class State5(Enum):
+class State9(Enum):
     resuming = 'resuming'
 
 
@@ -472,628 +2322,29 @@ class SandboxCloneResult(BaseModel):
     id: str
     cloned_from: str
     snapshot_id: str
-    state: State5
-    warning: str | None = None
+    state: State9
 
 
 class SandboxForkResult(BaseModel):
     id: str
     forked_from: str
     snapshot_id: str
-    state: State5
+    state: State9
     snapshot_size_bytes: conint(ge=0) | None = None
     snapshot_took_ms: conint(ge=0) | None = None
-    warning: str | None = None
-
-
-class Kind(Enum):
-    """
-    The single customer-facing product word. Every volume created since the products were unified is `volume`, whichever storage implementation serves it. The two legacy values identify rows written earlier whose behaviour differs in ways a UI must be able to show, and are derived from the row itself — never from a storage implementation name a tenant should not have to learn.
-    """
-    volume = 'volume'
-    local_legacy = 'local-legacy'
-    shared_object_legacy = 'shared-object-legacy'
-
-
-class Reason1(Enum):
-    single_host_backed = 'single_host_backed'
-
-
-class Placement(BaseModel):
-    """
-    Whether this volume constrains where its sandbox can run. `reason` is a stable code, not display text: `single_host_backed` means the volume’s bytes live on one machine, so a sandbox that mounts it is scheduled there.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    pinned: bool
-    reason: Reason1 | None = None
-
-
-class Capacity(BaseModel):
-    """
-    Declared capacity. GiB means 2^30 bytes; `bytes` is published so no client performs that multiplication itself.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    gib: conint(ge=0)
-    bytes: conint(ge=0)
-
-
-class Unit(Enum):
-    GiB = 'GiB'
-
-
-class Capacity1(BaseModel):
-    """
-    GiB means 2^30 bytes. The byte counts are the same values, published so no client performs the multiplication itself.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    default_gib: conint(ge=1) = Field(..., description='What a create form should pre-fill. Advisory: never substituted for a size the caller actually sent.')
-    max_gib: conint(ge=1) = Field(..., description='Largest capacity a create, or a resize that grows a volume, may ask for.')
-    unit: Unit
-    default_bytes: conint(ge=0)
-    max_bytes: conint(ge=0)
-
-
-class Unit1(Enum):
-    inodes = 'inodes'
-
-
-class Inodes(BaseModel):
-    """
-    The inode hard quota policy. `inode_quota` is REQUIRED on every Shared Volume create and is refused above `max` with 413 `juicefs_volume_max_inodes`, so read it here instead of discovering the ceiling from a failed create. Zero in both fields means this organization may not create Shared Volumes at all.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    default: conint(ge=0) = Field(..., description='What a create form should pre-fill. Advisory: never substituted for an inode_quota the caller actually sent, and publishing it does not make the field optional. Clamped to `max`.')
-    max: conint(ge=0) = Field(..., description='Largest inode_quota a create may ask for. The same value admission enforces.')
-    unit: Unit1
-    required: bool = Field(..., description='Whether inode_quota must be supplied on a Shared Volume create. Always true today.')
-
-
-class Permitted(BaseModel):
-    """
-    What this organization is granted. The same booleans GET /v1/volumes/availability publishes as `enabled`.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    local: bool
-    shared: bool
-    juicefs: bool
-
-
-class VolumeLimits(BaseModel):
-    """
-    The effective, organization-scoped capacity and inode policy, resolved by the same functions admission uses. Read this instead of hardcoding a maximum: a client constant drifts the moment an operator moves the server-side limit, and the customer then meets the ceiling as a failed request rather than a disabled control.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    capacity: Capacity1 = Field(..., description='GiB means 2^30 bytes. The byte counts are the same values, published so no client performs the multiplication itself.')
-    inodes: Inodes = Field(..., description='The inode hard quota policy. `inode_quota` is REQUIRED on every Shared Volume create and is refused above `max` with 413 `juicefs_volume_max_inodes`, so read it here instead of discovering the ceiling from a failed create. Zero in both fields means this organization may not create Shared Volumes at all.')
-    permitted: Permitted = Field(..., description='What this organization is granted. The same booleans GET /v1/volumes/availability publishes as `enabled`.')
-
-
-class Code(Enum):
-    volume_capacity_above_max = 'volume_capacity_above_max'
-
-
-class Unit2(Enum):
-    GiB = 'GiB'
-
-
-class VolumeCapacityError(BaseModel):
-    """
-    A capacity refusal a caller can act on: what was asked for, what the ceiling is, and the unit both are in.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    error: str
-    code: Code
-    requested_gib: conint(ge=1)
-    max_gib: conint(ge=1)
-    unit: Unit2
-
-
-class Local(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    enabled: bool
-    available: bool
-
-
-class Shared(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    enabled: bool
-    available: bool
-
-
-class Juicefs(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    enabled: bool
-    available: bool
-
-
-class VolumeAvailability(BaseModel):
-    """
-    Tenant-safe storage product readiness. enabled is the organization grant; available means the product can accept a new operation now.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    local: Local
-    shared: Shared
-    juicefs: Juicefs
-
-
-class Driver3(Enum):
-    local = 'local'
-    object_fuse = 'object_fuse'
-
-
-class VolumeCreateResponse(BaseModel):
-    """
-    Volume creation result. Local auto-attach fields are present only when requested; a 207 response reports a created-but-not-attached Local Volume.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    id: str
-    name: str
-    type: Type1
-    driver: Driver3 | None = None
-    size_gb: int
-    state: str
-    mount_path: str | None = None
-    host_id: str | None = None
-    attachment_id: str | None = None
-    attached_to: str | None = None
-    device_path: str | None = None
-    auto_attach: dict[str, Any] | None = None
-
-
-class State7(Enum):
-    deleting = 'deleting'
-    deleted = 'deleted'
-
-
-class VolumeDeleteResponse(BaseModel):
-    """
-    Deletion admission result. `deleting` means a Shared Volume tombstone was committed and object reaping is still asynchronous; `deleted` means Local host deletion completed.
-    """
-    id: str
-    state: State7
-
-
-class VolumeLocalAttachResponse(BaseModel):
-    """
-    Local Volume attach result. The compatibility response contains the attachment id and host device path, not the Shared attachment record.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    id: str
-    attachment_id: str | None = None
-    sandbox_id: str | None = None
-    mount_path: str | None = None
-    device_path: str | None = None
-    state: str | None = None
-
-
-class VolumeLocalDetachResponse(BaseModel):
-    """
-    Local Volume detach result. A completed detach returns the volume id and available state; a pending detach also includes attachment_id.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    id: str
-    attachment_id: str | None = None
-    state: str
-
-
-class VolumeRenameResponse(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    id: str
-    name: str
-    type: Type1
-
-
-class Driver4(Enum):
-    local = 'local'
-    object_fuse = 'object_fuse'
-    juicefs = 'juicefs'
-
-
-class State8(Enum):
-    creating = 'creating'
-    ready = 'ready'
-    failed = 'failed'
-    restoring = 'restoring'
-    restored = 'restored'
-    deleting = 'deleting'
-    deleted = 'deleted'
-
-
-class VolumeSnapshot(BaseModel):
-    """
-    An explicit volume snapshot. Shared snapshots are quiesced immutable S3 generations, capped at 10,000 objects and a 16 MiB manifest by the current rollout policy. Local snapshots are verified offline reflink captures and require detachment.
-    """
-    id: str
-    volume_id: str
-    type: Type1 | None = None
-    driver: Driver4 | None = None
-    state: State8
-    manifest_key: str | None = None
-    object_count: conint(ge=0) | None = None
-    size_bytes: conint(ge=0) | None = None
-    logical_bytes: conint(ge=0) | None = Field(None, description='Logical snapshot bytes. For JuiceFS this is the checkpoint logical byte count.')
-    inode_count: conint(ge=0) | None = Field(None, description='Logical checkpoint inode count.')
-    error: str | None = None
-    source_generation: int | None = None
-    restore_volume_id: str | None = None
-    retention_until: str | None = None
-    created_at: str | None = None
-    completed_at: str | None = None
-
-
-class Kind1(Enum):
-    bootstrap = 'bootstrap'
-    create = 'create'
-    resize = 'resize'
-    usage = 'usage'
-    checkpoint = 'checkpoint'
-    snapshot_delete = 'snapshot_delete'
-    restore = 'restore'
-    delete = 'delete'
-    attach = 'attach'
-    detach = 'detach'
-    git_workspace_create = 'git_workspace_create'
-    git_checkpoint = 'git_checkpoint'
-    git_restore = 'git_restore'
-    git_workspace_delete = 'git_workspace_delete'
-    git_merge = 'git_merge'
-    git_project_usage = 'git_project_usage'
-    git_project_delete = 'git_project_delete'
-
-
-class State9(Enum):
-    pending = 'pending'
-    dispatched = 'dispatched'
-    running = 'running'
-    succeeded = 'succeeded'
-    failed = 'failed'
-    uncertain = 'uncertain'
-    cancelled = 'cancelled'
-
-
-class ManualResolution(Enum):
-    bootstrap_identity = 'bootstrap_identity'
-    attachment_transport = 'attachment_transport'
-    namespace_mutation = 'namespace_mutation'
-    git_workspace = 'git_workspace'
-    usage_evidence = 'usage_evidence'
-    NoneType_None = None
-
-
-class JuicefsVolumeOperation(BaseModel):
-    """
-    Durable asynchronous JuiceFS lifecycle operation. Poll its id rather than resubmitting a logical operation after a lost response.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    id: str
-    operation_id: str
-    kind: Kind1
-    state: State9
-    volume_id: str | None = None
-    target_volume_id: str | None = None
-    attachment_id: str | None = None
-    snapshot_id: str | None = None
-    error: str | None = None
-    manual_required: bool | None = Field(None, description='True only when the host exhausted bounded same-operation recovery without a completion proof. The operation remains fenced and requires operator recovery; it is not a successful or rolled-back mutation.')
-    manual_resolution: ManualResolution | None = None
-    created_at: str
-    completed_at: str | None = None
-    poll_after_ms: conint(ge=0) | None = Field(None, description='Null for terminal operations and manual-required recovery; otherwise the recommended next poll delay.')
-
-
-class Type6(Enum):
-    shared = 'shared'
-
-
-class Driver5(Enum):
-    juicefs = 'juicefs'
-
-
-class State10(Enum):
-    pending = 'pending'
-
-
-class JuicefsVolumeCreateResponse(BaseModel):
-    """
-    Initial asynchronous JuiceFS create receipt. Replay may instead return JuicefsVolumeOperation directly.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    id: str
-    name: str
-    type: Type6
-    driver: Driver5
-    size_gb: conint(ge=1)
-    inode_quota: conint(ge=1)
-    state: State10
-    operation_id: str
-
-
-class JuicefsCheckpointResponse(BaseModel):
-    """
-    Durable JuiceFS checkpoint receipt. The same nested operation shape is returned for first admission and exact idempotency replay.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    id: str
-    volume_id: str
-    driver: Driver5
-    operation: JuicefsVolumeOperation
-
-
-class JuicefsRestoreForkResponse(BaseModel):
-    """
-    Creates a new JuiceFS volume from a ready checkpoint; the source volume is never overwritten.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    operation: JuicefsVolumeOperation
-    target_volume_id: str
-    source_volume_id: str
-    snapshot_id: str
-
-
-class State11(Enum):
-    pending = 'pending'
-    dispatched = 'dispatched'
-    running = 'running'
-    succeeded = 'succeeded'
-    failed = 'failed'
-    uncertain = 'uncertain'
-    cancelled = 'cancelled'
-
-
-class Kind2(Enum):
-    git_workspace_create = 'git_workspace_create'
-    git_checkpoint = 'git_checkpoint'
-    git_restore = 'git_restore'
-    git_workspace_delete = 'git_workspace_delete'
-    git_merge = 'git_merge'
-    git_project_usage = 'git_project_usage'
-    git_project_delete = 'git_project_delete'
-
-
-class JuicefsGitOperation(BaseModel):
-    """
-    Durable public Git workspace operation. The same id is read through GET /v1/volume-operations/{id}; no host Git path, remote, gitdir, or credential is returned.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    id: str
-    state: State11
-    kind: Kind2
-    result: dict[str, Any] | None = None
-    error: str | None = None
-    manual_required: bool
-    manual_resolution: ManualResolution | None
-    created_at: str
-    updated_at: str
-
-
-class State12(Enum):
-    creating = 'creating'
-    ready = 'ready'
-    conflicted = 'conflicted'
-    failed = 'failed'
-    deleting = 'deleting'
-    deleted = 'deleted'
-
-
-class JuicefsGitProject(BaseModel):
-    """
-    Tenant-visible Git project projection. Storage paths, remotes, and credentials remain host-only.
-    """
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    id: str
-    default_branch: str
-    default_commit: str | None = None
-    quota_bytes: conint(ge=1)
-    inode_quota: conint(ge=1)
-    logical_bytes: conint(ge=0) | None
-    logical_inodes: conint(ge=0) | None
-    usage_reconciled_at: str | None
-    state: State12
-    created_at: str
-    updated_at: str
-
-
-class State13(Enum):
-    creating = 'creating'
-    ready = 'ready'
-    checkpointing = 'checkpointing'
-    restoring = 'restoring'
-    deleting = 'deleting'
-    retained = 'retained'
-    conflicted = 'conflicted'
-    failed = 'failed'
-    deleted = 'deleted'
-
-
-class JuicefsGitWorkspace(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    id: str
-    project_id: str
-    volume_id: str
-    sandbox_id: str
-    attachment_id: str
-    branch: str
-    base_commit: str | None
-    head_commit: str | None
-    head_tree: str | None
-    state: State13
-    generation: conint(ge=1)
-    retention_until: str | None
-    last_checkpoint_at: str | None
-    created_at: str
-    updated_at: str
-
-
-class State14(Enum):
-    creating = 'creating'
-    ready = 'ready'
-    failed = 'failed'
-    deleted = 'deleted'
-
-
-class JuicefsGitCheckpoint(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    id: str
-    branch: str
-    commit: str | None
-    tree: str | None
-    message: str
-    state: State14
-    created_at: str
-    completed_at: str | None
-    restored_at: str | None
-
-
-class State15(Enum):
-    creating = 'creating'
-    ready = 'ready'
-    conflicted = 'conflicted'
-    failed = 'failed'
-
-
-class JuicefsGitMerge(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    id: str
-    source_branch: str
-    target_branch: str
-    commit: str | None
-    tree: str | None
-    state: State15
-    conflict_code: str | None
-    created_at: str
-    completed_at: str | None
-
-
-class JuicefsGitWorkspaceCreateResponse(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    workspace_id: str
-    operation: JuicefsGitOperation
-
-
-class JuicefsGitCheckpointCreateResponse(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    checkpoint_id: str
-    operation: JuicefsGitOperation
-
-
-class JuicefsGitRestoreResponse(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    checkpoint_id: str
-    operation: JuicefsGitOperation
-
-
-class JuicefsGitWorkspaceDeleteResponse(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    operation: JuicefsGitOperation
-
-
-class JuicefsGitMergeResponse(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    merge_id: str
-    operation: JuicefsGitOperation
-
-
-class JuicefsGitProjectUsageResponse(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    project_id: str
-    operation: JuicefsGitOperation
-
-
-class JuicefsGitProjectDeleteResponse(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    project_id: str
-    operation: JuicefsGitOperation
-
-
-class JuicefsGitRead(BaseModel):
-    model_config = ConfigDict(
-        extra='forbid',
-    )
-    status: str | None = None
-    diff: str | None = None
-    log: str | None = None
-    branches: str | None = None
-
-
-class Type7(Enum):
-    file = 'file'
-    directory = 'directory'
-
-
-class SharedVolumeFileEntry(BaseModel):
-    path: str
-    name: str
-    type: Type7
-    size_bytes: conint(ge=0) | None = None
-    etag: str | None = None
-    last_modified: str | None = None
 
 
 class OnEcho(Enum):
     block = 'block'
     redact = 'redact'
+
+
+class Mode1(Enum):
+    """
+    header: the egress proxy writes the stored value into one of `headers`; the sandbox holds nothing. placeholder: the sandbox env holds a placeholder (pt_secret_…) under the binding name and the proxy swaps it, in place, inside the header the client put it in (Basic auth included), on `allow` hosts over HTTPS. Fixed at create.
+    """
+    header = 'header'
+    placeholder = 'placeholder'
 
 
 class Secret(BaseModel):
@@ -1104,6 +2355,7 @@ class Secret(BaseModel):
     allow: list[str] = Field(..., description='EXACT destination hostnames. Wildcards (*.example.com) are rejected.', max_length=32)
     headers: list[str] = Field(..., description='Request header names the proxy may write the value into. Framing headers are rejected.', max_length=16)
     on_echo: OnEcho
+    mode: Mode1 | None = Field(None, description='header: the egress proxy writes the stored value into one of `headers`; the sandbox holds nothing. placeholder: the sandbox env holds a placeholder (pt_secret_…) under the binding name and the proxy swaps it, in place, inside the header the client put it in (Basic auth included), on `allow` hosts over HTTPS. Fixed at create.')
     created_at: str
     created_by: str | None = None
     last_used_at: str | None = None
@@ -1122,12 +2374,18 @@ class SecretBinding(BaseModel):
 
 class SecretAttach1(BaseModel):
     secret: str = Field(..., description='Secret id (sec_…) or name. `secret_id` and `name` are accepted spellings of this field.')
-    alias: str | None = Field(None, description='Key this binding is addressed by: ^[A-Za-z_][A-Za-z0-9_-]{0,63}$. Defaults to the secret’s own name. `env_name` is accepted as the older spelling.')
+    alias: str | None = Field(None, description='Key this binding is addressed by: ^[A-Za-z_][A-Za-z0-9_-]{0,63}$. Defaults to the secret’s own name. `env_name` is accepted as the older spelling. For a placeholder-mode secret this IS the env var the guest reads (default: the secret name in upper snake case).')
+    env: str | None = Field(None, description='Placeholder mode: the env var holding the placeholder, e.g. OPENAI_API_KEY. The same field as `alias`.')
     header: str | None = Field(None, description='Which of the secret’s own headers[] the value is written into. A header outside that list is refused: the ciphertext does not authorize it.')
 
 
 class SecretAttach(RootModel[str | SecretAttach1]):
     root: str | SecretAttach1
+
+
+class Mode2(Enum):
+    header = 'header'
+    placeholder = 'placeholder'
 
 
 class OnEcho1(Enum):
@@ -1136,7 +2394,7 @@ class OnEcho1(Enum):
     NoneType_None = None
 
 
-class State16(Enum):
+class State11(Enum):
     """
     armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.
     """
@@ -1152,13 +2410,16 @@ class AttachedSecret(BaseModel):
     alias: str
     env_name: str = Field(..., description='Always equal to `alias`.')
     hosts: list[str] = Field(..., description='EXACT hostnames this credential may be spent against.')
-    header: str | None = Field(None, description='Header the derive actually placed it in — the outcome, not the request.')
+    header: str | None = Field(None, description='Header mode: the header the derive actually placed it in — the outcome, not the request. Placeholder mode: null.')
+    mode: Mode2 | None = None
+    env: str | None = Field(None, description='Placeholder mode only: the env var holding the placeholder. Never the placeholder itself.')
+    headers: list[str] | None = Field(None, description='Placeholder mode only: the headers the placeholder may be swapped in.')
     on_echo: OnEcho1 | None = None
     gen: int | None = None
-    state: State16 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
+    state: State11 = Field(..., description='armed = the host has it and the sandbox is running. arming = the protected datapath is still catching up. unavailable = waiting will not help because the secret, header placement, or host capability is invalid.')
 
 
-class State17(Enum):
+class State12(Enum):
     """
     Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.
     """
@@ -1191,10 +2452,376 @@ class SandboxSecrets(BaseModel):
     sandbox_id: str
     epoch: int = Field(..., description='Configuration version the control plane wants the host to carry.')
     leased_epoch: int = Field(..., description='What the host last leased. Behind `epoch` on a running sandbox means still arming.')
-    state: State17 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
+    state: State12 = Field(..., description='Worst case over `secrets[]`. Zero bindings is `armed`: the datapath carries exactly what it should, which is nothing.')
     policy_blocked: list[str] | None = Field(None, description='Compatibility field. Secret routing supports open, restricted, and custom network policies, so v2 normally returns an empty list.')
     implied_egress: ImpliedEgress = Field(..., description='The host-managed credential overlay. Nothing here is stored in the user-owned network policy.')
     secrets: list[AttachedSecret]
+
+
+class BrowserCostBreakdown(BaseModel):
+    """
+    Estimated dollars by what was used.
+    """
+    compute: float = Field(..., description='vCPU and RAM while running.')
+    storage: float = Field(..., description='Disk, when the installation bills storage.')
+    requests: float
+    egress: float
+    residential: float
+
+
+class BrowserPrices(BaseModel):
+    """
+    What a browser bills at now, in US dollars, read from the live pricing configuration.
+    """
+    residential_gib_usd: float = Field(..., description='Per GiB through the residential (managed) proxy, counted in both directions. Charged on top of egress.')
+    egress_gib_usd: float = Field(..., description='Per GiB the browser sends to the internet.')
+    running_hour_usd: float = Field(..., description='One running browser of browser_size for an hour, as billing charges it now: its vCPUs and memory, and its disk while disk storage is billed. Billed per second. A paused browser bills at most its disk.')
+
+
+class BrowserSize(BaseModel):
+    """
+    The sandbox every browser runs in.
+    """
+    cpu: int
+    ram_mb: int
+    disk_gb: int
+
+
+class BrowserPoolResource(BaseModel):
+    used: int
+    cap: int
+
+
+class GithubAllowed(Enum):
+    yes = 'yes'
+    no = 'no'
+    unknown = 'unknown'
+
+
+class PausedBy(Enum):
+    """
+    Why they get none though previews were turned on. `moved`: the app is built from another repository, or through another connection, than it was then. `disconnected`: that connection was removed.
+    """
+    moved = 'moved'
+    disconnected = 'disconnected'
+    NoneType_None = None
+
+
+class RuntimeEnv(BaseModel):
+    secret: bool
+    value: str | None = Field(None, description='Absent for a secret.')
+
+
+class BuildEnv(BaseModel):
+    secret: bool
+    value: str | None = Field(None, description='Absent for a secret.')
+
+
+class Missing(BaseModel):
+    """
+    The variables of the app itself that its previews are not given, by name.
+    """
+    runtime_env: list[str]
+    build_env: list[str]
+
+
+class Estimate(BaseModel):
+    """
+    What one preview costs, at today's prices and the size that the app has.
+    """
+    cpu: int
+    ram_mb: int
+    disk_gb: int
+    running_usd_per_hour: float = Field(..., description='While it is awake.')
+    asleep_usd_per_day: float = Field(..., description='Its disk only.')
+    build_usd_per_minute: float = Field(..., description='While its commit is built.')
+    note: str = Field(..., description='What these numbers do not say, to be shown with them.')
+
+
+class Limits(BaseModel):
+    at_once: int = Field(..., description='The most previews of this app, while no other app of the organization has any. 0: it is too large to have one.')
+    organization_at_once: int = Field(..., description="The most of all the organization's apps together.")
+    deploys_per_day: int = Field(..., description='In 24 hours, of the organization.')
+    build_minutes_per_day: int = Field(..., description='In 24 hours, of the organization. A build that is going on is not ended for it.')
+    minutes_per_build: int = Field(..., description='A build that takes longer is ended.')
+    sleep_after_minutes: int = Field(..., description='A preview that nobody visits sleeps after so long, whatever the app does.')
+    keep_days: int = Field(..., description='One that nothing was deployed to for so long is deleted.')
+
+
+class Preview(BaseModel):
+    """
+    The app that is its preview; its routes take the `id` as those of any app.
+    """
+    id: str
+    slug: str
+    url: str
+    port_urls: dict[str, str] = Field(..., description='The address of each further port it serves, by the name of the port. A preview has the ports that its app had when it was last deployed.')
+    state: str = Field(..., description="As an app's.")
+    health: str = Field(..., description="As an app's.")
+    live_sha: str | None = Field(..., description='The commit that its address serves; null before the first.')
+    deployment: dict[str, Any] | None = Field(..., description='Its newest release, as `GET /v1/apps/{id}/deployments` lists it.')
+
+
+class Waits(BaseModel):
+    """
+    Its newest commit is to be deployed, and waits.
+    """
+    code: str = Field(..., description='For what: a limit that is reached, its turn, the start of the app, or that the organization can spend.')
+    message: str = Field(..., description='The same in words, to be shown as it is.')
+    until: AwareDatetime | None = Field(..., description='After this it waits no more: it needs a new push, or to be deployed by hand. Null for one that has a preview.')
+
+
+class AppPullRequest(BaseModel):
+    number: int
+    url: str = Field(..., description='Its page on GitHub.')
+    title: str | None = Field(..., description='As GitHub said last, as are its author, its branch and its newest commit. Null until it has.')
+    author: str | None
+    branch: str | None
+    sha: str | None
+    updated_at: AwareDatetime | None = Field(..., description='When GitHub last told of a change to it, or somebody last had it deployed.')
+    preview: Preview | None = Field(..., description='The app that is its preview; its routes take the `id` as those of any app.')
+    waits: Waits | None = Field(..., description='Its newest commit is to be deployed, and waits.')
+    held: bool = Field(..., description='Its preview was deleted by hand, or for its age. The commit it had is not deployed again by itself: the next one is.')
+
+
+class OidcTrust(BaseModel):
+    id: str
+    name: str | None = None
+    issuer: str
+    audience: str
+    subject_pattern: str
+    claims: dict[str, str]
+    scopes: list[str]
+    ttl_seconds: int
+    created_by: str | None = Field(None, description='What the trust stands on: the API key (key_...) it was made with, else the user of the dashboard session. It mints keys only while that key is live and its person is still an owner or admin.')
+    created_at: AwareDatetime
+    last_used_at: AwareDatetime | None = None
+
+
+class RunnerSpec(BaseModel):
+    """
+    Make this sandbox a runner VM. The server fills template (the promoted runner image), cpu/ram_mb/disk_gb (the size), pool (the runner pool, falling back to the general fleet; no per-organization grant needed), no auto stop/archive/backups, the mining-pool egress deny list and metadata.runner = "api". A runner create may not also set template, image, cpu, ram_mb, disk_gb, gpus, gpu_type, pool, pool_fallback, auto_stop_minutes, auto_archive_days, auto_delete_days, root_volume, runtime, worker or scratch_gb (400 runner_field_conflict). The organization's caps still apply, counted across every region it may use (live runners: 429 runner_limit or runner_limit_reached; 503 runner_limit_unverified when another region could not be counted, retry). The mining-pool deny entries come first in network.deny_out and are never dropped: a caller deny list with no room left for them is 400 runner_network_full, and an allow_out entry covering one is 400 runner_network_conflict. The same holds after create: POST /v1/sandboxes/{id}/network and /egress-policy keep them on a runner VM, with the same two refusals. A retry with the same Idempotency-Key whose sandbox is live gets that sandbox back (replayed), before any cap, including one refused at a cap while its first try committed.
+    """
+    model_config = ConfigDict(
+        extra='forbid',
+    )
+    size: Size = Field(..., description="4 GB of memory per vCPU; disk is the runner image plus 14 GB free per 2 vCPU. A size past the per-sandbox caps (cpu 16, ram 32 GB and disk 100 GB without a root volume, and the plan's) is refused.")
+    image: Image | None = 'ubuntu-2404'
+    caches: list[RunnerCacheRequest] | None = Field(None, description="Named caches: each VM mounts its own copy of the cache at path. POST /v1/sandboxes/{id}/runner/finish with success true makes the copies the caches' next versions (last finish wins); anything else discards them.", max_length=8)
+    ttl_seconds: conint(ge=60, le=86400) | None = Field(3600, description='Hard lifetime: the VM is deleted past it. Same as the top-level ttl_seconds; send one.')
+
+
+class RunnerLive(BaseModel):
+    """
+    The organization's live runner VMs and its runner limits. This region's by default; with ?regions=all every region it may use, and `regions.unavailable` names any that did not answer.
+    """
+    region: str | None = Field(..., description='The region that answered.')
+    api_runners: int = Field(..., description='Live runner VMs made through POST /v1/sandboxes with `runner`.')
+    runners: int = Field(..., description="Those plus the organization's live GitHub runner VMs.")
+    limits: RunnerLimits
+    regions: RunnerLiveRegions | None = None
+
+
+class Browser(BaseModel):
+    id: str = Field(..., description='brw_<ulid>')
+    name: str | None
+    status: Status1 = Field(..., description='Derived from the browser sandbox. `deleted` also when the sandbox was deleted through the sandbox API. `unresponsive`: the sandbox runs but Chromium does not answer; the browser server restarts by itself. Only a get checks Chromium; a list shows `running`. `deleting`: deleted (no list shows it), its sandbox still going; only for an organization with instant release.')
+    sandbox_id: str | None
+    headful: bool = Field(..., description='A real Chromium window on a virtual 1920x1080 display, as created with `headful: true`; false for headless Chromium.')
+    max_duration_minutes: conint(ge=1, le=10080) | None = Field(None, description='The longest the browser runs in one go, as created; null = no limit.')
+    on_expire: str | None = Field(None, description='"pause" or "delete": what happens at expires_at. null without max_duration_minutes.')
+    expires_at: str | None = Field(None, description='When the running browser is paused (or deleted, with on_expire "delete"): the clock\'s start plus max_duration_minutes. The clock starts when the browser is ready, and again at a resume or a CDP client waking a paused browser; a host move, a restart, a crash recovery or a failed pause does not restart it. null while it is not running or has no max_duration_minutes.')
+    usage: dict[str, Any] | None = Field(None, description='On a get only: an estimate of what the browser has used and cost since it was created, shaped as BrowserUsage. null when the usage read failed or another region forwarded the request.')
+    region: str | None
+    idle_timeout_minutes: conint(ge=0) = Field(..., description='0 = never paused for idleness. A CDP session does not count as activity.')
+    web_bot_auth_key_id: str | None = Field(None, description='The organization signing key the browser was created with (`web_bot_auth: { key_id }`); null for the platform key or no signing.')
+    web_bot_auth: bool = Field(..., description='Whether the browser signs its requests (Web Bot Auth).')
+    profile_id: str | None = Field(None, description='The saved profile the browser was created from; null without one. load-profile does not change it.')
+    persist: bool | None = Field(None, description='Created with persist: true. Every stop the API makes (pause, delete, the idle timeout, max_duration_minutes) saves the browser into profile_id first, and it holds the profile (exclusive_browser_id) until it is deleted.')
+    last_persist_at: str | None = Field(None, description='When the last save at a stop succeeded; null before the first.')
+    last_persist_error: LastPersistError | None = Field(None, description='Why the latest save at a stop failed (the stop happened anyway); null once a save succeeds. code is a save-profile code such as browser_profile_save_failed or not_found.')
+    captcha: BrowserCaptcha | None = None
+    mode: str | None = Field(None, description='"auto" for a browser created with mode auto (docs/browsers-auto.md), else null.')
+    auto: Auto | None = Field(None, description='mode "auto" only: the browser\'s egress now (direct: the datacenter address; residential: the managed exit, proxy then shows it; fixed: the create gave proxy), the exit\'s country, the hosts it reaches directly while on the exit, and the egress changes it made.')
+    solve_captchas: bool = Field(..., description='Whether the browser clicks Cloudflare Turnstile and challenge checkboxes itself, as created. It never changes.')
+    credential_ids: list[str] | None = Field(None, description="The organization's login credentials (bcr_…) this browser may sign in with (POST /v1/browsers/{id}/login). Ids only, never a value.")
+    last_error: str | None
+    proxy: BrowserProxyView | None = Field(None, description='The proxy the browser runs behind, or null. Never carries its username or password.')
+    created_at: str
+    updated_at: str
+    started_in_ms: conint(ge=0) | None = Field(..., description='How long the create took, in milliseconds: from the request to the browser taking CDP connections. null while it starts, and for a browser that never became ready.')
+    metadata: dict[str, constr(min_length=1, max_length=512)] = Field(..., description='String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when the create gave none.', max_length=50)
+    record: bool = Field(..., description='Whether the browser records its running periods as video (`record: true` at create): GET /v1/browsers/{id}/recordings.')
+    viewport: Viewport | None = Field(..., description='The page viewport the create asked for (window.innerWidth x innerHeight); null: the window its fingerprint drew.')
+    extensions: list[BrowserAttachedExtension] | None = Field(None, description='The Chrome extensions the browser was created with (`extensions` on create). Left out when it has none.')
+
+
+class BrowserWithCdpUrl(Browser):
+    cdp_url: str
+    cdp_url_expires_at: str
+    cdp_url_direct: str | None = Field(None, description="Only with direct routing: cdp_url on the browser's own host (see BrowserCdpUrl).")
+    cdp_access: CdpAccess | None = Field(None, description="On the create's answer: what a holder of a CDP URL may do, as created. It never changes.")
+    console_events: bool | None = Field(None, description="On the create's answer: whether CDP clients get the page's console calls and uncaught errors, as created. It never changes.")
+    block_ads: bool | None = Field(None, description="On the create's answer: whether the browser blocks the built-in ad and tracker hosts, as created. It never changes.")
+
+
+class BrowserProfile(BaseModel):
+    """
+    A saved profile: a browser's cookies and localStorage (format state), or its whole Chromium profile directory (format full), under a name. Reads show counts, origins and sizes, never values.
+    """
+    id: str = Field(..., description='bpf_<ulid>')
+    name: str
+    format: Format1 = Field(..., description='state: a Playwright storageState (cookies and localStorage). full: the whole Chromium user-data-dir (IndexedDB, service workers, saved passwords and the rest), kept as sealed tar.zst versions. cookie_count, origins and state_bytes are 0 on a full profile; archive describes it.')
+    archive: BrowserProfileArchive | None = Field(..., description="A full profile's current version; null for a state profile or before the first save.")
+    chromium_restarted: bool | None = Field(None, description='Only in the answer to save-profile and load-profile: true when Chromium was closed and started again (a full save, and every load), so open tabs closed and CDP connections dropped.')
+    cookie_count: int
+    origins: list[str] = Field(..., description='Origins whose localStorage the profile holds.')
+    state_bytes: int = Field(..., description='Size of the stored state JSON.')
+    saved_at: str | None = Field(..., description='Last save or upload; null until the first.')
+    created_at: str
+    updated_at: str
+    exportable: bool = Field(..., description='false: a sealed profile. It loads into browsers and takes saves and uploads, but GET /v1/browsers/profiles/{id}/state answers 403 profile_sealed to every key, an admin key included. A sealed profile stays sealed. Its state goes only into a browser with cdp_access "restricted": a create from it is restricted when cdp_access is left out (400 sealed_profile_requires_restricted_cdp for "full").')
+    metadata: dict[str, constr(min_length=1, max_length=512)] = Field(..., description='String tags, such as the id of the end user a platform runs this for. At most 50 keys of 1-64 characters from A-Z a-z 0-9 _ . : -, values of 1-512 characters, 16 KiB in all. `{}` when none was given.', max_length=50)
+    external_id: str | None = Field(..., description="Your own id for the profile (for example your user's account id), unique in the organization; null when none was given. GET /v1/browsers/profiles?external_id= finds it.")
+    exclusive_browser_id: str | None = Field(..., description='The browser that holds this profile (created with persist: true or exclusive: true) until it is deleted; null when none. Only it saves into the profile; DELETE /v1/browsers/profiles/{id}/lease takes the profile back.')
+    created: bool | None = Field(None, description='Only on a create that named an external_id: true when this create made the profile, false when it already existed.')
+    fingerprint: BrowserProfileMachine | None = Field(..., description='The machine the profile is pinned to: the first browser saved into it sets it, and every browser started from it presents that platform (and the same screen, hardware and GPU) unless its create names another fingerprint.platform. null until a browser saves into it; until then a create draws the default platform (GET /v1/browsers/limits default_platform). Profiles saved before pinning existed are pinned to linux.')
+
+
+class RootDisk(BaseModel):
+    """
+    Whether a sandbox that boots from a volume is saving its disk.
+    """
+    volume_id: str
+    mount_id: str
+    state: str = Field(..., description='The root mount state as-is (mounted, unflushed, parked, pending, pulling, ...).')
+    saved_at: str | None = Field(..., description='When the disk was last saved (last commit), ISO 8601.')
+    unsaved_bytes: int = Field(..., description='Bytes changed since the last save; 0 when the only change is the filesystem bookkeeping every idle disk carries (8 KiB or less: its superblocks).')
+    warning: RootDiskWarning | None = Field(..., description='Non-null when the disk is not being saved, or has not finished saving.')
+    unsaved_age_s: int | None = Field(None, description='Seconds since the oldest change that is not saved yet; 0 when everything is saved, null when the host does not report it. Present only where the enforced save limit (RPO) is on for the org.')
+    backpressure: bool | None = Field(None, description="The host is slowing the disk's writes until a save lands (the unsaved changes are close to the RPO). Present only where the RPO is on for the org.")
+    rpo_target_s: int | None = Field(None, description='The bounded RPO: the most seconds of saved work a host loss may cost this disk while storage accepts saves. Past it unsaved_age_s means the bound is broken (an alert pages). Present only where the RPO is on for the org.')
+
+
+class WorkDisk(BaseModel):
+    """
+    Whether a sandbox's work volume (exclusive, single writer) or home volume (shared) is saving.
+    """
+    volume_id: str
+    mount_id: str
+    path: str = Field(..., description='Where it is mounted in the sandbox (usually /work).')
+    state: str = Field(..., description='The mount state as-is (mounted, unflushed, parked, pending, ...).')
+    saved_at: str | None = Field(..., description='When it was last saved (last commit), ISO 8601.')
+    unsaved_bytes: int = Field(..., description='Bytes changed since the last save; 0 when the only change is the filesystem bookkeeping every idle disk carries (8 KiB or less: its superblocks).')
+    warning: RootDiskWarning | None = Field(..., description='Non-null when it is not being saved, or has not finished saving.')
+    unsaved_age_s: int | None = Field(None, description='Seconds since the oldest change that is not saved yet; 0 when everything is saved, null when the host does not report it. Present only where the RPO is on for the org.')
+    backpressure: bool | None = Field(None, description='The host is slowing its writes until a save lands. Present only where the RPO is on for the org.')
+    rpo_target_s: int | None = Field(None, description='The bounded RPO: the most seconds of saved work a host loss may cost this volume while storage accepts saves. Present only where the RPO is on for the org.')
+
+
+class SandboxCreated(BaseModel):
+    id: str
+    name: str | None = None
+    state: str
+    host_id: str | None = None
+    via: str | None = None
+    pool: str | None = Field(None, description='Host pool requested; null = none.')
+    pool_fallback: str | None = Field(None, description="'any' | 'none'; null without a pool.")
+    placed_pool: str | None = Field(None, description="Host pool it landed in ('general' or the requested pool).")
+    gpu_type: str | None = Field(None, description='Present when the create set gpu_type.')
+    expires_at: AwareDatetime | None = Field(None, description='Present when the create set ttl_seconds (or runner): the sandbox is deleted at this time.')
+    runner: RunnerInfo | None = None
+    exposed: list[ExposedPort] | None = None
+    volume_mounts: list[VolumeMount] | None = None
+    mounts_unavailable: bool | None = Field(None, description='Present (true) only when the volume mounts could not be read just now; the sandbox exists. Read GET /v1/sandboxes/{id} for them.')
+    volume_mount_failures: list[VolumeMountFailure] | None = Field(None, description='Present only when an optional mount (required: false) has no mount because its volume did not resolve.')
+
+
+class Volume(BaseModel):
+    """
+    A persistent volume: a chain of commits. Mounts are private working copies; nobody sees a write until it is committed.
+    """
+    id: str = Field(..., description='vol_<ulid>')
+    name: str
+    kind: Kind2
+    type: Type5 | None = Field(None, description='How the volume is mounted, fixed at create. sharedfs is a Drive: one live file system every mount reads and writes at once. block is a Disk: a private copy per mount, shared by commits.')
+    temporary: bool = Field(..., description='Deleted 10 minutes after its last heartbeat or live mount.')
+    head_commit_id: str | None
+    size_limit_bytes: int = Field(..., description='The filesystem size; the tier cap.')
+    logical_bytes: int | None = Field(None, description='Bytes used by files at the head.')
+    unique_bytes: int | None = Field(None, description='Stored bytes billed to this volume, sampled daily.')
+    file_count: int | None = None
+    region: str | None = None
+    forked_from: ForkedFrom | None = None
+    created_at: str
+    updated_at: str | None = None
+    last_commit_at: str | None = None
+    live_mounts: int | None = None
+    mounted_by: list[MountedByItem] | None = Field(None, description='GET /v1/volumes only: up to three of the sandboxes that have the volume mounted now, oldest mount first.')
+    mount_summary: MountSummary | None = Field(None, description="GET /v1/volumes only: who has the volume mounted now. sandboxes: distinct sandboxes; read_only: read-only live mounts; user_count: distinct people who created those sandboxes (an API key's sandbox counts its key's creator); users: up to five of them, most sandboxes first. A creator who left the organization has null name, email and image.")
+    source: VolumeSource | None = Field(None, description='The connected bucket, when one is.')
+    retention: VolumeRetention | None = Field(None, description="The volume's own history retention (PATCH); null: the default policy.")
+    durability: str | None = Field(None, description='The volume\'s setting (PATCH): "async" (default) or "fsync". "fsync" makes an acknowledged fsync survive losing the host only on a sandbox\'s root disk or an exclusive mount, on a host that supports it, from the mount\'s next start; every other mount runs "commit". Each mount\'s durability says what it gets.')
+    durability_effective: str | None = Field(None, description='GET and PATCH /v1/volumes/{v} only: what the volume\'s live writable mounts run now. "fsync" when every one runs "peer"; "async" when any runs "commit" (see durability_fallback_reason); null when an "fsync" volume has none. A running mount keeps the level it was opened with until its next start, so after a change to durability this reads the old level until then.')
+    durability_fallback_reason: str | None = Field(None, description='GET and PATCH /v1/volumes/{v} only: why durability_effective is not "fsync" for an "fsync" volume (read_only, sub_path, shared_mount, no_host, host_too_old, restart_pending: the first such mount\'s reason; not_mounted); null otherwise.')
+
+
+class VolumeDetail(Volume):
+    limits: VolumeLimitsOfVolume
+    branch: Branch | None = Field(None, description='Where a shared volume sits among its branches: how many volumes it was branched through (0: an original), and the depth at which it can no longer be branched. null: no such limit, or not known right now.')
+    usage: Usage
+    conversion: VolumeConvertRun | None = Field(None, description='Only with include=conversion: the latest conversion between a Disk and a Drive (state "none" if there was none), and the volume\'s type now.')
+    s3_config: dict[str, Any] | None = Field(None, description="Only with include=s3_config: the volume's settings as an S3 bucket ({} when none are set).")
+    folders: list[Folder] = Field(..., description='Folders sandboxes mount by sub_path (a live mount, or a derived image used within 7 days), with the size their newest derived image counted. bytes null: never derived yet.')
+    transfer: VolumeTransfer
+
+
+class BrowserUsage(BaseModel):
+    """
+    An estimate of what the browser has used and cost since it was created. Running time, compute, disk and requests come from the same billed usage as GET /v1/sandboxes/{id}/usage; bytes from the egress meter, priced at the current per-GiB prices. Usage is metered about once a minute and egress settles every 10 minutes, so the newest minutes are missing.
+    """
+    estimate: bool = Field(..., description='Always true: these numbers are an estimate, not the bill.')
+    since: str = Field(..., description="The browser's creation.")
+    running_seconds: int = Field(..., description="Billed running time: vCPU-seconds over the sandbox's vCPUs.")
+    egress_bytes: int = Field(..., description='Bytes the browser sent to the internet.')
+    residential_bytes: int = Field(..., description='Bytes through the residential (managed) proxy, both directions. Billed on top of egress.')
+    estimated_cost_usd: float = Field(..., description='The sum of breakdown_usd.')
+    breakdown_usd: BrowserCostBreakdown
+    final: bool | None = Field(None, description="Only for an organization with the browserAccounts grant. true once a deleted browser's usage no longer changes: 2 minutes or more after the delete, its compute closed out and its proxy meter quiet for a minute. A browser that is not deleted reads false. Bill a browser from the usage you read once this is true.")
+
+
+class BrowserPoolUse(BaseModel):
+    """
+    Allocated (used) against the pool (cap), counting every running or starting sandbox of the organization.
+    """
+    cpu: BrowserPoolResource
+    ram_mb: BrowserPoolResource
+    disk_gb: BrowserPoolResource
+
+
+class AppGithubAccess(BaseModel):
+    """
+    What the app's connection allows for its repository on GitHub. `unknown`: GitHub did not say, just now. An answer is reused for a minute.
+    """
+    pushes: GithubAllowed = Field(..., description="The GitHub App is set up to send the repository's pushes here. Whether its webhook is active, GitHub does not say.")
+    commit_statuses: GithubAllowed = Field(..., description="The GitHub App may set statuses on the repository's commits.")
+    pull_requests: GithubAllowed = Field(..., description="The GitHub App is set up to send the repository's pull requests here, and may comment on them.")
+    approve_url: str | None = Field(..., description='Where an owner of the GitHub account can accept a permission that the GitHub App asks for and lacks for one of these; null when none is waiting.')
+
+
+class AppPreviews(BaseModel):
+    """
+    A preview is an app of its own for one pull request of the repository that an app is built from.
+    """
+    enabled: bool = Field(..., description='Its pull requests get previews.')
+    paused_by: PausedBy | None = Field(..., description='Why they get none though previews were turned on. `moved`: the app is built from another repository, or through another connection, than it was then. `disconnected`: that connection was removed.')
+    runtime_env: dict[str, RuntimeEnv] = Field(..., description="What a preview is given, and nothing of the app's own. `PT_PREVIEW_PR` and `PT_PREVIEW_URL` come with it.")
+    build_env: dict[str, BuildEnv] = Field(..., description='The same, for its build.')
+    missing: Missing = Field(..., description='The variables of the app itself that its previews are not given, by name.')
+    estimate: Estimate = Field(..., description="What one preview costs, at today's prices and the size that the app has.")
+    limits: Limits
+    total: int = Field(..., description='How many pull requests there are to list.')
+    pull_requests: list[AppPullRequest] = Field(..., description='Those that have a preview, then those that wait for one, in the order in which they start, then those that are held.', max_length=200)
 
 
 class SandboxState(BaseModel):
@@ -1203,8 +2830,9 @@ class SandboxState(BaseModel):
     orgId: str | None = None
     templateId: str | None = None
     hostId: str | None = None
-    state: State
-    type: Type | None = None
+    expires_at: AwareDatetime | None = Field(None, description='Hard lifetime (ttl_seconds): deleted at this time; null = none.')
+    state: State1
+    type: Type4 | None = None
     region: str | None = None
     datacenter: str | None = None
     agent_ready: bool | None = None
@@ -1213,98 +2841,43 @@ class SandboxState(BaseModel):
     cpu: int
     ramMb: int
     diskGb: int
+    gpus: int | None = Field(None, description='GPUs held while it runs.')
+    gpuType: str | None = Field(None, description='The gpu_type it was created with, kept for every later start; null = any model, or no GPU.')
+    gpu_model: str | None = Field(None, description='The model of the GPUs it was last placed on, as a gpu_type; null = no GPU, not started yet, or a host of several models.')
     runtime: str | None = Field(None, description='Execution backend; one of GET /v1/runtimes. Default microvm.')
     worker: str | None = Field(None, description="A cell's Worker: its folder under the org's storage prefix (workers/<name>). Only with a runtime that manages its own storage; null = the org root.")
+    pool: str | None = Field(None, description="Host pool the create was placed by: the one it asked for (`pool`), or its organization's default pool when it named none and one is set; null = none, the general fleet only.")
+    poolFallback: str | None = Field(None, description="The create's `pool_fallback` ('any' | 'none'); null without a pool. Also governs later re-placements of this sandbox.")
+    placedPool: str | None = Field(None, description="Host pool the sandbox actually landed in ('general' or e.g. 'fast'). pool='fast' with placedPool='general' is a spillover. null for sandboxes placed before host pools existed.")
     vsockCid: int | None = None
     internalIp: str | None = None
     exposedPorts: list[int] | None = None
-    volume_attachments: list[SandboxVolumeAttachment] | None = Field(None, description='Present on single-sandbox GET responses; use it to choose an explicit clone/fork volume_policy.')
     metadata: dict[str, Any] | None = None
     errorMessage: str | None = None
     createdAt: str
     startedAt: str | None = None
     stoppedAt: str | None = None
+    memory_saved: bool | None = Field(None, description='Whether the latest stop saved memory. true=the next start resumes memory and processes, false=the stop saved only the disk and the next start cold-boots it (every process is gone), null=unknown (the sandbox has not stopped since it last ran, or its host does not report it).')
     deletedAt: str | None = None
+    autoResume: bool | None = Field(None, description='Whether an inbound request to an exposed port wakes the sandbox while it is stopped or archived. Set at create (auto_resume) or with PATCH.')
+    max_cost_usd: float | None = Field(None, description='Spend cap for this sandbox over its life, in dollars (set at create or with PATCH); null = none.')
+    volume_mounts: list[VolumeMount] | None = Field(None, description='Present when Volumes are enabled for the org.')
+    root_disk: RootDisk | None = Field(None, description="The sandbox's root disk when it boots from a volume (root_volume); null otherwise. warning is non-null when the disk is not being saved.")
+    scratch_disk: ScratchDisk | None = Field(None, description="The sandbox's scratch disk (created with scratch_gb): a local disk at /scratch that is never saved or replicated; null when it has none.")
+    work_disk: WorkDisk | None = Field(None, description="The sandbox's exclusive (single-writer) work volume, usually at /work; null when it has none. Shaped like root_disk without its size fields. warning is non-null when it is not being saved.")
+    home_disk: WorkDisk | None = Field(None, description="The sandbox's writable mount of a Drive under /home (for example /home/dev), shaped like work_disk; null when it has none. Carries the same bounded RPO.")
 
 
-class VolumeAttachment(BaseModel):
-    id: str
-    volume_id: str
-    sandbox_id: str
-    host_id: str | None = None
-    mount_path: str
-    subpath: str
-    mode: Mode1
-    driver: Driver | None = None
-    state: State1
-    error: str | None = None
-    attached_at: str | None = None
-    detached_at: str | None = None
-    created_at: str
-    updated_at: str
-    consistency: VolumeAttachmentConsistency | None = None
-    durability: VolumeDurability | None = None
-
-
-class VolumeBarrier(BaseModel):
+class BrowserLimits(BaseModel):
     """
-    A durability barrier receipt. It is NOT a flush: an acknowledged close()/fsync() on this deployment has already been accepted by the durable store, so there is no staging queue to drain. It is a verification primitive that identifies exactly what it covers — one volume, one generation, and the live read-write attachments frozen at the instant it was accepted — and records whether that coverage could be confirmed. It covers writes CLOSED OR FSYNCED BEFORE `covers.accepted_at`; it never covers bytes still in a sandbox’s page cache, and it is never widened to cover writes other attachments made afterwards. It takes no lock and blocks no writer. A checkpoint or restore point receipt is a different thing and is not a capture of every write to the volume.
+    GET /v1/browsers/limits. The organization's running browsers against how many its resource pool fits, and how many more a create would place now, in this region. A browser is a sandbox of browser_size, so its limit is the pool every sandbox create is checked against.
     """
-    barrier_id: str
-    volume_id: str
-    generation: conint(ge=1) = Field(..., description='The volume generation this receipt is bound to. A restore moves the generation and supersedes the receipt.')
-    state: State2 = Field(..., description='`uncertain` is a first-class outcome: a check that could not be completed — including a timeout — is reported as uncertain, never as failed and never as success.')
-    covers: dict[str, Any] = Field(..., description='The verbatim coverage statement, stored on the receipt so an old receipt re-reads exactly as issued. Carries accepted_at, the buffered/durable/replicated states, what is excluded, and what is not implied.')
-    attachments_at_barrier: list[VolumeBarrierAttachment]
-    reason: Reason | None = Field(None, description='A stable code, never prose and never machine detail. Null once settled.')
-    created_at: str
-    settled_at: str | None
-    poll_after_ms: int | None = None
-
-
-class VolumeSyncStatus(BaseModel):
-    """
-    Per-attachment write state and the volume’s durability class. `state` is `verified` if and ONLY if a SETTLED barrier receipt of the volume’s CURRENT generation proves it — no attachment state, machine health or elapsed time produces that word on its own, and a receipt taken before a restore replaced the volume’s contents is reported as superseded (`last_settled_barrier.current: false`) rather than as proof. `unverifiable` means this volume has no remote durable store to verify against.
-    """
-    volume_id: str
-    generation: conint(ge=1)
-    durability: VolumeDurability
-    state: State3
-    verified_through: str | None = Field(None, description='The instant a current-generation receipt proved coverage through. Null whenever state is not `verified`.')
-    last_settled_barrier: dict[str, Any] | None = None
-    pending_barrier_id: str | None = None
-    attachments: list[VolumeSyncAttachment]
-    error: dict[str, Any] | None = None
-    caveat: str | None = None
-
-
-class Volume(BaseModel):
-    id: str
-    name: str
-    type: Type1
-    driver: Driver1 | None = None
-    kind: Kind | None = Field(None, description='The single customer-facing product word. Every volume created since the products were unified is `volume`, whichever storage implementation serves it. The two legacy values identify rows written earlier whose behaviour differs in ways a UI must be able to show, and are derived from the row itself — never from a storage implementation name a tenant should not have to learn.')
-    placement: Placement | None = Field(None, description='Whether this volume constrains where its sandbox can run. `reason` is a stable code, not display text: `single_host_backed` means the volume’s bytes live on one machine, so a sandbox that mounts it is scheduled there.')
-    capacity: Capacity | None = Field(None, description='Declared capacity. GiB means 2^30 bytes; `bytes` is published so no client performs that multiplication itself.')
-    consistency: VolumeAttachmentConsistency | None = None
-    size_gb: conint(ge=1, le=8192) = Field(..., description='Declared capacity in GiB (2^30 bytes), despite the `gb` in the frozen wire name. Identical to capacity.gib; kept for compatibility and never removed.')
-    state: str
-    host_id: str | None = None
-    mount_path: str | None = None
-    attachment_count: conint(ge=0) | None = None
-    attachments: list[VolumeAttachment] | None = None
-    usage_bytes: conint(ge=0) | None = Field(None, description='Observed data-root bytes. For JuiceFS this is the reconciled logical byte count. NULL means usage has never been measured for this volume -- it is unknown, not zero.')
-    inode_quota: conint(ge=1) | None = Field(None, description='JuiceFS logical inode hard quota; null for Local and object-FUSE volumes.')
-    usage_inodes: conint(ge=0) | None = Field(None, description='Reconciled JuiceFS logical inode count. NULL means usage has never been measured for this volume.')
-    usage_drift_bytes: int | None = Field(None, description='Latest JuiceFS logical-byte reconciliation drift. NULL until a reading has completed.')
-    usage_drift_inodes: int | None = Field(None, description='Latest JuiceFS logical-inode reconciliation drift. NULL until a reading has completed.')
-    usage_reconciled_at: str | None = Field(None, description='Timestamp of the last completed JuiceFS usage reconciliation.')
-    generation: conint(ge=1) | None = Field(None, description='JuiceFS namespace generation. Checkpoints are valid only for their source generation.')
-    write_locked: bool | None = Field(None, description='True while a JuiceFS checkpoint/restore or emergency safety lock blocks writers.')
-    object_count: conint(ge=0) | None = None
-    usage_updated_at: str | None = None
-    created_at: str | None = None
-    deleted_at: str | None = None
-    deletion_started_at: str | None = Field(None, description='Shared Volume object-reaping start time.')
-    deletion_completed_at: str | None = Field(None, description='Set only after the complete isolated S3 namespace has been reaped.')
-    deletion_error: str | None = Field(None, description='Sanitized last asynchronous deletion error; the reaper continues retrying.')
+    running: int = Field(..., description="Browsers whose sandbox runs now; the same count as the list's X-Total-Running header.")
+    max_running: int = Field(..., description="Browsers the pool fits with nothing else running: the organization's ceiling, not a promise that the region has room for them.")
+    available: int = Field(..., description="Browsers a create would place now: what the pool has room for beside everything the organization runs (its sandboxes included), and no more than the region's machines can take, each browser whole on one machine. 0 while no machine has room for one browser, however much room the pool or the region has in total.")
+    browser_size: BrowserSize
+    pool: BrowserPoolUse
+    default_idle_timeout_minutes: int = Field(..., description="The idle_timeout_minutes a create that names none gets: the organization's default, 0 = never.")
+    default_platform: BrowserPlatform = Field(..., description="The platform a new browser's fingerprint presents when its create names no fingerprint.platform and its profile is pinned to none.")
+    max_duration_minutes_max: int = Field(..., description='The largest max_duration_minutes a create takes.')
+    prices: BrowserPrices

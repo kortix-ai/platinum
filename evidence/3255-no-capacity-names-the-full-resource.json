@@ -1,0 +1,110 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "no-capacity-names-the-full-resource",
+  "pr": 3255,
+  "commit": "7580d2482a5b1a7c9e98868cd6b934783500c30d",
+  "claim": "A create's 503 no capacity now carries resource (ram, cpu, disk, gpu, volume_hosts, hosts_unavailable): 4 of 4 RAM refusals in the route tests name ram, 0 of 2 did before.",
+  "metrics": [
+    {
+      "name": "create-route capacity 503s in the int tests whose body carries resource = ram",
+      "unit": "refusals",
+      "before": 0,
+      "after": 4,
+      "n_before": 2,
+      "n_after": 4,
+      "where": "local",
+      "source": "bun test src/api/sandboxes.delete-releases-capacity.int.test.ts src/api/sandboxes.template-pin.int.test.ts (before: product files at origin/main, tests kept; received resource undefined) and those two plus sandboxes.pinned-recompute.int.test.ts and sandboxes.pool.int.test.ts (after), one file per process, throwaway Postgres migrated with db:migrate plus apps/api/migrations/*.sql"
+    },
+    {
+      "name": "hosts reported volume_host_unsupported when they cannot mount the request's volumes but are also RAM-full",
+      "unit": "hosts",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "bun test src/scheduler.placementexclusions.int.test.ts, case 'a host that cannot mount the volumes says so ahead of its RAM; one that can says RAM' (vol_v 0 host and fingerprint-mismatch host); before: received ram_allocation_limit"
+    },
+    {
+      "name": "rig creates refused for RAM whose 503 body names resource ram",
+      "unit": "refusals",
+      "after": 1,
+      "n": 1,
+      "where": "bench",
+      "source": "test rig running volgap/integration at 32235b1ab482: POST /v1/sandboxes with ram_mb past every host's free RAM, org API key; the 503 body carried \"resource\":\"ram\""
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/scheduler.placementexclusions.int.test.ts: a host that cannot mount the volumes says so ahead of its RAM; one that can says RAM",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/scheduler.placementexclusions.int.test.ts (Postgres 16, CI migration recipe, 15/15)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Expected: \"volume_host_unsupported\" Received: \"ram_allocation_limit\""
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.delete-releases-capacity.int.test.ts: the first create takes the host's only slot; the second is refused for room",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/sandboxes.delete-releases-capacity.int.test.ts (5/5)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Expected: \"ram\" Received: undefined (refusal.resource)"
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.template-pin.int.test.ts: a PINNED template whose host is FULL is refused with pinned_host, never placed on the host that has room",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/sandboxes.template-pin.int.test.ts (4/4)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Expected: \"ram\" Received: undefined (body.resource)"
+    },
+    {
+      "id": "apps/api/src/vol/chunksPlacement.test.ts: volume hosts that exist but are out of RAM refuse as RAM, not as volumes; only a region with no host able to mount the volumes refuses as volumes",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/chunksPlacement.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/api/sandboxes*.int.test.ts, scheduler*.int.test.ts, *pool*.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test FILE, one file per process, over the 79 files matching src/api/sandboxes*.int.test.ts, src/scheduler*.int.test.ts, src/*pool*.int.test.ts: 684 pass, 6 fail; the 6 fail identically with the product change reverted (delete-commit timezone, env-hot-path, two *.full.int tests needing bun 1.4.2 locally)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_errors.py::errors.capacity_refusal_names_resource",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target rig --check errors.capacity_refusal_names_resource --parallel 1 (org gpu-enabled for the run, 0 GPUs free; 1 pass, 0 fail: 503 code capacity, resource gpu)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "ebd712ec9580a90dde5d03072a5d0ffab4fe222e",
+      "result": "pass",
+      "detail": "errors.capacity_refusal_names_resource: 1 pass, 0 fail on a test rig (control plane plus two hosts, real S3) running branch volgap/integration at 32235b1ab482, which contains this PR's commit ebd712ec (not the later pinned-host commit 7580d248): a 1-GPU create with 0 GPUs free answered 503 code capacity, resource gpu.",
+      "source": "POST /internal/admin/orgs/$ORG/gpu-enabled {\"enabled\":true}; python3 verify/giga/giga.py run --target rig --check errors.capacity_refusal_names_resource --parallel 1 (check from branch head 0c23c9e1, run 20261111T233253-13c55b); gpu-enabled put back after"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "live-dev and pre-prod gate eval of this commit",
+      "why": "not deployed: the owner merges and deploys; a combined rig run with the stacked PR is in progress and is not a run of this commit alone"
+    },
+    {
+      "what": "how often prod capacity 503s name each resource",
+      "why": "the field exists only after deploy; count sandbox.create.no_capacity audit rows by metadata.resource after promotion"
+    },
+    {
+      "what": "errors.capacity_refusal_names_resource on the load lane",
+      "why": "ran on the test rig (eval above); the lane run of the PR head is submitted by the bench on its own"
+    }
+  ],
+  "rollback": "git revert of the PR's commits (no migration, no config); the 503 goes back to one message without resource",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3255"
+  ]
+}

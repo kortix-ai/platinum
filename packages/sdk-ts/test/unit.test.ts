@@ -1,14 +1,13 @@
 // Offline unit tests — every request goes through an injected fetch, so
 // `bun test` passes with no control plane, no network, no credentials.
-import { describe, test, expect } from 'bun:test';
+import { describe, test, expect, spyOn } from 'bun:test';
 import {
   Platinum, Sandbox, Template, ExecResult,
   PlatinumError, ValidationError, AuthenticationError, ForbiddenError,
   NotFoundError, ConflictError, RateLimitError, ServerError,
-  PlatinumTimeoutError, PlatinumConnectionError, JuicefsManualRecoveryRequiredError,
+  PlatinumTimeoutError, PlatinumConnectionError,
   AtomicReplaceUnsupportedError,
-  serializeVolumeCreateSpec, volumeGiBToBytes, volumeSizeGiB,
-  MAX_EXEC_TIMEOUT_MS,
+  MAX_EXEC_TIMEOUT_MS, FILE_WRITE_PART_BYTES,
 } from '../src/index.js';
 
 type Call = { method: string; url: URL; body?: unknown; headers?: Headers };
@@ -24,8 +23,6 @@ function mockFetch(routes: (call: Call) => Response | Promise<Response>) {
   return { calls, fetch: f };
 }
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-
 const json = (status: number, body: unknown, headers?: Record<string, string>) =>
   new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json', ...headers } });
 
@@ -34,8 +31,73 @@ function client(routes: (call: Call) => Response | Promise<Response>) {
   return { dn: new Platinum({ token: 'tok', apiUrl: 'http://t', fetch: m.fetch }), calls: m.calls };
 }
 
+test('runCode with a context sends context and reset, and returns results and exception', async () => {
+  const { dn, calls } = client(() => json(200, {
+    stdout: '', stderr: '', exit_code: 1, lang: 'python', context: 'main', context_started: false,
+    results: [{ type: 'text/plain', data: '42' }], exception: { name: 'NameError', value: 'y', traceback: 'tb' },
+  }));
+  const sbx = new Sandbox(dn, 'sbx_1');
+  const r = await sbx.runCode('x + 1', { context: 'main', reset: true });
+  expect(JSON.parse(calls[0].body as string)).toEqual({ code: 'x + 1', timeout_ms: 30000, context: 'main', reset: true });
+  expect(r.results).toEqual([{ type: 'text/plain', data: '42' }]);
+  expect(r.exception?.name).toBe('NameError');
+  expect(r.context_started).toBe(false);
+  await sbx.runCode('print(1)');
+  expect(JSON.parse(calls[1].body as string)).toEqual({ code: 'print(1)', timeout_ms: 30000 });
+});
+
+test('createKey, listKeys and revokeKey call the sandbox keys routes', async () => {
+  const key = { id: 'key_1', name: 'child', prefix: 'pt_live_ab', scopes: ['sandbox:sbx_1'], sandbox_id: 'sbx_1',
+    parent_key_id: 'key_0', created_at: '2026-11-28T00:00:00Z', expires_at: '2026-11-29T00:00:00Z' };
+  const { dn, calls } = client((c) =>
+    c.method === 'POST' ? json(201, { ...key, token: 'pt_live_ab_cd' })
+      : c.method === 'GET' ? json(200, { keys: [key] }) : json(200, { id: 'key_1', revoked: true }));
+  const sbx = new Sandbox(dn, 'sbx_1');
+  const minted = await sbx.createKey({ name: 'child', expiresAt: new Date('2026-11-29T00:00:00Z') });
+  expect(minted.token).toBe('pt_live_ab_cd');
+  expect(calls[0].url.pathname).toBe('/v1/sandboxes/sbx_1/keys');
+  expect(JSON.parse(calls[0].body as string)).toEqual({ name: 'child', expires_at: '2026-11-29T00:00:00.000Z' });
+  await sbx.createKey();
+  expect(JSON.parse(calls[1].body as string)).toEqual({});
+  expect((await sbx.listKeys()).map((k) => k.id)).toEqual(['key_1']);
+  expect(await sbx.revokeKey('key_1')).toEqual({ id: 'key_1', revoked: true });
+  expect(calls[3].method).toBe('DELETE');
+  expect(calls[3].url.pathname).toBe('/v1/sandboxes/sbx_1/keys/key_1');
+});
+
+test('setEnv preserves null removals and the server application timing', async () => {
+  const receipt = { id: 'sbx_1', env_var_keys: ['KEEP'], applies: 'next_exec', detail: 'new commands see it now' };
+  const { dn, calls } = client(() => json(200, receipt));
+  expect(await new Sandbox(dn, 'sbx_1').setEnv({ KEEP: 'fixture', REMOVE: null })).toEqual(receipt);
+  expect(calls).toHaveLength(1);
+  expect(calls[0].method).toBe('PATCH');
+  expect(calls[0].url.pathname).toBe('/v1/sandboxes/sbx_1/env');
+  expect(JSON.parse(calls[0].body as string)).toEqual({ env: { KEEP: 'fixture', REMOVE: null } });
+});
+
+test('sandboxes.create never sends the deprecated `type` field', async () => {
+  const { dn, calls } = client(() => json(200, { id: 'sbx_1', state: 'provisioning', host_id: 'h', warm: true }));
+  const sbx = await dn.sandboxes.create({ template: 't', type: 'ephemeral', auto_stop_minutes: 5 });
+  expect(JSON.parse(calls[0].body as string)).toEqual({ template: 't', auto_stop_minutes: 5 });
+  expect('warm' in sbx).toBe(false);
+});
+
+test('expose({ protocol: "tcp" }) sends the protocol and returns the raw TCP address', async () => {
+  const res = { port: 25565, url: 'tcp://25565-x.sbx.platinum.dev:20001', public: true, protocol: 'tcp', host: '25565-x.sbx.platinum.dev', public_port: 20001, sandbox_id: 'sbx_1' };
+  const { dn, calls } = client(() => json(200, res));
+  const sbx = new Sandbox(dn, 'sbx_1');
+  const out = await sbx.expose(25565, { protocol: 'tcp' });
+  expect(JSON.parse(calls[0].body as string)).toEqual({ port: 25565, protocol: 'tcp' });
+  expect([out.host, out.public_port]).toEqual(['25565-x.sbx.platinum.dev', 20001]);
+  expect(sbx.exposedUrl(25565)).toBe('tcp://25565-x.sbx.platinum.dev:20001');
+  await sbx.expose(8080);
+  expect(JSON.parse(calls[1].body as string)).toEqual({ port: 8080 });
+  await sbx.expose(25565, { protocol: 'tcp', proxyProtocol: true });
+  expect(JSON.parse(calls[2].body as string)).toEqual({ port: 25565, protocol: 'tcp', proxy_protocol: true });
+});
+
 describe('resource ids stay inside one URL segment', () => {
-  const invalid = ['.', '..', '../volumes/vol_victim', '%2e%2e', '%252e%252e', 'a/b', 'a\\b', 'a?b', 'a#b', 'a\n', 'a\0'];
+  const invalid = ['.', '..', '../templates/tpl_victim', '%2e%2e', '%252e%252e', 'a/b', 'a\\b', 'a?b', 'a#b', 'a\n', 'a\0'];
 
   for (const id of invalid) {
     test(`rejects ${JSON.stringify(id)} before fetch`, async () => {
@@ -51,10 +113,6 @@ describe('resource ids stay inside one URL segment', () => {
     const { dn, calls } = client(() => json(200, {}));
     await expect(dn.webhooks.retryDelivery('wh_1', '../sandboxes/sbx_victim'))
       .rejects.toMatchObject({ code: 'invalid_resource_id' });
-    await expect(dn.volumes.snapshots.delete('vol_1', '..'))
-      .rejects.toMatchObject({ code: 'invalid_resource_id' });
-    await expect(dn.volumes.git.projects.delete('../volumes/vol_victim'))
-      .rejects.toMatchObject({ code: 'invalid_resource_id' });
     await expect(dn.secrets.get('..'))
       .rejects.toMatchObject({ code: 'invalid_resource_id' });
     await expect(new Sandbox(dn, 'sbx_1').secrets.detach('..'))
@@ -67,8 +125,8 @@ describe('resource ids stay inside one URL segment', () => {
     expect(calls[0].url.pathname).toBe('/v1/sandboxes/sbx_valid-1');
 
     // The expert escape hatch still accepts a complete caller-owned path.
-    await dn.request('GET', '/v1/volumes/by-name', undefined, { query: { name: 'x' } });
-    expect(calls[1].url.pathname).toBe('/v1/volumes/by-name');
+    await dn.request('GET', '/v1/templates/by-name', undefined, { query: { name: 'x' } });
+    expect(calls[1].url.pathname).toBe('/v1/templates/by-name');
   });
 });
 
@@ -106,272 +164,18 @@ describe('constructor', () => {
 
   test('url alias + trailing-slash strip + empty env not treated as a url', () => {
     const prev = process.env.PT_API_URL;
+    const prevP = process.env.PLATINUM_API_URL;
     try {
       expect(new Platinum({ token: 't', url: 'http://a//' }).apiUrl).toBe('http://a');
       process.env.PT_API_URL = '';
-      expect(new Platinum({ token: 't' }).apiUrl).toBe('http://127.0.0.1:3000');
+      delete process.env.PLATINUM_API_URL;
+      expect(new Platinum({ token: 't' }).apiUrl).toBe('https://api.platinum.dev');
+      process.env.PLATINUM_API_URL = 'http://p/';
+      expect(new Platinum({ token: 't' }).apiUrl).toBe('http://p');
     } finally {
       if (prev === undefined) delete process.env.PT_API_URL; else process.env.PT_API_URL = prev;
+      if (prevP === undefined) delete process.env.PLATINUM_API_URL; else process.env.PLATINUM_API_URL = prevP;
     }
-  });
-});
-
-describe('Volume capacity', () => {
-  test('reads the server policy instead of assuming a maximum', async () => {
-    const { dn, calls } = client(() => json(200, {
-      capacity: { default_gib: 5, max_gib: 64, unit: 'GiB', default_bytes: 5368709120, max_bytes: 68719476736 },
-      permitted: { local: true, shared: true, juicefs: false },
-    }));
-    const policy = await dn.volumes.limits();
-    expect(calls[0].url.pathname).toBe('/v1/volumes/limits');
-    expect(policy.capacity.max_gib).toBe(64);
-    // A GiB is 2^30 bytes. A single place where 10^9 crept in would
-    // under-provision every volume by 7% and nothing would report it.
-    expect(policy.capacity.default_bytes).toBe(volumeGiBToBytes(policy.capacity.default_gib));
-    expect(volumeGiBToBytes(5)).toBe(5_368_709_120);
-  });
-
-  test('sizeGiB serializes to the frozen size_gb wire field', async () => {
-    const { dn, calls } = client(() => json(201, { id: 'vol_1', name: 'data', type: 'local', size_gb: 5, state: 'available' }));
-    await dn.volumes.create({ name: 'data', type: 'local', sizeGiB: 5 });
-    expect(JSON.parse(String(calls[0].body))).toEqual({ name: 'data', type: 'local', size_gb: 5 });
-    // Both spellings, disagreeing, is a volume of the wrong size. Refuse it
-    // rather than silently picking a winner.
-    expect(() => serializeVolumeCreateSpec({ size_gb: 4, sizeGiB: 5 })).toThrow(ValidationError);
-    expect(serializeVolumeCreateSpec({ size_gb: 5, sizeGiB: 5 })).toEqual({ size_gb: 5 });
-  });
-
-  test('capacity is readable under a name that states its unit', () => {
-    expect(volumeSizeGiB({ size_gb: 20, capacity: { gib: 20 } })).toBe(20);
-    // An older control plane sends only the frozen field; it means the same.
-    expect(volumeSizeGiB({ size_gb: 20 })).toBe(20);
-  });
-
-  test('a refusal above the maximum arrives with the numbers on the body', async () => {
-    const { dn } = client(() => json(413, {
-      error: 'volume capacity of 64 GiB exceeds the 5 GiB maximum for this organization',
-      code: 'volume_capacity_above_max', requested_gib: 64, max_gib: 5, unit: 'GiB',
-    }));
-    try {
-      await dn.volumes.create({ name: 'too-big', type: 'local', sizeGiB: 64 });
-      throw new Error('expected a refusal');
-    } catch (error: any) {
-      expect(error).toBeInstanceOf(PlatinumError);
-      expect(error.code).toBe('volume_capacity_above_max');
-      expect(error.body.max_gib).toBe(5);
-      expect(error.body.unit).toBe('GiB');
-    }
-  });
-});
-
-describe('Shared Volumes', () => {
-  test('serializes named create, explicit create-time attachment, and direct file APIs without dropping subpath/mode', async () => {
-    const { dn, calls } = client((call) => {
-      if (call.url.pathname === '/v1/volumes/vol_1/files/download') return new Response('dataset', { status: 200 });
-      return json(200, { id: 'vol_1', name: 'project-data', type: 'shared', size_gb: 20, state: 'available' });
-    });
-    await dn.volumes.create({ name: 'project-data', type: 'shared', size_gb: 20 });
-    await dn.volumes.resize('vol_1', 25);
-    await dn.sandboxes.create({ template: 'pt-base', volumes: [{ volume_id: 'vol_1', mount_path: '/mnt/project', subpath: 'users/alice', mode: 'ro' }] });
-    await dn.volumes.attach('vol_1', 'sbx_1', { mountPath: '/mnt/project', subpath: 'users/alice', mode: 'ro' });
-    await dn.volumes.files.mkdir('vol_1', 'datasets');
-    const response = await dn.volumes.files.download('vol_1', 'datasets/a.txt');
-    expect(await response.text()).toBe('dataset');
-
-    expect(JSON.parse(String(calls[0].body))).toEqual({ name: 'project-data', type: 'shared', size_gb: 20 });
-    expect(JSON.parse(String(calls[1].body))).toEqual({ size_gb: 25 });
-    expect(JSON.parse(String(calls[2].body)).volumes).toEqual([
-      { volume_id: 'vol_1', mount_path: '/mnt/project', subpath: 'users/alice', mode: 'ro' },
-    ]);
-    expect(JSON.parse(String(calls[3].body))).toEqual({ sandbox_id: 'sbx_1', mount_path: '/mnt/project', subpath: 'users/alice', mode: 'ro' });
-    // Every lifecycle mutation carries a key; the server ignores it for
-    // Local/object-FUSE volumes. Each logical call gets its own.
-    const keys = [calls[0], calls[1], calls[3]].map((c) => c.headers?.get('idempotency-key'));
-    for (const k of keys) expect(k).toMatch(UUID);
-    expect(new Set(keys).size).toBe(3);
-    expect(calls[5].url.searchParams.get('path')).toBe('datasets/a.txt');
-  });
-
-  test('streaming download preserves typed errors instead of returning a failed Response', async () => {
-    const { dn } = client(() => json(404, { error: 'file not found', code: 'not_found' }));
-    await expect(dn.volumes.files.download('vol_1', 'gone')).rejects.toBeInstanceOf(NotFoundError);
-  });
-
-  test('adds the known length without buffering byte-like uploads and rejects unbounded streams', async () => {
-    const { dn, calls } = client(() => json(200, { path: 'datasets/a.bin', size_bytes: 3 }));
-    const body = new Uint8Array([1, 2, 3]);
-    await dn.volumes.files.upload('vol_1', 'datasets/a.bin', body);
-    expect(calls[0].headers?.get('content-length')).toBe('3');
-    expect(calls[0].body).toBe(body);
-
-    const stream = new ReadableStream<Uint8Array>({ start(controller) { controller.enqueue(body); controller.close(); } });
-    await expect(dn.volumes.files.upload('vol_1', 'datasets/b.bin', stream))
-      .rejects.toMatchObject({ code: 'content_length_required' });
-    await dn.volumes.files.upload('vol_1', 'datasets/b.bin', stream, { contentLength: 3 });
-    expect(calls[1].headers?.get('content-length')).toBe('3');
-    expect(calls[1].body).toBe(stream);
-  });
-
-  test('serializes explicit volume snapshot create, restore, list, and delete', async () => {
-    const { dn, calls } = client(() => json(200, { id: 'vsnap_1', volume_id: 'vol_1', state: 'ready' }));
-    await dn.volumes.snapshots.create('vol_1');
-    await dn.volumes.snapshots.list('vol_1');
-    await dn.volumes.snapshots.restore('vol_1', 'vsnap_1');
-    await dn.volumes.snapshots.delete('vol_1', 'vsnap_1');
-    expect(calls.map((call) => [call.method, call.url.pathname])).toEqual([
-      ['POST', '/v1/volumes/vol_1/snapshots'],
-      ['GET', '/v1/volumes/vol_1/snapshots'],
-      ['POST', '/v1/volumes/vol_1/snapshots/vsnap_1/restore'],
-      ['DELETE', '/v1/volumes/vol_1/snapshots/vsnap_1'],
-    ]);
-  });
-
-  test('surfaces asynchronous deletion and can request only in-progress tombstones', async () => {
-    const { dn, calls } = client((call) => call.method === 'DELETE'
-      ? json(202, { id: 'vol_1', state: 'deleting' })
-      : json(200, [{ id: 'vol_1', name: 'project', type: 'shared', state: 'deleting', deletion_started_at: '2026-08-24T00:00:00Z' }]));
-    await dn.volumes.list({ includeDeleting: true });
-    const deletion = await dn.volumes.delete('vol_1');
-    expect(calls[0].url.searchParams.get('include_deleting')).toBe('true');
-    expect(calls[0].url.searchParams.has('include_deleted')).toBe(false);
-    expect(deletion).toEqual({ id: 'vol_1', state: 'deleting' });
-  });
-
-  test('models JuiceFS create/reconcile/restore-fork operations with one stable caller recovery key', async () => {
-    const { dn, calls } = client((call) => {
-      if (call.url.pathname === '/v1/volume-operations/op_1') {
-        return json(200, { id: 'op_1', operation_id: 'op_1', kind: 'usage', state: 'succeeded', volume_id: 'vol_j', created_at: '2026-08-28T00:00:00Z', completed_at: '2026-08-28T00:00:01Z', poll_after_ms: null });
-      }
-      if (call.url.pathname.endsWith('/usage/reconcile')) {
-        return json(202, { id: 'op_1', operation_id: 'op_1', kind: 'usage', state: 'dispatched', volume_id: 'vol_j', created_at: '2026-08-28T00:00:00Z', poll_after_ms: 1 });
-      }
-      if (call.url.pathname.endsWith('/restore')) {
-        return json(202, { operation: { id: 'op_restore', operation_id: 'op_restore', kind: 'restore', state: 'dispatched', created_at: '2026-08-28T00:00:00Z' }, target_volume_id: 'vol_fork', source_volume_id: 'vol_j', snapshot_id: 'vsnap_1' });
-      }
-      return json(202, { id: 'vol_j', name: 'j', type: 'shared', driver: 'juicefs', size_gb: 4, inode_quota: 1000, state: 'pending', operation_id: 'op_create' });
-    });
-    const created = await dn.volumes.create({ name: 'j', type: 'shared', driver: 'juicefs', size_gb: 4, inode_quota: 1000 }, { idempotencyKey: 'recover-create-1' });
-    expect(created).toMatchObject({ driver: 'juicefs', inode_quota: 1000, operation_id: 'op_create' });
-    const reconcile = await dn.volumes.usage.reconcile('vol_j', { idempotencyKey: 'recover-usage-1' });
-    expect(reconcile.operation_id).toBe('op_1');
-    const finished = await dn.volumes.operations.wait('op_1', { timeoutMs: 100 });
-    expect(finished.state).toBe('succeeded');
-    const restored = await dn.volumes.snapshots.restore('vol_j', 'vsnap_1', { name: 'j-fork', idempotencyKey: 'recover-restore-1' });
-    expect(restored).toMatchObject({ target_volume_id: 'vol_fork', source_volume_id: 'vol_j' });
-    expect(JSON.parse(String(calls[0].body))).toEqual({ name: 'j', type: 'shared', driver: 'juicefs', size_gb: 4, inode_quota: 1000 });
-    expect(calls[0].headers?.get('idempotency-key')).toBe('recover-create-1');
-    expect(calls[1].headers?.get('idempotency-key')).toBe('recover-usage-1');
-    expect(calls[3].headers?.get('idempotency-key')).toBe('recover-restore-1');
-  });
-
-  test('a JuiceFS create without a key sends a minted UUID; each logical call gets its own', async () => {
-    const { dn, calls } = client(() => json(202, { id: 'vol_j', name: 'j', type: 'shared', driver: 'juicefs', size_gb: 4, inode_quota: 1000, state: 'pending', operation_id: 'op_create' }));
-    await dn.volumes.create({ name: 'j', type: 'shared', driver: 'juicefs', sizeGiB: 4, inode_quota: 1000 });
-    await dn.volumes.attach('vol_j', 'sbx_1', { mountPath: '/mnt/j' });
-    await dn.volumes.detach('vol_j', { sandboxId: 'sbx_1', mountPath: '/mnt/j' });
-    await dn.volumes.resize('vol_j', 8);
-    await dn.volumes.snapshots.create('vol_j');
-    await dn.volumes.snapshots.restore('vol_j', 'vsnap_1');
-    await dn.volumes.snapshots.delete('vol_j', 'vsnap_1');
-    await dn.volumes.usage.reconcile('vol_j');
-    await dn.volumes.delete('vol_j');
-    // No hidden retry: exactly one request per call, each with one key.
-    expect(calls).toHaveLength(9);
-    const keys = calls.map((c) => c.headers?.get('idempotency-key'));
-    for (const k of keys) expect(k).toMatch(UUID);
-    expect(new Set(keys).size).toBe(9);
-  });
-
-  test('mints a v4 UUID from getRandomValues where randomUUID is missing, and omits the header with no Web Crypto', async () => {
-    const original = Object.getOwnPropertyDescriptor(globalThis, 'crypto')!;
-    const real = globalThis.crypto;
-    const { dn, calls } = client(() => json(200, { id: 'vol_1' }));
-    try {
-      Object.defineProperty(globalThis, 'crypto', { configurable: true, value: { getRandomValues: (a: Uint8Array) => real.getRandomValues(a) } });
-      await dn.volumes.resize('vol_1', 2);
-      Object.defineProperty(globalThis, 'crypto', { configurable: true, value: undefined });
-      await dn.volumes.resize('vol_1', 3);
-    } finally {
-      Object.defineProperty(globalThis, 'crypto', original);
-    }
-    expect(calls[0]!.headers?.get('idempotency-key')).toMatch(UUID);
-    expect(calls[1]!.headers?.get('idempotency-key')).toBeNull();
-  });
-
-  test('a caller-supplied key is sent verbatim instead of a minted one', async () => {
-    const { dn, calls } = client(() => json(202, { id: 'vol_j', operation_id: 'op_create' }));
-    await dn.volumes.create({ name: 'j', type: 'shared', driver: 'juicefs', sizeGiB: 4, inode_quota: 1000 }, { idempotencyKey: 'order-42:create-volume' });
-    expect(calls[0]!.headers?.get('idempotency-key')).toBe('order-42:create-volume');
-  });
-
-  test('a failed create carries its minted key; resending it recovers the same operation', async () => {
-    let n = 0;
-    const { dn, calls } = client(() => (n++ === 0
-      ? json(503, { error: 'upstream reset', code: 'unavailable' })
-      : json(202, { id: 'vol_j', operation_id: 'op_create' })));
-    const spec = { name: 'j', type: 'shared' as const, driver: 'juicefs' as const, sizeGiB: 4, inode_quota: 1000 };
-    const err = await dn.volumes.create(spec).catch((e) => e);
-    expect(err).toBeInstanceOf(ServerError);
-    expect(err.idempotencyKey).toMatch(UUID);
-    // The SDK did not retry on its own: one request so far.
-    expect(calls).toHaveLength(1);
-    await dn.volumes.create(spec, { idempotencyKey: err.idempotencyKey });
-    expect(calls).toHaveLength(2);
-    expect(calls[1]!.headers?.get('idempotency-key')).toBe(calls[0]!.headers?.get('idempotency-key')!);
-  });
-
-  test('a request without an idempotency key leaves the error field unset', async () => {
-    const { dn } = client(() => json(404, { error: 'nope', code: 'not_found' }));
-    const err = await dn.volumes.get('vol_x').catch((e) => e);
-    expect(err).toBeInstanceOf(NotFoundError);
-    expect(err.idempotencyKey).toBeUndefined();
-  });
-
-  test('stops polling on a manual-required JuiceFS receipt without treating it as a completed mutation', async () => {
-    const { dn } = client(() => json(200, {
-      id: 'op_manual', operation_id: 'op_manual', kind: 'attach', state: 'uncertain',
-      manual_required: true, manual_resolution: 'attachment_transport', poll_after_ms: null,
-      created_at: '2026-08-28T00:00:00Z',
-    }));
-    await expect(dn.volumes.operations.wait('op_manual', { timeoutMs: 100 }))
-      .rejects.toMatchObject({ name: 'JuicefsManualRecoveryRequiredError', code: 'juicefs_manual_recovery_required', operation: { id: 'op_manual', manual_required: true } });
-  });
-
-  test('models the complete public JuiceFS Git workspace lifecycle without a path or remote', async () => {
-    const { dn, calls } = client((call) => {
-      if (call.url.pathname === '/v1/git-projects') return json(200, [{ id: 'proj_1', default_branch: 'main', quota_bytes: 1, inode_quota: 1, logical_bytes: 4, logical_inodes: 1, usage_reconciled_at: null, state: 'ready', created_at: 't', updated_at: 't' }]);
-      if (call.url.pathname === '/v1/git-projects/proj_1/usage/reconcile') return json(202, { project_id: 'proj_1', operation: { id: 'op_git_usage', kind: 'git_project_usage', state: 'dispatched', created_at: 't', updated_at: 't' } });
-      if (call.url.pathname.endsWith('/workspaces') && call.method === 'GET') return json(200, [{ id: 'jfgw_1', state: 'ready' }]);
-      if (call.url.pathname.endsWith('/merges') && call.method === 'GET') return json(200, [{ id: 'jfgm_1', state: 'conflicted', conflict_code: 'git_conflict' }]);
-      if (call.url.pathname === '/v1/volumes/vol_j/git/workspaces') return json(202, { workspace_id: 'jfgw_1', operation: { id: 'op_git_create', kind: 'git_workspace_create', state: 'dispatched', created_at: 't', updated_at: 't' } });
-      if (call.url.pathname === '/v1/git-workspaces/jfgw_1' && call.method === 'GET') return json(200, { id: 'jfgw_1', project_id: 'proj_1', volume_id: 'vol_j', sandbox_id: 'sbx_1', attachment_id: 'vatt_1', branch: 'feature', base_commit: null, head_commit: null, head_tree: null, state: 'ready', generation: 1, retention_until: null, last_checkpoint_at: null, created_at: 't', updated_at: 't' });
-      if (call.url.pathname.endsWith('/status')) return json(503, { error: 'Git workspace read did not complete within the bounded host wait', code: 'git_read_unavailable' });
-      if (/\/v1\/git-workspaces\/jfgw_1\/(diff|log|branches)$/.test(call.url.pathname)) return json(200, { [call.url.pathname.split('/').at(-1)!]: 'safe-output' });
-      if (call.url.pathname.endsWith('/checkpoints') && call.method === 'GET') return json(200, [{ id: 'jfgcp_1', state: 'ready' }]);
-      if (call.url.pathname.endsWith('/checkpoints')) return json(202, { checkpoint_id: 'jfgcp_1', operation: { id: 'op_git_checkpoint', kind: 'git_checkpoint', state: 'dispatched', created_at: 't', updated_at: 't' } });
-      if (call.url.pathname.endsWith('/restore')) return json(202, { checkpoint_id: 'jfgcp_1', operation: { id: 'op_git_restore', kind: 'git_restore', state: 'dispatched', created_at: 't', updated_at: 't' } });
-      if (call.url.pathname === '/v1/git-workspaces/jfgw_1' && call.method === 'DELETE') return json(202, { operation: { id: 'op_git_delete', kind: 'git_workspace_delete', state: 'dispatched', created_at: 't', updated_at: 't' } });
-      if (call.url.pathname.endsWith('/merge')) return json(202, { merge_id: 'jfgm_1', operation: { id: 'op_git_merge', kind: 'git_merge', state: 'dispatched', created_at: 't', updated_at: 't' } });
-      throw new Error(`unexpected ${call.method} ${call.url.pathname}`);
-    });
-    expect((await dn.volumes.git.projects.list())[0].logical_bytes).toBe(4);
-    const usage = await dn.volumes.git.projects.usage.reconcile('proj_1', { idempotencyKey: 'git-usage' });
-    expect(usage).toMatchObject({ project_id: 'proj_1', operation: { kind: 'git_project_usage' } });
-    expect((await dn.volumes.git.projects.workspaces('proj_1'))[0].id).toBe('jfgw_1');
-    expect((await dn.volumes.git.projects.merges('proj_1'))[0].conflict_code).toBe('git_conflict');
-    expect((await dn.volumes.git.workspaces.create('vol_j', { projectId: 'proj_1', sandboxId: 'sbx_1', branch: 'feature', mountPath: '/mnt/git' }, { idempotencyKey: 'git-create' })).workspace_id).toBe('jfgw_1');
-    await dn.volumes.git.workspaces.get('jfgw_1');
-    await expect(dn.volumes.git.workspaces.status('jfgw_1')).rejects.toMatchObject({ status: 503, code: 'git_read_unavailable' });
-    await dn.volumes.git.workspaces.diff('jfgw_1'); await dn.volumes.git.workspaces.log('jfgw_1'); await dn.volumes.git.workspaces.branches('jfgw_1');
-    await dn.volumes.git.workspaces.checkpoints.list('jfgw_1');
-    await dn.volumes.git.workspaces.checkpoints.create('jfgw_1', { message: 'checkpoint' }, { idempotencyKey: 'git-checkpoint' });
-    await dn.volumes.git.workspaces.restore('jfgw_1', 'jfgcp_1', { idempotencyKey: 'git-restore' });
-    await dn.volumes.git.workspaces.delete('jfgw_1', { retentionDays: 0, idempotencyKey: 'git-delete' });
-    await dn.volumes.git.projects.merge('proj_1', { sourceBranch: 'feature', targetBranch: 'main' }, { idempotencyKey: 'git-merge' });
-    expect(calls.filter((c) => c.method !== 'GET').map((c) => c.headers?.get('idempotency-key'))).toEqual(['git-usage', 'git-create', 'git-checkpoint', 'git-restore', 'git-delete', 'git-merge']);
-    expect(JSON.stringify(calls)).not.toContain('remote');
-    expect(JSON.stringify(calls)).not.toContain('gitdir');
-    expect(JSON.stringify(calls)).not.toContain('command_id');
   });
 });
 
@@ -400,7 +204,8 @@ describe('error mapping', () => {
   }
 
   test('429 carries retry-after seconds', async () => {
-    const { dn } = client(() => json(429, { error: 'slow', code: 'rate_limited' }, { 'retry-after': '17' }));
+    const m = mockFetch(() => json(429, { error: 'slow', code: 'rate_limited' }, { 'retry-after': '17' }));
+    const dn = new Platinum({ token: 'tok', apiUrl: 'http://t', fetch: m.fetch, retries: 0 });
     let err: unknown;
     try { await dn.me(); } catch (e) { err = e; }
     expect((err as RateLimitError).retryAfterSeconds).toBe(17);
@@ -569,6 +374,38 @@ describe('an over-budget exec deadline is sent, not refused, and the clamp is re
   });
 });
 
+// Since 2026-12-05 the API answers an exec whose timeout_ms is over
+// MAX_EXEC_TIMEOUT_MS as a stream: 200 at once, a space every 15 s while the
+// command runs, then the JSON body (header x-pt-exec-streamed: 1). JSON allows
+// leading whitespace, so the SDK reads it like any other answer — pinned here
+// so a stricter parser cannot creep in.
+describe('a streamed exec answer (keepalive whitespace, then JSON)', () => {
+  const streamed = (...chunks: string[]) => new Response(new ReadableStream<Uint8Array>({
+    async start(c) {
+      for (const chunk of chunks) { c.enqueue(new TextEncoder().encode(chunk)); await new Promise((r) => setTimeout(r, 5)); }
+      c.close();
+    },
+  }), { status: 200, headers: { 'content-type': 'application/json', 'x-pt-exec-streamed': '1' } });
+
+  test('parses as the result', async () => {
+    const { dn, calls } = client(() => streamed(' ', ' ', ' ', JSON.stringify({ result: { ok: true, stdout: 'done\n', exit_code: 0 } })));
+    const r = await new Sandbox(dn, 'sbx_1').sh('sleep 100; echo done', { timeoutMs: 150_000 });
+    expect(JSON.parse(calls[0]!.body as string).timeout_ms).toBe(150_000);
+    expect(r.stdout).toBe('done\n');
+    expect(r.exit_code).toBe(0);
+    expect(r.timeout_ms_clamped).toBeUndefined();
+  });
+
+  test('an error in the body is thrown with the body attached', async () => {
+    const { dn } = client(() => streamed(' ', JSON.stringify({ error: 'the command ran, but its output … is larger', code: 'output_too_large', max_bytes: 16777216 })));
+    let err: unknown;
+    try { await new Sandbox(dn, 'sbx_1').exec(['sh', '-c', 'yes'], { timeoutMs: 150_000 }); } catch (e) { err = e; }
+    expect(err).toBeInstanceOf(PlatinumError);
+    expect((err as PlatinumError).code).toBe('exec_failed');
+    expect(((err as PlatinumError).body as any).code).toBe('output_too_large');
+  });
+});
+
 describe('exec / runCode', () => {
   test('normalizes missing stdout/stderr and exposes check()', async () => {
     const { dn } = client(() => json(200, { result: { ok: true, exit_code: 0 } }));
@@ -626,6 +463,137 @@ describe('waits', () => {
     let err2: unknown;
     try { await new Sandbox(failed.dn, 'sbx_1').waitRunning({ timeoutMs: 100 }); } catch (e) { err2 = e; }
     expect((err2 as PlatinumError).code).toBe('terminal_state');
+  });
+});
+
+// The API caps a `?wait_for_state=` hold at 60 s and then answers with
+// whatever state the row is in. Found on a rig (2026-10-14): a first boot of an
+// S3-chunked template took longer than that, so
+// `create(spec, { waitForRunning: true, waitTimeoutMs: 180_000 })` resolved with
+// a `provisioning` sandbox and the next files.write got 409 sandbox_not_running.
+// Each mocked response advances a fake clock by the time that call would have
+// taken on the wire, so these cover minutes of simulated time.
+describe('waited lifecycle calls outlive the server 60 s hold', () => {
+  function rig(script: Array<{ state: string; ms: number; errorMessage?: string }>) {
+    let now = 1_000_000;
+    const clock = spyOn(Date, 'now').mockImplementation(() => now);
+    let i = 0;
+    const { dn, calls } = client((c) => {
+      const step = script[Math.min(i++, script.length - 1)];
+      now += step.ms;
+      const row = { id: 'sbx_1', state: step.state, name: null, hostId: 'h', host_id: 'h', errorMessage: step.errorMessage ?? null };
+      return json(c.method === 'POST' ? 201 : 200, row);
+    });
+    return { dn, calls, restore: () => clock.mockRestore() };
+  }
+  const opts = { waitForRunning: true, waitTimeoutMs: 180_000 };
+
+  test('running within the first hold → one request', async () => {
+    const r = rig([{ state: 'running', ms: 5_000 }]);
+    try {
+      const sbx = await r.dn.sandboxes.create({ template: 't' }, opts);
+      expect(sbx.id).toBe('sbx_1');
+      expect(r.calls).toHaveLength(1);
+      expect(r.calls[0].url.searchParams.get('wait_timeout_ms')).toBe('180000');
+    } finally { r.restore(); }
+  });
+
+  test('still provisioning after the 60 s hold → keeps waiting until running', async () => {
+    const r = rig([{ state: 'provisioning', ms: 60_000 }, { state: 'provisioning', ms: 50_000 }, { state: 'running', ms: 10_000 }]);
+    try {
+      await r.dn.sandboxes.create({ template: 't' }, opts);
+      expect(r.calls.map((c) => `${c.method} ${c.url.pathname}`)).toEqual([
+        'POST /v1/sandboxes', 'GET /v1/sandboxes/sbx_1', 'GET /v1/sandboxes/sbx_1',
+      ]);
+    } finally { r.restore(); }
+  });
+
+  test('never running → PlatinumTimeoutError naming the sandbox and last state', async () => {
+    const r = rig([{ state: 'provisioning', ms: 60_000 }, { state: 'provisioning', ms: 60_000 }, { state: 'provisioning', ms: 60_000 }]);
+    try {
+      const err = await r.dn.sandboxes.create({ template: 't' }, opts).catch((e) => e);
+      expect(err).toBeInstanceOf(PlatinumTimeoutError);
+      expect(err.message).toContain('sbx_1');
+      expect(err.message).toContain('provisioning');
+    } finally { r.restore(); }
+  });
+
+  test('terminal state → throws at once with the server error message', async () => {
+    const r = rig([{ state: 'provisioning', ms: 60_000 }, { state: 'failed-provision', ms: 100, errorMessage: 'image pull failed' }]);
+    try {
+      const err = await r.dn.sandboxes.create({ template: 't' }, opts).catch((e) => e);
+      expect(err).toBeInstanceOf(PlatinumError);
+      expect(err).not.toBeInstanceOf(PlatinumTimeoutError);
+      expect(err.code).toBe('terminal_state');
+      expect(err.message).toContain('failed-provision: image pull failed');
+      expect(r.calls).toHaveLength(2);
+    } finally { r.restore(); }
+  });
+
+  // Real time, no fake clock: these assert that the wait stops promptly.
+  test('signal aborted after the POST → rejects at once, never polls into a running sandbox', async () => {
+    const ac = new AbortController();
+    const { dn, calls } = client((c) => {
+      if (c.method === 'POST') { ac.abort(); return json(201, { id: 'sbx_1', state: 'provisioning', host_id: 'h' }); }
+      return json(200, { id: 'sbx_1', state: 'running', name: null, hostId: 'h' });
+    });
+    const err = await dn.sandboxes.create({ template: 't' }, { waitForRunning: true, waitTimeoutMs: 10_000, signal: ac.signal })
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(PlatinumConnectionError);
+    expect(err.message).toContain('aborted');
+    expect(calls.map((c) => c.method)).toEqual(['POST']);
+  });
+
+  test('signal aborted mid-poll → rejects promptly even if the transport ignores the abort', async () => {
+    const ac = new AbortController();
+    let gets = 0;
+    const { dn } = client(async (c) => {
+      if (c.method === 'POST') return json(201, { id: 'sbx_1', state: 'provisioning', host_id: 'h' });
+      gets++;
+      if (gets === 1) setTimeout(() => ac.abort(), 10);
+      await new Promise((r) => setTimeout(r, 500));          // never looks at its signal
+      return json(200, { id: 'sbx_1', state: 'running', name: null, hostId: 'h' });
+    });
+    const t0 = Date.now();
+    const err = await dn.sandboxes.create({ template: 't' }, { waitForRunning: true, waitTimeoutMs: 10_000, signal: ac.signal })
+      .catch((e) => e);
+    expect(err).toBeInstanceOf(PlatinumConnectionError);
+    expect(Date.now() - t0).toBeLessThan(300);
+    expect(gets).toBe(1);
+  });
+
+  test('a slow poll cannot overrun waitTimeoutMs → PlatinumTimeoutError near the deadline', async () => {
+    const { dn, calls } = client(async (c) => {
+      if (c.method === 'POST') return json(201, { id: 'sbx_1', state: 'provisioning', host_id: 'h' });
+      await new Promise((r) => setTimeout(r, 300));          // answers `running`, but too late
+      return json(200, { id: 'sbx_1', state: 'running', name: null, hostId: 'h' });
+    });
+    const t0 = Date.now();
+    const err = await dn.sandboxes.create({ template: 't' }, { waitForRunning: true, waitTimeoutMs: 40 }).catch((e) => e);
+    const elapsed = Date.now() - t0;
+    expect(err).toBeInstanceOf(PlatinumTimeoutError);
+    expect(err.message).toContain('provisioning');
+    expect(elapsed).toBeLessThan(200);
+    expect(calls.map((c) => c.method)).toEqual(['POST', 'GET']);
+  });
+
+  test('POST already used the whole budget → times out without another poll', async () => {
+    const r = rig([{ state: 'starting', ms: 30_000 }]);
+    try {
+      const err = await new Sandbox(r.dn, 'sbx_1').start({ waitForRunning: true, waitTimeoutMs: 30_000 }).catch((e) => e);
+      expect(err).toBeInstanceOf(PlatinumTimeoutError);
+      expect(err.message).toContain('starting');
+      expect(r.calls.map((c) => c.method)).toEqual(['POST']);
+    } finally { r.restore(); }
+  });
+
+  test('start({ waitForRunning }) has the same continuation', async () => {
+    const r = rig([{ state: 'starting', ms: 60_000 }, { state: 'running', ms: 10_000 }]);
+    try {
+      const out = await new Sandbox(r.dn, 'sbx_1').start({ waitForRunning: true, waitTimeoutMs: 120_000 });
+      expect(out.state).toBe('running');
+      expect(r.calls.map((c) => c.method)).toEqual(['POST', 'GET']);
+    } finally { r.restore(); }
   });
 });
 
@@ -823,6 +791,34 @@ describe('Template builder', () => {
     const withEp = Template.fromAlpineImage('3.20').entrypoint('sleep inf');
     expect(withEp.toImageSpec().entrypoint).toBe('sleep inf');
     expect('ready_cmd' in withEp.toImageSpec()).toBe(false);
+  });
+
+  test('stateful() sends capture, capture_condition and capture_env to from-spec', async () => {
+    const plain = Template.fromAlpineImage('3.20').toSpec({ name: 'plain' });
+    expect('capture' in plain).toBe(false);
+    expect('capture_condition' in plain).toBe(false);
+    const spec = Template.fromAlpineImage('3.20')
+      .entrypoint('sh /app/serve.sh')
+      .stateful({ cmd: 'test -f /tmp/ready', timeoutSec: 300 }, { PROJECT: 'p1' })
+      .toSpec({ name: 'warm' });
+    expect(spec.capture).toBe('stateful');
+    expect(spec.capture_condition).toEqual({ cmd: 'test -f /tmp/ready', timeoutSec: 300 });
+    expect(spec.capture_env).toEqual({ PROJECT: 'p1' });
+    const bare = Template.fromAlpineImage('3.20').stateful().toSpec({ name: 'warm-now' });
+    expect(bare.capture).toBe('stateful');
+    expect('capture_condition' in bare).toBe(false);
+
+    const { dn, calls } = client((c) =>
+      c.method === 'POST' ? json(202, { id: 'tpl_w' }) : json(200, { id: 'tpl_w', state: 'ready' }));
+    await Template.fromAlpineImage('3.20').stateful({ http: { port: 8000, path: '/health' } })
+      .build(dn, { name: 'warm-http', wait_ms: 60_000 });
+    const post = calls.find((c) => c.method === 'POST')!;
+    expect(post.url.pathname).toBe('/v1/templates/from-spec');
+    expect(JSON.parse(post.body as string).capture_condition).toEqual({ http: { port: 8000, path: '/health' } });
+  });
+
+  test('stateful() refuses an inline image instead of dropping the capture', () => {
+    expect(() => Template.fromAlpineImage('3.20').stateful().toImageSpec()).toThrow(/inline image cannot be captured/);
   });
 
   test('containerRuntime emits the explicit guest kernel module capability', () => {
@@ -1240,129 +1236,570 @@ test('sandboxes.create({ runtime }) sends runtime in the body, and omits it when
   expect('runtime' in JSON.parse(String(calls[1].body))).toBe(false);
 });
 
-describe('durability barriers', () => {
-  const receipt = {
-    barrier_id: 'vbar_1', volume_id: 'vol_1', generation: 1, state: 'settled',
-    covers: { writes: 'closed-or-fsynced-before-accepted-at', accepted_at: '2026-09-19T00:00:00.000Z' },
-    attachments_at_barrier: [], reason: null, created_at: '2026-09-19T00:00:00.000Z',
-    settled_at: '2026-09-19T00:00:00.000Z',
-  };
-
-  test('a blank caller key is rejected before any I/O', async () => {
-    const { dn, calls } = client(() => json(201, receipt));
-    await expect(dn.volumes.sync.barrier('vol_1', { idempotencyKey: '  ' }))
-      .rejects.toMatchObject({ name: 'ValidationError' });
-    expect(calls).toHaveLength(0);
-  });
-
-  test('a barrier sends the key as a header and returns the receipt with it', async () => {
-    const { dn, calls } = client(() => json(201, receipt));
-    const got = await dn.volumes.sync.barrier('vol_1', { idempotencyKey: 'keep-this-key-01' });
-    expect(got.barrier_id).toBe('vbar_1');
-    expect(got.idempotency_key).toBe('keep-this-key-01');
-    expect(calls[0]!.method).toBe('POST');
-    expect(calls[0]!.url.pathname).toBe('/v1/volumes/vol_1/barriers');
-    expect(calls[0]!.headers?.get('idempotency-key')).toBe('keep-this-key-01');
-  });
-
-  test('a barrier without a key mints one and returns it for recovery', async () => {
-    const { dn, calls } = client(() => json(201, receipt));
-    const got = await dn.volumes.sync.barrier('vol_1');
-    const sent = calls[0]!.headers?.get('idempotency-key');
-    expect(sent).toMatch(UUID);
-    expect(got.idempotency_key).toBe(sent!);
-    // Resending the returned key is how a caller recovers the same receipt.
-    await dn.volumes.sync.barrier('vol_1', { idempotencyKey: got.idempotency_key });
-    expect(calls[1]!.headers?.get('idempotency-key')).toBe(sent!);
-  });
-
-  test('a barrier whose response is lost exposes the minted key on the error', async () => {
-    let n = 0;
-    const { dn, calls } = client(() => {
-      if (n++ === 0) throw new TypeError('socket hang up');
-      return json(200, receipt);
-    });
-    const err = await dn.volumes.sync.barrier('vol_1').catch((e) => e);
-    expect(err).toBeInstanceOf(PlatinumConnectionError);
-    expect(err.idempotencyKey).toMatch(UUID);
-    expect(err.idempotencyKey).toBe(calls[0]!.headers?.get('idempotency-key'));
-    const recovered = await dn.volumes.sync.barrier('vol_1', { idempotencyKey: err.idempotencyKey });
-    expect(recovered.barrier_id).toBe('vbar_1');
-    expect(calls[1]!.headers?.get('idempotency-key')).toBe(err.idempotencyKey);
-  });
-
-  test('a receipt poll is capped at the server long-poll limit', async () => {
-    const { dn, calls } = client(() => json(200, { ...receipt, state: 'pending', settled_at: null }));
-    await expect(dn.volumes.sync.barrierStatus('vol_1', 'vbar_1', { waitMs: 9_000 }))
-      .rejects.toMatchObject({ code: 'invalid_wait_ms' });
-    const pending = await dn.volumes.sync.barrierStatus('vol_1', 'vbar_1', { waitMs: 2_000 });
-    // `pending` is not a failure and must not be thrown: the caller polls.
-    expect(pending.state).toBe('pending');
-    expect(calls[0]!.url.pathname).toBe('/v1/volumes/vol_1/barriers/vbar_1');
-    expect(calls[0]!.url.searchParams.get('wait_ms')).toBe('2000');
-  });
-
-  test('sync status is a plain read', async () => {
-    const { dn, calls } = client(() => json(200, { volume_id: 'vol_1', generation: 1, state: 'unverified', attachments: [], durability: {} }));
-    const status = await dn.volumes.sync.status('vol_1');
-    expect(status.state).toBe('unverified');
-    expect(calls[0]!.method).toBe('GET');
-    expect(calls[0]!.url.pathname).toBe('/v1/volumes/vol_1/sync');
+describe('residential proxy', () => {
+  test('serializeNetwork sends residential_proxy as given and leaves it out when unset', async () => {
+    const { serializeNetwork } = await import('../src/index.js');
+    expect(serializeNetwork({ residentialProxy: true })).toEqual({ residential_proxy: true });
+    expect(serializeNetwork({ residentialProxy: { country: 'us', bypass: ['api.example.com'] } }))
+      .toEqual({ residential_proxy: { country: 'us', bypass: ['api.example.com'] } });
+    expect(serializeNetwork({ residentialProxy: false })).toEqual({ residential_proxy: false });
+    expect(serializeNetwork({ allowOut: ['1.1.1.1'] })).toEqual({ allow_out: ['1.1.1.1'] });
   });
 });
 
-describe('volumes.getOrCreate', () => {
-  const vol = { id: 'vol_j', name: 'data', type: 'shared', driver: 'juicefs', size_gb: 4, inode_quota: 1000, state: 'available' };
-  const spec = { type: 'shared' as const, driver: 'juicefs' as const, sizeGiB: 4, inode_quota: 1000 };
+test('events sends limit and before as query params and omits them when unset', async () => {
+  const page = { events: [{ id: 'evt_1', time: '2026-01-01T00:00:00.000Z', type: 'start_failed', severity: 'error', message: 'm', detail: {} }], next_cursor: 'evt_1' };
+  const { dn, calls } = client(() => json(200, page));
+  const sbx = new Sandbox(dn, 'sbx_1');
+  expect(await sbx.events({ limit: 2, before: 'evt_9' })).toEqual(page);
+  expect(calls[0].method).toBe('GET');
+  expect(calls[0].url.pathname).toBe('/v1/sandboxes/sbx_1/events');
+  expect(calls[0].url.searchParams.get('limit')).toBe('2');
+  expect(calls[0].url.searchParams.get('before')).toBe('evt_9');
+  await sbx.events();
+  expect(calls[1].url.search).toBe('');
+});
 
-  test('returns the existing volume without creating', async () => {
-    const { dn, calls } = client(() => json(200, vol));
-    const got = await dn.volumes.getOrCreate('data', spec);
-    expect(got.id).toBe('vol_j');
-    expect(calls.map((c) => `${c.method} ${c.url.pathname}`)).toEqual(['GET /v1/volumes/by-name']);
-    expect(calls[0]!.url.searchParams.get('name')).toBe('data');
+test('browser create, pause and resume wait out the server, or longer when the client allows it', async () => {
+  // The server may take ~120 s for the sandbox plus ~90 s for CDP, inside its
+  // 255 s request cap; a client deadline under that turns a slow success into an error.
+  for (const [clientMs, want] of [[60_000, 260_000], [600_000, 600_000]] as const) {
+    const dn = new Platinum({ token: 't', apiUrl: 'http://t', timeoutMs: clientMs });
+    const seen: (number | undefined)[] = [];
+    (dn as any).request = async (_m: string, _p: string, _b: unknown, o?: { timeoutMs?: number }) => { seen.push(o?.timeoutMs); return {}; };
+    await dn.browsers.create();
+    await dn.browsers.pause('brw_1');
+    await dn.browsers.resume('brw_1');
+    expect(seen).toEqual([want, want, want]);
+  }
+});
+
+test('browsers namespace sends method, path, body and the idempotency header', async () => {
+  const b = { id: 'brw_1', name: 'x', status: 'running', cdp_url: 'wss://u/?t=k', cdp_url_expires_at: 'z' };
+  const { dn, calls } = client(() => json(200, b));
+  await dn.browsers.create({ name: 'x', idle_timeout_minutes: 5, idempotencyKey: 'key-12345' });
+  await dn.browsers.create();
+  await dn.browsers.list({ limit: 2, offset: 4 });
+  await dn.browsers.get('brw_1');
+  await dn.browsers.pause('brw_1');
+  await dn.browsers.resume('brw_1');
+  await dn.browsers.cdpUrl('brw_1', { ttlSeconds: 120, rotate: true });
+  await dn.browsers.delete('brw_1');
+  expect(calls.map(c => `${c.method} ${c.url.pathname}`)).toEqual([
+    'POST /v1/browsers', 'POST /v1/browsers', 'GET /v1/browsers', 'GET /v1/browsers/brw_1',
+    'POST /v1/browsers/brw_1/pause', 'POST /v1/browsers/brw_1/resume',
+    'POST /v1/browsers/brw_1/cdp-url', 'DELETE /v1/browsers/brw_1',
+  ]);
+  expect(JSON.parse(calls[0].body as string)).toEqual({ name: 'x', idle_timeout_minutes: 5 });
+  expect(calls[0].headers!.get('idempotency-key')).toBe('key-12345');
+  expect(calls[1].headers!.get('idempotency-key')).toBeNull();
+  expect(calls[2].url.search).toBe('?limit=2&offset=4');
+  expect(JSON.parse(calls[6].body as string)).toEqual({ ttl_seconds: 120, rotate: true });
+  await expect(dn.browsers.get('../x')).rejects.toMatchObject({ code: 'invalid_resource_id' });
+});
+
+test('browser recordings: record and viewport on create only when given; list, get and delete on their paths', async () => {
+  const { dn, calls } = client(() => json(200, { id: 'brw_1', rows: [], has_more: false }));
+  await dn.browsers.create({ record: true, viewport: { width: 1280, height: 720 } });
+  await dn.browsers.create();
+  await dn.browsers.recordings.list('brw_1', { limit: 5, before: '2026-12-04T00:00:00Z' });
+  await dn.browsers.recordings.get('brw_1', 'brec_1');
+  await dn.browsers.recordings.delete('brw_1', 'brec_1');
+  expect(calls.map(c => `${c.method} ${c.url.pathname}`)).toEqual([
+    'POST /v1/browsers', 'POST /v1/browsers', 'GET /v1/browsers/brw_1/recordings',
+    'GET /v1/browsers/brw_1/recordings/brec_1', 'DELETE /v1/browsers/brw_1/recordings/brec_1',
+  ]);
+  expect(JSON.parse(calls[0].body as string)).toEqual({ record: true, viewport: { width: 1280, height: 720 } });
+  expect(JSON.parse(calls[1].body as string)).toEqual({});
+  expect(calls[2].url.searchParams.get('limit')).toBe('5');
+  expect(calls[2].url.searchParams.get('before')).toBe('2026-12-04T00:00:00Z');
+  await expect(dn.browsers.recordings.get('brw_1', '../x')).rejects.toMatchObject({ code: 'invalid_resource_id' });
+});
+
+test('browser profiles: create, list, get, upload, download, delete, save and create from one', async () => {
+  const { dn, calls } = client(() => json(200, { id: 'bpf_1' }));
+  const state = { cookies: [{ name: 'a', value: 'b', domain: 'x.test' }], origins: [] };
+  await dn.browsers.profiles.create('work');
+  await dn.browsers.profiles.list({ limit: 3 });
+  await dn.browsers.profiles.get('bpf_1');
+  await dn.browsers.profiles.upload('bpf_1', state);
+  await dn.browsers.profiles.download('bpf_1');
+  await dn.browsers.saveProfile('brw_1', 'bpf_1');
+  await dn.browsers.create({ profile_id: 'bpf_1', headful: true });
+  await dn.browsers.profiles.delete('bpf_1');
+  expect(calls.map(c => `${c.method} ${c.url.pathname}`)).toEqual([
+    'POST /v1/browsers/profiles', 'GET /v1/browsers/profiles', 'GET /v1/browsers/profiles/bpf_1',
+    'PUT /v1/browsers/profiles/bpf_1/state', 'GET /v1/browsers/profiles/bpf_1/state',
+    'POST /v1/browsers/brw_1/save-profile', 'POST /v1/browsers', 'DELETE /v1/browsers/profiles/bpf_1',
+  ]);
+  expect(JSON.parse(calls[0].body as string)).toEqual({ name: 'work' });
+  expect(calls[1].url.search).toBe('?limit=3');
+  expect(JSON.parse(calls[3].body as string)).toEqual(state);
+  expect(JSON.parse(calls[5].body as string)).toEqual({ profile_id: 'bpf_1' });
+  expect(JSON.parse(calls[6].body as string)).toEqual({ profile_id: 'bpf_1', headful: true });
+  await expect(dn.browsers.profiles.get('../x')).rejects.toMatchObject({ code: 'invalid_resource_id' });
+});
+
+test('start_url rides on create, and a guarded save sends its guard; a refused one is a ConflictError with its origins', async () => {
+  let refuse = false;
+  const { dn, calls } = client(() => refuse
+    ? json(409, { code: 'profile_save_refused', error: 'save refused', missing_origins: ['https://app.example.com'], cookie_count: 0 })
+    : json(200, { id: 'bpf_1' }));
+  await dn.browsers.create({ profile_id: 'bpf_1', start_url: 'https://app.example.com/login' });
+  await dn.browsers.saveProfile('brw_1', 'bpf_1', { requireOrigins: ['https://app.example.com'], minCookies: 2 });
+  await dn.browsers.saveProfile('brw_1', 'bpf_1', {});
+  expect(JSON.parse(calls[0].body as string)).toEqual({ profile_id: 'bpf_1', start_url: 'https://app.example.com/login' });
+  expect(JSON.parse(calls[1].body as string)).toEqual({ profile_id: 'bpf_1', require_origins: ['https://app.example.com'], min_cookies: 2 });
+  expect(JSON.parse(calls[2].body as string)).toEqual({ profile_id: 'bpf_1' });
+  refuse = true;
+  const err = await dn.browsers.saveProfile('brw_1', 'bpf_1', { requireOrigins: ['https://app.example.com'] }).catch((e) => e);
+  expect(err).toBeInstanceOf(ConflictError);
+  expect(err.code).toBe('profile_save_refused');
+  expect(err.body).toMatchObject({ missing_origins: ['https://app.example.com'], cookie_count: 0 });
+});
+
+test('full browser profiles: create full, save full, upload and download the archive raw, versions, rollback', async () => {
+  const archive = new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 1, 2, 3]);
+  const { dn, calls } = client((c) => c.method === 'GET' && c.url.pathname.endsWith('/archive')
+    ? new Response(archive, { status: 200, headers: { 'content-type': 'application/zstd' } })
+    : json(200, { id: 'bpf_1', format: 'full', versions: [], current: null }));
+  await dn.browsers.profiles.create('work', { format: 'full' });
+  await dn.browsers.saveProfile('brw_1', 'bpf_1', { format: 'full', serviceWorkerCache: true });
+  const up = archive.slice();
+  await dn.browsers.profiles.uploadArchive('bpf_1', up);
+  const down = await dn.browsers.profiles.downloadArchive('bpf_1');
+  await dn.browsers.profiles.versions('bpf_1');
+  await dn.browsers.profiles.rollback('bpf_1', 2);
+  expect(calls.map(c => `${c.method} ${c.url.pathname}`)).toEqual([
+    'POST /v1/browsers/profiles', 'POST /v1/browsers/brw_1/save-profile', 'PUT /v1/browsers/profiles/bpf_1/archive',
+    'GET /v1/browsers/profiles/bpf_1/archive', 'GET /v1/browsers/profiles/bpf_1/versions', 'POST /v1/browsers/profiles/bpf_1/rollback',
+  ]);
+  expect(JSON.parse(calls[0].body as string)).toEqual({ name: 'work', format: 'full' });
+  expect(JSON.parse(calls[1].body as string)).toEqual({ profile_id: 'bpf_1', format: 'full', service_worker_cache: true });
+  expect(calls[2].body).toBe(up);
+  expect(calls[2].headers!.get('content-type')).toBe('application/zstd');
+  expect(Array.from(down)).toEqual(Array.from(archive));
+  expect(JSON.parse(calls[5].body as string)).toEqual({ version: 2 });
+  await expect(dn.browsers.profiles.downloadArchive('../x')).rejects.toMatchObject({ code: 'invalid_resource_id' });
+});
+
+test('persist and load-profile: create with persist sends it beside profile_id; loadProfile posts the profile id; both wait like a create', async () => {
+  const { dn, calls } = client(() => json(200, { id: 'brw_1', status: 'running', cdp_url: 'wss://x', chromium_restarted: false }));
+  await dn.browsers.create({ profile_id: 'bpf_1', persist: true });
+  const loaded = await dn.browsers.loadProfile('brw_1', 'bpf_2');
+  await dn.browsers.delete('brw_1');
+  await dn.browsers.profiles.releaseLease('bpf_1');
+  expect(calls.map(c => `${c.method} ${c.url.pathname}`)).toEqual([
+    'POST /v1/browsers', 'POST /v1/browsers/brw_1/load-profile', 'DELETE /v1/browsers/brw_1', 'DELETE /v1/browsers/profiles/bpf_1/lease',
+  ]);
+  expect(JSON.parse(calls[0].body as string)).toEqual({ profile_id: 'bpf_1', persist: true });
+  expect(JSON.parse(calls[1].body as string)).toEqual({ profile_id: 'bpf_2' });
+  expect(loaded.chromium_restarted).toBe(false);
+  await expect(dn.browsers.loadProfile('../x', 'bpf_1')).rejects.toMatchObject({ code: 'invalid_resource_id' });
+});
+
+test('browser files: downloads listed, read as bytes and deleted; uploads put in raw, listed and deleted; names checked first', async () => {
+  const pdf = new Uint8Array([37, 80, 68, 70, 0, 255]);
+  const { dn, calls } = client((req) => (req.method === 'GET' && /\/downloads\/[^/]+$/.test(new URL(req.url).pathname)
+    ? new Response(pdf, { status: 200, headers: { 'content-type': 'application/pdf' } })
+    : json(200, { name: 'x', deleted: true, downloads: [], uploads: [], path: '/var/lib/pt-browser-files/uploads/cv.pdf' })));
+  await dn.browsers.downloads.list('brw_1');
+  expect(await dn.browsers.downloads.read('brw_1', 'Q3 report (1).pdf')).toEqual(pdf);
+  await dn.browsers.downloads.delete('brw_1', 'résumé.pdf');
+  const up = await dn.browsers.uploads.create('brw_1', 'cv 2026.pdf', pdf);
+  expect(up.path).toBe('/var/lib/pt-browser-files/uploads/cv.pdf');
+  await dn.browsers.uploads.list('brw_1');
+  await dn.browsers.uploads.delete('brw_1', 'cv 2026.pdf');
+  expect(calls.map((c) => `${c.method} ${c.url.pathname}${c.url.search}`)).toEqual([
+    'GET /v1/browsers/brw_1/downloads', 'GET /v1/browsers/brw_1/downloads/Q3%20report%20(1).pdf',
+    'DELETE /v1/browsers/brw_1/downloads/r%C3%A9sum%C3%A9.pdf', 'POST /v1/browsers/brw_1/uploads?name=cv%202026.pdf',
+    'GET /v1/browsers/brw_1/uploads', 'DELETE /v1/browsers/brw_1/uploads/cv%202026.pdf',
+  ]);
+  expect(new Uint8Array(await new Response(calls[3].body as any).arrayBuffer())).toEqual(pdf);
+  expect(calls[3].headers!.get('content-type')).toBe('application/octet-stream');
+  // A name that would leave the directory never reaches the server.
+  const n = calls.length;
+  for (const bad of ['../x', '.bashrc', 'a/b', '', 'a\nb', 'a'.repeat(256)]) {
+    await expect(dn.browsers.downloads.read('brw_1', bad)).rejects.toMatchObject({ code: 'invalid_file_name' });
+    await expect(dn.browsers.downloads.delete('brw_1', bad)).rejects.toMatchObject({ code: 'invalid_file_name' });
+    await expect(dn.browsers.uploads.create('brw_1', bad, 'x')).rejects.toMatchObject({ code: 'invalid_file_name' });
+  }
+  expect(calls.length).toBe(n);
+});
+
+test('browsers.setFileInput puts uploaded paths on the input the selector matches, over the caller\'s CDP session', async () => {
+  const { dn } = client(() => json(200, {}));
+  const sent: [string, any][] = [];
+  const cdp = { send: async (method: string, params?: any) => {
+    sent.push([method, params]);
+    return method === 'DOM.getDocument' ? { root: { nodeId: 1 } } : method === 'DOM.querySelector' ? { nodeId: params.selector === '#cv' ? 7 : 0 } : {};
+  } };
+  await dn.browsers.setFileInput(cdp, '#cv', '/var/lib/pt-browser-files/uploads/cv.pdf');
+  expect(sent).toEqual([
+    ['DOM.getDocument', { depth: 0 }], ['DOM.querySelector', { nodeId: 1, selector: '#cv' }],
+    ['DOM.setFileInputFiles', { nodeId: 7, files: ['/var/lib/pt-browser-files/uploads/cv.pdf'] }],
+  ]);
+  await expect(dn.browsers.setFileInput(cdp, '#nope', ['/x'])).rejects.toMatchObject({ code: 'no_such_element' });
+  expect(sent.filter(([m]) => m === 'DOM.setFileInputFiles').length).toBe(1);
+});
+
+test('browser metadata and sealed profiles: tags on create, metadata[k]=v filters on list, seal by update', async () => {
+  const { dn, calls } = client(() => json(200, { id: 'bpf_1', rows: [], total: 0, has_more: false }));
+  await dn.browsers.create({ name: 'x', metadata: { owner: 'u1' } });
+  await dn.browsers.list({ limit: 5, metadata: { owner: 'u 1&x', team: 't' } });
+  await dn.browsers.profiles.create('work', { exportable: false, metadata: { owner: 'u1' } });
+  await dn.browsers.profiles.list({ metadata: { owner: 'u1' } });
+  await dn.browsers.profiles.update('bpf_1', { exportable: false });
+  await dn.browsers.profiles.update('bpf_1', { metadata: { owner: 'u2' } });
+  expect(calls.map(c => `${c.method} ${c.url.pathname}`)).toEqual([
+    'POST /v1/browsers', 'GET /v1/browsers', 'POST /v1/browsers/profiles', 'GET /v1/browsers/profiles',
+    'PATCH /v1/browsers/profiles/bpf_1', 'PATCH /v1/browsers/profiles/bpf_1',
+  ]);
+  expect(JSON.parse(calls[0].body as string)).toEqual({ name: 'x', metadata: { owner: 'u1' } });
+  expect(calls[1].url.searchParams.get('limit')).toBe('5');
+  expect(calls[1].url.searchParams.get('metadata[owner]')).toBe('u 1&x');
+  expect(calls[1].url.searchParams.get('metadata[team]')).toBe('t');
+  expect(JSON.parse(calls[2].body as string)).toEqual({ name: 'work', exportable: false, metadata: { owner: 'u1' } });
+  expect(calls[3].url.search).toBe('?metadata%5Bowner%5D=u1');
+  expect(JSON.parse(calls[4].body as string)).toEqual({ exportable: false });
+  expect(JSON.parse(calls[5].body as string)).toEqual({ metadata: { owner: 'u2' } });
+  // An empty value would be dropped from the query and the list would answer with every row.
+  await expect(dn.browsers.list({ metadata: { owner: '' } })).rejects.toThrow('non-empty');
+  expect(calls).toHaveLength(6);
+});
+
+test('browsers.create sends a custom or managed proxy as given', async () => {
+  const { dn, calls } = client(() => json(201, { id: 'brw_1', cdp_url: 'wss://x', cdp_url_expires_at: 'z' }));
+  await dn.browsers.create({ proxy: { server: 'socks5://p.example:1080', username: 'u', password: 'pw', country: 'DE' } });
+  await dn.browsers.create({ proxy: { type: 'managed', country: 'US' } });
+  await dn.browsers.create({ name: 'n' });
+  expect(JSON.parse(calls[0].body as string)).toEqual({ proxy: { server: 'socks5://p.example:1080', username: 'u', password: 'pw', country: 'DE' } });
+  expect(JSON.parse(calls[1].body as string)).toEqual({ proxy: { type: 'managed', country: 'US' } });
+  expect(JSON.parse(calls[2].body as string)).toEqual({ name: 'n' });
+});
+
+test('browser signing keys: create, upload, list, get, rotate, delete, and a browser signing with one', async () => {
+  const kid = 'poqkLGiymh_W0uP6PZFw-dvez3QJT5SolqXBCW38r0U';
+  const { dn, calls } = client(() => json(200, { id: kid }));
+  await dn.browsers.signingKeys.create();
+  await dn.browsers.signingKeys.create({ name: 'agent', signature_agent: 'https://bots.example', private_key: 'pkcs8 pem text' });
+  await dn.browsers.signingKeys.list({ limit: 5 });
+  await dn.browsers.signingKeys.get(kid);
+  await dn.browsers.signingKeys.rotate(kid, { overlap_seconds: 3600 });
+  await dn.browsers.create({ web_bot_auth: { key_id: kid } });
+  await dn.browsers.signingKeys.delete(kid);
+  expect(calls.map(c => `${c.method} ${c.url.pathname}`)).toEqual([
+    'POST /v1/browsers/signing-keys', 'POST /v1/browsers/signing-keys', 'GET /v1/browsers/signing-keys',
+    `GET /v1/browsers/signing-keys/${kid}`, `POST /v1/browsers/signing-keys/${kid}/rotate`, 'POST /v1/browsers',
+    `DELETE /v1/browsers/signing-keys/${kid}`,
+  ]);
+  expect(JSON.parse(calls[0].body as string)).toEqual({});
+  expect(JSON.parse(calls[1].body as string)).toEqual({ name: 'agent', signature_agent: 'https://bots.example', private_key: 'pkcs8 pem text' });
+  expect(calls[2].url.search).toBe('?limit=5');
+  expect(JSON.parse(calls[4].body as string)).toEqual({ overlap_seconds: 3600 });
+  expect(JSON.parse(calls[5].body as string)).toEqual({ web_bot_auth: { key_id: kid } });
+  await expect(dn.browsers.signingKeys.get('../x')).rejects.toMatchObject({ code: 'invalid_resource_id' });
+});
+
+test('exec, sh and runCode send ?resume=true only when asked, and allow the start time', async () => {
+  const { dn, calls } = client(() => json(200, { result: { stdout: 'ok\n', exit_code: 0 }, stdout: 'ok\n', exit_code: 0 }));
+  const sbx = new Sandbox(dn, 'sbx_1');
+  await sbx.exec('echo ok');
+  await sbx.exec(['echo', 'ok'], { resume: true });
+  await sbx.sh('echo ok', { resume: true });
+  await sbx.runCode('print(1)', { resume: true });
+  expect(calls.map((c) => c.url.pathname + c.url.search)).toEqual([
+    '/v1/sandboxes/sbx_1/exec',
+    '/v1/sandboxes/sbx_1/exec?resume=true',
+    '/v1/sandboxes/sbx_1/exec?resume=true',
+    '/v1/sandboxes/sbx_1/run-code?resume=true',
+  ]);
+  expect(JSON.parse(calls[1].body as string)).toEqual({ cmd: ['echo', 'ok'], timeout_ms: 30_000 });
+});
+
+test('browsers: create sends max_duration_minutes and on_expire, and limits() reads the running count', async () => {
+  const { dn, calls } = client((c) => c.url.pathname === '/v1/browsers/limits'
+    ? json(200, { running: 2, max_running: 4, available: 2, prices: { residential_gib_usd: 8, egress_gib_usd: 0.04 } })
+    : json(201, { id: 'brw_1', status: 'running', expires_at: '2026-12-03T12:00:00Z', cdp_url: 'wss://u/?t=k', cdp_url_expires_at: 'z' }));
+  const b = await dn.browsers.create({ max_duration_minutes: 60, on_expire: 'delete' });
+  expect(b.expires_at).toBe('2026-12-03T12:00:00Z');
+  expect(JSON.parse(calls[0].body as string)).toEqual({ max_duration_minutes: 60, on_expire: 'delete' });
+  const l = await dn.browsers.limits();
+  expect(`${calls[1].method} ${calls[1].url.pathname}`).toBe('GET /v1/browsers/limits');
+  expect(l).toMatchObject({ running: 2, max_running: 4, available: 2 });
+  expect(l.prices).toEqual({ residential_gib_usd: 8, egress_gib_usd: 0.04 });
+});
+
+// Durable snapshots: a new sandbox from a snapshot id, and snapshots by id alone.
+test('sandboxes.fromSnapshot posts the snapshot id, asks the server to wait, and polls until running', async () => {
+  let gets = 0;
+  const { dn, calls } = client((call) => {
+    if (call.method === 'POST') return json(201, { id: 'sbx_new', snapshot_id: 'snap_1', snapshot_of: 'sbx_gone', state: 'resuming' });
+    gets++;
+    return json(200, { id: 'sbx_new', state: gets < 2 ? 'resuming' : 'running' });
   });
+  const sbx = await dn.sandboxes.fromSnapshot('snap_1', { waitForRunning: true, waitTimeoutMs: 5_000 });
+  expect(sbx.id).toBe('sbx_new');
+  expect(calls[0].method).toBe('POST');
+  expect(calls[0].url.pathname).toBe('/v1/sandboxes/from-snapshot');
+  expect(JSON.parse(calls[0].body as string)).toEqual({ snapshot_id: 'snap_1' });
+  expect(calls[0].url.searchParams.get('wait_for_state')).toBe('running');
+  expect(gets).toBe(2);
+});
 
-  test('creates when absent, waits on the durable operation, and returns the volume', async () => {
-    const { dn, calls } = client((call) => {
-      if (call.url.pathname === '/v1/volumes/by-name') return json(404, { error: 'volume not found' });
-      if (call.method === 'POST') return json(202, { ...vol, state: 'pending', operation_id: 'op_c' });
-      if (call.url.pathname === '/v1/volume-operations/op_c') return json(200, { id: 'op_c', operation_id: 'op_c', kind: 'create', state: 'succeeded', volume_id: 'vol_j', poll_after_ms: null });
-      return json(200, vol);
+test('sandboxes.fromSnapshot without waiting makes one request', async () => {
+  const { dn, calls } = client(() => json(201, { id: 'sbx_new', state: 'resuming' }));
+  await dn.sandboxes.fromSnapshot('snap_1');
+  expect(calls.length).toBe(1);
+  expect(calls[0].url.searchParams.get('wait_for_state')).toBeNull();
+});
+
+test('snapshots.get and snapshots.delete address a snapshot by its id alone, and refuse a path in it', async () => {
+  const { dn, calls } = client((call) => json(200, call.method === 'GET'
+    ? { id: 'snap_1', sandboxId: 'sbx_gone', durable: true, sandbox_deleted: true }
+    : { id: 'snap_1', deleted: true }));
+  expect((await dn.snapshots.get('snap_1')).durable).toBe(true);
+  expect((await dn.snapshots.delete('snap_1')).deleted).toBe(true);
+  expect(calls.map((c) => `${c.method} ${c.url.pathname}`)).toEqual([
+    'GET /v1/sandboxes/snapshots/snap_1', 'DELETE /v1/sandboxes/snapshots/snap_1',
+  ]);
+  await expect(dn.snapshots.delete('../sbx_x')).rejects.toThrow();
+  expect(calls.length).toBe(2);
+});
+
+// resume() used to return as soon as POST /resume was accepted (state
+// `starting`), so a command sent right after it got 409 sandbox_not_running.
+// It now waits for `running`, the way pause() waits for `stopped`.
+test('resume() asks the server to wait for running and returns only once running', async () => {
+  let gets = 0;
+  const { dn, calls } = client((call) => {
+    if (call.method === 'POST') return json(202, { id: 'sbx_1', state: 'starting' });
+    gets++;
+    return json(200, { id: 'sbx_1', state: gets < 2 ? 'starting' : 'running' });
+  });
+  await new Sandbox(dn, 'sbx_1').resume({ waitTimeoutMs: 5_000 });
+  expect(calls[0].method).toBe('POST');
+  expect(calls[0].url.pathname).toBe('/v1/sandboxes/sbx_1/resume');
+  expect(calls[0].url.searchParams.get('wait_for_state')).toBe('running');
+  expect(calls[0].url.searchParams.get('wait_timeout_ms')).toBe('5000');
+  expect(gets).toBe(2);
+});
+
+test('resume() makes one request when the server already answers running', async () => {
+  const { dn, calls } = client(() => json(200, { id: 'sbx_1', state: 'running' }));
+  await new Sandbox(dn, 'sbx_1').resume();
+  expect(calls.length).toBe(1);
+  expect(calls[0].url.searchParams.get('wait_timeout_ms')).toBe('30000');
+});
+
+test('resume() spends one budget across the server hold and its polls, and a failed resume throws', async () => {
+  const stuck = client((call) => json(call.method === 'POST' ? 202 : 200, { id: 'sbx_1', state: 'starting' }));
+  const t0 = Date.now();
+  await expect(new Sandbox(stuck.dn, 'sbx_1').resume({ waitTimeoutMs: 200 })).rejects.toBeInstanceOf(PlatinumTimeoutError);
+  expect(Date.now() - t0).toBeLessThan(1_500);
+  const failed = client((call) => json(call.method === 'POST' ? 202 : 200, { id: 'sbx_1', state: call.method === 'POST' ? 'starting' : 'failed-start' }));
+  await expect(new Sandbox(failed.dn, 'sbx_1').resume({ waitTimeoutMs: 5_000 })).rejects.toThrow();
+});
+
+// files.write of any size: the edge refuses a request body over 100 MB before it
+// reaches the API, and a control plane may state a lower per-write limit.
+describe('files.write in parts', () => {
+  const bodyText = async (b: unknown) => new TextDecoder().decode(b instanceof Blob ? new Uint8Array(await b.arrayBuffer()) : b as Uint8Array);
+  const filesFake = (opts: { put?: (call: Call) => Response | undefined; exitCode?: number } = {}) => client((call) => {
+    if (call.method === 'PUT') return opts.put?.(call) ?? json(200, { ok: true });
+    return json(200, { result: { stdout: '', stderr: opts.exitCode ? 'cat: write error' : '', exit_code: opts.exitCode ?? 0 } });
+  });
+  const putPaths = (calls: Call[]) => calls.filter((c) => c.method === 'PUT').map((c) => c.url.searchParams.get('path')!).sort();
+  const execArgv = (calls: Call[]) => calls.filter((c) => c.method === 'POST').map((c) => JSON.parse(c.body as string).cmd as string[]);
+
+  test('a 413 that states max_bytes resends the body in parts of that size, joined in place by one exec', async () => {
+    const { dn, calls } = filesFake({
+      put: (c) => c.url.searchParams.get('path') === '/w/out.txt'
+        ? json(413, { error: 'file too large for a single write through the host proxy', code: 'payload_too_large', max_bytes: 4 })
+        : undefined,
     });
-    const got = await dn.volumes.getOrCreate('data', spec);
-    expect(got).toMatchObject({ id: 'vol_j', state: 'available' });
-    expect(calls.map((c) => `${c.method} ${c.url.pathname}`)).toEqual([
-      'GET /v1/volumes/by-name', 'POST /v1/volumes', 'GET /v1/volume-operations/op_c', 'GET /v1/volumes/vol_j',
-    ]);
-    expect(JSON.parse(String(calls[1]!.body))).toEqual({ name: 'data', type: 'shared', driver: 'juicefs', size_gb: 4, inode_quota: 1000 });
-    expect(calls[1]!.headers?.get('idempotency-key')).toMatch(UUID);
+    await new Sandbox(dn, 'sbx_1').files.write('/w/out.txt', 'abcdefghij');
+    const parts = putPaths(calls).filter((p) => p !== '/w/out.txt');
+    expect(parts.length).toBe(3);
+    for (const [i, p] of parts.entries()) expect(p).toMatch(new RegExp(`^/w/\\.pt-part-[0-9a-f]{12}-${i}$`));
+    const bodies = await Promise.all(calls.filter((c) => parts.includes(c.url.searchParams.get('path')!))
+      .sort((a, b) => a.url.searchParams.get('path')!.localeCompare(b.url.searchParams.get('path')!)).map((c) => bodyText(c.body)));
+    expect(bodies).toEqual(['abcd', 'efgh', 'ij']);
+    const [join] = execArgv(calls);
+    expect(join.slice(0, 2)).toEqual(['sh', '-c']);
+    expect(join[2]).toContain('cat -- "$@" > "$d"');
+    expect(join.slice(3)).toEqual(['sh', '/w/out.txt', ...parts]);
   });
 
-  test('a concurrent creator winning the race (409 duplicate_name) resolves to its volume', async () => {
-    let lookups = 0;
-    const { dn, calls } = client((call) => {
-      if (call.url.pathname === '/v1/volumes/by-name') return lookups++ === 0 ? json(404, { error: 'volume not found' }) : json(200, vol);
-      return json(409, { error: 'a volume with this name already exists', code: 'duplicate_name' });
+  test('a body over one part never tries a single request; an atomic write joins into a temp file and renames it', async () => {
+    const { dn, calls } = filesFake();
+    await new Sandbox(dn, 'sbx_1').files.write('/big.bin', new Uint8Array(FILE_WRITE_PART_BYTES + 5), { atomic: true });
+    const puts = calls.filter((c) => c.method === 'PUT');
+    expect(puts.every((c) => c.url.pathname === '/v1/sandboxes/sbx_1/files')).toBe(true);
+    expect(putPaths(calls).some((p) => p === '/big.bin')).toBe(false);
+    const sizes = puts.map((c) => (c.body as Uint8Array).byteLength).sort((a, b) => a - b);
+    expect(sizes).toEqual([5, FILE_WRITE_PART_BYTES]);
+    const [join] = execArgv(calls);
+    expect(join[2]).toContain('mv -f -- "$t" "$d"');
+    expect(join[4]).toBe('/big.bin');
+    expect(join[5]).toMatch(/^\/\.pt-part-[0-9a-f]{12}-all$/);
+    expect(join.slice(6)).toEqual(putPaths(calls));
+  });
+
+  test('each part asks the API to write it into the sandbox while it uploads (stream=true); a single write does not', async () => {
+    const { dn, calls } = filesFake();
+    const sbx = new Sandbox(dn, 'sbx_1');
+    await sbx.files.write('/big.bin', new Uint8Array(FILE_WRITE_PART_BYTES + 5), { atomic: true });
+    const parts = calls.filter((c) => c.method === 'PUT');
+    expect(parts.length).toBe(2);
+    expect(parts.every((c) => c.url.pathname === '/v1/sandboxes/sbx_1/files' && c.url.searchParams.get('stream') === 'true')).toBe(true);
+    calls.length = 0;
+    await sbx.files.write('/small.txt', 'hi');
+    const single = calls.filter((c) => c.method === 'PUT');
+    expect(single.length).toBe(1);
+    expect(single[0].url.searchParams.has('stream')).toBe(false);
+  });
+
+  test('a failed part removes the parts and throws; nothing is joined', async () => {
+    const { dn, calls } = filesFake({ put: (c) => c.url.searchParams.get('path')!.endsWith('-1') ? json(500, { error: 'boom' }) : undefined });
+    await expect(new Sandbox(dn, 'sbx_1').files.write('rel.bin', new Uint8Array(FILE_WRITE_PART_BYTES * 2 + 1))).rejects.toBeInstanceOf(PlatinumError);
+    const argv = execArgv(calls);
+    expect(argv.length).toBe(1);
+    expect(argv[0].slice(0, 3)).toEqual(['rm', '-f', '--']);
+    expect(argv[0].slice(3).filter((p) => !p.endsWith('-all')).sort()).toEqual(putPaths(calls));
+    expect(argv[0].slice(3).every((p) => /^\.pt-part-[0-9a-f]{12}-([0-2]|all)$/.test(p))).toBe(true);
+  });
+
+  test('a join that exits non-zero throws file_write_join_failed and removes the parts', async () => {
+    const { dn, calls } = filesFake({ exitCode: 1 });
+    const err = await new Sandbox(dn, 'sbx_1').files.write('/x', new Uint8Array(FILE_WRITE_PART_BYTES + 1)).catch((e) => e);
+    expect(err).toBeInstanceOf(PlatinumError);
+    expect(err.code).toBe('file_write_join_failed');
+    const [join, rm] = execArgv(calls);
+    expect(join[0]).toBe('sh');
+    expect(rm.slice(0, 3)).toEqual(['rm', '-f', '--']);
+    expect(rm.slice(3, 5).sort()).toEqual(putPaths(calls));
+  });
+
+  test('the first failed part stops the rest, and the parts are removed only once nothing is uploading', async () => {
+    let inFlight = 0;
+    let inFlightAtRemove = -1;
+    const { dn, calls } = client(async (call) => {
+      if (call.method === 'PUT') {
+        const i = Number(call.url.searchParams.get('path')!.split('-').pop());
+        if (i === 0) return json(500, { error: 'boom' });
+        inFlight++;
+        await new Promise((r) => setTimeout(r, 30));
+        inFlight--;
+        return json(200, { ok: true });
+      }
+      inFlightAtRemove = inFlight;
+      return json(200, { result: { stdout: '', stderr: '', exit_code: 0 } });
     });
-    const got = await dn.volumes.getOrCreate('data', spec);
-    expect(got.id).toBe('vol_j');
-    expect(calls.map((c) => `${c.method} ${c.url.pathname}`)).toEqual(['GET /v1/volumes/by-name', 'POST /v1/volumes', 'GET /v1/volumes/by-name']);
+    // 4 MiB parts (a 413 states the limit) of a 40 MiB body: 10 parts, 4 in flight.
+    let first = true;
+    const sbx = new Sandbox(dn, 'sbx_1');
+    const body = new Uint8Array(40 * 1024 * 1024);
+    const orig = dn.request.bind(dn);
+    (dn as any).request = async (...a: any[]) => {
+      if (first && a[0] === 'PUT') { first = false; throw new PlatinumError(413, { code: 'payload_too_large', max_bytes: 4 * 1024 * 1024 }, 'too large', 'payload_too_large'); }
+      return orig(...a);
+    };
+    await expect(sbx.files.write('/x', body)).rejects.toBeInstanceOf(PlatinumError);
+    const puts = calls.filter((c) => c.method === 'PUT').length;
+    expect(puts).toBeLessThanOrEqual(4);
+    expect(inFlightAtRemove).toBe(0);
+    const [rm] = execArgv(calls);
+    expect(rm.slice(0, 3)).toEqual(['rm', '-f', '--']);
   });
 
-  test('a failed create operation throws instead of returning a broken volume', async () => {
-    const { dn } = client((call) => {
-      if (call.url.pathname === '/v1/volumes/by-name') return json(404, { error: 'volume not found' });
-      if (call.method === 'POST') return json(202, { ...vol, state: 'pending', operation_id: 'op_c' });
-      return json(200, { id: 'op_c', operation_id: 'op_c', kind: 'create', state: 'failed', error: 'format failed', poll_after_ms: null });
+  test('a body that would take more than 256 parts is refused before any request', async () => {
+    const { dn, calls } = filesFake({
+      put: () => json(413, { code: 'payload_too_large', max_bytes: 1024 }),
     });
-    await expect(dn.volumes.getOrCreate('data', spec)).rejects.toMatchObject({ code: 'volume_create_failed' });
+    const err = await new Sandbox(dn, 'sbx_1').files.write('/x', new Uint8Array(1024 * 257)).catch((e) => e);
+    expect(err).toBeInstanceOf(PlatinumError);
+    expect(err.status).toBe(413);
+    expect(calls.length).toBe(1);
   });
 
-  test('other create errors propagate', async () => {
-    const { dn } = client((call) => (call.url.pathname === '/v1/volumes/by-name'
-      ? json(404, { error: 'volume not found' })
-      : json(409, { error: 'busy', code: 'something_else' })));
-    await expect(dn.volumes.getOrCreate('data', spec)).rejects.toMatchObject({ code: 'something_else' });
+  test('the edge\'s HTML 413 (no max_bytes) on a small write is thrown as it was', async () => {
+    const { dn, calls } = filesFake({ put: () => new Response('<html>413 Payload Too Large</html>', { status: 413 }) });
+    const err = await new Sandbox(dn, 'sbx_1').files.write('/x', 'hi').catch((e) => e);
+    expect(err).toBeInstanceOf(PlatinumError);
+    expect(err.status).toBe(413);
+    expect(calls.length).toBe(1);
+  });
+});
+
+// The API answers 500 exec_reply_cut when the command ran and its reply was cut
+// on the way back (sandboxes.ts isExecReplyCut). Sending the call again runs
+// the command again, so the SDK never does: `command_ran: true` wins over any
+// other retry signal (retry.ts shouldRetry).
+describe('exec_reply_cut: the command ran, so it is never sent again', () => {
+  const cut = {
+    error: 'the command ran in the sandbox, but its reply was cut off on the way back',
+    code: 'exec_reply_cut', retryable: false, command_ran: true,
+  };
+
+  test('POST /exec 500 exec_reply_cut: one request, thrown with code and command_ran', async () => {
+    const { dn, calls } = client(() => json(500, cut));
+    let err: unknown;
+    try { await new Sandbox(dn, 'sbx_1').sh('echo run >> /tmp/runs'); } catch (e) { err = e; }
+    expect(calls.length).toBe(1);
+    expect(err).toBeInstanceOf(ServerError);
+    expect((err as PlatinumError).code).toBe('exec_reply_cut');
+    expect(((err as PlatinumError).body as any).command_ran).toBe(true);
+  });
+
+  test('command_ran: true is not retried even where the status or a header alone would be', async () => {
+    for (const [label, res] of [
+      ['503 without retryable', () => json(503, { code: 'exec_reply_cut', command_ran: true })],
+      ['Should-Retry: true', () => json(500, cut, { 'should-retry': 'true' })],
+      ['retryable: true', () => json(500, { ...cut, retryable: true })],
+      ['GET (idempotent) 502', () => json(502, cut)],
+    ] as Array<[string, () => Response]>) {
+      const { dn, calls } = client(res);
+      await expect(new Sandbox(dn, 'sbx_1').exec(['sh', '-c', 'echo run >> /tmp/runs'])).rejects.toBeInstanceOf(PlatinumError);
+      expect([label, calls.length]).toEqual([label, 1]);
+    }
+  });
+
+  test('exec_transport (command_ran: null, may have run) is sent once, even where the status or a header alone would retry', async () => {
+    const lost = { error: 'exec lost its connection to the sandbox after the command was sent', code: 'exec_transport', retryable: false, command_ran: null };
+    for (const [label, res] of [
+      ['500 as the API sends it', () => json(500, lost)],
+      ['503 without retryable', () => json(503, { code: 'exec_transport', command_ran: null })],
+      ['Should-Retry: true', () => json(500, lost, { 'should-retry': 'true' })],
+    ] as Array<[string, () => Response]>) {
+      const { dn, calls } = client(res);
+      let err: unknown;
+      try { await new Sandbox(dn, 'sbx_1').exec(['sh', '-c', 'echo run >> /tmp/runs']); } catch (e) { err = e; }
+      expect([label, calls.length]).toEqual([label, 1]);
+      expect([label, (err as PlatinumError).code]).toEqual([label, 'exec_transport']);
+    }
+  });
+
+  test('a 500 on POST /exec is never retried, with or without command_ran', async () => {
+    const { dn, calls } = client(() => json(500, { error: 'internal error', code: 'internal' }));
+    await expect(new Sandbox(dn, 'sbx_1').exec('true')).rejects.toBeInstanceOf(ServerError);
+    expect(calls.length).toBe(1);
+  });
+
+  test('command_ran: false (refused before running) keeps the retry it had', async () => {
+    let n = 0;
+    const { dn, calls } = client(() => (++n === 1
+      ? json(503, { code: 'exec_output_budget_exhausted', retryable: true, command_ran: false }, { 'retry-after': '0' })
+      : json(200, { result: { ok: true, stdout: 'once\n', exit_code: 0 } })));
+    expect((await new Sandbox(dn, 'sbx_1').exec('true')).stdout).toBe('once\n');
+    expect(calls.length).toBe(2);
+  });
+
+  test('a streamed exec_reply_cut (body under the 200) is thrown with its body, one request', async () => {
+    const { dn, calls } = client(() => json(200, cut, { 'x-pt-exec-streamed': '1' }));
+    let err: unknown;
+    try { await new Sandbox(dn, 'sbx_1').exec(['sh', '-c', 'sleep 100'], { timeoutMs: 150_000 }); } catch (e) { err = e; }
+    expect(calls.length).toBe(1);
+    expect(((err as PlatinumError).body as any).code).toBe('exec_reply_cut');
   });
 });

@@ -1,0 +1,141 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "cas-liveset-heap-order",
+ "pr": 2565,
+ "commit": "e430888b018f44aff2f147844e99561953e6bf84",
+ "claim": "The CAS live-set read (66,849 rows) ran ~29 s through an index walk and 503'd 15 of 34 host sweep calls in 24 h; read in heap order it takes 1.7 s on prod.",
+ "metrics": [
+  {
+   "name": "prod: POST /internal/gc/chunk-manifests answered 503 (at ~35 s)",
+   "unit": "calls",
+   "before": 15,
+   "after": null,
+   "n": 34,
+   "where": "prod",
+   "window": "2026-11-02T13:30Z/2026-11-03T13:30Z",
+   "source": "journalctl -u 'platinum-control-plane@*' (read-only) | grep '[req] POST /internal/gc/chunk-manifests': 200 x19 (avg 6,368 ms, max 31,619), 503 x15 (avg 35,004 ms)"
+  },
+  {
+   "name": "prod: live-set read in pg_stat_activity",
+   "unit": "ms",
+   "before": 29760,
+   "after": null,
+   "n": 10,
+   "where": "prod",
+   "window": "2026-11-03T12:22Z/2026-11-03T13:05Z",
+   "source": "read-only sampler (regress/q-locks.sql, \\watch 1): 10 backends on SELECT s.id, s.host_id, s.state, s.snap_version::text ..., 25,765-29,760 ms, in pairs 5 s apart (hedge re-sends)"
+  },
+  {
+   "name": "prod: the read with enable_indexscan off (this change) vs forced sequential",
+   "unit": "ms",
+   "before": 3437,
+   "after": 1674,
+   "n": 66849,
+   "where": "prod",
+   "source": "read-only EXPLAIN (ANALYZE, BUFFERS) in BEGIN READ ONLY on pt-cp (regress/q-liveset2.sql, q-liveset3.sql): Seq Scan 31,703 reads 3,437 ms; with SET LOCAL enable_indexscan = off: Bitmap Heap Scan 28,771 reads 1,674 ms; the default plan is Index Scan using sandboxes_created_idx (cost 41,461 < seq 49,886 at random_page_cost 1.1)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "src/casGCLiveSetScan.test.ts: the live-set sandbox read runs with index scans off, in its own transaction",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/casGCLiveSetScan.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the old readLiveSet the snaps read is a bare sql`` query and the pattern does not match: 0 pass, 1 fail"
+  },
+  {
+   "id": "casGC.pinlocal.int + casGC.region.int + casGC.revalidate.int",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/casGC.pinlocal.int.test.ts src/casGC.region.int.test.ts src/casGC.revalidate.int.test.ts (Postgres 16)",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "pass either way (26 + 5 + 3): the rows the live set returns are unchanged, only the plan"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "preprod-gate",
+   "commit": "e430888b018f44aff2f147844e99561953e6bf84",
+   "run_id": "e430888b018f-20261103T134603Z",
+   "verdict": "PASS",
+   "reference": "d0244d910c54-20261103T121447Z",
+   "giga": "5a7f32487f34",
+   "tests": {
+    "pass": 213,
+    "fail": 0,
+    "not_run": 0,
+    "skipped": 1,
+    "total": 214,
+    "tiers": {
+     "light": {
+      "checks": 142,
+      "pass": 142,
+      "fail": 0,
+      "skip": 0
+     },
+     "heavy": {
+      "checks": 68,
+      "pass": 67,
+      "fail": 0,
+      "skip": 1
+     },
+     "destructive": {
+      "checks": 4,
+      "pass": 4,
+      "fail": 0,
+      "skip": 0
+     }
+    }
+   },
+   "latency_p50_ms": {
+    "client.create": {
+     "candidate": 1182,
+     "reference": 1181,
+     "state": "steady"
+    },
+    "client.start": {
+     "candidate": 115,
+     "reference": 114,
+     "state": "steady"
+    },
+    "client.stop": {
+     "candidate": 357,
+     "reference": 401,
+     "state": "steady"
+    },
+    "host.create": {
+     "candidate": 1171,
+     "reference": 1171,
+     "state": "steady"
+    },
+    "host.start": {
+     "candidate": 96,
+     "reference": 99,
+     "state": "steady"
+    },
+    "boot.waitGuestReady": {
+     "candidate": 1111,
+     "reference": 1107,
+     "state": "steady"
+    }
+   },
+   "detail": "213/214 dynamic tests pass, 0 fail, 0 not run; 6/6 latency steps steady or better against d0244d910c54-20261103T121447Z",
+   "source": "research_notes/autoeng-loop/preprod/preprod-gate.sh e430888b01 (bench CP: /var/lib/giga/preprod/e430888b018f-20261103T134603Z/metrics.json)"
+  },
+  {
+   "kind": "ci",
+   "commit": "e430888b018f44aff2f147844e99561953e6bf84",
+   "result": "pass",
+   "detail": "CAS GC integration suites 34/34 and the guard on this head; tsc clean",
+   "source": "cd apps/api && bun test src/casGC.*.int.test.ts src/casGCLiveSetScan.test.ts && bunx tsc --noEmit -p ."
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "prod effect",
+   "why": "needs merge and promotion; then chunk-manifests calls answer 200 with no 503 and the sampler shows no live-set read over 5 s"
+  }
+ ],
+ "rollback": "Revert the commit on main; the read goes back to the planner's own choice."
+}

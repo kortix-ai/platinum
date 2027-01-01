@@ -4,6 +4,7 @@
 import type { NeutralCreateSpec, NeutralSandbox } from '../core/types';
 import type { AuthCtx } from '../core/types';
 import { mintEnvdAccessToken } from './accessToken';
+import { callerMetadata } from '../core/userMetadata';
 
 // e2b default template aliases → Platinum template names. `base` and the
 // code-interpreter default map onto our equivalents. Unknown aliases pass
@@ -55,7 +56,8 @@ export function toE2bSandbox(sbx: NeutralSandbox): Record<string, unknown> {
     templateID: sbx.template ?? 'unknown',
     alias: sbx.name ?? undefined,
     clientID: '',
-    metadata: sbx.metadata,
+    // Dict[str, str] of what the caller set (both e2b SDKs type it so).
+    metadata: callerMetadata(sbx.metadata),
     state: e2bState,
     cpuCount: sbx.cpu ?? 0,
     memoryMB: sbx.ramMb ?? 0,
@@ -63,7 +65,14 @@ export function toE2bSandbox(sbx: NeutralSandbox): Record<string, unknown> {
     envdVersion: '0.6.4',
     startedAt,
     endAt,
+    ...restoreFields(sbx),
   };
+}
+
+// What a resume restored (present only on a resume/connect answer). e2b's SDKs
+// keep unknown response keys, so a client can see that its processes are gone.
+function restoreFields(sbx: NeutralSandbox): Record<string, unknown> {
+  return sbx.lastRestore ? { restore: sbx.lastRestore.restore, ramRestored: sbx.lastRestore.ramRestored } : {};
 }
 
 // e2b create response. `envdVersion` must clear the SDK's minimum-version gate;
@@ -79,5 +88,6 @@ export function toE2bCreateResponse(sbx: NeutralSandbox, domain: string, auth: A
     envdAccessToken: mintEnvdAccessToken(auth, sbx.id),
     trafficAccessToken: '',
     domain,
+    ...restoreFields(sbx),
   };
 }

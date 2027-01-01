@@ -20,7 +20,7 @@ let pickerFanout = true;
 mock.module('./config', () => ({
   ...realConfig,
   cfgJson: (key: string) => (key === realConfig.K.REGIONS ? regionMap : (realConfig.cfgJson as any)(key)),
-  orgGrantedRegions: (_orgId: string) => (pickerFanout ? ['us-east'] : []),
+  orgMayUseRegion: (_orgId: string, region: string) => region === 'eu-west' || (pickerFanout && region === 'us-east'),
 }));
 const { siblingRegions, wantsAllRegions, fanOut, mergeRows, fanoutPossible, mergeSiblingRegions, __resetSiblingRegionsCacheForTests, SIBLING_REGIONS_FAIL_TTL_MS } = await import('./regionFanout');
 const { PROXY_HEADER } = await import('./crossRegionProxy');
@@ -196,6 +196,24 @@ describe('the region picker shows the whole fleet', () => {
     const out = await mergeSiblingRegions(ctx('https://api.example.dev/v1/regions'), [{ region: 'eu-west' }]);
     expect(calls).toBe(0);
     expect(out.map((r: any) => r.region)).toEqual(['eu-west']);
+  });
+
+  test('a grant asks only entitled peers and never shares a partial cache with a different grant set', async () => {
+    regionMap['ap-south'] = { label: 'AP', datacenters: ['ap-south'], api_origin: 'https://ap.example.dev' };
+    const calls: string[] = [];
+    globalThis.fetch = (async (url: string) => {
+      calls.push(url);
+      return Response.json([{ region: url.includes('ap.example') ? 'ap-south' : 'us-east' }]);
+    }) as any;
+    const regular = ctx('https://api.example.dev/v1/regions');
+    const own = await mergeSiblingRegions(regular, [{ region: 'eu-west' }]);
+    expect(calls).toHaveLength(1);
+    expect(calls[0]).not.toContain('ap.example');
+    expect(own.map((r: any) => r.region)).toEqual(['eu-west', 'us-east']);
+    const admin = { ...regular, get: () => ({ role: 'admin' }) };
+    const all = await mergeSiblingRegions(admin, [{ region: 'eu-west' }]);
+    expect(calls).toHaveLength(3);
+    expect(all.map((r: any) => r.region)).toEqual(['eu-west', 'us-east', 'ap-south']);
   });
 
   test('the fan-out target answers for itself and never fans out again', async () => {

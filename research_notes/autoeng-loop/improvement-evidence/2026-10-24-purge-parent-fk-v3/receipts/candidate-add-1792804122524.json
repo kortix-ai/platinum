@@ -1,0 +1,140 @@
+[
+  {
+    "relname": "sandboxes_cells_idx",
+    "indisvalid": true,
+    "indisready": true,
+    "bytes": "8192"
+  },
+  {
+    "relname": "sandboxes_created_idx",
+    "indisvalid": true,
+    "indisready": true,
+    "bytes": "1310720"
+  },
+  {
+    "relname": "sandboxes_direct_tcp_idx",
+    "indisvalid": true,
+    "indisready": true,
+    "bytes": "8192"
+  },
+  {
+    "relname": "sandboxes_host_claimed_ip_idx",
+    "indisvalid": true,
+    "indisready": true,
+    "bytes": "8192"
+  },
+  {
+    "relname": "sandboxes_host_vsock_cid_uniq",
+    "indisvalid": true,
+    "indisready": true,
+    "bytes": "8192"
+  },
+  {
+    "relname": "sandboxes_internal_ip_idx",
+    "indisvalid": true,
+    "indisready": true,
+    "bytes": "8192"
+  },
+  {
+    "relname": "sandboxes_live_disk_host_idx",
+    "indisvalid": true,
+    "indisready": true,
+    "bytes": "16384"
+  },
+  {
+    "relname": "sandboxes_live_disk_org_idx",
+    "indisvalid": true,
+    "indisready": true,
+    "bytes": "16384"
+  },
+  {
+    "relname": "sandboxes_lower_id_idx",
+    "indisvalid": true,
+    "indisready": true,
+    "bytes": "6316032"
+  },
+  {
+    "relname": "sandboxes_org_created_idx",
+    "indisvalid": true,
+    "indisready": true,
+    "bytes": "11788288"
+  },
+  {
+    "relname": "sandboxes_org_live_count_idx",
+    "indisvalid": true,
+    "indisready": true,
+    "bytes": "1433600"
+  },
+  {
+    "relname": "sandboxes_org_name_uniq",
+    "indisvalid": true,
+    "indisready": true,
+    "bytes": "8192"
+  },
+  {
+    "relname": "sandboxes_parent_fk_idx",
+    "indisvalid": true,
+    "indisready": true,
+    "bytes": "16384"
+  },
+  {
+    "relname": "sandboxes_parent_idx",
+    "indisvalid": true,
+    "indisready": true,
+    "bytes": "16384"
+  },
+  {
+    "relname": "sandboxes_pkey",
+    "indisvalid": true,
+    "indisready": true,
+    "bytes": "11059200"
+  },
+  {
+    "relname": "sandboxes_region_idx",
+    "indisvalid": true,
+    "indisready": true,
+    "bytes": "8192"
+  },
+  {
+    "relname": "sandboxes_worker_associations_idx",
+    "indisvalid": true,
+    "indisready": true,
+    "bytes": "8192"
+  },
+  {
+    "relname": "sbx_backup_due_idx",
+    "indisvalid": true,
+    "indisready": true,
+    "bytes": "1310720"
+  },
+  {
+    "relname": "sbx_cell_peers_idx",
+    "indisvalid": true,
+    "indisready": true,
+    "bytes": "8192"
+  },
+  {
+    "relname": "sbx_forked_from_idx",
+    "indisvalid": true,
+    "indisready": true,
+    "bytes": "1302528"
+  },
+  {
+    "relname": "sbx_host_state_idx",
+    "indisvalid": true,
+    "indisready": true,
+    "bytes": "1318912"
+  },
+  {
+    "relname": "sbx_org_state_idx",
+    "indisvalid": true,
+    "indisready": true,
+    "bytes": "1327104"
+  },
+  {
+    "relname": "sbx_template_id_idx",
+    "indisvalid": true,
+    "indisready": true,
+    "bytes": "1310720"
+  }
+]

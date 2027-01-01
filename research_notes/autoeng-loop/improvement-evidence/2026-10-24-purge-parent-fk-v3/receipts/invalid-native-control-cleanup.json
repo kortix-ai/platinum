@@ -1,0 +1,9 @@
+{
+  "database": "pfkv3_precision_control",
+  "auditRowsRetainedUntilDestruction": 24,
+  "drop": {
+    "stdout": "DROP DATABASE\n",
+    "stderr": ""
+  },
+  "independentAbsence": ""
+}

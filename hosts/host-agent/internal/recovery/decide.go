@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Action is what recovery should do with a sandbox whose probe failed.
@@ -29,13 +30,12 @@ const (
 	// reads its ABSENCE as "already stopped" and its PRESENCE as "wedged
 	// VMM, force-kill it".
 	RemoveSock Action = iota
-	// ForceKill: a hypervisor is alive but the jail carries a deliberate-stop
-	// marker, so this is a botched pause, not a healthy VM. Its ghost process
-	// holds the rootfs flock and would break the next resume with
-	// AlreadyLocked, so it has to go.
+	// ForceKill is never returned by FailureAction. A failed probe carries no
+	// evidence about what the hypervisor is doing, so the only kill decision
+	// recovery makes is IsGhost, on a probe that answered.
 	ForceKill
-	// Hold: a hypervisor is alive and there is no stop marker. The VM is
-	// running. Keep everything and re-probe in the background.
+	// Hold: a hypervisor is alive. Keep everything and re-probe in the
+	// background until it answers.
 	Hold
 )
 
@@ -52,20 +52,61 @@ func (a Action) String() string {
 }
 
 // FailureAction is the whole decision table for a failed recovery probe.
-// Note what it does not take as an argument: the error. That is the point.
-func FailureAction(pidAlive, stopMetaPresent bool) Action {
+// Note what it does not take as an argument: the error, and the jail's
+// stop-meta.json. A resume rewrites stop-meta but never removes it, so most
+// RUNNING VMs carry one (node-1, 2026-09-23: 49 of 68 live jails). Reading it
+// as "leftover of a stop" killed 37 healthy VMs whose probes had merely timed
+// out under disk IO.
+func FailureAction(pidAlive bool) Action {
 	if !pidAlive {
 		return RemoveSock
-	}
-	if stopMetaPresent {
-		return ForceKill
 	}
 	return Hold
 }
 
-// PendingExpired reports whether a held VM has been re-probed enough times
+// IsGhost reports whether a hypervisor that DID answer its probe is the
+// leftover of a stop whose kill never landed, rather than a VM to adopt.
+//
+// Both conditions are required:
+//   - state != "Running": a pause-and-save pauses the VM before snapshotting,
+//     so its leftover is Paused. A VM that reports Running is serving its
+//     guest and is never killed here.
+//   - stop-meta.json is newer than api.sock: CH creates api.sock at launch,
+//     and a resume writes its stop-meta BEFORE spawning CH, so only a stop of
+//     THIS hypervisor instance can leave a newer one.
+//
+// A zero stopMetaMtime (no stop-meta) is never a ghost.
+func IsGhost(state string, stopMetaMtime, apiSockMtime time.Time) bool {
+	if stopMetaMtime.IsZero() || apiSockMtime.IsZero() {
+		return false
+	}
+	return state != "Running" && stopMetaMtime.After(apiSockMtime)
+}
+
+// PendingMaxHeld is how long a held VM may keep refusing its probe before it
+// is treated as a genuinely wedged VMM and force-killed.
+const PendingMaxHeld = 30 * time.Minute
+
+// PendingExpired reports whether a held VM has been unanswering long enough
 // that we should stop believing it will ever answer.
-func PendingExpired(attempts, maxAttempts int) bool { return attempts >= maxAttempts }
+func PendingExpired(heldFor time.Duration) bool { return heldFor >= PendingMaxHeld }
+
+// RetryPlan returns the wait before re-probe pass n (1-based) and that pass's
+// probe budget. The first pass comes fast (most held VMs were only slow);
+// later passes back off and give each VMM more time, because a host still
+// saturated with IO answers slowly, not never.
+func RetryPlan(n int) (wait, budget time.Duration) {
+	switch {
+	case n <= 1:
+		return 2 * time.Second, 8 * time.Second
+	case n == 2:
+		return 10 * time.Second, 8 * time.Second
+	case n == 3:
+		return 30 * time.Second, 15 * time.Second
+	default:
+		return 60 * time.Second, 30 * time.Second
+	}
+}
 
 // ParseCHArgvTapIP recovers the TAP name and the guest IP from a
 // cloud-hypervisor process's raw /proc/<pid>/cmdline (NUL-separated argv).

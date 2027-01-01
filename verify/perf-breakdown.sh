@@ -13,6 +13,14 @@ set -uo pipefail
 API=${API:-http://127.0.0.1:3000}
 H="Authorization: Bearer ${ADMIN_TOKEN:-dev_admin_token_change_me}"
 J="Content-Type: application/json"
+
+# "pt-base"/"kortix-computer" are DEV fixtures; production has neither, so every
+# create here used to 404 with "template not found" and the suite blamed the
+# product. Resolve against whatever environment we were pointed at.
+. "$(dirname "$0")/lib/template.sh"
+resolve_template "${API:-${PT_API_URL:-http://127.0.0.1:3000}}" "Authorization: Bearer ${ADMIN_TOKEN:-${PT_ADMIN_TOK:-dev_admin_token_change_me}}" >/dev/null || exit 1
+TPL=$PT_RESOLVED_TEMPLATE
+
 PSQL_RUN() { PGPASSWORD=devpass_change_me psql -h 127.0.0.1 -U platinum_admin -d platinum -tAc "$1"; }
 
 # Stats helpers
@@ -61,7 +69,7 @@ first_exec_ms() {
   echo 0
 }
 
-CREATE_BODY='{"template":"pt-base","ram_mb":256,"cpu":1,"disk_gb":2}'
+CREATE_BODY='{"template":"'"$TPL"'","ram_mb":256,"cpu":1,"disk_gb":2}'
 
 # Ensure the warm pool is full before we start (or we'll mis-attribute claims
 # to cold boots).

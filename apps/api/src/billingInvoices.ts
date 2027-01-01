@@ -18,12 +18,13 @@ import { sql } from 'drizzle-orm';
 import { billingAudit } from './billingOrders';
 
 export type InvoiceStatus = 'draft' | 'open' | 'paid' | 'void' | 'uncollectible';
-export type InvoiceSource = 'purchase' | 'topup' | 'other';
+type InvoiceSource = 'purchase' | 'topup' | 'usage' | 'other';
 
 const STATUSES = new Set<InvoiceStatus>(['draft', 'open', 'paid', 'void', 'uncollectible']);
-const SOURCES = new Set<InvoiceSource>(['purchase', 'topup', 'other']);
+// 'usage': a monthly usage statement (usageInvoices.ts), total $0.
+const SOURCES = new Set<InvoiceSource>(['purchase', 'topup', 'usage', 'other']);
 
-export interface InvoiceRow {
+interface InvoiceRow {
   id: string;
   org_id: string;
   number: string | null;
@@ -171,13 +172,52 @@ export async function upsertInvoice(
 
   const { orgId, via } = await resolveOrg(inv, hint);
   if (!orgId) {
+    // NOT OURS vs OURS-AND-BROKEN. These need different answers and used to get
+    // the same one.
+    //
+    // This Stripe account is shared with another product, so its webhook
+    // delivers that product's invoices here too. Platinum cannot attribute them
+    // and should not: they are not its invoices. Reporting each one as an error
+    // says the billing pipeline is failing when it is working exactly as
+    // designed. Measured on prod, ALL TIME: every unattributed invoice belonged
+    // to one of two customers, both carrying another product's account id in
+    // their Stripe metadata and neither ever known to Platinum. Not one
+    // Platinum invoice has ever failed to attribute — and the error rows still
+    // cost real retention in the audit log.
+    //
+    // THE DISCRIMINATOR IS POSITIVE LINKAGE, not absence of a customer row. An
+    // invoice is Platinum's if something ties it here: a caller hint, an order,
+    // a topup attempt, or an org named in its own metadata. Any of those
+    // present and still unresolved is a genuine failure and keeps its error —
+    // that is the case where money moved for US and we lost the thread.
+    //
+    // A foreign invoice is RECLASSIFIED, not silenced: same row, same metadata,
+    // distinct action at status 'ok'. It stays countable, it stops paging, and
+    // a Platinum invoice that somehow lost its customer mapping still shows up
+    // here rather than vanishing.
+    const linked = !!(hint?.orgId
+      || hint?.orderId || (typeof inv?.metadata?.order_id === 'string' && inv.metadata.order_id)
+      || hint?.topupAttemptId || (typeof inv?.metadata?.topup_attempt_id === 'string' && inv.metadata.topup_attempt_id)
+      || (typeof inv?.metadata?.org_id === 'string' && inv.metadata.org_id));
+    const metadata = { customer: idOf(inv?.customer), number: inv?.number ?? null, status: inv?.status ?? null };
+    if (!linked) {
+      await billingAudit({
+        orgId: null,
+        action: 'billing.invoice_foreign',
+        resourceType: 'invoice',
+        resourceId: id,
+        metadata,
+        status: 'ok',
+      });
+      return null;
+    }
     console.warn(`[invoices] cannot attribute invoice ${id} to an org — not recorded`);
     await billingAudit({
       orgId: null,
       action: 'billing.invoice_unattributed',
       resourceType: 'invoice',
       resourceId: id,
-      metadata: { customer: idOf(inv?.customer), number: inv?.number ?? null, status: inv?.status ?? null },
+      metadata,
       status: 'error',
     });
     return null;
@@ -214,13 +254,24 @@ export async function upsertInvoice(
       -- the one a human can audit; a later event whose metadata says otherwise is
       -- a red flag, not an instruction.
       number            = COALESCE(EXCLUDED.number, billing_invoices.number),
+      -- Stripe's lifecycle only moves forward. paid and void are final; an
+      -- uncollectible invoice can still be paid later. A stale or reordered event
+      -- used to turn a PAID invoice into uncollectible (reproduced).
       status            = CASE
-                            WHEN billing_invoices.status IN ('paid', 'void', 'uncollectible')
-                             AND EXCLUDED.status IN ('draft', 'open')
-                            THEN billing_invoices.status
+                            WHEN billing_invoices.status IN ('paid', 'void') THEN billing_invoices.status
+                            WHEN billing_invoices.status = 'uncollectible' AND EXCLUDED.status <> 'paid'
+                              THEN billing_invoices.status
+                            -- A finalized invoice never goes back to draft: a late
+                            -- invoice.created landing after invoice.finalized
+                            -- used to turn an open invoice into a draft.
+                            WHEN billing_invoices.status = 'open' AND EXCLUDED.status = 'draft'
+                              THEN billing_invoices.status
                             ELSE EXCLUDED.status
                           END,
-      amount_due_cents  = EXCLUDED.amount_due_cents,
+      -- A settled invoice's amount is what was paid; a stale event must not
+      -- rewrite it.
+      amount_due_cents  = CASE WHEN billing_invoices.status IN ('paid', 'void')
+                            THEN billing_invoices.amount_due_cents ELSE EXCLUDED.amount_due_cents END,
       -- Monotonic: a redelivered pre-payment event reports 0 paid, and that must
       -- not erase the settled figure a later event already recorded.
       amount_paid_cents = GREATEST(billing_invoices.amount_paid_cents, EXCLUDED.amount_paid_cents),

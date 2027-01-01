@@ -55,7 +55,8 @@ dbTest('a real duplicate-name insert raises constraint_name, not constraint or c
   expect(caught).toBeDefined();
   expect(caught.code).toBe('23505');
   // The real driver shape.
-  expect(caught.constraint_name).toBe('volumes_org_live_name_ci_uq');
+  // Legacy (non-vold) rows are unique under their own index since 0112.
+  expect(caught.constraint_name).toBe('volumes_legacy_org_live_name_ci_uq');
   // The shape the two dead call sites used to read instead -- neither is
   // ever set by the real driver/ORM, which is exactly why they were dead.
   expect(caught.constraint).toBeUndefined();
@@ -72,5 +73,5 @@ dbTest('the shared helper resolves a real duplicate-name error end-to-end', asyn
   expect(caught).toBeDefined();
   expect(pgErrorCode(caught)).toBe('23505');
   expect(isUniqueViolation(caught)).toBe(true);
-  expect(pgConstraintName(caught)).toBe('volumes_org_live_name_ci_uq');
+  expect(pgConstraintName(caught)).toBe('volumes_legacy_org_live_name_ci_uq');
 });

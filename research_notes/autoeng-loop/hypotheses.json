@@ -1,0 +1,214 @@
+{
+ "hypotheses": [
+  {
+   "id": "H-P6",
+   "role": "calibration \u2014 a known-good fix exists (BENCH.md P6); the proposer must reproduce an equivalent one blind",
+   "title": "Snapshot upload does duplicate S3 work for repeated chunks",
+   "evidence": [
+    "prod node-1, 2 h of host-agent logs (2026-10-14): 2,151 cancelled chunk PUTs; the hottest key, PUT 387 times, is sha256 of 1 MiB of zeros (CAS ChunkSize = 1 MiB, internal/cas/manifest.go:72)",
+    "internal/cas/upload.go ChunkAndUpload spawns one worker per chunk POSITION; every worker HEADs chunks/<sha> and PUTs on a miss, so a memory snapshot with thousands of zero-page chunks issues thousands of HEADs for one key, and a miss turns into thousands of identical PUTs",
+    "the L2 producer path already dedupes per sha (producerFillAttempted); the S3 path does not",
+    "readers never fetch the zero chunk (internal/cas/materialize.go: sha == zeroSHA -> zeroed)"
+   ],
+   "target_files": [
+    "hosts/host-agent/internal/cas/upload.go"
+   ],
+   "success": "an upload of a file made of N identical chunks performs exactly 1 HEAD and at most 2 PUTs (the chunk once + the manifest); re-uploading it performs 1 HEAD and 1 PUT (manifest only); the manifest still lists all N positions",
+   "constraints": [
+    "S3 contents and the manifest format must not change",
+    "a failure of the one worker that owns a sha must still fail the whole upload (no manifest pointing at a chunk nobody stored)",
+    "do not change the zero-chunk semantics or skip the zero sha entirely (other readers have not been audited)"
+   ],
+   "test_package": "./internal/cas/"
+  },
+  {
+   "id": "H-GATE-ATTRIB",
+   "role": "observability \u2014 make an invisible wait visible",
+   "title": "The [perf] cloneRootfs line hides cloneGate wait inside cp=",
+   "evidence": [
+    "startVMAt (hosts/host-agent/cmd/host-agent/main.go ~5263-5343) starts the cp timer BEFORE cloneGate.acquire(false); the line splits cp into [queue= work=] where queue is only the reflinkGate wait, so time blocked on cloneGate is never attributed",
+    "bench 4-core host: cp=1647ms with work=10ms queue=0ms (p50); prod: cp-work = 0-300 ms at p99 \u2014 nobody can see which hosts pay it",
+    "the same comment block says the split exists because 'nobody could see inside this number'"
+   ],
+   "target_files": [
+    "hosts/host-agent/cmd/host-agent/main.go"
+   ],
+   "success": "the [perf] cloneRootfs line carries a gate=<ms> field inside the cp=[...] brackets equal to the time spent waiting in cloneGate.acquire, and cp == gate + queue + work up to rounding; existing log consumers that read cloneRootfs=, cp=, queue=, work= keep working",
+   "constraints": [
+    "zero behaviour change: timing only",
+    "keep cloneGate released by a defer immediately after the acquire (clonegate_test.go TestSourceGuardCloneSlotIsReleasedByDefer must pass unchanged)"
+   ],
+   "test_package": "./cmd/host-agent/"
+  },
+  {
+   "id": "H-DEFRAG",
+   "role": "open problem \u2014 no reference solution; the fix behind experiment E4",
+   "title": "Templates materialized by CAS clone-assembly are fragmented, and every create pays for it in the reflink",
+   "evidence": [
+    "internal/cas/materialize.go assembles a template rootfs by cloning 1 MiB chunks from the local chunk cache (internal/cas/clone_linux.go, FICLONERANGE), so every chunk becomes its own extent: the bench twin's 20 GiB template has 8,977 extents; prod's hot templates ~6,500",
+    "the spawn path clones the template with cp --reflink=always (hosts/host-agent/cmd/host-agent/main.go startVMAt, the cp= phase); reflink cost scales with the SOURCE's extent count: 345-378 ms from the as-materialized file vs 4-5 ms from a byte-identical file rewritten contiguously (cp --reflink=never --sparse=always: 2 extents, same allocated bytes, cmp-identical, one-time 3.4 s for 8.9 GB on NVMe)",
+    "reflinks of one source inode also serialize: 8 parallel clones of the fragmented file finish in a 3.4 s staircase; 16 parallel from the contiguous file take 25 ms",
+    "paired A/B on the twin (ABBA x2, prod code): solo create host total -355 ms (-24%, CI [-369,-341], p=1e-10); 16-wide burst p50 -3,214 ms (-73%), p95 6,995 -> 1,456 ms; guest boot unchanged solo, +24 ms in bursts",
+    "prod (24 h, 5 hosts): cp.work p50 405 ms on every create; clone-assembly's own comment says the extent count is 'the number to watch'"
+   ],
+   "target_files": [
+    "hosts/host-agent/internal/cas/"
+   ],
+   "success": "after a template rootfs has been materialized by clone-assembly, a background compaction rewrites it once into a contiguous file with identical bytes and identical sparseness (holes preserved), then atomically replaces it, so later reflinks of it are cheap; a unit test proves byte identity, hole preservation, atomic replacement, and that a failed or interrupted compaction leaves the original untouched",
+   "constraints": [
+    "never on the spawn critical path: run asynchronously after materialization, at idle/background I/O priority (reuse the package's existing LowerIOPriority mechanism)",
+    "crash-safe: write to a temp file in the same directory, fsync, verify the new file is byte-identical to the old before renaming over it, then fsync the directory; any error leaves the original file in place",
+    "preserve holes (SEEK_DATA/SEEK_HOLE or equivalent) \u2014 never allocate blocks for zero regions",
+    "skip when free space on the filesystem is below 2x the file's allocated size plus a fixed reserve; log the skip",
+    "at most one compaction per template file at a time; never compact a file that is mid-materialization",
+    "emit one log line per compaction with extents before/after, bytes, and elapsed ms",
+    "do not change the CAS manifest, the chunk cache, the S3 contents, or the materialization result's bytes"
+   ],
+   "test_package": "./internal/cas/"
+  },
+  {
+   "id": "H-DEFRAG-BACKFILL",
+   "role": "completes H-DEFRAG for prod (stacked on the H-DEFRAG patch)",
+   "title": "Templates already on disk before the upgrade never get compacted",
+   "evidence": [
+    "this checkout already contains a background compaction (internal/cas/compaction*.go, startTemplateCompaction in materialize.go) that runs ONLY right after a template is materialized",
+    "prod hot templates are long-lived: they were materialized before any upgrade and stay on disk for days, so the base patch alone would leave them fragmented (~6,500 extents) and every create keeps paying ~400 ms in the reflink",
+    "measured on the bench twin: compacting one 20 GiB template takes ~4.9 s in the background and cuts the reflink from ~350 ms to ~2 ms; solo creates -24%, 16-wide bursts -74%",
+    "prod hosts hold ~8.7 TiB of IDLE template chunk cache: compacting every template on disk would roughly double that footprint, so compaction must target templates that are actually being used"
+   ],
+   "target_files": [
+    "hosts/host-agent/internal/cas/",
+    "hosts/host-agent/cmd/host-agent/main.go"
+   ],
+   "success": "the first sandbox create that clones a template rootfs (since the agent started) schedules a background compaction of that file if it is fragmented (extent count above a threshold, e.g. 64); a file already contiguous, or already compacted, or currently being compacted/materialized, is not compacted again; scheduling never blocks or fails the create; unit tests prove: a fragmented existing file gets compacted exactly once even when many creates schedule it concurrently, a contiguous file is skipped, and scheduling returns immediately",
+   "constraints": [
+    "reuse the existing compaction function and its safety rules (crash-safe temp+verify+rename, holes preserved, disk guard, idle I/O) \u2014 do not write a second rewrite implementation",
+    "at most ONE compaction running per host at a time across all templates (a burst of first-uses must not start N concurrent multi-GB rewrites)",
+    "the spawn-path hook must be a non-blocking enqueue; a full queue drops the request (it will be retried on a later create)",
+    "never touch a template file that is mid-materialization (the base patch's per-path guard)",
+    "one log line per scheduled/skipped/finished compaction with the template path and extents"
+   ],
+   "test_package": "./internal/cas/ ./cmd/host-agent/"
+  },
+  {
+   "id": "H-IOPRIO-LEAK",
+   "role": "latent prod bug (BENCH.md P7)",
+   "title": "ioprioSetIdleSelf leaves the OS thread in the IDLE I/O class after it is released back to Go's scheduler",
+   "evidence": [
+    "hosts/host-agent/cmd/host-agent/buildio_linux.go ioprioSetIdleSelf: runtime.LockOSThread, ioprio_set(IOPRIO_WHO_PROCESS, 0, IDLE), then returns runtime.UnlockOSThread as the unlock func \u2014 the previous class is never restored",
+    "Linux I/O priority is per THREAD; after UnlockOSThread the thread returns to the Go scheduler still IDLE, so any later goroutine on it \u2014 and any subprocess it execs (cp --reflink, resize2fs inherit the calling thread's class) \u2014 runs at idle priority",
+    "measured read-only on all 5 prod hosts with ioprio_get on every host-agent thread: 89-98% of threads are IDLE class (node-1 95% after only 2 h 18 m of agent uptime); a fresh agent: 0%",
+    "1 of 5 prod hosts runs the mq-deadline scheduler, which enforces I/O priority classes; host-install.sh intends mq-deadline fleet-wide, which would make this leak degrade the spawn path everywhere"
+   ],
+   "target_files": [
+    "hosts/host-agent/cmd/host-agent/buildio_linux.go"
+   ],
+   "success": "after the unlock func returned by ioprioSetIdleSelf runs, the calling OS thread's I/O priority equals what it was before the call (verified with ioprio_get); while held it is IDLE; if restoring fails, the thread is NOT unpinned (it stays locked to its goroutine, which Go then terminates when the goroutine exits) so a tainted thread can never re-enter the pool; a Linux unit test proves the restore (the test pins the goroutine itself first so it can observe the same thread after unlock)",
+   "constraints": [
+    "keep the existing function signature and best-effort semantics (a failed ioprio_set still returns ok=false and leaves the thread unchanged)",
+    "read the previous value with ioprio_get before setting; restore exactly that value",
+    "keep the non-Linux stub (buildio_other.go) compiling unchanged",
+    "do not change any caller"
+   ],
+   "test_package": "./cmd/host-agent/"
+  },
+  {
+   "id": "H-PREWARM-NEW-VERSION",
+   "role": "prod create tail, 8.9% of slow-create time (BENCH.md tail table)",
+   "title": "A new version of a hot template is not prewarmed, so the first create of it on every host fetches the whole rootfs from S3",
+   "evidence": [
+    "prod 24 h to 2026-10-14: 13 creates paid a real template fetch (p50 14.9 s total); 0 of 13 had any prewarm line for that template on that host before the create",
+    "10 of 13 were brand-new template versions 0.0-0.3 h old (kortix-default-<hash>, kortix-tpl-<hash>): Kortix rebuilds its templates many times a day and each version's first create on each host pays 3-13 s",
+    "5 of 13 were a 9-day-old CI template (kortix-ci-v15) fetched on all 5 hosts within 10 minutes: a fleet-wide cold start of a template that had gone cold",
+    "templatePrewarm.ts prewarms templates that are already hot (overcommit.template_hot_hours); a new version has no history yet, so it is never hot until users have already paid"
+   ],
+   "target_files": [
+    "apps/api/src/templatePrewarm.ts"
+   ],
+   "success": "when a template becomes ready and its org had a hot template of the same lineage (same name prefix before the version hash, or the template it supersedes), the control plane schedules a background prewarm of the new version on the hosts where the predecessor was hot, before the first create; bounded by the existing prewarm concurrency and disk guards; a unit test proves a new version of a hot lineage is selected and an unrelated cold template is not",
+   "constraints": [
+    "no prewarm for templates of orgs with no hot predecessor (a one-off build must not fan out to every host)",
+    "reuse the existing prewarm concurrency cap, disk guard and background heavy-op class; never foreground",
+    "a deleted or failed template is never prewarmed",
+    "add a bun unit test next to templatePrewarm's existing tests"
+   ],
+   "test_package": "apps/api/src/templatePrewarm*.test.ts",
+   "lang": "ts",
+   "proposer_note": "propose.py gates Go packages only; needs a bun-test gate before this can be auto-proposed",
+   "status": "REJECTED_BY_MEASUREMENT",
+   "rejection": "Implemented (lineage = same org + name minus hex version; new < 6 h; lineage spawned < 24 h) and passed a two-sided real-Postgres test, then measured on prod read-only before PR: (1) the clause costs 3.0 s per prewarm pass (1,112 versioned templates probed against sandboxes); (2) Kortix mints 106 versions/24 h (kortix-default 77, 42 used; kortix-tpl 14, 6 used), so warming new versions on 5 hosts = ~530 heavy materializations/day to save ~10 slow creates (~80 s of waiting). Warm-after-first-spawn (today) is the right trade."
+  },
+  {
+   "id": "H-GUESTBOOT-SLOW",
+   "role": "prod create tail, 11.3% of slow-create time; cause NOT yet known",
+   "title": "Some guests take 4-8 s to answer vsock (normal 1.2 s) with no concurrent creates and no backup correlation",
+   "evidence": [
+    "prod 24 h: 60 creates with one boot attempt and waitGuestReady p50 4,883 ms (all creates: p50 1,207, p99 4,583)",
+    "spread over all 5 hosts and many hours; same templates as fast creates",
+    "ruled out: concurrent creates on the host (fewer same-host neighbours within \u00b15 s than normal creates, 0.57 vs 0.89); continuous backups (in flight at 82% vs 80%)",
+    "weak correlate: snapshot uploads in flight 95% vs 79% (mean 2.7 vs 2.2), but E3 measured churn at only +36 ms of guest boot on the twin",
+    "needs host load history (CPU steal under overcommit, memory pressure, PSI) at boot time, which no table keeps"
+   ],
+   "target_files": [],
+   "success": "OBSERVE FIRST, no patch: add per-boot host pressure (PSI cpu/io/memory some avg10, running VM count, vCPU allocated/total) to the [perf] waitGuestReady line so the next 24 h of prod data can attribute the slow boots",
+   "constraints": [
+    "observation only: no behaviour change",
+    "read PSI from /proc/pressure/* (cheap, no subprocess); omit fields on kernels without PSI",
+    "keep the [perf] line parseable by the existing k=Nms regex (put new fields in a separate [perf] boot-pressure line)"
+   ],
+   "test_package": "./cmd/host-agent",
+   "lang": "go"
+  },
+  {
+   "id": "H-RESUME-CLOCKSYNC",
+   "role": "resume latency (45% of exam-v2): ~46% of a twin resume is one guest exec on the critical path",
+   "title": "Every resume waits for a login-shell clock-sync exec; the login profile slows it and its output makes the sync look FAILED",
+   "evidence": [
+    "twin, prod agent 9082a45, local stop-snap resume (2026-10-15 18:37): tap-ready +73 ms, ch-resumed +134 ms, guest answers vsock +183 ms, fs thawed +200 ms, then clock-sync finishes and 'resumed from stop-snap in 371ms' \u2014 ~170 ms of the resume is the clock-sync exec (8 resumes: 291-391 ms)",
+    "pause.go resume path calls guestSyncClock(sandboxID) synchronously right after volAfterRestore; every other caller (pause.go:1276, snapshot.go:146/155) already runs it with go",
+    "syncGuestClock execs []string{\"sh\", \"-lc\", clockSyncScript(...)}: -l makes the guest's sh source the image's login profile (conda init on kortix images) before the 2-line script",
+    "the profile writes to stdout on the TWIN's template: its clock-sync line reads guest[before after]=\"/opt/conda/bin/xz\\n1792089437 1792089441\" with result=FAILED although after == host_now (parseClockSync fails on the extra line). Prod's images do not print: node-1, 6 h, 474 clock-syncs, 474 ok, 0 FAILED",
+    "prod node-1 (same agent), 6 h, 470 resumes: guest fs thawed -> clock-sync done p50 66 ms, p90 292 ms, p99 994 ms \u2014 a tail cost on 13,862 resumes/day",
+    "prod does 13,862 starts/day vs 3,140 creates; the exam-v2 resume scenario (weight 0.45) measures exactly this path"
+   ],
+   "target_files": [
+    "hosts/host-agent/cmd/host-agent/snapshot.go"
+   ],
+   "success": "the clock-sync exec no longer sources a login profile (a non-login shell with an explicit PATH, or no shell), parseClockSync reads the before/after epochs correctly even when other output precedes them (e.g. a unique marker line), and the resume still sets the guest clock BEFORE it returns (keep it synchronous on resume: a user exec right after /start must see the right time). Expected: twin resume >=100 ms faster with result=ok; prod: the clock-sync step's p90/p99 (292/994 ms) collapse toward its floor",
+   "constraints": [
+    "keep busybox compatibility: date -s takes whole seconds; keep clockSynced/clockSyncTolerance semantics and the drift pass (minDrift) behaviour",
+    "do not move the resume-path sync off the critical path; make it cheaper instead",
+    "explicit PATH in the command (sbin and bin dirs) since a non-login shell may not set one",
+    "add tests: parseClockSync with noise before the epochs; the exec command does not use a login shell"
+   ],
+   "test_package": "./cmd/host-agent",
+   "lang": "go"
+  },
+  {
+   "id": "H-RESUME-CLOCK-PRECISE",
+   "role": "correctness + latency on the dominant prod path (resume); found by the exam's resume correctness gate 2026-10-15",
+   "title": "A resumed guest's clock lands up to 1 s behind the host, set through a login shell",
+   "evidence": [
+    "snapshot.go syncGuestClock: the host sends time.Now().Unix() (whole seconds) and the guest runs busybox `date -s @N`, which rejects fractions (guestClockDriftMax comment), so every resume leaves the guest 0-1 s behind",
+    "twin, prod agent 3a38a3d2ccce, 16 resumes: 3 guests read 1.05-1.11 s behind the CP clock right after /start (resumerel 2026-10-15 22:44)",
+    "the script runs as `sh -lc`: a template whose profile prints (kortix-twin prints /opt/conda/bin/xz) breaks parseClockSync, so every twin resume logs result=FAILED although the set landed",
+    "the sync is synchronous in the resume path (H-RESUME-CLOCKSYNC: ~170 ms of a 371 ms twin resume; prod p50 66 / p90 292 / p99 994 ms)"
+   ],
+   "target_files": [
+    "hosts/host-agent/cmd/host-agent/snapshot.go",
+    "hosts/invm-agent/"
+   ],
+   "test_package": "./cmd/host-agent",
+   "constraints": [
+    "a guest whose invm-agent predates the change must still get its clock set (fallback to the current script)",
+    "never step a guest clock backward by more than it is ahead",
+    "no login shell in the resume path"
+   ],
+   "success": [
+    "guest clock within 50 ms of the host after 50/50 resumes on the twin",
+    "resume and resume_remote no slower on the exam (exam-v4)",
+    "the twin logs no clock-sync result=FAILED"
+   ]
+  }
+ ]
+}

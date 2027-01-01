@@ -31,19 +31,21 @@ const SRC = readFileSync(join(import.meta.dir, 'scheduler.ts'), 'utf8');
 test('scheduler candidate gate keeps every load-bearing exclusion', () => {
   const need: [RegExp, string][] = [
     [/state = 'ready'/, 'only place on ready hosts'],
-    [/\(ram_total_mb \* \$\{ramAllocRatio\(\)\}(::float8)? - ram_allocated_mb\)\s*>=/, 'RAM reserve via ram_alloc_ratio (new placement only)'],
+    [/\(ram_total_mb \* \$\{ramAllocRatioSql\(\)\} - ram_allocated_mb\)\s*>=/, 'RAM reserve via ram_alloc_ratio, per host pool (new placement only)'],
     [/\(disk_total_gb - disk_allocated_gb\)\s*>=/, 'strict free-disk gate'],
     [/extract\(epoch from now\(\) - last_heartbeat\) < 30/, 'fresh-heartbeat (30s) gate'],
-    [/COALESCE\(\(metadata->>'cpu_used_pct'\)::float, 100\)\s*</, 'fail-CLOSED cpu_used_pct saturation gate'],
+    [/COALESCE\(\((?:metadata|\$\{md\})->>'cpu_used_pct'\)::float, 100\)\s*</, 'fail-CLOSED cpu_used_pct saturation gate'],
     // The MEASURED RAM backstop — the twin ram_alloc_ratio never had, and the
     // reason the ratio could not be raised. Fail-OPEN (0) on purpose, unlike
     // cpu%: the CP ships before the agents report the field, so a fail-closed
     // default would refuse the entire fleet on deploy. Its behavioral proof runs
     // the REAL rendered fragment in statusPlaceable.int.test.ts rather than the
     // hand replica below, which deliberately has no second copy to drift.
-    [/COALESCE\(\(metadata->>'mem_used_pct'\)::float, 0\)\s*</, 'fail-OPEN mem_used_pct saturation gate'],
+    [/COALESCE\(\((?:metadata|\$\{md\})->>'mem_used_pct'\)::float, 0\)\s*</, 'fail-OPEN mem_used_pct saturation gate'],
     [/COALESCE\(proxy_reachable, true\)/, 'reachability gate'],
-    [/cpu_total \* \$\{cpuAllocRatio\(\)\} - cpu_allocated/, 'CPU overcommit via cpu_alloc_ratio'],
+    // ::float8: an untyped bind of a fractional ratio (1.3) is inferred as the
+    // integer column's type and 500s every create (cpuAllocRatio.float8.test.ts).
+    [/cpu_total \* \$\{cpuAllocRatio\(\)\}::float8 - cpu_allocated/, 'CPU overcommit via cpu_alloc_ratio'],
     // Match the CALL, not its argument text. Pinning `diskOverProvisionGate()`
     // with empty parens broke the moment the incoming sandbox started being
     // sized instead of charged a flat constant — the guard was still wired in.
@@ -165,20 +167,8 @@ dbTest('template-locality outranks an equally-idle host (deterministic boost bea
   });
 });
 
-// ── OVER-PROVISION GUARD (thin-provision ENOSPC fix) ─────────────────────────
-// Behavioral proof of the diskOverProvisionGate projection against real Postgres.
-//
-// This used to re-type the formula as a local `sql` literal. That copy is exactly
-// how the guard's own tests drifted: when the gate moved from count(*) × a flat
-// 40 GiB to SUM(GREATEST(template size, disk_gb)), the copy kept asserting the
-// deleted arithmetic and kept passing, while the unit fence went red.
-//
-// So we now execute THE REAL FRAGMENT: render diskOverProvisionGate() and re-point
-// its table names at throwaway tables. There is no second copy of the formula to
-// drift, and every assertion below is a property the gate must hold no matter how
-// it is written.
-const WORST = 40 * 1024 * 1024 * 1024;   // WORST_CASE_ROOTFS_BYTES (mirror scheduler.ts)
-const FRAC = 0.85;                        // DISK_OVERCOMMIT_SAFE_FRAC (mirror scheduler.ts)
+// WORST_CASE_ROOTFS_BYTES (mirror scheduler.ts)
+// DISK_OVERCOMMIT_SAFE_FRAC (mirror scheduler.ts)
 const GIB = 1024 * 1024 * 1024;
 
 // (1) SOURCE: the constants in scheduler.ts must match what this replica asserts,
@@ -212,7 +202,7 @@ dbTest('over-provision guard sums per-sandbox ceilings, charges the worst case f
      SELECT '${host}-' || g, '${host}', '${tpl}', ${diskGb}, '${state}', NULL
        FROM generate_series(1, ${n}) g`;
   try {
-    await pg.unsafe(`CREATE TABLE "${H}" (id text primary key, metadata jsonb)`);
+    await pg.unsafe(`CREATE TABLE "${H}" (id text primary key, metadata jsonb, vol_l1_max_bytes bigint, vol_overlay_bytes bigint)`);
     await pg.unsafe(`CREATE TABLE "${T}" (id text primary key, total_size_bytes bigint)`);
     await pg.unsafe(`CREATE TABLE "${S}" (id text, host_id text, template_id text,
                      disk_gb int, state text, deleted_at timestamptz)`);
@@ -223,7 +213,15 @@ dbTest('over-provision guard sums per-sandbox ceilings, charges the worst case f
     await pg.unsafe(`INSERT INTO "${H}" (id, metadata) VALUES
       ('empty', '${withDisk}'), ('thin_fleet', '${withDisk}'), ('fat_fleet', '${withDisk}'),
       ('legacy', '${withDisk}'), ('big_disk', '${withDisk}'), ('stopped_only', '${withDisk}'),
-      ('no_metric', '{}')`);
+      ('no_metric', '{}'), ('vol_cache', '${withDisk}'), ('vol_overlay', '${withDisk}')`);
+    // The volume daemon's disk is committed too. vol_cache: the thin fleet's
+    // 2000 GiB plus an L1 cache entitled to 3800 GiB = 5800 > 5740 -> REFUSE.
+    // vol_overlay: the same fleet plus 3000 GiB of overlays S3 has not taken
+    // yet and a 500 GiB cache = 5500 <= 5740 -> PASS.
+    await pg.unsafe(`UPDATE "${H}" SET vol_l1_max_bytes = ${3800 * GIB} WHERE id = 'vol_cache'`);
+    await pg.unsafe(`UPDATE "${H}" SET vol_l1_max_bytes = ${500 * GIB}, vol_overlay_bytes = ${3000 * GIB} WHERE id = 'vol_overlay'`);
+    await pg.unsafe(boxes('vol_cache', 200, 'thin', 10));
+    await pg.unsafe(boxes('vol_overlay', 200, 'thin', 10));
 
     // thin_fleet: 200 × GREATEST(8, 10) GiB = 2000 GiB  <= 5740 -> PASS.
     //   The OLD count(*) form charged 201 × 40 = 8040 GiB and REFUSED this host.
@@ -250,7 +248,7 @@ dbTest('over-provision guard sums per-sandbox ceilings, charges the worst case f
     // 'empty' also proves SUM-over-zero-rows projects 0, not NULL: a NULL would
     // COALESCE the whole predicate to true and fail open on EVERY host.
     expect(got.map((x: any) => x.id).sort())
-      .toEqual(['empty', 'no_metric', 'stopped_only', 'thin_fleet']);
+      .toEqual(['empty', 'no_metric', 'stopped_only', 'thin_fleet', 'vol_overlay']);
   } finally {
     for (const t of [S, T, H]) await pg.unsafe(`DROP TABLE IF EXISTS "${t}"`).catch(() => {});
     await pg.end();

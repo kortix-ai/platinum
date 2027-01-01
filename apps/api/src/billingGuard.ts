@@ -18,10 +18,6 @@
 import { cfgBool, cfgNumber, cfgJson, K } from './config';
 import { describeBreach, probeLedgerGuards, type GuardReport } from './billingLedgerGuards';
 
-// Kept for import compatibility with older callers/tests. No longer thrown.
-export class BillingEnforcementNotWiredError extends Error {
-  constructor(msg: string) { super(msg); this.name = 'BillingEnforcementNotWiredError'; }
-}
 
 // Flag lookup stays DI'd (see original) so tests can drive the guard without
 // mocking the config module.

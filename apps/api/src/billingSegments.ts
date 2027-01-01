@@ -23,7 +23,6 @@
  * Everything below is in service of that one sentence.
  */
 
-import { MAX_SAMPLE_SECS } from './billingMeter';
 import { periodStartMs } from './billingAccumulator';
 
 /**
@@ -35,7 +34,7 @@ import { periodStartMs } from './billingAccumulator';
  */
 export type ResourceKind = 'compute' | 'storage';
 
-export const RESOURCE_KINDS: readonly ResourceKind[] = Object.freeze(['compute', 'storage']);
+const RESOURCE_KINDS: readonly ResourceKind[] = Object.freeze(['compute', 'storage']);
 
 /**
  * Why a segment closed. Recorded because "the shape changed" and "the customer
@@ -44,16 +43,17 @@ export const RESOURCE_KINDS: readonly ResourceKind[] = Object.freeze(['compute',
  * reader must refuse to apportion.
  */
 export type CloseReason =
-  | 'resize'    // cpu / ram / disk changed
+  | 'resize'    // cpu / ram / disk / gpus or their model changed
   | 'price'     // a unit price changed
   | 'period'    // the UTC month rolled; keeps period_start exact
   | 'gap'       // this settlement's base is not where the last one ended
-  | 'cap'       // the interval hit MAX_SAMPLE_SECS: it spans more than it billed
-  | 'cap_next'  // uniform, but the NEXT interval was capped and had to be isolated
+  | 'cap'       // the settlement was truncated: it spans more than it billed
+  | 'cap_next'  // uniform, but the NEXT settlement was truncated and had to be isolated
   | 'stop'      // compute stopped accruing (the sandbox left a compute state)
   | 'flag'      // storage stopped accruing (bill_storage off, or disk gone)
   | 'delete'    // terminal flush
   | 'reanchor'  // metering was disabled and resumed; anchors moved
+  | 'park'      // the sandbox parked in a state the sampler does not bill (failed-start, archiving)
   | 'cutover';  // this settlement is on the far side of the compact-read boundary
 
 /** An open segment as read back with the watermark. Only these fields decide. */
@@ -68,6 +68,11 @@ export type OpenSegment = {
   storagePriceMicros: number | null;
   periodStartMs: number;
   settledThroughMs: number;
+  /** Whole GPUs the segment counts: 0 for a sandbox without, and for one opened before they were recorded. */
+  gpus?: number;
+  gpuModel?: string | null;
+  /** Per GPU-HOUR; null while they are not priced. */
+  gpuPriceMicros?: number | null;
 };
 
 /**
@@ -94,9 +99,36 @@ export type ResourceSettlement = {
   cpuPriceMicros: number | null;
   ramPriceMicros: number | null;
   storagePriceMicros: number | null;
+  /** Whole GPUs held while it ran, with their model and their price if they have one. Compute only. */
+  gpus?: number;
+  gpuModel?: string | null;
+  gpuPriceMicros?: number;
+  /**
+   * The cap clipped this settlement: it billed fewer whole seconds than the
+   * span it was asked to cover, or its base was moved forward by the arrears
+   * write-off. Set by the writer that metered it (settlementTruncated), never
+   * guessed from `secs`. A truncated settlement is isolated in its own 'cap'
+   * segment; a long but complete one extends the open segment.
+   */
+  truncated: boolean;
 };
 
-export type AccumulateOp = {
+/**
+ * Whether a settlement must be isolated rather than folded into a segment.
+ *
+ * The writer's flag, plus the uniformity bound for one settlement checked
+ * directly: a settlement whose span exceeds its billed seconds by a whole
+ * second or more cannot be apportioned, whatever the flag says. Neither is
+ * `secs >= MAX_SAMPLE_SECS`. That was the rule while one settlement could bill
+ * at most 900 s, and since catch-up bills the whole debt it isolated every
+ * complete, uniform catch-up settlement of a sampler cycle that ran past 900 s:
+ * prod 2026-10-28 wrote ~2.5 M one-settlement 'cap' segments a day that way.
+ */
+function isolates(s: ResourceSettlement): boolean {
+  return s.truncated || s.toMs - s.fromMs - s.secs * 1000 >= 1000;
+}
+
+type AccumulateOp = {
   id: string;
   cpuSecs: number;
   ramGibSecs: number;
@@ -106,7 +138,7 @@ export type AccumulateOp = {
   settledThroughMs: number;
 };
 
-export type CloseOp = { id: string; endedAtMs: number; reason: CloseReason };
+type CloseOp = { id: string; endedAtMs: number; reason: CloseReason };
 
 export type OpenOp = {
   sandboxId: string;
@@ -131,11 +163,14 @@ export type OpenOp = {
   micros: number;
   billedSecs: number;
   segmentVersion: number;
+  gpus?: number;
+  gpuModel?: string | null;
+  gpuPriceMicros?: number;
 };
 
 export type SegmentPlan = { accumulate: AccumulateOp[]; close: CloseOp[]; open: OpenOp[] };
 
-export const EMPTY_PLAN: SegmentPlan = Object.freeze({ accumulate: [], close: [], open: [] });
+const EMPTY_PLAN: SegmentPlan = Object.freeze({ accumulate: [], close: [], open: [] });
 
 /**
  * The coverage boundary as the WRITER must read it: from the database, strictly.
@@ -187,8 +222,10 @@ export function segmentVersionFor(newOpenVer: number, kind: ResourceKind): numbe
 /** Did anything price-affecting change between an open segment and a settlement? */
 function shapeOrPriceReason(open: OpenSegment, s: ResourceSettlement): CloseReason | null {
   if (s.kind === 'compute') {
-    if (open.cpu !== s.cpu || open.ramMb !== s.ramMb) return 'resize';
-    if (open.cpuPriceMicros !== s.cpuPriceMicros || open.ramPriceMicros !== s.ramPriceMicros) return 'price';
+    if (open.cpu !== s.cpu || open.ramMb !== s.ramMb || (open.gpus ?? 0) !== (s.gpus ?? 0)
+        || (open.gpuModel ?? null) !== (s.gpuModel ?? null)) return 'resize';
+    if (open.cpuPriceMicros !== s.cpuPriceMicros || open.ramPriceMicros !== s.ramPriceMicros
+        || (open.gpuPriceMicros ?? null) !== (s.gpuPriceMicros ?? null)) return 'price';
     return null;
   }
   if (open.diskGb !== s.diskGb) return 'resize';
@@ -206,9 +243,10 @@ function shapeOrPriceReason(open: OpenSegment, s: ResourceSettlement): CloseReas
  *          billed, or refused to bill, in between: a restart bumped started_at
  *          past the anchor, a flush advanced the watermark, metering was off.
  *          Extending across it would claim uniform accrual over a hole.
- *   'cap'  the interval hit MAX_SAMPLE_SECS. It SPANS more wall-clock than it
- *          BILLED, and no state change marks it — this is the discontinuity with
- *          no other signal, and the reason billed_secs exists.
+ *   'cap'  the settlement was TRUNCATED (see isolates). It SPANS more wall-clock
+ *          than it BILLED, and no state change marks it — this is the
+ *          discontinuity with no other signal, and the reason billed_secs exists.
+ *          A settlement that is merely long is not one of these.
  *   'period' / 'resize' / 'price' are ordinary boundaries: the span stays
  *          uniform, it simply must not be shared across a month or a price.
  */
@@ -240,9 +278,15 @@ export function closeReasonFor(
   // followed by one twenty-minute control-plane outage was attributed WHOLESALE
   // to the single bucket containing its end, dropping six hours of usage into
   // one bar of a chart. Totals stayed correct, which is why it survived review.
-  if (s.secs >= MAX_SAMPLE_SECS) return 'cap_next';
+  if (isolates(s)) return 'cap_next';
   if (open.periodStartMs !== periodStartMs(s.toMs)) return 'period';
   return shapeOrPriceReason(open, s);
+}
+
+/** The GPU part of a settlement and of the segment it opens: nothing without GPUs, no price while they have none. */
+function gpuFields(s: { gpus?: number | null; gpuModel?: string | null; gpuPriceMicros?: number }) {
+  if (!s.gpus) return {};
+  return { gpus: s.gpus, ...(s.gpuModel ? { gpuModel: s.gpuModel } : {}), ...(s.gpuPriceMicros ? { gpuPriceMicros: s.gpuPriceMicros } : {}) };
 }
 
 /**
@@ -303,11 +347,11 @@ export function planSegments(args: {
       plan.close.push({ id: cur.id, endedAtMs: cur.settledThroughMs, reason });
     }
 
-    // A capped settlement is ISOLATED: opened and closed by itself, so its
+    // A truncated settlement is ISOLATED: opened and closed by itself, so its
     // non-uniformity is confined to one row that readers detect via the bound
     // (span - billed_secs > settle_count) and attribute wholesale instead of
     // apportioning. Every other segment stays uniform.
-    const capped = s.secs >= MAX_SAMPLE_SECS;
+    const capped = isolates(s);
     // A settlement that itself STRADDLES the boundary is isolated too, for the
     // same reason a capped one is: so that every other segment sits wholly on
     // one side and the invariant is stateable rather than approximate.
@@ -342,6 +386,7 @@ export function planSegments(args: {
       micros: s.micros,
       billedSecs: s.secs,
       segmentVersion: segmentVersionFor(args.newOpenVer, kind),
+      ...gpuFields(s),
     });
   }
 
@@ -356,7 +401,7 @@ export function planSegments(args: {
  * segment untouched rather than closed.
  */
 export function settlementsFromRows(args: {
-  rows: readonly { sizeClass: string; quantity: number; micros: number }[];
+  rows: readonly { sizeClass: string; quantity: number; micros: number; unitPriceMicros?: number }[];
   computeFromMs: number;
   computeSecs: number;
   storageFromMs: number;
@@ -373,7 +418,15 @@ export function settlementsFromRows(args: {
   toMs: number;
   computeToMs?: number;
   storageToMs?: number;
-  shape: { cpu: number | null; ramMb: number | null; diskGb: number | null };
+  /**
+   * Whether each resource's settlement was truncated (settlementTruncated).
+   * Required, not defaulted: both writers meter differently (the sampler
+   * carries a clipped remainder, a flush writes compute's off), and only the
+   * writer knows which seconds it was asked to cover.
+   */
+  computeTruncated: boolean;
+  storageTruncated: boolean;
+  shape: { cpu: number | null; ramMb: number | null; diskGb: number | null; gpus?: number | null; gpuModel?: string | null };
   prices: { cpu: number; ram: number; storage: number };
 }): ResourceSettlement[] {
   const out: ResourceSettlement[] = [];
@@ -381,7 +434,7 @@ export function settlementsFromRows(args: {
   const computeTo = args.computeToMs ?? args.toMs;
   const storageTo = args.storageToMs ?? args.toMs;
 
-  const compute = pick(['cpu', 'ram_gib']);
+  const compute = pick(['cpu', 'ram_gib', 'gpu']);
   if (compute.length > 0 && args.computeSecs > 0) {
     out.push({
       kind: 'compute',
@@ -394,6 +447,12 @@ export function settlementsFromRows(args: {
       micros: compute.reduce((a, r) => a + Number(r.micros), 0),
       cpu: args.shape.cpu, ramMb: args.shape.ramMb, diskGb: null,
       cpuPriceMicros: args.prices.cpu, ramPriceMicros: args.prices.ram, storagePriceMicros: null,
+      truncated: args.computeTruncated,
+      ...gpuFields({
+        gpus: args.shape.gpus, gpuModel: args.shape.gpuModel,
+        // From its row: there is one only while the model has a price (billingMeter.ts meterGpu).
+        gpuPriceMicros: pick(['gpu'])[0]?.unitPriceMicros,
+      }),
     });
   }
 
@@ -409,6 +468,7 @@ export function settlementsFromRows(args: {
       micros: storage.reduce((a, r) => a + Number(r.micros), 0),
       cpu: null, ramMb: null, diskGb: args.shape.diskGb,
       cpuPriceMicros: null, ramPriceMicros: null, storagePriceMicros: args.prices.storage,
+      truncated: args.storageTruncated,
     });
   }
 

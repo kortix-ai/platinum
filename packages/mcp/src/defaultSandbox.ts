@@ -17,6 +17,9 @@ import { NotFoundError, type Platinum, type SandboxState } from '@platinum-dev/s
 
 export const DEFAULT_TAG = 'mcp_default';
 
+/** A template with the NVIDIA driver, by its name: GPU_TEMPLATE_NAME in apps/api/src/gpuTemplate.ts. */
+export const GPU_TEMPLATE_NAME = /^(cuda|cuda-pytorch|(own-)?cuda-pytorch-[0-9][0-9.]*-[0-9a-f]{8})$/i;
+
 // Bounded lifecycle for a box this server manages on the agent's behalf, sent
 // as explicit day counts on every create.
 //
@@ -52,8 +55,17 @@ export const DEFAULT_TAG = 'mcp_default';
 export const EPHEMERAL_ARCHIVE_DAYS = 7;
 export const EPHEMERAL_DELETE_DAYS = 30;
 
-/** States a default box can be reused from (running now, or resumable). */
-const REUSABLE = new Set(['running', 'starting', 'resuming', 'restoring', 'unarchiving', 'stopped', 'archived']);
+/** Can a default box be reused from this state? Every state but the dead
+ *  ones: running now, resumable, or in flight toward one of those. A box
+ *  mid-transition (provisioning, stopping, archiving, migrating...) is still
+ *  THE default box; skipping it would create a second, billed one beside it.
+ *
+ *  A denylist on purpose: a state this build does not know (one the API adds
+ *  later) is read as "in use, wait for it" — the tool call's recovery waits it
+ *  out — never as "gone", which would spawn a second billed box beside it.
+ *  Only failed-* (failed-provision, failed-start), lost and deleted are out. */
+const reusable = (state: string) =>
+  !(state.startsWith('failed') || state === 'lost' || state === 'deleted');
 
 /** Will this discovered box ever go away on its own?
  *
@@ -61,7 +73,7 @@ const REUSABLE = new Set(['running', 'starting', 'resuming', 'restoring', 'unarc
  *  native API: `PATCH /v1/sandboxes/:id` accepts `name` and nothing else, and
  *  no other native route writes it — so a box created without a delete window
  *  can never be given one. Every default box a pre-fix build of this server
- *  created is in exactly that state, and `archived` is a REUSABLE state, so
+ *  created is in exactly that state, and `archived` is a reusable state, so
  *  without this gate the tagged scan re-adopts that same leaked box forever and
  *  the description promising it self-deletes stays a lie for the one population
  *  the promise was written for.
@@ -123,7 +135,7 @@ export class DefaultSandboxManager {
   private async getIfUsable(id: string): Promise<SandboxState | undefined> {
     try {
       const s = await this.client.sandboxes.get(id);
-      if (!s.deletedAt && REUSABLE.has(s.state) && isDefault(s) && selfDeleting(s)) return s;
+      if (!s.deletedAt && reusable(s.state) && isDefault(s) && selfDeleting(s)) return s;
       return undefined;
     } catch (e) {
       // 404 = reaped; any other error = fall back to a scan rather than trust the hint.
@@ -147,7 +159,7 @@ export class DefaultSandboxManager {
     for (let p = 0; p < MAX_PAGES; p++) {
       const page = await this.client.sandboxes.list({ limit: PAGE, offset });
       for (const r of page.rows) {
-        if (!isDefault(r) || !REUSABLE.has(r.state) || !selfDeleting(r)) continue;
+        if (!isDefault(r) || !reusable(r.state) || !selfDeleting(r)) continue;
         const better = !best
           || dormant(r.state) < dormant(best.state)
           || (dormant(r.state) === dormant(best.state)
@@ -191,16 +203,16 @@ export class DefaultSandboxManager {
   /** Resolve which template the auto-created default box uses. An explicit
    *  opts.template is trusted as-is (512 MB floor, unchanged behavior). With no
    *  pin, resolve a USABLE template once via templates.list(): prefer a ready
-   *  `pt-base`, else the first ready template — hardcoding `pt-base` 404s on
-   *  orgs that don't have it. No ready template at all → a prescriptive error. */
+   *  `pt-base`, else the first ready template but a GPU one (this box has no
+   *  GPU) — hardcoding `pt-base` 404s on orgs that don't have it. No ready template at all → a prescriptive error. */
   private async resolveTemplate(): Promise<{ name: string; ramMb: number }> {
     if (this.opts.template) return { name: this.opts.template, ramMb: 512 };
     if (this.tpl) return this.tpl;
     const rows = await this.client.templates.list();
-    const ready = rows.filter((t) => t.state === 'ready');
+    const ready = rows.filter((t) => t.state === 'ready' && !GPU_TEMPLATE_NAME.test(t.name));
     const pick = ready.find((t) => t.name === 'pt-base') ?? ready[0];
     if (!pick) {
-      throw new Error('No ready template in this org to auto-create a default sandbox — '
+      throw new Error('No ready template without a GPU driver in this org to auto-create a default sandbox — '
         + 'create one with sandbox_create and pass its sandbox_id, or add a template.');
     }
     // Honor the template's own default RAM (falls back to 512), floored so a

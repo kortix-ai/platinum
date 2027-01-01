@@ -49,6 +49,14 @@ fi
 # its own user, key and hostname — which is how a region whose hosts are not on
 # the tailnet is reached at all.
 API=${PT_API:-${API:-http://localhost:3007}}
+
+# "pt-base"/"kortix-computer" are DEV fixtures; production has neither, so every
+# create here used to 404 with "template not found" and the suite blamed the
+# product. Resolve against whatever environment we were pointed at.
+. "$(dirname "$0")/lib/template.sh"
+resolve_template "${API:-${PT_API_URL:-http://127.0.0.1:3000}}" "Authorization: Bearer ${ADMIN_TOKEN:-${PT_ADMIN_TOK:-dev_admin_token_change_me}}" >/dev/null || exit 1
+TPL=$PT_RESOLVED_TEMPLATE
+
 HOST_IP=${PT_HOST_IP:-51.159.203.248}
 HOST_SSH_TARGET=${PT_HOST_SSH:-}
 if [ -n "$HOST_SSH_TARGET" ]; then

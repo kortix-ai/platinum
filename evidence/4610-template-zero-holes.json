@@ -1,0 +1,186 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "template-zero-holes",
+  "pr": 4610,
+  "commit": "220449e9e777463383e17be0b3da2ee19ca2a3bf",
+  "claim": "flags.template_zero_holes punches a template memory image's zero page runs to holes: on Dev, restore CPU per VM 398 -> 228 ms and c50 restoreClone p50 549 -> 324 ms on the quiet host.",
+  "metrics": [
+    {
+      "name": "Data pages in Prod us-node1's node22-us template memory image (zero ones in the source)",
+      "unit": "pages",
+      "before": 110080,
+      "n": 1,
+      "where": "prod",
+      "source": "us-node1, 2026-12-15 ~13:00Z, read-only: a SEEK_DATA/SEEK_HOLE walk reading every data page of /var/platinum/data/snapshot-templates/stateful-tpl_01M9S0J9M0K8GBF3C8NXVQ0NEA/memory-ranges under nice/ionice (scratchpad storm/zeroruns.py): 110,080 data pages in 4 extents, 51,555 all-zero (47%), 44,575 in runs of 16+ pages (2,692 runs; 376 extents after a punch)"
+    },
+    {
+      "name": "Prod us-node1 CH thread CPU per restored VM in a c100 burst: uffd-prefault, of ~770 ms in all CH threads",
+      "unit": "ms",
+      "before": 336,
+      "n": 51,
+      "where": "prod",
+      "source": "bench-lab c100 tti-split11, 2026-12-14 19:04Z: a read-only sampler of /proc/PID/task/*/schedstat of each cloud-hypervisor every 100 ms on us-node1 (scratchpad tail/b11/s_n1.txt), per new VM over its life in the window (storm/prof.py): uffd-prefault 336, vcpu 176, vmm 144, uffd-handler 46, disk 42 ms"
+    },
+    {
+      "name": "Prod us-node1 restoreClone TOTAL in a c100 burst, p50",
+      "unit": "ms",
+      "before": 1057,
+      "n": 75,
+      "where": "prod",
+      "source": "us-node1 host-agent journal, restoreClone TOTAL lines 2026-12-15 12:42:30-12:45:00Z, read-only (p90 1,291, max 1,549; resume= p50 262, reseed= 135); restore-cpu-headroom windows (restore to prefault done) p50 940 / p90 1,424 ms"
+    },
+    {
+      "name": "Data pages of the Dev node22 template memory image (1 GiB guest) before and after the punch (runs of 16+ pages)",
+      "unit": "pages",
+      "before": 82997,
+      "after": 37756,
+      "n": 3,
+      "where": "dev",
+      "source": "Dev 51.159.110.159 (82,997 -> 37,756; 324 -> 147 MiB allocated), 62.210.94.136 (77,744 -> 34,806; 303 -> 135 MiB), 51.159.221.6 (79,453 -> 34,664; 310 -> 135 MiB), template tpl_01M9WVTC0B2KTZQ7CZZ3B13GEQ (node:22, 1 vCPU, 1 GiB); the punch done on a reflink copy by storm/zpswap.py with this change's rule; cmp of the copy against the original on XFS: identical"
+    },
+    {
+      "name": "Dev 62.210.94.136 (quiet host) restoreClone TOTAL in c50 bursts, p50",
+      "unit": "ms",
+      "before": 549,
+      "after": 324,
+      "n_before": 49,
+      "n_after": 26,
+      "where": "dev",
+      "source": "scratchpad storm/runs, read by storm/pool.py and storm/runsum.py (this run set's own sandbox ids only), 2026-12-15 12:50-14:05Z: off = base2..base5, c50_off4, r2_off2, r2_off4; on = c50_on1, c50_on3, r2_on1, r2_on3 (p95 705 -> 372); CH sha d50411522d11 on that host in every run; the punched image swapped in and out by reflink between bursts, each burst under ~/dev/sbx-bench/runs/dev-burst.lock"
+    },
+    {
+      "name": "Dev 62.210.94.136 CH thread CPU per own restored VM, c50 bursts",
+      "unit": "ms",
+      "before": 398,
+      "after": 228,
+      "n_before": 47,
+      "n_after": 26,
+      "where": "dev",
+      "source": "scratchpad storm/runs, read by storm/pool.py and storm/runsum.py (this run set's own sandbox ids only): per-thread schedstat sampled every 100 ms (storm/sampler2.py); uffd-prefault 127 -> 22, uffd-handler 52 -> 6, vmm 41 -> 27, vcpu 152 -> 146 ms"
+    },
+    {
+      "name": "Dev 51.159.110.159 (32 cores, busy with other work) restoreClone TOTAL in c100 bursts, p50",
+      "unit": "ms",
+      "before": 5772,
+      "after": 2562,
+      "n_before": 184,
+      "n_after": 184,
+      "where": "dev",
+      "source": "scratchpad storm/runs, read by storm/pool.py and storm/runsum.py (this run set's own sandbox ids only), c100_on1, c100_off2, c100_on3, c100_off4 (alternating), 92 of each burst's 100 restores on this host, CH d50411522d11 in all four; p95 8,675 -> 6,046; CH CPU per own VM 996 -> 621 ms (uffd-prefault 255 -> 121, uffd-handler 185 -> 53, vmm 166 -> 95)"
+    },
+    {
+      "name": "Dev c100 client ttiMs (create + first node -v), p50 pooled over 2 bursts each",
+      "unit": "ms",
+      "before": 8015,
+      "after": 4570,
+      "n_before": 200,
+      "n_after": 200,
+      "where": "dev",
+      "source": "scratchpad storm/runs, read by storm/pool.py and storm/runsum.py (this run set's own sandbox ids only) (storm/burst.py: 100 creates at once of the node22 template, wait_for_state=running, node -v, delete); per burst p50 off 8,685 / 7,529, on 3,948 / 7,104; p95 10,434 -> 8,181, p99 10,740 -> 8,275; score off 5.2 / 17.3, on 56.5 / 24.0"
+    },
+    {
+      "name": "Dev c50 client ttiMs p50 pooled over 2 alternating bursts each (r2 series)",
+      "unit": "ms",
+      "before": 2949,
+      "after": 2266,
+      "n_before": 100,
+      "n_after": 100,
+      "where": "dev",
+      "source": "scratchpad storm/runs, read by storm/pool.py and storm/runsum.py (this run set's own sandbox ids only) r2_on1, r2_off2, r2_on3, r2_off4; per burst p50 on 1,920 / 3,323, off 3,522 / 2,483; score on 78.0 / 64.3, off 61.2 / 72.5; 42 of each 50 landed on 51.159.110.159, where other sessions ran bursts at the same time"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/template_zero_holes_linux_test.go::TestPunchZeroPageRunsFreesZeroRunsAndKeepsEveryByte",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test -race -count=1 -run 'ZeroPageRuns|ZeroHoles' ./cmd/host-agent/ (ext4 here; the same binary with TMPDIR on the XFS data root of Dev 62.210.94.136, -test.count=3): ok",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with punchZeroPageRuns returning before it opens the file: page map after the punch got 32 data pages where 4 + 8 were wanted, and the deadline test failed with result {DataPages:0 PunchedPages:0 Runs:0 Partial:false}"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/template_zero_holes_test.go::TestSnapshotTemplatePunchesZeroHolesBeforeTheImageIsVisible",
+      "kind": "unit",
+      "command": "same go test command: ok",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the `if zeroHoles { punchTemplateZeroHoles(...) }` block removed from snapshotTemplate: snapshotTemplate: punch -1, CH snapshot 1451, meta.json 2761, warm 2833"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/template_zero_holes_linux_test.go::TestPunchZeroPageRunsThresholdAndLastByte",
+      "kind": "unit",
+      "command": "same go test command (and on the Dev host's XFS): ok",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/template_zero_holes_linux_test.go::TestPunchZeroPageRunsLeavesAnImageWithoutZeroRuns",
+      "kind": "unit",
+      "command": "same go test command: ok",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/templateZeroHoles.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/templateZeroHoles.test.ts src/templateCompact.test.ts src/templateDensify.test.ts (bun 1.4.2): 15 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the zeroHoles line removed from templateSnapshotPayload: 2 fail (the payload asks for zeroHoles beside densify or compact; a platform browser template follows the flag), Expected - 1 / Received + 0"
+    },
+    {
+      "id": "verify/giga/test_stateful_zero_holes.py",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_stateful_zero_holes: 4 pass; all giga test modules (python3 -m unittest discover -s verify/giga -p 'test_*.py'): Ran 1628 tests, OK",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the agent's log line changed to `holes=%d`: test_line_is_the_agents fails (the check's regex no longer reads the agent's line)"
+    },
+    {
+      "id": "verify/giga/checks_stateful_template.py::template.stateful_zero_holes",
+      "kind": "giga",
+      "command": "python3 -m unittest discover -s verify/giga (registers the check; test_serial_pool keeps it on the platform chain); live on the lane by the PR's dynamic run",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "220449e9e777463383e17be0b3da2ee19ca2a3bf",
+      "result": "pass",
+      "detail": "On this commit: go vet and gofmt clean (go1.26.10); cmd/host-agent -race with -skip '^TestVol|^TestPtGuard' passes except 5 tests this change does not touch, all from this box's filesystems (4 densify tests on the fragmented /tmp loop fs, which pass on the root fs; TestCHCanTraverse on this worktree's non-0755 path); apps/api tsc --noEmit exit 0 (bun 1.4.2); 1628 giga unit tests OK; the punch tests also pass on XFS on a Dev host",
+      "source": "local runs in the PR worktree, 2026-12-15"
+    },
+    {
+      "kind": "live-dev",
+      "commit": "220449e9e777463383e17be0b3da2ee19ca2a3bf",
+      "result": "pass",
+      "detail": "The mechanism on Dev hosts (CH d50411522d11): the same punch rule applied by hand to a node22 template image on all 3 hosts, swapped in and out between alternating c50 and c100 bursts; 796 of 800 creates came up and all 796 answered node -v (the other 4 were refused 429 by the org in-flight cap, while another session burst in the same org); per-host and client numbers in metrics",
+      "source": "scratchpad storm/abzp.sh, storm/zpswap.py, storm/runs/*; Dev bench org, template tpl_01M9WVTC0B2KTZQ7CZZ3B13GEQ"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "A live run of template.stateful_zero_holes with this agent",
+      "why": "Dev's hosts run main until this merges (deploy-hosts rolls Dev from main); the lane's per-PR dynamic run and the pre-prod gate run it live"
+    },
+    {
+      "what": "Prod restore numbers with the flag on",
+      "why": "needs a host roll of this agent, the flag, and a recapture of node22-us (owner); the Prod numbers above are the before"
+    },
+    {
+      "what": "The zero share of a browser template image",
+      "why": "not counted; browser images keep their page cache (Chromium, node), so their zero share is expected lower than node22's"
+    },
+    {
+      "what": "Pre-prod gate run on this head",
+      "why": "not run by hand; the gate runs at release on the candidate"
+    }
+  ],
+  "rollback": "Set flags.template_zero_holes (or the org's templateZeroHoles) to false: new captures keep their zeros, and a recapture brings back an unpunched image. A punched image stays valid for any agent, old or new (holes read as zeros). Reverting the commit needs no migration.",
+  "links": [
+    "hosts/host-agent/cmd/host-agent/template_zero_holes.go",
+    "verify/giga/checks_stateful_template.py"
+  ]
+}

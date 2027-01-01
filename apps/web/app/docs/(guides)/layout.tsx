@@ -4,23 +4,20 @@
 // and a showroom finish (see docs.css).
 import { DocsLayout } from 'fumadocs-ui/layouts/docs';
 import { RootProvider } from 'fumadocs-ui/provider/next';
-import { ThemeSwitch } from 'fumadocs-ui/layouts/shared/slots/theme-switch';
-import { IBM_Plex_Sans } from 'next/font/google';
 import { source } from '@/lib/source';
 import { AskAI } from '@/components/ask-ai';
+import { DocsThemeToggle } from '@/components/docs-theme-toggle';
+import { DocsSidebarShortcut } from '@/components/docs-sidebar-shortcut';
 import PtLogo from '@/components/pt-logo';
 import type { ReactNode } from 'react';
 import './docs.css';
 
-const plex = IBM_Plex_Sans({
-  subsets: ['latin'],
-  weight: ['400', '500', '600'],
-  variable: '--font-plex',
-});
+// Every page outside the API reference, and /docs itself: the "Documentation" tab's pages.
+const DOCS_URLS = new Set(['/docs', ...source.getPages().map((p) => p.url).filter((u) => !u.startsWith('/docs/api') && !u.startsWith('/docs/self-hosting') && !u.startsWith('/docs/frameworks'))]);
 
 export default function Layout({ children }: { children: ReactNode }) {
   return (
-    <div className={`${plex.variable} pt-docs-root`}>
+    <div className="pt-docs-root">
       {/* storageKey pt-theme = the ONE global theme preference — shared with
           the landing toggle and the dashboard/admin SPAs (layout.tsx boot). */}
       <RootProvider theme={{ storageKey: 'pt-theme', defaultTheme: 'dark', enableSystem: false }}>
@@ -30,31 +27,32 @@ export default function Layout({ children }: { children: ReactNode }) {
             title: (
               <PtLogo suffix="DOCS" />
             ),
-            // Mobile subnav slot. The fixed top-right switch (.pt-theme-corner)
-            // lands on top of the subnav's search + menu buttons on phones, so
-            // below md the switch renders here instead — inline, in flow. The
-            // same node also reaches the sidebar header row; docs.css hides it
-            // there (desktop already has the corner switch).
-            children: (
-              <div className="pt-nav-theme">
-                <ThemeSwitch mode="light-dark" />
-              </div>
-            ),
           }}
           sidebar={{
+            // The switcher at the top of the sidebar names the half of the docs a page is in. Fumadocs shows it
+            // only on a page one of its tabs matches, and a tab matched its url and the pages under it: the first
+            // tab was /docs/quickstart, so the switcher showed on Quickstart and the API pages and was gone from
+            // every other guide. DOCS_URLS lists every guide, so it shows on all of them.
             tabs: [
-              { title: 'Guides', description: 'How-to & concepts', url: '/docs/quickstart' },
-              { title: 'API Reference', description: 'Every endpoint, live', url: '/docs/api' },
+              { title: 'Documentation', description: 'Concepts, guides & SDKs', url: '/docs', urls: DOCS_URLS },
+              { title: 'API reference', description: 'Every endpoint, live', url: '/docs/api' },
+              { title: 'Agent frameworks', description: 'ADK, Deep Agents, Mastra, OpenAI Agents, Pydantic AI', url: '/docs/frameworks' },
+              { title: 'Self-hosting', description: 'Run Platinum on your own servers', url: '/docs/self-hosting' },
             ],
+            // The foot of the sidebar, on desktop and in the phone's menu drawer alike: the theme buttons and the X link.
+            footer: (
+              <>
+                <DocsThemeToggle />
+              </>
+            ),
           }}
-          // Default lives in the sidebar footer; we surface our own top-right.
+          // Fumadocs' own round switch is replaced by DocsThemeToggle in the sidebar footer.
           themeSwitch={{ enabled: false }}
         >
           {children}
         </DocsLayout>
-        <div className="pt-theme-corner">
-          <ThemeSwitch mode="light-dark" />
-        </div>
+        {/* ⌘B / Ctrl+B folds and opens the sidebar; outside the layout grid, it renders nothing */}
+        <DocsSidebarShortcut />
         <AskAI />
       </RootProvider>
     </div>

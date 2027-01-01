@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"log"
+	"sync"
 	"time"
 )
 
@@ -82,5 +83,9 @@ func offloadUploadContext(c hostCommand, now time.Time) (context.Context, contex
 		return nil, nil, err
 	}
 	ctx, cancel := context.WithDeadline(context.Background(), deadline)
-	return ctx, cancel, nil
+	// The volume daemon backs off to a share of the bucket's request budget
+	// while a deadline-bound upload runs.
+	release := volUploadPressure()
+	var once sync.Once
+	return ctx, func() { cancel(); once.Do(release) }, nil
 }

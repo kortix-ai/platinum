@@ -71,7 +71,7 @@ async function order(o: { id: string; session: string; chargeCents: number; cred
 const PI_BONUS = 'pi_int_bonus';       // $500 charge → $600 credit, half refunded
 const CS_BONUS = 'cs_int_bonus';
 const BO_BONUS = 'bo_int_bonus';
-const PI_LEGACY = 'pi_int_legacy';     // granted by the OLD deploy: external_ref = cs_
+// granted by the OLD deploy: external_ref = cs_
 const CS_LEGACY = 'cs_int_legacy';
 const PI_FULL = 'pi_int_full';         // fully refunded
 const PI_WON = 'pi_int_won';           // chargeback withdrawn then reinstated

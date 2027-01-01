@@ -19,6 +19,7 @@ import { makeOrg, cleanupOrg } from '../test/factories';
 import { adminRoute } from './admin';
 import { applyCreditAdjustment } from '../credits';
 import { isHostRouteAllowed } from '../hostConfinement';
+import { K, loadConfig, setConfig, resetConfig } from '../config';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '';          // the adjustment target
@@ -58,6 +59,10 @@ const balanceOf = async (orgId: string): Promise<number | null> => {
 
 beforeAll(async () => {
   if (!DB_READY) return;
+  // The trial ships OFF ($0; users pay, promo codes give credit). This file
+  // proves the grant itself, which an operator can switch on.
+  await loadConfig();
+  await setConfig(K.TRIAL_CREDIT_USD, 10, 'admin.credits.int.test.ts');
   pg = intPg();
   ORG = await makeOrg(pg);
   ORG_NOACCT = await makeOrg(pg);
@@ -73,6 +78,7 @@ beforeAll(async () => {
 });
 
 afterAll(async () => {
+  await resetConfig(K.TRIAL_CREDIT_USD, 'admin.credits.int.test.ts').catch(() => {});
   if (!pg) return;
   for (const org of [ORG, ORG_NOACCT, ORG_INTERNAL, ORG_TOMB, ORG_FUNDED, ORG_HDR, ORG_XKEY_A, ORG_XKEY_B]) {
     // audit_events is NO ACTION on org_id and cleanupOrg doesn't cover it.

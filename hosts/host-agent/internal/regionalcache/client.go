@@ -6,6 +6,7 @@ import (
 	crand "crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -15,10 +16,13 @@ import (
 	"net/http"
 	"net/url"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
 )
 
 const (
@@ -29,9 +33,28 @@ const (
 	defaultSlowThreshold  = 100 * time.Millisecond
 	defaultFillTimeout    = 2 * time.Second
 	defaultMaxBlobBytes   = 2 << 20
-	defaultFillQueue      = 256
-	defaultFillQueueBytes = int64(64 << 20)
-	defaultFillWorkers    = 2
+	// Refills after an S3 read are queued, not written inline, so a restore
+	// never waits on the cache. The queue has to hold a burst: one memory
+	// restore of a snapshot the cache has lost pulls ~2,000 chunks from S3 in
+	// a few seconds, and at 64 MiB with 2 workers prod dropped 29-64% of those
+	// refills, so the next host to resume the same snapshot read S3 again.
+	defaultFillQueue      = 1024
+	defaultFillQueueBytes = int64(256 << 20)
+	// Workers default to the per-node write bound times the number of nodes
+	// (see NewClient), so the queue drains as fast as the nodes may be written
+	// and scales with the ring instead of a fleet-sized constant. A worker
+	// past a node's bound only waits for a slot inside its fill budget.
+	maxDefaultFillWorkers = 64
+	// A read asks the chunk's owner, then its runner-up. Rendezvous hashing
+	// moves a chunk only when the ring changes, and every single change leaves
+	// the chunk's previous owner in second place: a node that joins takes keys
+	// whose old owner is now second, and a node that drops out (a missed
+	// heartbeat window, a depool) hands its keys to their second, which is where
+	// fills land until it returns. With one owner, every such change strands
+	// the warm copy on a node no host asks, and the region reads S3 until the
+	// new owner refills from scratch. The second probe costs one extra 404 on a
+	// genuine miss, and only after the owner has answered one.
+	defaultMaxReadNodes = 2
 	// Eight 1 MiB reads fit inside the 100 ms slow-response budget even on
 	// the minimum supported 1 Gbps cache-node link. Without client admission,
 	// a normal 64-wide materialize burst makes every otherwise healthy request
@@ -61,6 +84,14 @@ const (
 	// an isolated slow chunk says nothing about the endpoint, and opening a
 	// window on it would cost every chunk behind it in the same burst.
 	defaultFillSlowOpenFor = 1 * time.Second
+	// A read that runs past RequestTimeout is the same busy condition on the
+	// read side, and it gets the same short window. PROD 2026-10-15: both nodes
+	// slowed under GC pressure, three timeouts stood each endpoint down for
+	// defaultOpenFor, and ~72k timeouts became ~10.9M reads sent straight to S3
+	// while the nodes still answered most requests in time. A node we cannot
+	// reach at all still earns the full window, and one whose every probe
+	// times out backs off to it (see endpointState.slowOpens).
+	defaultReadSlowOpenFor = 1 * time.Second
 	// Every suppression window above is a fixed duration, and a fleet of hosts
 	// that all back off for exactly the same interval comes back at exactly the
 	// same instant. The node refuses the resulting wall, every host opens an
@@ -95,6 +126,10 @@ const (
 	// fillFailureCapacity is HTTP 507: the node is full. Other chunks will not
 	// fare better, so back off for the full window immediately.
 	fillFailureCapacity
+	// fillFailureDown is a node that answered it is not serving (a 503
+	// without Retry-After). Back off for the full window immediately, like
+	// capacity: waiting a second does not bring it back.
+	fillFailureDown
 	// fillFailureChunk is a per-chunk rejection (400/413/415/422). The endpoint
 	// is healthy and the next chunk may well be accepted, so open no window.
 	fillFailureChunk
@@ -212,6 +247,9 @@ type Config struct {
 	OpenFor       time.Duration
 	SlowThreshold time.Duration
 	HTTPClient    *http.Client
+	// Class is sent as X-Platinum-Cache-Class on every request ("" for
+	// template chunks, VolCacheClass for volume blocks).
+	Class string
 }
 
 type endpointState struct {
@@ -230,14 +268,38 @@ type endpointState struct {
 	// means "use the Client-wide cfg.HTTPClient", the legacy CA-pinned path.
 	httpClient *http.Client
 
+	// pinCaps is what the node's pins support (pinCapHolder, pinCapExtend),
+	// from its last answer to a pin request.
+	pinCaps atomic.Uint32
+
 	mu        sync.Mutex
 	failures  int
 	openUntil time.Time
 	probing   bool
+	// slowOpens counts consecutive slow windows with no answered read between
+	// them. Each doubles the next slow window up to the full openFor, so a node
+	// that is merely slow keeps the short window while one that stopped
+	// answering altogether (its pooled connections time out rather than
+	// refuse) backs off to the full window within about that long.
+	slowOpens int
+	// readOpenSlow: the open read circuit is a slow window, not a node
+	// that failed (a pinned write waits a short one out: pinWait).
+	readOpenSlow bool
 	// Fill failures have their own suppression window. A full or write-broken
 	// cache node must not poison its healthy read circuit, but producers also
 	// must not pay one timeout for every chunk after a node stops accepting PUTs.
 	fillOpenUntil time.Time
+	// fillOpenBusy: the open fill window is a busy one (a refusal or a slow
+	// write), which a pinned write waits out; else the node is down or full.
+	fillOpenBusy bool
+	// pins paces this host's pinned writes to the node (pinpace.go). They
+	// do not share writes with the best-effort fills.
+	pins *pinGate
+	// pinSilentAt is when a pinned write to a node that has answered no
+	// write since last went without an answer; pinDownUntil is the stand-down
+	// the next one opens (notePinSilent). Any answer to a write clears both.
+	pinSilentAt  time.Time
+	pinDownUntil time.Time
 	// fillFailures counts consecutive transport- and slow-class fill failures,
 	// so a healthy node is not stood down by one unlucky reset or one slow
 	// chunk — the same rule the foreground read circuit has always used. The
@@ -317,19 +379,25 @@ func (e *endpointState) fillFailure(now time.Time, class fillFailureClass, openA
 		// The node is fine; this chunk was not. Suppressing here would let one
 		// malformed object stop every unrelated write to a healthy endpoint.
 		return
-	case fillFailureCapacity:
+	case fillFailureCapacity, fillFailureDown:
 		e.fillOpenUntil = now.Add(window(defaultFillOpenFor))
+		e.fillOpenBusy = false
 	case fillFailureAdmission:
-		e.fillOpenUntil = now.Add(window(defaultFillRefusalOpenFor))
+		if until := now.Add(window(defaultFillRefusalOpenFor)); until.After(e.fillOpenUntil) {
+			e.fillOpenUntil, e.fillOpenBusy = until, true
+		}
 	case fillFailureSlow:
 		e.fillFailures++
 		if e.fillFailures >= openAfter {
-			e.fillOpenUntil = now.Add(window(defaultFillSlowOpenFor))
+			if until := now.Add(window(defaultFillSlowOpenFor)); until.After(e.fillOpenUntil) {
+				e.fillOpenUntil, e.fillOpenBusy = until, true
+			}
 		}
 	default:
 		e.fillFailures++
 		if e.fillFailures >= openAfter {
 			e.fillOpenUntil = now.Add(window(defaultFillOpenFor))
+			e.fillOpenBusy = false
 		}
 	}
 }
@@ -370,7 +438,38 @@ func (e *endpointState) success() {
 	e.failures = 0
 	e.openUntil = time.Time{}
 	e.probing = false
+	e.slowOpens = 0
 	e.mu.Unlock()
+}
+
+// abandoned returns a read the caller walked away from without judging the
+// endpoint, freeing the half-open probe slot it may have held.
+func (e *endpointState) abandoned() {
+	e.mu.Lock()
+	e.probing = false
+	e.mu.Unlock()
+}
+
+// slowFailure is failure for a read that timed out: the window starts at base
+// and doubles per consecutive slow window, capped at max.
+func (e *endpointState) slowFailure(now time.Time, openAfter int, base, max time.Duration, window func(time.Duration) time.Duration) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.failures++
+	e.probing = false
+	if e.failures < openAfter {
+		return
+	}
+	d := base
+	for i := 0; i < e.slowOpens && d < max; i++ {
+		d *= 2
+	}
+	if d > max {
+		d = max
+	}
+	e.slowOpens++
+	e.openUntil = now.Add(window(d))
+	e.readOpenSlow = true
 }
 
 func (e *endpointState) failure(now time.Time, openAfter int, openFor time.Duration) {
@@ -380,12 +479,26 @@ func (e *endpointState) failure(now time.Time, openAfter int, openFor time.Durat
 	e.probing = false
 	if e.failures >= openAfter {
 		e.openUntil = now.Add(openFor)
+		e.readOpenSlow = false
 	}
 }
 
 type fillRequest struct {
 	sha  string
 	blob []byte
+	// pinUntil (unix seconds, 0: none) asks the node to keep the object from
+	// eviction until then.
+	pinUntil int64
+	// class is sent as the request's X-Platinum-Cache-Class ("" falls back to
+	// the client's own class).
+	class string
+	// copy (0: the owner) writes to the copy-th node of the chunk's
+	// rendezvous order instead of the owner, and never redirects.
+	copy int
+	// ownerOnly keeps the write on the chunk's owner even when the owner is
+	// not taking writes. A read-repair sets it: its bytes came from the
+	// runner-up, so the only useful destination is the owner.
+	ownerOnly bool
 }
 
 // Metrics is a lock-free snapshot suitable for host heartbeat metadata and
@@ -412,8 +525,25 @@ type Metrics struct {
 	// FillErrors so an operator can tell "the node refused our writes" from
 	// "we stopped offering them".
 	FillsSuppressed uint64
-	Corruptions     uint64
-	SlowResponses   uint64
+	// PinWaits counts pinned writes that waited out a busy node (a refusal,
+	// a slow write or its window) and asked again.
+	PinWaits      uint64
+	Corruptions   uint64
+	SlowResponses uint64
+	// RunnerUpHits counts reads the owner could not serve and its runner-up
+	// did: the copies a ring change or an owner outage would otherwise have
+	// sent to S3. A burst after a node joins or returns is expected; a steady
+	// rate with a healthy owner means hosts disagree about the ring.
+	// ReadRepairs is how many were queued back to the owner.
+	RunnerUpHits uint64
+	ReadRepairs  uint64
+	// FillsRedirected counts fills written to the runner-up because the owner
+	// was not taking writes.
+	FillsRedirected uint64
+	// SecondCopies counts template chunks also written to the runner-up;
+	// SecondCopyErrors the ones that failed there.
+	SecondCopies     uint64
+	SecondCopyErrors uint64
 }
 
 type counters struct {
@@ -424,7 +554,11 @@ type counters struct {
 	fillsDropped, fillErrs           atomic.Uint64
 	fillTimeouts                     atomic.Uint64
 	fillsSuppressed                  atomic.Uint64
+	pinWaits                         atomic.Uint64
 	corruptions, slowResponses       atomic.Uint64
+	runnerUpHits, readRepairs        atomic.Uint64
+	fillsRedirected                  atomic.Uint64
+	secondCopies, secondCopyErrors   atomic.Uint64
 }
 
 // Client implements cas.EncodedChunkCache without importing the cas package.
@@ -435,6 +569,7 @@ type Client struct {
 	token          string
 	tokenMu        sync.RWMutex
 	hostID         string
+	class          string
 	http           *http.Client
 	requestTimeout time.Duration
 	fillTimeout    time.Duration
@@ -489,15 +624,8 @@ func NewClient(cfg Config) (*Client, error) {
 	if cfg.FillQueueBytes < cfg.MaxBlobBytes {
 		return nil, fmt.Errorf("regional cache fill byte budget must fit one maximum-sized object")
 	}
-	if cfg.FillWorkers <= 0 {
-		cfg.FillWorkers = defaultFillWorkers
-	}
 	if cfg.MaxReadNodes <= 0 {
-		// One weighted-rendezvous owner per chunk. A miss or failure falls
-		// directly through to authoritative S3 instead of probing the region and
-		// multiplying latency/load across cache nodes. Tests and future measured
-		// hot-key policy can opt into more explicitly.
-		cfg.MaxReadNodes = 1
+		cfg.MaxReadNodes = defaultMaxReadNodes
 	}
 	if cfg.MaxConcurrentReadsPerEndpoint <= 0 {
 		cfg.MaxConcurrentReadsPerEndpoint = defaultReadsPerEndpoint
@@ -505,7 +633,12 @@ func NewClient(cfg Config) (*Client, error) {
 	if cfg.MaxConcurrentReadsPerEndpoint > 1024 {
 		return nil, fmt.Errorf("regional cache per-endpoint read concurrency must be at most 1024")
 	}
-	if cfg.MaxConcurrentProducerWritesPerEndpoint <= 0 {
+	// A bound the caller set caps the pinned writes too (pinpace.go); left
+	// unset, they open up to pinGateMax.
+	pinMax := pinGateMax
+	if cfg.MaxConcurrentProducerWritesPerEndpoint > 0 {
+		pinMax = min(cfg.MaxConcurrentProducerWritesPerEndpoint, pinGateMax)
+	} else {
 		cfg.MaxConcurrentProducerWritesPerEndpoint = defaultProducerWritesPerEndpoint
 	}
 	if cfg.MaxConcurrentProducerWritesPerEndpoint > 1024 {
@@ -550,6 +683,7 @@ func NewClient(cfg Config) (*Client, error) {
 			base: u, weight: weight,
 			reads:  make(chan struct{}, cfg.MaxConcurrentReadsPerEndpoint),
 			writes: make(chan struct{}, cfg.MaxConcurrentProducerWritesPerEndpoint),
+			pins:   newPinGate(pinMax),
 		}
 		if len(raw.Pins) > 0 {
 			// A dedicated Transport per pinned endpoint, built once here and
@@ -565,6 +699,7 @@ func NewClient(cfg Config) (*Client, error) {
 		endpoints:      states,
 		token:          cfg.BearerToken,
 		hostID:         strings.TrimSpace(cfg.HostID),
+		class:          cfg.Class,
 		http:           cfg.HTTPClient,
 		requestTimeout: cfg.RequestTimeout,
 		fillTimeout:    cfg.FillTimeout,
@@ -579,6 +714,9 @@ func NewClient(cfg Config) (*Client, error) {
 		cancel:         cancel,
 		fills:          make(chan fillRequest, cfg.FillQueue),
 		fillPending:    make(map[string]struct{}),
+	}
+	if cfg.FillWorkers <= 0 {
+		cfg.FillWorkers = min(cfg.MaxConcurrentProducerWritesPerEndpoint*len(states), maxDefaultFillWorkers)
 	}
 	for i := 0; i < cfg.FillWorkers; i++ {
 		c.wg.Add(1)
@@ -612,7 +750,11 @@ func (c *Client) Snapshot() Metrics {
 		FillErrors:      c.metrics.fillErrs.Load(),
 		FillTimeouts:    c.metrics.fillTimeouts.Load(),
 		FillsSuppressed: c.metrics.fillsSuppressed.Load(),
+		PinWaits:        c.metrics.pinWaits.Load(),
 		Corruptions:     c.metrics.corruptions.Load(), SlowResponses: c.metrics.slowResponses.Load(),
+		RunnerUpHits: c.metrics.runnerUpHits.Load(), ReadRepairs: c.metrics.readRepairs.Load(),
+		FillsRedirected: c.metrics.fillsRedirected.Load(),
+		SecondCopies:    c.metrics.secondCopies.Load(), SecondCopyErrors: c.metrics.secondCopyErrors.Load(),
 	}
 }
 
@@ -662,11 +804,17 @@ func (c *Client) GetVerified(ctx context.Context, sha string) ([]byte, []byte, e
 		return nil, nil, fmt.Errorf("invalid chunk sha")
 	}
 	order := c.order(sha)
-	var lastErr error
+	// ownerErr is what the owner said. When nobody has the chunk, it is the
+	// answer: the runner-up is asked only for a copy stranded by a ring change,
+	// and its failure says nothing about whether the region has the chunk.
+	var lastErr, ownerErr error
 	for ownerIndex, ep := range order {
-		// Count rendezvous owners considered, not only network attempts. If the
-		// selected owner is open, fall through to S3 instead of probing a
-		// secondary that fills never target and is therefore unlikely to hit.
+		if ownerIndex == 1 {
+			ownerErr = lastErr
+		}
+		// Count rendezvous owners considered, not only network attempts, so an
+		// open circuit on the owner spends its turn and the runner-up still
+		// gets exactly one.
 		if ownerIndex >= c.maxReadNodes {
 			break
 		}
@@ -695,21 +843,36 @@ func (c *Client) GetVerified(ctx context.Context, sha string) ([]byte, []byte, e
 				lastErr = fmt.Errorf("cache endpoint returned corrupt chunk: %w", verr)
 				continue
 			}
+			// A slow hit is still a hit: the bytes arrived, verified, inside
+			// the read budget. Blaming the endpoint for it opened the circuit
+			// after three slow hits in a burst and sent every read for the next
+			// 30 s to S3, which is slower than the hit it was avoiding. A node
+			// that is too slow to be useful shows up as timeouts, and those
+			// still count.
 			if time.Since(started) > c.slowThreshold {
-				ep.failure(time.Now(), c.openAfter, c.window(c.openFor))
 				c.metrics.slowResponses.Add(1)
-			} else {
-				ep.success()
 			}
+			ep.success()
 			c.metrics.hits.Add(1)
 			c.metrics.bytesRead.Add(uint64(len(blob)))
+			if ownerIndex > 0 {
+				c.repairOwner(order[0], sha, blob, chunkclass.ForFill(c.classFor(ctx)))
+			}
 			return blob, verifiedPlaintext, nil
 		case err == nil && status == http.StatusNotFound:
 			ep.success()
-			c.metrics.misses.Add(1)
 			lastErr = ErrMiss
 		default:
-			ep.failure(time.Now(), c.openAfter, c.window(c.openFor))
+			// A caller that walked away says nothing about the endpoint.
+			if ctx.Err() == nil {
+				if errors.Is(err, context.DeadlineExceeded) {
+					ep.slowFailure(time.Now(), c.openAfter, defaultReadSlowOpenFor, c.openFor, c.window)
+				} else {
+					ep.failure(time.Now(), c.openAfter, c.window(c.openFor))
+				}
+			} else {
+				ep.abandoned()
+			}
 			c.metrics.errs.Add(1)
 			if err != nil {
 				lastErr = err
@@ -718,8 +881,88 @@ func (c *Client) GetVerified(ctx context.Context, sha string) ([]byte, []byte, e
 			}
 		}
 	}
+	if ownerErr != nil {
+		lastErr = ownerErr
+	}
 	if lastErr == nil {
 		lastErr = ErrUnavailable
+	}
+	// One outcome per read: an owner 404 the runner-up then served is a hit.
+	if errors.Is(lastErr, ErrMiss) {
+		c.metrics.misses.Add(1)
+	}
+	return nil, nil, lastErr
+}
+
+// repairOwner copies a chunk found on the runner-up onto its owner, so the
+// fallback read is paid once per chunk rather than on every read until the
+// stranded copy ages out. It rides the ordinary fill queue (Put targets the
+// owner), so it is bounded, coalesced and dropped under pressure like any
+// other fill, and never delays the read that found it. An owner that is
+// standing down would only refuse it, so it is not offered one.
+func (c *Client) repairOwner(owner *endpointState, sha string, blob []byte, class string) {
+	c.metrics.runnerUpHits.Add(1)
+	if !owner.availableForFill(time.Now()) {
+		return
+	}
+	if c.enqueueFill(c.ctx, fillRequest{sha: sha, blob: blob, ownerOnly: true, class: class}) == nil {
+		c.metrics.readRepairs.Add(1)
+	}
+}
+
+// GetVerifiedAt reads a block from every node of the ring, starting with
+// node (the one a fast ack wrote it to; "" when not known), whatever
+// MaxReadNodes says. It answers ErrMiss only when node (or, with node "",
+// every node) answered a definite 404; an unreachable, unknown or failing
+// node is ErrUnavailable or its error, never a miss. volume.flush_l2 uses it:
+// a miss there rewinds a volume, so it must be proven.
+func (c *Client) GetVerifiedAt(ctx context.Context, sha, node string) ([]byte, []byte, error) {
+	if !validSHA(sha) {
+		return nil, nil, fmt.Errorf("invalid chunk sha")
+	}
+	order := c.order(sha)
+	if node != "" {
+		for i, ep := range order {
+			if ep.base.String() == node {
+				order = append([]*endpointState{ep}, append(append([]*endpointState(nil), order[:i]...), order[i+1:]...)...)
+				break
+			}
+		}
+	}
+	namedMiss, allMiss := false, len(order) > 0
+	var lastErr error
+	for _, ep := range order {
+		isNamed := node != "" && ep.base.String() == node
+		blob, status, err := c.getOne(ctx, ep, sha)
+		switch {
+		case err == nil && status == http.StatusOK:
+			plain, verr := c.verifyBlob(sha, blob)
+			if verr != nil {
+				c.metrics.corruptions.Add(1)
+				lastErr = fmt.Errorf("cache endpoint returned corrupt chunk: %w", verr)
+				allMiss = false
+				continue
+			}
+			c.metrics.hits.Add(1)
+			return blob, plain, nil
+		case err == nil && status == http.StatusNotFound:
+			if isNamed {
+				namedMiss = true
+			}
+		default:
+			allMiss = false
+			if err != nil {
+				lastErr = err
+			} else {
+				lastErr = fmt.Errorf("cache endpoint returned status %d", status)
+			}
+		}
+	}
+	if (node != "" && namedMiss) || (node == "" && allMiss) {
+		return nil, nil, ErrMiss
+	}
+	if lastErr == nil {
+		lastErr = ErrUnavailable // the named node is not in this host's ring
 	}
 	return nil, nil, lastErr
 }
@@ -734,6 +977,9 @@ func (c *Client) getOne(parent context.Context, ep *endpointState, sha string) (
 	req.Header.Set("Authorization", "Bearer "+c.bearerToken())
 	if c.hostID != "" {
 		req.Header.Set("X-Platinum-Host-ID", c.hostID)
+	}
+	if class := c.classFor(parent); class != "" {
+		req.Header.Set(cacheClassHeader, class)
 	}
 	resp, err := ep.client(c.http).Do(req)
 	if err != nil {
@@ -755,6 +1001,20 @@ func (c *Client) getOne(parent context.Context, ep *endpointState, sha string) (
 }
 
 func (c *Client) Put(ctx context.Context, sha string, encoded []byte) error {
+	return c.enqueueFill(ctx, fillRequest{sha: sha, blob: encoded, class: c.classFor(ctx)})
+}
+
+// classFor is the class a request made under ctx carries: the caller's label
+// when it set one, else this client's own (volume traffic), else none.
+func (c *Client) classFor(ctx context.Context) string {
+	if class := chunkclass.From(ctx).Class; class != "" {
+		return class
+	}
+	return c.class
+}
+
+func (c *Client) enqueueFill(ctx context.Context, fill fillRequest) error {
+	sha, encoded := fill.sha, fill.blob
 	if err := ctx.Err(); err != nil {
 		return err
 	}
@@ -780,7 +1040,8 @@ func (c *Client) Put(ctx context.Context, sha string, encoded []byte) error {
 	}
 	c.fillPending[sha] = struct{}{}
 	c.fillMu.Unlock()
-	req := fillRequest{sha: sha, blob: bytes.Clone(encoded)}
+	req := fill
+	req.blob = bytes.Clone(encoded)
 	select {
 	case <-ctx.Done():
 		c.releaseFill(req)
@@ -826,9 +1087,310 @@ func (c *Client) PutProducer(ctx context.Context, sha string, encoded []byte) er
 	if len(encoded) == 0 || int64(len(encoded)) > c.maxBlobBytes {
 		return fmt.Errorf("invalid encoded chunk size %d", len(encoded))
 	}
-	err := c.putOne(ctx, fillRequest{sha: sha, blob: encoded}, c.fillTimeout)
+	class := c.classFor(ctx)
+	if class == chunkclass.Template && c.maxReadNodes >= 2 && len(c.endpoints) >= 2 {
+		return c.putTwoCopies(ctx, fillRequest{sha: sha, blob: encoded, class: class})
+	}
+	err := c.putOne(ctx, fillRequest{sha: sha, blob: encoded, class: class}, c.fillTimeout)
 	c.recordFillOutcome(err)
 	return err
+}
+
+// putTwoCopies writes a template chunk to its owner and its runner-up, the
+// two nodes every read asks. A template is read by every create in the
+// region, so losing its only node would send all of them to S3 at once. The
+// copies go in parallel inside one write budget; the owner's outcome is the
+// result, the runner-up's is counted on its own.
+func (c *Client) putTwoCopies(ctx context.Context, fill fillRequest) error {
+	second := fill
+	second.copy = 1
+	done := make(chan error, 1)
+	go func() { done <- c.putOne(ctx, second, c.fillTimeout) }()
+	err := c.putOne(ctx, fill, c.fillTimeout)
+	c.recordFillOutcome(err)
+	if err2 := <-done; err2 == nil {
+		c.metrics.secondCopies.Add(1)
+	} else if !errors.Is(err2, errFillSuppressed) {
+		c.metrics.secondCopyErrors.Add(1)
+	}
+	return err
+}
+
+// Demote stores a chunk the host is about to evict from its local cache, so
+// the next read of it is an L2 hit instead of an S3 GET. It is synchronous:
+// the caller deletes its copy only after this returns nil. It waits for a
+// write slot on the node (that wait is the backpressure for an eviction pass)
+// instead of going through the background fill queue, which drops when full.
+// A fill already queued for the same chunk counts as demoted.
+func (c *Client) Demote(ctx context.Context, sha string, encoded []byte) error {
+	c.fillMu.Lock()
+	_, pending := c.fillPending[sha]
+	c.fillMu.Unlock()
+	if pending {
+		c.metrics.fillsCoalesced.Add(1)
+		return nil
+	}
+	return c.PutProducer(ctx, sha, encoded)
+}
+
+// errPinUnconfirmed: the node accepted a pinned write without confirming the
+// block is stored (an older node that coalesced it onto another write).
+var errPinUnconfirmed = errors.New("regional cache: pinned write not confirmed stored")
+
+// pinConfirmAttempts and pinConfirmBackoff bound how often PutPinned asks
+// again after an unconfirmed answer before reporting the block unstored.
+const (
+	pinConfirmAttempts = 4
+	pinConfirmBackoff  = 50 * time.Millisecond
+)
+
+// Unpin releases this host's pin of a PutPinned object on the node that
+// holds it (on a node without holder pins, the object's one pin).
+func (c *Client) Unpin(ctx context.Context, sha string) error {
+	code, err := c.pinRequest(ctx, http.MethodDelete, sha, time.Time{})
+	if err != nil {
+		return err
+	}
+	if code != http.StatusNoContent && code != http.StatusOK {
+		return fmt.Errorf("cache unpin returned status %d", code)
+	}
+	return nil
+}
+
+// ExtendPin moves this host's pin of an object the node holds to until,
+// without writing it again. ErrMiss: the node does not have it (write it
+// again); ErrUnsupported: the node cannot extend (PinCapsFor).
+func (c *Client) ExtendPin(ctx context.Context, sha string, until time.Time) error {
+	if _, ext := c.PinCapsFor(sha); !ext {
+		return ErrUnsupported
+	}
+	code, err := c.pinRequest(ctx, http.MethodPost, sha, until)
+	switch {
+	case err != nil:
+		return err
+	case code == http.StatusNotFound:
+		return ErrMiss
+	case code == http.StatusMethodNotAllowed:
+		return ErrUnsupported
+	case code != http.StatusNoContent && code != http.StatusOK:
+		return fmt.Errorf("cache pin extend returned status %d", code)
+	}
+	return nil
+}
+
+// extendFallbackParallel is how many single extends run at once against a
+// node that extends but not in batches.
+const extendFallbackParallel = 8
+
+// ExtendPins is ExtendPin for many objects: the result holds the objects
+// that were not extended, each with why (ErrMiss: the node does not have it;
+// ErrUnsupported: it cannot extend; else the request failed). Objects the
+// node holds are sent to it in batches when it takes them, else one request
+// each. Nil when all were extended.
+func (c *Client) ExtendPins(ctx context.Context, shas []string, until time.Time) map[string]error {
+	var failed map[string]error
+	fail := func(sha string, err error) {
+		if failed == nil {
+			failed = map[string]error{}
+		}
+		failed[sha] = err
+	}
+	// Each object goes to the node that holds it.
+	byNode := map[*endpointState][]string{}
+	for _, sha := range shas {
+		order := c.order(sha)
+		switch {
+		case !validSHA(sha):
+			fail(sha, fmt.Errorf("invalid chunk sha"))
+		case len(order) == 0:
+			fail(sha, ErrUnavailable)
+		default:
+			byNode[order[0]] = append(byNode[order[0]], sha)
+		}
+	}
+	for ep, group := range byNode {
+		v := ep.pinCaps.Load()
+		if c.hostID == "" || v&pinCapExtend == 0 {
+			for _, sha := range group {
+				fail(sha, ErrUnsupported)
+			}
+			continue
+		}
+		if v&pinCapBatch == 0 {
+			var mu sync.Mutex
+			var wg sync.WaitGroup
+			sem := make(chan struct{}, extendFallbackParallel)
+			for _, sha := range group {
+				wg.Add(1)
+				sem <- struct{}{}
+				go func(sha string) {
+					defer wg.Done()
+					defer func() { <-sem }()
+					if err := c.ExtendPin(ctx, sha, until); err != nil {
+						mu.Lock()
+						fail(sha, err)
+						mu.Unlock()
+					}
+				}(sha)
+			}
+			wg.Wait()
+			continue
+		}
+		for len(group) > 0 {
+			n := min(len(group), MaxPinBatch)
+			res, err := c.extendBatch(ctx, ep, group[:n], until)
+			for _, sha := range group[:n] {
+				if err != nil {
+					fail(sha, err)
+				}
+			}
+			for _, sha := range res.Missing {
+				fail(sha, ErrMiss)
+			}
+			for _, sha := range res.Refused {
+				fail(sha, fmt.Errorf("cache refused to pin %s: table full", sha))
+			}
+			group = group[n:]
+		}
+	}
+	return failed
+}
+
+// extendBatch sends one batch extend to ep.
+func (c *Client) extendBatch(ctx context.Context, ep *endpointState, shas []string, until time.Time) (PinExtendResult, error) {
+	var res PinExtendResult
+	body, err := json.Marshal(struct {
+		SHAs []string `json:"shas"`
+	}{shas})
+	if err != nil {
+		return res, err
+	}
+	u := *ep.base
+	u.Path = strings.TrimRight(u.Path, "/") + PinBatchPath
+	ctx, cancel := context.WithTimeout(ctx, c.fillTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(body))
+	if err != nil {
+		return res, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.bearerToken())
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("X-Platinum-Host-ID", c.hostID)
+	req.Header.Set(PinHolderHeader, c.hostID)
+	if c.class != "" {
+		req.Header.Set(cacheClassHeader, c.class)
+	}
+	req.Header.Set(PinUntilHeader, strconv.FormatInt(until.Unix(), 10))
+	resp, err := ep.client(c.http).Do(req)
+	if err != nil {
+		return res, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusServiceUnavailable {
+		ep.notePinCaps(resp.Header)
+	}
+	switch {
+	case resp.StatusCode == http.StatusNotFound || resp.StatusCode == http.StatusMethodNotAllowed || resp.StatusCode == http.StatusBadRequest && resp.Header.Get(PinCapsHeader) == "":
+		return res, ErrUnsupported // a node of an earlier build
+	case resp.StatusCode != http.StatusOK:
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		return res, fmt.Errorf("cache pin batch extend returned status %d", resp.StatusCode)
+	}
+	if err := json.NewDecoder(io.LimitReader(resp.Body, int64(MaxPinBatch)*72*2+1024)).Decode(&res); err != nil {
+		return PinExtendResult{}, fmt.Errorf("cache pin batch extend: %w", err)
+	}
+	return res, nil
+}
+
+// ErrUnsupported: the node does not support the request.
+var ErrUnsupported = errors.New("regional cache: not supported by the node")
+
+// PinCapsFor reports what the pins of the node that holds sha support, as
+// it last answered a pin request: holder (each host's pin is its own) and
+// extend. Both false until it answered one, and for a client that names no
+// host (its pins would all be the legacy holder's).
+func (c *Client) PinCapsFor(sha string) (holder, extend bool) {
+	order := c.order(sha)
+	if len(order) == 0 || c.hostID == "" {
+		return false, false
+	}
+	v := order[0].pinCaps.Load()
+	return v&pinCapHolder != 0, v&pinCapExtend != 0
+}
+
+// pinBatchFor reports whether the node that holds sha extends pins in
+// batches (PinBatchPath), as it last answered a pin request.
+func (c *Client) pinBatchFor(sha string) bool {
+	order := c.order(sha)
+	if len(order) == 0 || c.hostID == "" {
+		return false
+	}
+	return order[0].pinCaps.Load()&pinCapBatch != 0
+}
+
+const (
+	pinCapHolder = 1 << iota
+	pinCapExtend
+	pinCapBatch
+)
+
+// notePinCaps records a node's pin capabilities from its answer to a pin
+// request (none: an older node).
+func (ep *endpointState) notePinCaps(h http.Header) {
+	var v uint32
+	for _, f := range strings.Split(h.Get(PinCapsHeader), ",") {
+		switch strings.TrimSpace(f) {
+		case "holder":
+			v |= pinCapHolder
+		case "extend":
+			v |= pinCapExtend
+		case "batch":
+			v |= pinCapBatch
+		}
+	}
+	ep.pinCaps.Store(v)
+}
+
+// pinRequest sends a pin request for sha to the node that holds it, and
+// returns its status.
+func (c *Client) pinRequest(ctx context.Context, method, sha string, until time.Time) (int, error) {
+	if !validSHA(sha) {
+		return 0, fmt.Errorf("invalid chunk sha")
+	}
+	order := c.order(sha)
+	if len(order) == 0 {
+		return 0, ErrUnavailable
+	}
+	ep := order[0]
+	u := *ep.base
+	u.Path = strings.TrimRight(u.Path, "/") + "/v1/pins/" + sha
+	ctx, cancel := context.WithTimeout(ctx, c.fillTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, method, u.String(), nil)
+	if err != nil {
+		return 0, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.bearerToken())
+	if c.hostID != "" {
+		req.Header.Set("X-Platinum-Host-ID", c.hostID)
+		req.Header.Set(PinHolderHeader, c.hostID)
+	}
+	if c.class != "" {
+		req.Header.Set(cacheClassHeader, c.class)
+	}
+	if !until.IsZero() {
+		req.Header.Set(PinUntilHeader, strconv.FormatInt(until.Unix(), 10))
+	}
+	resp, err := ep.client(c.http).Do(req)
+	if err != nil {
+		return 0, err
+	}
+	defer resp.Body.Close()
+	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	if resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusServiceUnavailable {
+		ep.notePinCaps(resp.Header)
+	}
+	return resp.StatusCode, nil
 }
 
 // recordFillOutcome is the single place both fill paths account for a write, so
@@ -889,13 +1451,35 @@ func (c *Client) putOne(parent context.Context, fill fillRequest, timeout time.D
 	if len(order) == 0 {
 		return ErrUnavailable
 	}
+	if fill.copy > 0 {
+		if fill.copy >= len(order) || !order[fill.copy].availableForFill(time.Now()) {
+			return errFillSuppressed
+		}
+		return c.putTo(parent, order[fill.copy], fill, timeout)
+	}
 	ep := order[0]
 	// availableForFill also honours an open *read* circuit: a node that cannot
 	// serve reads has no business absorbing the recovery probe's bandwidth.
 	// That is deliberate, and now countable.
+	//
+	// When the owner is standing down, the write goes to the runner-up, the
+	// one other node a read asks. Otherwise an unreachable or refusing owner
+	// loses its whole share of the keyspace to S3 for as long as it stays
+	// down: its reads fail over, but nothing ever fills the node they fail
+	// over to. A pinned block stays on its owner, because PutPinned reports
+	// and Unpin addresses the owner.
 	if !ep.availableForFill(time.Now()) {
-		return errFillSuppressed
+		if fill.ownerOnly || fill.pinUntil > 0 || c.maxReadNodes < 2 || len(order) < 2 || !order[1].availableForFill(time.Now()) {
+			return errFillSuppressed
+		}
+		ep = order[1]
+		c.metrics.fillsRedirected.Add(1)
 	}
+	return c.putTo(parent, ep, fill, timeout)
+}
+
+// putTo writes one fill to one endpoint inside the write budget.
+func (c *Client) putTo(parent context.Context, ep *endpointState, fill fillRequest, timeout time.Duration) error {
 	// Admission and HTTP share one budget. Callers already own these bytes:
 	// waiting adds no queue/copy and keeps both the endpoint concurrency cap
 	// and background fill byte cap intact. A busy healthy slot is not evidence
@@ -921,6 +1505,13 @@ func (c *Client) putOne(parent context.Context, fill fillRequest, timeout time.D
 	if ctx.Err() != nil || c.ctx.Err() != nil || !ep.availableForFill(time.Now()) {
 		return errFillSuppressed
 	}
+	return c.send(parent, ctx, ep, fill)
+}
+
+// send is one PUT of fill to ep under ctx (parent is the caller's: a
+// timeout of ctx alone is the node's slowness). A 503 or 429 comes back as
+// a *busyError.
+func (c *Client) send(parent, ctx context.Context, ep *endpointState, fill fillRequest) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPut, chunkURL(ep.base, fill.sha), bytes.NewReader(fill.blob))
 	if err != nil {
 		return err
@@ -929,19 +1520,56 @@ func (c *Client) putOne(parent context.Context, fill fillRequest, timeout time.D
 	if c.hostID != "" {
 		req.Header.Set("X-Platinum-Host-ID", c.hostID)
 	}
+	if class := fill.class; class != "" {
+		req.Header.Set(cacheClassHeader, class)
+	} else if c.class != "" {
+		req.Header.Set(cacheClassHeader, c.class)
+	}
+	if fill.pinUntil > 0 {
+		req.Header.Set(PinUntilHeader, strconv.FormatInt(fill.pinUntil, 10))
+		if c.hostID != "" {
+			req.Header.Set(PinHolderHeader, c.hostID)
+		}
+	}
 	req.Header.Set("Content-Type", "application/octet-stream")
 	req.ContentLength = int64(len(fill.blob))
+	sent := time.Now()
 	resp, err := ep.client(c.http).Do(req)
 	if err != nil {
+		if now := time.Now(); fill.pinUntil > 0 && errors.Is(err, context.DeadlineExceeded) && now.Sub(sent) >= pinSilentAfter {
+			ep.notePinSilent(sent, now, c.window)
+		}
 		if class, blame := classifyFillRequestErr(parent, err); blame {
 			ep.fillFailure(time.Now(), class, c.openAfter, c.window)
 		}
 		return err
 	}
 	defer resp.Body.Close()
+	ep.noteWriteAnswered()
 	_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+	if fill.pinUntil > 0 && resp.StatusCode != http.StatusUnauthorized && resp.StatusCode != http.StatusServiceUnavailable {
+		ep.notePinCaps(resp.Header)
+	}
+	if fill.pinUntil > 0 && resp.StatusCode == http.StatusAccepted {
+		// An older node coalesced this pinned write onto another in flight
+		// and answered before the bytes were stored. Not a stored block, and
+		// not a node fault.
+		return errPinUnconfirmed
+	}
 	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusAccepted && resp.StatusCode != http.StatusNoContent {
-		ep.fillFailure(time.Now(), classifyFillStatus(resp.StatusCode), c.openAfter, c.window)
+		class := classifyFillStatus(resp.StatusCode)
+		retryAfter := resp.Header.Get("Retry-After")
+		if class == fillFailureAdmission && retryAfter == "" {
+			// Every admission refusal names when to ask again. A 503
+			// without one is a node not serving (disabled by the control
+			// plane, a storage or disk guard, starting or stopping): down,
+			// not busy.
+			class = fillFailureDown
+		}
+		ep.fillFailure(time.Now(), class, c.openAfter, c.window)
+		if class == fillFailureAdmission {
+			return &busyError{status: resp.StatusCode, retryAfter: parseRetryAfter(retryAfter)}
+		}
 		return fmt.Errorf("cache fill returned status %d", resp.StatusCode)
 	}
 	ep.fillSuccess()
@@ -986,4 +1614,167 @@ func validSHA(s string) bool {
 		}
 	}
 	return true
+}
+
+// Cold tells the nodes that may hold these chunks (the first MaxReadNodes of
+// each one's rendezvous order) that the manifest last using them was
+// replaced. It only reorders eviction there. Best-effort: a node that is down
+// or refuses simply keeps its order.
+func (c *Client) Cold(ctx context.Context, shas []string) (int, error) {
+	byNode := map[*endpointState][]string{}
+	for _, sha := range shas {
+		if !validSHA(sha) {
+			continue
+		}
+		for i, ep := range c.order(sha) {
+			if i >= c.maxReadNodes {
+				break
+			}
+			byNode[ep] = append(byNode[ep], sha)
+		}
+	}
+	marked := 0
+	var firstErr error
+	for ep, list := range byNode {
+		for start := 0; start < len(list); start += MaxHintBatch {
+			end := min(start+MaxHintBatch, len(list))
+			var out struct {
+				Marked int `json:"marked"`
+			}
+			if err := c.postBatch(ctx, ep, "/v1/cold", list[start:end], &out); err != nil {
+				if firstErr == nil {
+					firstErr = err
+				}
+				break
+			}
+			marked += out.Marked
+		}
+	}
+	return marked, firstErr
+}
+
+// HasAny is which of shas the nodes a read would try (the first
+// MaxReadNodes of each one's rendezvous order) hold. A node that does not
+// answer holds nothing as far as the caller knows; the first failure is
+// returned beside what the others said.
+func (c *Client) HasAny(ctx context.Context, shas []string) ([]string, error) {
+	byNode := map[*endpointState][]string{}
+	for _, sha := range shas {
+		if !validSHA(sha) {
+			continue
+		}
+		for i, ep := range c.order(sha) {
+			if i >= c.maxReadNodes {
+				break
+			}
+			byNode[ep] = append(byNode[ep], sha)
+		}
+	}
+	var (
+		mu       sync.Mutex
+		held     []string
+		firstErr error
+		wg       sync.WaitGroup
+	)
+	seen := map[string]bool{}
+	for ep, list := range byNode {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for start := 0; start < len(list); start += MaxHintBatch {
+				var out shaBatch
+				err := c.postBatch(ctx, ep, "/v1/has", list[start:min(start+MaxHintBatch, len(list))], &out)
+				mu.Lock()
+				if err != nil && firstErr == nil {
+					firstErr = err
+				}
+				for _, s := range out.SHAs {
+					if !seen[s] {
+						seen[s] = true
+						held = append(held, s)
+					}
+				}
+				mu.Unlock()
+				if err != nil {
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return held, firstErr
+}
+
+// Has asks one node which of shas it holds.
+func (c *Client) Has(ctx context.Context, node string, shas []string) ([]string, error) {
+	for _, ep := range c.endpoints {
+		if ep.base.String() != node {
+			continue
+		}
+		held := make([]string, 0, len(shas))
+		for start := 0; start < len(shas); start += MaxHintBatch {
+			end := min(start+MaxHintBatch, len(shas))
+			var out shaBatch
+			if err := c.postBatch(ctx, ep, "/v1/has", shas[start:end], &out); err != nil {
+				return nil, err
+			}
+			held = append(held, out.SHAs...)
+		}
+		return held, nil
+	}
+	return nil, ErrUnavailable
+}
+
+func (c *Client) postBatch(parent context.Context, ep *endpointState, path string, shas []string, out any) error {
+	body, err := json.Marshal(shaBatch{SHAs: shas})
+	if err != nil {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(parent, c.fillTimeout)
+	defer cancel()
+	u := *ep.base
+	u.Path = strings.TrimRight(u.Path, "/") + path
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, u.String(), bytes.NewReader(body))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.bearerToken())
+	if c.hostID != "" {
+		req.Header.Set("X-Platinum-Host-ID", c.hostID)
+	}
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := ep.client(c.http).Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4<<10))
+		return fmt.Errorf("cache %s returned status %d", path, resp.StatusCode)
+	}
+	return json.NewDecoder(io.LimitReader(resp.Body, int64(MaxHintBatch)*72+1024)).Decode(out)
+}
+
+// Order is sha's rendezvous order as endpoint URLs, owner first: the same
+// order every host computes for the same ring.
+func (c *Client) Order(sha string) []string {
+	order := c.order(sha)
+	out := make([]string, len(order))
+	for i, ep := range order {
+		out[i] = ep.base.String()
+	}
+	return out
+}
+
+// PutTo writes one chunk to one named node, synchronously, inside the write
+// budget. A cache node uses it to hand chunks to peers.
+func (c *Client) PutTo(ctx context.Context, node, sha string, blob []byte, class string) error {
+	for _, ep := range c.endpoints {
+		if ep.base.String() == node {
+			err := c.putTo(ctx, ep, fillRequest{sha: sha, blob: blob, class: class}, c.fillTimeout)
+			c.recordFillOutcome(err)
+			return err
+		}
+	}
+	return ErrUnavailable
 }

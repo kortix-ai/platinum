@@ -1,0 +1,12 @@
+{
+ "version":1,"base":"5ac887f2fb09566bf3be3aa8c6320f023ac3538f","candidate":"sandboxes_parent_fk_idx ON sandboxes(parent_id) WHERE parent_id IS NOT NULL","scope":"DB DELETE component only: exact parameterized SQL captured by invoking unmodified exported production purgeSoftDeletedSandboxes through PgDialect; not held-count, asynchronous S3, HTTP or public latency.",
+ "objective":{"metric":"nearest-rank p95 elapsed DB DELETE+RETURNING","minimumImprovement":0.50,"requireBothPairs":true},
+ "aaAdmission":{"epochs":["AA1","AA2"],"p95RatioMax":1.25,"everyOraclePass":true},
+ "design":{"epochOrder":["AA1","AA2","A1","B1","B2","A2"],"samplesPerEpoch":20,"sampleIntervalMs":5000,"purgeOffsetMs":500,"writesPerSample":40,"writeIntervalMs":50,"freshTemplateClonePerSample":true,"equivalence":"exact baseline sandbox row digest/count, child links, audit rows and all metadata at every clone; no progressive shrink; no warmup deletes","rows":200000,"eligibleParents":19,"nullParentFraction":0.9997},
+ "deliveryGuards":{"monotonicCeilRecheck":true,"maxDispatchLatenessMs":100,"maxCompletionMs":4000,"early":0,"late":0,"drops":0,"retries":0,"fixedOfferedWorkload":true},
+ "writeGuards":{"eachMutation":"UPDATE parent_id and error_message RETURNING exact id,parent_id,error_message; separate connection SELECT same exact values","p95MaxMs":50,"comparativeP95Max":"max(20ms, baseline*1.25)","mutationCountPerEpoch":800},
+ "spaceGuards":{"candidateBytesMax":2097152,"totalSandboxRelationGrowthMaxFraction":0.02},
+ "correctnessGuards":["exact 19 returned identities and captured storage-key columns","separate SELECT proves every deleted identity absent","all live, soft-deleted and cross-org children survive and become parent_id NULL","foreign parent and untouched sentinel preserved byte-for-byte","30/90-day cohorts unchanged: young 29d and system45d kept, system91d/user31d/archived31d deleted","trigger hard-delete audit identity,org,state,error,storage keys match deleted preimages, baseline audit identities unchanged","same baseline row digest for every isolated sample"],
+ "cleanupGuards":["read back each sampled database absent after owned database destruction; retain audit until database destruction","read back template and all owned databases absent after final destruction","remove only owned Docker resources with independent container/network/volume absence"],
+ "invalidPolicy":"Preserve every attempt; reject candidate if any scoped gate fails; do not shorten workload or retry failed scheduled work. Quiet approval required before A/A and ABBA."
+}

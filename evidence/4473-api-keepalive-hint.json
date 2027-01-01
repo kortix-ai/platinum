@@ -1,0 +1,130 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "api-keepalive-hint",
+  "pr": 4473,
+  "commit": "741b956315a9",
+  "claim": "HTTP/1.1 API answers carry Keep-Alive: timeout=120 (Caddy) or 50 (Bun), so Node fetch keeps its connection across idle gaps: Dev origin at a 15 s gap 43.8 -> 13.4 ms per call.",
+  "metrics": [
+    {
+      "name": "dev_origin_call_ms_after_15s_idle",
+      "unit": "ms",
+      "before": 43.8,
+      "after": 13.4,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "dev",
+      "window": "2026-12-11T20:12Z/PT40M",
+      "source": "node probe.mjs https://api-dev.platinum.dev /health 2,5,15,60 5 151.115.144.133 (Node 22.23.4 global fetch, undici 6.29.1, DNS pinned to the Dev CP so Caddy answers directly; median of call B after A + 15 s idle). Before: Dev Caddyfile as deployed; after: install-api-keepalive.sh at 969da4017 installed on the Dev CP by hand, later removed (byte-identical, sha256 4e0b4cdadf0e0024)"
+    },
+    {
+      "name": "dev_origin_call_ms_after_60s_idle",
+      "unit": "ms",
+      "before": 45.8,
+      "after": 21.3,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "dev",
+      "window": "2026-12-11T20:12Z/PT40M",
+      "source": "same probe run, 60 s gap: after 4 of 5 calls reused the connection; the fifth crossed a Caddy reload by a Dev deploy (journalctl -u caddy: Reloading caddy.service 20:40:32Z)"
+    },
+    {
+      "name": "dev_origin_calls_on_a_reused_connection_after_15s_idle",
+      "unit": "calls",
+      "before": 0,
+      "after": 5,
+      "n_before": 5,
+      "n_after": 5,
+      "where": "dev",
+      "source": "same probe run; a new connection is counted from diagnostics_channel undici:client:connected between call A and call B"
+    },
+    {
+      "name": "dev_origin_calls_on_a_reused_connection_after_110s_idle",
+      "unit": "calls",
+      "after": 3,
+      "n_after": 3,
+      "where": "dev",
+      "source": "node probe.mjs https://api-dev.platinum.dev /health 110,130 3 151.115.144.133 with the hint installed: 110 s gap 3 of 3 reused (median 14.6 ms); 130 s gap 0 of 3 (past undici's 118 s window, median 37.7 ms)"
+    },
+    {
+      "name": "useast_prod_call_ms_after_15s_idle",
+      "unit": "ms",
+      "before": 270.1,
+      "n_before": 5,
+      "where": "prod",
+      "window": "2026-12-11T20:12Z/PT8M",
+      "source": "node probe.mjs https://us-east.api.platinum.dev /health 2,5,15,60 5 (read-only GET /health from the PTXP box): 15 s gap 0 of 5 reused, median 270.1 ms; 2 s gap 5 of 5 reused, median 90.1 ms; 60 s gap 0 of 5, median 258.7 ms; ALPN http/1.1, no Keep-Alive header"
+    },
+    {
+      "name": "local_cp_calls_on_a_reused_connection_after_15s_idle",
+      "unit": "calls",
+      "before": 0,
+      "after": 2,
+      "n_before": 2,
+      "n_after": 2,
+      "where": "local",
+      "source": "node probe.mjs http://127.0.0.1:38090 /health 2,5,15 2 against this branch's apps/api/src/server.ts (Bun 1.4.2, scratch Postgres 18, migrated) with main's automationPolicy.ts (before) and this branch's (after, Keep-Alive: timeout=50)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "infra/test/caddy-api-keepalive.test.sh",
+      "kind": "shell",
+      "command": "bash infra/test/caddy-api-keepalive.test.sh (docker caddy:2 v2.11.9, curl 8.18 with nghttp2): 17 passed, 0 failed",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the installer's matcher changed from protocol http/1.1 to path * (the header on every protocol), 3 claims fail: the EU block has no HTTP/1.1 matcher, the reference Caddyfile drifts, and HTTP/2 answers 200 then curl exits 16 (nghttp2 PROTOCOL_ERROR on keep-alive). On main the installer does not exist."
+    },
+    {
+      "id": "apps/api/src/automationPolicy.test.ts: every response tells the client how long its idle connection lives, below the server idle timeout",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/automationPolicy.test.ts (Bun 1.4.2): 5 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With main's automationPolicy.ts: 4 pass, 1 fail, Keep-Alive expected timeout=50, received null."
+    },
+    {
+      "id": "verify/giga/checks_keepalive.py::network.api_keepalive_hint",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=scratch targets.json python3 giga.py run --target local --check network.api_keepalive_hint (local CP of this branch on 127.0.0.1:38090): PASS, hint 50, call after 6 s idle on the same socket",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against the same CP with main's automationPolicy.ts: FAIL, an HTTP/1.1 answer carries no Keep-Alive timeout. Against https://us-east.api.platinum.dev (main, read-only GET /health): FAIL, same message. Against Dev through Cloudflare: skip (cf-ray)."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "741b956315a9",
+      "detail": "The installer ran on the Dev CP's real Caddyfile (Caddy 2.11.3, cloudflare DNS module, validated with the service environment): 1 API block got the hint, HTTP/1.1 answers carried Keep-Alive: timeout=120 (200 and 401), HTTP/2 answers carried none with curl exit 0, 0 Caddy error lines; PT_API_KEEPALIVE_S=0 then removed it and the file matched its backup byte for byte.",
+      "source": "ptxp local exec -- ssh Dev CP 'sudo bash /tmp/install-api-keepalive.sh' (969da4017), then 'sudo PT_API_KEEPALIVE_S=0 bash /tmp/install-api-keepalive.sh' (741b95631), sha256sum of /etc/caddy/Caddyfile vs /root/Caddyfile.bak-keepalive-trial-20261211T203618Z; curl --http1.1 and --http2 with --resolve api-dev.platinum.dev:443:151.115.144.133",
+      "result": "pass"
+    },
+    {
+      "kind": "live-dev",
+      "commit": "741b956315a9",
+      "detail": "Through Cloudflare (api-dev.platinum.dev) the hint does not reach the client: with it installed at the origin, a 15 s gap reused 0 of 5 connections (104.2 ms) and a 60 s gap 0 of 5 (106.6 ms). Only DNS-only API names gain, today us-east.api.platinum.dev.",
+      "source": "node probe.mjs https://api-dev.platinum.dev /health 15,60 5 while the hint was installed at the Dev origin",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the pre-prod gate and network.api_keepalive_hint on the lane for this head",
+      "why": "Not run for this PR; the lane runs the light suite and this check at the release gate. The lane API is plain http to Bun, so the check proves Bun's hint there, not Caddy's."
+    },
+    {
+      "what": "us-east.api.platinum.dev per-call time after the change",
+      "why": "Needs the Production CP deploy of this commit; no Production change was made. The before row is above (270.1 ms at a 15 s gap, 90.1 ms on a reused connection)."
+    },
+    {
+      "what": "Dev through this PR's own deploy-cp run",
+      "why": "Happens on merge; the trial install was removed so that deploy proves the install path."
+    }
+  ],
+  "rollback": "PT_API_KEEPALIVE_S=0 in the lane profile plus a redeploy, or PT_API_KEEPALIVE_S=0 bash /opt/platinum/infra/caddy/install-api-keepalive.sh on a CP, removes the Caddy lines (validated, reloaded); a plain revert leaves them. The Bun hint reverts with the commit.",
+  "links": [
+    "infra/caddy/install-api-keepalive.sh",
+    "infra/test/caddy-api-keepalive.test.sh",
+    "verify/giga/checks_keepalive.py"
+  ]
+}

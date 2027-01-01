@@ -2,7 +2,7 @@ import { describe, expect, test } from 'bun:test';
 import { portSegment, resourceIdSegment, validatePorcelainResourceArgs } from '../src/util';
 
 describe('porcelain resource ids', () => {
-  const invalid = ['.', '..', '../volumes/vol_victim', '%2e%2e', '%252e%252e', 'a/b', 'a\\b', 'a?b', 'a#b', 'a\n', 'a\0', '', 'a'.repeat(129)];
+  const invalid = ['.', '..', '../templates/tpl_victim', '%2e%2e', '%252e%252e', 'a/b', 'a\\b', 'a?b', 'a#b', 'a\n', 'a\0', '', 'a'.repeat(129)];
 
   for (const id of invalid) {
     test(`rejects ${JSON.stringify(id)}`, () => {
@@ -11,14 +11,14 @@ describe('porcelain resource ids', () => {
   }
 
   test('returns valid ids byte-for-byte', () => {
-    for (const id of ['sbx_1', 'vol_valid-2', 'proj_3', 'jfgw_4', 'jfgcp_5']) {
+    for (const id of ['sbx_1', 'tpl_valid-2', 'wh_3', 'dlv_4']) {
       expect(resourceIdSegment(id)).toBe(id);
     }
   });
 
-  test('validates ordinary id arguments without mistaking --volume descriptors for ids', () => {
+  test('validates ordinary id arguments', () => {
     expect(() => validatePorcelainResourceArgs({ id: '..' })).toThrow();
-    expect(() => validatePorcelainResourceArgs({ volume: 'vol_1:/mnt/data' })).not.toThrow();
+    expect(() => validatePorcelainResourceArgs({ id: 'sbx_1' })).not.toThrow();
   });
 
   test('accepts only numeric TCP ports as route segments', () => {

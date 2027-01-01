@@ -1,3 +1,4 @@
+import { operationStart, noteOperationStage } from '../reliabilityMetrics';
 // Shared API helpers — extract the patterns repeated across every
 // resource handler so they stop drifting.
 //
@@ -14,9 +15,10 @@
 //   3. lets us change the policy in one diff if it shifts
 
 import { eq, sql as sqlExpr } from 'drizzle-orm';
-import { waitForCommandEvent, COMMAND_BACKSTOP_MS } from '../sandboxEvents';
+import { commandNotifiedSince, waitForCommandRow, COMMAND_BACKSTOP_MS } from '../sandboxEvents';
 import type { SQL } from 'drizzle-orm';
 import { db } from '../db/client';
+import { isTransientDbConnectionError } from '../dbErrors';
 import { hostCommands } from '../db/schema';
 import type { AuthCtx } from '../auth';
 
@@ -29,9 +31,9 @@ import type { AuthCtx } from '../auth';
  * org-switcher actually changes the visible data.
  *
  * Usage:
- *   const [row] = await db.select().from(volumes).where(and(
- *     eq(volumes.id, id),
- *     orgScope(auth, volumes),
+ *   const [row] = await db.select().from(templates).where(and(
+ *     eq(templates.id, id),
+ *     orgScope(auth, templates),
  *   )).limit(1);
  */
 export function orgScope(auth: AuthCtx, table: { orgId: any }): SQL {
@@ -60,8 +62,8 @@ export function isCrossOrgActor(auth: AuthCtx): boolean {
  * Wait for a host_commands row to reach a terminal state ('done' or
  * 'failed'), or return null on timeout.
  *
- * Replaces the same 8-line poll loop that appeared 9 times across
- * sandboxes.ts and volumes.ts.
+ * Replaces the same 8-line poll loop that appeared several times across the
+ * route modules.
  *
  * Returns the command row (with status + result + errorMessage) when
  * it reaches terminal state, or null if the timeout elapses first.
@@ -107,17 +109,69 @@ export async function waitForCommand(
   // on host_commands is visible from inside the open transaction.
   handle: { select: typeof db.select } = db,
 ): Promise<typeof hostCommands.$inferSelect | null> {
-  const deadline = Date.now() + timeoutMs;
-  // `pollMs` is now the FLOOR of the backstop, not the tick: the wait parks on
-  // the in-process completion event (sandboxEvents.ts) and re-reads once when
-  // it fires; the backstop re-read only runs if no event arrives. A missed
-  // event costs one backstop interval, never a lost completion.
-  const backstop = Math.max(pollMs, COMMAND_BACKSTOP_MS);
-  while (Date.now() < deadline) {
-    const [cmd] = await handle.select().from(hostCommands).where(eq(hostCommands.id, cmdId)).limit(1);
-    if (cmd?.status === 'done' || cmd?.status === 'failed') return cmd;
-    await waitForCommandEvent(cmdId, Math.min(backstop, Math.max(1, deadline - Date.now())));
-  }
-  return null;
+  const metric = operationStart();
+  let metricOutcome: 'ok' | 'error' | 'deadline' = 'deadline';
+  try {
+    const deadline = Date.now() + timeoutMs;
+    // `pollMs` is now the FLOOR of the backstop, not the tick: the wait parks on
+    // the in-process completion event (sandboxEvents.ts) and re-reads once when
+    // it fires; the backstop re-read only runs if no event arrives. A missed
+    // event costs one backstop interval, never a lost completion.
+    const backstop = Math.max(pollMs, COMMAND_BACKSTOP_MS);
+    while (Date.now() < deadline) {
+      const readAt = Date.now();
+      let cmd: typeof hostCommands.$inferSelect | undefined;
+      try {
+        [cmd] = await handle.select().from(hostCommands).where(eq(hostCommands.id, cmdId)).limit(1);
+      } catch (e) {
+        // A re-read that lost its pooled connection is retried at the next
+        // backstop, not turned into the caller's 503: the command it waits on
+        // was already enqueued, so failing here tells the client "not done"
+        // about work that is (prod E2E, 2026-10-17: an attach whose mount had
+        // landed answered 503, and its retry then hit 409 path_exists). Inside
+        // a transaction the connection is gone with it, so that caller fails.
+        if (handle !== db || !isTransientDbConnectionError(e)) throw e;
+        await new Promise((r) => setTimeout(r, Math.min(backstop, Math.max(1, deadline - Date.now()))));
+        continue;
+      }
+      if (cmd?.status === 'done' || cmd?.status === 'failed') { metricOutcome = cmd.status === 'done' ? 'ok' : 'error'; return cmd; }
+      // Completed while the read was in flight: look again now, not a backstop later.
+      if (commandNotifiedSince(cmdId, readAt)) continue;
+      // The completion hands over the row it committed: no read back.
+      const woke = await waitForCommandRow<typeof hostCommands.$inferSelect>(cmdId, Math.min(backstop, Math.max(1, deadline - Date.now())));
+      const row = woke.payload;
+      if (row?.id === cmdId && (row.status === 'done' || row.status === 'failed')) { metricOutcome = row.status === 'done' ? 'ok' : 'error'; return row; }
+    }
+    return null;
+  } catch (e) { metricOutcome = 'error'; throw e; }
+  finally { noteOperationStage(metric, 'host_command_wait', metricOutcome); }
 }
 
+
+/**
+ * A 403 for an OAuth-app credential on an account-control route, else null.
+ *
+ * An OAuth `*` grant is "full account access" through a consent screen any
+ * anonymously registered client can show (oauth.ts). It must not turn into a
+ * credential that outlives the grant or changes who controls the org: a minted
+ * `pt_live_` key survives OAuth and session revocation and carries the
+ * `secrets`/`inference` reach OAuth never grants; an invite or role change
+ * plants a permanent admin; a repointed webhook hands over the event stream.
+ */
+export function refuseOAuth(c: { get(k: 'auth'): AuthCtx | undefined; json(b: unknown, s: 403): Response }, what: string): Response | null {
+  const auth = c.get('auth');
+  if (!auth?.oauth) return null;
+  return c.json({ error: `${what} needs an API key or a dashboard session, not an OAuth app's token`, code: 'oauth_forbidden' }, 403);
+}
+
+/**
+ * A 403 for an API key without '*' on an account-control route, else null. The
+ * /v1 scope gate (server.ts) already refuses such a key every account-level
+ * route; this holds the rule in the handler too, as trustManagerRefusal does
+ * (oidc/service.ts), so a change to the gate cannot open the route.
+ */
+export function refuseScopedKey(c: { get(k: 'auth'): AuthCtx | undefined; json(b: unknown, s: 403): Response }, what: string): Response | null {
+  const scopes = c.get('auth')?.scopes;
+  if (!Array.isArray(scopes) || scopes.includes('*')) return null;
+  return c.json({ error: `${what} needs an API key with the '*' scope`, code: 'insufficient_scope', required: '*' }, 403);
+}
