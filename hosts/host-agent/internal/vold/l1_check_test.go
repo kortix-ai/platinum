@@ -141,6 +141,28 @@ func TestL1ChecksATornBlockBesideReadersAndAFastAck(t *testing.T) {
 	}
 }
 
+// A caller that did not find a block, and comes to fetch it once another's
+// fetch has stored it and is gone, does not fetch it again. A block still to be
+// checked is no reason not to: it may be torn.
+func TestL1DoesNotFetchABlockThatLandedMeanwhile(t *testing.T) {
+	l, raw := openScanned(t, t.TempDir()), bytes.Repeat([]byte{7}, BlockSize)
+	sha := sum(raw).String()
+	key, late := l1Key("org", sha), &l1Call{done: make(chan struct{})}
+	if l.lookup(key) != nil {
+		t.Fatal("found before it was stored")
+	}
+	if _, err := l.Ensure(context.Background(), "org", sha, func(context.Context) ([]byte, error) { return raw, nil }); err != nil {
+		t.Fatal(err)
+	}
+	if other, landed := l.claim(key, late); other != nil || !landed || len(l.flight) != 0 {
+		t.Fatalf("landed=%v, another in flight=%v, %d claimed", landed, other != nil, len(l.flight))
+	}
+	l.entries[key].unchecked = true
+	if other, landed := l.claim(key, late); other != nil || landed || l.flight[key] != late {
+		t.Fatalf("to be checked: landed=%v, another in flight=%v", landed, other != nil)
+	}
+}
+
 // A block that cannot be read at the moment is not served, and not thrown
 // away: it may be the only copy. One whose file is gone is absent.
 func TestL1KeepsABlockItCannotReadNow(t *testing.T) {
