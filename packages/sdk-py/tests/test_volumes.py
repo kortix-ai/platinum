@@ -4,6 +4,7 @@ missing block is silent data loss) plus the typed error mapping."""
 import asyncio
 import hashlib
 import json
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -337,7 +338,8 @@ def test_detach_sends_nothing_past_the_callers_timeout_and_no_request_outlasts_i
         clock[0] += 3
         return _DETACHING if r.method == "DELETE" else (200, _LEAVING)
 
-    monkeypatch.setattr("platinum._volumes.time.monotonic", lambda: clock[0])
+    # The module's own clock only: an event loop runs on the real one.
+    monkeypatch.setattr("platinum._volumes.time", SimpleNamespace(monotonic=lambda: clock[0], sleep=lambda s: None))
     e, calls = detach([answer], timeout=5)
     assert isinstance(e, PlatinumTimeoutError) and e.body == {"command_id": "cmd_7"}
     assert waits == [5, 2] and len(calls) == 2
