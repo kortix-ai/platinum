@@ -121,7 +121,7 @@ async function blockedBy(pid: number, ms = 5000): Promise<void> {
   }
 }
 
-const overrides = (o: Record<string, unknown>) => setConfig(K.ORG_OVERRIDES, { [ORG]: { rootVolume: true, ...o } }, 'int-test');
+const overrides = (o: Record<string, unknown>) => setConfig(K.ORG_OVERRIDES, { [ORG]: { rootVolume: true, inflight: 30, ...o } }, 'int-test');
 
 beforeAll(async () => {
   if (!DB_READY) return;
