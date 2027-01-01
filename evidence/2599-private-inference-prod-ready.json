@@ -28,6 +28,31 @@
       "n": 4,
       "where": "prod",
       "source": "qwen3.8-27b, gemini-3.5-flash-lite, whisper-large-v3-turbo and inworld-tts-2 as Kortix dev's org on api.platinum.dev after the grant: all 503 (qwen3.8-27b 'is not available right now': no PT_INFERENCE_GROQ_API_KEY in .env.prod)"
+    },
+    {
+      "name": "private Groq and audio models answering on Production after this change",
+      "unit": "requests served",
+      "before": 0,
+      "after": 4,
+      "n": 4,
+      "where": "prod",
+      "source": "scratch pt-grant.ts on https://api.platinum.dev (deploy cd2379a78, 2026-11-03T22:06Z) with Kortix dev's own inference key (org_01KVJSRFEQQQK4G1XGXT9SXKPT) right after its grant; client in Belgrade: qwen3.8-27b 200 'ok.' in 445 ms, whisper-large-v3-turbo 200 ' Quick one, what is 12 times 11?', inworld-tts-2 200 audio/pcm 152640 bytes, gemini-3.5-flash-lite 200; all 7 private models listed for the org"
+    },
+    {
+      "name": "gemini-3.5-flash-lite reading the Q3 slide on Production (Google's own API first)",
+      "unit": "ms",
+      "after": 1207,
+      "n": 1,
+      "where": "prod",
+      "source": "scratch pt-grant.ts on https://api.platinum.dev (deploy cd2379a78, 2026-11-03T22:06Z) with Kortix dev's own inference key (org_01KVJSRFEQQQK4G1XGXT9SXKPT) right after its grant; client in Belgrade: answered '2.7%', the slide's monthly churn"
+    },
+    {
+      "name": "a whole voice call on Development's private models: first answer audio after the caller stops",
+      "unit": "ms",
+      "after": 630,
+      "n": 1,
+      "where": "dev",
+      "source": "scratch box-platinum-call.ts, 2026-11-03T22:20Z: the voice relay (kubet/voice-agent 6cd8c84, mock speech out) on Platinum box sbx_01M6DVGHHM7SGB23SC7040SWRK with VOICE_MODELS_URL=https://api-dev.platinum.dev/v1/inference and a 3 h inference-only key (granted, then revoked, then deleted); whisper heard 'Quick one. What is 12 times 11?', qwen answered '132.', gemini read the shared slide and the call answered '2.7 percent.'"
     }
   ],
   "tests": [
@@ -56,11 +81,6 @@
       "source": "scratch pt-box-test.sh on sbx_01M6H93FDBPZK8B3WPP24X7YCZ"
     }
   ],
-  "not_measured": [
-    {
-      "what": "the four private models answering on Production after this change",
-      "why": "Production receives it with the next promotion; measured then through Kortix dev's own key and added here in a follow-up commit"
-    }
-  ],
+  "not_measured": [],
   "rollback": "git revert this PR's merge commit: the Gemini chain goes back to OpenRouter alone and the three keys leave the Staging and Production profiles; no migration"
 }
