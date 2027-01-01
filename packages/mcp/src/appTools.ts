@@ -492,6 +492,11 @@ const refusedYet = (e: unknown): NotYet | undefined => (e instanceof PlatinumErr
 const NO_WATCH_PATHS = 'watch_paths is not available yet on this API: every push still deploys';
 const dropsWatchPaths = (asked: string[] | undefined, app: AppInfo) => !!asked?.length && app.watch_paths === undefined;
 
+/** One from before image logins keeps the image, and drops its login in the same way. */
+const NO_IMAGE_LOGIN = 'image logins are not available yet on this API: the token was not stored, and an image that needs it cannot be pulled';
+const dropsLogin = (asked: { kind: string; token?: string | null } | undefined, app: AppInfo) =>
+  asked?.kind === 'image' && typeof asked.token === 'string' && app.source?.kind === 'image' && app.source.has_token !== true;
+
 const HOOK_NOTE = 'the key is a secret, shown this once: whoever has it can deploy this app. Do not repeat it, log it or save it in a file';
 const sleepSchema = z.number().int().min(0).max(1440).nullable().optional()
   .describe('Minutes without traffic before the app sleeps (1-1440); 0 or null: it never sleeps.');
@@ -915,7 +920,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
         const notLive = waitedNotLive(r.deployment, a.wait);
         if (notLive) throw notLive;
         const deployment = refOf(r.deployment);
-        const ignored: string[] = [...LATER.filter((k) => Object.keys(a[k] ?? {}).length && r[k] === undefined).map((k) => NOT_YET[k]), ...(dropsWatchPaths(a.watch_paths, r) ? [NO_WATCH_PATHS] : [])];
+        const ignored: string[] = [...LATER.filter((k) => Object.keys(a[k] ?? {}).length && r[k] === undefined).map((k) => NOT_YET[k]), ...(dropsWatchPaths(a.watch_paths, r) ? [NO_WATCH_PATHS] : []), ...(dropsLogin(a.source, r) ? [NO_IMAGE_LOGIN] : [])];
         return answer([`created ${r.id} (${r.slug}) at ${urlLine(r)}`, a.source ? refLine(deployment) : 'no source given: nothing deployed yet', ...ignored.map((note) => `[${note}]`)],
           { ...appSummary(r), created: true, deployment, env_keys: Object.keys(r.runtime_env ?? {}), ...(ignored.length ? { note: ignored.join('; ') } : {}) }, ['env_keys']);
       }
@@ -962,7 +967,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
         return answer([`deploying ${app_id}: ${refLine(deployment)}`, `[${note}]`],
           { app_id, slug: '', name: null, state: 'unknown', health: 'unknown', url: '', created: false, deployment, env_keys: [] as string[], note }, ['env_keys']);
       }
-      const note = dropsWatchPaths(a.watch_paths, app) ? NO_WATCH_PATHS : app.auto_deploy_paused_by
+      const note = dropsLogin(a.source, app) ? NO_IMAGE_LOGIN : dropsWatchPaths(a.watch_paths, app) ? NO_WATCH_PATHS : app.auto_deploy_paused_by
         ? 'deploy-on-push is still paused since a rollback; app_deploy with auto_deploy: true resumes it' : undefined;
       const at = `${app_id} (${app.slug}) at ${urlLine(app)}`;
       return answer([deployment ? `deploying ${at}: ${refLine(deployment)}` : `saved ${given.join(', ')} of ${at}; nothing was deployed`, ...(note ? [`[${note}]`] : [])],

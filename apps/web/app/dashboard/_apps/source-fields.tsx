@@ -77,7 +77,7 @@ export function SourceFields({ form, onChange, showErrors }: { form: SourceForm;
       <>
         <Field label="Image" error={(showErrors || form.image.length > 3) && bad ? bad : showErrors && !form.image.trim() ? 'Enter an image.' : undefined}>
           <Input value={form.image} placeholder="ghcr.io/owner/app:1.2.3" spellCheck={false} autoComplete="off" autoCapitalize="none" onChange={(e) => onChange({ image: e.target.value })} /></Field>
-        {priv ? (
+        {priv || form.stored ? (
           <div className="ap-two ap-two-login">
             <Field label="User name" help={form.stored ? 'Clear it to remove the login.' : undefined} error={login && !login.startsWith('Enter the password') ? login : undefined}>
               <Input value={form.user} spellCheck={false} autoComplete="off" autoCapitalize="none" onChange={(e) => onChange({ user: e.target.value })} /></Field>

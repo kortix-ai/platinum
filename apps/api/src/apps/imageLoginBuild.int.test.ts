@@ -56,6 +56,9 @@ const taken = async (template: string) => { await claim(rig.host, 64); const c =
 const fails = (c: any, said: string) => post(`/${rig.host}/commands/complete`, { commandId: c.id, status: 'failed', errorMessage: said, result: { templateId: c.payload.templateId, buildLogs: said } }, asHost(rig.host));
 const remove = async (id: string) => { await rig.call('DELETE', `/${id}`); await rig.settled(id, 30_000); };
 
+/** A hint that says both ways to give a login. */
+const SAY_HOW = /app's settings.*PT_APP_IMAGE_TOKEN.*pt app deploy ID --image IMAGE --image-user NAME/;
+
 dbTest('its command says that it needs a login and never which; the host that runs it is told, once a run, and nobody else', async () => {
   const a = await building();
   const waiting = await commandOf(a.template);
@@ -114,7 +117,7 @@ dbTest('a build that waited does not get a login that was taken away, or is for 
     const r = await ask(c.id);
     expect([r.status, r.body]).toEqual([409, { error: says, code: 'login_gone' }]);
     expect((await fails(c, r.body.error)).body.retry ?? false, 'every host would hear the same').toBe(false);
-    expect((await rig.ended(a.d)).error).toMatchObject({ code: 'build_failed', message: says, hint: 'Save a login for the image, then deploy again.' });
+    expect((await rig.ended(a.d)).error).toMatchObject({ code: 'build_failed', message: says, hint: expect.stringMatching(SAY_HOW) });
     await remove(a.id);
   }
   // A deleted app has none either.
@@ -143,7 +146,7 @@ dbTest('a login that cannot be read any more: the host is told so, and the owner
     expect((await fails(c, says)).body.retry ?? false).toBe(run < 3);
   }
   await pg`UPDATE hosts SET state = 'ready' WHERE id = ${other}`;
-  expect((await rig.ended(a.d)).error).toMatchObject({ code: 'build_failed', message: says, hint: 'Save a login for the image, then deploy again.' });
+  expect((await rig.ended(a.d)).error).toMatchObject({ code: 'build_failed', message: says, hint: expect.stringMatching(SAY_HOW) });
   await remove(a.id);
 });
 
@@ -159,7 +162,7 @@ dbTest('back to a release whose login was dropped: the app has none, and an imag
   const builds = async () => (await pg`SELECT count(*)::int AS n FROM templates WHERE org_id = ${rig.org}`)[0]!.n;
   const before = await builds();
   const back = await rig.ended((await rig.call('POST', `/${a.id}/rollback`, { to_release: first.seq })).body.deployment.id);
-  expect(back.error).toMatchObject({ code: 'build_failed', message: `the login for ${NAME} was removed from the app`, hint: 'Save a login for the image, then deploy again.' });
+  expect(back.error).toMatchObject({ code: 'build_failed', message: `the login for ${NAME} was removed from the app`, hint: expect.stringMatching(SAY_HOW) });
   expect([await builds(), (await rig.app(a.id)).source]).toEqual([before, { kind: 'image', image: IMAGE }]);
   await remove(a.id);
 });
@@ -198,7 +201,7 @@ dbTest('only a host that can pull with a login gets it, and one that lost the ab
   await can(other, {});
   // What the registry says is the owner's to mend, and the same on every host.
   await fails(c, `the registry refused the login for ${NAME}:1`);
-  expect((await rig.ended(a.d)).error).toMatchObject({ message: `the registry refused the login for ${NAME}:1`, hint: 'Save a login for the image, then deploy again.' });
+  expect((await rig.ended(a.d)).error).toMatchObject({ message: `the registry refused the login for ${NAME}:1`, hint: expect.stringMatching(SAY_HOW) });
   const b = await building(), missing = `the registry has no image ${NAME}:1 for linux/amd64`;
   await fails(await taken(b.template), missing);
   expect((await rig.ended(b.d)).error).toMatchObject({ message: missing, hint: 'Check the repository, the tag or digest, and that there is an image for linux/amd64.' });
@@ -269,8 +272,8 @@ dbTest('an image whose registry wants a login that the app does not have: the ow
     return [status, error.message, error.hint];
   };
   const wanted = `Error: initializing source docker://${NAME}:1: reading manifest 1 in ${NAME}: authentication required`;
-  for (const said of [wanted, 'Error: requested access to the resource is denied', 'Error: requesting bearer token: invalid status code from registry 403 (Forbidden)']) {
-    expect(await pulled(said), said).toEqual(['failed', `the registry asks for a login for ${NAME}:1`, expect.stringMatching(/app's settings.*pt app deploy ID --image IMAGE --image-user NAME/)]);
+  for (const said of [wanted, 'Error: requested access to the resource is denied', 'Error: requesting bearer token: invalid status code from registry 401 (Unauthorized)', `Error: reading manifest 1 in ${NAME}: denied: no`]) {
+    expect(await pulled(said), said).toEqual(['failed', `the registry asks for a login for ${NAME}:1`, expect.stringMatching(SAY_HOW)]);
   }
   for (const [said, username] of [['Error: connection refused'], [wanted, 'robot']] as const) {
     expect((await pulled(said, username))[1]).toBe('template build failed: exit status 125');

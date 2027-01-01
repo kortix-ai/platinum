@@ -78,7 +78,9 @@ export function withoutPassword(source: AppSource): AppSource {
 
 /** Why an image cannot be pulled any more, in the words the owner reads. The host passes them on (host-agent registry_login.go). */
 export const loginGone = (repository: string): string => `the login for ${repository} was removed from the app`;
-export const LOGIN_HINT = 'Save a login for the image, then deploy again.';
+/** How the command line gives an app's image its login. */
+export const LOGIN_COMMAND = 'set PT_APP_IMAGE_TOKEN to its password and run pt app deploy ID --image IMAGE --image-user NAME';
+export const LOGIN_HINT = `Save a login for the image in the app's settings, then deploy again. Or ${LOGIN_COMMAND}.`;
 
 /** The login an app has now for the repository of `image`, still sealed, or null. */
 export function loginOf(source: AppSource | null | undefined, image: string) {

@@ -168,6 +168,14 @@ async function createApp(ctx: Ctx, settings: Record<string, unknown>, source: ()
   }
 }
 
+/** An API from before image logins keeps the image, and drops its login without a word. */
+async function mustHaveLogin(ctx: Ctx, id: string, sent: Record<string, unknown> | undefined): Promise<void> {
+  if (sent?.kind !== 'image' || sent.token === undefined) return;
+  // The release is queued: a read that fails is not a deploy that did.
+  const now = await ctx.client.get(`/v1/apps/${id}`).catch(() => null);
+  if (now?.source && now.source.has_token !== true) throw new CliError('this server does not support image logins: the release was queued without one, and the password was not stored', 'update the server');
+}
+
 /** Which variables --env-file set. Names only. */
 function saySet(ctx: Ctx, args: Record<string, any>, fromFile: EnvIn, sent: Record<string, unknown>): void {
   if (args['env-file'] !== undefined) note(ctx, paint.green('✓') + ` set ${setFrom(args['env-file'], fromFile, (sent.runtime_env ?? {}) as EnvIn)}`);
@@ -194,6 +202,7 @@ const create = defineCommand({
     saySet(ctx, args, fromFile, settings);
     if (args['watch-path'] && r.watch_paths === undefined) note(ctx, paint.yellow('•') + ' this server does not support --watch-path: every push deploys the app');
     sayPorts(ctx, r);
+    await mustHaveLogin(ctx, r.id, source);
     await queued(ctx, args, r.id, r.deployment, 'deploying');
     render(r, ctx.output);
   }),
@@ -335,6 +344,7 @@ const deploy = defineCommand({
     const only = ['app', 'static', 'spa', ...FOLDER_ONLY].filter((k) => args[k] !== undefined);
     if (only.length) throw new CliError(`${only.map((k) => `--${k}`).join(', ')}: only when deploying a folder`, 'for a folder give its path, e.g. `pt app deploy .`');
     const r = await ctx.client.post(`/v1/apps/${id}/deploy`, source ? { source } : {});
+    await mustHaveLogin(ctx, id, source);
     await queued(ctx, args, id, r.deployment, 'queued');
   }, { resourceIds: false }),
 });

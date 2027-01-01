@@ -41,7 +41,9 @@ export function settingsPatch(a: App, d: SettingsDraft): { body: Record<string, 
   if (a.volumes !== undefined && volumesChanged(d.volumes, was.volumes)) body.volumes = volumesValue(d.volumes);
   if (a.start_cmd !== undefined && d.start.trim() !== was.start.trim()) body.start_cmd = cmdWords(d.start);
   if (a.release_cmd !== undefined && d.release.trim() !== was.release.trim()) body.release_cmd = cmdWords(d.release);
-  const deploys = Object.keys(body).length > 0;
+  // No release has the login of its image: with the same image, another login waits for the next deploy.
+  const onlyLogin = d.source.kind === 'image' && a.source?.kind === 'image' && d.source.image.trim() === a.source.image;
+  const deploys = Object.keys(body).some((k) => k !== 'source' || !onlyLogin);
   num('vms', 'replicas');
   if (a.watch_paths !== undefined && pathLines(d.watch).join('\n') !== was.watch) body.watch_paths = pathLines(d.watch);
   if (d.name.trim() !== was.name) body.name = d.name.trim() || null;
@@ -59,8 +61,8 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
   const d = draft ?? draftOf(app);
   const change = (p: Partial<SettingsDraft>) => {
     const next = { ...d, ...p };
-    // A mount row still blank and a secret about to be typed are kept, though there is nothing of them to save yet.
-    const begun = next.volumes.length !== volumeRows(next.from.volumes).length || (next.access.secret !== null && !!next.from.has_access_secret);
+    // A mount row still blank, a secret about to be typed and a password without its user name are kept, though there is nothing of them to save yet.
+    const begun = next.volumes.length !== volumeRows(next.from.volumes).length || (next.access.secret !== null && !!next.from.has_access_secret) || (next.source.kind === 'image' && !!next.source.password);
     form.edit(begun || Object.keys(settingsPatch(next.from, next).body).length ? next : null);
   };
   const { body, deploys } = settingsPatch(d.from, d);
@@ -124,7 +126,7 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
         <AccessFields value={d.access} stored={!!d.from.has_access_secret} onChange={(access) => change({ access })} /></section>}
       <section><h2 className="ap-h">Display name</h2><Input aria-label="Display name" value={d.name} maxLength={128} placeholder={app.slug} onChange={(e) => change({ name: e.target.value })} /></section>
       </Fields>
-      <SaveBar show={Object.keys(body).length > 0} busy={saving} deploys={deploys && app.state !== 'stopped' && !!app.deployments?.length} live={['replicas', 'watch_paths', 'sleep_after_minutes', 'access_mode', 'access_secret'].some((k) => k in body)} err={err} onSave={save} onReset={() => { form.edit(null); setResets((n) => n + 1); }} />
+      <SaveBar show={Object.keys(body).length > 0} busy={saving} deploys={deploys && app.state !== 'stopped' && !!app.deployments?.length} live={['replicas', 'watch_paths', 'sleep_after_minutes', 'access_mode', 'access_secret'].some((k) => k in body)} say={body.source && !deploys ? 'Saving does not redeploy the app. The login is used from the next deploy.' : undefined} err={err} onSave={save} onReset={() => { form.edit(null); setResets((n) => n + 1); }} />
       <section className="ap-delete"><h2 className="ap-h">Delete app</h2><Button variant="danger-outline" onClick={del}>Delete</Button></section>
     </div>
   );

@@ -350,6 +350,16 @@ test('an image with a login: what is saved, kept, changed and removed, and what 
     [{ ...blank, password: 'p' }, { kind: 'image', image }, 'Enter the user name.'],
     [{ ...blank, user: 'a:b', password: 'p' }, { kind: 'image', image, username: 'a:b', token: 'p' }, 'A user name has no colon.'],
   ] as const) assert.deepEqual([sourceOf(form), sourceProblem(form)], [source, problem]);
+  // No release has the login, so with the same image nothing is deployed for it.
+  const app = (source: any) => ({ id: 'app_1', slug: 'shop', state: 'running', port: 80, url: '', source } as App);
+  const open = app({ kind: 'image', image }), locked = app({ kind: 'image', image, username: 'robot', has_token: true });
+  for (const [a, edit, more, deploys] of [
+    [open, { user: 'robot', password: 'p' }, {}, false], [locked, { password: 'new' }, {}, false], [locked, { user: '' }, {}, false], [locked, { user: '' }, { name: 'Shop' }, false],
+    [locked, { user: '', image: 'nginx:1.27' }, {}, true], [locked, { password: 'new', image: 'r.example.com/acme/web:2' }, {}, true], [locked, { password: 'new' }, { start: 'node a.js' }, true],
+  ] as const) {
+    const d = draftOf({ ...a, start_cmd: null }), patch = settingsPatch({ ...a, start_cmd: null }, { ...d, ...more, source: { ...d.source, ...edit } });
+    assert.deepEqual([!!patch.body.source, patch.deploys], [true, deploys], JSON.stringify([edit, more]));
+  }
   for (const one of ['web:1', 'docker.io/library/web:2', 'index.docker.io/web@sha256:ab']) assert.equal(imageRepository(one), 'docker.io/library/web');
   assert.equal(imageRepository('R.example.com:5000/acme/web'), 'r.example.com:5000/acme/web');
   // A token typed for a repository is not sent to a registry, nor the other way round.

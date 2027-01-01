@@ -59,3 +59,18 @@ it('app_deploy removes the login without naming an image, deploys nothing, and s
   expect(m.calls.length).toBe(sent);
   await close();
 });
+
+it('app_deploy says when an API from before drops the login', async () => {
+  let kept: object = { kind: 'image', image };
+  const answer = () => ({ status: 200, json: { ...app, source: kept, redeploy_queued: true, deployment: { id: 'dpl_3', seq: 3, status: 'queued' } } });
+  const m = routeMock([{ method: 'PATCH', path: '/v1/apps/app_1', respond: answer }, { method: 'POST', path: '/v1/apps', respond: answer }]);
+  const { client, close } = await connectServer(new Platinum({ token: 'x', apiUrl: 'http://mock', fetch: m.fetch, retries: 0 }), { permissions: [...ALL_PERMISSIONS], toolsets: ['apps'] });
+  const login = { kind: 'image', image, username: 'robot', token };
+  const note = async (source: object) => Promise.all([{ app_id: 'app_1', source }, { slug: 'web', port: 3000, source }].map(async (args) => (await callTool(client, 'app_deploy', args as any)).structuredContent?.note));
+  const said = expect.stringContaining('image logins are not available yet on this API');
+  expect(await note(login)).toEqual([said, said]);
+  expect(await note({ kind: 'image', image })).toEqual([undefined, undefined]);
+  kept = app.source;
+  expect(await note(login)).toEqual([undefined, undefined]);
+  await close();
+});

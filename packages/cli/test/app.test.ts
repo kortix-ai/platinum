@@ -228,6 +228,18 @@ describe('pt app', () => {
     for (const r of [made, flag, bad]) expect(r.out + r.err).not.toMatch(/giga-mark|other-mark/);
   });
 
+  test('a server that drops the login of an image is told apart, before a deploy is waited for; one that could not be read is not', async () => {
+    const image = 'r.example.com/acme/web:1', env = { PT_APP_IMAGE_TOKEN: 'giga-mark' }, login = ['--image', image, '--image-user', 'robot', '--wait'];
+    const both = () => Promise.all([ptWith(env, 'deploy', 'app_1', ...login), ptWith(env, 'create', 'shop', '--port', '80', '--start-cmd', 'node a.js', ...login)]);
+    source = { kind: 'image', image };
+    const dropped = await both();
+    for (const r of dropped) expect([r.code, r.err.includes('this server does not support image logins'), (r.out + r.err).includes('giga-mark'), r.err.includes('is live')]).toEqual([1, true, false, false]);
+    expect(dropped[1]!.err).toContain('created shop → app_1');
+    for (source of [{ kind: 'image', image, username: 'robot', has_token: true }, undefined]) for (const r of await both()) expect([r.code, r.err.includes('is live')]).toEqual([0, true]);
+    source = { kind: 'image', image };
+    expect((await pt('deploy', 'app_1', '--image', image)).code).toBe(0);
+  });
+
   test('set --clear-image-login names no image, so none that was read before is put back, and says when it was refused', async () => {
     const clear = () => pt('set', 'app_1', '--clear-image-login', '--name', 'Shop');
     expect((await clear()).code).toBe(0);

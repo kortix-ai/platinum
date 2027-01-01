@@ -83,6 +83,24 @@ const BAD_BUILD_CONTEXT =
   /template\.patch: stage files\[\d+\] \([^)]{0,300}\): gunzip \S{1,300}: gzip: invalid header|extract build context:[\s\S]{0,400}?(gzip: invalid header|invalid compressed data|not in gzip format|unexpected end of file|unexpected eof in archive|does not look like a tar archive)/i;
 
 /**
+ * What podman prints when the registry wants a login, or refuses the one it got: the forms host-agent registry_login.go
+ * lists (pullStatus, pullFailures). A registry says it of an image that does not exist, too.
+ *
+ * It is looked for in a whole build log, which holds what the owner's own steps print. So a bare "denied:" or "401" is not
+ * enough: it has to follow what podman was doing. In lower case, and in the syntax that JavaScript and Postgres share, as
+ * the build_failed alert matches it too (scripts/alert-cron.ts).
+ */
+const REFUSED_STATUS = '(?:invalid status code from registry|(?:received )?unexpected http status:|(?:received )?unexpected status code|statuscode:) 40[13]';
+export const WANTS_LOGIN = [
+  'unauthorized: authentication required',
+  'requested access to the resource is denied',
+  'unable to retrieve auth token: invalid username/password',
+  `requesting bearer token: ${REFUSED_STATUS}`,
+  `(?:reading manifest \\S+ in|pinging container registry) \\S+: (?:${REFUSED_STATUS}|(?:errors:\\s+)?(?:unauthorized|denied|authentication required)(?::|\\s|$))`,
+].join('|');
+export const LOGIN_WANTED = new RegExp(WANTS_LOGIN, 'i');
+
+/**
  * The denylist, as DATA rather than a wall of `||`.
  *
  * Every entry carries a `sample`: the canonical text that must match it. That is
@@ -104,7 +122,7 @@ const BAD_BUILD_CONTEXT =
  */
 export const TERMINAL_BUILD_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; sample: string; host?: true }> = [
   { name: 'boot_test', re: /failed boot test|\[boot-test\] failed/, sample: 'failed boot test', host: true },
-  { name: 'bad_image_ref', re: /invalid reference format|manifest unknown|name unknown|(unauthorized|reading manifest \S+ in \S+): authentication required|requested access to the resource is denied|requesting bearer token: invalid status code from registry 403|repository name must be lowercase/, sample: 'invalid reference format' },
+  { name: 'bad_image_ref', re: new RegExp(`invalid reference format|manifest unknown|name unknown|${WANTS_LOGIN}|repository name must be lowercase`), sample: 'invalid reference format' },
   { name: 'eperm_or_arch', re: /operation not permitted|unsupported architecture|unsupported .* arch/, sample: 'operation not permitted', host: true },
   { name: 'disk_full', re: /no space left on device|enospc/, sample: 'no space left on device', host: true },
   { name: 'rootfs_size_cap', re: /built image needs \d+ mb[^\n]*template size cap is \d+ mb/, sample: 'ERROR: built image needs 27620 MB (image 19546 MB + headroom) but the template size cap is 20480 MB. Shrink the image or raise the cap.' },
@@ -149,9 +167,6 @@ export const TERMINAL_BUILD_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; 
   // The same registry, image and login on every host (IMAGE_NOT_GIVEN below).
   { name: 'image_not_given', re: /the registry refused the login for |the registry has no image |the registry is at a private address, |the login for \S+ was removed from the app/, sample: 'the registry refused the login for registry.example.com/acme/web:1' },
 ];
-
-/** What a pull says when the registry wants a login first. Some say it of an image that does not exist, too. */
-export const LOGIN_WANTED = /(unauthorized|reading manifest \S+ in \S+): authentication required|requested access to the resource is denied|requesting bearer token: invalid status code from registry 40[13]/i;
 
 /**
  * Did the build fail because the TENANT'S OWN command failed, rather than
@@ -285,7 +300,7 @@ export const TENANT_RUN_STEP_FAILURE =/while running runtime: exit status/;
  * reference and their credentials; we own the host's registry configuration.
  */
 const TENANT_INPUT_UNUSABLE =
-  /requested access to the resource is denied|requesting bearer token: invalid status code from registry 403|(unauthorized|reading manifest \S+ in \S+): authentication required|manifest unknown|name unknown|invalid reference format|repository name must be lowercase|repository .{0,200}?not found|could not read username|invalid username or password|permission denied \(publickey\)/i;
+  /manifest unknown|name unknown|invalid reference format|repository name must be lowercase|repository .{0,200}?not found|could not read username|invalid username or password|permission denied \(publickey\)/i;
 
 /**
  * The host killed the tenant's `podman build` because it ran past the
@@ -405,7 +420,7 @@ export function isTenantBuildFault(errorMessage?: string | null, buildLogs?: str
   // a .tar.gz, the host refused their Containerfile before podman ran, or the
   // build outgrew its own store or the memory a build may use, or the registry
   // did not give the image.
-  return TENANT_RUN_STEP_FAILURE.test(both) || TENANT_INPUT_UNUSABLE.test(both) || BAD_BUILD_CONTEXT.test(both)
+  return TENANT_RUN_STEP_FAILURE.test(both) || LOGIN_WANTED.test(both) || TENANT_INPUT_UNUSABLE.test(both) || BAD_BUILD_CONTEXT.test(both)
     || isTenantBuildTimeout(errorMessage) || CONTAINERFILE_REFUSED.test(errorMessage ?? '') || RAILPACK_FAILED.test(errorMessage ?? '')
     || OWN_STORE_FULL.test(errorMessage ?? '') || IMAGE_NOT_GIVEN.test(errorMessage ?? '') || BUILD_MEMORY.test(errorMessage ?? '');
 }

@@ -598,6 +598,32 @@ test('the login of an image is asked for behind Private image, kept by its user 
   assert.deepEqual(sent, [{ kind: 'image', image, username: 'robot', token: 'open sesame' }, { kind: 'image', image: 'r.example.com/acme/web:2', username: 'robot' }, { kind: 'image', token: null }]);
 });
 
+test('a password typed before its user name stays, the bar says a login alone deploys nothing, and one added elsewhere shows', async () => {
+  const image = 'r.example.com/acme/web:1', sent: any[] = [], live = { deployments: [{ id: 'dpl_1', seq: 1, status: 'live' } as any], currentDeploymentId: 'dpl_1' };
+  let app: App = { ...APP, ...live, source: { kind: 'image', image } };
+  const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, source: { kind: 'image', image, username: 'robot', has_token: true } }); };
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ press, type, field, text, button, settle }) => {
+    await settle(); await press(/^Private image$/);
+    for (const typed of ['o', 'op', 'open sesame']) { await type('Password or access token', typed); assert.equal(field('Password or access token').value, typed); }
+    await type('User name', 'robot'); assert.equal(field('Password or access token').value, 'open sesame');
+    assert.match(text(), /does not redeploy the app\. The login is used from the next deploy/); assert.doesNotMatch(text(), /Save and redeploy|Saving redeploys/); assert.ok(button(/^Save$/));
+    await type('Image', 'r.example.com/acme/web:2'); assert.match(text(), /Saving redeploys the app/); assert.ok(button(/^Save and redeploy$/));
+    await type('Image', image); await press(/^Save$/);
+  });
+  assert.deepEqual(sent, [{ source: { kind: 'image', image, username: 'robot', token: 'open sesame' } }]);
+  app = { ...app, source: { kind: 'image', image } };
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ settle, polls, node, field }) => {
+    await settle(); assert.equal(node.querySelector('input[type="password"]'), null);
+    app = { ...app, source: { kind: 'image', image, username: 'robot', has_token: true } };
+    await act(async () => polls.splice(0).forEach((poll) => poll())); await settle();
+    assert.equal(field('User name').value, 'robot');
+  });
+  await mount({ get: async () => [] }, <NewApp />, async ({ press, type, field }) => {
+    await press(/^Docker image$/); await press(/^Private image$/); await type('Password or access token', 'open'); await type('Image', image);
+    assert.equal(field('Password or access token').value, 'open');
+  });
+});
+
 for (const [label, field] of [['Release command', 'release_cmd'], ['Start command', 'start_cmd']]) test(`the ${label.toLowerCase()} is saved from Settings, and is not there with an API that has none`, async () => {
   let app: App = { ...APP, [field]: null }; const sent: any[] = [];
   const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ...body }); };
