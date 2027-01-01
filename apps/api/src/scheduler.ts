@@ -3,11 +3,12 @@
 
 import { cpuFeaturesGate, type CpuFeatures } from './cpuFeatures';
 import { db } from './db/client';
+import { requestScope } from './db/backgroundStatements';
 import { inOrder, pipelinedTransaction } from './db/pipeline';
 import { fulfilled, KeyedBatcher, logBatchFailure, provenRolledBack, rejected, RESERVE_BATCH_MAX } from './gateBatch';
 import { PostgresJsTransaction } from 'drizzle-orm/postgres-js';
 import { PgDialect } from 'drizzle-orm/pg-core';
-import { hostCommands, hostRecentReservations, hosts, orgSecrets, sandboxes, sandboxSecretBindings, templates } from './db/schema';
+import { hostCapacityGivebacks, hostCommands, hostRecentReservations, hosts, orgSecrets, sandboxes, sandboxSecretBindings, templates } from './db/schema';
 import { and, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import { cfgNumber, cfgBool, cfgJson, K, ORG_RAM_OVERCOMMIT_MAX, POOL_RAM_RATIO_MAX, POOL_RAM_RATIO_MIN } from './config';
 import { waitingHostIds } from './commandWake';
@@ -184,9 +185,113 @@ function recentReserved(column: AllocColumn): SQL {
                         WHERE r.host_id = h.id AND r.at > now() - make_interval(secs => ${RESERVATION_GRACE_S})), 0)`;
 }
 
-/** The recomputed value of one *_allocated column of hosts `h` from its live sum (see RESERVATION_GRACE_S). */
-export function recomputedAllocation(column: AllocColumn, live: SQL): SQL {
-  return sql`GREATEST(${live}, LEAST(h.${sql.raw(column)}, ${live} + ${recentReserved(column)}))`;
+/**
+ * The recomputed value of one *_allocated column of hosts `h` from its live sum (see RESERVATION_GRACE_S). `given`:
+ * the room its delete reports gave back and the statement took from host_capacity_givebacks (givebacksTakenFor), taken
+ * off first, as their per-report UPDATEs would have before the recompute (hosts.capacity_giveback_setwise).
+ */
+export function recomputedAllocation(column: AllocColumn, live: SQL, given: SQL = sql`0`): SQL {
+  const current = sql`GREATEST(h.${sql.raw(column)} - ${given}, 0)`;
+  return sql`GREATEST(${live}, LEAST(${current}, ${live} + ${recentReserved(column)}))`;
+}
+
+/**
+ * CTEs `g` and `gs` for a statement that recomputes or folds the counters of the hosts `targets` (a query of host
+ * ids): the given-back rows of those hosts, taken (deleted) by this very statement, and their sums per host (gs.host_id,
+ * gs.cpu, gs.ram_mb, gs.disk_gb, gs.gpus). Taken in the statement that reads the live sum, with its snapshot: a row is
+ * there exactly when its report committed, and its sandbox is then out of the live sum. A row another statement takes
+ * at the same time is taken once (the second DELETE skips it).
+ */
+export function givebacksTakenFor(targets: SQL): SQL {
+  return sql`g AS (
+      DELETE FROM ${hostCapacityGivebacks} gb WHERE gb.host_id IN (${targets})
+      RETURNING gb.host_id, gb.cpu, gb.ram_mb, gb.disk_gb, gb.gpus
+    ), gs AS (
+      SELECT host_id, SUM(cpu)::int AS cpu, SUM(ram_mb)::int AS ram_mb, SUM(disk_gb)::int AS disk_gb, SUM(gpus)::int AS gpus,
+             count(*)::int AS n
+        FROM g GROUP BY host_id
+    )`;
+}
+
+/**
+ * The fold of host `hostId`'s given-back rows into its counters (hosts.capacity_giveback_setwise): ONE statement takes
+ * them all and takes their sums off the row's *_allocated counters, each never below 0, as the per-report UPDATEs
+ * (releaseCapacitySql) would one after another (for room given back, max(max(c - a, 0) - b, 0) = max(c - a - b, 0)).
+ * One row lock of the host per fold, however many reports it carries.
+ */
+export function foldCapacityGivebacksSql(hostId: string): SQL {
+  return sql`
+    WITH ${givebacksTakenFor(sql`SELECT ${hostId}::text`)}
+    UPDATE ${hosts} h
+       SET cpu_allocated     = GREATEST(h.cpu_allocated - gs.cpu, 0),
+           ram_allocated_mb  = GREATEST(h.ram_allocated_mb - gs.ram_mb, 0),
+           disk_allocated_gb = GREATEST(h.disk_allocated_gb - gs.disk_gb, 0),
+           gpu_allocated     = GREATEST(h.gpu_allocated - gs.gpus, 0)
+      FROM gs
+     WHERE h.id = gs.host_id
+    RETURNING gs.n
+  `;
+}
+
+// The hosts with a fold due in this process, each once: in flight (running), or waiting for one of the
+// FOLDS_AT_ONCE. The reports that land while a host's fold is in flight are taken by one more fold, queued behind the
+// hosts already waiting.
+const FOLDS_AT_ONCE = 2;
+const folding = new Map<string, { again: boolean; running: boolean }>();
+const foldQueue: string[] = [];
+let foldsRunning = 0;
+/** Counters for /metrics and tests: folds sent, the given-back rows they took, and the folds that failed (their rows
+ *  stay for the next fold or recompute). */
+export const capacityFoldStats = { folds: 0, rows: 0, failed: 0 };
+/** Tests: the hosts with a fold in flight or waiting in this process. */
+export const capacityFoldsInFlight = (): number => folding.size;
+/** Tests only. hold: no fold is sent, as when the process that committed the reports died before folding them. */
+export const capacityFoldTestSeams = { hold: false };
+
+/**
+ * Fold host `hostId`'s given-back rows soon (foldCapacityGivebacksSql): at once when no fold of it is due in this
+ * process, else once more after the one in flight (behind the hosts waiting), which then takes every row committed
+ * meanwhile. A burst of N
+ * reports for one host thus costs about two statements on its row instead of N. At most FOLDS_AT_ONCE folds run at once
+ * per process, the rest wait in order: each holds a connection while it waits for its host's row. Sent outside any
+ * request's scope, on the background lane where the process has one (db/client.ts), so they hold none of the request
+ * pool. Never throws; a failed fold leaves its rows for the next fold of the host or the capacity recompute
+ * (reconcileHostCapacity, reconciler.ts recomputeRegionHostCapacity), which takes them in the statement that
+ * recomputes the counters.
+ */
+export function scheduleCapacityFold(hostId: string): void {
+  if (capacityFoldTestSeams.hold) return;
+  const f = folding.get(hostId);
+  if (f) { if (f.running) f.again = true; return; }   // one waiting takes every row committed until it runs
+  folding.set(hostId, { again: false, running: false });
+  foldQueue.push(hostId);
+  pumpCapacityFolds();
+}
+
+function pumpCapacityFolds(): void {
+  while (foldsRunning < FOLDS_AT_ONCE && foldQueue.length) {
+    const hostId = foldQueue.shift()!;
+    const state = folding.get(hostId)!;
+    state.running = true;
+    foldsRunning++;
+    requestScope.exit(() => void (async () => {
+      try {
+        capacityFoldStats.folds++;
+        const r: any = await db.execute(foldCapacityGivebacksSql(hostId));
+        capacityFoldStats.rows += Number((r as any[])?.[0]?.n ?? 0);
+      } catch (e: any) {
+        capacityFoldStats.failed++;
+        console.warn(`[capacity] fold of ${hostId}'s given-back room failed (the next fold or recompute takes it): ${e?.message ?? e}`);
+      } finally {
+        // Reports landed while it ran: one more fold, at the back of the line, so a host with a steady stream of reports
+        // does not keep a slot from the others.
+        if (state.again) { state.again = false; state.running = false; foldQueue.push(hostId); }
+        else folding.delete(hostId);
+        foldsRunning--;
+        pumpCapacityFolds();
+      }
+    })());
+  }
 }
 
 /** The recent reservations older than the grace: nothing reads them any more. */
@@ -216,28 +321,36 @@ export async function reconcileHostCapacity(excludeSandboxId: string | null = nu
          AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
          AND ${excludeSandboxId ? sql`${sandboxes.id} <> ${excludeSandboxId}` : sql`true`}
        GROUP BY host_id
-    )
+    ), ${givebacksTakenFor(sql`SELECT host_id FROM live`)}
     UPDATE hosts h
-       SET cpu_allocated     = ${recomputedAllocation('cpu_allocated', sql`COALESCE(l.cpu, 0)`)},
-           ram_allocated_mb  = ${recomputedAllocation('ram_allocated_mb', sql`COALESCE(l.ram_mb, 0)`)},
-           disk_allocated_gb = ${recomputedAllocation('disk_allocated_gb', sql`COALESCE(l.disk_gb, 0)`)},
-           gpu_allocated     = ${recomputedAllocation('gpu_allocated', sql`COALESCE(l.gpus, 0)`)}
-      FROM live l
+       SET cpu_allocated     = ${recomputedAllocation('cpu_allocated', sql`COALESCE(l.cpu, 0)`, sql`COALESCE(gs.cpu, 0)`)},
+           ram_allocated_mb  = ${recomputedAllocation('ram_allocated_mb', sql`COALESCE(l.ram_mb, 0)`, sql`COALESCE(gs.ram_mb, 0)`)},
+           disk_allocated_gb = ${recomputedAllocation('disk_allocated_gb', sql`COALESCE(l.disk_gb, 0)`, sql`COALESCE(gs.disk_gb, 0)`)},
+           gpu_allocated     = ${recomputedAllocation('gpu_allocated', sql`COALESCE(l.gpus, 0)`, sql`COALESCE(gs.gpus, 0)`)}
+      FROM live l LEFT JOIN gs ON gs.host_id = l.host_id
      WHERE h.id = l.host_id
   `);
   await db.execute(sql`
+    WITH idle AS (
+      SELECT h0.id FROM hosts h0
+       WHERE NOT EXISTS (
+         SELECT 1 FROM ${sandboxes} s
+          WHERE s.host_id = h0.id AND s.deleted_at IS NULL
+            AND s.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
+            AND ${excludeSandboxId ? sql`s.id <> ${excludeSandboxId}` : sql`true`}
+       )
+         -- A host with given-back rows is taken too, whatever its counters: a row left behind would otherwise be
+         -- folded later into counters that have taken new reservations since (givebacksTakenFor).
+         AND (h0.cpu_allocated > 0 OR h0.ram_allocated_mb > 0 OR h0.disk_allocated_gb > 0 OR h0.gpu_allocated > 0
+              OR EXISTS (SELECT 1 FROM ${hostCapacityGivebacks} gb0 WHERE gb0.host_id = h0.id))
+    ), ${givebacksTakenFor(sql`SELECT id FROM idle`)}
     UPDATE hosts h
-       SET cpu_allocated     = ${recomputedAllocation('cpu_allocated', sql`0`)},
-           ram_allocated_mb  = ${recomputedAllocation('ram_allocated_mb', sql`0`)},
-           disk_allocated_gb = ${recomputedAllocation('disk_allocated_gb', sql`0`)},
-           gpu_allocated     = ${recomputedAllocation('gpu_allocated', sql`0`)}
-     WHERE NOT EXISTS (
-       SELECT 1 FROM ${sandboxes} s
-        WHERE s.host_id = h.id AND s.deleted_at IS NULL
-          AND s.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
-          AND ${excludeSandboxId ? sql`s.id <> ${excludeSandboxId}` : sql`true`}
-     )
-       AND (h.cpu_allocated > 0 OR h.ram_allocated_mb > 0 OR h.disk_allocated_gb > 0 OR h.gpu_allocated > 0)
+       SET cpu_allocated     = ${recomputedAllocation('cpu_allocated', sql`0`, sql`COALESCE(gs.cpu, 0)`)},
+           ram_allocated_mb  = ${recomputedAllocation('ram_allocated_mb', sql`0`, sql`COALESCE(gs.ram_mb, 0)`)},
+           disk_allocated_gb = ${recomputedAllocation('disk_allocated_gb', sql`0`, sql`COALESCE(gs.disk_gb, 0)`)},
+           gpu_allocated     = ${recomputedAllocation('gpu_allocated', sql`0`, sql`COALESCE(gs.gpus, 0)`)}
+      FROM idle i LEFT JOIN gs ON gs.host_id = i.id
+     WHERE h.id = i.id
   `);
 }
 
@@ -1553,15 +1666,17 @@ function candidateHostsWhere(
  * lottery draw. A read: nothing is locked or reserved. Each key is the ORDER BY's
  * own text (scheduler.burstSpread.test.ts renders both and holds them equal), so
  * with no uncommitted placement of this process anywhere the pick is the one
- * allocationStatement would make.
+ * allocationStatement would make. Only a create kept apart from others (KeepApart)
+ * reads one more: k_apart, how many of them each host has.
  */
-function spreadRankStatement(req: { cpu: number; ramMb: number; diskGb: number; gpuType?: string | null; runtime?: string | null; excludeGpuHosts?: boolean; preferSnapshotRestores?: boolean }, a: PlacementArgs, pool: string): SQL {
+function spreadRankStatement(req: { cpu: number; ramMb: number; diskGb: number; gpuType?: string | null; runtime?: string | null; excludeGpuHosts?: boolean; preferSnapshotRestores?: boolean }, a: PlacementArgs, pool: string, apart: KeepApart | null): SQL {
   const prefer = a.preferHosts.length ? a.preferHosts : null;
   const polling = a.pollingHostIds && a.pollingHostIds.length ? a.pollingHostIds : null;
   return sql`
     SELECT id,
       ${noGpuRank(a.gpus) ? sql`${noGpuRank(a.gpus)}::int` : sql`0`} AS k_no_gpu,
-      ${a.preferSnap
+      ${apart ? sql`cardinality(array_positions(ARRAY(${apart.hosts}), ${hosts.id})) AS k_apart,
+      ` : sql``}${a.preferSnap
         ? snapshotRank(a.preferSnap)
         : sql`0`} AS k_snapshot,
       ${a.preferTpl || a.preferTplId
@@ -1613,9 +1728,10 @@ type ScheduleRequest = GpuAsk & {
     cpu: number; ramMb: number; diskGb: number;
     region?: string | null;
     // THE BURST-SPREAD PICK (reserveSpread): a customer create of an org with
-    // schedBurstSpread on passes its BurstSpread here, and is placed by the
-    // two-phase pick that counts this process's uncommitted placements in each
-    // host's depth. Absent or null = allocationStatement's pick, unchanged.
+    // schedBurstSpread on, or one kept apart from others (KeepApart), passes its
+    // BurstSpread here, and is placed by the two-phase pick that counts this
+    // process's uncommitted placements in each host's depth. Absent or null =
+    // allocationStatement's pick, unchanged.
     burstSpread?: BurstSpread | null;
     // flags.create_gate_batch (gateBatch.ts): the burst-spread pick's reservation,
     // outside a transaction, that queues behind two of its host's in flight goes
@@ -2100,11 +2216,28 @@ export function reserveHostStatements(req: ScheduleRequest, admitted?: SQL, reme
 // process counts once its host command commits. A burst split over several
 // processes spreads within each of them.
 
+/**
+ * KEPT APART: sandboxes that serve as one, the VMs of an app's release (apps/vms.ts keptApart), and are to run on
+ * different hosts, so that a host that dies takes as few of them as can be. `group` names them in this process, and
+ * `hosts` selects the host of each one there is.
+ *
+ * Nothing else would: a new release's image is on the host that built it and on no other, template locality sends
+ * every VM there, and a deploy asks for all of them at the same moment. So such a create takes the pick above, which
+ * then puts the host with the fewest of its group first. Those there are it reads with the ranking; those this process
+ * is placing right now are in its notes, so creates of one moment see each other.
+ *
+ * A REORDER, never a filter: the candidates are the same, and what the pick does not place is placed as any other
+ * create is (reserveSpread). The key is below noGpuRank, as a GPU host stays the last resort, and above the locality
+ * keys, which bring the group together: a host without the image fetches it, so the VM there boots later. Within a pool
+ * tier, as every key. A create that is in no group reads none of this, and its statements stay as they are.
+ */
+export type KeepApart = { group: string; hosts: SQL };
+
 /** One placement made by the burst-spread pick whose host command is not committed yet. */
-export type SpawnNote = { hostId: string; at: number; committedAt: number | null };
+export type SpawnNote = { hostId: string; at: number; committedAt: number | null; group?: string };
 /** One create's placements under the burst-spread pick (ScheduleRequest.burstSpread), settled when it ends. */
-export type BurstSpread = { notes: SpawnNote[] };
-export const newBurstSpread = (): BurstSpread => ({ notes: [] });
+export type BurstSpread = { notes: SpawnNote[]; apart: KeepApart | null };
+export const newBurstSpread = (apart: KeepApart | null = null): BurstSpread => ({ notes: [], apart });
 
 // WHICH CREATES ARE A BURST (flags.sched_burst_spread_adaptive). A create is in a
 // burst when another create of the same org is IN FLIGHT in this process: it
@@ -2172,7 +2305,7 @@ const COMMITTED_NOTE_GRACE_MS = 5_000;
 const spawnNotes = new Set<SpawnNote>();
 
 function noteSpawn(spread: BurstSpread, hostId: string, now = performance.now()): SpawnNote {
-  const n: SpawnNote = { hostId, at: now, committedAt: null };
+  const n: SpawnNote = { hostId, at: now, committedAt: null, group: spread.apart?.group };
   spawnNotes.add(n);
   spread.notes.push(n);
   return n;
@@ -2184,8 +2317,8 @@ function forgetSpawn(spread: BurstSpread, n: SpawnNote): void {
   if (i >= 0) spread.notes.splice(i, 1);
 }
 
-/** Per host, this process's placements that a read sent at `sentAt` cannot see as committed host commands. */
-export function uncommittedSpawns(sentAt: number, now = performance.now()): Map<string, number> {
+/** Per host, this process's placements that a read sent at `sentAt` cannot see as committed host commands. `group`: only those of it. */
+export function uncommittedSpawns(sentAt: number, now = performance.now(), group?: string): Map<string, number> {
   const by = new Map<string, number>();
   for (const n of spawnNotes) {
     if (now - n.at >= SPAWN_NOTE_MAX_MS || (n.committedAt !== null && now - n.committedAt >= COMMITTED_NOTE_GRACE_MS)) {
@@ -2194,6 +2327,7 @@ export function uncommittedSpawns(sentAt: number, now = performance.now()): Map<
     }
     // Committed before the read was sent: the read counts its host command itself.
     if (n.committedAt !== null && n.committedAt <= sentAt) continue;
+    if (group !== undefined && n.group !== group) continue;
     by.set(n.hostId, (by.get(n.hostId) ?? 0) + 1);
   }
   return by;
@@ -2224,31 +2358,36 @@ export const lastSpreadHost = (spread: BurstSpread | null | undefined): string |
 
 /** A candidate of spreadRankStatement: allocationStatement's keys, as numbers. */
 export type SpreadCandidate = {
-  id: string; kNoGpu: number; kSnapshot: number; kTemplate: number; kPrefer: number; kPolling: number; depth: number; score: number;
+  id: string; kNoGpu: number; kApart: number; kSnapshot: number; kTemplate: number; kPrefer: number; kPolling: number; depth: number; score: number;
 };
 const spreadCandidate = (r: any): SpreadCandidate => ({
-  id: String(r.id), kNoGpu: Number(r.k_no_gpu), kSnapshot: Number(r.k_snapshot), kTemplate: Number(r.k_template), kPrefer: Number(r.k_prefer),
+  id: String(r.id), kNoGpu: Number(r.k_no_gpu), kApart: Number(r.k_apart ?? 0), kSnapshot: Number(r.k_snapshot), kTemplate: Number(r.k_template), kPrefer: Number(r.k_prefer),
   kPolling: Number(r.k_polling), depth: Number(r.depth), score: Number(r.score),
 });
 
 /**
  * allocationStatement's ORDER BY, key for key, with each candidate's depth
- * raised by this process's uncommitted placements on it. Synchronous on purpose.
+ * raised by this process's uncommitted placements on it. For a create kept apart
+ * from others (KeepApart) the fewest of them come first: kApart, raised by those
+ * of its group (`uncommittedApart`). Synchronous on purpose.
  */
-export function pickSpread(cands: readonly SpreadCandidate[], uncommitted: ReadonlyMap<string, number>): SpreadCandidate | null {
+export function pickSpread(cands: readonly SpreadCandidate[], uncommitted: ReadonlyMap<string, number>, uncommittedApart?: ReadonlyMap<string, number>): SpreadCandidate | null {
   let best: SpreadCandidate | null = null;
   let bestDepth = 0;
+  let bestApart = 0;
   for (const c of cands) {
     const d = c.depth + (uncommitted.get(c.id) ?? 0);
+    const apart = c.kApart + (uncommittedApart?.get(c.id) ?? 0);
     const above = best === null ? true
       : c.kNoGpu !== best.kNoGpu ? c.kNoGpu > best.kNoGpu
+      : apart !== bestApart ? apart < bestApart
       : c.kSnapshot !== best.kSnapshot ? c.kSnapshot > best.kSnapshot
       : c.kTemplate !== best.kTemplate ? c.kTemplate > best.kTemplate
       : c.kPrefer !== best.kPrefer ? c.kPrefer > best.kPrefer
       : c.kPolling !== best.kPolling ? c.kPolling > best.kPolling
       : d !== bestDepth ? d < bestDepth
       : c.score > best.score;
-    if (above) { best = c; bestDepth = d; }
+    if (above) { best = c; bestDepth = d; bestApart = apart; }
   }
   return best;
 }
@@ -2256,9 +2395,15 @@ export function pickSpread(cands: readonly SpreadCandidate[], uncommitted: Reado
 /**
  * reserveHost's tiers under the burst-spread pick: rank, pick and note, reserve
  * the pick. Outside a transaction a pick that lost its race moves on to the next
- * best candidate. Inside one it moves on to the next pool tier, as
- * allocationStatement's path does: Postgres keeps the row lock of a host whose
- * re-check failed, so walking on would hold two hosts' locks to COMMIT.
+ * best candidate. Inside one it moves on to the next pool tier: Postgres keeps
+ * the row lock of a host whose re-check failed, so walking on would hold two
+ * hosts' locks to COMMIT.
+ *
+ * A create kept apart from others (KeepApart) is refused, and leaves a pool, only
+ * where any other create is: what the pick did not place in a tier,
+ * allocationStatement places there, before the next tier. In a transaction that can
+ * lock a second host. It is what that statement does by itself when it waits for its
+ * first choice and loses it: it locks the next best, and keeps both.
  */
 /** The reservation a batched burst create sends for `hostId` (reserveSpread's, outside a transaction). For tests. */
 export function burstReservationFor(req: ScheduleRequest, hostId: string, pool: string): Reservation {
@@ -2271,12 +2416,15 @@ async function reserveSpread(req: ScheduleRequest, spread: BurstSpread, dbOrTx: 
   // The reservation of the chosen host ranks nothing (pinnedPickArgs): with
   // placement.reserve_pick_once a batch of that host's reservations picks once.
   const pinned = cfgBool(K.RESERVE_PICK_ONCE) ? pinnedPickArgs(a) : a;
+  const placed = (r: any, pool: string) => ({ id: r.id, pool, ...(req.returnHostFacts ? { facts: reservedFacts(r) } : {}) });
   for (const pool of poolTiers(req)) {
     const sentAt = performance.now();
-    const left = (await dbOrTx.execute(spreadRankStatement(req, a, pool)) as any[]).map(spreadCandidate);
+    const left = (await dbOrTx.execute(spreadRankStatement(req, a, pool, spread.apart)) as any[]).map(spreadCandidate);
+    // No host of this tier can take it, so the ordinary statement has none to place it on either.
+    if (!left.length) continue;
     while (left.length) {
       // From the pick to its note nothing awaits, so no other pick of this process runs in between.
-      const pick = pickSpread(left, uncommittedSpawns(sentAt))!;
+      const pick = pickSpread(left, uncommittedSpawns(sentAt), spread.apart ? uncommittedSpawns(sentAt, undefined, spread.apart.group) : undefined)!;
       const note = noteSpawn(spread, pick.id);
       let r: any;
       try {
@@ -2286,12 +2434,18 @@ async function reserveSpread(req: ScheduleRequest, spread: BurstSpread, dbOrTx: 
           : await runReservation(reservation, inTx ? dbOrTx : undefined);
       }
       catch (e) { forgetSpawn(spread, note); throw e; }
-      if (r) return { id: r.id, pool, ...(req.returnHostFacts ? { facts: reservedFacts(r) } : {}) };
+      if (r) return placed(r, pool);
       // It filled up, or stopped being a candidate, since the read: nothing was placed there.
       forgetSpawn(spread, note);
       if (inTx) break;
       left.splice(left.indexOf(pick), 1);
     }
+    if (!spread.apart) continue;
+    const r = await runReservation(allocationFor(req, a, pool, undefined, false, null, !inTx), inTx ? dbOrTx : undefined);
+    if (!r) continue;
+    // Noted as a pick is: the next one of this moment is to stay clear of it.
+    noteSpawn(spread, r.id);
+    return placed(r, pool);
   }
   return undefined;
 }

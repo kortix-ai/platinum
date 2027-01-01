@@ -276,7 +276,6 @@ Still open, by priority:
 - **The PTXP link defaults** (`exec`, `localhost`, write under `~`) let any process in a box act as the user on their computer. This is the founder's 2026-11-04 decision; with `exec` off, writes still need an allowlist of folders rather than a denylist to be a boundary.
 - **Admin surface**: the admin IP allowlist covers `/internal/admin/*` but not `/v1/admin` (`clusterRoute`, `cacheNodesAdminRoute`), and takes the client IP from the leftmost `X-Forwarded-For`.
 - **Host bootstrap**: `/install.sh` hands a bootstrap-token holder `EDGE_HMAC_SECRET`, fleet S3 keys and (without `PT_EDGE_DATABASE_URL`) the CP's `DATABASE_URL`; the token is reusable until `/register` and accepted as `?token=`.
-- **`PT_SECRETS_KEY` rotation** re-seals webhook secrets only; app secret env, app git tokens, GitHub PATs and cloud-provider credentials stay under the old key.
 - **Org roles**: any member can list and revoke every org API key and manage webhooks.
 - **Fleet trust**: one CP→host bearer (`PT_VSOCK_PROXY_TOKEN`) and one shared, unconstrained trust bundle; root on one host can impersonate others to the CP.
 - **Guest → private networks**: the guard chain blocks metadata, link-local and loopback only. The egress proxy dials as the host; it refuses loopback, link-local, CGNAT and the sandbox bridge, and an allow-listed name's non-public answers, but not the host's own public addresses.

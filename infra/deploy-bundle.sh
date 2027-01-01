@@ -609,7 +609,7 @@ if grep -q '^PT_TELEMETRY_OWNER_URL="\?http' /etc/platinum/migrate.env 2>/dev/nu
   echo "▶ applying the telemetry store's schema"
   timeout 120 systemd-run --wait --pipe --collect --quiet \
     -p EnvironmentFile=-/etc/platinum.env -p EnvironmentFile=-/etc/platinum/node.env -p EnvironmentFile=/etc/platinum/migrate.env \
-    -p WorkingDirectory=/opt/platinum/apps/api -p RuntimeMaxSec=110 \
+    -p WorkingDirectory=/opt/platinum/apps/api -p RuntimeMaxSec=110 -E PT_DB_SCRIPT_POOL_MAX=4 \
     /root/.bun/bin/bun scripts/telemetry-migrate.ts \
     || echo "WARNING: the telemetry store's schema step failed; the deploy goes on, and saved app logs and charts use only what the store has"
 fi
@@ -791,7 +791,7 @@ if [ ! -f /opt/platinum/apps/api/scripts/prebuild-browser-templates.ts ]; then e
 timeout $((lim + 60)) systemd-run --wait --pipe --collect --quiet \
   -p EnvironmentFile=/etc/platinum.env -p EnvironmentFile=-/etc/platinum/node.env \
   -p WorkingDirectory=/opt/platinum/apps/api -p RuntimeMaxSec=$((lim + 30)) \
-  -E PT_PREBUILD_TIMEOUT_S="$lim" \
+  -E PT_PREBUILD_TIMEOUT_S="$lim" -E PT_DB_SCRIPT_POOL_MAX=4 \
   /root/.bun/bin/bun scripts/prebuild-browser-templates.ts \
   || echo "[prebuild-browser-templates] ended with $?; the keeper builds after the swap"
 exit 0

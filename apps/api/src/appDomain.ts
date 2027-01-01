@@ -30,3 +30,6 @@ export function appScheme(env: Record<string, string | undefined> = process.env)
   const domain = appsDomain(env);
   return env.PT_SBX_PUBLIC_PORT === '80' || domain === 'localhost' || domain.endsWith('.localhost') ? 'http' : 'https';
 }
+
+/** The app's address; '' while app URLs are off. */
+export const appUrl = (slug: string): string => (appsDomain() ? `${appScheme()}://${appAuthority(slug)}/` : '');

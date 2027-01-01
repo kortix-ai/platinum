@@ -1,10 +1,11 @@
-// Whose turn it is when many VMs hang. No database and no guest: both are stood in for, and time runs 50 times as fast.
+// Whose turn it is when many VMs hang, or the database does. No database and no guest: both are stood in for, and time
+// runs 50 times as fast.
 // Run: bun test src/apps/logTrim.test.ts
-import { expect, mock, test } from 'bun:test';
+import { expect, mock, setSystemTime, test } from 'bun:test';
 
 const FASTER = 50, HANG_MS = 2_000 / FASTER, TICK_MS = 8_000 / FASTER;
-let vms: { id: string; app: string; startedAt: string }[] = [];
-mock.module('../db/client', () => ({ db: { execute: async () => vms }, sql: {}, url: '' }));
+let vms: { id: string; app: string; startedAt: string }[] = [], listed = async () => vms;
+mock.module('../db/client', () => ({ db: { execute: () => listed() }, sql: {}, url: '' }));
 /** When each VM was looked at, and how often it was told to trim. */
 const looks = new Map<string, number[]>(), trims = new Map<string, number>();
 const answers = new Map<string, (n: number) => Promise<{ ok: boolean; size: number }>>();
@@ -91,4 +92,23 @@ test('the time between two looks at a VM is at most 10 s, its wait for an answer
   const gaps = vms.flatMap(({ id }) => looks.get(id)!.slice(1).map((at, i) => at - looks.get(id)![i]!));
   expect(gaps.length).toBeGreaterThanOrEqual(5 * 2000);
   expect(Math.max(...gaps)).toBeLessThan(10_000 / FASTER * 1.5); // on a machine that runs other tests as well
+}, 30_000);
+
+test('a list of the VMs that does not come holds up the looks for two minutes, and is not what runs now when it comes after all', async () => {
+  const usual = listed, old = [vm('gone')];
+  let comes = () => {};
+  listed = async () => { listed = usual; await new Promise<void>((r) => { comes = r; }); return old; };
+  const first = logTrimTick();
+  vms = [vm('runs')];
+  for (const { id } of [...old, ...vms]) answers.set(id, async () => ({ ok: true, size: 1 }));
+  try {
+    await ticks(2);
+    expect(times('runs')).toBe(0);
+    setSystemTime(Date.now() + 120_000);
+    await ticks(1);
+    expect(times('runs')).toBe(1);
+    comes();
+    await first; await Promise.all(underWay);
+    expect(times('gone')).toBe(0);
+  } finally { comes(); setSystemTime(); }
 }, 30_000);

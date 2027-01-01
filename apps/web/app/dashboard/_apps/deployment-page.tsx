@@ -8,7 +8,7 @@ import { ArrowSquareOut, ClockCounterClockwise, Rocket, X } from '@phosphor-icon
 import { Button, Segmented } from '@/components/ui/button';
 import { Alert, Skeleton } from '@/components/ui/feedback';
 import {
-  appsHref, canCancel, canRollBack, deploymentState, durationOf, elapsed, errorOf, ERROR_TITLE, fmtDuration, isActive, releaseTitle, STEP_LABEL, stepsOf, type App, type Deployment, type Step,
+  appsHref, canCancel, canRollBack, deploymentState, durationOf, elapsed, errorOf, ERROR_TITLE, extraUrls, fmtDuration, isActive, releaseTitle, STEP_LABEL, stepsOf, type App, type Deployment, type Step,
 } from '@/lib/apps';
 import { Ago, Blank, CommitMeta, DeployBadge, hostOf, LinkButton, LoadError, NewTab, StaleNote, StepIcon, Trigger, useApps, useAppActions, useLive, useNow } from './parts';
 import { appCrumbs, Crumbs } from './app-page';
@@ -40,6 +40,8 @@ export function DeploymentPage({ app, id, actions }: { app: App; id: string; act
   const ran = telemetry && d.source?.kind !== 'static' && stepsOf(d).some((s) => s.name === 'boot' && (s.status === 'running' || s.status === 'done' || s.status === 'failed'));
   const which = ran && <Segmented name="deployment-log" label="Log" value={shown} onChange={setShown} options={[{ value: 'build', label: 'Build log' }, { value: 'runtime', label: 'Runtime log' }]} />;
   const newest = !app.deployments?.length || app.deployments[0].id === d.id;
+  // Offered once: not on an older deployment, nor when the port was changed since, nor on a preview, whose port is its app's.
+  const fix = newest && !app.preview_of && e?.listens_on !== app.port ? e?.listens_on : undefined;
   return (
     <div className="ap-page">
       {error && <StaleNote error={error} retry={reload} />}
@@ -54,17 +56,20 @@ export function DeploymentPage({ app, id, actions }: { app: App; id: string; act
           {canRollBack(d) && !app.preview_of && <Button loading={actions.busy === 'rollback'} disabled={!!actions.busy} onClick={() => actions.rollBack(d)}><ClockCounterClockwise aria-hidden />Roll back to this</Button>}
           {!active && newest && <Button variant={d.status === 'failed' || d.status === 'cancelled' ? 'accent' : 'secondary'} loading={actions.busy === 'deploy'} disabled={!!actions.busy} onClick={actions.deploy}><Rocket aria-hidden />Redeploy</Button>}
           {isLive && app.url && app.state !== 'stopped' && <LinkButton href={app.url} target="_blank" rel="noopener noreferrer"><ArrowSquareOut aria-hidden />Visit<span className="sr-only"> {hostOf(app.url)}</span><NewTab /></LinkButton>}
+          {isLive && app.state !== 'stopped' && extraUrls(app).map(([name, url]) => <LinkButton key={name} href={url} title={hostOf(url)} target="_blank" rel="noopener noreferrer"><ArrowSquareOut aria-hidden />Visit {name}<NewTab /></LinkButton>)}
         </div>
       </header>
       <div className="ap-stack">
         {e && d.status === 'failed' && (
           <Alert variant="destructive" title={(e.code && ERROR_TITLE[e.code]) || 'This deployment failed'}
-            actions={(e.code === 'health_failed' || e.code === 'release_failed') && <LinkButton size="sm" href={appsHref({ page: 'app', id: app.preview_of?.app_id ?? app.id, tab: 'settings' })}>Settings</LinkButton>}>
+            actions={fix ? <Button size="sm" loading={actions.busy === 'port'} disabled={!!actions.busy} onClick={() => actions.usePort(fix)}>Use port {fix}</Button>
+              : (e.code === 'health_failed' || e.code === 'release_failed') && <LinkButton size="sm" href={appsHref({ page: 'app', id: app.preview_of?.app_id ?? app.id, tab: 'settings' })}>Settings</LinkButton>}>
             <span className="block whitespace-pre-wrap break-words">{sentence(e.message)}</span>{e.hint && <span className="mt-1 block font-medium">{e.hint}</span>}
           </Alert>
         )}
         {e && d.status === 'cancelled' && <p className="ap-sub">{sentence(e.message)}.</p>}
         {ahead && <Alert title={`Waiting for #${ahead.seq} to finish`} actions={<LinkButton size="sm" href={appsHref({ page: 'deployment', id: app.id, deployment: ahead.id })}>View #{ahead.seq}</LinkButton>}>An app deploys one release at a time. A newer deploy takes this one’s place.</Alert>}
+        {e && d.status === 'queued' && !ahead && <Alert title="Waiting to start">{sentence(e.message)}.</Alert>}
         <ol className="ap-steps" aria-label="Steps">{stepsOf(d, !!app.release_cmd).map((s) => <StepCell key={s.name} s={s} now={now} />)}</ol>
         {ran && shown === 'runtime' ? <ReleaseOutput key={d.id} app={app} d={d} title={which} /> : <section>
           {which && <div className="ap-hrow">{which}</div>}

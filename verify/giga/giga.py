@@ -62,6 +62,11 @@ def select(reg, a, target, required_ids=None):
         allowed = a.cost.split(",") if a.cost else list(target.allow)
         if c.cost not in allowed:
             continue
+        # A check that needs its target set up for it (Check.requires_meta) is not selected until the target's meta
+        # names every key: not a Skip, which a release gate counts against the release.
+        meta = getattr(target, "meta", None) or {}
+        if any(not meta.get(k) for k in getattr(c, "requires_meta", ())):
+            continue
         out.append(c)
     return out
 
@@ -152,7 +157,7 @@ def cmd_catalog(a):
                 selected = select(reg, a, target, result["check_ids"])
                 allowed = {c.id for c in selected}
                 result = {**result, "selected_check_ids": [c.id for c in selected],
-                          "excluded_checks": [{"id": cid, "reason": "excluded by kind/category/cost filters"}
+                          "excluded_checks": [{"id": cid, "reason": "excluded by kind/category/cost filters or target meta"}
                                               for cid in result["check_ids"] if cid not in allowed],
                           "execution_scope": "Giga checks only; suite refs require tests/test.ts resolution",
                           "target_safety": "not evaluated; run retains target, fixture and budget gates",
@@ -184,7 +189,7 @@ def cmd_run(a):
     requested = set(selection["check_ids"]) if selection else {x.strip() for x in (a.check or "").split(",") if x.strip()}
     omitted = requested - {c.id for c in checks}
     if omitted or not checks:
-        print("No valid run: " + ("requested checks unknown or excluded by filters/cost: "
+        print("No valid run: " + ("requested checks unknown or excluded by filters/cost/target meta: "
                                   + ", ".join(sorted(omitted)) if omitted else "no checks selected"),
               file=sys.stderr)
         if selection:
@@ -365,7 +370,7 @@ SERIAL_CHAINS = {
         "sandbox.restore_attach_fast", "sandbox.l2_bind_group_commit", "sandbox.meter_bind_group_commit",
         "template.stateful_page_cache_warm",
         "sandbox.inline_stateful", "guest.srso_org_override", "agents.session_roundtrip",
-        "agents.session_fork",
+        "agents.session_fork", "agents.secret_on_own_host",
     }),
 }
 SERIAL_CHAIN_OF = {cid: name for name, ids in SERIAL_CHAINS.items() for cid in ids}

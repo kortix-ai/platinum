@@ -46,6 +46,17 @@ describe('anonymousPull', () => {
     expect(tokenUrl.searchParams.get('service')).toBe('registry.example.io');
     expect(r.calls[1].auth).toBeNull();
   });
+  test('with an architecture: whether the image runs on it, from the list of its images or, with only one, from its configuration', async () => {
+    const image = (manifest: object, config?: object) => registry((auth, url) => (!auth ? challenge() : Response.json(url.includes('/blobs/') ? config : manifest)));
+    const ask = async (r: ReturnType<typeof image>) => (await anonymousPull('registry.example.io/team/img:1.0', r.f, undefined, 'amd64')).public;
+    const of = (...archs: string[]) => ({ manifests: archs.map((architecture) => ({ platform: { os: 'linux', architecture } })) });
+    expect(await ask(image(of('arm64', 'amd64')))).toBe(true);
+    expect(await ask(image(of('arm64')))).toBe(false);
+    const one = image({ config: { digest: 'sha256:c' } }, { os: 'linux', architecture: 'amd64' });
+    expect(await ask(one)).toBe(true);
+    expect(one.calls.at(-1)).toEqual({ method: 'GET', url: 'https://registry.example.io/v2/team/img/blobs/sha256:c', auth: 'Bearer anon-t' });
+    expect(await ask(image({ config: { digest: 'sha256:c' } }, { os: 'linux', architecture: 'arm64' }))).toBe(false);
+  });
   test('public with no auth at all', async () => {
     expect(await anonymousPull('registry.example.io/team/img:1.0', registry(() => new Response(null, { status: 200 })).f)).toEqual({ public: true });
   });
