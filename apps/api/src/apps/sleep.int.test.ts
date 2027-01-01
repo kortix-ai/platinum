@@ -96,6 +96,20 @@ describe('sleep when idle, wake on a request', () => {
     await remove(a.id);
   });
 
+  dbTest('its owner wakes it with Start: the same VM, no release, and it is idle from then on', async () => {
+    const a = await live({ sleep_after_minutes: 5 });
+    await monitorPass();
+    await idle(a.vm);
+    expect((await rig.call('GET', `/${a.id}`)).body.state).toBe('sleeping');
+    expect((await rig.call('POST', `/${a.id}/start`)).status).toBe(200);
+    await healthy(a.id);
+    expect((await rig.call('GET', `/${a.id}`)).body).toMatchObject({ state: 'running', health: 'healthy', currentSandboxId: a.vm });
+    expect(await releases(a.id)).toBe(1);
+    await enforceIdleStop();
+    expect(await policy(a.vm)).toMatchObject({ state: 'running', auto_stop_minutes: 5 });
+    await remove(a.id);
+  });
+
   dbTest('out of credit, a visit does not wake it: /resume refuses with 402', async () => {
     const a = await live({ sleep_after_minutes: 5 });
     await monitorPass();
@@ -107,6 +121,7 @@ describe('sleep when idle, wake on a request', () => {
       const v = await rig.visit(a.slug);
       expect(v.status).toBe(503);
       expect(rig.wakes.at(-1)).toEqual({ sandboxId: a.vm, status: 402, code: 'insufficient_credits' });
+      expect(await rig.call('POST', `/${a.id}/start`)).toMatchObject({ status: 402, body: { code: 'insufficient_credits' } });
       expect((await policy(a.vm)).state).toBe('stopped');
     } finally {
       await resetConfig(K.BILLING_ENFORCED, 'apps-sleep-test');
@@ -473,10 +488,10 @@ dbTest('a secret in what a VM or its host says of a failed wake, start, stop or 
   };
   const kept = 'refused: [REDACTED] is wrong';
   expect(await after({ probe: { kind: 'unreachable', detail: said } })).toBe(kept);
-  expect(await after({ probe: { kind: 'no_answer', detail: said } })).toBe(kept);
+  expect(await after({ probe: { kind: 'no_answer', detail: said }, vmAnswers: true })).toBe(kept);
   // Unhealthy for long: the recovery's stop is refused.
   await pg`UPDATE app_runtime SET unhealthy_since = now() - interval '5 minutes' WHERE app_id = ${a.id}`;
-  expect(await after({ probe: { kind: 'no_answer', detail: 'hung' }, stopVm: no })).toBe(kept);
+  expect(await after({ probe: { kind: 'no_answer', detail: 'hung' }, vmAnswers: true, stopVm: no })).toBe(`hung, and its VM could not be restarted: ${kept}`);
   // The owner's restart is.
   expect(await after({ stopVm: no }, async () => {
     await pg`UPDATE app_runtime SET detail = 'restarting without its memory' WHERE app_id = ${a.id}`;
@@ -486,7 +501,7 @@ dbTest('a secret in what a VM or its host says of a failed wake, start, stop or 
   await monitorPass();
   await idle(a.vm);
   await after({ startVm: no }, () => rig.call('PATCH', `/${a.id}`, { sleep_after_minutes: null }));
-  expect(await after({ startVm: no })).toBe(kept);
+  expect(await after({ startVm: no })).toBe(`the VM is stopped, and it could not be started: ${kept}`);
   expect((await runtime(a.id)).restarts).toBeLessThan(HEALTH.maxRecoveries);
   await remove(a.id);
 });

@@ -88,7 +88,7 @@ test('the runtime picker offers what can be created, and labels the beta', async
 
 test('a microVM picks a template and a size, and never a region', async () => {
   const f = await open();
-  for (const field of ['Template', 'CPU · cores', 'RAM · MiB', 'Disk · GiB', 'GPUs', 'Auto-archive · days', 'Exit IP', 'Volumes']) {
+  for (const field of ['Template', 'CPU · cores', 'RAM · MiB', 'Disk · GiB', 'CPUGPU', 'Auto-archive · days', 'Exit IP', 'Volumes']) {
     expect(f.text()).toContain(field);
   }
   expect(f.text()).toContain('Runs in eu-west, the template’s region.');
@@ -106,7 +106,7 @@ test('a durable cell asks for a Worker and nothing about its managed runner', as
   await f.pick('cell');
   expect(f.text()).toContain('Worker');
   expect(f.text()).toContain('Platinum runs and sizes the cell’s runner.');
-  for (const field of ['Template', 'CPU · cores', 'RAM · MiB', 'Disk · GiB', 'GPUs', 'Auto-archive · days', 'Exit IP', 'Volumes', 'Runs in']) {
+  for (const field of ['Template', 'CPU · cores', 'RAM · MiB', 'Disk · GiB', 'CPUGPU', 'per hour', 'Auto-archive · days', 'Exit IP', 'Volumes', 'Runs in']) {
     expect(f.text()).not.toContain(field);
   }
   for (const field of ['Auto-stop · min', 'Auto-delete · days', 'Network access', 'Env variables']) {

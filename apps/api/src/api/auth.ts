@@ -38,11 +38,13 @@ import { createInvite, receivedInvitesPredicate, INVITE_TTL_MS, INVITE_EMAIL_UNV
 import { getOrgSuspension, invalidateOrgSuspension, suspendedResponse } from '../orgSuspension';
 import { runnerAppConfigured } from '../runners/github';
 import { agentProfilesEnabled, orgLimits, orgSpecLimits, orgPoolLimits, orgMaxSandboxes, rootDiskCapGb, cellRuntimeEnabled, cfgBool, cfgJson, cfgNumber, K, appsEnabled, browsersEnabled, browserProxySaver, browserProxySaverAds, orgVolumesEnabled, inferenceEnabled, namedInferenceAllowed, ptxpEnabled, runnersOn, signupsPaused } from '../config';
+import { orgGpusHeld } from '../orgPool';
 import { COUNTS_IN_TEMPLATE_LIMIT } from '../contractRebuild';
 import { residentialProxyConfigured } from '../residentialProxy';
 import { residentialTargetingEnabled } from '../residentialGrants';
 import { rateAllow, clientIp, rateIpKey } from '../rateLimit';
 import { telemetryOn } from '../telemetry/store';
+import { previewsOffered } from '../apps/previewSwitch';
 // Count an org's owners behind a row lock on every owner row, inside the
 // caller's transaction. Shared with better-auth's own organization routes
 // (auth/ownerGuard.ts), so both surfaces hold the last owner the same way.
@@ -294,6 +296,8 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Logs and metrics of apps are kept here (telemetry/store.ts): the dashboard then reads those, else a VM's own.
       // The same predicate the routes answer 404 telemetry_off behind. Absent while off.
       ...(appsEnabled(auth.orgId) && telemetryOn() ? { appsTelemetry: true } : {}),
+      // An app can have previews of its pull requests here: the dashboard then shows them. Absent while none can.
+      ...(appsEnabled(auth.orgId) && previewsOffered() ? { appPreviews: true } : {}),
       // Residential proxy (network.residential_proxy): a provider credential is
       // configured and flags.residential_proxy_enabled is on. The create modal
       // offers the exit choice only then, so it never offers what create refuses.
@@ -650,7 +654,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     })();
     // Independent counts — run concurrently (mirrors the enforcement queries in
     // sandboxes.ts cap/inflight gates and contractRebuild.ts, the templates of the limit).
-    const [sandboxesUsed, inflightUsed, templatesUsed] = await Promise.all([
+    const [sandboxesUsed, inflightUsed, templatesUsed, gpusUsed] = await Promise.all([
       count(sql`
         SELECT count(*)::int AS used FROM sandboxes
          WHERE org_id = ${auth.orgId} AND deleted_at IS NULL
@@ -661,6 +665,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
            AND state IN ('provisioning','starting')`),
       count(sql`
         SELECT count(*)::int AS used FROM templates WHERE org_id = ${auth.orgId} AND ${COUNTS_IN_TEMPLATE_LIMIT}`),
+      orgGpusHeld(db, auth.orgId),
     ]);
 
     // Per-sandbox SIZE ceiling + the AGGREGATE resource pool — display-only. Pool cap
@@ -693,6 +698,7 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         cpu:    { used: used.cpu,    cap: pool.maxTotalCpu    > 0 ? pool.maxTotalCpu    : null },
         ramMb:  { used: used.ramMb,  cap: pool.maxTotalRamMb  > 0 ? pool.maxTotalRamMb  : null },
         diskGb: { used: used.diskGb, cap: pool.maxTotalDiskGb > 0 ? pool.maxTotalDiskGb : null },
+        gpus:   { used: gpusUsed,    cap: pool.maxTotalGpus },
       },
     });
   })

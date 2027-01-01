@@ -16,7 +16,7 @@
 const ANYWHERE_MIN = 4;
 /** A part of a secret (a line of it, or what a cut left) shorter than this is not looked for: "}" is no secret. */
 const PART_MIN = 6;
-const MARK = '[REDACTED]';
+export const MARK = '[REDACTED]';
 /** A longer secret is looked for in pieces of this length, so part of one is found too. */
 const PIECE = 64;
 

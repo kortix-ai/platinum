@@ -276,6 +276,26 @@ describe('the final build retry', () => {
     expect(await rowOf(last.tpl)).toEqual(moved);
   });
 
+  // jsonb refuses half an emoji: the move was undone, at every resend, and the
+  // build stayed where it was until it was given up as stalled.
+  dbTest('moves also when what is kept of the error ends inside an emoji', async () => {
+    const src = await readyHost();
+    const other = await readyHost();
+    await isolate(src, other);
+    const last = await buildOn(src, BUILD_MAX_ATTEMPTS - 2);
+    const said = `podman build: exit status 1: ${'x'.repeat(270)}`;
+    const res = await complete(src, { commandId: last.cmd, status: 'failed', errorMessage: `${said}😀 and more` });
+    expect(await res.json()).toMatchObject({ retry: true, attempts: BUILD_MAX_ATTEMPTS - 1 });
+    const moved = await rowOf(last.tpl);
+    expect(moved.host_id).toBe(other);
+    const [row] = await pg!`SELECT payload->'retryMovedFrom' AS moved, error_message FROM host_commands WHERE id = ${moved.id}`;
+    expect(row).toEqual({ moved: { hostId: src, err: `${said}\ufffd` }, error_message: `${said}😀 and more` });
+    // The retry's own line in the timeline keeps the same cut.
+    let told: any;
+    for (let i = 0; !told && i < 100; i++, await Bun.sleep(20)) [told] = await pg!`SELECT context->>'reason' AS reason FROM host_events WHERE host_id = ${src} AND kind = 'build_retry'`;
+    expect(told?.reason).toBe(`${said}\ufffd`);
+  });
+
   dbTest('stays on the source when no other host has a free slot', async () => {
     const src = await readyHost();
     await isolate();
@@ -359,6 +379,73 @@ describe('the final build retry', () => {
     // The app names a Dockerfile that is not there: its mistake, on every host.
     await roll(rolled, 1);
     expect(await refused('template.build_from_git', { dockerfile: 'web/Dockerfile' }, none)).toMatchObject({ retry: false, status: 'failed', error_message: none });
+  });
+
+  // Only a host with such stores can run it, and one of those can be short of disk or
+  // rolled back since. Neither is the app's fault.
+  dbTest('a build that must have a store of its own stays on the hosts that can, and is asked of each until one has room', async () => {
+    const { OWN_STORE_FENCE, RAILPACK_FENCE } = await import('./templates');
+    const { NO_OWN_STORE_HOST, NO_RAILPACK_HOST, NO_ROOM_HOST } = await import('../buildRetry');
+    const a = await readyHost(), b = await readyHost(), c = await readyHost(), plain = await readyHost();
+    await isolate(a, b, c, plain);
+    const has = (meta: Record<string, number>, ...ids: string[]) => pg!`UPDATE hosts SET metadata = ${pg!.json(meta)} WHERE id = ANY(${ids})`;
+    const start = async (payload: Record<string, unknown>, attempts = 0, op = 'template.build_from_git') => {
+      const { tpl, cmd } = await buildOn(a, attempts);
+      await pg!`UPDATE host_commands SET op = ${op}, payload = payload || ${pg!.json({ store: 'own', ...payload } as any)} WHERE id = ${cmd}`;
+      return tpl;
+    };
+    // The host that has the build now fails it with these words.
+    const failsWith = async (tpl: string, said: string) => {
+      const { id, host_id } = await rowOf(tpl);
+      const res = await (await complete(host_id, { commandId: id, status: 'failed', errorMessage: said, result: { templateId: tpl, buildLogs: `cloned\n${said}` } })).json() as any;
+      const [r] = await pg!`SELECT hc.host_id, hc.status, hc.attempts, hc.payload, hc.error_message, t.state, t.build_logs, t.host_id AS tpl_host
+        FROM host_commands hc JOIN templates t ON t.id = hc.payload->>'templateId' WHERE t.id = ${tpl}`;
+      return { retry: res.retry === true, ...r } as any;
+    };
+    const named = { dockerfile: `${OWN_STORE_FENCE}Dockerfile` };
+    const NO_ROOM = 'no room on this host for a build with a store of its own: it and its template take up to 79 GiB, and of the 90 GiB free, 40 GiB are kept';
+
+    // The last attempt moves, never to the idle host that has none.
+    await has({ ownStoreV: 1 }, a, b, c);
+    for (const h of [b, c]) await buildOn(h, 0);
+    const last = await failsWith(await start(named, BUILD_MAX_ATTEMPTS - 2), 'podman build: exit status 1');
+    expect(last).toMatchObject({ retry: true, attempts: BUILD_MAX_ATTEMPTS - 1, payload: { store: 'own', ...named } });
+    expect([b, c]).toContain(last.host_id);
+
+    // No room: at once to another that can, busy or not, and no attempt is spent.
+    for (const h of [b, c]) await buildOn(h, 0);
+    const tpl = await start(named);
+    const first = await failsWith(tpl, NO_ROOM);
+    expect(first).toMatchObject({ retry: true, status: 'pending', attempts: 0, state: 'building', error_message: NO_ROOM_HOST, payload: { store: 'own', ...named, noRoomOn: [a] } });
+    expect([b, c]).toContain(first.host_id);
+    expect(first.tpl_host).toBe(first.host_id);
+    // It ran there and failed: one attempt. By the next that host is full too, and the third is left.
+    expect(await failsWith(tpl, 'podman build: exit status 1')).toMatchObject({ retry: true, attempts: 1, host_id: first.host_id });
+    expect(await failsWith(tpl, NO_ROOM)).toMatchObject({ retry: true, attempts: 1, host_id: first.host_id === b ? c : b, payload: { noRoomOn: [a, first.host_id] } });
+    // Nobody has room: over, without a word of how much disk a host has.
+    const over = await failsWith(tpl, NO_ROOM);
+    expect(over).toMatchObject({ retry: false, status: 'failed', state: 'failed', error_message: NO_ROOM_HOST });
+    expect(over.build_logs).toBe(`cloned\n${NO_ROOM_HOST}\n\n[build failed] ${NO_ROOM_HOST}`);
+
+    // `a` refuses what it says it can take: another gets it, though none is as idle as `a`. An app without a
+    // Dockerfile needs one that has both.
+    await has({ ownStoreV: 1, railpackV: 1 }, a, b); await has({ ownStoreV: 1 }, c); await has({ railpackV: 1 }, plain);
+    const escapes = (path: string) => `dockerfile "${path}" escapes the build context`;
+    const back = await failsWith(await start(named), escapes(named.dockerfile));
+    expect(back).toMatchObject({ retry: true, attempts: 1, error_message: NO_OWN_STORE_HOST, payload: { store: 'own', ...named } });
+    expect([b, c]).toContain(back.host_id);
+    const both = { builder: 'railpack', dockerfile: OWN_STORE_FENCE + RAILPACK_FENCE };
+    expect(await failsWith(await start({ noDockerfile: true, ...both }), escapes(RAILPACK_FENCE))).toMatchObject({ retry: true, host_id: b, error_message: NO_OWN_STORE_HOST, payload: { store: 'own', ...both } });
+    // Refused for want of Railpack alone, it goes on with a store of its own.
+    const none = 'Containerfile refused: there is no "Dockerfile" in the ';
+    expect(await failsWith(await start({ noDockerfile: true, ...named }), `${none}repository`)).toMatchObject({ retry: true, host_id: b, error_message: NO_RAILPACK_HOST, payload: { store: 'own', ...both } });
+    expect(await failsWith(await start({ noDockerfile: true, ...named }, 0, 'template.build_from_context'), `${none}uploaded context`)).toMatchObject({ retry: true, host_id: b, payload: { store: 'own', builder: 'railpack', ...named } });
+    // The last one that can is asked again, as it may have been rolled since. Then nobody can.
+    await has({}, b, c);
+    const stuck = await start(named);
+    expect(await failsWith(stuck, escapes(named.dockerfile))).toMatchObject({ retry: true, attempts: 1, host_id: a });
+    await has({}, a);
+    expect(await failsWith(stuck, escapes(named.dockerfile))).toMatchObject({ retry: false, status: 'failed', state: 'failed', error_message: NO_OWN_STORE_HOST });
   });
 
   // The moved row ends on the target, so it alone would say the lineage builds

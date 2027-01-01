@@ -1,0 +1,79 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "gpu-price-table",
+  "pr": 5056,
+  "commit": "6726c0cf0f800cdbdb8773b7a90323ff3c086d8e",
+  "claim": "A GPU sandbox records which GPU model it runs on at 2 of 2 starts, 0 before, for a per-model GPU-hour price table whose 18 prices are all 0, so no bill changes.",
+  "metrics": [
+    {
+      "name": "Starts of a GPU sandbox that record the model of the host they run on",
+      "unit": "starts",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "Postgres 17, all migrations applied; the sandboxes of src/gpuModelStamp.int.test.ts, read with SELECT gpu_model FROM sandboxes; before = the same run with trg_sandbox_gpu_model dropped"
+    },
+    {
+      "name": "GPU prices above 0 in the shipped table",
+      "unit": "prices",
+      "before": 0,
+      "after": 0,
+      "n": 18,
+      "where": "local",
+      "source": "cd apps/api && bun test ./src/gpuPricing.test.ts: 17 named models and the default, each 0"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/gpuModelStamp.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=(migrated Postgres) bun test ./src/gpuModelStamp.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the trigger dropped, the first test reads gpu_model null after a start, want 10de:2330."
+    },
+    {
+      "id": "apps/api/src/gpuPricing.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/gpuPricing.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The module it tests, src/gpuPricing.ts, does not exist without the change."
+    },
+    {
+      "id": "verify/giga/checks_gpu_usage.py::billing.gpu_seconds_in_usage",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=(targets) python3 giga.py run --target rig --check billing.gpu_seconds_in_usage",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "6726c0cf0f800cdbdb8773b7a90323ff3c086d8e",
+      "result": "pass",
+      "detail": "billing.gpu_seconds_in_usage against a live local API from this commit: 1 pass, 0 fail. GPU time is in the usage and is no line of the cost, as before this change.",
+      "source": "a control plane from the commit (bun src/server.ts) on Postgres 17 with one host row listing 2 GPUs and no host agent; cd verify/giga && GIGA_TARGETS=(that API) python3 giga.py run --target rig --check billing.gpu_seconds_in_usage"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the model recorded on a real GPU host",
+      "why": "no GPU host was available to this change; the tests write the device list a host reports"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after merge"
+    },
+    {
+      "what": "the giga check on Dev",
+      "why": "this change is not deployed there; the pre-prod gate runs the check on the lane with the release"
+    }
+  ],
+  "rollback": "Revert the squash commit. Migrations 0286 and 0287 add nullable columns and one trigger the older code does not read; they can stay.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/5056"
+  ]
+}

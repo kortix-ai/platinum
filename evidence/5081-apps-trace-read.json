@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-trace-read",
   "pr": 5081,
-  "commit": "463d4a707babca12263dbf4bf2e3b0bfa2a8871d",
+  "commit": "a09cbdd80960f48049c0d73bebd8f2bcaabf8616",
   "claim": "Where spans of apps are saved, the API answers one trace with its spans in order: 2,000 of a trace of 3,000 with the request it was opened at always among them, and says there are more; 0 before.",
   "metrics": [
     {
@@ -17,7 +17,7 @@
     {
       "name": "one trace of 8 spans, app with 2 million spans in a week, median",
       "unit": "ms",
-      "after": 34,
+      "after": 53,
       "n": 15,
       "where": "local",
       "source": "cd apps/api && NODE_ENV=test DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun src/api/observe/traces.bench.ts 2 (ClickHouse 26.3 and Postgres 16 in containers, 16 CPUs shared with other work, through the route)"
@@ -35,10 +35,10 @@
     {
       "id": "apps/api/src/api/observe/trace.int.test.ts",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun test src/api/observe/trace.int.test.ts: 7 pass",
+      "command": "cd apps/api && DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun test src/api/observe/trace.int.test.ts: 9 pass",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the route removed 0 pass and 7 fail"
+      "without_change": "with the route removed 0 pass and 9 fail"
     },
     {
       "id": "apps/api/src/telemetry/walls.int.test.ts",
@@ -46,6 +46,14 @@
       "command": "cd apps/api && PT_INT_TELEMETRY_URL=... bun test src/telemetry/walls.int.test.ts: 3 pass; the question of this change answers of one organization with the filter gone and with the store's policy gone",
       "result": "pass",
       "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/api/observe/routes.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=... PT_INT_TELEMETRY_URL=... bun test src/api/observe/routes.int.test.ts: 1 pass, with this route in it",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the route removed 1 fails: the trace of a live app answers 404"
     }
   ],
   "eval": [
@@ -53,15 +61,15 @@
       "kind": "giga",
       "result": "pass",
       "detail": "Local control plane and store on one build machine, no hosts: a trace whose 2 spans were put in twice comes back with each once, the second under the first; an unknown id and the same id in another app answer 404 trace_not_found.",
-      "source": "giga run 20261227T004827-a42834, --target rig --match apps.traces_read",
-      "commit": "463d4a707babca12263dbf4bf2e3b0bfa2a8871d"
+      "source": "giga run 20261227T054700-9e98d9, --target rig --match apps.traces_read",
+      "commit": "a09cbdd80960f48049c0d73bebd8f2bcaabf8616"
     },
     {
       "kind": "bench",
       "result": "pass",
-      "detail": "One trace out of 2,000,002 spans answered 200 in 34 ms median, 37 ms slowest of 15.",
+      "detail": "One trace out of 2,000,002 spans answered 200 in 53 ms median, 59 ms slowest of 15.",
       "source": "cd apps/api && NODE_ENV=test bun src/api/observe/traces.bench.ts 2",
-      "commit": "26b4e3ed60d84cfdfc96ffd965d54760d84cf0d4"
+      "commit": "f91ad03271a535b8c6b2112fbd1d2d0cb3de6dc1"
     }
   ],
   "not_measured": [

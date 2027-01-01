@@ -6,7 +6,7 @@ import type { AppRow } from '../../apps/state';
 import { query } from '../../telemetry/store';
 import { appSecrets } from '../apps';
 import { keptSince, observe } from './read';
-import { receivedIn, withoutSecrets } from './traces';
+import { incomplete, keptIn, withoutSecrets } from './traces';
 
 const MAX_SPANS = 2_000;
 /** The most text of spans in one answer: taking the secrets out of it holds up everyone else here. */
@@ -32,8 +32,10 @@ export type SpanOut = {
 };
 export type Trace = {
   id: string;
-  /** The request these are steps of is not here: it is not over, or its VM ended first. */
+  /** Of all the trace, not only what this answer holds: steps came and no request did. That is not over, or its VM ended first. */
   partial: boolean;
+  /** Spans were left out while its own came in, and some of them can have been its own. */
+  incomplete: boolean;
   /** There are more spans, or longer ones, than one answer holds. Those from the request asked for on are here first. */
   truncated: boolean;
   spans: SpanOut[];
@@ -41,7 +43,7 @@ export type Trace = {
 
 type Row = {
   id: string; caller: string; title: string; sort_of: SpanOut['kind']; at_us: number; took: number; failed: boolean; said: string;
-  asked: boolean; vm: string; release_seq: number; attrs: Record<string, string>; happened: string; of_all: number; has_request: boolean;
+  asked: boolean; vm: string; release_seq: number; attrs: Record<string, string>; happened: string; of_all: number; open_still: boolean; left_out: number;
 };
 type Texts = { name: string; message: string; attributes: Record<string, string>; events: { atUs: number; name: string; attributes: Record<string, string> }[] };
 
@@ -68,12 +70,13 @@ function shown(rows: Row[], secrets: string[] | null): Texts[] {
 
 async function trace(app: AppRow, id: string, span: string, signal: AbortSignal): Promise<Trace | null> {
   const now = Date.now(), kept = keptSince('traces', now);
-  const rows = await query<Row>(app.orgId, 'trace_spans', { app: app.id, trace: id, span, ...receivedIn(kept, now, kept), limit: MAX_SPANS + 1, max_size: ANSWER_MAX }, { signal });
-  if (!rows.length) return null;
+  const rows = await query<Row>(app.orgId, 'trace_spans', { app: app.id, trace: id, span, ...keptIn(kept, now), limit: MAX_SPANS + 1, max_size: ANSWER_MAX }, { signal });
+  const first = rows[0];
+  if (!first) return null;
   const here = new Set(rows.map((r) => r.id));
   const texts = shown(rows, appSecrets(app, await liveRelease(app)));
   return {
-    id, partial: !rows[0]!.has_request, truncated: rows.length < rows[0]!.of_all,
+    id, partial: first.open_still, incomplete: incomplete(id, first.left_out), truncated: rows.length < first.of_all,
     spans: rows.map((r, i) => {
       const t = texts[i]!;
       return {

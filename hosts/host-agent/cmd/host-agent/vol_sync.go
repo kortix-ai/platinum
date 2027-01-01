@@ -84,6 +84,9 @@ var volSynced sync.Map // mountID -> map[string]volSyncedFile
 // mount a host ever had held one entry per path a sync wrote into it.
 func volSyncedForget(mountID string) {
 	volSynced.Delete(mountID)
+	volSwapMu.Lock()
+	delete(volSwapStates, mountID)
+	volSwapMu.Unlock()
 }
 
 // volOwnCopy reports whether the guest holds exactly the copy an earlier sync
@@ -237,9 +240,11 @@ func volSyncDeferred(err error) (deferred string, again bool) {
 		return "deriving", true
 	case errors.Is(err, errVolSyncStalled):
 		// A wait before the apply (the commit's merge, the hold behind a
-		// commit in flight, a head read) outlasted its budget: the control
-		// plane or a merge stalled. Nothing was applied, so the host tries
-		// again itself, backing off (and the minute reconcile backs that up).
+		// commit in flight, a head read, the guest's agent) outlasted its
+		// budget, or a look at the guest's files failed: the control plane, a
+		// merge or the guest stalled. What was applied by then is on record, so
+		// the host tries again itself, backing off (and the minute reconcile
+		// backs that up).
 		return "stalled", true
 	case errors.Is(err, errVolHeadBusy):
 		// The CP was stalled or shedding load past the head read's budget.
@@ -438,7 +443,8 @@ var errVolSyncYielded = &vold.CodedError{Code: "commit_failed", Msg: "sync: yiel
 // errVolSyncStalled is a sync whose commit, commit hold or head read ran
 // out of its budget before the sync applied anything: a control plane whose
 // database stalled holds the commit's merge, the commit in flight the hold
-// waits behind, and the head read. A deferral, never a failure.
+// waits behind, and the head read. Or the guest did not say what files it has
+// (statAll). A deferral, never a failure.
 var errVolSyncStalled = &vold.CodedError{Code: "unavailable", Msg: "sync: a wait before the apply outlasted its budget", Retryable: true}
 
 // volSyncCommitBudget bounds the sync's commit and its merge wait. The
@@ -810,11 +816,34 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	// 3/4. Apply: writes (folders shallowest first, files oldest first),
 	// then deletes deepest first (volSyncLateDels).
 
-	g := volGuestFS{sandboxID: sandboxID, root: mi.MountPath, stepHold: sh.step}
-	g.noReplace, g.batchStage = volGuestStageCaps(ctx, sandboxID)
+	g := volGuestFS{sandboxID: sandboxID, mountID: mountID, root: mi.MountPath, stepHold: sh.step, held: &sh.held}
+	var mImg *volimg.ImageMap
+	mountImg := func() (*volimg.ImageMap, error) {
+		if mImg == nil {
+			x, err := volimg.LoadImage(ctx, st, mi.OrgID, mi.VolumeID, volimgRef(m))
+			if err != nil {
+				return nil, err
+			}
+			mImg = x
+		}
+		return mImg, nil
+	}
+	caps, err := (volGuest{}).nativeCaps(ctx, sandboxID)
+	if err != nil {
+		// Never the scripts of an old agent because a newer one did not say.
+		return nil, fmt.Errorf("%w: the guest's agent does not say what it can do: %v", errVolSyncStalled, err)
+	}
+	g.noReplace, g.batchStage, g.swap = volStageCaps(caps)
+	g.sqlite = slices.Contains(caps, volGuestSQLiteCap)
 	// SQLite databases are applied whole, one guarded set each
 	// (vol_sync_sqlite.go), never file by file.
-	fams, err := volSQLiteFamilies(ctx, mIdx, hIdx, changes)
+	var alone map[string]bool
+	if g.sqlite {
+		if alone, err = volSQLiteAlone(ctx, gw, mi.OrgID, changes, mountImg, img); err != nil {
+			return nil, fmt.Errorf("sync: sqlite: %w", err)
+		}
+	}
+	fams, err := volSQLiteFamilies(ctx, mIdx, hIdx, changes, alone)
 	if err != nil {
 		return nil, fmt.Errorf("sync: sqlite: %w", err)
 	}
@@ -869,17 +898,13 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	}
 	synced, _ := volSynced.LoadOrStore(mountID, map[string]volSyncedFile{})
 	done := synced.(map[string]volSyncedFile)
-	var mImg *volimg.ImageMap
 	sqlSrc := volSQLiteSrc{
 		m: func(e *volimg.Entry) (volimg.SQLiteFile, error) {
-			if mImg == nil {
-				x, err := volimg.LoadImage(ctx, st, mi.OrgID, mi.VolumeID, volimgRef(m))
-				if err != nil {
-					return nil, fmt.Errorf("sync: mount image: %w", err)
-				}
-				mImg = x
+			x, err := mountImg()
+			if err != nil {
+				return nil, fmt.Errorf("sync: mount image: %w", err)
 			}
-			return newVolImageFile(ctx, gw, mi.OrgID, mImg, e), nil
+			return newVolImageFile(ctx, gw, mi.OrgID, x, e), nil
 		},
 		h: func(e *volimg.Entry) (volimg.SQLiteFile, error) {
 			x, err := img()
@@ -950,10 +975,10 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 				return c.Adopt(ctx, mountID, mi.Generation, gone)
 			}
 		}
-		if a, k, err := volSyncRemoveFiles(ctx, dels, fileDels, record, g.guarded); err != nil {
+		if a, k, ag, err := volSyncRemoveFiles(ctx, dels, fileDels, record, g.guarded); err != nil {
 			return err
 		} else {
-			applied, kept = applied+a, kept+k
+			applied, kept, behind = applied+a, kept+k, behind+ag
 		}
 		var rest []volimg.Change // folders and links: one at a time
 		for _, ch := range dels {
@@ -1237,7 +1262,7 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 			volFromHead(ctx, c, mi, x, e)
 			return gw.Read(ctx, mi.OrgID, x, e, 0, int64(e.Size), w)
 		}, done)
-		applied, kept = applied+n.applied, kept+n.kept
+		applied, kept, behind = applied+n.applied, kept+n.kept, behind+n.again
 		if err != nil {
 			return nil, err
 		}
@@ -1502,7 +1527,7 @@ func volSyncView(ctx context.Context, sandboxID string, mi vold.MountInfo, steps
 	// never a file each: a database beside the other version's -wal or
 	// -journal is a corrupt one. A database head removes goes before the
 	// deletes, so a removed directory never takes its files in any order.
-	fams, err := volSQLiteFamilies(ctx, sIdx, hIdx, changes)
+	fams, err := volSQLiteFamilies(ctx, sIdx, hIdx, changes, nil)
 	if err != nil {
 		return nil, fmt.Errorf("sync: sqlite: %w", err)
 	}
@@ -1900,6 +1925,14 @@ type volGuestFS struct {
 	// batchStage: the guest agent has stage_files (vol1.stage), so a chunk
 	// of small files stages in one call (vol_logapply.go).
 	batchStage bool
+	// swap: the guest agent has swap_files (vol_swap.go). mountID: whose
+	// files in use it counts, and whose tree it has searched after a failure.
+	// held: the hold of the commits it runs under.
+	swap    bool
+	mountID string
+	held    *volHeld
+	// sqlite: it has swap_sqlite (vol_sync_sqlite.go).
+	sqlite bool
 	// record (a change-log apply to a read-only view, vol_logapply_view.go):
 	// a chunk's copies are recorded through it before their renames instead
 	// of adopted with vold. A view never commits, so it has nothing to adopt.
@@ -1970,7 +2003,9 @@ func (l volLocal) guard() string {
 }
 
 // statAll stats every path in one exec: size, inode, type and the full
-// mtime. A guest without GNU or busybox stat falls back to stat_file.
+// mtime. It has an answer for each or an error (errVolSyncStalled): with less, a
+// step would write over a file that a program has just written, or take a link
+// for a file.
 func (g volGuestFS) statAll(ctx context.Context, paths []string) (map[string]volLocal, error) {
 	out := make(map[string]volLocal, len(paths))
 	if len(paths) == 0 {
@@ -1986,27 +2021,24 @@ func (g volGuestFS) statAll(ctx context.Context, paths []string) (map[string]vol
 			args = append(args, g.abs(p))
 		}
 		r, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: args, TimeoutMs: 30_000}, nil, 35*time.Second)
-		lines := strings.Split(strings.TrimRight(r.Stdout, "\n"), "\n")
-		if err != nil || r.ExitCode != 0 || len(lines) != len(part) {
-			for _, p := range part { // fallback: one stat_file each
-				l, err := g.stat(ctx, p)
-				if err != nil {
-					return nil, err
-				}
-				out[p] = l
-			}
-			continue
+		stats := strings.Split(r.Stdout, "\x00")
+		if err == nil && len(stats) != len(part)+1 {
+			err = fmt.Errorf("exit %d, %d of %d answers: %s", r.ExitCode, len(stats)-1, len(part), strings.TrimSpace(r.Error+" "+r.Stderr))
 		}
-		for j, line := range lines {
-			out[part[j]] = volParseLocal(line)
+		if err != nil {
+			return nil, fmt.Errorf("%w: guest stat: %v", errVolSyncStalled, err)
+		}
+		for j, p := range part {
+			out[p] = volParseLocal(stats[j])
 		}
 	}
 	return out, nil
 }
 
 // volStatAllScript stats each argument: "size|ino|type|mtime|ctime", with
-// "|<target>" appended for a symlink, or MISSING. It only reads.
-const volStatAllScript = `for p in "$@"; do l=$(stat -c '%s|%i|%F|%y|%z' -- "$p" 2>/dev/null) || { echo MISSING; continue; }; if [ -L "$p" ]; then printf '%s|%s\n' "$l" "$(readlink -- "$p")"; else printf '%s\n' "$l"; fi; done`
+// "|<target>\n" appended for a symlink, or MISSING. Each answer ends with a NUL:
+// a target can hold any other byte. It only reads.
+const volStatAllScript = `for p in "$@"; do l=$(stat -c '%s|%i|%F|%y|%z' -- "$p" 2>/dev/null) || l=MISSING; printf %s "$l"; if [ "$l" != MISSING ] && [ -L "$p" ]; then printf '|'; readlink -- "$p"; fi; printf '\0'; done`
 
 // volParseLocal reads one line of statAll's batched stat. A line without
 // the ctime ("size|ino|type|mtime", the format a copy is recorded by) reads
@@ -2028,7 +2060,7 @@ func volParseLocal(line string) volLocal {
 		}
 	}
 	if f[2] == "symbolic link" && len(rest) > 0 {
-		l.isLink, l.target = true, strings.Join(rest, "|")
+		l.isLink, l.target = true, strings.TrimSuffix(strings.Join(rest, "|"), "\n")
 	}
 	if perr == nil {
 		l.mtimeNs, l.mtimeMs = mt.UnixNano(), mt.UnixMilli()
@@ -2046,6 +2078,11 @@ type volGuestFileReq struct {
 	TimeoutMs int      `json:"timeout_ms,omitempty"`
 	// stage_files: the temp copies, their bytes following in order.
 	Files []volStageFileReq `json:"files,omitempty"`
+	// swap_files (vol_swap.go): the files, and a conflict copy's label.
+	Swaps []volSwapReq `json:"swaps,omitempty"`
+	Label string       `json:"label,omitempty"`
+	// swap_sqlite (vol_sync_sqlite.go): the databases, and that label.
+	Sets []volSwapSet `json:"sets,omitempty"`
 	// Root: the mount the paths of a write lie under. The guest agent
 	// resolves every directory beneath it without following a symlink, so
 	// a guest process that swaps one for a link cannot redirect the write.
@@ -2061,33 +2098,38 @@ type volGuestFileResp struct {
 	Size     int64  `json:"size,omitempty"`
 	IsDir    bool   `json:"is_dir,omitempty"`
 	Mtime    int64  `json:"mtime,omitempty"`
-	// stage_files: one answer per file, "" for staged.
+	// stage_files: one answer per file, "" for staged. swap_files: one per
+	// file (volGuestFS.swapFiles). swap_sqlite: one per act (swapSets).
 	Results []string `json:"results,omitempty"`
 }
 
 func (g volGuestFS) abs(p string) string { return path.Join(g.root, p) }
 
-// call sends one request, then body (size bytes) when given.
+// call sends one request, then body (size bytes) when given. No part of it
+// goes on past ctx's deadline.
 func (g volGuestFS) call(ctx context.Context, r volGuestFileReq, body func(io.Writer) error, timeout time.Duration) (volGuestFileResp, error) {
 	var out volGuestFileResp
-	if dl, ok := ctx.Deadline(); ok && time.Until(dl) < timeout {
-		timeout = time.Until(dl)
+	left := func(d time.Duration) time.Duration {
+		if dl, ok := ctx.Deadline(); ok {
+			d = shorter(d, time.Until(dl))
+		}
+		return d
 	}
-	if timeout <= 0 {
-		return out, context.DeadlineExceeded
+	if left(timeout) <= 0 {
+		return out, fmt.Errorf("%w: %w", errVolNotAsked, context.DeadlineExceeded)
 	}
 	switch r.Op {
-	case "write_file", "replace_file", "stage_files":
+	case "write_file", "replace_file", "stage_files", "swap_files", "swap_sqlite":
 		if r.Root == "" && strings.HasPrefix(g.root, "/") {
 			r.Root = path.Clean(g.root)
 		}
 	}
-	conn, err := dialGuestVsock(jailDirFor(g.sandboxID), guestPort, 3*time.Second)
+	conn, err := dialGuestVsock(jailDirFor(g.sandboxID), guestPort, left(3*time.Second))
 	if err != nil {
-		return out, err
+		return out, fmt.Errorf("%w: %w", errVolNotAsked, err)
 	}
 	defer conn.Close()
-	_ = conn.SetWriteDeadline(time.Now().Add(timeout))
+	_ = conn.SetWriteDeadline(time.Now().Add(left(timeout)))
 	if err := writeJSON(conn, r); err != nil {
 		return out, err
 	}
@@ -2100,11 +2142,14 @@ func (g volGuestFS) call(ctx context.Context, r volGuestFileReq, body func(io.Wr
 			return out, fmt.Errorf("%s %s: sent %d of %d bytes", r.Op, r.Path, cw.n, r.Size)
 		}
 	}
-	if err := readJSON(conn, &out, timeout); err != nil {
+	if err := readJSON(conn, &out, left(timeout)); err != nil {
 		return out, err
 	}
 	return out, nil
 }
+
+// errVolNotAsked is a call that ended before anything was sent.
+var errVolNotAsked = errors.New("the guest agent was not asked")
 
 type countWriter struct {
 	w io.Writer
@@ -2326,11 +2371,17 @@ type volGuardOp struct {
 type volGuardResult struct {
 	tag           string // the script's answer: OK, DEL, KEPT, HELD, ERR
 	done          bool
+	again         bool // not done, and the guest did not change the file either
 	size, mtimeMs int64
 	raw           string // the stat line of the file as written (the batched stat's format)
 }
 
 func (g volGuestFS) guarded(ctx context.Context, ops []volGuardOp) ([]volGuardResult, error) {
+	if g.swap && !slices.ContainsFunc(ops, func(o volGuardOp) bool { return !o.del }) {
+		if out, err := g.swapDels(ctx, ops); !errors.Is(err, errVolNoSwap) {
+			return out, err
+		}
+	}
 	out := make([]volGuardResult, 0, len(ops))
 	const chunk = 150
 	for i := 0; i < len(ops); i += chunk {
@@ -2483,9 +2534,9 @@ func volDropDirTimes(changes []volimg.Change, remade map[string]bool) []volimg.C
 // a record the guest's own change of the path settles.
 func volSyncRemoveFiles(ctx context.Context, dels []volimg.Change, fileDels []volGuardOp,
 	record func(context.Context, []vold.AdoptEntry) error,
-	guarded func(context.Context, []volGuardOp) ([]volGuardResult, error)) (applied, kept int, err error) {
+	guarded func(context.Context, []volGuardOp) ([]volGuardResult, error)) (applied, kept, again int, err error) {
 	if len(fileDels) == 0 {
-		return 0, 0, nil
+		return 0, 0, 0, nil
 	}
 	if record != nil {
 		delVid := map[string]string{}
@@ -2501,21 +2552,24 @@ func volSyncRemoveFiles(ctx context.Context, dels []volimg.Change, fileDels []vo
 			}
 		}
 		if err := record(ctx, gone); err != nil {
-			return 0, 0, fmt.Errorf("sync: adopt: %w", err)
+			return 0, 0, 0, fmt.Errorf("sync: adopt: %w", err)
 		}
 	}
 	res, err := guarded(ctx, fileDels)
 	if err != nil {
-		return 0, 0, err
+		return 0, 0, 0, err
 	}
 	for _, r := range res {
-		if r.done {
+		switch {
+		case r.done:
 			applied++
-		} else {
+		case r.again:
+			again++
+		default:
 			kept++
 		}
 	}
-	return applied, kept, nil
+	return applied, kept, again, nil
 }
 
 // volSyncRemoveDirs removes the folders (and links) head deleted, a chunk

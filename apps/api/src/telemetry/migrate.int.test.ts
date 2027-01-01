@@ -41,6 +41,11 @@ storeTest('a second run, and two at once, change nothing', async () => {
   expect(await versions()).toEqual([0, ...schemaFiles().map((f) => f.version)]);
 });
 
+storeTest('the read login sees what the files make and nothing else, so a release without the newest of them proves the store too', async () => {
+  const seen = (await statement(store.readUrl, `SELECT name FROM system.tables WHERE database = currentDatabase() ORDER BY name FORMAT TSVRaw`, { timeoutMs: 5_000 })).trim().split('\n');
+  expect(seen).toEqual([...schemaFiles().flatMap((f) => f.tables), 'schema_version'].sort());
+});
+
 storeTest('two first runs at once make one store', async () => {
   const other = await testStore();
   try {
@@ -168,7 +173,7 @@ storeTest('a table, policy, right or login that is not what the files make is to
     ['GRANT SELECT ON system.query_log TO READER', /a right no file gives: SELECT ON elsewhere query_log TO \w+_reader/],
     ['GRANT SELECT(line) ON app_logs TO WRITER', /a right no file gives: SELECT ON app_logs \(in part, or to pass on\) TO \w+_writer/],
     ['GRANT READER TO WRITER', /a right no file gives: the role \w+_reader ON elsewhere/],
-    ['GRANT WRITER TO READER', /one org sees another's rows in app_usage/],
+    ['GRANT WRITER TO READER', /one org sees another's rows in app_log_progress, app_usage/],
     // The logins themselves: their one role, and nothing else.
     ['GRANT SELECT ON DATABASE.* TO READ_LOGIN', /_reader login has rights of its own \(SELECT\)/],
     ['GRANT ALL ON DATABASE.* TO WRITE_LOGIN', /_writer login has rights of its own \(/],

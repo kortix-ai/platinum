@@ -31,6 +31,11 @@ test("a copy does not inherit the source's residential exit", () => {
   expect(carriedMetadata({ purpose: 'agent-run', residentialSession: 2 })).toEqual({ purpose: 'agent-run' });
 });
 
+// The app a VM's charges name (apps/charges.ts); a copy is its caller's own sandbox, and its charges are.
+test("a copy does not inherit the source's app", () => {
+  expect(carriedMetadata({ purpose: 'agent-run', app_id: 'app_SRC', platinum_app_id: 'app_SRC', platinum_app_pull_request: 12 })).toEqual({ purpose: 'agent-run', app_id: 'app_SRC' });
+});
+
 test("the caller's own keys are still carried", () => {
   expect(carriedMetadata({ team: 'a', nested: { k: 1 } })).toEqual({ team: 'a', nested: { k: 1 } });
 });

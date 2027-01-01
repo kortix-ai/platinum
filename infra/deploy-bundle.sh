@@ -609,7 +609,7 @@ if grep -q '^PT_TELEMETRY_OWNER_URL="\?http' /etc/platinum/migrate.env 2>/dev/nu
   echo "▶ applying the telemetry store's schema"
   timeout 120 systemd-run --wait --pipe --collect --quiet \
     -p EnvironmentFile=-/etc/platinum.env -p EnvironmentFile=-/etc/platinum/node.env -p EnvironmentFile=/etc/platinum/migrate.env \
-    -p WorkingDirectory=/opt/platinum/apps/api -p RuntimeMaxSec=110 \
+    -p WorkingDirectory=/opt/platinum/apps/api -p RuntimeMaxSec=110 -E PT_DB_SCRIPT_POOL_MAX=4 \
     /root/.bun/bin/bun scripts/telemetry-migrate.ts \
     || echo "WARNING: the telemetry store's schema step failed; the deploy goes on, and saved app logs and charts use only what the store has"
 fi
@@ -697,17 +697,21 @@ if ! PT_ALLOW_SWEEP_INTERRUPT="${PT_ALLOW_SWEEP_INTERRUPT:-0}" PT_SWAP_STAGED_TR
 fi
 
 # The telemetry process, only where a store is configured to write to (PT_TELEMETRY_WRITE_URL; node.env wins, as in the
-# unit). After the swap, so it runs the release that serves. The control plane never waits for it: a restart that fails
-# is said, the unit goes on trying, and the deploy is done. Where the store was removed, the process goes too.
-if { cat /etc/platinum.env /etc/platinum/node.env 2>/dev/null || true; } | grep '^PT_TELEMETRY_WRITE_URL=' | tail -1 | grep -q '="\?http'; then
+# control plane's unit). After the swap, so it runs the release that serves. It gets a file of its own with the few lines it
+# needs, as they are written in the control plane's; with the PT_V ones it reads apps' logs out of their VMs. The control plane
+# never waits for it, and the deploy no longer than a minute: a step that fails is said, the unit goes on trying, and the
+# deploy is done. Where the store was removed, the process goes too.
+TELEMETRY_LINES=\$(cat /etc/platinum.env /etc/platinum/node.env 2>/dev/null | grep -E '^(PT_TELEMETRY_WRITE_URL|PT_SOURCE_VERSION|PT_REGION|PT_ENV|PT_SENTRY_DSN|PT_SENTRY_ENV|PT_VSOCK_PROXY_(TOKEN|CA|CLIENT_CERT|CLIENT_KEY)|PT_VM_DATA_ROOT)=' || true)
+if printf '%s\n' "\$TELEMETRY_LINES" | grep '^PT_TELEMETRY_WRITE_URL=' | tail -1 | grep -q '="\?http'; then
   echo "▶ restarting the telemetry process"
-  { install -m 0644 /opt/platinum/infra/systemd/platinum-telemetry.service /etc/systemd/system/platinum-telemetry.service \
-      && systemctl daemon-reload && systemctl enable --quiet platinum-telemetry.service \
-      && timeout 60 systemctl restart platinum-telemetry.service; } \
+  { (umask 077; rm -f /etc/platinum/telemetry.env; printf '%s\n' "\$TELEMETRY_LINES" > /etc/platinum/telemetry.env) \
+      && timeout --kill-after=5 60 bash -c 'install -m 0644 /opt/platinum/infra/systemd/platinum-telemetry.service /etc/systemd/system/platinum-telemetry.service \
+        && systemctl daemon-reload && systemctl enable --quiet platinum-telemetry.service && systemctl restart platinum-telemetry.service'; } \
     || echo "WARNING: the telemetry process did not restart; apps are not affected, their saved logs and charts fall behind"
 elif [ -e /etc/systemd/system/platinum-telemetry.service ]; then
   echo "▶ no telemetry store any more: removing the telemetry process"
-  { timeout 60 systemctl disable --now platinum-telemetry.service && rm -f /etc/systemd/system/platinum-telemetry.service && systemctl daemon-reload; } \
+  timeout --kill-after=5 60 bash -c 'systemctl disable --now platinum-telemetry.service \
+      && rm -f /etc/systemd/system/platinum-telemetry.service /etc/platinum/telemetry.env && systemctl daemon-reload' \
     || echo "WARNING: the telemetry process could not be removed"
 fi
 EOF
@@ -787,7 +791,7 @@ if [ ! -f /opt/platinum/apps/api/scripts/prebuild-browser-templates.ts ]; then e
 timeout $((lim + 60)) systemd-run --wait --pipe --collect --quiet \
   -p EnvironmentFile=/etc/platinum.env -p EnvironmentFile=-/etc/platinum/node.env \
   -p WorkingDirectory=/opt/platinum/apps/api -p RuntimeMaxSec=$((lim + 30)) \
-  -E PT_PREBUILD_TIMEOUT_S="$lim" \
+  -E PT_PREBUILD_TIMEOUT_S="$lim" -E PT_DB_SCRIPT_POOL_MAX=4 \
   /root/.bun/bin/bun scripts/prebuild-browser-templates.ts \
   || echo "[prebuild-browser-templates] ended with $?; the keeper builds after the swap"
 exit 0

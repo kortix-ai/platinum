@@ -70,6 +70,15 @@ any more (see "Access and keys" below). Read the prod DB on a CP with
   actual Sentry envelope; `db/zombieBackends.int.test.ts` proves Postgres recovery.
   This diagnostic does not establish or fix the stuck-connection root cause.
 
+- **Wait evidence must precede the error** (2026-12-31 Apps investigation):
+  an error-triggered snapshot can miss a five-second burst. The default-off
+  `flags.db_wait_sampling_until_ms` sampler retains fixed aggregate wait classes
+  locally on the region leader; no root cause or Production rollout is claimed.
+  TCP close is not immediate backend cancellation: keep collector admission closed
+  through the server statement budget before replacing its socket. Enforced by
+  `dbWaitSampling.int.test.ts` (real PostgreSQL phase offsets, timeout and recovery).
+  See `docs/internal/db-wait-sampling.md` for limits and operator-only activation.
+
 - **`invm-agent` is baked into the rootfs at build time.** Fixing it reaches
   sandboxes only when a template is **rebuilt** — existing boxes keep the old
   agent. Roll hosts so new builds pick it up.
@@ -242,3 +251,23 @@ window remain unverified; this is the missing-evidence slice, not a capacity fix
   adapter; `sharedfsEvidenceCold.test.ts` proves no cold DB import. This is
   refusal evidence, not metad/FDB root-cause or recovery proof. Successful
   HTTP responses whose JSON later fails are outside this diagnostic's scope.
+
+- **Pregrow cleanup must spare active copies** (KRTX-6218): both the stale
+  variant sweep and template eviction could unlink a `.grown-*.tmp` between
+  guestfs commands. Track active copy paths under the cleanup mutex; let the
+  builder remove its own copy, and retain the final template-identity check.
+  `TestPregrowCleanupSparesActiveCopy` reproduces both deletion paths and
+  verifies eviction does not publish an obsolete variant. The exact Dev
+  event's interleaving and post-deploy 24-hour quietness remain unverified.
+
+- **A regional control plane's global-database breaker could stay half-open for
+  ever**: `db/breaker.ts` handed back the bare query from `.values()`, so when a
+  drizzle select was the half-open trial its outcome was never recorded and every
+  later global write was refused against a healthy database. Production us-east
+  2026-12-29, about 21:12-23:58 UTC: template builds answered 503 `database
+  connection reset`, some creates 500 `.values is not a function` (a refusal was a
+  bare rejected promise), both outboxes grew. `platinum_global_db_circuit_open`
+  read 0 all along, while `_circuit_refused_total` climbed. A wrapper around a
+  lazy query must return itself from every chainable method, and any single-flight
+  permit needs an expiry. `src/db/breaker.test.ts` holds both (9 tests red without
+  the fix). What broke the link the first time is unverified.

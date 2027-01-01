@@ -135,7 +135,7 @@ export const hostedDirectoryUrl = (directoryId: string) => `${apiOrigin()}${DIRE
 export const SIGNING_KEY_AAD_DOMAIN = 'pt.browser_signing_key.v1';
 
 /** `uint32be(len) || utf8(field)` per field: the org and key a ciphertext belongs to (as browsers/profiles.ts). */
-function keyAad(orgId: string, kid: string): Buffer {
+export function keyAad(orgId: string, kid: string): Buffer {
   return Buffer.concat([SIGNING_KEY_AAD_DOMAIN, 'AES-256-GCM', orgId, kid].map((s) => {
     const body = Buffer.from(s, 'utf8');
     const len = Buffer.alloc(4);

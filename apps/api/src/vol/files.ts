@@ -11,10 +11,11 @@ import { volumes, volumeCommitIntents, volumeMergeJobs } from '../db/schema';
 import { COMMIT_ID_RE, newCommitId, normalizeVolPath, apiPath } from './paths';
 import { beginIntent, commitById, finishIntent, indexPending, mergeJobState, mergePending, refOf, submitCommit, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { gatewayCall, ensureGateway, pickGatewayHost, refQuery, GatewayError } from './gateway';
-import { assertStoredBudget, reserveStoredBytes, splitOverwritten, type Author } from './service';
+import { underStoredBudget, reserveStoredBytes, splitOverwritten, type Author } from './service';
 import { limitRefusal, SINGLE_PUT_MAX_BYTES, volumeSizeCap } from './limits';
 import { headKey, waitUntil } from './events';
 import type { CommitRef } from './format';
+import { withoutClassSlot, writeSlotWaitMs } from './writeSlots';
 import { assertNotLostFound, boolField, parseModeValue, parseMtimeValue, type Attribution, type OnBehalfOf } from './validate';
 import { entryOut, listEntryOut } from './listEntry';
 import type { FilePieces } from './sharedfsFiles';
@@ -89,10 +90,12 @@ async function mutateRecorded(vol: VolumeRecord, author: Author, run: (base: Com
     ? await beginIntent({ volumeId: vol.id, orgId: vol.orgId, hostId: gw.id, commitId, baseCommitId: base.id })
     : await reserveStoredBytes(vol, adding, { hostId: gw.id, commitId, baseCommitId: base.id, baseImageSha: base.imageSha });
   const tPrep = Date.now() - t0;
+  const slotsBefore = writeSlotWaitMs();
   let res: MutationResult;
-  try { res = await run(base, commitId); }
+  // An upload's commit is built already (commitUpload): `run` only hands it over.
+  try { res = await (preset ? run(base, commitId) : withoutClassSlot(() => run(base, commitId))); }
   catch (e) { await finishIntent(intent.intentId, 'released').catch(() => {}); throw volumeFull(vol, e, adding); }
-  const tRun = Date.now() - t0;
+  const tRun = Date.now() - t0, reslot = writeSlotWaitMs() - slotsBefore;
   const out = (r: Partial<CommitResultApi>): CommitResultApi & { extra: MutationResult } => ({
     commit_id: r.commit_id ?? commitId, outcome: r.outcome ?? 'fast', head_commit_id: r.head_commit_id ?? base.id,
     overwritten: r.overwritten ?? [], skipped: r.skipped ?? [], overwritten_count: r.overwritten_count ?? 0,
@@ -131,12 +134,14 @@ async function mutateRecorded(vol: VolumeRecord, author: Author, run: (base: Com
   }
   const { overwritten, skipped } = splitOverwritten([...(res.overwritten ?? []), ...(res.skipped ?? [])]);
   const overwrittenCount = Math.max(overwritten.length, Number(res.overwrittenCount ?? 0));
-  console.log(`[perf] vol mutate ${vol.id} ${sub.outcome} prep=${tPrep}ms gateway=${tRun - tPrep}ms submit=${Date.now() - t0 - tRun}ms total=${Date.now() - t0}ms`);
+  console.log(`[perf] vol mutate ${vol.id} ${sub.outcome} prep=${tPrep}ms gateway=${tRun - tPrep - reslot}ms submit=${Date.now() - t0 - tRun}ms total=${Date.now() - t0}ms slots=${writeSlotWaitMs()}ms ${commitId}`);
   const record = sub.record ?? null;
   if (sub.outcome !== 'queued' || !sub.mergeJobId) {
     return { result: out({ commit_id: sub.commitId, outcome: sub.outcome, head_commit_id: sub.headCommitId, overwritten, skipped, overwritten_count: overwrittenCount }), record };
   }
-  const merged = await awaitMerge(vol.id, sub.mergeJobId, sub.commitId, MERGE_WAIT_MS);
+  const { mergeJobId } = sub, tMerge = Date.now();
+  const merged = await withoutClassSlot(() => awaitMerge(vol.id, mergeJobId, sub.commitId, MERGE_WAIT_MS)
+    .finally(() => console.log(`[perf] vol merge wait ${vol.id} ${sub.commitId} ${Date.now() - tMerge}ms`)));
   // What this request replaced on purpose (overwrite) stays in the answer
   // next to what its merge replaced.
   return { result: out(merged
@@ -337,7 +342,7 @@ export async function writeFile(vol: VolumeRecord, author: Author, path: string,
   const deadline = Date.now() + (body instanceof Uint8Array ? IF_MATCH_WAIT_MS : 0);
   for (;;) {
     // A write built while a merge is on its way could never land on the head.
-    if (!await mergesSettled(vol, Math.max(0, deadline - Date.now()))) throw stillChanging(body);
+    if (!await withoutClassSlot(() => mergesSettled(vol, Math.max(0, deadline - Date.now())))) throw stillChanging(body);
     const base = await headOf(vol);
     const current = await versionAt(vol, base, path);
     if (!current || !(want.includes('*') || want.includes(current))) {
@@ -673,6 +678,7 @@ function orgUploadsFull(e: GatewayError): GatewayError {
  * its intent until the commit lands (commitUpload).
  */
 export async function planUpload(vol: VolumeRecord, plan: UploadPlan, opts: { baseId?: string; attribution?: Attribution } = {}) {
+  const t0 = Date.now();
   // A plan stages its blocks in the org namespace before any commit exists,
   // so it is bounded by what the volume could ever hold, and the blocks it
   // can write are reserved against the stored-bytes budget until it commits
@@ -709,6 +715,7 @@ export async function planUpload(vol: VolumeRecord, plan: UploadPlan, opts: { ba
   // once the gateway has said which blocks the store lacks. On the base image
   // read above: one a redaction scrubbed since is refused (base_changed).
   const { intentId } = await reserveStoredBytes(vol, 0, { hostId: gw.id, commitId, baseCommitId: base.id, baseImageSha: base.imageSha, leaseMs: UPLOAD_LEASE_MS });
+  const tReserved = Date.now();
   const body = { json: { base: refOf(base), commitId, ...plan }, write: true, timeoutMs: 120_000 };
   let hostId = gw.id;
   let r: any;
@@ -756,10 +763,9 @@ export async function planUpload(vol: VolumeRecord, plan: UploadPlan, opts: { ba
   }
   const missing = (r.missing ?? []) as string[];
   const reserve = missingBytes(plan, missing);
+  const tPlanned = Date.now();
   try {
-    await db.transaction(async (tx: any) => {
-      await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${`volbudget:${vol.orgId}`}))`);
-      await assertStoredBudget(vol, reserve, tx);
+    await underStoredBudget(vol, reserve, commitId, async (tx) => {
       await tx.update(volumeCommitIntents).set({
         uploadId, hostId, pendingBytes: reserve,
         onBehalfOf: opts.attribution?.onBehalfOf ?? null, message: opts.attribution?.message ?? null,
@@ -772,6 +778,7 @@ export async function planUpload(vol: VolumeRecord, plan: UploadPlan, opts: { ba
     await finishIntent(intentId, 'released').catch(() => {});
     throw e;
   }
+  console.log(`[perf] vol upload plan ${vol.id} ${commitId} reserve=${tReserved - t0}ms gateway=${tPlanned - tReserved}ms budget=${Date.now() - tPlanned}ms total=${Date.now() - t0}ms`);
   return {
     upload_id: uploadId, missing,
     expires_at: r.expiresAt ?? new Date(Date.now() + UPLOAD_LEASE_MS).toISOString(),
@@ -814,7 +821,11 @@ function assertFits(vol: VolumeRecord, plan: UploadPlan, total: number, freed: n
 /** Block encodings the CP forwards (x-pt-block-codec). */
 export const BLOCK_CODECS = new Set(['deflate-raw']);
 
+/** A block PUT at least this slow is logged; the rest are one per MiB of every upload. */
+const SLOW_BLOCK_MS = 1_000;
+
 export async function putUploadBlock(vol: VolumeRecord, uploadId: string, sha: string, body: Uint8Array, codec?: string) {
+  const t0 = Date.now();
   const it = await uploadIntent(vol, uploadId);
   // Its reservation is settled once it ends: nothing more may be staged.
   if (it && it.state !== 'active') throw uploadEnded();
@@ -823,6 +834,7 @@ export async function putUploadBlock(vol: VolumeRecord, uploadId: string, sha: s
     headers: codec ? { 'x-pt-block-codec': codec } : undefined,
   });
   await renewUploadLease(it).catch(() => {});
+  if (Date.now() - t0 >= SLOW_BLOCK_MS) console.log(`[perf] vol upload block ${vol.id} ${it?.commitId ?? uploadId} ${body.byteLength}B total=${Date.now() - t0}ms`);
   return r;
 }
 
@@ -855,6 +867,7 @@ export async function uploadCommitId(vol: VolumeRecord, uploadId: string): Promi
  * committed by another call answers what that call answered (recordedAnswer).
  */
 export async function commitUpload(vol: VolumeRecord, author: Author, uploadId: string, opts: { baseId?: string } = {}) {
+  const t0 = Date.now();
   // The gateway answers with the plan's base and the commit id minted at plan
   // time; mutate() then CASes against exactly that base.
   const it = await uploadIntent(vol, uploadId);
@@ -894,10 +907,11 @@ export async function commitUpload(vol: VolumeRecord, author: Author, uploadId: 
     }
   }
   let built: MutationResult;
+  const tBuild = Date.now(), slots = writeSlotWaitMs();
   try {
-    built = await gatewayCall(vol, 'POST', `uploads/${encodeURIComponent(uploadId)}/commit`, {
+    built = await withoutClassSlot(() => gatewayCall(vol, 'POST', `uploads/${encodeURIComponent(uploadId)}/commit`, {
       json: {}, write: true, timeoutMs: UPLOAD_COMMIT_TIMEOUT_MS, hostId: it?.hostId,
-    });
+    }).finally(() => console.log(`[perf] vol upload build ${vol.id} ${it?.commitId ?? uploadId} slots=${slots}ms check=${tBuild - t0}ms gateway=${Date.now() - tBuild}ms`)));
   } catch (e) {
     // Another commit call of this upload built its commit while this one
     // waited for the volume's lock on the gateway: once that call has
@@ -905,10 +919,10 @@ export async function commitUpload(vol: VolumeRecord, author: Author, uploadId: 
     // is never released, whatever else the answer says (an intent ended
     // released here would make the first call's commit be refused).
     if (it && e instanceof GatewayError && e.extra?.committed === true) {
-      const ended = await waitUntil(headKey(vol.id), COMMITTED_WAIT_MS, async () => {
+      const ended = await withoutClassSlot(() => waitUntil(headKey(vol.id), COMMITTED_WAIT_MS, async () => {
         const now = await uploadIntent(vol, uploadId);
         return now && now.state !== 'active' ? now : null;
-      });
+      }));
       const again = ended ? await recordedAnswer(vol, ended) : null;
       if (again) return again;
       // The call that built it was refused on head_moved and released it.

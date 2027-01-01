@@ -1,4 +1,6 @@
-import { beforeEach, expect, mock, test } from 'bun:test';
+import { afterEach, beforeEach, expect, mock, test } from 'bun:test';
+
+import { previewVerdicts, revocationSeconds, syncReliabilityMetrics, reliabilityMetricsLines } from './reliabilityMetrics';
 
 process.env.PT_SBX_DOMAIN = 'sbx.test';
 const id = 'sbx_01TESTTESTTESTTESTTESTTEST';
@@ -152,4 +154,38 @@ test('a public port needs no token, and a port that is not exposed is refused', 
   try { expect(await verdictOf(request())).toBe('upgrade'); } finally { row.metadata.exposures['8080'] = saved; }
   const other = new Request(`http://9090-${id.slice(4).toLowerCase()}.sbx.test/`, { headers: { host: `9090-${id.slice(4).toLowerCase()}.sbx.test` } });
   expect(await verdictOf(other)).toBe('404 port-not-exposed');
+});
+
+// Fixed diagnostics must distinguish the fail-closed deadline from an ordinary
+// DB rejection without recording token, sandbox, URL, error or row contents.
+afterEach(() => syncReliabilityMetrics(false));
+test('opt-in revocation telemetry covers success, revoked, DB error, 2s deadline and genuinely public without changing admission', async () => {
+  syncReliabilityMetrics(true); previewVerdicts.reset(); revocationSeconds.reset();
+  const t = await mintHmacToken(id, 8080, 600), req = request('?t=' + t);
+  expect(await previewRevocationDenial(req, false, id)).toBeNull();
+  revoked = true;
+  expect((await proxySandboxRequest(req)).status).toBe(404);
+  revoked = false; unavailable = true;
+  const error = await proxySandboxRequest(req);
+  expect(error.status).toBe(503);
+  expect(error.headers.get('x-pt-edge-verdict')).toBe('revocation-unavailable');
+  unavailable = false; stalled = true;
+  const deadline = await proxySandboxRequest(req);
+  expect(deadline.status).toBe(503);
+  expect(deadline.headers.get('x-pt-edge-verdict')).toBe('revocation-unavailable');
+  expect(cancelled).toBe(true);
+  const queries = seen.length;
+  expect(await previewRevocationDenial(req, true, id)).toBeNull();
+  expect(seen).toHaveLength(queries);
+  for (const verdict of ['allowed', 'revoked', 'error', 'deadline', 'public']) expect(previewVerdicts.get({ verdict })).toBe(1);
+  expect(revocationSeconds.count({ outcome: 'ok' })).toBe(2);
+  expect(revocationSeconds.count({ outcome: 'error' })).toBe(1);
+  expect(revocationSeconds.count({ outcome: 'deadline' })).toBe(1);
+  const text = reliabilityMetricsLines().join('\n');
+  for (const secret of [t, id, host, 'catalogue unavailable', 'token_revocations']) expect(text).not.toContain(secret);
+  syncReliabilityMetrics(false);
+  expect(reliabilityMetricsLines().join('\n')).not.toContain('platinum_revocation_lookup_seconds_count');
+  stalled = false;
+  await previewRevocationDenial(req, false, id);
+  expect(previewVerdicts.get({ verdict: 'allowed' })).toBe(1);
 });

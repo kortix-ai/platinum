@@ -1,7 +1,8 @@
-import { and, asc, eq, gt, sql } from 'drizzle-orm';
+import { and, asc, eq, gt, sql, type SQL } from 'drizzle-orm';
 import { db } from './db/client';
 import { cacheNodes } from './db/schema';
 import { issueCacheGrant } from './cacheGrant';
+import { captureMessage } from './observability';
 
 const TOPOLOGY_CACHE_MS = 5_000;
 const NODE_FRESH_MS = 30_000;
@@ -121,6 +122,26 @@ export function cacheNodeDepoolDecision(
 }
 
 /**
+ * One beat folded into a cache node's metadata, which stays an object whatever
+ * was there before.
+ *
+ * PROD 2026-12-26: one beat's patch was stored as a JSON string. `object ||
+ * string` is an ARRAY in Postgres, and `array || object` appends, so every beat
+ * after it added an entry: 56,351 of them and 49.6 MB, rewritten every five
+ * seconds, with spkiPin out of reach at the top level. Hence `::text::jsonb`
+ * (the driver cannot encode the patch a second time), and a row that is
+ * already an array goes back to its first object, which holds what
+ * registration wrote (the pin, the storage kind).
+ */
+export function cacheNodeMetadataMerge(patch: Record<string, unknown>): SQL {
+  const m = cacheNodes.metadata;
+  return sql`(CASE
+    WHEN jsonb_typeof(${m}) = 'object' THEN ${m}
+    WHEN jsonb_typeof(${m} -> 0) = 'object' THEN ${m} -> 0
+    ELSE '{}'::jsonb END) || ${JSON.stringify(patch)}::text::jsonb`;
+}
+
+/**
  * `metadata.spkiPin` accepts both shapes: a bare string (what /register
  * currently writes — one node reports one current cert) and an array (the
  * eventual rotation-set shape, old+new pins shipped together so a key
@@ -133,7 +154,20 @@ export function cacheNodeDepoolDecision(
  */
 function normalizeSpkiPins(raw: unknown): string[] {
   const candidates = Array.isArray(raw) ? raw : typeof raw === 'string' ? [raw] : [];
-  return candidates.filter((p): p is string => typeof p === 'string' && SPKI_PIN_RE.test(p));
+  // The host refuses a repeated pin as it does a malformed one.
+  return [...new Set(candidates.filter((p): p is string => typeof p === 'string' && SPKI_PIN_RE.test(p)))];
+}
+
+/** node id -> when it was last reported as having no usable pin. */
+const pinlessNoted = new Map<string, number>();
+const PINLESS_SUPPRESSION_MS = 60 * 60_000;
+
+function notePinlessNode(id: string, region: string, now: Date): void {
+  if (now.getTime() - (pinlessNoted.get(id) ?? -Infinity) < PINLESS_SUPPRESSION_MS) return;
+  pinlessNoted.set(id, now.getTime());
+  const message = `regional cache node ${id} (${region}) has no usable spkiPin and is left out of host topology`;
+  console.warn(`[regional-cache] ${message}`);
+  captureMessage(message, 'error', { alertKey: `cache_node.no_pin.${id}`, nodeId: id, region });
 }
 
 async function healthyEndpoints(region: string, now: Date): Promise<Array<{ url: string; weight: number; pin?: string[] }>> {
@@ -160,7 +194,7 @@ async function healthyEndpoints(region: string, now: Date): Promise<Array<{ url:
   // that one decided flag rather than a re-derivation from the raw fault
   // fields, or the hysteresis is bypassed and a single transient EIO darkens
   // the node again.
-  const rows = await db.select({ endpoint: cacheNodes.endpoint, weight: cacheNodes.weight, metadata: cacheNodes.metadata })
+  const rows = await db.select({ id: cacheNodes.id, endpoint: cacheNodes.endpoint, weight: cacheNodes.weight, metadata: cacheNodes.metadata })
     .from(cacheNodes)
     .where(and(
       eq(cacheNodes.region, region),
@@ -169,15 +203,20 @@ async function healthyEndpoints(region: string, now: Date): Promise<Array<{ url:
       sql`(${cacheNodes.metadata} ->> 'topology_depooled') IS DISTINCT FROM 'true'`,
     ))
     .orderBy(asc(cacheNodes.id));
-  // The host agent's regionalCacheConfig decodes `pin` as a JSON array of hex
-  // strings (a set, not a single value — see normalizeSpkiPins above), and
-  // treats a MISSING key as a hard parse rejection, same as a malformed one,
-  // never as "skip verification". So this key is omitted entirely (not sent
-  // as `pin: []`) whenever there is nothing valid to ship.
-  const value = rows.map(r => {
+  // The host agent requires a pin on every network endpoint, and one endpoint
+  // without a valid one makes it reject the WHOLE topology: every host in the
+  // region then reads from object storage, healthy nodes included. So a node
+  // with nothing valid to pin is left out here, and said out loud. Plain http
+  // is loopback only on the host side and has no certificate to pin.
+  const value: Cached['value'] = [];
+  for (const r of rows) {
     const pins = normalizeSpkiPins((r.metadata as Record<string, unknown> | null)?.spkiPin);
-    return { url: r.endpoint, weight: Math.max(1, Number(r.weight) || 1), ...(pins.length ? { pin: pins } : {}) };
-  });
+    if (pins.length === 0 && !r.endpoint.startsWith('http://')) {
+      notePinlessNode(r.id, region, now);
+      continue;
+    }
+    value.push({ url: r.endpoint, weight: Math.max(1, Number(r.weight) || 1), ...(pins.length ? { pin: pins } : {}) });
+  }
   cache.set(region, { expires: now.getTime() + TOPOLOGY_CACHE_MS, value });
   return value;
 }

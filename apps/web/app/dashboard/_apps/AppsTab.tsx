@@ -4,7 +4,7 @@
 // own address in the hash (lib/apps.ts): the list, New app, one app, and one deployment. page.tsx mounts this only when
 // me.features.appsEnabled is on and hands over its API client and shared confirm, toast and search field.
 
-import { useEffect, useState } from 'react';
+import { Fragment, useEffect, useState, type ReactNode } from 'react';
 import { AddIcon } from '@/components/add-icon';
 import { Skeleton } from '@/components/ui/feedback';
 import { appsHref, sourceLabel, type App } from '@/lib/apps';
@@ -12,20 +12,33 @@ import { Ago, AppsProvider, AppUrl, Blank, LinkButton, LoadError, SourceMark, St
 import { AppPage } from './app-page';
 import { AllDeployments, GithubAccounts } from './across';
 import { FirstRun } from './first-run';
+import { allApps } from './all-apps';
 import { NewApp } from './new-app';
 import './apps.css';
 
 /** `login`: the CLI's sign-in for this organization and API (lib/agent-guide.ts). */
-export function AppsTab({ api, ui, login }: Ctx & { login: string }) {
+export function AppsTab({ api, ui, telemetry, previews, login }: Ctx & { login: string }) {
   const route = useAppsRoute();
   // Opening another page starts at its top; the dashboard scrolls inside its own pane, which would stay where it was.
-  const where = route.page === 'app' ? `${route.id}/${route.tab}` : route.page === 'deployment' ? route.deployment : route.page;
+  const where = appsHref(route);
   useEffect(() => { document.querySelector('.dx-main')?.scrollTo(0, 0); }, [where]);
   return (
-    <AppsProvider value={{ api, ui }}>
+    <AppsProvider value={{ api, ui, telemetry, previews }}>
       {route.page === 'list' ? <AppsList login={login} /> : route.page === 'new' ? <NewApp /> : route.page === 'deployments' ? <AllDeployments /> : route.page === 'github' ? <GithubAccounts /> : <AppPage key={route.id} route={route} />}
     </AppsProvider>
   );
+}
+
+/** The Apps pages of one organization. After a switch nothing of the last one stays on screen, and the address of its app
+ *  gives way to the list before anything asks for that app again. */
+export function OfOrg({ org, children }: { org: string; children: ReactNode }) {
+  const route = useAppsRoute(), [shown, setShown] = useState(org);
+  const foreign = shown !== org && 'id' in route;
+  useEffect(() => {
+    if (foreign) window.location.hash = appsHref({ page: 'list' });
+    else setShown(org);
+  }, [org, foreign]);
+  return foreign ? null : <Fragment key={org}>{children}</Fragment>;
 }
 
 const NewAppButton = () => <LinkButton variant="accent" href={appsHref({ page: 'new' })}><AddIcon />New app</LinkButton>;
@@ -33,7 +46,7 @@ const NewAppButton = () => <LinkButton variant="accent" href={appsHref({ page: '
 function AppsList({ login }: { login: string }) {
   const { api, ui } = useApps();
   const [q, setQ] = useState('');
-  const { data, error, reload } = useLive<App[]>('apps', async () => { const r = await api.get('/v1/apps', { quiet: true }); return Array.isArray(r) ? r : []; },
+  const { data, error, reload } = useLive<App[]>('apps', () => allApps(api),
     (rows) => rows?.some((a) => a.state === 'deploying') ? 4000 : 20_000);
 
   if (!data && error) return <LoadError what="your apps" error={error} retry={reload} />;
@@ -53,7 +66,7 @@ function AppsList({ login }: { login: string }) {
             <li key={a.id} className="ap-row ap-row-app">
               <span className="ap-row-main">
                 <a className="ap-row-link" href={appsHref({ page: 'app', id: a.id, tab: 'overview' })}>{a.name || a.slug}</a>
-                <AppUrl app={a} className="ap-row-url" />
+                <AppUrl app={a} className="ap-row-url" brief />
               </span>
               <span className="ap-row-state"><StateBadge app={a} /></span>
               <span className="ap-row-src ap-meta-item">{sourceLabel(a.source) && <><SourceMark source={a.source} size={15} /><span className="truncate">{sourceLabel(a.source)}</span></>}</span>

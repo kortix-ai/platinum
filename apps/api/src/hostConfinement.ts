@@ -62,6 +62,9 @@ const ALLOWED: Route[] = [
   'POST /internal/hosts/:hostId/cell-state',
   // Template build log streaming.
   'POST /internal/hosts/:hostId/build-logs',
+  // The login of the image this host is pulling for an app (apps/imageLogin.ts). Pinned to the caller by hostSelfGuard,
+  // and to a build it runs.
+  'POST /internal/hosts/:hostId/build-login',
   // Snapshot/CAS bookkeeping for sandboxes this host holds.
   'POST /internal/hosts/:hostId/sandboxes/:sandboxId/snap-refs',
   'POST /internal/hosts/:hostId/sandboxes/:sandboxId/replica-arrived',

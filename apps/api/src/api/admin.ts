@@ -36,7 +36,7 @@ import { mergeRegionalCapacity, pickRegionalCapacity } from '../adminRegionCapac
 import { loadCapacityPlans } from '../capacitySampler';
 import { allocationHeadroom, rejectionSummary } from '../adminCapacity';
 import { hostHealthGate, ramAllocRatioFor, ramAllocRatioSql, cpuAllocRatio } from '../scheduler';
-import { cellRuntimeEnabled, effectiveConfig, isSecretKey, redactConfigValue, setConfig, resetConfig, patchOrgOverride, volLimitsDetail, orgGrantedRegions, orgGrantedPools, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K, REGISTRY, isOperatorKey, isBillingPolicyKey, setBillingMode } from '../config';
+import { cellRuntimeEnabled, effectiveConfig, isSecretKey, redactConfigValue, setConfig, resetConfig, patchOrgOverride, volLimitsDetail, orgGrantedRegions, orgGrantedPools, orgPoolLimits, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K, REGISTRY, isOperatorKey, isBillingPolicyKey, setBillingMode } from '../config';
 import { meteringSourceStatus } from '../openmeter/meteringSource';
 import { WIRED_METERS } from '../openmeter/contract';
 import { usageExportDiagnostics } from '../openmeter/runtime';
@@ -64,6 +64,8 @@ import { proveBackupObject } from '../s3';
 import { GENERAL_POOL, POOL_NAME_MSG, POOL_NAME_RE } from '../hostPools';
 import { hostGpus } from '../gpuModels';
 import { adminUserAgentsRoute } from './adminUserAgents';
+import { adminDeletionDiagnosticsRoute } from './adminDeletionDiagnostics';
+import { dbWaitMetrics } from './adminDbWaitMetrics';
 import { adminGrowthRoute } from './adminGrowth';
 import { adminRunnersRoute } from './adminRunners';
 import { adminBrowsersRoute } from './adminBrowsers';
@@ -468,6 +470,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // ── JSON endpoints — what the React panel consumes ─────────────────────────
 
   .route('/', adminUserAgentsRoute)
+  .route('/', adminDeletionDiagnosticsRoute)
   .route('/', adminGrowthRoute)
   .route('/', adminRunnersRoute)
   .route('/', adminBrowsersRoute)
@@ -1516,7 +1519,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           else if (r.size_class === 'ram_mb') o.ram_gib_s += (q * 10) / 1024;
           else if (r.size_class === 'storage' && r.event_type === 'sandbox.uptime') o.storage_gib_s += q;
           if (r.size_class === 'requests') { o.requests += q; o.request_micros += Number(r.qp) || 0; }
-          if (METER.has(r.event_type)) o.meter_micros += Number(r.m) || 0;
+          // GPU time too is revenue at its frozen price: neither the competitor nor the target model has one for it.
+          if (METER.has(r.event_type) || r.size_class === 'gpu') o.meter_micros += Number(r.m) || 0;
         }
         return o;
       };
@@ -1931,6 +1935,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // Daily avg/p99 per host-command op, for the Metrics tab. See adminMetrics.ts.
   .get('/metrics.json', async (c) => {
+    if (c.req.query('dbWait') === '1') return dbWaitMetrics(c);
     const days = Math.min(Math.max(parseInt(c.req.query('days') ?? '30') || 30, 1), 90);
     return c.json({ days, ops: await cachedOpLatencySeries(days) });
   })
@@ -2123,7 +2128,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ORDER BY active DESC NULLS LAST, o.created_at DESC
         LIMIT 200
     `);
-    return c.json(camelizeAll(rows as any[]).map(o => ({ ...o, regionGrants: orgGrantedRegions(o.id), cellRuntime: cellRuntimeEnabled(o.id) })));
+    return c.json(camelizeAll(rows as any[]).map(o => ({ ...o, maxTotalGpus: orgPoolLimits(o.id).maxTotalGpus, regionGrants: orgGrantedRegions(o.id), cellRuntime: cellRuntimeEnabled(o.id) })));
   })
 
   // One org's volume limits: the tier's values, the org's own overrides, the
@@ -3119,6 +3124,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // rereads the current row, validates the entire final map, and reloads the
   // cache only after commit.
   .patch('/org-overrides/:orgId', async (c) => {
+    if (c.get('auth')?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
     const orgId = c.req.param('orgId');
     let body: any;
     try { body = await c.req.json(); }
@@ -3164,7 +3170,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         orgId, apiKeyId: auth?.apiKeyId ?? null,
         action: 'config.org_override_patch', resourceType: 'config', resourceId: `${K.ORG_OVERRIDES}:${orgId}`,
         actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
-        metadata: { set_fields: Object.keys(body.set ?? {}), unset_fields: body.unset ?? [], actor_role: auth?.role ?? 'unknown' },
+        metadata: { set_fields: Object.keys(body.set ?? {}), unset_fields: body.unset ?? [], actor_role: auth?.role ?? 'unknown',
+          ...(Object.hasOwn(body.set ?? {}, 'volStoredBudget') || (body.unset ?? []).includes('volStoredBudget')
+            ? { vol_stored_budget: { from: result.old.volStoredBudget ?? null, to: result.entry?.volStoredBudget ?? null } } : {}),
+        },
       }, { sync: true });
       return c.json({ ok: true, org_id: orgId, old: result.old, entry: result.entry });
     } catch (e: any) {

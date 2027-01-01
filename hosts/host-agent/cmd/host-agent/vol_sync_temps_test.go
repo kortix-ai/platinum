@@ -184,20 +184,25 @@ func volExecGuest(t *testing.T, sandboxID string, other func(op string, req map[
 			other(op, req, c)
 			return
 		}
-		var cmd []string
-		_ = json.Unmarshal(req["cmd"], &cmd)
-		x := exec.Command(cmd[0], cmd[1:]...)
-		var so, se strings.Builder
-		x.Stdout, x.Stderr = &so, &se
-		code := 0
-		if err := x.Run(); err != nil {
-			code = 1
-			if ee, ok := err.(*exec.ExitError); ok {
-				code = ee.ExitCode()
-			}
-		}
-		_ = writeJSON(c, volGuestFileResp{OK: true, ExitCode: code, Stdout: so.String(), Stderr: se.String()})
+		volGuestExec(req, c)
 	})
+}
+
+// volGuestExec runs an exec's command, and answers it.
+func volGuestExec(req map[string]json.RawMessage, c net.Conn) {
+	var cmd []string
+	_ = json.Unmarshal(req["cmd"], &cmd)
+	x := exec.Command(cmd[0], cmd[1:]...)
+	var so, se strings.Builder
+	x.Stdout, x.Stderr = &so, &se
+	code := 0
+	if err := x.Run(); err != nil {
+		code = 1
+		if ee, ok := err.(*exec.ExitError); ok {
+			code = ee.ExitCode()
+		}
+	}
+	_ = writeJSON(c, volGuestFileResp{OK: true, ExitCode: code, Stdout: so.String(), Stderr: se.String()})
 }
 
 // A stage_files call the host gave up on (its deadline) may still be running
@@ -283,7 +288,7 @@ func TestVolSweepTempsRemovesOnlySyncTemps(t *testing.T) {
 	mountID := "vm_sweep"
 	t.Cleanup(func() { volTempSwept.Delete(mountID) })
 	g := volGuestFS{sandboxID: "sbx_sweep", root: root}
-	n, err := g.sweepTemps(context.Background())
+	n, _, err := g.sweepTemps(context.Background())
 	if err != nil || n != len(gone) {
 		t.Fatalf("sweep: %d removed, err %v; want %d", n, err, len(gone))
 	}

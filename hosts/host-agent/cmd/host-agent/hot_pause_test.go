@@ -623,6 +623,9 @@ func TestHotPauseRefusedLeavesTheStopAsBefore(t *testing.T) {
 	if !errors.Is(err, errHotPauseRefused) || !strings.Contains(err.Error(), "GPU") {
 		t.Fatalf("err = %v", err)
 	}
+	if why := hotPauseRefusal("sbx_gpu", &vmEntry{gpus: 1}); why != "it has a GPU" {
+		t.Fatalf("refusal of a VM with a GPU = %q", why)
+	}
 	if err := hotPauseVM("sbx_none", "cmd_p5", 30*time.Second, false, hotPauseRefusal); !errors.Is(err, errHotPauseRefused) {
 		t.Fatalf("a sandbox with no VM here: %v", err)
 	}
@@ -723,6 +726,27 @@ func TestHotPauseAdoptedAfterAnAgentRestart(t *testing.T) {
 	if rep[0].sandbox != "sbx_hotG" || rep[0].saved {
 		t.Fatalf("report = %+v; the gone VM's pause ends disk-only", rep[0])
 	}
+}
+
+// Nor is the pause of a VM that is being ended here a disk-only stop before that VM has
+// stopped running.
+func TestHotPauseAdoptWaitsForAVMThatIsBeingEnded(t *testing.T) {
+	r := newHotRig(t)
+	v := newUntrackedVM(t, "sbx_hotEnding", true)
+	heal := withDeafKill(t)
+	v.failedEnd(t)
+	if err := writeHotMarker(v.jail, hotMarker{Token: "cmd_ending", DeadlineMs: time.Now().Add(time.Minute).UnixMilli(), IP: untrackedIP, Cpu: 2, RamMb: 1024}); err != nil {
+		t.Fatal(err)
+	}
+	hotPauseAdoptAtStartup()
+	time.Sleep(100 * time.Millisecond) // for a report that must not come
+	if _, _, got := r.snapshot(); len(got) != 0 {
+		t.Errorf("reported %v while its VM may run", got)
+	}
+	heal()
+	followToItsEnd(t, v.id)
+	soon(t, "its end is reported", func() bool { _, _, got := r.snapshot(); return len(got) == 1 })
+	hotSendersWG.Wait()
 }
 
 // isHotPausedUnlocked reads the registry from inside hotAfterFunc, which
@@ -1301,7 +1325,7 @@ func TestVMScopesStopAfterTheAgent(t *testing.T) {
 	if !strings.Contains(args, "--property=Before=platinum-host-agent.service") {
 		t.Fatalf("scope args %q order nothing after the agent", args)
 	}
-	props, err := nativeVMScopeProperties(1, 2, 2, 1024)
+	props, err := nativeVMScopeProperties("pt-vm-sbx_a-1.scope", 1, 2, 2, 1024)
 	if err != nil {
 		t.Fatal(err)
 	}

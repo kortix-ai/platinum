@@ -4,9 +4,11 @@ import { z } from 'zod';
 import { liveRelease } from '../../apps/deploys';
 import { NOT_SHOWN } from '../../apps/log';
 import type { AppRow } from '../../apps/state';
+import { keptTo } from '../../telemetry/sampling';
 import { query } from '../../telemetry/store';
 import { appSecrets } from '../apps';
-import { RANGE, asksForSecret, rangeOf, redactLines } from './logs';
+import { RANGE, rangeOf } from './logFilters';
+import { holdsSecret, redactLines } from './logs';
 import { ReleaseZ, VmZ, cursorZ, isoOf, keptSince, nextDay, observe, sealCursor } from './read';
 
 const MIN = 60_000, DAY = 24 * 60 * MIN;
@@ -26,8 +28,10 @@ export type TraceRow = {
   spans: number;
   vm: string;
   release: number;
-  /** Steps of it are here and the request itself is not: it is not over, or its VM ended first. */
+  /** Steps of the trace are here and no request of it is: that is not over, or its VM ended first. Of a trace, not of a request. */
   partial: boolean;
+  /** Spans were left out while its own came in, and some of them can have been its own. */
+  incomplete: boolean;
 };
 export type TraceList = {
   traces: TraceRow[];
@@ -35,13 +39,15 @@ export type TraceList = {
   kept_since: string;
   /** When spans were left out, one for each day that was used up. */
   capped: { since: string; until: string }[];
+  /** When a busy app's traces were not all kept, but one in `one_of`, and whole. */
+  sampled: { since: string; until: string; one_of: number }[];
   routes: string[];
   /** Whether what the app runs now was told where to send its traces. */
   sends: boolean;
 };
 
 type Row = { at_us: number; trace: string; span: string; title: string; way: string; answer: number; took: number; failed: boolean; vm: string; release_seq: number; open_still: boolean };
-type Beside = { what: 'spans' | 'route' | 'capped'; of: string; n: number; first_s: number };
+type Beside = { what: 'trace' | 'route' | 'capped' | 'sampled'; of: string; n: number; first_s: number; last_s: number; left_out: number };
 
 const Us = z.number().int().min(0).max(8.64e18);
 const Ms = z.number().int().min(0).max(8.64e15);
@@ -67,6 +73,12 @@ let List: ReturnType<typeof makeList> | undefined;
 export const receivedIn = (since: number, until: number, kept: number) =>
   ({ received_from: new Date(Math.max(kept, since - 10 * MIN)), received_until: new Date(until + DAY + MIN) });
 
+/** Everything of an app that is kept: what belongs to one trace is counted here, in the list and in the trace. */
+export const keptIn = (kept: number, now: number) => ({ kept_from: new Date(kept), kept_until: new Date(now + MIN) });
+
+/** Can a trace have lost spans that came with those that are here? `leftOut`: how strictly some were left out then (queries/traces.ts). */
+export const incomplete = (trace: string, leftOut: number): boolean => leftOut > keptTo(trace);
+
 /** A time with its microseconds: two requests of one trace can begin in the same millisecond. */
 const isoOfUs = (us: number): string => `${isoOf(Math.floor(us / 1000)).slice(0, -1)}${String(us % 1000).padStart(3, '0')}Z`;
 
@@ -77,42 +89,45 @@ export const withoutSecrets = (texts: string[], secrets: string[] | null): strin
 async function list(app: AppRow, p: List, signal: AbortSignal): Promise<TraceList> {
   const now = Date.now(), kept = keptSince('traces', now);
   const { since, until } = p.cursor ? { since: Math.max(p.cursor.s, kept), until: Math.min(p.cursor.u, now) } : rangeOf(p, now);
-  const live = await liveRelease(app), secrets = appSecrets(app, live), sort = p.cursor?.o ?? p.sort;
-  const of = { app: app.id, since: new Date(since), until: new Date(until), ...receivedIn(since, until, kept) };
+  const secrets = appSecrets(app, await liveRelease(app)), sort = p.cursor?.o ?? p.sort;
+  const of = { app: app.id, since: new Date(since), until: new Date(until), ...receivedIn(since, until, kept), ...keptIn(kept, now) };
   const [took, us, trace, span] = p.cursor?.p ?? [Number.MAX_SAFE_INTEGER, until * 1000 + 1, '', ''];
   let rows: Row[] = [], beside: Beside[] = [];
-  if (since < until && !asksForSecret(p.route ?? '', secrets)) {
+  // A route that holds a secret does not reach the store, and is answered like any other that it has no request of.
+  const route = holdsSecret(p.route ?? '', secrets) ? crypto.randomUUID() : p.route ?? '';
+  if (since < until) {
     rows = await query<Row>(app.orgId, sort === 'slow' ? 'traces_slow' : 'traces_new', {
-      ...of, vm: p.vm ?? '', release: p.release ?? 0, route: p.route ?? '', min_us: (p.min_ms ?? 0) * 1000, errors: p.errors === 'true' ? 1 : 0,
+      ...of, vm: p.vm ?? '', release: p.release ?? 0, route, min_us: (p.min_ms ?? 0) * 1000, errors: p.errors === 'true' ? 1 : 0,
       at_us: us, at_trace: trace, at_span: span, limit: p.limit + 1,
       // Neither its route nor how long it takes is known yet.
-      ...(sort === 'slow' ? { at_took: took } : {
-        with_open: p.route || p.min_ms ? 0 : 1,
-        // What a request started can go on for long after it.
-        request_from: new Date(Math.max(kept, since - DAY)),
-      }),
+      ...(sort === 'slow' ? { at_took: took } : { with_open: p.route || p.min_ms ? 0 : 1 }),
     }, { signal });
   }
   const page = rows.slice(0, p.limit), last = page.at(-1);
   // One after the other: whoever has this page open asks for more than it.
   if (last || !p.cursor) {
-    const at = page.length ? page.map((r) => r.at_us / 1000) : [until], near = receivedIn(Math.min(...at) - DAY, Math.max(...at) + DAY, kept);
-    beside = await query<Beside>(app.orgId, 'traces_beside', { ...of, ids: [...new Set(page.map((r) => r.trace))], page_from: near.received_from, page_until: near.received_until, first: p.cursor ? 0 : 1 }, { signal });
+    beside = await query<Beside>(app.orgId, 'traces_beside', {
+      ...of, ids: [...new Set(page.map((r) => r.trace))], first: p.cursor ? 0 : 1,
+      // So there are never more than a few dozen of them.
+      join_s: Math.ceil(Math.max(5 * MIN, (until - since) / 50) / 1000),
+    }, { signal });
   }
-  const sizes = new Map(beside.filter((b) => b.what === 'spans').map((b) => [b.of, b.n])), routes = beside.filter((b) => b.what === 'route').map((b) => b.of);
+  const whole = new Map(beside.filter((b) => b.what === 'trace').map((b) => [b.of, b])), routes = beside.filter((b) => b.what === 'route').map((b) => b.of);
   const said = withoutSecrets([...page.map((r) => r.title), ...page.map((r) => r.way), ...routes], secrets);
   return {
     traces: page.map((r, i) => ({
       id: r.trace, t: isoOfUs(r.at_us), span: r.span, name: r.open_still ? null : said[i]!, route: r.way ? said[page.length + i]! : null, status: r.answer || null, ms: r.open_still ? null : r.took / 1000,
-      error: r.failed, spans: sizes.get(r.trace) ?? 1, vm: r.vm, release: r.release_seq, partial: r.open_still,
+      error: r.failed, spans: whole.get(r.trace)?.n ?? 1, vm: r.vm, release: r.release_seq, partial: r.open_still, incomplete: incomplete(r.trace, whole.get(r.trace)?.left_out ?? 0),
     })),
     older: rows.length > page.length && last ? sealCursor({ s: since, u: until, o: sort, p: [last.took, last.at_us, last.trace, last.span] } satisfies z.infer<typeof Older>) : null,
     kept_since: isoOf(kept),
     // What is over a day's limit is left out until the day ends.
     capped: beside.filter((b) => b.what === 'capped').map((b) => ({ since: isoOf(Math.max(b.first_s * 1000, since)), until: isoOf(nextDay(b.first_s * 1000)) })).sort((a, b) => (a.since < b.since ? -1 : 1)),
+    sampled: beside.filter((b) => b.what === 'sampled').map((b) => ({ since: isoOf(Math.max(b.first_s * 1000, since)), until: isoOf(Math.min(b.last_s * 1000 + MIN, until)), one_of: b.n })).sort((a, b) => (a.since < b.since ? -1 : 1)),
     // One that is not shown as it is stored cannot be asked for.
     routes: secrets ? routes.filter((r, i) => said[2 * page.length + i] === r) : [],
-    sends: !!live?.config?.traces_to,
+    // Nothing gives an app's VMs an address for traces yet.
+    sends: false,
   };
 }
 

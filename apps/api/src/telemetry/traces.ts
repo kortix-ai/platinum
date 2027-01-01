@@ -11,13 +11,14 @@ import { MAX_SENT, Unreadable, readTraces, unpack } from '../apps/otlp';
 import { handOver } from './client';
 import { pace } from './pace';
 import type { Telemetry } from './process';
+import { sampledOut } from './sampling';
 import { type Sender, spanRows } from './spans';
-import { Refused } from './spool';
+import { Refused, passes } from './spool';
 
 const ROUTE = 'traces';
 export type From = Sender & { format: 'protobuf' | 'json'; gzip: boolean };
-/** What became of a batch. `refused` is the HTTP status to give: 429 and 503 can be sent again as they are, 400 and 413 cannot. */
-export type Outcome = { kept: number; rejected: number; why: string } | { refused: 400 | 413 | 429 | 503; why: string };
+/** What became of a batch. `refused` is the HTTP status to give: 429 and 503 can be sent again as they are, 400 and 413 cannot. `soon`: in a few seconds. */
+export type Outcome = { kept: number; rejected: number; why: string } | { refused: 400 | 413 | 429 | 503; why: string; soon?: true };
 
 /** Who sent it goes in front of the batch, as JSON. Secrets are looked for in every text of it, so there is an end to them. */
 export const MAX_SECRETS = 500, MAX_FROM = 512 * 1024;
@@ -31,6 +32,7 @@ const PATIENCE_MS = 8_000;
 
 const BUSY: Outcome = { refused: 429, why: 'too many traces are being read at the moment' };
 const AWAY: Outcome = { refused: 503, why: 'traces cannot be taken at the moment' };
+const FULL: Outcome = { refused: 503, why: 'there is no memory for more traces at the moment', soon: true };
 
 // ── the control plane's end ────────────────────────────────────────────────────────────────────────────────────────
 
@@ -42,7 +44,7 @@ export async function sendTraces(from: From, batch: Uint8Array): Promise<Outcome
   const head = Buffer.from(JSON.stringify(from)), size = Buffer.alloc(4);
   size.writeUInt32BE(head.length);
   const res = await handOver(ROUTE, Buffer.concat([size, head, batch]));
-  if (!res?.ok) { await res?.body?.cancel().catch(() => {}); return AWAY; }
+  if (!res?.ok) return (await res?.json().catch(() => null) as { error?: string } | null)?.error === 'memory' ? FULL : AWAY;
   return await res.json().catch(() => AWAY) as Outcome;
 }
 
@@ -80,7 +82,7 @@ export function turns(o: { rate?: number; patienceMs?: number } = {}) {
 }
 
 /** Reads the batches the control planes of this box hand over. Register before listen(). */
-export function takeTraces(t: Pick<Telemetry, 'route' | 'accept' | 'dayLeft'>): void {
+export function takeTraces(t: Pick<Telemetry, 'route' | 'accept' | 'dayLeft' | 'leftOut'>): void {
   const turn = turns(), thin = pace((org, app) => t.dayLeft('spans', org, app));
   t.route(ROUTE, 4 + MAX_FROM + MAX_SENT, ({ bytes }) => {
     const at = 4 + new DataView(bytes.buffer, bytes.byteOffset).getUint32(0);
@@ -89,23 +91,28 @@ export function takeTraces(t: Pick<Telemetry, 'route' | 'accept' | 'dayLeft'>): 
   });
 }
 
-async function take(t: Pick<Telemetry, 'accept'>, thin: ReturnType<typeof pace>, from: From, sent: Uint8Array): Promise<{ outcome: Outcome; size: number }> {
+async function take(t: Pick<Telemetry, 'accept' | 'leftOut'>, thin: ReturnType<typeof pace>, from: From, sent: Uint8Array): Promise<{ outcome: Outcome; size: number }> {
   let size = sent.length;
   try {
     const batch = from.gzip ? await unpack(sent) : sent;
     size = batch.length;
     const read = await readTraces(batch, from.format), { rejected, why } = read;
     // Before they are masked, which is what costs most.
-    const { spans, of } = thin(from.orgId, from.appId, read.spans);
-    if (!spans.length) return { outcome: { kept: 0, rejected, why }, size };
-    const rows = (await spanRows(from, spans)).map((r, i) => ({ ...r, one_of: of[i] }));
+    const { spans, oneOf } = thin(from.orgId, from.appId, read.spans), sampled = read.spans.length - spans.length;
+    // On purpose, so the sender is not told of them: it would send them again, or say that something is wrong. Whoever
+    // looks at the traces is. Only once it is settled what becomes of the others: a batch that comes again comes whole.
+    const tellSampled = () => { if (sampled) t.leftOut('spans', from.orgId, from.appId, sampledOut(oneOf), sampled, 0); };
+    if (!spans.length) { tellSampled(); return { outcome: { kept: 0, rejected, why }, size }; }
+    const rows = (await spanRows(from, spans)).map((r) => ({ ...r, one_of: oneOf }));
     try {
       const kept = await t.accept('spans', rows), over = rows.length - kept;
+      tellSampled();
       return { outcome: { kept, rejected: rejected + over, why: over ? 'the app, or its organization, has sent all the traces that are kept of one day' : why }, size };
     } catch (e) {
       if (!(e instanceof Refused)) throw e;
-      if (e.reason === 'starting' || e.reason === 'stopping') return { outcome: AWAY, size };
-      // It stays full for longer than a sender should try again.
+      if (passes(e)) return { outcome: e.reason === 'memory' ? FULL : AWAY, size };
+      tellSampled();
+      // A disk stays full for longer than a sender should try again.
       return { outcome: { kept: 0, rejected: rejected + rows.length, why: 'there is no room for more traces at the moment' }, size };
     }
   } catch (e) {
