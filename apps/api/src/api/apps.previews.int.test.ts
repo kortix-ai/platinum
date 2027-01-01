@@ -90,9 +90,10 @@ dbTest('what a preview costs, at two sizes, and what the previews of an app are 
 });
 
 dbTest('each pull request with its preview, or what it waits for, in the order in which they start', async () => {
-  const web = await app(), docs = await app(), at = ago(1), four = ago(4), waits = (code: string) => ({ [web]: { waits: code } }), held = { [web]: { held: C } };
+  // The app has named its second port anew since the first preview was deployed.
+  const web = await app({ ports: pg.json({ console: 9000 }) }), docs = await app(), at = ago(1), four = ago(4), waits = (code: string) => ({ [web]: { waits: code } }), held = { [web]: { held: C } };
   const vm = await makeSandbox(pg, { orgId: acme, templateId: template }, { state: 'stopped' });
-  const runs = await preview(web, 1, [{ status: 'superseded', sha: B }, { status: 'live', sha: A }], { current_sandbox_id: vm, sleep_after_minutes: 15 });
+  const runs = await preview(web, 1, [{ status: 'superseded', sha: B }, { status: 'live', sha: A }], { current_sandbox_id: vm, sleep_after_minutes: 15, ports: pg.json({ admin: 9000 }) });
   const fails = await preview(web, 2, [{ status: 'live', sha: A }, { status: 'failed', sha: B, error: pg.json({ code: 'build_failed', step: 'build', message: 'it did not build', hint: null }) }], { state: 'degraded' });
   const first = await preview(web, 3, [{ status: 'building', sha: C }], { state: 'deploying' });
   await pg`INSERT INTO app_runtime (app_id, health) VALUES (${runs}, 'healthy')`;
@@ -116,10 +117,10 @@ dbTest('each pull request with its preview, or what it waits for, in the order i
   expect([total, all.map((p: any) => p.number)]).toEqual([9, [3, 2, 1, 5, 9, 6, 4, 8, 7]]);
   expect(by(1)).toEqual({
     number: 1, url: 'https://github.com/acme/web/pull/1', title: 'More', author: 'ada', branch: 'feature', sha: A, updated_at: expect.any(String), waits: null, held: false,
-    preview: { id: runs, slug: runs.replaceAll('_', '-'), url: `https://${runs.replaceAll('_', '-')}.apps.${process.env.PT_SBX_DOMAIN}/`, state: 'sleeping', health: 'sleeping', live_sha: A, deployment: expect.objectContaining({ id: `dpl_${runs}_1`, seq: 2, status: 'live', commit: { sha: A, branch: 'feature', message: 'More', author: 'ada' } }) },
+    preview: { id: runs, slug: runs.replaceAll('_', '-'), url: `https://${runs.replaceAll('_', '-')}.apps.${process.env.PT_SBX_DOMAIN}/`, port_urls: { admin: `https://${runs.replaceAll('_', '-')}--admin.apps.${process.env.PT_SBX_DOMAIN}/` }, state: 'sleeping', health: 'sleeping', live_sha: A, deployment: expect.objectContaining({ id: `dpl_${runs}_1`, seq: 2, status: 'live', commit: { sha: A, branch: 'feature', message: 'More', author: 'ada' } }) },
   });
   // What was live before goes on, and the commit after the one that failed is in line.
-  expect(by(2)).toMatchObject({ title: 'Fewer', author: null, sha: C, held: false, waits: { code: 'at_work', until: null }, preview: { id: fails, state: 'degraded', live_sha: A, deployment: { status: 'failed', error: { message: 'it did not build' }, commit: { sha: B } } } });
+  expect(by(2)).toMatchObject({ title: 'Fewer', author: null, sha: C, held: false, waits: { code: 'at_work', until: null }, preview: { id: fails, port_urls: {}, state: 'degraded', live_sha: A, deployment: { status: 'failed', error: { message: 'it did not build' }, commit: { sha: B } } } });
   expect(by(3)).toMatchObject({ waits: null, preview: { id: first, state: 'deploying', health: 'unknown', live_sha: null, deployment: { status: 'building' } } });
   // A day after it was heard of last it is out of the line.
   expect(by(4)).toEqual({ number: 4, url: 'https://github.com/acme/web/pull/4', title: 'More', author: 'ada', branch: 'feature', sha: C, updated_at: at.toISOString(), preview: null, held: false, waits: { code: 'turn', message: 'It is in line: what came before it starts first.', until: new Date(at.getTime() + 24 * HOUR).toISOString() } });

@@ -1,8 +1,10 @@
 """An app's alerts (/v1/apps/:id/alerts), as an organization that has Apps uses them: Apps is turned on for
 this org alone while a check runs (checks_apps.apps_on), and the target keeps its own settings.
 """
+import ast
 import secrets
 import time
+from pathlib import Path
 
 from checks_apps import IMAGE, _name, _until, apps_on
 from checks_deep_account import Receiver, Undo, envelope, hide, new_webhook, sig_ok
@@ -20,17 +22,47 @@ def _alerts(apps, app):
     return {a["kind"]: a for a in apps.call("GET", f"/{app}/alerts")["alerts"]}
 
 
+# The kinds of alert of this revision, as the SDKs have them: their models are generated from the API's spec
+# (apps/api/src/openapi/registry.ts, beside apps/alertRules.ts), and openapi-codegen.yml fails a pull request that leaves
+# them stale. The Python models are read, not imported: they need pydantic, which the bench has not, and the bench's tree
+# has the SDKs but not the spec. /openapi.json leaves Apps out.
+MODELS = Path(__file__).resolve().parents[2] / "packages/sdk-py/platinum/_generated/models.py"
+# Kinds that are there for good: one of them gone is a change an SDK user sees.
+KINDS_KEPT = {"app_down", "cpu", "deploy_failed", "disk", "memory"}
+
+
+def alert_kinds():
+    """The kinds an alert of an app may have in this revision (AppAlert.kind), sorted: an app that is neither a static site nor
+    a preview has one alert of each. A check that lists them reads them here, so a kind the API adds with its SDKs does not
+    fail it (memory, #5492, failed apps.sdk_ts_alerts on every gate after it), and one they name but the API does not answer
+    with, or one the API answers with that they do not name, still does."""
+    try:
+        tree = ast.parse(MODELS.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeDecodeError) as e:
+        raise Fail(f"the kinds of alert of this revision are not readable in {MODELS}: {type(e).__name__}")
+    classes = {c.name: c for c in tree.body if isinstance(c, ast.ClassDef)}
+    kind = next((s.annotation for s in getattr(classes.get("AppAlert"), "body", ())
+                 if isinstance(s, ast.AnnAssign) and getattr(s.target, "id", None) == "kind"), None)
+    kinds = [s.value.value for s in getattr(classes.get(getattr(kind, "id", None)), "body", ())
+             if isinstance(s, ast.Assign) and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str)]
+    if not kinds:
+        raise Fail(f"{MODELS} has no AppAlert whose kind is an enum")
+    if gone := sorted(KINDS_KEPT - set(kinds)):
+        raise Fail(f"this revision has no more alerts {gone}: its SDKs name {sorted(kinds)}")
+    return sorted(kinds)
+
+
 @check("apps.alert_settings", "lifecycle", kind="correctness", cost="light", serial=True)
 def alert_settings(ctx):
-    """An app starts with "app is down" and "deploy failed" on, and CPU and disk off. A change to one is kept and leaves the other as it was, a reset undoes it, and a field or an alert that does not exist is refused."""
+    """An app starts with "app is down" and "deploy failed" on, and CPU, memory and disk off. A change to one is kept and leaves the other as it was, a reset undoes it, and a field or an alert that does not exist is refused."""
     with apps_on(ctx) as apps:
         app = _empty_app(apps, ctx)
         first = _alerts(apps, app)
         on = {k: (a["on"], a["is_default"], a["for_minutes"]) for k, a in first.items()}
         if on.get("app_down") != (True, True, 2) or on.get("deploy_failed") != (True, True, None):
             raise Fail(f"a new app's alerts are {on}")
-        if (off := {k: (first[k]["on"], first[k]["threshold"], first[k]["unit"]) for k in ("cpu", "disk")}) != {"cpu": (False, 90, "%"), "disk": (False, 80, "%")}:
-            raise Fail(f"a new app's CPU and disk alerts are {off}")
+        if (off := {k: (first[k]["on"], first[k]["threshold"], first[k]["unit"]) for k in ("cpu", "memory", "disk")}) != {"cpu": (False, 90, "%"), "memory": (False, 90, "%"), "disk": (False, 80, "%")}:
+            raise Fail(f"a new app's CPU, memory and disk alerts are {off}")
         changed = apps.call("PUT", f"/{app}/alerts/app_down", {"for_minutes": 10, "email": False})
         now = _alerts(apps, app)
         if now["app_down"] != changed or (changed["for_minutes"], changed["email"], changed["on"], changed["is_default"]) != (10, False, True, False):
@@ -218,3 +250,57 @@ def alert_usage(ctx):
         ctx.metrics["over_after_s"] = round(time.monotonic() - t, 1)
         if [(e["id"], e["resolution"]) for e in over] != [(cpu["id"], "recovered"), (disk["id"], "recovered")]:
             raise Fail(f"{cpu['id']} and {disk['id']} fired, and ended as {over}")
+
+
+@check("apps.alert_memory", "lifecycle", kind="correctness", cost="heavy", serial=True)
+def alert_memory(ctx):
+    """An app whose files fill the VM's cache raises no memory alert; one whose programs take the memory raises one after the minute its owner chose, with the percentage, and it ends once the memory is given back."""
+    with apps_on(ctx) as apps:
+        app = apps.create({"kind": "image", "image": IMAGE}, cpu=1, ram_mb=1024, disk_gb=4)
+        aid = app["id"]
+        apps.live(aid, app["deployment"]["id"])
+        run = lambda line: apps.call("POST", f"/{aid}/exec", {"cmd": ["sh", "-c", line], "timeout_ms": 60_000})
+        apps.call("PUT", f"/{aid}/alerts/memory", {"on": True, "threshold": 40, "for_minutes": 1, "email": False})  # nobody is mailed by a check
+        # On the disk: /tmp is in memory in a VM.
+        cached = run("dd if=/dev/zero of=/big bs=1M count=900 2>/dev/null; cat /big >/dev/null; awk '/^MemFree|^MemTotal/{print $2}' /proc/meminfo")
+        total, free = (int(x) for x in cached["stdout"].split())
+        ctx.metrics["not_free_with_cache_pct"] = round(100 * (1 - free / total), 1)
+        if ctx.metrics["not_free_with_cache_pct"] <= 45:
+            raise Fail(f"a file of 900 MB left {free} of {total} kB free: too little cache to say anything about the alert")
+        time.sleep(100)
+        now = _alerts(apps, aid)["memory"]
+        if now["state"] == "no_data":
+            # No VM of this target reports its own memory (sandboxes.metadata.vmMem): what ships here is an alert that never
+            # guesses. The host's number counts the file cache, so it is over the limit once the programs hold memory too,
+            # and still no alert may fire. A Skip here failed every release gate from #5492 on (apps.alert_memory: skip).
+            run("mount -o remount,size=90% /dev/shm; dd if=/dev/zero of=/dev/shm/held bs=1M count=600 2>/dev/null")
+            time.sleep(100)
+            now, fired = _alerts(apps, aid)["memory"], _event(apps, aid, "memory")
+            seen = [p for p in apps.call("GET", f"/{aid}/metrics?range=1h")["points"] if p.get("mem_mb") is not None and p.get("mem_limit_mb")]
+            run("rm -f /dev/shm/held")
+            if now["state"] != "no_data" or fired:
+                raise Fail(f"no VM reports its own memory, and with 600 MB held the alert is {now}, event {fired}")
+            if any("mem_own_mb" in p for p in seen):
+                # A VM did report its own memory, so no_data means the alerts are not being judged at all.
+                raise Fail(f"the app's points carry the VM's own memory and the alert still says no_data: {seen[-1]}")
+            if seen:
+                ctx.metrics["host_mem_pct"] = round(100 * seen[-1]["mem_mb"] / seen[-1]["mem_limit_mb"], 1)
+                if ctx.metrics["host_mem_pct"] <= 40:
+                    raise Fail(f"600 MB held and 900 MB cached, and the host's number is {seen[-1]}: the run proves nothing")
+            ctx.note("no VM of this target reports its own memory: proved the alert stays no_data and never fires on the host's number; "
+                     "the firing path runs where VMs report it")
+            return f"no VM reports its own memory: the alert stayed no_data with the host at {ctx.metrics.get('host_mem_pct')}% of {seen[-1]['mem_limit_mb'] if seen else '?'} MB"
+        if now["state"] != "ok" or _event(apps, aid, "memory"):
+            raise Fail(f"with {ctx.metrics['not_free_with_cache_pct']}% of the memory not free, most of it file cache, the alert is {now}")
+        t = time.monotonic()
+        # A file in memory is no cache: nothing but its end gives it back.
+        run("mount -o remount,size=90% /dev/shm; dd if=/dev/zero of=/dev/shm/held bs=1M count=600 2>/dev/null")
+        fired = _until("the memory alert", lambda: _event(apps, aid, "memory"), WAIT_S, 3)
+        ctx.metrics["memory_fired_after_s"] = round(time.monotonic() - t, 1)
+        ctx.metrics["memory_pct"] = fired["value"]
+        if ctx.metrics["memory_fired_after_s"] < 60 or fired["limit"] != 40 or not 40 < fired["value"] <= 100:
+            raise Fail(f"after {ctx.metrics['memory_fired_after_s']} s, asked for 60 s over 40%: {fired}")
+        run("rm /dev/shm/held")
+        over = _until("the memory alert to end", lambda: (e := _event(apps, aid, "memory")) and e["resolved_at"] and e, 2 * WAIT_S, 3)
+        if (over["id"], over["resolution"]) != (fired["id"], "recovered"):
+            raise Fail(f"{fired['id']} fired, and ended as {over}")

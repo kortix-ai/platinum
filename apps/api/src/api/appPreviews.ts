@@ -103,7 +103,7 @@ async function pullRequestsOf(app: AppRow, on: boolean, only?: number) {
         number, url: `${page}/pull/${number}`, title: said?.title ?? null, author: said?.author ?? null, branch: said?.branch ?? null, sha: said?.sha ?? null,
         updated_at: eventAt?.toISOString() ?? null,
         preview: view ? {
-          id: view.id, slug: view.slug, url: view.url, state: view.state, health: view.health,
+          id: view.id, slug: view.slug, url: view.url, port_urls: view.port_urls, state: view.state, health: view.health,
           live_sha: serves.find((s) => s.appId === view.id)?.commit?.sha ?? null, deployment: d ? deploymentView(d) : null,
         } : null,
         // Its row goes then, if it names no preview (apps/previews.ts dropPullRequests).

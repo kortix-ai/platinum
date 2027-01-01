@@ -42,11 +42,11 @@ func TestOverlappingLeaseLoadsKeepLocalMkdir(t *testing.T) {
 	if errno := a.loadDir(l, d); errno != 0 { // the second load, installed
 		t.Fatalf("second load: %v", errno)
 	}
+	entered, release := holdBatches(t, d) // before the mkdir: its batch leaves by itself soon
 	in, _, handled, errno := a.leasedNew(wire2.OMkdir, d, "b035", 0o755, 0, 0, false, "")
 	if !handled || errno != 0 {
 		t.Fatalf("leased mkdir: handled=%v errno=%v", handled, errno)
 	}
-	entered, release := holdBatches(t, d)
 	go a.flushFor(d)
 	waitClosed(t, entered, "batch parked")
 	close(goOn) // the first load goes on to its install
