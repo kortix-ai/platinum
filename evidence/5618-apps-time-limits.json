@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-time-limits",
   "pr": 5618,
-  "commit": "7b75412b524115156a653ceae714043130969e52",
+  "commit": "1fecb95a21aa77e171c2eed551ece9ea2f6a4bb0",
   "claim": "The owner of an app sets how long it may take to start (1 to 15 min) and its release command may run (1 to 30 min), and it has its time to start at every start, not only on a deploy.",
   "metrics": [
     {
@@ -49,22 +49,29 @@
       "source": "The same rig; the VM was stopped with POST /v1/sandboxes/:id/stop and memory discard, and its host reported the start as one without memory. Before: commit bc8bbe95be, well after 189 s. After: commit 7b75412b52, well after 110 s"
     },
     {
-      "name": "first byte of a waited deploy that is still under way, through a proxy with the 90 s limit of infra/caddy",
-      "unit": "s",
-      "before": 90,
-      "after": 40,
-      "n": 1,
+      "name": "status of a waited deploy whose build fails after 45 s, as curl -f reads it",
+      "unit": "HTTP status",
+      "after": 502,
+      "n": 3,
       "where": "local",
-      "source": "curl on POST /v1/apps/:id/deploy?wait_for_state=live. Before, 06bc8f3077: HTTP 504 at 90.0 s. After, 4800d6e149: HTTP 202 at 40.0 s, still open when curl was ended at 110 s"
+      "source": "At commit 1fecb95a21, 1 January 2027: a control plane of its own with a stand-in host whose builds take as long as said. curl -f on ?wait_for_state=live: a deploy straight to the server, one through a proxy with the 90 s limit of infra/caddy/Caddyfile, and a create. Each 502 after 46 to 47 s, exit 22"
     },
     {
-      "name": "how long a waited deploy was held for fetch in Node 22 before it ended",
+      "name": "how long waitForLive of the TypeScript SDK followed a release to live, through the proxy that cuts at 90 s",
       "unit": "s",
-      "before": 300,
-      "after": 330,
+      "after": 123.4,
       "n": 1,
       "where": "local",
-      "source": "Before: fetch gave up with UND_ERR_HEADERS_TIMEOUT at 300.7 s, on a server that does not answer. After, 4800d6e149: waitForLive of the TypeScript SDK through the proxy, answered at 330.4 s because the deploy was cancelled at 330 s"
+      "source": "At commit 1fecb95a21, 1 January 2027: a control plane of its own with a stand-in host whose builds take as long as said. In Node 22: a create whose build takes 110 s. One POST, 28 reads of the release, one of the app. A held request on the same path got 504 at 90.0 s. A release that failed after 45 s threw AppDeploymentNotLiveError (502, release_not_live) at 48.3 s"
+    },
+    {
+      "name": "how long the server held a silent waited deploy that came without a body",
+      "unit": "s",
+      "before": 60,
+      "after": 400,
+      "n": 1,
+      "where": "local",
+      "source": "curl -X POST straight to the server. Before, 06bc8f3077: cut by the server at 59.8 s. After, 1fecb95a21: still open when curl gave up at 400 s, twice. One whose build took 300 s was answered 200 at 301.8 s"
     }
   ],
   "tests": [
@@ -82,7 +89,7 @@
       "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55981/q bun test src/apps/limits.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with 60 s for an app with no limit set in monitor.ts: 3 of 8 fail; without the look at whether the memory came back: 1 fails; with the monitor of 794c57428a, one that slept as it started is restarted: 1 fails"
+      "without_change": "with the monitor of 0e46111ff7 the test of short wakes fails, as an app never well gets its full time at each short wake; also when the time asleep counts, or a wake without memory does not begin it anew. With 60 s for an app with no limit set: 3 fail"
     },
     {
       "id": "apps/api/src/api/apps.limits.int.test.ts",
@@ -90,7 +97,15 @@
       "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55981/q bun test src/api/apps.limits.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "1 of 4 fails with each of these taken out: the limits in NOT_IN_RELEASE, the answer that begins after 40 s, the field in the hint of a failed health command"
+      "without_change": "one test fails with each of these taken out: the limits in NOT_IN_RELEASE, the idle time set anew while a request waits, the field in the hint of a failed health command"
+    },
+    {
+      "id": "packages/sdk-ts/test/apps-wait.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/apps-wait.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the apps.ts of 0e46111ff7: 8 of 9 fail; the change is sent with ?wait_for_state=live and the release is never read"
     },
     {
       "id": "packages/mcp/test/appTimeLimits.test.ts",
@@ -137,7 +152,7 @@
   "not_measured": [
     {
       "what": "a wait of 57 minutes, the longest there is",
-      "why": "the longest run over HTTP was 330 s; the ceiling itself is covered by a unit assertion in apps.limits.int.test.ts"
+      "why": "the longest wait over HTTP was 400 s; the ceilings are covered with a clock of the test's own in apps-wait.test.ts and by an assertion in apps.limits.int.test.ts"
     },
     {
       "what": "the proxy in front of production",
@@ -146,6 +161,10 @@
     {
       "what": "a stop without memory that the platform chose itself",
       "why": "it was asked for through the sandbox API; the host and the monitor then take the same path as for any start without memory"
+    },
+    {
+      "what": "real VMs at the head of this pull request",
+      "why": "they ran at 7b75412b52 and before, as each number says; what changed in the monitor after is the time of an app that was never well and wakes with its memory, covered by limits.int.test.ts on a real Postgres"
     },
     {
       "what": "the dashboard in a browser against a real API",
