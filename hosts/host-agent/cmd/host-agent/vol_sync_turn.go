@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log"
 	"slices"
@@ -42,7 +43,13 @@ func (g volGuestFS) makeWay(ctx context.Context, paths []string, locals map[stri
 		busy[i] = volSwapStateOf(g.mountID, g.abs(p))
 	}
 	g.leaveOpen = true
-	res, err := g.guarded(ctx, ops)
+	res, err := []volGuardResult(nil), errVolNoSwap
+	if g.swap {
+		res, err = g.swapDels(ctx, ops)
+	}
+	if errors.Is(err, errVolNoSwap) {
+		res, err = g.takeAway(ctx, ops, locals)
+	}
 	if err != nil {
 		return 0, 0, err
 	}
@@ -122,13 +129,115 @@ echo STAYS`
 // volAsideNames is how many names are tried in one go.
 const volAsideNames = 19
 
-// setAside makes the file at p, inode ino, a conflict copy.
-func (g volGuestFS) setAside(ctx context.Context, p string, ino uint64) (bool, error) {
+// asideNames are the first n names for a conflict copy of p.
+func (g volGuestFS) asideNames(p string, n int) []string {
 	label := volSwapLabel()
 	names := []string{g.abs(volimg.ConflictCopyName(p, label, 0))}
-	for n := 2; n <= volAsideNames; n++ {
-		names = append(names, g.abs(volimg.ConflictCopyName(p, fmt.Sprintf("%s %d", label, n), 0)))
+	for k := 2; k <= n; k++ {
+		names = append(names, g.abs(volimg.ConflictCopyName(p, fmt.Sprintf("%s %d", label, k), 0)))
 	}
+	return names
+}
+
+// volTakeAwayScript removes files where the guest has no swap_files. An rm would
+// take what a program is writing with it: whether one has the file open can only
+// be seen after the look, and by then another may have opened it. So each file
+// gets a conflict copy's name first ("$1" is volAsideScript), where nobody opens
+// it any more. Then it goes, unless a process has it open or mapped, or it is
+// not what the sync saw: that one stays a conflict copy.
+//
+// Of a file, its path, inode and volLocal.guard, and volTakeAwayNames names. One
+// line for each: DEL, ASIDE (it is a conflict copy now), KEPT (the guest's own by
+// now), or BUSY (to be tried again). A SQLite database cannot be renamed under
+// its program, so it is only removed at its path, while no process has it open.
+const volTakeAwayScript = `
+aside=$1 inos=$2; shift 2
+sg() { stat -c '%s|%i|%F|%y|%z' -- "$1" 2>/dev/null; }
+each() {
+  n=0
+  while [ $# -gt 0 ]; do
+    n=$((n+1)); "$step" "$1" "$2" "$3" "$4" "$5" "$6"; shift 6
+  done
+}
+move() {
+  a=KEPT
+  if [ "$(sg "$1")" = "$3" ]; then a=$(sh -c "$aside" sh "$2" "$1" "$4" "$5" "$6"); fi
+  eval "a$n=\$a"
+}
+step=move; each "$@"
+` + volOpenFilesScript + `
+maps=$(cat /proc/[0-9]*/maps 2>/dev/null | grep -F -- "$inos")
+inuse() { isopen "$1" || case $maps in *" $2 "*) true ;; *) false ;; esac; }
+drop() {
+  eval "a=\$a$n"
+  case $a in
+  "ASIDE $2 "*)
+    a=${a#"ASIDE $2 "}
+    if ! inuse "$a" "$2" && [ "$(st "$a")" = "${3%|*}" ] && rm -f -- "$a"; then echo DEL; else echo ASIDE; fi ;;
+  BUSY)
+    for s in "" -wal -journal -shm; do
+      if isopen "$1$s"; then echo BUSY; return; fi
+    done
+    if [ "$(sg "$1")" = "$3" ] && rm -f -- "$1"; then echo DEL; else echo KEPT; fi ;;
+  *)
+    if [ "$(sg "$1")" = "$3" ]; then echo BUSY; else echo KEPT; fi ;;
+  esac
+}
+step=drop; each "$@"`
+
+const volTakeAwayNames = 3
+
+// takeAway is swapDels for a guest that has no swap_files. A link has nothing
+// to write to: it goes through guarded.
+func (g volGuestFS) takeAway(ctx context.Context, ops []volGuardOp, locals map[string]volLocal) ([]volGuardResult, error) {
+	g.swap = false
+	out := make([]volGuardResult, len(ops))
+	var links []volGuardOp
+	var files, linkAt []int
+	for i, o := range ops {
+		if locals[o.path].isLink {
+			links, linkAt = append(links, o), append(linkAt, i)
+		} else {
+			files = append(files, i)
+		}
+	}
+	res, err := g.guarded(ctx, links)
+	if err != nil {
+		return nil, err
+	}
+	for k, r := range res {
+		out[linkAt[k]] = r
+	}
+	for part := range slices.Chunk(files, 50) {
+		var inos []string
+		var args []string
+		for _, i := range part {
+			p, ino := ops[i].path, fmt.Sprint(locals[ops[i].path].ino)
+			inos = append(inos, " "+ino+" ")
+			args = append(append(args, g.abs(p), ino, ops[i].expect), g.asideNames(p, volTakeAwayNames)...)
+		}
+		cmd := append([]string{"sh", "-c", volTakeAwayScript, "sh", volAsideScript, strings.Join(inos, "\n")}, args...)
+		r, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: cmd, TimeoutMs: 30_000}, nil, 35*time.Second)
+		if err != nil {
+			return nil, err
+		}
+		lines := strings.Split(strings.TrimRight(r.Stdout, "\n"), "\n")
+		if r.ExitCode != 0 || len(lines) != len(part) {
+			return nil, fmt.Errorf("guest sync: take away: exit %d, %d of %d answers: %s", r.ExitCode, len(lines), len(part), strings.TrimSpace(r.Stderr))
+		}
+		for k, i := range part {
+			out[i] = volGuardResult{tag: lines[k], done: lines[k] == "DEL" || lines[k] == "ASIDE", again: lines[k] == "BUSY"}
+			if lines[k] == "ASIDE" {
+				log.Printf("[host-agent] %s: sync %s: %s was in use: it is a conflict copy now", g.sandboxID, g.mountID, ops[i].path)
+			}
+		}
+	}
+	return out, nil
+}
+
+// setAside makes the file at p, inode ino, a conflict copy.
+func (g volGuestFS) setAside(ctx context.Context, p string, ino uint64) (bool, error) {
+	names := g.asideNames(p, volAsideNames)
 	cmd := append([]string{"sh", "-c", volAsideScript, "sh", fmt.Sprint(ino), g.abs(p)}, names...)
 	r, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: cmd, TimeoutMs: 5_000}, nil, 8*time.Second)
 	if err != nil {

@@ -645,6 +645,10 @@ func (g volGuestFS) statStaged(ctx context.Context, sets []*volSQLiteSet) ([]vol
 // at the first that is not (every prefix of the order is a whole database).
 // A set that does not run drops its temp files. One line per act: DEL,
 // "OK <stat of tmp>", KEPT, HELD or ERR.
+const volSQLiteScript = volOpenFilesScript + volSQLiteSetsScript
+
+// volOpenFilesScript is the start of a script that asks isopen: whether a
+// process had the file at "$1" open when the script began.
 //
 // Holders are read from /proc without touching the files they hold (a stat
 // through /proc/<pid>/fd of a file on a wedged FUSE or virtio-fs mount
@@ -659,7 +663,7 @@ func (g volGuestFS) statStaged(ctx context.Context, sets []*volSQLiteSet) ([]vol
 // Only absolute file targets can hold a SQLite inode. List the fd symlinks
 // without following them, then skip anonymous/socket/pipe fdinfo payloads:
 // those have descriptor-specific kernel readers unrelated to file holders.
-const volSQLiteScript = `
+const volOpenFilesScript = `
 st() { stat -c '%s|%i|%F|%y' -- "$1" 2>/dev/null || echo MISSING; }
 scan=; open=
 inventory=$(mktemp 2>/dev/null) || inventory=
@@ -706,7 +710,9 @@ isopen() {
     id=$1
   fi
   printf '%s\n' "$open" | grep -qxF -- "$id"
-}
+}`
+
+const volSQLiteSetsScript = `
 while [ $# -gt 0 ]; do
   nh=$1; ng=$2; na=$3; shift 3; ok=1; why=KEPT; last=
   while [ "$nh" -gt 0 ]; do

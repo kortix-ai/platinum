@@ -19,6 +19,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -82,7 +83,7 @@ func TestVolSyncPathThatBecameSomethingElse(t *testing.T) {
 		{"open, and changed before the 5 s", "old", "/", "KEPT", "aside", never, "x=old", [2]int{0, 0}},
 		{"a database open for long", "old", "/", "BUSY, BUSY", "aside", database, "x=old x-wal=log", [2]int{0, 1}},
 		{"changed before it is removed", "old", "/", "KEPT", "", nil, "x=old", [2]int{0, 0}},
-		{"changed before it is removed, an older agent", "old", "->to", "", "D", mine, "x=mine", [2]int{0, 0}},
+		{"changed before it is removed, an older agent", "old", "->to", "", "take", mine, "x=mine", [2]int{0, 0}},
 		{"changed before the sync", "old", "/", "", "commit", mine, "x=mine", [2]int{0, 0}},
 
 		{"made again before the folder", "old", "/", "DEL", "mkdir x", mine, "x=mine", [2]int{0, 0}},
@@ -414,6 +415,80 @@ c.close(); c=sqlite3.connect(sys.argv[1]); print(c.execute('select count(*) from
 	}
 }
 
+// An agent without swap_files: what a program goes on writing to becomes a
+// conflict copy, or stays if it is a database. A file nobody uses goes, and
+// leaves no copy.
+func TestVolSyncTakesAnOpenFileFromAnOlderAgent(t *testing.T) {
+	const sbx, mount = "sbx_older", "vm_older"
+	open := func(t *testing.T, x string) *os.File {
+		f, err := os.OpenFile(x, os.O_RDWR|os.O_APPEND, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { f.Close() })
+		return f
+	}
+	writes := func(t *testing.T, x string) func() {
+		f := open(t, x)
+		return func() {
+			if _, err := f.WriteString(", and more"); err != nil {
+				t.Error(err)
+			}
+		}
+	}
+	maps := func(t *testing.T, x string) func() {
+		f := open(t, x)
+		m, err := syscall.Mmap(int(f.Fd()), 0, 3, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_SHARED)
+		if err != nil {
+			t.Fatal(err)
+		}
+		f.Close()
+		return func() { copy(m, "new"); _ = syscall.Munmap(m) }
+	}
+	for _, tc := range []struct {
+		name, has string
+		program   func(t *testing.T, x string) func() // what it does after the sync
+		mv        string                              // runs before the guest's mv
+		want      string
+		behind    any
+	}{
+		{"nobody uses it", "old", nil, "", "x/", nil},
+		{"open for writing", "old", writes, "", "x/ x (conflict)=old, and more", nil},
+		{"mapped, and closed", "old", maps, "", "x/ x (conflict)=new", nil},
+		{"written right before the rename", "old", nil, "printf mine > x", "x/ x (conflict)=mine", nil},
+		{"it cannot be renamed", "old", nil, "exit 1", "x=old", 1},
+		{"a database nobody uses", "SQLite format 3", nil, "", "x/", nil},
+		{"an open database", "SQLite format 3", writes, "", "x=SQLite format 3, and more", 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := newSwapDrive(t, sbx, mount)
+			x := filepath.Join(d.root, "x")
+			d.base = d.commit("vc_base", d.here(d.with("x", 1, []byte(tc.has)), []byte(tc.has)))
+			d.head = d.commit("vc_head", &volimg.Entry{Path: "x", Type: volimg.TypeDir, Mode: 0o40755, Vid: [16]byte{2}})
+			then := func() {}
+			if tc.program != nil {
+				then = tc.program(t, x)
+			}
+			if tc.mv != "" {
+				mv, err := exec.LookPath("mv")
+				if err != nil {
+					t.Fatal(err)
+				}
+				bin := t.TempDir()
+				if err := os.WriteFile(filepath.Join(bin, "mv"), []byte("#!/bin/sh\nif [ \"$1\" != --help ]; then cd "+d.root+"; "+tc.mv+"; fi\nexec "+mv+" \"$@\"\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+			}
+			turnGuest(t, sbx, false, nil, func(string) string { return "" }, nil)
+			r := d.rig.sync(t)
+			if then(); r["behind"] != tc.behind || turnTree(d.root) != tc.want {
+				t.Errorf("result %v, want it behind: %v; there is %q, want %q", r, tc.behind, turnTree(d.root), tc.want)
+			}
+		})
+	}
+}
+
 // Setting a file aside is one mv, and a program may come right before it. mv is
 // what the guest has as one: at runs first, unless it is only asked for help.
 // One of busybox has no -T, and its stat does not say when a file was made. With
@@ -582,6 +657,8 @@ func turnGuest(t *testing.T, sbx string, native bool, gone func() bool, before f
 				before("link")
 			case len(r.Cmd) > 4 && r.Cmd[2] == volGuardScript:
 				before(r.Cmd[4])
+			case len(r.Cmd) > 2 && r.Cmd[2] == volTakeAwayScript:
+				before("take")
 			case len(r.Cmd) > 2 && r.Cmd[2] == volAsideScript:
 				before("aside")
 			}
