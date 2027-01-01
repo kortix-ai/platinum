@@ -10,7 +10,7 @@ import asyncio
 import random
 import re
 import time
-from typing import Any, Optional
+from typing import Any, Optional, Union
 
 import httpx
 
@@ -164,7 +164,7 @@ def resendable(content: Any, files: Any) -> bool:
     return content is None or isinstance(content, (bytes, bytearray, memoryview, str))
 
 
-def budget(timeout: Optional[float], client_timeout: Any) -> float:
+def budget(timeout: Union[float, httpx.Timeout, None], client_timeout: Any) -> float:
     """The request's timeout in seconds, the bound on its retries' waits."""
     t = timeout if timeout is not None else client_timeout
     if isinstance(t, httpx.Timeout):

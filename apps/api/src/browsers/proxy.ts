@@ -200,7 +200,7 @@ export function sandboxNetwork(p: ResolvedProxy | null): { network: { residentia
 export const PROXY_AAD_DOMAIN = 'pt.browser_proxy.v1';
 
 /** `uint32be(len) || utf8(field)` per field: the browser a ciphertext belongs to. */
-function proxyAad(orgId: string, browserId: string): Buffer {
+export function proxyAad(orgId: string, browserId: string): Buffer {
   return Buffer.concat([PROXY_AAD_DOMAIN, 'AES-256-GCM', orgId, browserId].map((s) => {
     const body = Buffer.from(s, 'utf8');
     const len = Buffer.alloc(4);

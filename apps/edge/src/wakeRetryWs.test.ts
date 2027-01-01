@@ -53,7 +53,7 @@ test('a real guest that starts listening 700 ms after the wake gets the upgrade'
     guest = Bun.serve({ port, hostname: '127.0.0.1', fetch: (req, srv) => (srv.upgrade(req, { data: undefined }) ? undefined : new Response('no', { status: 400 })), websocket: { message() {} } });
   }, 700);
   try {
-    const dial = () => prepareWsProxy({ upstreamUrl: `ws://127.0.0.1:${port}/devtools/browser/x`, upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0 }, { pendingBufferBytes: 1 << 20 });
+    const dial = () => prepareWsProxy({ upstreamUrl: `ws://127.0.0.1:${port}/devtools/browser/x`, upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0 }, {});
     let first: unknown;
     try { (await dial()).close(); } catch (e) { first = e; }
     expect(isWsConnectFailure(first)).toBe(true); // what the edge did before: one dial, refused

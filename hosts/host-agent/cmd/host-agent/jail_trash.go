@@ -56,18 +56,12 @@ func trashJailDir(sid string) (moved bool, err error) {
 		}
 		return false, err
 	}
-	// sweepOrphanCH kills any tracked VM whose jaildir vanished, so a live or
-	// recovering sandbox is never moved, whatever the CP's keep-set said.
-	vmsMu.Lock()
-	_, tracked := vms[sid]
-	vmsMu.Unlock()
-	if tracked || isPendingRecovery(sid) {
-		return false, fmt.Errorf("%s is live on this host; not reaping", sid)
-	}
+	// sweepOrphanCH kills any tracked VM whose jaildir vanished, so a live,
+	// recovering or ending sandbox is never moved, whatever the CP's keep-set said.
 	// Both probes fail closed: an unreadable /proc or mountinfo cannot prove
 	// the jail is dead, and the control plane re-offers the id next beat.
-	if pid, ok := chPidForSock(filepath.Join(src, "api.sock")); !ok || pid > 0 {
-		return false, fmt.Errorf("%s: a hypervisor may still be bound to it; not reaping", sid)
+	if !vmGone(sid) {
+		return false, fmt.Errorf("%s is live on this host, or may be; not reaping", sid)
 	}
 	if mounted, ok := mountedUnder(src); !ok || mounted {
 		return false, fmt.Errorf("%s may have a mount under it; not reaping", sid)

@@ -852,23 +852,22 @@ func TestSweepDropped(t *testing.T) {
 		return c
 	}
 	exists := func(c droppedCopy) bool { _, err := os.Stat(c.path(".ovl")); return err == nil }
+	// The volume's directory goes last, once it is empty.
+	gone := func(c droppedCopy) bool { _, err := os.Stat(c.dir); return errors.Is(err, os.ErrNotExist) }
 	expired := put("vol_old", time.Now().Add(-droppedKeepFor-time.Hour))
 	deleted := put("vol_deleted", time.Now())
 	live := put("vol_live", time.Now())
 	if _, err := m.d.Recover(context.Background()); err != nil {
 		t.Fatal(err)
 	}
-	for end := time.Now().Add(5 * time.Second); exists(expired) || exists(deleted); {
+	for end := time.Now().Add(5 * time.Second); !gone(expired) || !gone(deleted); {
 		if time.Now().After(end) {
-			t.Fatalf("the sweep did not run from the start: expired %v, deleted %v", exists(expired), exists(deleted))
+			t.Fatalf("the sweep did not run from the start: expired gone %v, deleted gone %v", gone(expired), gone(deleted))
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
 	if !exists(live) {
 		t.Fatal("the sweep removed a live volume's copy")
-	}
-	if _, err := os.Stat(expired.dir); err == nil {
-		t.Fatal("an emptied volume directory is left")
 	}
 	m.d.dropKept("vol_live")
 	if exists(live) {

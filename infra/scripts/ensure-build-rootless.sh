@@ -19,7 +19,7 @@
 #            0750: pt-builder never traverses it, so it cannot reach a
 #            template, a sandbox disk or host.env.
 #   runtime  /run/pt-builder (tmpfiles.d), its XDG_RUNTIME_DIR.
-#   config   /etc/pt-builder/{containers,storage}.conf, root-owned, so an
+#   config   /etc/pt-builder/{containers,storage,own-store}.conf, root-owned, so an
 #            escaped build running as pt-builder cannot rewrite what the next
 #            build runs (runtime, hooks, storage). pt-builder-podman.sh
 #            points podman at them.
@@ -97,7 +97,15 @@ events_logfile_max_size = 1048576
 # Committed layers are staged inside the store, on the data volume.
 image_copy_tmp_dir = "storage"
 EOF
-chmod 0644 "$etc/storage.conf" "$etc/containers.conf"
+cat > "$etc/own-store.conf" <<EOF
+# Managed by platinum (ensure-build-rootless.sh). On top of containers.conf for a
+# build with a store of its own (pt-builder-podman.sh --store).
+[engine]
+# podman's locks are otherwise one table per user, where a store deleted with its
+# build would keep the ones it took.
+lock_type = "file"
+EOF
+chmod 0644 "$etc/storage.conf" "$etc/containers.conf" "$etc/own-store.conf"
 
 printf 'd /run/pt-builder 0700 %s %s -\n' "$user" "$user" > "$tmpfiles/pt-builder.conf"
 chmod 0644 "$tmpfiles/pt-builder.conf"

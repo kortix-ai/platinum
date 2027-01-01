@@ -20,7 +20,8 @@ import { audit, sourceOf as clientOf } from '../audit';
 import { browserSandboxSealed, pooledBrowserSandbox, sealedRefusal, sealedRouteFor } from '../browsers/sealedSandbox';
 import { creditGateBlockReason } from '../billingGate';
 import { suspendedResponse } from '../orgSuspension';
-import { volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, volStoredBytesFactor, rootVolumeEnabled } from '../config';
+import { captureMessage, observabilityEnabled } from '../observability';
+import { cfgBool, volLimits, volumesAvailable, orgVolumesEnabled, VOLUMES_UNAVAILABLE_MESSAGE, volStoredBytesFactor, rootVolumeEnabled } from '../config';
 import { enqueueHostCommand, enqueueHostCommandUnless, hostCommandInsert } from '../hostCommandPolicy';
 import { inOrder, pipelinedTransaction } from '../db/pipeline';
 import { wakeHost } from '../commandWake';
@@ -174,9 +175,25 @@ export const authorOf = (auth: AuthCtx, said?: Attribution): Author => ({
   ...(said ? { onBehalfOf: said.onBehalfOf, message: said.message } : {}),
 });
 
+// Two fixed slots, independent of tenant, path or error text. These handled
+// 500s never reach apiOnError; report without forwarding upstream secrets.
+const lastFailureEvidence = new Map<string, { at: number; suppressed: number }>();
+function recordFailureEvidence(e: VolConflict | GatewayError): void {
+  if (e.status !== 500 || !cfgBool('flags.volume_failure_evidence') || !observabilityEnabled()) return;
+  try {
+    const source = e instanceof GatewayError ? 'gateway' : 'control_plane';
+    const now = Date.now();
+    const prev = lastFailureEvidence.get(source);
+    if (prev && now - prev.at < 60_000) { prev.suppressed++; return; }
+    lastFailureEvidence.set(source, { at: now, suppressed: 0 });
+    captureMessage('handled volume server failure', 'error', { alertKey: 'vol_handled_failure', source, suppressed: prev?.suppressed ?? 0 });
+  } catch { /* diagnostics must not change the original response */ }
+}
+
 /** Map every error this surface can raise onto the {error, code, ...extra} envelope. */
 export function fail(c: any, e: unknown) {
   if (e instanceof VolConflict || e instanceof GatewayError) {
+    recordFailureEvidence(e);
     // The gateway names its own wait (retryAfterSeconds) on a full or
     // per-org-capped upload table; the CP's own refusals use retry_after.
     const x = (e.extra ?? {}) as Record<string, unknown>;

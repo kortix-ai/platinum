@@ -26,6 +26,37 @@ Inside the sandbox, PI and its extensions run as root, and every bash command an
 
 ## Quickstart
 
+With the CLI (internal builds while this is a beta):
+
+```bash
+printf 'Bearer %s' "$LINEAR_KEY" | pt secret create linear --allow mcp.linear.app --header authorization
+printf %s "$ANTHROPIC_API_KEY" | pt secret create anthropic --allow api.anthropic.com --header x-api-key
+
+pt managed create coder --model anthropic/claude-opus-5-5 --secret anthropic --system "You are a careful software engineer."
+pt managed connect coder linear https://mcp.linear.app/mcp --secret linear
+pt managed chat coder                              # talk to it; Ctrl-C stops the agent, an empty line ends the chat
+pt managed chat ses_… -m "And the tests?" --yes    # go on with a session, from a script
+```
+
+With the TypeScript SDK. A custom tool is a function in your own process:
+
+```ts
+const agent = await pt.agents.create({
+  name: 'support', model: { provider: 'anthropic', id: 'claude-opus-5-5' }, model_secret: 'anthropic',
+  tools: [{ type: 'agent_toolset' }, { type: 'custom', name: 'find_order', description: 'Looks up an order', input_schema: { type: 'object', properties: { id: { type: 'string' } } } }],
+});
+const session = await pt.sessions.create({ agent: agent.id });
+const { text } = await session.run('Where is order 42?', {
+  tools: { find_order: ({ id }) => db.orders.get(id) },
+  approve: (call) => call.name !== 'bash',        // tools that ask first
+  onText: (t) => process.stdout.write(t),
+});
+```
+
+`run()` sends the message, answers tool calls and approvals with your functions, and returns when the agent is done. A lost connection resumes, and a message is never run twice. `send()` and `events()` are the two halves, for a server that streams to its own clients.
+
+Over HTTP:
+
 ```bash
 # 1. Store the model key as an org secret. The egress proxy injects it; nothing in the sandbox sees it.
 curl -X POST "$PT_API_URL/v1/secrets" -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
@@ -65,7 +96,7 @@ The first message waits until the sandbox is up. The first session of an image a
 | `model_secret` | The org [secret](secrets.md) that holds the model credential, in header mode (the default). It is bound to the session's sandbox, and the egress proxy writes it onto requests to the model host. Nothing in the sandbox can read it, but any process there can make a request it is written onto, so a command the agent runs can call the model host on your key. Binding a secret needs an org owner or admin, so a session of such an agent must be started by one (otherwise `403 owner_admin_only`). |
 | `system` | The system prompt. |
 | `tools` | One `agent_toolset` (the built-ins, below) plus any number of `custom` tools. |
-| `mcp_servers` | `[{name, url, headers?}]`, HTTPS MCP servers the agent may call. Their tools ask for permission by default. |
+| `mcp_servers` | Connectors: `[{name, url, headers?, secret?, permission_policy?}]`, HTTPS MCP servers the agent may call. `secret` names the org secret that holds the server's key, bound as `model_secret` is. Their tools ask before each call; `"permission_policy": "always_allow"` lets one server's run without asking. |
 | `skills` | `[{name, description, content}]`, PI skills, written into the session as `SKILL.md` files. |
 | `extensions` | PI packages, pinned: `npm:<name>@<exact version>` or `git:<repo>@<ref>`. They are installed once per session onto its state volume. See [Extensions](#extensions). |
 | `sandbox` | The session's sandbox: `image`, `setup`, `cpu`, `ram_mb`, `disk_gb`, `cwd`. See [The sandbox](#the-sandbox). An update replaces the whole object. |

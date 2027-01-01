@@ -105,7 +105,7 @@ describe('apps: routes', () => {
     await pt.apps.metrics('app_1', { range: '24h' });
     await pt.apps.logs('app_1');
     expect(calls.map((c) => `${c.method} ${path(c)}${c.url.search}`)).toEqual([
-      'GET /v1/apps',
+      'GET /v1/apps?limit=200',
       'GET /v1/apps/app_1',
       'DELETE /v1/apps/app_1',
       'POST /v1/apps/app_1/deploy',
@@ -125,6 +125,13 @@ describe('apps: routes', () => {
     expect(calls[3].body).toEqual({ source: { kind: 'image', image: 'nginx:1.27' } });
     expect(calls[7].body).toEqual({});
     expect(calls[8].body).toEqual({ to_deployment_id: 'dpl_1' });
+  });
+
+  test('list reads page after page until the last', async () => {
+    const pages: Record<string, unknown> = { '': { apps: [{ id: 'app_3' }, { id: 'app_2' }], next_cursor: 'at~app_2' }, 'at~app_2': { apps: [{ id: 'app_1' }], next_cursor: null } };
+    const { pt, calls } = client((c) => pages[c.url.searchParams.get('cursor') ?? '']);
+    expect((await pt.apps.list()).map((a) => a.id)).toEqual(['app_3', 'app_2', 'app_1']);
+    expect(calls.map((c) => c.url.search)).toEqual(['?limit=200', '?limit=200&cursor=at~app_2']);
   });
 
   test('exec: the command once, with room for its own time; a shell line or a bad map never leaves', async () => {
@@ -153,7 +160,8 @@ describe('apps: routes', () => {
     const { pt, calls } = client();
     await pt.apps.update('app_1', { access_mode: 'public' });
     await pt.apps.update('app_1', { access_secret: 'a new token' });
-    expect(calls.map((c) => c.body)).toEqual([{ access_mode: 'public' }, { access_secret: 'a new token' }]);
+    await pt.apps.update('app_1', { access_mode: 'none' });
+    expect(calls.map((c) => c.body)).toEqual([{ access_mode: 'public' }, { access_secret: 'a new token' }, { access_mode: 'none' }]);
   });
 
   test('connections: list, create, delete, repos', async () => {
