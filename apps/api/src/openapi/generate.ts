@@ -69,7 +69,7 @@ function tagFor(path: string): string {
 // only: an entry whose route disappears silently falls back to the generic
 // "METHOD /path" summary, so this can go stale but never wrong. Only routes
 // whose behavior has been verified end-to-end get an entry.
-const SUMMARIES: Record<string, string> = {
+export const SUMMARIES: Record<string, string> = {
   'POST /v1/inference/chat/completions': 'Create a chat completion (OpenAI-compatible)',
   'GET /v1/inference/models':             'List models, with prices and capabilities',
   'GET /v1/inference/usage':              'Inference usage: tokens, requests and cost',
@@ -252,6 +252,7 @@ const SUMMARIES: Record<string, string> = {
   'GET /v1/volumes/{v}/commits':           'List volume commit history',
   'GET /v1/volumes/{v}/commits/{ref}':     'Get a single volume commit by ID or tag',
   'GET /v1/volumes/{v}/conflicts':         'List sync or merge conflicts on a volume',
+  'POST /v1/volumes/{v}/convert':          'Convert a volume between a Disk and a Drive',
   'GET /v1/volumes/{v}/diff':              'Diff two commits on a volume',
   'POST /v1/volumes/{v}/fork':             'Fork a volume (copy-on-write)',
   'POST /v1/volumes/{v}/restore':          'Restore a volume to an earlier commit',
@@ -352,6 +353,14 @@ const SUMMARIES: Record<string, string> = {
   'POST /v1/secrets/{id}/versions':        'Add a new version of a secret value',
   'POST /v1/secrets/bindings':             'Create a secret binding rule',
   'DELETE /v1/secrets/bindings/{id}':      'Delete a secret binding rule',
+
+  // Workers
+  'GET /v1/workers':                       'List Workers',
+  'GET /v1/workers/{name}':                'Get a Worker',
+  'DELETE /v1/workers/{name}':             'Delete a Worker',
+  'POST /v1/workers/{name}/versions':      'Upload a Worker version',
+  'POST /v1/workers/{name}/activate':      'Activate a Worker version',
+  'POST /v1/workers/{name}/storage-credentials': 'Mint storage credentials for a Worker',
 
   // Webhooks
   'GET /v1/webhooks':                      'List organization webhooks',

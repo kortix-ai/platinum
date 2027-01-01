@@ -6,7 +6,9 @@
 // construction (generation walks the live app.routes).
 import { test, expect } from 'bun:test';
 import { Hono } from 'hono';
-import { generateOpenApi, routeCoverage, liveOps } from './generate';
+import { generateOpenApi, routeCoverage, liveOps, SUMMARIES } from './generate';
+import { REQUEST_BODIES, RESPONSES, QUERY_PARAMS } from './registry';
+import { DEPRECATED_VOLUME_OPERATIONS } from '../vol/publicApi';
 
 function makeApp() {
   const sandboxes = new Hono()
@@ -176,6 +178,20 @@ test('a wildcard handler emits the operations the registry names for it, with th
   expect(bare.paths['/v1/inference/chat/completions']).toBeUndefined();
   // Hidden prefixes still hide it.
   expect((generateOpenApi(new Hono().route('/v1/inference', inference), ['/v1/inference']) as any).paths['/v1/inference/chat/completions']).toBeUndefined();
+});
+
+test('every operation the public reference shows has a title, not its bare path', () => {
+  // What the docs site leaves out (apps/web/lib/openapi.ts) and what the control plane never names (server.ts hiddenApiPrefixes).
+  // Any other /v1 operation is a page there, titled by SUMMARIES or else by "METHOD /path".
+  const hidden = new RegExp([
+    '^/v1/(admin|auth|gpu|capacity|runtimes|browser-captcha|browser-recordings|public|referrals|web-bot-auth|apps)(/|$)',
+    '^/v1/billing/(?!(usage|events|volume-usage|limits|user-limits|user-limits/{userId}|auto-topup)$)',
+    '^/v1/sandboxes/{id}/(migrate|layout)$', '^/v1/templates/from-git$',
+  ].map((r) => r.replace(/[{}]/g, '\\$&')).join('|'));
+  const shown = [...new Set([REQUEST_BODIES, RESPONSES, QUERY_PARAMS].flatMap((m) => Object.keys(m)))]
+    .filter((op) => op.includes(' /v1/') && !hidden.test(op.split(' ')[1]!) && !(op in DEPRECATED_VOLUME_OPERATIONS));
+  expect(shown).toEqual(expect.arrayContaining(['POST /v1/volumes/{v}/convert', 'POST /v1/workers/{name}/versions']));
+  expect(shown.filter((op) => !SUMMARIES[op]).sort()).toEqual([]);
 });
 
 test('only the schemas of the operations shown: a hidden namespace is not told of by its schemas', () => {
