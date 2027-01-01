@@ -165,7 +165,7 @@ for (const [why, others, message] of [
     const a = await deployed(2, others);
     expect(await rig.ended(a.d)).toMatchObject({ status: 'failed', error: { code: 'boot_failed', message, hint: expect.stringContaining('Deploy again: the next release starts its VMs on the host that has its image') } });
     // It says nothing of the hosts.
-    rig.builds.set('web:broken', { fail: 'exit code 1' });
+    rig.builds.set('docker.io/library/web:broken', { fail: 'exit code 1' });
     expect(await rig.ended(await rig.deploy(a.id, 'web:broken'))).toMatchObject({ status: 'failed', error: { code: 'build_failed' } });
     expect((await again(a.id, a.home)).status).toBe('live');
     expect(await spread(a.id, 2)).toEqual([2, 0, 0]);
@@ -187,7 +187,7 @@ for (const [why, others, message] of [
     await monitorPass();
     expect(await spread(a.id, 2)).toEqual([2, 0, 0]);
     const { vm } = (await vms(a.id))[1];
-    await pg`UPDATE app_vms SET restarts = 4 WHERE sandbox_id = ${vm}`;
+    await pg`UPDATE app_vms SET restarts = 3 WHERE sandbox_id = ${vm}`;
     expect((await rig.sandbox('DELETE', `/${vm}`)).status).toBeLessThan(300);
     await monitorPass();
     await rig.until('another VM', async () => { const v = await vms(a.id); return v.length === 2 && v.every((x) => x.vm !== vm); });
