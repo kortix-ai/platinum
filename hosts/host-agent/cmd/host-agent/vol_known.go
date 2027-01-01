@@ -30,6 +30,9 @@ var (
 	// sandbox may be the one that it belongs to, until the daemon has listed
 	// what it holds.
 	volKnownUnsure bool
+	// volNodesSeen: volNodes of each sandbox at its last look, until the daemon has
+	// listed what it holds.
+	volNodesSeen = map[string][]string{}
 
 	// volDaemonSlow is set when a mount listing failed, and cleared when
 	// one succeeds: while it is set, a volume sandbox's lifecycle waits at
@@ -67,6 +70,7 @@ func volKnownMark(sandboxID string) (uint64, bool) {
 func volKnowListed(ms []vold.MountInfo) {
 	volKnownMu.Lock()
 	unsure := volKnownUnsure
+	clear(volNodesSeen)
 	volKnownMu.Unlock()
 	if !unsure {
 		return
@@ -106,7 +110,7 @@ func volListTimeout() time.Duration {
 // volSeedKnownFromDisk notes every sandbox the daemon's durable mount state
 // names.
 func volSeedKnownFromDisk() {
-	sure := volEachStateOnDisk(func(b []byte) error {
+	unread := volEachStateOnDisk(func(b []byte) error {
 		var st struct {
 			SandboxID string `json:"sandboxId"`
 		}
@@ -117,20 +121,38 @@ func volSeedKnownFromDisk() {
 		return nil
 	})
 	volKnownMu.Lock()
-	volKnownUnsure = !sure
+	volKnownUnsure = len(unread) > 0
 	volKnownMu.Unlock()
+}
+
+// volNodes are the device nodes in a sandbox's jail, "<mount>.g<generation>"
+// (vold.DeviceNames): the daemon makes one for each mount it opens, and takes it away as it
+// closes the mount. A jail can go with its VM before the volumes close: the nodes are then
+// those of the last look.
+func volNodes(sandboxID string) []string {
+	ents, err := os.ReadDir(filepath.Join(jailDirFor(sandboxID), "vol"))
+	volKnownMu.Lock()
+	defer volKnownMu.Unlock()
+	if err != nil {
+		return volNodesSeen[sandboxID]
+	}
+	nodes := make([]string, len(ents))
+	for i, e := range ents {
+		nodes[i] = e.Name()
+	}
+	volNodesSeen[sandboxID] = nodes
+	return nodes
 }
 
 // volEachStateOnDisk hands read the state of every mount the daemon keeps
 // (data/vol/mounts/<mount>/<gen>/state.json). It reads files only, so it works
-// with the daemon down or wedged. sure is false when one is there and cannot be
-// read: nobody knows then which sandbox it belongs to.
-func volEachStateOnDisk(read func(b []byte) error) (sure bool) {
-	sure = true
+// with the daemon down or wedged. unread are the files and folders that are there and
+// cannot be read: they do not say which sandbox they belong to.
+func volEachStateOnDisk(read func(b []byte) error) (unread []string) {
 	look := func(path string, err error) bool {
 		if err != nil && !os.IsNotExist(err) {
 			log.Printf("[host-agent] volumes: %s cannot be read, there may be mounts that this host does not see: %v", path, err)
-			sure = false
+			unread = append(unread, path)
 		}
 		return err == nil
 	}
@@ -152,5 +174,5 @@ func volEachStateOnDisk(read func(b []byte) error) (sure bool) {
 			}
 		}
 	}
-	return sure
+	return unread
 }

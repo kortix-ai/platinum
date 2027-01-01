@@ -39,7 +39,8 @@ func volIsRootMount(m vold.MountInfo) bool { return m.MountPath == "/" }
 func volHasRootMount(sandboxID string) bool {
 	_, ms := volTeardownMounts(sandboxID, volWaitStop)
 	for _, m := range ms {
-		if volIsRootMount(m) {
+		// One whose state cannot be read does not say where it is mounted (volMountsOnDisk).
+		if volIsRootMount(m) || m.MountPath == "" && volRootBootMarked(sandboxID) {
 			return true
 		}
 	}

@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -2470,9 +2471,10 @@ func volSandboxMounts(sandboxID string) []vold.MountInfo {
 
 // volMountsOnDisk lists the open mounts of a sandbox from the daemon's
 // durable state (data/vol/mounts/<mount>/<gen>/state.json), for a stop that
-// finds no daemon to ask: it reads files only.
+// finds no daemon to ask: it reads files only. A state that cannot be read does not say
+// whose it is; the device node in the sandbox's jail does.
 func volMountsOnDisk(sandboxID string) (ms []vold.MountInfo) {
-	volEachStateOnDisk(func(b []byte) error {
+	unread := volEachStateOnDisk(func(b []byte) error {
 		var mi vold.MountInfo
 		if err := json.Unmarshal(b, &mi); err != nil {
 			return err
@@ -2482,6 +2484,18 @@ func volMountsOnDisk(sandboxID string) (ms []vold.MountInfo) {
 		}
 		return nil
 	})
+	if len(unread) > 0 {
+		for _, node := range volNodes(sandboxID) {
+			id, gen, _ := strings.Cut(node, ".g")
+			state := filepath.Join(volDataDir(), "mounts", id, "g"+gen, "state.json")
+			if slices.ContainsFunc(unread, func(p string) bool { return p == state || strings.HasPrefix(state, p+"/") }) {
+				mi := vold.MountInfo{}
+				mi.MountID, mi.SandboxID = id, sandboxID
+				mi.Generation, _ = strconv.Atoi(gen)
+				ms = append(ms, mi)
+			}
+		}
+	}
 	sort.Slice(ms, func(i, j int) bool { return ms[i].MountPath < ms[j].MountPath })
 	return ms
 }

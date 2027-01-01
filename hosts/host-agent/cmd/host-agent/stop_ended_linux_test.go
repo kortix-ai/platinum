@@ -7,6 +7,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -420,15 +421,29 @@ func TestAHungStopHoldsAVolumeThatStillCloses(t *testing.T) {
 }
 
 // A list that the daemon does not give is not an empty one: its state on disk says what a
-// sandbox has open.
+// sandbox has open, and where that cannot be read, the device node in the sandbox's jail.
 func TestMountsThatTheDaemonDoesNotListAreNotForgotten(t *testing.T) {
+	for _, torn := range []bool{false, true} {
+		t.Run(fmt.Sprintf("torn=%v", torn), func(t *testing.T) { testMountsThatTheDaemonDoesNotList(t, torn) })
+	}
+}
+
+func testMountsThatTheDaemonDoesNotList(t *testing.T, torn bool) {
 	start := func(t *testing.T, path string) (untrackedVM, *mountsVold) {
 		v := newUntrackedVM(t, "sbx_unlisted", false)
 		v.trackFull(t)
 		d := newMountsVold(t, openMount(v.id, "vm_"+v.id, 1))
 		d.silent = true
 		t.Cleanup(func() { volDaemonSlow.Store(false) })
-		stateOnDisk(t, "vm_"+v.id, `{"mountId":"vm_`+v.id+`","generation":1,"sandboxId":"`+v.id+`","mountPath":"`+path+`"}`)
+		state := `{"mountId":"vm_` + v.id + `","generation":1,"sandboxId":"` + v.id + `","mountPath":"` + path + `"}`
+		if torn {
+			state = state[:20]
+		}
+		stateOnDisk(t, "vm_"+v.id, state)
+		writeRestoreTestFile(t, filepath.Join(v.jail, "vol", "vm_"+v.id+".g1"), "")
+		if path == "/" {
+			writeRestoreTestFile(t, filepath.Join(v.jail, volRootBootFile), "")
+		}
 		// An earlier run's. The daemon saves its writes, and says itself how that ends.
 		stateOnDisk(t, "vm_closed", `{"mountId":"vm_closed","generation":1,"sandboxId":"`+v.id+`","mountPath":"/earlier","closed":true}`)
 		return v, d
@@ -464,6 +479,9 @@ func TestMountsThatTheDaemonDoesNotListAreNotForgotten(t *testing.T) {
 		d.wantAsked(t, "vm_"+v.id+" close", "vm_"+v.id+" flush")
 	})
 	t.Run("root volume", func(t *testing.T) {
+		if v, _ := start(t, "/data"); volHasRootMount(v.id) {
+			t.Fatal("it would be stopped as if its disk were a volume")
+		}
 		if v, _ := start(t, "/"); !volHasRootMount(v.id) {
 			t.Fatal("it would be stopped as if its disk were a file of this host")
 		}

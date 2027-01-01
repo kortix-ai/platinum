@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"net/http"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -480,6 +481,65 @@ func TestTheEndOfAVolumeIsTheLastWord(t *testing.T) {
 func stateOnDisk(t *testing.T, mountID, state string) {
 	t.Helper()
 	writeRestoreTestFile(t, filepath.Join(volDataDir(), "mounts", mountID, "g1", "state.json"), state)
+}
+
+// Which mounts a sandbox has open, with no daemon to ask. A state that cannot be read counts
+// for the sandbox whose jail has its device node, and for no other.
+func TestTheOpenMountsOnDisk(t *testing.T) {
+	const id = "sbx_ondisk"
+	withDataRoot(t, t.TempDir())
+	node := func(sandboxID, name string) {
+		writeRestoreTestFile(t, filepath.Join(jailDirFor(sandboxID), "vol", name), "")
+	}
+	state := func(mountID, more string) string {
+		return `{"mountId":"` + mountID + `","generation":1,"sandboxId":"` + id + `"` + more + `}`
+	}
+	want := func(when string, want ...string) {
+		t.Helper()
+		got := []string{}
+		for _, m := range volMountsOnDisk(id) {
+			if m.SandboxID != id {
+				t.Errorf("%s: %s/g%d is %q's", when, m.MountID, m.Generation, m.SandboxID)
+			}
+			got = append(got, fmt.Sprintf("%s/g%d", m.MountID, m.Generation))
+		}
+		if slices.Sort(got); !slices.Equal(got, want) {
+			t.Errorf("%s: open are %q, want %q", when, got, want)
+		}
+	}
+	want("nothing there")
+	stateOnDisk(t, "vm_open", state("vm_open", ""))
+	stateOnDisk(t, "vm_closed", state("vm_closed", `,"closed":true`))
+	node(id, "vm_open.g1")
+	node(id, "vm_closed.g1") // left by a daemon that died over the close
+	node(id, "vm_gone.g3")
+	want("all of them read", "vm_open/g1")
+	stateOnDisk(t, "vm_torn", state("vm_torn", "")[:20])
+	node(id, "vm_torn.g1")
+	stateOnDisk(t, "vm_other", "")
+	node("sbx_other", "vm_other.g1")
+	want("one is torn", "vm_open/g1", "vm_torn/g1")
+	if err := os.RemoveAll(jailDirFor(id)); err != nil {
+		t.Fatal(err)
+	}
+	want("its jail is gone since", "vm_open/g1", "vm_torn/g1")
+	volKnowListed(nil)
+	want("the daemon has listed since", "vm_open/g1")
+	for _, left := range []string{"vm_open.g1", "vm_closed.g1", "vm_gone.g3", "vm_torn.g1"} {
+		node(id, left)
+	}
+	// A folder in the place of the file, and a file in that of the folder: neither can be read.
+	if err := os.MkdirAll(filepath.Join(volDataDir(), "mounts", "vm_odd", "g7", "state.json"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	node(id, "vm_odd.g7")
+	want("one cannot be read", "vm_odd/g7", "vm_open/g1", "vm_torn/g1")
+	all := filepath.Join(volDataDir(), "mounts")
+	if err := os.Rename(all, all+".away"); err != nil {
+		t.Fatal(err)
+	}
+	writeRestoreTestFile(t, all, "")
+	want("none can be listed", "vm_closed/g1", "vm_gone/g3", "vm_odd/g7", "vm_open/g1", "vm_torn/g1")
 }
 
 // Until the daemon has said what it holds, a mount whose state cannot be read may be any

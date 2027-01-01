@@ -131,10 +131,12 @@ func bootsFromVolume(sandboxID string) bool {
 		return v
 	}
 	// A boot from before this agent restarted.
-	if _, err := os.Stat(filepath.Join(dataRoot, "vms", sandboxID, volRootBootFile)); err == nil {
-		return true
-	}
-	return volHasRootMount(sandboxID)
+	return volRootBootMarked(sandboxID) || volHasRootMount(sandboxID)
+}
+
+func volRootBootMarked(sandboxID string) bool {
+	_, err := os.Stat(filepath.Join(jailDirFor(sandboxID), volRootBootFile))
+	return err == nil
 }
 
 // recordVolRootBoot keeps the boot's root kind in memory and in the jail.
