@@ -6,7 +6,25 @@ description: "Compare seven E2B alternatives by isolation, pause, persistence, p
 
 E2B alternatives include Platinum (platinum.dev), Daytona, Modal, Vercel Sandbox, Cloudflare Sandbox, Northflank, and Fly.io Sprites. Choose by what survives between turns: processes, saved files, or shared files.
 
-**Short verdict:** choose Platinum for persistent microVMs sharing live files; stay on E2B to keep its [memory-preserving fork workflow](https://docs.e2b.dev/sandbox/fork.md) (checked December 2026).
+**Short verdict:** E2B starts and resumes faster; choose Platinum for lower hourly cost, persistent microVMs, and live shared files. Stay on E2B for its [memory-preserving fork workflow](https://docs.e2b.dev/sandbox/fork.md) (checked December 2026).
+
+## Compare benchmark times: Platinum vs E2B
+
+Platinum's run, published December 23, 2026, used [AIMultiple's AI agent sandbox method](https://aimultiple.com/ai-agent-sandbox) at 2 vCPU and 4 GiB: 20 runs per test, one US client, Platinum in eu-west. E2B's numbers are AIMultiple's published results, updated December 16, 2026. The [harness](https://github.com/kortix-ai/agent-sandbox-benchmark-harness) is public; [Agent Runtimes Guide's methodology](https://agentruntimesguide.com/methodology/) records two differences: the snapshot source stayed paused, and the build job is Platinum's reading of AIMultiple's description.
+
+E2B wins the start and resume tests: 0.45 s against Platinum's 0.67 s to start, and 0.21 s against 0.82 s to resume after a 1-hour pause. Platinum costs less per hour; its build job finished 4.4 s sooner, a gap small enough to call a tie.
+
+| Test (median, 2 vCPU / 4 GiB) | Platinum | E2B | Faster |
+|---|---|---|---|
+| Single start | 0.67 s | 0.45 s | E2B |
+| Start in a burst of 10 | 0.99 s | 0.41 s | E2B |
+| Resume after a 1-hour pause | 0.82 s | 0.21 s | E2B |
+| Resume with 2 GiB held in memory | 1.18 s | 0.23 s | E2B |
+| Snapshot restore after 1 hour | 0.93 s | 0.55 s | E2B |
+| Build job | 91.3 s | 95.7 s | Tie |
+| List price per hour | [$0.108](/docs/billing) | [$0.166](https://aimultiple.com/ai-agent-sandbox) | Platinum |
+
+Platinum's pause is a stop that keeps memory and processes; a stopped sandbox bills only its disk. Platinum snapshots hold disk only and restore without running processes; E2B [snapshots](https://docs.e2b.dev/sandbox/snapshots.md) and [forks](https://docs.e2b.dev/sandbox/fork.md) keep memory ([Snapshots](/docs/snapshots)). Platinum runs Cloud Hypervisor microVMs on KVM; E2B runs Firecracker ([E2B security FAQ](https://docs.e2b.dev/faq/security-and-compliance), checked December 2026).
 
 For memory between sessions, Platinum [stop/start can restore processes](/docs/sandboxes-lifecycle): confirm `restore: "memory"`. Daytona [VM pause/resume](https://www.daytona.io/docs/en/persistence.md) and eligible [Sprites 2 suspension](https://docs.fly.io/sprites/concepts/lifecycle.md) preserve memory. Modal's alpha [memory snapshots](https://modal.com/docs/guide/sandbox-snapshots#memory-snapshots) restore a new sandbox. [Modal Persistent Sandboxes](https://modal.com/docs/guide/sandbox-persistence) and [Vercel](https://vercel.com/docs/sandbox/concepts/snapshots) keep files; [Cloudflare](https://developers.cloudflare.com/sandbox/concepts/lifetime/) restores local files only from snapshots your application saves and supplies on restart. [Northflank](https://northflank.com/docs/v1/application/sandboxes/configure-and-manage-sandboxes.md) keeps attached-volume data (checked December 2026).
 
@@ -98,13 +116,6 @@ Existing Sprites organizations create Sprites 1 until an admin opts into [Sprite
 
 A Platinum 10-GB disk costs $0.00072/hour stopped or $0.00036/hour archived, normally after 7 days. Waiting while running still bills compute; [snapshots, volumes, and egress](/docs/billing#what-is-billed) bill separately. Configure [cleanup](/docs/sandboxes-auto-stop).
 
-Calculate one Linux hour, six CPU-active minutes, then 24-hour disk retention. Exclude fees, credits, egress, and extra snapshots. Configurations differ; months assume 730 hours.
-
-| Configuration | Session compute | Retained disk |
-|---|---|---|
-| Platinum, 1 vCPU / 1 GiB | $0.0432 | $0.01728 for 10 GB stopped |
-| [Daytona Linux](https://www.daytona.io/pricing), 1 vCPU / 1 GiB / 10 GiB disk | $0.0666 | $0.01296, 5 billable GiB after 5 free; [stopped disk bills](https://www.daytona.io/docs/en/billing.md) (checked December 2026) |
-| [Vercel Pro, iad1](https://vercel.com/docs/sandbox/pricing), 1 vCPU / 2 GB | $0.0552: $0.0128 active CPU + $0.0424 RAM | 10 GB snapshots: estimated $0.0263 under linear proration: 10 GB × $0.08/GB-month × 24/730 (checked December 2026) |
 
 ![Running bills vCPU, RAM and disk; stopped and archived bill disk at different rates; snapshots and volumes bill separately](/docs-media/e2b-alternative/billing-states.svg)
 
@@ -115,21 +126,6 @@ Calculate one Linux hour, six CPU-active minutes, then 24-hour disk retention. E
 | Isolate agent code | A [microVM](/docs/sandboxes) per sandbox | A Linux VM per sandbox ([docs](https://e2b.dev/docs), checked December 2026) | gVisor or VM runtime, subject to workload requirements; GPU Sandboxes require gVisor ([runtime guide](https://modal.com/docs/guide/runtime-and-platform), checked December 2026) |
 | Keep a workspace between turns | Persistent by default; stop/start returns to the same sandbox, subject to [retention timers](/docs/sandboxes-auto-stop) | Pause normally saves files and memory; filesystem-only mode exists. A refused pause stays running. An unresponsive-guest pause can complete but require disk-only reboot. Retention is optional ([persistence](https://docs.e2b.dev/sandbox/persistence.md), checked December 2026) | Standard ephemeral timeout: 5 minutes by default, up to 24 hours. Private-alpha Persistent Sandboxes keep identity and files across sessions ([timeouts](https://modal.com/docs/guide/sandbox-lifecycle#timeouts), [persistence](https://modal.com/docs/guide/sandbox-persistence), checked December 2026) |
 | Share durable files | [Volumes](/docs/volumes) mount into many sandboxes. Drive: live shared files; Disk: private copies sharing commits | E2B Volumes outlive sandboxes; E2B lists them as private beta ([docs](https://docs.e2b.dev/volumes.md), checked December 2026) | Sandboxes accept the named Images and Volumes used by Modal Functions ([docs](https://modal.com/docs/guide/sandbox), checked December 2026) |
-| Keep interpreter variables | A named [code context](/docs/exec#keep-state-between-calls) keeps Python variables between `runCode` calls and returns rich results such as `image/png` | Code Interpreter keeps variables between calls and returns rich results such as charts ([docs](https://e2b.dev/docs), checked December 2026) | Interpreter-variable persistence is not established by the cited [Sandboxes guide](https://modal.com/docs/guide/sandbox) (checked December 2026) |
-
-## Compare migration
-
-Sources checked December 2026.
-
-| Provider | Isolation | State after idle | Billing | Migration |
-|---|---|---|---|---|
-| [Platinum](/docs/sdk/e2b) | MicroVM | Conditional memory restore | Reserved compute | Supported E2B calls; test matrix differences |
-| [Daytona](https://www.daytona.io/docs/en/sandboxes.md) | Container/VM | VM pause: memory; non-ephemeral container stop: files | Allocated resources | Provision from a VM snapshot; pause/resume the VM |
-| [Modal](https://modal.com/docs/guide/sandbox-persistence) | gVisor/VM | Persistent: files; separate alpha: memory | Requested/used maximum | Persistent API: files; separate alpha snapshot: new sandbox with memory |
-| [Vercel](https://vercel.com/kb/guide/migrate-from-e2b-to-vercel-sandbox) | MicroVM | Files, not processes | Active CPU, provisioned RAM | Replace SDK calls; export files |
-| [Cloudflare](https://developers.cloudflare.com/sandbox/concepts/lifetime/) | MicroVM | Explicitly saved/restored snapshot files | Active CPU, provisioned RAM/disk | Implement snapshot save/restore |
-| [Northflank](https://northflank.com/docs/v1/application/sandboxes/configure-and-manage-sandboxes.md) | Cloud: CPU microVM/GPU gVisor | Attached volumes only | Resource plan | Move retained files to volumes |
-| [Sprites 2](https://docs.fly.io/sprites/sprites-2/sdks.md) | MicroVM | Suspension: memory; stops: durable disk only | Active usage and storage | Read files through exec/CLI; SDK gaps |
 
 ## Plan the E2B migration
 
@@ -144,7 +140,9 @@ For native SDK calls, follow the [migration guide](/docs/migrate-from-e2b). Test
 | Command callbacks stream output | Use [managed processes](/docs/processes) for streaming instead of buffered `exec`. |
 | E2B forks inherit volume mounts ([fork docs](https://docs.e2b.dev/sandbox/fork.md), checked December 2026) | Detach volumes before a Platinum disk fork, then mount the intended volume on the child. Volume data is separate from the sandbox disk snapshot. |
 
-## When to pick E2B
+## When to pick E2B instead
+
+Pick E2B when start and resume latency matter most; it leads those rows in the benchmark above.
 
 Keep E2B for its existing memory-fork workflow: its [fork](https://docs.e2b.dev/sandbox/fork.md) captures filesystem and memory. The original pauses during capture and active connections drop (checked December 2026). Platinum [forks disk only](/docs/snapshots). Daytona [VM forks](https://www.daytona.io/docs/en/persistence.md) also preserve memory; Modal offers separate alpha [memory snapshots](https://modal.com/docs/guide/sandbox-snapshots#memory-snapshots) (checked December 2026).
 

@@ -25,8 +25,8 @@ export function held<T = any>() {
 
 export type Page = {
   node: any; toasts: string[]; text: () => string;
-  /** The waits of 15 s and more it asked for, run by hand. */
-  polls: Array<() => void>;
+  /** The waits of 15 s and more it asked for, run by hand; `ms` is how long each was. */
+  polls: Array<(() => void) & { ms: number }>;
   button: (label: RegExp) => any; press: (label: RegExp) => Promise<void>;
   /** A field by its aria-label or the label beside it. */
   field: (label: string) => any; type: (label: string, value: string) => Promise<void>;
@@ -40,12 +40,12 @@ export async function mount(api: any, element: ReactNode, run: (page: Page) => P
   Object.assign(g, {
     ...Object.fromEntries(DOM.map((k) => [k, /^[a-z]/.test(k) ? window[k].bind(window) : window[k]])),
     window, document: window.document, navigator: window.navigator, IS_REACT_ACT_ENVIRONMENT: true,
-    setTimeout: (fn: () => void, ms?: number, ...a: any[]) => (ms && ms >= 15_000 ? polls.push(fn) : later(fn, ms, ...a)),
+    setTimeout: (fn: () => void, ms?: number, ...a: any[]) => (ms && ms >= 15_000 ? polls.push(Object.assign(() => fn(), { ms })) : later(fn, ms, ...a)),
   });
   const node = window.document.createElement('div');
   window.document.body.append(node);
   const root = createRoot(node);
-  const ui = { confirm: async (o: any) => { await o.action?.(); return true; }, toast: { success: (m: string) => toasts.push(m), error: (m: string) => toasts.push(`error: ${m}`) }, fmtDate: String, SearchInput: null };
+  const ui = { confirm: async (o: any) => { await o.action?.(); return true; }, toast: { success: (m: string) => toasts.push(m), info: (m: string) => toasts.push(m), error: (m: string) => toasts.push(`error: ${m}`) }, fmtDate: String, SearchInput: null };
   const button = (label: RegExp) => {
     const b = [...node.querySelectorAll('button')].find((x: any) => label.test(x.getAttribute('aria-label') || x.textContent));
     assert.ok(b, `no button ${label}`);
@@ -53,7 +53,7 @@ export async function mount(api: any, element: ReactNode, run: (page: Page) => P
   };
   const field = (label: string) => {
     const by = [...node.querySelectorAll('label')].find((l: any) => l.textContent.startsWith(label))?.getAttribute('for');
-    const f = node.querySelector(`input[aria-label="${label}"]`) ?? (by && [...node.querySelectorAll('input')].find((x: any) => x.id === by));
+    const f = node.querySelector(`:is(input, textarea)[aria-label="${label}"]`) ?? (by && [...node.querySelectorAll('input, textarea')].find((x: any) => x.id === by));
     assert.ok(f, `no field ${label}`);
     return f as any;
   };

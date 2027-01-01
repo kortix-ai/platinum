@@ -51,6 +51,7 @@ type HostEventKind =
   | 'probation_blocked'      // a probation-cordoned host has no template it could boot (no chunked template, none resident on it) → stays cordoned until a template exists there or an operator uncordons
   | 'stop_without_snapshot' // the stop force-tore the VM down with NO snapshot: the sandbox is stopped but CANNOT resume, and recovery is restoreLostStopSnap() from a fresh backup
   | 'prefault_ram_discarded' // a stop degraded to disk-only because the UFFD prefault was unconfirmed: the sandbox RESUMES fine (disk intact) but its process state is gone — NOT stop_without_snapshot, which is the unresumable case
+  | 'gpu_org_limit'          // a recovery that ended because the org is at its GPU limit (maxTotalGpus)
   | 'restore_retry'           // sandbox.restore_from_backup failed → retrying on a different host
   | 'restore_failed_terminal' // exhausted PT_RESTORE_MAX_ATTEMPTS retries → failed-start
   | 'restore_stale_backup'    // refused failover restore because backup is too stale
@@ -80,6 +81,7 @@ type HostEventKind =
   | 'start_ram_not_restored'  // a start answered running after cold-booting the kept disk (restore=disk_only): files intact, processes and memory from before the stop gone. warn: by design, but the tenant notices (startRestore.ts)
   | 'stop_meta_recovered'     // a start found a kept rootfs but no stop-meta (a wedged-VMM stop from an agent before the disk-only fix) and cold-booted the disk instead of failing. warn: the sandbox is running, only pre-stop process state is lost
   | 'wedged_stop_memory_image_discarded' // a stop's hypervisor stopped answering mid-snapshot and was force-torn down; the host kept the disk as a disk-only stop, so the next start cold-boots it and only process state is lost
+  | 'stop_two_trip_unapplied' // error: a two-trip stop completion (hosts.complete_pipelined_stop, api/hosts.ts completeStopInTwoTrips) committed its billing settlement and capacity release without its stopped row. Unreachable while its refusal stands; failed closed (not completed again), so the row needs an operator
   | 'snapshot_epoch_mismatch' // a sandbox.start that owns the lifecycle reported resuming a stop capture other than the row's current one. The start is still recorded (the VM is running and must stay visible); the event is the evidence that the resumed bytes may be older than the latest stop
   | 'template_evict_deferred' // info: a template.evict waited for a CAS materialization that was writing the template's directory, then removed it (flags.template_eviction_serialized, KRTX-4556). The fence working, never an incident; context.deferredMs is the wait. Without the flag the host unlinked the directory under the writer and the materialization failed `rename ... no such file or directory`
   | 'build_failed_terminal'   // template.build_* failed terminally (deterministic) or exhausted BUILD_MAX_ATTEMPTS → template marked 'failed'

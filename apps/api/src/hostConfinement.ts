@@ -62,6 +62,9 @@ const ALLOWED: Route[] = [
   'POST /internal/hosts/:hostId/cell-state',
   // Template build log streaming.
   'POST /internal/hosts/:hostId/build-logs',
+  // The login of the image this host is pulling for an app (apps/imageLogin.ts). Pinned to the caller by hostSelfGuard,
+  // and to a build it runs.
+  'POST /internal/hosts/:hostId/build-login',
   // Snapshot/CAS bookkeeping for sandboxes this host holds.
   'POST /internal/hosts/:hostId/sandboxes/:sandboxId/snap-refs',
   'POST /internal/hosts/:hostId/sandboxes/:sandboxId/replica-arrived',
@@ -78,6 +81,8 @@ const ALLOWED: Route[] = [
   // the host-agent source so the next one cannot be forgotten.
   'POST /internal/hosts/:hostId/sandboxes/:sandboxId/no-stop-snapshot',
   'POST /internal/hosts/:hostId/sandboxes/:sandboxId/prefault-ram-discarded',
+  // A hot pause ended with the box stopped (hotPause.ts): the capacity it held is given back.
+  'POST /internal/hosts/:hostId/sandboxes/:sandboxId/hot-pause-ended',
   // Org secrets: the host advertises its X25519 sealing identity, then leases
   // sealed credential bundles for the sandboxes it holds. Both are pinned to
   // the caller's own id by hostSelfGuard on top of this allowlist. Omitting

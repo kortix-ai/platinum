@@ -241,7 +241,7 @@ curl -s -X POST "https://api.example.com/v1/admin/hosts/bootstrap-tokens" \
 
 ### Turning products on
 
-Sandboxes, volumes, templates, secrets and webhooks work out of the box. The rest are switched on in the admin config (`/internal/admin/config`). A per-organization override (`PATCH /internal/admin/org-overrides/<org_id>`) turns one organization on or off whatever the switch says.
+Sandboxes, volumes, templates, secrets and webhooks work out of the box. The rest are switched on in the admin config (`/internal/admin/config`). A per-organization override (`PATCH /internal/admin/org-overrides/<org_id>`) controls access for that organization; Apps requires both the global switch and its org grant.
 
 | Product | Switch | Default | To use it |
 |---|---|---|---|
@@ -249,7 +249,7 @@ Sandboxes, volumes, templates, secrets and webhooks work out of the box. The res
 | CI Runners | `runners.enabled` | On | Configure the runner GitHub App (`runners.github_app_*`); until then the runner routes answer 503. |
 | AI Gateway | `flags.inference_enabled` | On | Set `PT_INFERENCE_UPSTREAM_URL` to an OpenAI-compatible model server. |
 | Managed PI | `flags.agents_enabled` | Off | Per organization: `{"set": {"agents": true}}`. |
-| Apps | `flags.apps_enabled` | Off | Per organization: the `apps` override. |
+| Apps (experimental) | `flags.apps_enabled` | Off | Both the global switch and `{"set": {"apps": true}}` per organization. |
 | Workers | `flags.cell_runtime_enabled` | Off | Per organization: the `cell` override. |
 
 ## How it works

@@ -16,6 +16,7 @@ import { claimAndEnqueueSandboxStop } from '../sandboxStopAdmission';
 import { enqueueHostCommand } from '../hostCommandPolicy';
 import { db } from '../db/client';
 import { flushAudit } from '../audit';
+import { billingSamplerCounters } from '../billingSamplerCounters';
 import { __resetBucketsForTest } from '../rateLimit';
 
 let pg: ReturnType<typeof postgres>;
@@ -135,9 +136,15 @@ dbTest('bigger with a GPU than without: created, started and resized at the ceil
 });
 
 dbTest('create: refused without access, then takes the host\'s only GPU; a second finds none', async () => {
-  const no = await create(1);
-  expect(no.status).toBe(403);
-  expect((await no.json() as any).code).toBe('gpu_not_enabled');
+  for (const grant of [undefined, false]) {
+    await pg`UPDATE bauth_organization SET metadata = ${grant === undefined ? null : pg.json({ gpuEnabled: grant })} WHERE id = ${ORG}`;
+    const before = Number((await pg`SELECT count(*) AS n FROM sandboxes WHERE org_id = ${ORG}`)[0].n);
+    const no = await create(1);
+    expect(no.status).toBe(403);
+    expect((await no.json() as { code: string }).code).toBe('gpu_not_enabled');
+    expect(await gpusHeld()).toBe(0);
+    expect(Number((await pg`SELECT count(*) AS n FROM sandboxes WHERE org_id = ${ORG}`)[0].n)).toBe(before);
+  }
   await access(true);
   const ok = await create(1);
   expect(ok.status, await ok.clone().text()).toBe(201);
@@ -392,13 +399,17 @@ dbTest('a restore or a boot tried again elsewhere asks for GPU access too', asyn
       await pg`UPDATE hosts SET gpu_allocated = 0 WHERE id = ${other}`;
       const from = new Date(Date.now() - 600_000);
       await seedGpu('running', { started_at: from, backup_s3_key: 'b/x', backup_state: 'completed', backup_interval_min: 60, last_backup_at: from });
-      await pg`UPDATE sandbox_billing_watermark SET billed_through = ${from}, storage_billed_through = ${from} WHERE sandbox_id = ${SBX}`;
+      // 100,000 s owed, against a bound of 86,400: the rest is written off, once.
+      const owed = new Date(Date.now() - 100_000_000), before = billingSamplerCounters().forgivenSecs;
+      await pg`UPDATE sandboxes SET billable_since = ${owed} WHERE id = ${SBX}`;
+      await pg`UPDATE sandbox_billing_watermark SET billed_through = ${owed}, storage_billed_through = ${owed} WHERE sandbox_id = ${SBX}`;
       await pg`UPDATE hosts SET state = 'lost', last_heartbeat = now() - interval '20 minutes', gpu_allocated = 1 WHERE id = ${HOST}`;
       await access(allowed);
       await reconcileLostHostSandboxes(SBX);
       expect([allowed, await stateOf(), await gpusHeld(), await heldOther()]).toEqual([allowed, allowed ? 'restoring' : 'failed-start', 0, allowed ? 1 : 0]);
-      const [{ secs }] = await pg`SELECT extract(epoch FROM billed_through - ${from})::int AS secs FROM sandbox_billing_watermark WHERE sandbox_id = ${SBX}`;
-      expect(secs).toBeGreaterThanOrEqual(599);
+      const [{ secs }] = await pg`SELECT floor(extract(epoch FROM billed_through - ${owed}))::int AS secs FROM sandbox_billing_watermark WHERE sandbox_id = ${SBX}`;
+      expect(secs).toBeGreaterThanOrEqual(98_000);
+      expect(billingSamplerCounters().forgivenSecs - before).toBe(secs - 86_400);
       if (allowed) continue;
       // Access back, it is restored from the backup that was kept.
       await access(true);

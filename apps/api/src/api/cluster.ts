@@ -12,10 +12,12 @@ import { Hono } from 'hono';
 import { z } from 'zod';
 import { ulid } from 'ulid';
 import { and, eq, isNull, or, sql, desc } from 'drizzle-orm';
+import { metadataByOperator } from '../buildVmHosts';
 import { db } from '../db/client';
 import { inGlobalHalf, type DbTx } from '../db/global';
 import { wantsAllRegions, fanOut, mergeRows, fanoutPossible } from '../regionFanout';
 import { hosts, hostBootstrapTokens, sandboxes, apiKeys } from '../db/schema';
+import { metadataWithPresence } from '../hostTemplatePresence';
 import { sha256Hex } from '../crypto';
 import { migrationCompatReason } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
@@ -372,7 +374,10 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
              extract(epoch from now() - h.last_heartbeat)::int AS hb_age_s
         FROM ${hosts} h
        ORDER BY h.region, h.zone, h.created_at
-    `) as any[]).map((h) => ({ ...h, gpus: hostGpus(h.metadata) }));
+    `) as any[]).map(({ template_presence, ...h }) => ({
+      // metadata.templatePresence as before, wherever the host's last presence beat put it (hostTemplatePresence.ts).
+      ...h, metadata: metadataWithPresence(h.metadata, template_presence), gpus: hostGpus(h.metadata),
+    }));
     // ?regions=all — the whole fleet, not just this region's hosts. `hosts` is
     // a regional table, so without this an operator on one control plane is
     // looking at part of the fleet and cannot tell (regionFanout.ts). Regions
@@ -463,7 +468,7 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // An operator's state is the operator's: drop the host's self-quarantine
     // mark so the agent cannot lift a quarantine set (or kept) here.
     const r = await db.update(hosts)
-      .set({ state: body.state, metadata: sql`COALESCE(metadata, '{}'::jsonb) - 'selfQuarantined'` })
+      .set({ state: body.state, metadata: metadataByOperator(body.state) })
       .where(eq(hosts.id, id)).returning({ id: hosts.id, state: hosts.state });
     if (!r[0]) return c.json({ error: 'host not found' }, 404);
     // Un-draining cancels any scheduled maintenance — clear the notice so the
@@ -606,7 +611,7 @@ export const clusterRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         note: targets.length ? 'set draining to begin; stopped sandboxes evacuate automatically (reconciler)' : 'NO compatible ready target — host cannot be drained yet' });
     }
 
-    await db.update(hosts).set({ state: 'draining', metadata: sql`COALESCE(metadata, '{}'::jsonb) - 'selfQuarantined'` }).where(eq(hosts.id, id));
+    await db.update(hosts).set({ state: 'draining', metadata: metadataByOperator('draining') }).where(eq(hosts.id, id));
 
     const forced: string[] = [];
     const notified: string[] = [];

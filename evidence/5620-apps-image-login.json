@@ -1,0 +1,188 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-image-login",
+  "pr": 5620,
+  "commit": "3e1b94390e9e2ae389cc3f01176fa9cf36733f28",
+  "claim": "An app runs an image that its registry gives only to who signs in: the API, the TypeScript SDK, the command line, the MCP tool and the dashboard take, keep and remove the login.",
+  "metrics": [
+    {
+      "name": "live checks of an image's login that pass: API, TypeScript SDK, command line, MCP",
+      "unit": "checks",
+      "before": 0,
+      "after": 4,
+      "n": 4,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.image_login,apps.sdk_ts_image_login,apps.cli_image_login,apps.mcp_image_login. After: a control plane of this commit on a build machine, with Postgres 16 and the host and its VMs played by apps/api/src/apps/standInHost.fixture.ts, run 20270101T193011-912ff6. Before: the same with the API and the packages of main 028dd73eab, run 20270101T193012-96ca81"
+    },
+    {
+      "name": "releases of the old image queued when a login is removed behind a deploy of another image",
+      "unit": "releases",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api/src/apps/imageLoginApi.int.test.ts, 'a login is removed from the image the app has by then', over the real routes and a real Postgres. Before: the same test with the request as the command line sent it at 3044dea8ce, which names the image that it had read"
+    },
+    {
+      "name": "ways podman writes a refused login that end the build at once instead of 3 attempts, of those listed in the test",
+      "unit": "ways",
+      "after": 7,
+      "n": 7,
+      "where": "local",
+      "source": "apps/api/src/buildRetry.test.ts, 'a registry that wants a login is theirs, terminal and told as that, in each way podman writes it'"
+    },
+    {
+      "name": "releases that went live from a registry that wants a login, on a real host agent, at an earlier commit",
+      "unit": "releases",
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "A script over the public API on 29 December 2026: a real control plane, a real host agent in a VM installed by its own installer, and a registry with TLS and a login. It ran the branches of #5485 (API) and #5470 (host) as they were then, not this commit. The 3 are the first deploy, one after the registry's password had changed and was saved anew, and one after the agent was rolled back and brought forward; each app answered with its image's own text"
+    },
+    {
+      "name": "builds started for a wrong password, on a real host agent, at an earlier commit",
+      "unit": "builds",
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "A script over the public API on 29 December 2026: a real control plane, a real host agent in a VM installed by its own installer, and a registry with TLS and a login. It ran the branches of #5485 (API) and #5470 (host) as they were then, not this commit. The release failed with 'the registry refused the login for' and the image, and was not tried again"
+    },
+    {
+      "name": "answers of the API, lines of its log and rows of its database that had a password, at an earlier commit",
+      "unit": "places",
+      "after": 0,
+      "n": 2362,
+      "where": "local",
+      "source": "A script over the public API on 29 December 2026: a real control plane, a real host agent in a VM installed by its own installer, and a registry with TLS and a login. It ran the branches of #5485 (API) and #5470 (host) as they were then, not this commit. Searched at its end: 86 answers, 709 lines and 1567 rows. The host's processes, journal and whole disk had none of the passwords either, while a mark put there on purpose was found"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_image_login.py::apps.image_login",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.image_login",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with a control plane and packages of main 028dd73eab: after a create the app shows the login {'username': None, 'has_token': None}"
+    },
+    {
+      "id": "verify/giga/checks_apps_image_login_sdk.py::apps.sdk_ts_image_login",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_image_login",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with a control plane and packages of main 028dd73eab: after the create the app has no user name and no stored password"
+    },
+    {
+      "id": "verify/giga/checks_apps_image_login_cli.py::apps.cli_image_login",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_image_login",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with a control plane and packages of main 028dd73eab: pt app create exited 1, want 0: unknown flag --image-user"
+    },
+    {
+      "id": "verify/giga/checks_apps_mcp.py::apps.mcp_image_login",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.mcp_image_login",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with a control plane and packages of main 028dd73eab: app_get does not say who the app signs in as"
+    },
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/apps/imageLoginApi.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55820/platinum_test bun test src/apps/imageLoginApi.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of 97d8ff5a50, where a changed login still shipped what waited: 1 fail, a release is queued. With the request of 3044dea8ce: 1 fail, release 3 is queued from the old image"
+    },
+    {
+      "id": "apps/api/src/alert-cron-queries.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55820/platinum_test bun test src/alert-cron-queries.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of 209e0cb7f0 a 401 of the registry's token address counts as a failed build of ours; with those of 97d8ff5a50 an instruction that echoes the words hides one"
+    },
+    {
+      "id": "apps/api/src/buildRetry.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/buildRetry.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of 209e0cb7f0: 2 fail, a 401 is not the owner's and is built again"
+    },
+    {
+      "id": "apps/web/test/apps-pages.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/apps-pages.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the pages of 97d8ff5a50: 2 fail, a saved login brings the old image back, and a password without a user name is dropped"
+    },
+    {
+      "id": "packages/mcp/test/appImageLogin.test.ts",
+      "kind": "unit",
+      "command": "cd packages/mcp && bun test test/appImageLogin.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of 97d8ff5a50: 1 fail, a release that was waited for fails and the answer does not say that the login was dropped"
+    },
+    {
+      "id": "packages/cli/test/app.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of 209e0cb7f0: 1 fail, a server that drops the login is not told apart"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "3e1b94390e9e2ae389cc3f01176fa9cf36733f28",
+      "result": "pass",
+      "detail": "5 of 5 checks passed. On a control plane of this commit with a stand-in for the VM host: apps.image_login (45.4 s, mostly the wait for the grant), apps.sdk_ts_image_login, apps.cli_image_login and apps.mcp_image_login, run 20270101T193011-912ff6. On a production build of this commit's dashboard: web.apps_pages, run 20270101T193108-5ba12e.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.image_login,apps.sdk_ts_image_login,apps.cli_image_login,apps.mcp_image_login,web.apps_pages"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "an app that runs on a real VM from a registry with a login, at this commit",
+      "why": "the build machine had a stand-in for the VM host, which pulls nothing. The run of 29 December had a real host agent, at earlier commits of the API and the host"
+    },
+    {
+      "what": "a public registry service",
+      "why": "no account at one was used. The registry of 29 December ran in a container beside the rig"
+    },
+    {
+      "what": "the production hosts",
+      "why": "they cannot pull with a login until they get the host agent of #5470"
+    },
+    {
+      "what": "web.apps_pages on main's dashboard",
+      "why": "it was run on this commit alone. It looks for sentences in the dashboard's scripts; the tests of the pages cover what they do"
+    },
+    {
+      "what": "the dashboard against a real API",
+      "why": "its tests answer for the API"
+    },
+    {
+      "what": "how the host itself reports a 401 of a registry's token address for an image without a login",
+      "why": "its own list (hosts/host-agent/cmd/host-agent/buildfault.go) names the 403 alone, and this change has no host part"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live checks named in tests"
+    }
+  ],
+  "rollback": "Revert the merge. No migration. Apps that have a login keep it, and the control plane goes on using it: that part was there before."
+}

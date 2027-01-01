@@ -22,6 +22,8 @@ export type Tx = Parameters<Parameters<typeof db.transaction>[0]>[0];
 export const BUILD_LOG_MAX = 256 * 1024;
 /** Most of the release command's part kept, in bytes: the end of its output, which says why it failed. */
 export const RELEASE_LOG_MAX = 64 * 1024;
+/** The same of a health command that failed its release: some 2 KiB of output, beside the two below. */
+export const HEALTH_LOG_MAX = 3 * 1024;
 /** Most of a command, and of how it ended, shown in the log. */
 const CMD_SHOWN_MAX = 500;
 /** Most of the app's own log kept when its health check failed. */
@@ -32,10 +34,11 @@ const GAP = '\n…\n';
 /** Stands in a log for output that may hold a credential nobody can name any more. */
 export const NOT_SHOWN = '[the output is not shown: a credential that may be in it could not be read]\n';
 
-/** A line about a release as it may be stored: an error, a hint, what a check saw. Its health path or a VM's own words can hold a secret. */
+/** A line about a release as it may be stored: an error, a hint, what a check saw. Its health path or a VM's own words can hold a secret,
+ *  and what Postgres refuses, which would undo the whole write: a NUL, and in jsonb the half of an emoji that a cut left. */
 export function storable(said: string, d: Parameters<typeof releaseSecrets>[0]): string {
   const secrets = releaseSecrets(d);
-  return secrets ? redact(said, secrets) : NOT_SHOWN.trim();
+  return secrets ? redact(said.replaceAll('\0', ''), secrets).toWellFormed() : NOT_SHOWN.trim();
 }
 
 /**
@@ -84,7 +87,7 @@ export const maskedLog = (window: string, secrets: string[]): string =>
  * writes them, each once and before its phase, after an empty line when it is
  * not the first (host-agent templates.go). The stream has none of them.
  */
-const HEADINGS = [/^---- git clone \(.*\) ----$/, /^---- nixpacks \(framework detect\) ----$/, /^---- podman build ----$/, /^---- template-from-docker\.sh ----$/];
+const HEADINGS = [/^---- git clone \(.*\) ----$/, /^---- nixpacks \(framework detect\) ----$/, /^---- railpack \(plan\) ----$/, /^---- railpack \(build\) ----$/, /^---- podman build ----$/, /^---- template-from-docker\.sh ----$/];
 /** What the host says in the stream alone, about its own work on the Dockerfile. */
 const STREAM_NOTES = /^\x1b\[36m▶\x1b\[0m (?:Expanded Dockerfile heredocs \(podman 4\.9 lacks native support\)|\d+ build variable\(s\) in the environment of \d+ RUN step\(s\))\n/gm;
 
@@ -212,24 +215,24 @@ export function tailBytes(text: string, max: number): string {
   return b.toString('utf8', from);
 }
 
-/** How a release command ended, as it is told: raw, with whatever secrets it printed. */
+/** How a command of a release ended, as it is told: raw, with whatever secrets it printed. */
 export type Ran = { cmd: string[]; stdout: string; stderr: string; how: string };
 /**
  * The release command's part of the log: what ran, the end of what it printed,
- * how it ended. At most RELEASE_LOG_MAX bytes in all, on top of BUILD_LOG_MAX: the
- * build is over by then. `secrets` (null as below) are taken out first, of each
+ * how it ended. At most `max` bytes in all, on top of BUILD_LOG_MAX: the
+ * build is over by then. `step`: whose command it is. `secrets` (null as below) are taken out first, of each
  * argument and each stream on its own: only the end of a whole one can be a cut
  * secret, and nothing said here may look like more of one.
  */
-export function releaseLogText(ran: Ran, secrets: string[] | null): string {
+export function releaseLogText(ran: Ran, secrets: string[] | null, step: 'release' | 'health' = 'release', max = RELEASE_LOG_MAX): string {
   const clean = (text: string) => redact(text.replaceAll('\0', ''), secrets ?? []);
   const shown = secrets ? ran.cmd.map(clean).map((a) => (/^[\w@%+=:,./-]+$/.test(a) ? a : `'${a.replaceAll("'", `'\\''`)}'`)).join(' ') : NOT_SHOWN.trim();
   const how = secrets ? clean(ran.how) : NOT_SHOWN.trim();
-  const head = `\n[release] $ ${headBytes(shown, CMD_SHOWN_MAX)}${Buffer.byteLength(shown) > CMD_SHOWN_MAX ? ' …' : ''}\n`;
-  const foot = `[release] ${headBytes(how, CMD_SHOWN_MAX)}\n`;
+  const head = `\n[${step}] $ ${headBytes(shown, CMD_SHOWN_MAX)}${Buffer.byteLength(shown) > CMD_SHOWN_MAX ? ' …' : ''}\n`;
+  const foot = `[${step}] ${headBytes(how, CMD_SHOWN_MAX)}\n`;
   const lines = (text: string) => (text && !text.endsWith('\n') ? `${text}\n` : text);
   let body = secrets ? lines(clean(ran.stdout)) + lines(clean(ran.stderr)) : ran.stdout || ran.stderr ? NOT_SHOWN : '';
-  const room = RELEASE_LOG_MAX - Buffer.byteLength(head + foot);
+  const room = max - Buffer.byteLength(head + foot);
   if (Buffer.byteLength(body) > room) body = `…\n${tailBytes(body, room - Buffer.byteLength('…\n'))}`;
   return head + body + foot;
 }

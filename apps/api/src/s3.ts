@@ -76,13 +76,15 @@ export function peerS3Cfg(): S3Cfg | null {
  * header-signed calls with the same key worked. aws4fetch (already a
  * dependency, casGC.ts) encodes per RFC 3986. Imported lazily like there.
  */
-export async function presignObjectUrl(cfg: S3Cfg, key: string, opts: { method: 'GET' | 'PUT'; expiresIn: number }): Promise<string> {
+export async function presignObjectUrl(cfg: S3Cfg, key: string, opts: { method: 'GET' | 'PUT'; expiresIn: number; contentLength?: number }): Promise<string> {
   const { AwsClient } = await import('aws4fetch');
   const aws = new AwsClient({ accessKeyId: cfg.access, secretAccessKey: cfg.secret, region: cfg.region, service: 's3' });
   const enc = (k: string) => k.split('/').map(encodeURIComponent).join('/');
   const url = new URL(`${cfg.endpoint.replace(/\/+$/, '')}/${encodeURIComponent(cfg.bucket)}/${enc(key)}`);
   url.searchParams.set('X-Amz-Expires', String(Math.max(1, Math.floor(opts.expiresIn))));
-  const signed = await aws.sign(url.toString(), { method: opts.method, aws: { signQuery: true } });
+  // Signed, the length is part of the URL's promise: the store refuses a body of another size (403).
+  const signed = await aws.sign(url.toString(), opts.contentLength === undefined ? { method: opts.method, aws: { signQuery: true } }
+    : { method: opts.method, headers: { 'content-length': String(opts.contentLength) }, aws: { signQuery: true, allHeaders: true } });
   return signed.url.toString();
 }
 

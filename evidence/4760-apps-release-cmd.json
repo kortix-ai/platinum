@@ -1,0 +1,83 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-release-cmd",
+  "pr": 4760,
+  "commit": "a7b05e29d5c4092e0088d44da62238858eaf6f92",
+  "claim": "An app can run a command, such as a database migration, once before each release serves: 1 of 1 wrote its file on the app's volume before the release went live, where 0 of 1 did before.",
+  "metrics": [
+    {
+      "name": "release commands that wrote their file on the app's volume before the release served",
+      "unit": "commands",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "apps.release_cmd on main 4f03b1739, whose API ignores release_cmd, and on this commit, on real VMs"
+    },
+    {
+      "name": "requests to the live release that failed while one command failed and one was cancelled",
+      "unit": "requests",
+      "after": 0,
+      "n": 10,
+      "where": "local",
+      "source": "apps_release_cmd_lost of apps.release_cmd on this commit; n is apps_release_cmd_requests"
+    },
+    {
+      "name": "three releases with a command (live, failed, cancelled), first create to last check",
+      "unit": "s",
+      "after": 24.5,
+      "n": 1,
+      "where": "local",
+      "source": "apps_release_cmd_s of apps.release_cmd on this commit"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_release_cmd.py::apps.release_cmd",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.release_cmd",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on main 4f03b1739: the release is live, its command's step is None, and the file it writes has [], want ['one']"
+    },
+    {
+      "id": "apps/api/src/api/apps.releasecmd.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:5432/platinum_test bun test src/api/apps.releasecmd.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on 84d8bb068: 0 pass, 2 fail. The app the API returns has no release_cmd, and a command given on create is dropped without a word."
+    },
+    {
+      "id": "apps/api/src/apps/releaseCmd.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:5432/platinum_test bun test src/apps/releaseCmd.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "a7b05e29d5c4092e0088d44da62238858eaf6f92",
+      "result": "pass",
+      "detail": "apps.release_cmd passed on real VMs, one run, one app: a command wrote its file on the shared volume before the release served, one that exits 7 failed its release, and one was cancelled while it ran and its VM went. Each of the 3 ran once, and none of 10 requests to the live release failed. apps.volumes passed too. The check was in checks_apps.py then, and was moved word for word since.",
+      "source": "the giga command in tests[], on a local stack that serves shared volumes, 2026-12-21 10:09 to 10:12 UTC"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a release command on a host that has not been updated",
+      "why": "the local stack's host is this commit's; an image built by an older host does not record its working folder on its own, and that is then read from its start script"
+    },
+    {
+      "what": "time a release command adds to a deploy on a production host",
+      "why": "flags.apps_enabled is off in production, so no app deploys there"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Set release_cmd to null on each app that has one, which deploys it once without a command, then revert the API commit. The columns can stay. Do not revert the worker first: an older one goes live without running the command."
+}

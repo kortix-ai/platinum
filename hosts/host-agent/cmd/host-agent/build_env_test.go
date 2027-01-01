@@ -80,7 +80,7 @@ func TestBuildEnvApply(t *testing.T) {
 	write()
 	value := "it's $HOME `id` \\ \"q\"\nline two"
 	var said string
-	flags, err := buildEnv{map[string]string{"B": value, "A": "1"}, testFingerprint}.apply(df, work, func(b []byte) { said += string(b) })
+	flags, err := buildEnv{Vars: map[string]string{"B": value, "A": "1"}, Key: testFingerprint}.apply(df, work, func(b []byte) { said += string(b) })
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -105,7 +105,7 @@ func TestBuildEnvApply(t *testing.T) {
 
 	// Another fingerprint, another command: buildah cannot answer it from its cache.
 	write()
-	if _, err := (buildEnv{map[string]string{"A": "2"}, strings.Repeat("0b", 8)}).apply(df, work, nil); err != nil {
+	if _, err := (buildEnv{Vars: map[string]string{"A": "2"}, Key: strings.Repeat("0b", 8)}).apply(df, work, nil); err != nil {
 		t.Fatal(err)
 	}
 	again, _ := os.ReadFile(df)
@@ -117,10 +117,10 @@ func TestBuildEnvApply(t *testing.T) {
 	if f, err := (buildEnv{}).apply(df, work, nil); err != nil || f != nil {
 		t.Errorf("no variables: %v %v", f, err)
 	}
-	if _, err := (buildEnv{map[string]string{"A; rm -rf /": "x"}, testFingerprint}).apply(df, work, nil); err == nil {
+	if _, err := (buildEnv{Vars: map[string]string{"A; rm -rf /": "x"}, Key: testFingerprint}).apply(df, work, nil); err == nil {
 		t.Error("a name that is shell was accepted")
 	}
-	if _, err := (buildEnv{map[string]string{"A": "x"}, ""}).apply(df, work, nil); err == nil {
+	if _, err := (buildEnv{Vars: map[string]string{"A": "x"}, Key: ""}).apply(df, work, nil); err == nil {
 		t.Error("variables without a fingerprint were accepted")
 	}
 }
@@ -136,7 +136,7 @@ func TestBuildEnvReplacesALinkedDockerfile(t *testing.T) {
 	if err := os.Symlink(outside, df); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := (buildEnv{map[string]string{"A": "x"}, testFingerprint}).apply(df, work, nil); err != nil {
+	if _, err := (buildEnv{Vars: map[string]string{"A": "x"}, Key: testFingerprint}).apply(df, work, nil); err != nil {
 		t.Fatal(err)
 	}
 	if got, _ := os.ReadFile(outside); string(got) != "FROM x:1\nRUN env\n" {

@@ -1,0 +1,137 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "host-template-presence-column",
+ "pr": 4837,
+ "commit": "13e90d3f4fd1b1136b96d314918b6f6a2aa24eee",
+ "claim": "With flags.host_template_presence_column a host's template presence leaves hosts.metadata: c100 at 9.5 ms RTT, resv~ p50 150.5 -> 111.5 ms, pre-commit p50 203.5 -> 171 ms.",
+ "metrics": [
+  {
+   "name": "Prod us-east hosts.metadata: the templatePresence key against the whole value, one host",
+   "unit": "characters",
+   "before": 191342,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-12-22, us-node1",
+   "source": "operator's read-only query of length(metadata->'templatePresence')::text and length(metadata::text) on us-node1 (metadata 197 KB text, pg_column_size 36,767); the OVH host's key 36,472; snapshotTemplates 19 entries, 1.5 KB"
+  },
+  {
+   "name": "Server time of one 16-reservation batch of one host, statements prepared",
+   "unit": "ms p50",
+   "before": 22.0,
+   "after": 11.0,
+   "n": 40,
+   "where": "local",
+   "source": "scratch probe: 16 real burst reservations captured from reserveHost, sent through pipelinedTransaction as the batcher sends them with clock_timestamp() reads around them; PG16, one host with 1,301 presence entries (metadata 111 KB raw / 45 KB stored before, 289 B after, column 44.7 KB stored); 2 rounds of 20 batches each way"
+  },
+  {
+   "name": "The same batch on a connection that had not prepared its statements",
+   "unit": "ms p50",
+   "before": 61.3,
+   "after": 49.6,
+   "n": 10,
+   "where": "local",
+   "source": "the same probe, a new connection per batch, 2 rounds of 5 each way; a lone reservation 2.6 -> 1.9 ms prepared"
+  },
+  {
+   "name": "c100 through the create route, 2 hosts, 9.5 ms RTT, pool 16, gate batch on: the host reservation (resv~)",
+   "unit": "ms p50",
+   "before": 150.5,
+   "after": 111.5,
+   "n_before": 1200,
+   "n_after": 1200,
+   "where": "local",
+   "source": "apps/api/scripts/cp-burst.sh with CPB_PRESENCE=1300 CPB_N=100 CPB_APP_CONFIG='{\"flags.create_gate_batch\":true}' and CPB_ARM_CONFIG toggling flags.host_template_presence_column (the harness puts the presence where that arm's heartbeats would), 3 runs of 8 alternating arms; median of the 12 per-burst p50s per arm (off 198 110 210 112 170 120 117 177 189 90 166 135, on 150 83 73 66 174 146 200 95 137 83 70 128)"
+  },
+  {
+   "name": "The same bursts: resv~ p95",
+   "unit": "ms",
+   "before": 204.5,
+   "after": 158,
+   "n_before": 1200,
+   "n_after": 1200,
+   "where": "local",
+   "source": "the same runs, median of the 12 per-burst p95s per arm"
+  },
+  {
+   "name": "The same bursts: control-plane time before commit ([create-timing] total)",
+   "unit": "ms p50",
+   "before": 203.5,
+   "after": 171,
+   "n_before": 1200,
+   "n_after": 1200,
+   "where": "local",
+   "source": "the same runs, median of per-burst p50s (p95 264 -> 219); part of the saving moves into the spawn-slot queue: slot_wait p50 17 -> 33.5 ms"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/hostTemplatePresence.int.test.ts: off writes metadata; on writes the column and strips metadata in one UPDATE; an older release's beat wins; off moves it back; readers and admin views agree",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:32857/platinum_test bun test ./src/hostTemplatePresence.int.test.ts (bun 1.4.2, PG16)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "hosts.ts, scheduler.ts, templatePrewarm.ts, probation.ts, admin.ts and cluster.ts from main (column, flag key and helper kept): 5 of 11 fail; the flag-on beat leaves the presence in metadata, the older-release case and the warm list see no column, placement with the presence in the column picks the other host, and the admin views show no presence"
+  },
+  {
+   "id": "every test file that touches templatePresence, rerun against a template database whose trigger moves any written presence into the column",
+   "kind": "integration",
+   "command": "cd apps/api && grep -l templatePresence (all *.int.test.ts) | TEST_DATABASE_TEMPLATE_URL=(PG16 clone with the trigger) bash scripts/test-files.sh out 4",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "199 related files: every templatePresence test, scheduler*, templatePrewarm*, probation*, hosts* and the heartbeat, admin and cluster route suites, migration lint, schema columns, the reserve_pick_once suites",
+   "kind": "integration",
+   "command": "cd apps/api && cat related.txt | TEST_DATABASE_TEMPLATE_URL=(migrated PG16) bash scripts/test-files.sh out 4",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_host_template_presence.py::hosts.template_presence_column",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=verify/giga/targets.example.json GIGA_DEV_KEY=(Dev key from file) python3 verify/giga/giga.py run --target dev --check hosts.template_presence_column --cost heavy (as-is on Dev main)",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "load",
+   "commit": "13e90d3f4fd1b1136b96d314918b6f6a2aa24eee",
+   "result": "pass",
+   "detail": "cp-burst.sh, 24 bursts of 100 creates alternating flag off and on (12 each, three runs in different orders), every create 201, hosts split 48-52",
+   "source": "apps/api/scripts/cp-burst.sh with CPB_PRESENCE=1300 CPB_N=100, CPB_APP_CONFIG flags.create_gate_batch true, CPB_ARM_CONFIG toggling flags.host_template_presence_column (Postgres 16 behind netem 9.5 ms, pool 16 floor 4, the us-east create-path config)"
+  },
+  {
+   "kind": "giga",
+   "commit": "d0c8e992c32967cb521dcce65998516a25d80b3a",
+   "result": "pass",
+   "detail": "hosts.template_presence_column on Development main, as-is mode (Dev has no such flag before this merges, and the Dev target has no operator key): 6 creates at once all ran and each answered one exec; run 20261222T194053-ac3d03, 3.4 s",
+   "source": "GIGA_TARGETS=verify/giga/targets.example.json python3 verify/giga/giga.py run --target dev --check hosts.template_presence_column --cost heavy"
+  },
+  {
+   "kind": "ci",
+   "commit": "13e90d3f4fd1b1136b96d314918b6f6a2aa24eee",
+   "result": "pass",
+   "detail": "local, bun 1.4.2: the new file 11/11; 199 related files on the tree merged with main, 1,657 pass (one round-trip timing test passed on retry); API unit lane 1,056 files 0 failed; tsc exit 0; migration lint clean; db:gen no drift; infra/ci 144 pass (bun 1.3.14)",
+   "source": "cd apps/api && bash scripts/test-files.sh over the related files and every *.test.ts; bunx tsc --noEmit -p .; bun src/db/lint-migrations.ts; bun run db:gen (no drift); bun test infra/ci (bun 1.3.14)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "Dev and Prod after numbers with the flag on",
+   "why": "the flag exists on Dev only after merge and goes on in Prod only once both us-east nodes run this release (the owner's call); then measure the [create-timing] resv~ and total of a c100 burst, and hosts.metadata's size"
+  },
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "no workflow dispatches from this change's agent; the release gate runs hosts.template_presence_column on staging's head with the operator key"
+  }
+ ],
+ "rollback": "PUT /internal/admin/config/flags.host_template_presence_column {\"value\": false}: each host's presence moves back into metadata on its next presence beat (~30 s) and the column is cleared; or git revert the PR (the column stays, nullable and unread); the migration only adds a nullable column",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4837",
+  "apps/api/src/hostTemplatePresence.ts",
+  "apps/api/src/hostTemplatePresence.int.test.ts",
+  "verify/giga/checks_host_template_presence.py"
+ ]
+}

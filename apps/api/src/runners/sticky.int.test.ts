@@ -12,7 +12,8 @@ import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { makeOrg, makeSandbox, makeTemplate, cleanupOrg } from '../test/factories';
 import { newVolumeId } from '../vol/paths';
-import { CLEAN_STOP, MOUNT_PATH, leaseFor, bindLease, dropLease, settleSticky, deleteDisk, type StickyVolumes } from './sticky';
+import { API_CACHE_REPO, CLEAN_STOP, MOUNT_PATH, leaseFor, bindLease, dropLease, settleSticky, deleteDisk, type StickyVolumes } from './sticky';
+import { deleteCache } from './apiCaches';
 import { stickyVolumes } from './stickyVolumes';
 import { releaseHold, shellTarget } from './debugShell';
 import { runnersRoute } from '../api/runners';
@@ -472,6 +473,22 @@ dbTest('routes: an org reads only its disks; only an owner or admin deletes one 
   expect(ok.status).toBe(200);
   expect(ok.body).toMatchObject({ full_name: REPO, sticky_disk: true, debug_hold_minutes: 15, enabled: true });
   expect((await call({ orgId: orgA, orgRole: 'owner' }, 'DELETE', `/v1/runners/sticky/disks/${target}`)).status).toBe(200);
+});
+
+dbTest('a named API cache is not a sticky disk: the list leaves it out and the delete does not find it', async () => {
+  await pg`INSERT INTO runner_sticky_disks (id, org_id, repo, key, volume_id, generation, last_used_at)
+           VALUES ('rsd_named', ${orgA}, ${API_CACHE_REPO}, 'deps', 'fv_named', 1, now())`;
+  await pg`INSERT INTO runner_sticky_leases (id, org_id, repo, key, disk_id, volume_id, base_generation, runner_name, state)
+           VALUES ('rsl_named', ${orgA}, ${API_CACHE_REPO}, 'deps', 'rsd_named', 'fv_named', 0, 'api:named', 'current')`;
+  const owner = { orgId: orgA, orgRole: 'owner' } as const;
+  expect((await call(owner, 'GET', '/v1/runners/sticky')).body.disks.map((d: any) => d.id)).not.toContain('rsd_named');
+  const r = await call(owner, 'DELETE', '/v1/runners/sticky/disks/rsd_named');
+  expect([r.status, r.body.code]).toEqual([404, 'not_found']);
+  expect((await pg`SELECT state FROM runner_sticky_leases WHERE id = 'rsl_named'`)[0].state).toBe('current');
+  // The cache's own delete still takes it.
+  expect(await deleteCache(orgA, 'deps')).toBe(true);
+  expect((await pg`SELECT 1 FROM runner_sticky_disks WHERE id = 'rsd_named'`).length).toBe(0);
+  expect((await pg`SELECT state FROM runner_sticky_leases WHERE id = 'rsl_named'`)[0].state).toBe('discarding');
 });
 
 dbTest('deleting a disk discards its current version; the next job starts cold', async () => {

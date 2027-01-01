@@ -17,6 +17,8 @@ import {
   RESPONSES,
   RESPONSE_MEDIA_TYPES,
   HEADER_PARAMS,
+  apiKeyOf,
+  documentedResponses,
 } from '../src/openapi/registry';
 import { DEPRECATED_VOLUME_OPERATIONS } from '../src/vol/publicApi';
 
@@ -46,19 +48,10 @@ const paths: Record<string, Record<string, unknown>> = {};
 for (const key of keys) {
   const [method, path] = key.split(' ');
   const m = method.toLowerCase();
-  const secured = path.startsWith('/v1') || path.startsWith('/internal');
+  const { security, asks } = apiKeyOf(key);
 
-  const responses: Record<string, unknown> = {};
-  const registered = RESPONSES[key];
-  if (registered) {
-    for (const [status, schema] of Object.entries(registered)) {
-      const mediaType = RESPONSE_MEDIA_TYPES[key]?.[status] ?? 'application/json';
-      responses[status] = { description: 'OK', content: { [mediaType]: { schema } } };
-    }
-  } else {
-    responses['200'] = { description: 'OK' };
-  }
-  if (secured) responses['401'] = { description: 'Unauthorized' };
+  const responses = documentedResponses(key);
+  if (asks) responses['401'] = { description: 'Unauthorized' };
 
   const parameters = [...pathParams(path), ...(QUERY_PARAMS[key] ?? []), ...(HEADER_PARAMS[key] ?? [])];
   const body = REQUEST_BODIES[key];
@@ -68,7 +61,7 @@ for (const key of keys) {
     ...(DEPRECATED_VOLUME_OPERATIONS[key] ? { deprecated: true, description: `Deprecated. Use instead: ${DEPRECATED_VOLUME_OPERATIONS[key]}.` } : {}),
     ...(parameters.length ? { parameters } : {}),
     ...(body ? { requestBody: { content: { [REQUEST_MEDIA_TYPES[key] ?? 'application/json']: { schema: body } } } } : {}),
-    ...(secured ? { security: [{ bearerAuth: [] }] } : {}),
+    ...(security ? { security } : {}),
     responses,
   };
 }

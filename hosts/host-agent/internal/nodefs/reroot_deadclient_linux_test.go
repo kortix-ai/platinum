@@ -23,19 +23,13 @@ func TestRerootAfterDeadSharedfsClient(t *testing.T) {
 	hub := newTestHub()
 	g := mountGuest(t, hub, Options{Root: a.mnt})
 	const body = "fsynced before the crash"
-	f, err := os.Create(g.path("kept"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	f := openFile(t, g.path("kept"), os.O_RDWR|os.O_CREATE)
 	f.WriteString(body)
 	if err := f.Sync(); err != nil {
 		t.Fatal(err)
 	}
 	f.Close()
-	held, err := os.Open(g.path("kept"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	held := openFile(t, g.path("kept"), os.O_RDONLY)
 	defer held.Close()
 
 	a.cmd.Process.Kill()
@@ -62,7 +56,7 @@ func TestRerootAfterDeadSharedfsClient(t *testing.T) {
 	if st.Sessions != 1 {
 		t.Fatalf("reroot moved %d sessions, want 1", st.Sessions)
 	}
-	if b, err := os.ReadFile(g.path("kept")); err != nil || string(b) != body {
+	if b, err := readFile(g.path("kept")); err != nil || string(b) != body {
 		t.Fatalf("guest read after the restart: %q, %v", b, err)
 	}
 	if b, err := io.ReadAll(io.NewSectionReader(held, 0, 1<<20)); err != nil || string(b) != body {

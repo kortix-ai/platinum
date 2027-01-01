@@ -4,9 +4,21 @@ title: Snapshots & forks
 description: Snapshot a running sandbox's disk, roll it back, clone or fork it into new sandboxes, and back it up off its host.
 ---
 
-A snapshot is a copy of a running sandbox's disk at one moment. Use it to roll a sandbox back, or to boot new sandboxes from the same state for parallel attempts.
+Platinum (platinum.dev) snapshots and forks a running sandbox: a snapshot copies the sandbox's disk at one moment, and a fork boots a new sandbox from that disk in one call while the source keeps running. Each sandbox is an isolated microVM.
 
-Take snapshots in the **Snapshots** tab of a sandbox in the [dashboard](https://www.platinum.dev/dashboard#sandboxes). A snapshot holds the disk only: memory and processes are not in it.
+A snapshot holds the disk only: memory and processes are not in it. Use it to roll the sandbox back, or to boot new sandboxes from the same state for parallel attempts. A restored, cloned or forked sandbox starts its processes again with an empty `/tmp`; only [stop and start](sandboxes-lifecycle.md) keep memory and processes ([what a stopped sandbox keeps](/blog/stop-keeps-memory)).
+
+For reinforcement learning (RL) environments for coding agents, prepare one sandbox, take one snapshot, and clone a fresh sandbox per rollout: every clone starts from the same disk, boots its own kernel, and shares no memory with the others ([a worked RL batch](/blog/rl-environments-fork)). Each clone counts against your organization's [sandbox limits](billing.md#sandbox-limits).
+
+| Snapshot and fork | Price or limit |
+| --- | --- |
+| Snapshot data | $0.000072 per GiB-hour ($0.0526 per GiB-month), billed until you delete the snapshot or its sandbox |
+| Clone or fork | a new sandbox billed as one: $0.0324 per vCPU-hour, $0.0108 per GiB-hour RAM, $0.000072 per GB-hour disk ([Billing](billing.md)) |
+| Snapshots per sandbox | 32 |
+| Snapshots per organization | 256 |
+| Snapshot rate per sandbox | a burst of 5, then 1 per second |
+
+Take snapshots in the **Snapshots** tab of a sandbox in the [dashboard](https://www.platinum.dev/dashboard#sandboxes).
 
 ## Quickstart
 

@@ -295,7 +295,8 @@ SBX_DOMAIN=\$(grep -m1 '^PT_SBX_DOMAIN=' /etc/platinum.env | cut -d= -f2- | tr -
 if command -v caddy >/dev/null 2>&1 && [ -f /etc/caddy/Caddyfile ] && [ -n "\$SBX_DOMAIN" ]; then
   # PT_E2B_DOMAIN one label under it (e2b.<sbx domain>) rides in the same block: the E2B SDK's envd host.
   E2B_DOMAIN=\$(grep -m1 '^PT_E2B_DOMAIN=' /etc/platinum.env | cut -d= -f2- | tr -d '"' || true)
-  PT_E2B_DOMAIN="\$E2B_DOMAIN" bash /opt/platinum/infra/caddy/install-sbx-edge.sh "\$SBX_DOMAIN" || echo "  ✗ sandbox edge for *.\$SBX_DOMAIN not installed (see above); the API deploy continues"
+  APPS_DOMAIN=\$(grep -m1 '^PT_APPS_DOMAIN=' /etc/platinum.env | cut -d= -f2- | tr -d '"' || true)
+  PT_E2B_DOMAIN="\$E2B_DOMAIN" PT_APPS_DOMAIN="\$APPS_DOMAIN" bash /opt/platinum/infra/caddy/install-sbx-edge.sh "\$SBX_DOMAIN" || echo "  ✗ sandbox edge for *.\$SBX_DOMAIN not installed (see above); the API deploy continues"
 else
   echo "  (no caddy / no /etc/caddy/Caddyfile / no PT_SBX_DOMAIN — sandbox edge step skipped)"
 fi
@@ -599,6 +600,19 @@ echo "▶ applying operational DB migrations (idempotent, non-transactional)"
 # if any index is still invalid. PT_MIGRATE_ALLOW_INVALID_INDEX=1 overrides.
 PT_MIGRATE_ALLOW_INVALID_INDEX="${PT_MIGRATE_ALLOW_INVALID_INDEX:-}" \
   bash /opt/platinum/infra/scripts/apply-hand-migrations.sh /opt/platinum/apps/api/migrations "\${PT_PSQL[@]}"
+
+# The telemetry store's schema (scripts/telemetry-migrate.ts), only where one is configured: its owner
+# login is PT_TELEMETRY_OWNER_URL in /etc/platinum/migrate.env, which no service loads. systemd reads the
+# env files, so no login passes through this shell. Never fatal and bounded (the script gives up at 90 s,
+# this at 120): telemetry is not worth a deploy, and the release uses only what the store has.
+if grep -q '^PT_TELEMETRY_OWNER_URL="\?http' /etc/platinum/migrate.env 2>/dev/null; then
+  echo "▶ applying the telemetry store's schema"
+  timeout 120 systemd-run --wait --pipe --collect --quiet \
+    -p EnvironmentFile=-/etc/platinum.env -p EnvironmentFile=-/etc/platinum/node.env -p EnvironmentFile=/etc/platinum/migrate.env \
+    -p WorkingDirectory=/opt/platinum/apps/api -p RuntimeMaxSec=110 -E PT_DB_SCRIPT_POOL_MAX=4 \
+    /root/.bun/bin/bun scripts/telemetry-migrate.ts \
+    || echo "WARNING: the telemetry store's schema step failed; the deploy goes on, and saved app logs and charts use only what the store has"
+fi
 EOF
 T_MIGRATE=$(since "$t")
 log "$CP_HOST: migrate ${T_MIGRATE}s"
@@ -681,6 +695,25 @@ if ! PT_ALLOW_SWEEP_INTERRUPT="${PT_ALLOW_SWEEP_INTERRUPT:-0}" PT_SWAP_STAGED_TR
   bash /opt/platinum/infra/cp-tree.sh restore || echo "✗ deploy: the proven tree could not be put back (see above)"
   exit 1
 fi
+
+# The telemetry process, only where a store is configured to write to (PT_TELEMETRY_WRITE_URL; node.env wins, as in the
+# control plane's unit). After the swap, so it runs the release that serves. It gets a file of its own with the few lines it
+# needs, as they are written in the control plane's; with the PT_V ones it reads apps' logs out of their VMs. The control plane
+# never waits for it, and the deploy no longer than a minute: a step that fails is said, the unit goes on trying, and the
+# deploy is done. Where the store was removed, the process goes too.
+TELEMETRY_LINES=\$(cat /etc/platinum.env /etc/platinum/node.env 2>/dev/null | grep -E '^(PT_TELEMETRY_WRITE_URL|PT_SOURCE_VERSION|PT_REGION|PT_ENV|PT_SENTRY_DSN|PT_SENTRY_ENV|PT_VSOCK_PROXY_(TOKEN|CA|CLIENT_CERT|CLIENT_KEY)|PT_VM_DATA_ROOT)=' || true)
+if printf '%s\n' "\$TELEMETRY_LINES" | grep '^PT_TELEMETRY_WRITE_URL=' | tail -1 | grep -q '="\?http'; then
+  echo "▶ restarting the telemetry process"
+  { (umask 077; rm -f /etc/platinum/telemetry.env; printf '%s\n' "\$TELEMETRY_LINES" > /etc/platinum/telemetry.env) \
+      && timeout --kill-after=5 60 bash -c 'install -m 0644 /opt/platinum/infra/systemd/platinum-telemetry.service /etc/systemd/system/platinum-telemetry.service \
+        && systemctl daemon-reload && systemctl enable --quiet platinum-telemetry.service && systemctl restart platinum-telemetry.service'; } \
+    || echo "WARNING: the telemetry process did not restart; apps are not affected, their saved logs and charts fall behind"
+elif [ -e /etc/systemd/system/platinum-telemetry.service ]; then
+  echo "▶ no telemetry store any more: removing the telemetry process"
+  timeout --kill-after=5 60 bash -c 'systemctl disable --now platinum-telemetry.service \
+      && rm -f /etc/systemd/system/platinum-telemetry.service /etc/platinum/telemetry.env && systemctl daemon-reload' \
+    || echo "WARNING: the telemetry process could not be removed"
+fi
 EOF
 T_SWAP=$(since "$t")
 ok "deployed $VERSION to $CP_HOST in $(since "$node_t0")s (render ${T_RENDER}s, stage ${T_STAGE}s, install ${T_INSTALL}s,${T_WAIT:+ waited for subscribers ${T_WAIT}s,} migrate ${T_MIGRATE}s, swap ${T_SWAP}s)"
@@ -758,7 +791,7 @@ if [ ! -f /opt/platinum/apps/api/scripts/prebuild-browser-templates.ts ]; then e
 timeout $((lim + 60)) systemd-run --wait --pipe --collect --quiet \
   -p EnvironmentFile=/etc/platinum.env -p EnvironmentFile=-/etc/platinum/node.env \
   -p WorkingDirectory=/opt/platinum/apps/api -p RuntimeMaxSec=$((lim + 30)) \
-  -E PT_PREBUILD_TIMEOUT_S="$lim" \
+  -E PT_PREBUILD_TIMEOUT_S="$lim" -E PT_DB_SCRIPT_POOL_MAX=4 \
   /root/.bun/bin/bun scripts/prebuild-browser-templates.ts \
   || echo "[prebuild-browser-templates] ended with $?; the keeper builds after the swap"
 exit 0

@@ -260,19 +260,20 @@ func TestVolStageFilesPartialFailure(t *testing.T) {
 // one file per call; only one that names the cap gets batches.
 func TestVolGuestStageCapsFallback(t *testing.T) {
 	for _, tc := range []struct {
-		answer               volGuestResp
-		noReplace, wantBatch bool
+		answer                         volGuestResp
+		noReplace, wantBatch, wantSwap bool
 	}{
-		{volGuestResp{OK: true, Caps: []string{"vol1", "vol1.sync", "vol1.stage"}}, false, true},
-		{volGuestResp{OK: true, Caps: []string{"vol1", "vol1.sync"}}, false, false},
-		{volGuestResp{OK: false, Error: "unknown op: agent_info"}, true, false},
+		{volGuestResp{OK: true, Caps: []string{"vol1", "vol1.sync", "vol1.stage", "vol1.swap"}}, false, true, true},
+		{volGuestResp{OK: true, Caps: []string{"vol1", "vol1.sync", "vol1.stage"}}, false, true, false},
+		{volGuestResp{OK: true, Caps: []string{"vol1", "vol1.sync"}}, false, false, false},
+		{volGuestResp{OK: false, Error: "unknown op: agent_info"}, true, false, false},
 	} {
 		fakeGuest(t, "sbx_caps", func(req map[string]json.RawMessage, c net.Conn) {
 			_ = writeJSON(c, tc.answer)
 		})
-		noRep, batch := volGuestStageCaps(context.Background(), "sbx_caps")
-		if noRep != tc.noReplace || batch != tc.wantBatch {
-			t.Errorf("caps %v: noReplace=%v batch=%v", tc.answer.Caps, noRep, batch)
+		noRep, batch, swap := volGuestStageCaps(context.Background(), "sbx_caps")
+		if noRep != tc.noReplace || batch != tc.wantBatch || swap != tc.wantSwap {
+			t.Errorf("caps %v: noReplace=%v batch=%v swap=%v", tc.answer.Caps, noRep, batch, swap)
 		}
 	}
 	items := []volStageItem{{e: &volimg.Entry{Size: 10}}, {e: &volimg.Entry{Size: volLogSmallFile + 1}}}

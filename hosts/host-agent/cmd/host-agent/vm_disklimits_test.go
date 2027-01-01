@@ -203,11 +203,12 @@ func TestEveryGuestDiskPathUsesTheSandboxsLimits(t *testing.T) {
 	}
 	h := funcBody(t, srcOf(t, "main.go"), "func handle(")
 	note := strings.Index(h, "if vmLifecycleOps[c.Op] {\n\t\tnoteSandboxDiskLimits(c.Op, sbxLabel, c.Payload)")
-	sw := strings.Index(h, "switch c.Op {")
+	sw := strings.Index(h, "switch hotDispatchOp(c.Op, hotSettleErr) {")
 	if note < 0 || sw < 0 || note > sw {
 		t.Errorf("handle() must record a lifecycle command's diskLimits before dispatching it (note=%d switch=%d)", note, sw)
 	}
-	// Only vm_disklimits.go reads the disk override; the NIC never does.
+	// Only vm_disklimits.go reads the per-sandbox override (disk numbers and NIC cap) and hands it on
+	// through vmRateLimitsFor; the host's rate and fair-share code never reads it.
 	for _, f := range []string{"vm_ratelimit.go", "vm_fairshare.go"} {
 		if strings.Contains(srcOf(t, f), "diskLimitsMem") {
 			t.Errorf("%s reads the per-sandbox disk override", f)

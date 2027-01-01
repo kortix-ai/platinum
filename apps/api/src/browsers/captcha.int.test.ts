@@ -31,14 +31,14 @@ const pg = intPg(2);
 const RUN = `${process.pid}_${Date.now().toString(36)}`;
 const CFG_KEYS = [K.BILLING_WRITE_MODE, K.BILLING_ENFORCED, K.ENFORCE_ORG_ALLOWLIST, K.ORG_OVERRIDES, K.CAPTCHA_SOLVING_ENABLED,
   K.BROWSERS_ENABLED, K.CAPTCHA_PRICES, K.CAPTCHA_MARKUP_PCT, K.CAPTCHA_ORG_MAX_SOLVES_PER_DAY, K.CAPTCHA_MAX_EXIT_MOVES_PER_BROWSER,
-  K.CAPTCHA_MAX_ATTEMPTS_PER_BROWSER, K.CAPTCHA_EXIT_MOVE] as const;
+  K.CAPTCHA_MAX_ATTEMPTS_PER_BROWSER, K.CAPTCHA_EXIT_MOVE, K.CAPTCHA_HEDGE, K.CAPTCHA_HEDGE_TASKS] as const;
 let snapshot: Array<{ key: string; value: unknown; updated_by: string; updated_at: string }> = [];
 let templateId = '';
 const orgs: string[] = [];
 const events: Array<{ orgId: string; event: CaptchaEvent; payload: Record<string, any> }> = [];
 
 // ── the mock solver: what the adapter's HTTP sees ──
-type Mock = { creates: number; results: number; createReply: () => any; resultReply: () => any; down: boolean; bodies: string[] };
+type Mock = { creates: number; results: number; createReply: () => any; resultReply: (body?: any) => any; down: boolean; bodies: string[] };
 const mock: Mock = { bodies: [], creates: 0, results: 0, createReply: () => ({ errorId: 0, taskId: 't1' }), resultReply: () => ({ errorId: 0, status: 'ready', solution: { token: 'TOKEN-1' } }), down: false };
 const reset = () => { Object.assign(mock, { bodies: [], creates: 0, results: 0, down: false,
   createReply: () => ({ errorId: 0, taskId: `t${++seqTask}` }), resultReply: () => ({ errorId: 0, status: 'ready', solution: { token: 'TOKEN-1' } }) }); };
@@ -48,7 +48,7 @@ const fakeFetch = async (url: string, init?: RequestInit): Promise<Response> => 
   if (mock.down) throw new Error('connect ECONNREFUSED');
   const j = (o: unknown) => new Response(JSON.stringify(o), { status: 200 });
   if (url.endsWith('/createTask')) { mock.creates++; return j(mock.createReply()); }
-  if (url.endsWith('/getTaskResult')) { mock.results++; return j(mock.resultReply()); }
+  if (url.endsWith('/getTaskResult')) { mock.results++; return j(mock.resultReply(JSON.parse(String(init?.body ?? '{}')))); }
   if (url.endsWith('/getBalance')) return j({ errorId: 0, balance: 12.5 });
   return new Response('{}', { status: 404 });
 };
@@ -577,6 +577,123 @@ describe('asking the solver: it holds an ask until the task is ready', () => {
       expect(Date.now() - t).toBeLessThan(3000);
     });
   }, 15_000);
+});
+
+describe('a hedged solve (browsers.captcha_hedge): several tasks, the first answer taken, one solve billed', () => {
+  const RECAPTCHA = { type: 'recaptcha_v2', url: 'https://shop.example.com/login', sitekey: 'test-sitekey-recaptcha-v2' };
+  /** Hedging on for one org (its captchaHedge override), reCAPTCHA v2 at `n` tasks. */
+  const hedged = async (fx: Fx, n = 2, on: boolean | null = true) => {
+    await setConfig(K.CAPTCHA_HEDGE_TASKS, { recaptcha_v2: n }, ACTOR);
+    await grant(fx.orgId, on === null ? {} : { captchaHedge: on });
+  };
+  /** The solver: task ids h1, h2, ... in order; each task answers what `answer(n)` says for it (n = its number). */
+  const tasks = (answer: (n: number) => any) => {
+    let made = 0;
+    mock.createReply = () => ({ errorId: 0, taskId: `hedge-${RUN}-${++made}` });
+    mock.resultReply = (body) => answer(Number(String(body?.taskId ?? '').split('-').pop()));
+  };
+  const processing = { errorId: 0, status: 'processing' };
+  const ready = (token: string) => ({ errorId: 0, status: 'ready', solution: { gRecaptchaResponse: token } });
+
+  dbTest('two tasks for one reCAPTCHA: the second, ready first, is the answer; one row, one event, one debit at one solve\'s price', async () => {
+    const fx = await fixture();
+    await hedged(fx, 2);
+    // The first task never finishes within the hold; the second is ready at its first ask.
+    tasks((n) => (n === 2 ? ready('TOKEN-SECOND') : processing));
+    const before = await balanceOf(fx.orgId);
+    const body = await (await api(fx)('POST', '/solves', { challenge: RECAPTCHA })).json() as any;
+    expect(body).toMatchObject({ status: 'solved', type: 'recaptcha_v2', solution: { token: 'TOKEN-SECOND' }, price_usd: 0.0008 });
+    expect(mock.creates).toBe(2);
+    const [r, ...more] = await rows(fx.browserId);
+    expect(more).toHaveLength(0);
+    expect(r.task_id.split(',')).toHaveLength(2);
+    expect(Number(r.price_micros)).toBe(800);
+    // The provider may charge each task it solves: the row records the most, two solves.
+    expect(Number(r.provider_micros)).toBe(1600);
+    expect(await billed(fx.sandboxId)).toHaveLength(1);
+    expect(before - await balanceOf(fx.orgId)).toBe(800);
+  });
+
+  dbTest('three tasks: one the solver failed drops out, the one still working is followed to its answer', async () => {
+    const fx = await fixture();
+    await hedged(fx, 3);
+    let asks3 = 0;
+    tasks((n) => (n === 1 ? { errorId: 1, errorCode: 'ERROR_CAPTCHA_UNSOLVABLE' } : n === 3 && ++asks3 >= 3 ? ready('TOKEN-THIRD') : processing));
+    __setCaptchaHoldForTests(2_000);
+    try {
+      const body = await (await api(fx)('POST', '/solves', { challenge: RECAPTCHA })).json() as any;
+      expect(body).toMatchObject({ status: 'solved', solution: { token: 'TOKEN-THIRD' } });
+      expect(mock.creates).toBe(3);
+      expect((await rows(fx.browserId))[0].status).toBe('solved');
+    } finally { __setCaptchaHoldForTests(150); }
+  });
+
+  dbTest('every task failed: the solve failed (free), with the solver\'s code', async () => {
+    const fx = await fixture();
+    await hedged(fx, 2);
+    tasks(() => ({ errorId: 1, errorCode: 'ERROR_CAPTCHA_UNSOLVABLE' }));
+    const body = await (await api(fx)('POST', '/solves', { challenge: RECAPTCHA })).json() as any;
+    expect(body).toMatchObject({ status: 'failed', code: 'captcha_unsolvable' });
+    expect(mock.creates).toBe(2);
+    const asked = new Set(mock.bodies.filter((b) => b.includes('"taskId"')).map((b) => JSON.parse(b).taskId));
+    expect(asked.size).toBe(2);
+    expect(await billed(fx.sandboxId)).toHaveLength(0);
+  });
+
+  dbTest('the solver took only one of the tasks: the solve goes on with that one', async () => {
+    const fx = await fixture();
+    await hedged(fx, 2);
+    let made = 0;
+    mock.createReply = () => (++made === 1 ? { errorId: 1, errorCode: 'ERROR_SERVICE_UNAVAILABLE' } : { errorId: 0, taskId: `hedge-${RUN}-only` });
+    mock.resultReply = () => ready('TOKEN-ONLY');
+    const body = await (await api(fx)('POST', '/solves', { challenge: RECAPTCHA })).json() as any;
+    expect(body).toMatchObject({ status: 'solved', solution: { token: 'TOKEN-ONLY' } });
+    const [only] = await rows(fx.browserId);
+    expect(only.task_id).toBe(`hedge-${RUN}-only`);
+    // The solver took one task: the most it can charge is one solve.
+    expect(Number(only.provider_micros)).toBe(800);
+  });
+
+  dbTest('a pending hedged solve the agent left: the sweep settles it from whichever task is ready, once', async () => {
+    const fx = await fixture();
+    await hedged(fx, 2);
+    tasks(() => processing);
+    const body = await (await api(fx)('POST', '/solves', { challenge: RECAPTCHA })).json() as any;
+    expect(body.status).toBe('pending');
+    tasks((n) => (n === 2 ? ready('TOKEN-SWEPT') : processing));
+    await pg`UPDATE browser_captcha_solves SET updated_at = now() - interval '1 minute' WHERE id = ${body.id}`;
+    const out = await sweepCaptchaSolves();
+    expect(out.settled).toBeGreaterThanOrEqual(1);
+    expect((await rows(fx.browserId))[0].status).toBe('solved');
+    expect(await billed(fx.sandboxId)).toHaveLength(1);
+  });
+
+  dbTest('one task failed and one still working: the agent\'s call and the sweep keep the solve pending (never failed while a task can answer)', async () => {
+    const fx = await fixture();
+    await hedged(fx, 2);
+    tasks((n) => (n === 1 ? { errorId: 1, errorCode: 'ERROR_CAPTCHA_UNSOLVABLE' } : processing));
+    const body = await (await api(fx)('POST', '/solves', { challenge: RECAPTCHA })).json() as any;
+    expect(body.status).toBe('pending');
+    await pg`UPDATE browser_captcha_solves SET updated_at = now() - interval '1 minute' WHERE id = ${body.id}`;
+    await sweepCaptchaSolves();
+    expect((await rows(fx.browserId))[0].status).toBe('pending');
+    expect(await billed(fx.sandboxId)).toHaveLength(0);
+  });
+
+  dbTest('off (no override, browsers.captcha_hedge off), or a type it does not name: one task, as before', async () => {
+    await setConfig(K.CAPTCHA_HEDGE, false, ACTOR);
+    const fx = await fixture();
+    await hedged(fx, 2, null);
+    tasks(() => ready('TOKEN-ONE'));
+    expect((await (await api(fx)('POST', '/solves', { challenge: RECAPTCHA })).json() as any).status).toBe('solved');
+    expect(mock.creates).toBe(1);
+    const fy = await fixture();
+    await hedged(fy, 2);
+    reset();
+    expect((await (await api(fy)('POST', '/solves', { challenge: TURNSTILE })).json() as any).status).toBe('solved');
+    expect(mock.creates).toBe(1);
+    expect(Number((await rows(fy.browserId))[0].provider_micros)).toBe(1200);
+  });
 });
 
 describe('the solver balance', () => {

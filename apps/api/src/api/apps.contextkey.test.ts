@@ -15,7 +15,7 @@ const inserted: any[] = [];
 const updated: any[] = [];
 const appRow = { id: 'app_test', orgId: 'org_a', slug: 'ctx-app', source: { kind: 'image', image: 'x:1.0.0' }, port: 8080, deletedAt: null };
 mock.module('../db/client', () => {
-  const chain: any = { from() { return this; }, where() { return this; }, orderBy() { return this; }, limit: async () => [appRow] };
+  const chain: any = { from() { return this; }, innerJoin() { return this; }, leftJoin() { return this; }, where() { return this; }, orderBy() { return this; }, limit: async () => [appRow] };
   return {
     db: {
       execute: async (q: any) => (/count\(\*\)/.test(dialect.sqlToQuery(q).sql) ? [{ count: 0 }] : []),

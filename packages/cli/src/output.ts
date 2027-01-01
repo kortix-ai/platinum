@@ -31,13 +31,25 @@ export function render(data: unknown, format: string, columns?: Column[]): void 
 
 /**
  * Server text made safe for a terminal: control and format characters (ESC,
- * newlines, bidi overrides) become '?'. An org name, an app or browser name is
+ * newlines, line separators, bidi overrides) become '?'. The few that real text needs stay:
+ * the joiners (Persian spelling, emoji of several parts) and the tags of flag emoji. Variation
+ * selectors are not format characters, so they stay too. An org name, an app or browser name is
  * text another member chose, and printed raw an ANSI/OSC sequence in it acts
  * in this user's terminal: fake links, the window title, the clipboard on
  * some terminals (review 2026-11-16).
  */
 export function termSafe(v: unknown): string {
-  return String(v).replace(/[\p{Cc}\p{Cf}]/gu, '?');
+  return String(v).replace(/(?![\u200c\u200d\u{e0020}-\u{e007f}])[\p{Cc}\p{Cf}\u2028\u2029]/gu, '?');
+}
+
+/**
+ * The same for text that may honestly have several lines: an error message, a build log in one. Tabs stay, and every
+ * line after the first starts with `  | `, which no line of the CLI's own does. So a message that contains
+ * "\n✓ deleted" or a question cannot pass for a line that the CLI wrote.
+ */
+export function termLines(v: unknown): string {
+  const lines = String(v).replace(/\r\n|[\u2028\u2029]/g, '\n').trimEnd().split('\n');
+  return lines.map((l) => l.split('\t').map(termSafe).join('\t')).join('\n  | ');
 }
 
 function cell(v: unknown): string {
@@ -87,14 +99,29 @@ function toYaml(data: unknown, indent = 0): string {
     const entries = Object.entries(data as object);
     if (!entries.length) return pre + '{}';
     return entries.map(([k, v]) => {
-      if (v && typeof v === 'object') return `${pre}${k}:\n${toYaml(v, indent + 1)}`;
-      return `${pre}${k}: ${scalar(v)}`;
+      if (v && typeof v === 'object') return `${pre}${scalar(k)}:\n${toYaml(v, indent + 1)}`;
+      return `${pre}${scalar(k)}: ${scalar(v)}`;
     }).join('\n');
   }
   return pre + scalar(data);
 }
 function scalar(v: unknown): string {
   if (v === null || v === undefined) return 'null';
-  if (typeof v === 'string') return /[:#\n]|^\s|\s$/.test(v) ? JSON.stringify(v) : v;
+  if (typeof v === 'string') return plain(v) ? v : JSON.stringify(v).replace(UNSAFE, yamlEscape);
   return String(v);
+}
+// Not written as they are: control and format characters act in the terminal (termSafe), and to YAML the others end a
+// line or are not text. JSON.stringify leaves all but C0 as they are.
+const UNSAFE = /[\p{Cc}\p{Cf}\p{Zl}\p{Zp}\uFFFE\uFFFF]/gu;
+const YAML_WORD = /^(null|true|false|yes|no|on|off|y|n)$/i;
+// Every number and date of YAML 1.1 and 1.2 is made of these: 001, 1_000, 1.5e3, 0x1f, 0o17, 2026-01-02.
+const YAML_NUMBER = /^\.?\d[\d_.,a-foxz+-]*$/i;
+/** Whether a string reads back as itself without quotes, in YAML 1.1 too. In doubt it is quoted. */
+function plain(s: string): boolean {
+  return /^(\.?[\p{L}_]|[\p{N}/])/u.test(s) && !/[:#]|\s$/.test(s) && s.search(UNSAFE) < 0
+    && !YAML_WORD.test(s) && !YAML_NUMBER.test(s) && !/^\.(inf|nan)$/i.test(s);
+}
+function yamlEscape(ch: string): string {
+  const hex = ch.codePointAt(0)!.toString(16);
+  return hex.length > 4 ? `\\U${hex.padStart(8, '0')}` : `\\u${hex.padStart(4, '0')}`;
 }

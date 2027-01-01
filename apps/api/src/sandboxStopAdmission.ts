@@ -40,11 +40,16 @@ export async function claimAndEnqueueSandboxStop(
      *  the setting is the opt-in to the cost, since a Kortix pool fork of up
      *  to 8 GiB then waits out its prefault gate and writes and uploads its
      *  whole memory image on every stop, as any sandbox's stop does. The host
-     *  ignores the hint for a sandbox that is not a warm fork. */
-    hints?: { guestHung?: boolean; discardMemory?: boolean; keepForkMemory?: boolean };
+     *  ignores the hint for a sandbox that is not a warm fork.
+     *  `hotPauseS`: a granted org's /pause (hotPause.ts): the host may pause the
+     *  VM in place for this many seconds and stop it when they end. Sent only
+     *  with a stop that keeps memory, never for a sandbox with GPUs; an older
+     *  host ignores it and stops as before. */
+    hints?: { guestHung?: boolean; discardMemory?: boolean; keepForkMemory?: boolean; hotPauseS?: number };
   },
 ): Promise<string | null> {
   const mayKeep = !args.hints?.discardMemory && !args.hints?.guestHung;
+  const hotS = mayKeep && Number.isSafeInteger(args.hints?.hotPauseS) && args.hints!.hotPauseS! > 0 ? args.hints!.hotPauseS! : 0;
   // A browser: as before, the caller's word, else flags.fork_stop_keeps_memory.
   const browserKeeps = mayKeep && (args.hints?.keepForkMemory ?? forkStopKeepsMemory());
   // Any other sandbox: its org's setting, on the claimed row's org_id.
@@ -89,7 +94,7 @@ export async function claimAndEnqueueSandboxStop(
                || ${args.hints?.guestHung ? sql`jsonb_build_object('guestHung', true)` : sql`'{}'::jsonb`}
                -- A GPU's state cannot be saved: whoever stops such a sandbox, it stops without memory (gpu.ts).
                || ${args.hints?.discardMemory ? sql`jsonb_build_object('discardMemory', true)` : sql`CASE WHEN c.gpus > 0 THEN jsonb_build_object('discardMemory', true) ELSE '{}'::jsonb END`}
-               || ${keepForkMemory},
+               || ${keepForkMemory}${hotS ? sql` || CASE WHEN c.gpus > 0 THEN '{}'::jsonb ELSE jsonb_build_object('hotPauseSec', ${hotS}::int) END` : sql``},
              'pending',
              ${stopVisibilityTimeoutSql(sql`c.ram_mb`)},
              ${policy.maxAttempts}

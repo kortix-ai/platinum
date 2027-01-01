@@ -9,6 +9,7 @@
 // Bun's WebSocket client: that client inflated and assembled whatever the guest
 // sent before the edge could look at it. guestWebSocket.ts says what it cost.
 import { prepareGuestWebSocket, PREVIEW_WS_GUEST_TO_CLIENT_MAX_BYTES, type PreparedGuestWebSocket } from './guestWebSocket';
+import { EDGE_RESPONSE_HEAD_TIMEOUT_MS } from './rawHttpForward';
 import { edgeWsBudget, type WsBudget } from './wsBudget';
 
 export type WsProxyData = {
@@ -53,7 +54,6 @@ export type PreparedWsProxy = {
 };
 
 export type PrepareWsOptions = {
-  pendingBufferBytes: number;
   log?: (line: string) => void;
   /** Whose budget the connection's held bytes are charged to (the sandbox short id). */
   sandboxKey?: string;
@@ -64,8 +64,8 @@ export type PrepareWsOptions = {
 /**
  * Establish the guest leg before the edge sends HTTP 101 to its client.
  * A refused/failed guest handshake is therefore an ordinary edge 502 rather
- * than a misleading successful upgrade followed by 1011. Guest frames that
- * arrive in the tiny open→upgrade window are bounded and flushed on attach.
+ * than a misleading successful upgrade followed by 1011. The guest is read
+ * only once the client is attached: what it says before that waits.
  * `protocol` is the subprotocol the guest selected, for the client's 101.
  */
 export function prepareWsProxy(data: WsProxyData, opts: PrepareWsOptions, signal?: AbortSignal): Promise<PreparedGuestWebSocket> {
@@ -78,7 +78,7 @@ export function prepareWsProxy(data: WsProxyData, opts: PrepareWsOptions, signal
   }
   return prepareGuestWebSocket(
     target,
-    { maxMessageBytes: WS_GUEST_MAX_MESSAGE_BYTES, pendingBufferBytes: opts.pendingBufferBytes },
+    { maxMessageBytes: WS_GUEST_MAX_MESSAGE_BYTES, answerMs: EDGE_RESPONSE_HEAD_TIMEOUT_MS },
     {
       log: opts.log,
       sandboxKey: opts.sandboxKey,
@@ -187,7 +187,7 @@ export function makeWsProxyHandlers(opts: { pendingBufferBytes: number; log?: (l
       // a client already open whose guest leg is dialled now. Frames it sends
       // meanwhile wait in pendingFromClient, capped.
       log(`[edge-ws] open → ${data.upstreamUrl}`);
-      prepareWsProxy(data, { pendingBufferBytes: opts.pendingBufferBytes, log }).then((prepared) => {
+      prepareWsProxy(data, { log }).then((prepared) => {
         if (data.clientClosed) { prepared.close(data.clientClosed.code, data.clientClosed.reason); return; }
         data.prepared = prepared;
         prepared.attach(ws);
@@ -213,7 +213,7 @@ export function makeWsProxyHandlers(opts: { pendingBufferBytes: number; log?: (l
         if (u.bufferedAmount > WS_UPSTREAM_MAX_BUFFERED_BYTES) {
           log(`[edge-ws] guest is ${u.bufferedAmount} B behind (> ${WS_UPSTREAM_MAX_BUFFERED_BYTES}) — closing`);
           try { ws.close(1009, 'guest not reading'); } catch {}
-          try { u.close(1001, 'client backlog'); } catch {}
+          try { u.close(1009, 'guest not reading'); } catch {}   // a fault here too: it does not get the time of a client that just goes
           return;
         }
         try { u.send(message as any); }

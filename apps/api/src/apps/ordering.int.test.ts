@@ -240,6 +240,42 @@ describe('what follows an answer looks again before it acts', () => {
     await remove(a.id);
   });
 
+  dbTest('a worker works on a release as it claimed it, not as another that took it from it left it', async () => {
+    const { __setAppsPauseForTests, kickApps } = await import('./worker');
+    const a = await live();
+    const owners: (string | null)[] = [];
+    // The first try is cut off at the switch, so that the release is claimed again there.
+    __setAppsPauseForTests(async (point, d) => {
+      if (point !== 'switch:begun') return;
+      owners.push(d.leaseOwner);
+      if (owners.length === 1) throw new Error('cut off');
+    });
+    try {
+      const d = (await rig.call('POST', `/${a.id}/deploy`)).body.deployment.id;
+      await rig.until('the first try to be cut off', async () => owners.length === 1);
+      // From here every claim of it is overtaken at once: its lease is another worker's by the time it is written.
+      await pg.unsafe(`CREATE FUNCTION overtake() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+          UPDATE app_deployments SET lease_owner = 'another', lease_expires_at = now() + interval '1 minute' WHERE id = NEW.id; RETURN NULL; END $$;
+        CREATE TRIGGER overtake AFTER UPDATE ON app_deployments FOR EACH ROW
+          WHEN (NEW.id = '${d}' AND NEW.lease_owner IS NOT NULL AND NEW.lease_owner <> 'another' AND NEW.lease_owner IS DISTINCT FROM OLD.lease_owner) EXECUTE FUNCTION overtake()`);
+      try {
+        await rig.until('the release to be claimed again', async () => {
+          await pg`UPDATE app_deployments SET run_at = now() WHERE id = ${d} AND lease_owner IS NULL`;
+          kickApps();
+          return owners.length === 2;
+        });
+      } finally { await pg.unsafe('DROP TRIGGER overtake ON app_deployments; DROP FUNCTION overtake()'); }
+      expect(owners[1]).toStartWith(`${process.pid}-`);
+      // It knew that the release was no longer its own, and the app is where it was.
+      expect(await rig.app(a.id)).toMatchObject({ current_deployment_id: a.d, current_sandbox_id: a.vm });
+      expect((await rig.release(d)).lease_owner).toBe('another');
+      await pg`UPDATE app_deployments SET lease_owner = NULL, lease_expires_at = NULL, run_at = now() WHERE id = ${d}`;
+      kickApps();
+      expect((await rig.ended(d)).status).toBe('live');
+    } finally { __setAppsPauseForTests(null); }
+    await remove(a.id);
+  });
+
   const look = async (id: string) => {
     const [{ db }, { apps }, { eq }] = await Promise.all([import('../db/client'), import('./schema'), import('drizzle-orm')]);
     return (await db.select().from(apps).where(eq(apps.id, id)))[0]!;

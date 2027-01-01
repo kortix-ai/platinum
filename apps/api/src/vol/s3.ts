@@ -146,7 +146,8 @@ export function isTransientS3Error(e: any): boolean {
   return !isNotFound(e) && /ServiceUnavailable|InternalError|RequestTimeout|UnknownError|unexpected error|ECONNRESET|ECONNREFUSED|socket|timed? ?out|fetch failed|\b50[0234]\b/i.test(`${e?.code ?? ''} ${e?.message ?? ''}`);
 }
 
-export async function withS3Retry<T>(fn: () => Promise<T>, o: { attempts?: number; baseMs?: number } = {}): Promise<T> {
+/** `attempts` in all; more, or `throttled`, when the provider asks for a back-off. */
+export async function withS3Retry<T>(fn: () => Promise<T>, o: { attempts?: number; baseMs?: number; throttled?: number } = {}): Promise<T> {
   const attempts = o.attempts ?? 4;
   for (let i = 1; ; i++) {
     try {
@@ -155,7 +156,7 @@ export async function withS3Retry<T>(fn: () => Promise<T>, o: { attempts?: numbe
       // Throttling gets more patience than a blip: the provider asks for it
       // back off, and a sweep that gives up aborts the whole org's pass.
       const throttled = isS3Throttle(e);
-      if (!isTransientS3Error(e) || i >= (throttled ? Math.max(attempts, 8) : attempts)) throw e;
+      if (!isTransientS3Error(e) || i >= (throttled ? o.throttled ?? Math.max(attempts, 8) : attempts)) throw e;
       await Bun.sleep(Math.min((o.baseMs ?? 250) * 2 ** (i - 1), 8_000));
     }
   }

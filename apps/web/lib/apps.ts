@@ -8,15 +8,20 @@
 /* ── types ────────────────────────────────────────────────────────────────── */
 
 export type AppSource =
-  | { kind: 'image'; image: string }
+  | { kind: 'image'; image: string; username?: string; has_token?: boolean }
   | { kind: 'git'; repo: string; ref?: string; subdir?: string; dockerfile?: string; connection_id?: string; has_token?: boolean }
-  | { kind: 'source'; context_s3_key: string; dockerfile?: string };
+  | { kind: 'source'; context_s3_key: string; dockerfile?: string }
+  /** An uploaded folder served as it is, with no VM: there is nowhere to run a release command. */
+  | { kind: 'static'; bundle_s3_key: string; spa?: boolean };
 
-export type StepName = 'build' | 'boot' | 'health' | 'switch';
+export type StepName = 'build' | 'release' | 'boot' | 'health' | 'switch';
 export type StepStatus = 'pending' | 'running' | 'done' | 'failed' | 'skipped';
 export type Step = { name: StepName; status: StepStatus; started_at?: string | null; finished_at?: string | null };
 export type Commit = { sha: string; branch?: string | null; message?: string | null; author?: string | null };
-export type DeployError = { code?: string | null; step?: string | null; message: string; hint?: string | null };
+export type SkippedPush = { sha: string; message?: string | null; author?: string | null; files: number; at: string };
+export type DeployError = { code?: string | null; step?: string | null; message: string; hint?: string | null;
+  /** The port the app listens on in place of its own, when that failed the health check. */
+  listens_on?: number };
 
 export type Deployment = {
   id: string; seq: number; status: string; source?: AppSource | null;
@@ -31,28 +36,62 @@ export type AppVolumeMount = { volume: string; read_only?: boolean; subdir?: str
 
 export type App = {
   id: string; slug: string; name?: string | null; state: string; source?: AppSource | null; url?: string;
-  port: number; healthPath?: string; cpu?: number | null; ramMb?: number | null; diskGb?: number | null; region?: string | null;
+  port: number; healthPath?: string | null; cpu?: number | null; ramMb?: number | null; diskGb?: number | null; region?: string | null;
+  /** How many VMs it is to run on, each of that size. */
+  replicas?: number;
+  /** What each of its VMs gets, also where no size was set. Absent: an API that does not say. */
+  size?: { cpu: number; ram_mb: number; disk_gb: number } | null;
   buildEnv?: Record<string, string | { value?: string }>; build_env?: EnvMask; runtime_env?: EnvMask;
   currentDeploymentId?: string | null; currentSandboxId?: string | null; createdAt?: string; updatedAt?: string;
   auto_deploy?: boolean; auto_deploy_paused_by?: string | null; health?: string; health_allow_auth?: boolean; deployments?: Deployment[];
-  git_webhook?: { path: string; secret: string | null } | null;
+  /** The folders and files a push has to touch to be deployed; none: every push is. An older API leaves it out. */
+  watch_paths?: string[];
+  /** The last push since the newest release that touched none of them. */
+  skipped_push?: SkippedPush | null;
+  /** via_github_app: the GitHub App is set up to send the pushes; whether they arrive is not known. An older API leaves it out. */
+  git_webhook?: { path: string; secret: string | null; via_github_app?: boolean } | null;
+  /** Whether it has a secret address that deploys it; the address is only in the answer to making it. An API without them leaves it out. */
+  deploy_hook?: { created_at: string } | null;
   /** Minutes with no requests before the app sleeps; null: always on. An older API leaves it out. */
   sleep_after_minutes?: number | null;
   volumes?: Record<string, AppVolumeMount> | null;
   /** Who can open its URL. The secret itself is never sent back, only whether there is one. */
   access_mode?: AccessMode; has_access_secret?: boolean;
+  /** Run once per deploy in the new image, before it goes live. The words as they are run: no shell unless they name one. */
+  release_cmd?: string[] | null;
+  /** What the app starts with in place of its image's command, its words as they are run. null: the image's own. An API that cannot set it leaves it out. */
+  start_cmd?: string[] | null;
+  /** Run in the app to see whether it is well, in place of `healthPath`. null: none. With neither it is well while its program runs. An API that cannot set it leaves it out. */
+  health_cmd?: string[] | null;
+  /** Its ports beside `port`, by name, at most one, and the address of each. An API that cannot set one leaves them out. */
+  ports?: Record<string, number>; port_urls?: Record<string, string>;
+  /** The VMs that serve it now. `detail`: why one is unhealthy, which can be what the app printed. An older API leaves either out. */
+  vms?: Array<{ id: string; state: string; health?: string; detail?: string | null }>;
+  /** What the GitHub App is set up to do for its repository; absent when that is not on GitHub. `approve_url`: where the owner accepts a permission it lacks. */
+  github_access?: { pull_requests: 'yes' | 'no' | 'unknown'; approve_url: string | null };
+  /** The app and the pull request that it is a preview of; absent when it is none. It follows both, and takes no change by itself. */
+  preview_of?: { app_id: string; app_slug: string | null; pull_request: number };
 };
 
 /** A release in the list of every app's: the API says which app it is of. */
 export type AppDeployment = Deployment & { app: Pick<App, 'id' | 'slug' | 'name' | 'state'> };
 
-/* ── URLs: #apps, #apps/new, #apps/deployments, #apps/github, #apps/<id>/<tab>, #apps/<id>/deployments/<deployment> ───────────────────────────── */
+/* ── URLs: #apps, #apps/new, #apps/deployments, #apps/github, #apps/<id>/<tab>, #apps/<id>/previews/setup, #apps/<id>/deployments/<deployment> ───────────────────────────── */
 
-export const APP_TABS = ['overview', 'deployments', 'logs', 'variables', 'settings'] as const;
+export const APP_TABS = ['overview', 'observability', 'deployments', 'previews', 'logs', 'alerts', 'variables', 'settings'] as const;
 export type AppTab = (typeof APP_TABS)[number];
+/** The tabs an app has. `telemetry`: its output is saved, and Observability shows it in place of Logs. `previews`: pull
+ *  requests can have one here. Files served as they are write no log and read no variables. */
+export const appTabs = (a: App, telemetry: boolean, previews = false): AppTab[] => APP_TABS.filter((t) => {
+  if (t === 'observability') return telemetry;
+  if (t === 'logs') return !telemetry && runsInVm(a);
+  if (a.preview_of) return t === 'overview' || t === 'deployments';   // it has no settings of its own
+  return t === 'previews' ? previews && !!a.github_access : t !== 'variables' || runsInVm(a);
+});
 export type AppsRoute =
   | { page: 'list' } | { page: 'new' } | { page: 'deployments' } | { page: 'github' }
-  | { page: 'app'; id: string; tab: AppTab }
+  /** `setup`: what previews are given and cost, on the Previews tab. */
+  | { page: 'app'; id: string; tab: AppTab; setup?: boolean }
   | { page: 'deployment'; id: string; deployment: string };
 
 /** The dashboard tab a hash belongs to: `#apps/app_1/logs` is the Apps tab. */
@@ -63,7 +102,7 @@ export function parseAppsHash(hash: string): AppsRoute {
   if (!id) return { page: 'list' };
   if (id === 'new' || id === 'deployments' || id === 'github') return { page: id };
   if (tab === 'deployments' && sub) return { page: 'deployment', id, deployment: sub };
-  return { page: 'app', id, tab: (APP_TABS as readonly string[]).includes(tab) ? (tab as AppTab) : 'overview' };
+  return { page: 'app', id, tab: (APP_TABS as readonly string[]).includes(tab) ? (tab as AppTab) : 'overview', ...(tab === 'previews' && sub === 'setup' ? { setup: true } : {}) };
 }
 
 export function appsHref(r: AppsRoute): string {
@@ -71,7 +110,7 @@ export function appsHref(r: AppsRoute): string {
   if (r.page === 'new' || r.page === 'deployments' || r.page === 'github') return `#apps/${r.page}`;
   const base = `#apps/${encodeURIComponent(r.id)}`;
   if (r.page === 'deployment') return `${base}/deployments/${encodeURIComponent(r.deployment)}`;
-  return r.tab === 'overview' ? base : `${base}/${r.tab}`;
+  return r.tab === 'overview' ? base : `${base}/${r.tab}${r.setup ? '/setup' : ''}`;
 }
 
 /** Where a deploy, rollback or save goes: the deployment it answered with. An older API only says "queued", so the
@@ -113,13 +152,24 @@ export const isAsleep = (a: Pick<App, 'state' | 'health'>) => a.state === 'sleep
  *  the answer says of the request itself is not part of the app. An answer that is not about the app changes nothing. */
 export function withAnswer(app: App | undefined, answer: any): App | undefined {
   if (!app || answer?.id !== app.id) return app;
-  const { op: _op, sandbox: _sandbox, deployment: _deployment, redeploy_queued: _queued, redeployed: _redeployed, ...now } = answer;
+  const { op: _op, sandbox: _sandbox, deployment: _deployment, redeploy_queued: _queued, redeployed: _redeployed, release_cmd_may_have_run: _ran, ...now } = answer;
   return { ...app, ...now };
 }
+
+/** On how many VMs an app runs, for one that is to run on several, and how many of them are well when not all are. While
+ *  nothing is known of any, as when it is asleep, the number alone. */
+export function vmsText(a: Pick<App, 'replicas' | 'vms'>): string | null {
+  const n = a.replicas ?? 1, vms = a.vms ?? [], well = vms.filter((v) => v.state === 'running' && v.health === 'healthy').length;
+  return n < 2 ? null : well < n && vms.some((v) => v.health === 'healthy' || v.health === 'unhealthy') ? `${well} of ${n} healthy` : String(n);
+}
+
+/** Its VM is on its way up, and has not been asked for its health yet: just started, woken, or replaced. */
+export const isStarting = (a: Pick<App, 'state' | 'health'>) => a.state === 'degraded' && a.health === 'unknown';
 
 /** An app's one state word. Unhealthy wins over running: the API may report either first. */
 export function appState(a: Pick<App, 'state' | 'health'>): { label: string; tone: Tone } {
   if (isAsleep(a)) return { label: 'Sleeping', tone: 'neutral' };
+  if (isStarting(a)) return { label: 'Starting', tone: 'info' };
   if (a.state === 'degraded' || (a.state === 'running' && a.health === 'unhealthy')) return { label: 'Unhealthy', tone: 'warn' };
   const known: Record<string, { label: string; tone: Tone }> = {
     running: { label: 'Running', tone: 'ok' }, deploying: { label: 'Deploying', tone: 'info' },
@@ -141,7 +191,8 @@ export function deploymentState(d: Deployment, serving = true): { label: string;
   switch (d.status) {
     case 'queued': return { label: 'Queued', tone: 'neutral' };
     case 'building': return { label: 'Building', tone: 'info' };
-    case 'booting': return { label: 'Starting', tone: 'info' };
+    // The release command runs while a deploy is booting; its step says so.
+    case 'booting': return { label: d.steps?.some((s) => s.name === 'release' && s.status === 'running') ? 'Releasing' : 'Starting', tone: 'info' };
     case 'checking': return { label: 'Checking', tone: 'info' };
     case 'live': case 'healthy': return serving ? { label: 'Live', tone: 'ok' } : { label: 'Stopped', tone: 'neutral' };
     // Superseded covers two different stories: it served and was replaced, or a newer deploy overtook it in the queue.
@@ -153,7 +204,7 @@ export function deploymentState(d: Deployment, serving = true): { label: string;
 }
 
 /** Rolling back needs a release that was live and whose build is still kept (the API says so when it knows). */
-export const canRollBack = (d: Deployment) => d.status === 'superseded' && !!d.templateId && d.can_rollback !== false && wasLive(d);
+export const canRollBack = (d: Deployment) => d.status === 'superseded' && (d.can_rollback ?? !!d.templateId) && wasLive(d);
 
 /** A deploy can be cancelled until it starts switching traffic. */
 export function canCancel(d: Deployment): boolean {
@@ -163,13 +214,13 @@ export function canCancel(d: Deployment): boolean {
 }
 
 export const TRIGGER_LABEL: Record<string, string> = {
-  create: 'First deploy', manual: 'Manual', push: 'Git push', env: 'Settings', rollback: 'Rollback',
+  create: 'First deploy', manual: 'Manual', push: 'Git push', env: 'Settings', rollback: 'Rollback', hook: 'Deploy hook',
 };
 
 /* ── steps ────────────────────────────────────────────────────────────────── */
 
-const ORDER: StepName[] = ['build', 'boot', 'health', 'switch'];
-export const STEP_LABEL: Record<StepName, string> = { build: 'Build', boot: 'Start', health: 'Health check', switch: 'Go live' };
+const ORDER: StepName[] = ['build', 'boot', 'health', 'switch'], WITH_RELEASE: StepName[] = ['build', 'release', 'boot', 'health', 'switch'];
+export const STEP_LABEL: Record<StepName, string> = { build: 'Build', release: 'Release', boot: 'Start', health: 'Health check', switch: 'Go live' };
 
 /** Which step an older API's failure belongs to, from its message, else from how far the release got. */
 function failedStep(d: Deployment): StepName {
@@ -182,9 +233,12 @@ function failedStep(d: Deployment): StepName {
   return !d.templateId ? 'build' : !d.sandboxId ? 'boot' : 'health';
 }
 
-/** The four steps in order, always all four. Without `steps` they are read off the status, with no timings. */
-export function stepsOf(d: Deployment): Step[] {
-  if (d.steps?.length) return ORDER.map((name) => d.steps!.find((s) => s.name === name) ?? { name, status: 'pending' as const });
+/** The steps in order, always all of them. Without `steps` they are read off the status, with no timings. The release
+ *  command's is there when it ran, and when the app has one (`releases`). */
+export function stepsOf(d: Deployment, releases = false): Step[] {
+  const ran = d.steps?.find((s) => s.name === 'release')?.status;
+  const order = ran && ((releases && d.source?.kind !== 'static') || (ran !== 'pending' && ran !== 'skipped')) ? WITH_RELEASE : ORDER;
+  if (d.steps?.length) return order.map((name) => d.steps!.find((s) => s.name === name) ?? { name, status: 'pending' as const });
   const upTo = (at: number, here: StepStatus, after: StepStatus): Step[] =>
     ORDER.map((name, i) => ({ name, status: i < at ? 'done' : i === at ? here : after }));
   switch (d.status) {
@@ -204,7 +258,7 @@ export function errorOf(d: Deployment): DeployError | null {
   return d.errorMessage ? { message: d.errorMessage } : null;
 }
 export const ERROR_TITLE: Record<string, string> = {
-  build_failed: 'The build failed', boot_failed: 'The app did not start', health_failed: 'The health check failed',
+  build_failed: 'The build failed', boot_failed: 'The app did not start', health_failed: 'The health check failed', release_failed: 'The release command failed',
   quota: 'A limit was reached', cancelled: 'Cancelled', internal: 'Something went wrong on our side',
 };
 
@@ -250,20 +304,22 @@ export const fmtSleep = (min?: number | null): string => (!min ? 'Always on' : m
 
 /* ── who can open it ───────────────────────────────────────────────────────── */
 
-export type AccessMode = 'public' | 'password' | 'token';
+/** `none`: the app has no address. */
+export type AccessMode = 'public' | 'password' | 'token' | 'none';
+export const hasSecret = (mode: AccessMode) => mode === 'password' || mode === 'token';
 /** The form. `secret` is the new one as typed, or null while the stored one is kept. */
 export type AccessForm = { mode: AccessMode; secret: string | null };
 export const accessForm = (a: Pick<App, 'access_mode' | 'has_access_secret'>): AccessForm => ({ mode: a.access_mode ?? 'public', secret: a.has_access_secret ? null : '' });
 /** `stored`: the app has a secret, so a blank one keeps it. */
 export function accessProblem({ mode, secret }: AccessForm, stored: boolean): string | null {
-  if (mode === 'public') return null;
+  if (!hasSecret(mode)) return null;
   if (!secret) return stored ? null : `Enter a ${mode}.`;
   if (secret.length < 8 || secret.length > 512) return `Use 8 to 512 characters for the ${mode}.`;
   return mode === 'token' && !/^[!-~]([ -~]*[!-~])?$/.test(secret) ? 'Use plain letters, digits and symbols for the token, with no space at either end.' : null;
 }
 /** What the API is sent: the mode when it changed, a secret only when one was typed for it. */
 export const accessPatch = (f: AccessForm, was: AccessMode): { access_mode?: AccessMode; access_secret?: string } =>
-  ({ ...(f.mode !== was ? { access_mode: f.mode } : {}), ...(f.mode !== 'public' && f.secret ? { access_secret: f.secret } : {}) });
+  ({ ...(f.mode !== was ? { access_mode: f.mode } : {}), ...(hasSecret(f.mode) && f.secret ? { access_secret: f.secret } : {}) });
 
 /* ── custom domains ───────────────────────────────────────────────────────── */
 
@@ -322,6 +378,56 @@ export function hostnameProblem(v: string): string | null {
   const ours = OURS.find((d) => atOrUnder(h, d));
   return ours ? `${h} is under ${ours}, a domain of this platform.` : null;
 }
+/* ── an app's extra port ───────────────────────────────────────────────────── */
+
+/** A port beside the main one, as it is typed. Both blank: none. */
+export type PortForm = { name: string; port: string };
+export const portForm = (ports?: Record<string, number>): PortForm => { const [name, port] = Object.entries(ports ?? {})[0] ?? ['', '']; return { name, port: String(port) }; };
+export const portsValue = (f: PortForm): Record<string, number> | null => (f.name ? { [f.name]: Number(f.port) } : null);
+/** Where the app answers on a port of this name: the API puts the name behind the app's own. */
+export const portUrl = (a: Pick<App, 'url'>, name: string): string => (a.url && name ? a.url.replace('.', `--${name}.`) : '');
+/** Where the app answers beside its own address, by the name of the port. A static site has one address, whatever port it kept. */
+export const extraUrls = (a: Pick<App, 'url' | 'source' | 'port_urls'>): Array<[name: string, url: string]> => (a.url && a.source?.kind !== 'static' ? Object.entries(a.port_urls ?? {}) : []);
+/** Why its name cannot be one, by the API's rules (apps/api/src/apps/ports.ts). */
+export function portNameProblem(name: string, slug: string): string | null {
+  if (name && !/^[a-z0-9]+(-[a-z0-9]+)*$/.test(name)) return 'Use lowercase letters, digits and single hyphens.';
+  const most = 63 - slug.length - 2;
+  return name.length > most ? (most > 0 ? `Use at most ${most} characters.` : 'This app’s name leaves no room for one.') : null;
+}
+export function extraPortProblem(f: PortForm, main: string, slug: string): string | null {
+  if (!f.name && !f.port) return null;
+  if (!f.name) return 'Name the extra port. The name is part of its address.';
+  return portNameProblem(f.name, slug) ?? (!(+f.port >= 1 && +f.port <= 65535) ? 'Enter the extra port, from 1 to 65535.' : +f.port === +main ? `${main} is the main port already.` : null);
+}
+
+/* ── an app's commands ─────────────────────────────────────────────────────── */
+
+const PLAIN_WORD = /^[\w@%+=:,./-]+$/;
+/** The command as one line. Words a shell would read otherwise are quoted, so the line means the same to one. */
+export function cmdLine(cmd?: string[] | null): string {
+  if (!cmd?.length) return '';
+  if (cmd.length === 3 && cmd[0] === 'sh' && cmd[1] === '-c') return cmd[2];
+  return cmd.map((w) => (PLAIN_WORD.test(w) ? w : `'${w.replaceAll("'", `'\\''`)}'`)).join(' ');
+}
+/** What the API is sent: plain words as they are, which needs no shell in the image; anything more goes through `sh`. */
+export function cmdWords(line: string): string[] | null {
+  const text = line.trim(), words = text.split(/[ \t]+/);
+  if (!text) return null;
+  return words.length <= 64 && !words[0].includes('=') && words.every((w) => PLAIN_WORD.test(w)) ? words : ['sh', '-c', text];
+}
+/** What says that the app is well, in a word or two, and what is wrong when it does not. */
+export function healthOf(a: Pick<App, 'port' | 'healthPath' | 'health_cmd'>): { by: 'cmd' | 'program' | 'http'; ask: string; fails: string } {
+  if (a.health_cmd?.length) return { by: 'cmd', ask: cmdLine(a.health_cmd), fails: 'does not exit 0.' };
+  if (a.healthPath === null) return { by: 'program', ask: 'Its program runs', fails: 'The program ended. It is started again, with longer waits in between.' };
+  return { by: 'http', ask: `:${a.port}${a.healthPath || '/'}`, fails: 'does not answer 2xx or 3xx.' };
+}
+/** What the API refuses in a command that is sent: an argument over 4,096 characters, and over 16 KiB in all. */
+export function cmdProblem(what: string, cmd?: string[] | null): string | null {
+  if (cmd?.some((w) => w.length > 4096)) return `Keep ${cmd[0] === 'sh' && cmd[1] === '-c' ? '' : 'each word of '}the ${what} command under 4,096 characters.`;
+  return new TextEncoder().encode(cmd?.join('')).length > 16 * 1024 ? `Keep the ${what} command under 16 KiB in all.` : null;
+}
+/** Said when a deploy was ended after its release command had been sent (`release_cmd_may_have_run`). */
+export const RELEASE_MAY_HAVE_RUN = 'The cancelled deployment’s release command may already have run.';
 
 /* ── volumes ──────────────────────────────────────────────────────────────── */
 
@@ -376,6 +482,12 @@ export function volumesProblem(rows: VolumeRow[], vols: OrgVolume[]): string | n
 
 export const repoName = (repo = '') => repo.trim().replace(/^https?:\/\/(www\.)?(github\.com\/)?/i, '').replace(/\/+$/, '').replace(/\.git$/, '');
 
+/** Sent up from a folder by the CLI, so there is no address here to change. */
+export const fromFolder = (s?: AppSource | null): boolean => s?.kind === 'source' || s?.kind === 'static';
+
+/** Whether a VM serves the app, by its live release, else by its source. A static site has none: nothing to restart, measure or read a log from. */
+export const runsInVm = (a: App): boolean => (a.deployments?.find((d) => d.id === a.currentDeploymentId)?.source ?? a.source)?.kind !== 'static';
+
 export function sourceLabel(s?: AppSource | null): string {
   if (!s) return '';
   if (s.kind === 'image') return s.image;
@@ -388,6 +500,8 @@ export function commitUrl(s: AppSource | null | undefined, sha?: string | null):
   if (s?.kind !== 'git' || !sha || !/^https?:\/\/(www\.)?github\.com\//i.test(s.repo)) return null;
   return `https://github.com/${repoName(s.repo)}/commit/${encodeURIComponent(sha)}`;
 }
+/** Paths as they are typed, one on a line. */
+export const pathLines = (v: string): string[] => v.split('\n').map((l) => l.trim()).filter(Boolean);
 export const shortSha = (sha?: string | null) => (sha || '').slice(0, 7);
 
 /** What a release is, in one line: its commit message, else the image it runs, else the repo. */
@@ -432,6 +546,14 @@ export function imageProblem(image: string): string | null {
   const tag = v.split('/').pop()!.split(':')[1];
   if (!tag) return 'Add a version, like :1.2.3.';
   return tag === 'latest' ? 'Use a fixed version instead of :latest, so every deploy runs the same image.' : null;
+}
+
+/** The repository an image is in, written the one way all its spellings share, as the API compares them. */
+export function imageRepository(image: string): string {
+  const name = image.trim().replace(/@.*$/, '').replace(/:[^/:]*$/, ''), slash = name.indexOf('/'), first = name.slice(0, Math.max(slash, 0));
+  const own = /[.:]|^localhost$/i.test(first), path = own ? name.slice(slash + 1) : name;
+  const registry = own ? first.toLowerCase().replace(/^index\.docker\.io$/, 'docker.io') : 'docker.io';
+  return `${registry}/${registry === 'docker.io' && !path.includes('/') ? 'library/' : ''}${path}`;
 }
 
 /* ── variables ────────────────────────────────────────────────────────────── */
@@ -502,8 +624,12 @@ export function logLines(text: string): string[] {
   if (lines[lines.length - 1] === '') lines.pop();
   return lines;
 }
+/** Why an app is unhealthy, as lines: what each of its VMs that is says, and the same only once. */
+export const whyUnhealthy = (a: Pick<App, 'vms'>): string[] =>
+  [...new Set((a.vms ?? []).flatMap((v) => (v.health === 'unhealthy' && v.detail ? [v.detail] : [])))].flatMap(logLines).filter((l) => l.trim());
 export type LineTone = 'error' | 'warn' | 'step' | undefined;
 export function lineTone(line: string): LineTone {
+  if (line.startsWith('[release] ')) return /^\[release\] (\$ |exited 0$)/.test(line) ? 'step' : 'error';
   if (/^\s*(==>|---)/.test(line)) return /fail|error/i.test(line) ? 'error' : 'step';
   if (/\b(error|fatal|panic|exception|traceback|failed)\b/i.test(line) && !/\b(0|no) (errors?|failed)\b/i.test(line)) return 'error';
   return /\b(warn|warning|deprecated)\b/i.test(line) ? 'warn' : undefined;
@@ -511,22 +637,122 @@ export function lineTone(line: string): LineTone {
 
 /* ── metrics ──────────────────────────────────────────────────────────────── */
 
-export type Point = { t: number; cpu: number | null; mem: number | null };
+/** `limit` is the memory (MiB) that `vms` VMs had together when the sample was taken; an older API gives neither.
+ *  `mem` is what the VMs' hosts see in use, file cache included; `own` of `ownLimit` is what their programs hold, where each VM says so. `disk` (MiB) is of the fullest VM. */
+export type Point = { t: number; cpu: number | null; mem: number | null; limit?: number; vms?: number; own?: number; ownLimit?: number; disk?: number; diskLimit?: number };
 /** Samples in time order. `t` may be ISO text, seconds or milliseconds. */
 export function metricPoints(raw: any): Point[] {
   const at = (t: any) => typeof t === 'string' && !/^\d+$/.test(t) ? Date.parse(t) : Number(t) < 1e11 ? Number(t) * 1000 : Number(t);
   const n = (v: any) => (v == null || !Number.isFinite(Number(v)) ? null : Number(v));
   return (Array.isArray(raw?.points) ? raw.points : [])
-    .map((p: any) => ({ t: at(p?.t), cpu: n(p?.cpu_pct), mem: n(p?.mem_mb) }))
+    .map((p: any) => ({ t: at(p?.t), cpu: n(p?.cpu_pct), mem: n(p?.mem_mb), ...(n(p?.mem_limit_mb) ? { limit: n(p.mem_limit_mb) } : {}), ...(n(p?.vms) ? { vms: n(p.vms) } : {}), ...(n(p?.mem_own_limit_mb) && n(p?.mem_own_mb) != null ? { own: n(p.mem_own_mb), ownLimit: n(p.mem_own_limit_mb) } : {}), ...(n(p?.disk_limit_mb) && n(p?.disk_used_mb) != null ? { disk: n(p.disk_used_mb), diskLimit: n(p.disk_limit_mb) } : {}) }))
     .filter((p: Point) => Number.isFinite(p.t)).sort((a: Point, b: Point) => a.t - b.t);
 }
 export const fmtMem = (mb?: number | null) => mb == null ? '' : mb >= 1024 ? `${(mb / 1024).toFixed(mb % 1024 === 0 ? 0 : 1)} GiB` : `${Math.round(mb)} MiB`;
 
+/** What it gets where its owner set no size, in words; nothing for what they did set, or that the API does not say. */
+export const usualSize = ({ cpu, ramMb, diskGb, size }: Pick<App, 'cpu' | 'ramMb' | 'diskGb' | 'size'>) => size ? {
+  ...(cpu == null ? { cpu: `${size.cpu} vCPU (default)` } : {}), ...(ramMb == null ? { ram: `${fmtMem(size.ram_mb)} (default)` } : {}), ...(diskGb == null ? { disk: `${size.disk_gb} (default)` } : {}),
+} : {};
+/** The size on one line: "2 vCPU, 2 GiB, 5 GiB disk". */
+export function sizeText({ cpu, ramMb, diskGb, size }: Pick<App, 'cpu' | 'ramMb' | 'diskGb' | 'size'>): string {
+  const none = cpu == null && ramMb == null && diskGb == null, mark = (set: unknown) => (set == null && !none ? ' (default)' : '');
+  const has = { cpu: cpu ?? size?.cpu, ram: ramMb ?? size?.ram_mb, disk: diskGb ?? size?.disk_gb };
+  const parts = [has.cpu && `${has.cpu} vCPU${mark(cpu)}`, has.ram && `${fmtMem(has.ram)}${mark(ramMb)}`, has.disk && `${has.disk} GiB disk${mark(diskGb)}`].filter(Boolean).join(', ');
+  return parts ? `${parts}${none ? ' (default)' : ''}` : 'Default';
+}
+
+/* ── alerts ───────────────────────────────────────────────────────────────── */
+
+/** One of the alerts of an app. `threshold` and `for_minutes` are null for a kind that has none. `no_data`: it is on, and
+ *  nothing measured says how it stands. `value` is what was measured when it fired, null while it does not. */
+export type AppAlert = {
+  kind: string; on: boolean; is_default?: boolean; threshold: number | null; unit?: string | null; for_minutes: number | null;
+  email: boolean; webhook: boolean; state: 'ok' | 'firing' | 'off' | 'no_data'; since?: string | null; value?: number | null;
+};
+/** What became of telling one channel. `sent`: how many have it. `skipped`: why it is not sent. */
+export type AppAlertNotice = { channel: string; of: string; to: number; sent: number; skipped?: string | null };
+/** One time an alert went off. `ref` is the release of a failed deploy; `limit` is what the threshold was then; `resolution` is why it is over. */
+export type AppAlertEvent = {
+  id: string; kind: string; ref?: string | null; fired_at: string; resolved_at?: string | null;
+  resolution?: string | null; value?: number | null; limit?: number | null; detail?: string | null; notices?: AppAlertNotice[];
+};
+/** `channels`: what can be told at all. Email needs mail to be set up, a webhook needs one in the organization. */
+export type AppAlerts = { alerts: AppAlert[]; events: AppAlertEvent[]; channels?: { email?: boolean; webhook?: boolean } };
+
+type AlertKind = { label: string; note?: string; min?: number; max?: number; step?: number; unit?: string; fmt?: (v: number) => string };
+const round = (v: number) => v.toLocaleString('en-US', { maximumFractionDigits: 1 });
+const percent = { min: 1, max: 100, step: 1, unit: '%', fmt: (v: number) => `${round(v)}%` };
+/** The kinds this page knows, with the limits the API takes. */
+const ALERT_KINDS: Record<string, AlertKind> = {
+  app_down: { label: 'App down' },
+  deploy_failed: { label: 'Deploy failed' },
+  error_rate: { label: 'Error rate', ...percent },
+  latency: { label: 'p95 latency', min: 10, max: 120_000, step: 10, unit: 'ms', fmt: (v) => `${round(v)} ms` },
+  requests: { label: 'Requests', min: 0.1, max: 100_000, step: 0.1, unit: 'per second', fmt: (v) => `${round(v)}/s` },
+  cpu: { label: 'CPU', ...percent }, memory: { label: 'Memory', note: 'Files in /tmp count: they are kept in memory.', ...percent }, disk: { label: 'Disk', ...percent },
+};
+/** A kind from a newer API still reads as words. */
+export const alertKind = (kind: string): AlertKind => ALERT_KINDS[kind] ?? { label: (kind[0] ?? '').toUpperCase() + kind.slice(1).replaceAll('_', ' ') };
+export const alertValue = (kind: string, v: number) => (alertKind(kind).fmt ?? round)(v);
+/** What sets it off, in one line: "Error rate above 5% for 5 min". */
+export const alertRule = (a: Pick<AppAlert, 'kind' | 'threshold' | 'for_minutes'>): string =>
+  [alertKind(a.kind).label, a.threshold != null && `above ${alertValue(a.kind, a.threshold)}`, a.for_minutes != null && `for ${a.for_minutes} min`].filter(Boolean).join(' ');
+export const ALERT_MINUTES = [1, 2, 5, 10, 15, 30] as const;
+
+/** An alert's settings while they are edited; the threshold as typed. */
+export type AlertForm = { threshold: string; for_minutes: number | null; email: boolean; webhook: boolean };
+export const alertForm = (a: AppAlert): AlertForm => ({ threshold: a.threshold == null ? '' : String(a.threshold), for_minutes: a.for_minutes, email: a.email, webhook: a.webhook });
+export function alertProblem(a: AppAlert, f: AlertForm): string | null {
+  if (a.threshold == null) return null;
+  const { min = 0, max = Infinity } = alertKind(a.kind), v = Number(f.threshold);
+  return f.threshold.trim() && v >= min && v <= max ? null : `Enter a number from ${round(min)} to ${round(max)}.`;
+}
+/** What the API is sent: only what the alert has, and only what changed. */
+export function alertPatch(a: AppAlert, f: AlertForm): Partial<Pick<AppAlert, 'threshold' | 'for_minutes' | 'email' | 'webhook'>> {
+  return {
+    ...(a.threshold != null && Number(f.threshold) !== a.threshold ? { threshold: Number(f.threshold) } : {}),
+    ...(f.for_minutes !== a.for_minutes ? { for_minutes: f.for_minutes } : {}),
+    ...(f.email !== a.email ? { email: f.email } : {}), ...(f.webhook !== a.webhook ? { webhook: f.webhook } : {}),
+  };
+}
+/** The alerts with the one a change answered with. */
+export const withAlert = (d: AppAlerts | undefined, now: any): AppAlerts | undefined =>
+  (d && now?.kind ? { ...d, alerts: d.alerts.map((a) => (a.kind === now.kind ? { ...a, ...now } : a)) } : d);
+const ENDED: Record<string, string> = { recovered: 'Recovered', asleep: 'App fell asleep', stopped: 'App stopped', off: 'Alert turned off', deleted: 'App deleted' };
+/** Why it is over and when that was: "Recovered after 4 min". */
+export const alertEnded = (e: AppAlertEvent): string => (e.resolved_at ? `${ENDED[e.resolution ?? ''] ?? 'Ended'} after ${alertLasted(e.fired_at, e.resolved_at)}` : 'Ongoing');
+
+const UNTOLD: Record<string, string> = {
+  no_mail: 'email is not set up', over: 'it was over first', newer: 'a later alert was told', stopped: 'the app was stopped', late: 'sending failed for 24 hours', off: 'turned off',
+};
+/** Who was told that it fired; or, once every channel is done with, that nobody was and why. Nothing while it may still go out. */
+export function alertTold(e: AppAlertEvent): { email?: string; webhook?: string; nobody?: string } {
+  const [email, webhook] = ['email', 'webhook'].map((c) => e.notices?.find((n) => n.channel === c && n.of === 'fired'));
+  if (email?.sent || webhook?.sent) {
+    return {
+      ...(email?.sent ? { email: `Emailed ${email.sent} ${email.sent === 1 ? 'person' : 'people'}` } : {}),
+      ...(webhook?.sent ? { webhook: `Sent to ${webhook.sent} ${webhook.sent === 1 ? 'webhook' : 'webhooks'}` } : {}),
+    };
+  }
+  if (!email?.skipped || !webhook?.skipped) return {};
+  const why = email.skipped !== 'off' ? email : webhook;   // a channel that is off is off on purpose
+  const reason = why.skipped === 'nobody' ? (why === email ? 'there is nobody to email' : 'no webhook takes it') : UNTOLD[why.skipped!];
+  return { nobody: `Told nobody${reason ? `: ${reason}` : ''}` };
+}
+/** How long it lasted: "4 min", "2 h 5 min". */
+export function alertLasted(from: string, to: string): string {
+  const m = Math.max(1, Math.round((elapsed(from, to, 0) ?? 0) / 60_000)), h = Math.floor(m / 60);
+  return h < 1 ? `${m} min` : h < 48 ? `${h} h${m % 60 ? ` ${m % 60} min` : ''}` : `${Math.floor(h / 24)} days`;
+}
+
 /** An API failure in words: the field problems when there are any, else its message. */
+/** The app's name is another app's. Not so when it is the address of an extra port: that has a "--", and the API says it in its own words. */
+export const nameTaken = (e: any): boolean => e?.body?.code === 'slug_taken' && !String(e.body.error).includes('--');
 export function errText(e: any): string {
   const issues = Array.isArray(e?.body?.issues) ? e.body.issues : [];
   if (issues.length) return issues.map((i: any) => [Array.isArray(i?.path) ? i.path.join('.') : i?.path, i?.message].filter(Boolean).join(': ')).join('. ');
-  if (e?.body?.code === 'slug_taken') return 'That name is taken. Pick another one.';
+  if (nameTaken(e)) return 'That name is taken. Pick another one.';
   if (e?.body?.code === 'volume_not_shared') return 'A writable mount needs a shared volume. Mount the block volume read-only, or choose a shared one.';
   return String(e?.body?.error || e?.message || e || 'Something went wrong.');
 }

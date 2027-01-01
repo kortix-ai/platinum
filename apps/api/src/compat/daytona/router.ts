@@ -9,6 +9,7 @@
 // preview/resize). Toolbox (process/fs/git) lands in P2/P3.
 
 import { Hono } from 'hono';
+import { unfencedCompatCreateRefused } from '../../fencedNativeCreate';
 import { authenticateCompat } from '../core/auth';
 import { CompatError } from '../core/sandboxService';
 import { parsePortParam } from '../../portParam';
@@ -149,6 +150,9 @@ daytonaCompatRoute.use('*', async (c, next) => {
 daytonaCompatRoute.post('/', async (c) => {
   try {
     const auth = c.get('auth');
+    if (await unfencedCompatCreateRefused(auth, c.req.header('idempotency-key'))) {
+      throw new CompatError(409, 'keyed compatibility creates are unavailable during the regional create canary', 'regional_create_unsupported');
+    }
     const body = await c.req.json().catch(() => ({}));
     // Inline image builds are the one create input with no native equivalent:
     // there is no path here that turns a Dockerfile in the request into a

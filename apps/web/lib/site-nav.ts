@@ -37,6 +37,13 @@ export const START_HERE: readonly (NavLink & { line: string })[] = [
 /** The live status page, served by the API through the same-origin proxy (lib/api-proxy.ts `/status`). */
 export const STATUS_PATH = '/status';
 
+/**
+ * The phone navigation switch (KRTX-5867), off by default. On: Star on GitHub shows at every width in the site header,
+ * and below 1024 px "/" wears the site header's logo, star and Menu sheet instead of its section tabs. Set
+ * NEXT_PUBLIC_SITE_PHONE_NAV=1 in the lane's Vercel environment; the web build reads it, so it takes the next build.
+ */
+export const phoneNav = () => process.env.NEXT_PUBLIC_SITE_PHONE_NAV === '1';
+
 /** The header links after Products, in order. */
 export function headerLinks(blog: boolean): NavLink[] {
   return [

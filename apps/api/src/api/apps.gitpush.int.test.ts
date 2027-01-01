@@ -31,6 +31,8 @@ process.env.PT_S3_ACCESS_KEY ||= 'test';
 process.env.PT_S3_SECRET_KEY ||= 'test';
 
 const { Hono } = await import('hono');
+// The branch holds what is pushed; no repository is asked.
+spyOn(await import('../apps/git'), 'resolveCommit').mockImplementation(async (_org, _source, known) => known ?? null);
 const { handleGitPush, appsRoute } = await import('./apps');
 const { setConfig, resetConfig, patchOrgOverride, K } = await import('../config');
 const { setUsageLimits } = await import('../spendLimits');

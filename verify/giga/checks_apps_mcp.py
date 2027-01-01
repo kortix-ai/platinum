@@ -1,8 +1,10 @@
 """The app tools of the hosted MCP endpoint, as an agent uses them (packages/mcp/src/appTools.ts). Beside
 checks_apps.py, whose rules hold here too: Apps is turned on for this org alone, and put back after."""
+import secrets
 import time
 
-from checks_apps import DEPLOY_S, IMAGE, _named, apps_on
+from checks_apps import DEPLOY_S, IMAGE, _name, _named, apps_on
+from checks_apps_image_login import IMAGE as IMAGE_ASKS
 from checks_deep_volumes import _VOL, Vols
 from core import Fail, check
 
@@ -75,3 +77,114 @@ def mcp_volumes(ctx):
                     raise Fail(f"a write to the read-only mount: {text[:200]}; app_get shows {now.get('volumes')}")
         finally:
             vols.cleanup()
+
+
+@check("apps.mcp_release_cmd", "mcp", kind="correctness", cost="light", serial=True)
+def mcp_release_cmd(ctx):
+    """Over MCP an app gets a command that runs before it is live, and shows it; one that fails is an error that says it may have run, and what was live stays."""
+    cmd = ["sh", "-c", "echo giga-mcp-ran"]
+    with apps_on(ctx) as apps:
+        made = {"slug": f"giga-mcpr-{int(time.time())}", "port": 80, "source": {"kind": "image", "image": IMAGE}}
+        err, text, a = _mcp(ctx, "app_deploy", **made, release_cmd=cmd, wait=True)
+        _named(apps, made["slug"])
+        if err or (a.get("deployment") or {}).get("status") != "live":
+            raise Fail(f"app_deploy with a release command, waited, answered {text[:300]}")
+        me, first = a["app_id"], a["deployment"]["id"]
+        _, _, now = _mcp(ctx, "app_get", app_id=me)
+        log = apps.call("GET", f"/{me}/deployments/{first}/logs?cursor=0")["text"]
+        if now.get("release_cmd") != cmd or "giga-mcp-ran" not in log:
+            raise Fail(f"app_get shows {now.get('release_cmd')}, want {cmd}; the release's log ends {log[-200:]!r}")
+        err, text, _ = _mcp(ctx, "app_deploy", app_id=me, release_cmd=["sh", "-c", "exit 7"], wait=True)
+        serves = apps.call("GET", f"/{me}")["currentDeploymentId"]
+        if not err or "Its release command may have run" not in text or serves != first or apps.visit(a)[0] != 200:
+            raise Fail(f"a release command that exits 7 answered {text[:300]}; the app serves {serves}, want {first}")
+
+
+@check("apps.mcp_start_cmd", "mcp", kind="correctness", cost="light", serial=True)
+def mcp_start_cmd(ctx):
+    """Over MCP an app is made with the command it starts with, word for word, and shows it; one made without it shows none, and one that names no program makes no app. The apps have no source: nothing is deployed, so this needs no VM."""
+    words = ["node", "", " a  b ", "it's", "$HOME `id`", "two\nlines", "-x"]
+    with apps_on(ctx) as apps:
+        done = 0
+        for given, want in (({"start_cmd": words}, words), ({}, None)):
+            slug = _name(ctx)
+            err, text, a = _mcp(ctx, "app_deploy", slug=slug, port=80, **given)
+            _named(apps, slug)
+            if err:
+                raise Fail(f"app_deploy of a new app with {given} answered {text[:300]}")
+            _, _, shown = _mcp(ctx, "app_get", app_id=a["app_id"])
+            kept = apps.call("GET", f"/{a['app_id']}")["start_cmd"]
+            if (shown.get("start_cmd", "not shown"), kept) != (want, want):
+                raise Fail(f"app_get shows {shown.get('start_cmd', 'no start_cmd')} and the API has {kept}, want {want}")
+            done += 1
+        slug = _name(ctx)
+        err, text, _ = _mcp(ctx, "app_deploy", slug=slug, port=80, start_cmd=["-x"])
+        if not err or "the program to run" not in text or _named(apps, slug):
+            raise Fail(f"app_deploy with a start command that names no program answered {text[:300]}")
+        ctx.metric("apps_mcp_start_cmd_steps", done + 1)
+
+
+@check("apps.mcp_replicas", "mcp", kind="correctness", cost="light", serial=True)
+def mcp_replicas(ctx):
+    """Over MCP an app is given more VMs and one again, app_get shows how many, and nothing is deployed. The app has no source, so this needs no VM."""
+    with apps_on(ctx) as apps:
+        a = apps.call("POST", "", {"slug": _name(ctx), "port": 80})
+        apps.made.append(a["id"])
+        for n in (2, 1):
+            err, text, r = _mcp(ctx, "app_deploy", app_id=a["id"], replicas=n)
+            _, _, now = _mcp(ctx, "app_get", app_id=a["id"])
+            if err or r.get("deployment") or now.get("replicas") != n:
+                raise Fail(f"app_deploy with replicas {n}: {text[:300]}; app_get shows {now.get('replicas')}")
+
+@check("apps.mcp_ports", "mcp", kind="correctness", cost="light", serial=True)
+def mcp_ports(ctx):
+    """Over MCP an app is made with a port beside its main one and shows its address; one made without shows none, and one whose other port is the main one is not made. The apps have no source: nothing is deployed, so this needs no VM."""
+    with apps_on(ctx) as apps:
+        done = 0
+        for given, want in (({"ports": {"admin": 9000}}, {"admin": 9000}), ({}, {})):
+            slug = _name(ctx)
+            err, text, a = _mcp(ctx, "app_deploy", slug=slug, port=80, **given)
+            _named(apps, slug)
+            if err:
+                raise Fail(f"app_deploy of a new app with {given} answered {text[:300]}")
+            _, _, shown = _mcp(ctx, "app_get", app_id=a["app_id"])
+            urls = {name: a["url"].replace(".", f"--{name}.", 1) for name in want}
+            kept = apps.call("GET", f"/{a['app_id']}")["ports"]
+            if (shown.get("ports"), shown.get("port_urls"), kept) != (want, urls, want):
+                raise Fail(f"app_get shows {shown.get('ports')} at {shown.get('port_urls')} and the API has {kept}, want {want} at {urls}")
+            done += 1
+        slug = _name(ctx)
+        err, text, _ = _mcp(ctx, "app_deploy", slug=slug, port=80, ports={"admin": 80})
+        if not err or _named(apps, slug):
+            raise Fail(f"app_deploy with the main port as the other one answered {text[:300]}")
+        ctx.metric("apps_mcp_ports_steps", done + 1)
+
+
+@check("apps.mcp_image_login", "mcp", kind="correctness", cost="light", serial=True)
+def mcp_image_login(ctx):
+    """Over MCP an app gets the login of its image's registry; app_get says who it signs in as, a password without a user
+    name is refused, null removes the login, and no answer says a password. No image is pulled."""
+    token, said = f"giga-{secrets.token_hex(12)}", []
+    with apps_on(ctx) as apps:
+        def ask(tool, **args):
+            err, text, data = _mcp(ctx, tool, **args)
+            said.append(text + str(data))
+            return err, text, data
+
+        slug, image = _name(ctx), {"kind": "image", "image": f"{IMAGE_ASKS}:1"}
+        err, text, a = ask("app_deploy", slug=slug, port=80, source={**image, "username": "robot", "token": token})
+        _named(apps, slug)
+        if err:
+            raise Fail("app_deploy with a login was refused")
+        shown = f"image {IMAGE_ASKS}:1 (signs in as robot, its password is stored)"
+        if shown not in ask("app_get", app_id=a["app_id"])[1]:
+            raise Fail("app_get does not say who the app signs in as")
+        if not ask("app_deploy", app_id=a["app_id"], source={**image, "token": token})[0]:
+            raise Fail("a password without a user name was taken")
+        # Without the image: the one the app has is kept, and nothing is deployed.
+        err, text, gone = ask("app_deploy", app_id=a["app_id"], source={"kind": "image", "token": None})
+        if err or gone.get("deployment") or "signs in as" in ask("app_get", app_id=a["app_id"])[1]:
+            raise Fail("token: null did not remove the login")
+        ctx.metric("apps_mcp_image_login_steps", 4)
+    if any(token in s for s in said):
+        raise Fail("an answer says the password")

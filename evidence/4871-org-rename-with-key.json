@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "org-rename-with-key",
+  "pr": 4871,
+  "commit": "9c0b2c9e30999d23f7adbf88540403121a9f28f7",
+  "claim": "An owner's API key renames its organization: 1 of 1 rename worked against a local API, where the API before it answers 404 no such route.",
+  "metrics": [
+    {
+      "name": "organizations renamed with an API key",
+      "unit": "renames",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "org_renames_with_key of auth.org_rename_with_key against a local API on a throwaway database, run 20261223T125227-c720bc; before is the API at d8778b1f7 with the same check: rename -> 404, no such route (run 20261223T125249-a4bf70)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_org_rename.py::auth.org_rename_answers",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 giga.py run --target local --check auth.org_rename_answers",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against the API at d8778b1f7: no name -> 404, wanted 400 (run 20261223T125249-d31b8e)"
+    },
+    {
+      "id": "apps/api/src/auth.orgrename.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test --timeout 60000 src/auth.orgrename.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with api/auth.ts of the first commit, which checked role and status before the transaction: 9 pass, 7 fail; all 5 race tests fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "9c0b2c9e30999d23f7adbf88540403121a9f28f7",
+      "result": "pass",
+      "detail": "auth.org_rename_with_key passed against this commit's API on one machine, not a deployed one: a new account's owner key renamed the account's own organization, the name was read back, and a one-letter name got 400. Two runs at the same time both passed, and the shared organization kept its name.",
+      "source": "cd verify/giga && python3 giga.py run --target local --check auth.org_rename_with_key, runs 20261223T125227-c720bc, 20261223T125230-e5876d and 20261223T125230-1e4a5e"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the real rename on a deployed API or on the lane",
+      "why": "it renames only an organization made for the run, and the lane has sign-ups closed, so it skips there; the check named first in tests runs there and renames nothing"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the first check named in tests"
+    }
+  ],
+  "rollback": "Revert the PR, after the pt org rename one above it. No migration."
+}

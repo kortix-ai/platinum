@@ -207,19 +207,17 @@ func TestNetLocksHeartbeatField(t *testing.T) {
 // (a stale TAP before setupTAP, a failed start or resume) keeps the plain
 // order, so a start never waits behind other starts for its own teardown.
 func TestNetLocksOnlyGoingAwayTeardownsYield(t *testing.T) {
-	main := srcOf(t, "main.go")
-	for _, decl := range []string{"func teardownVM(", "func reapStaleVM(", "func releaseDeadVM("} {
-		fn := funcBody(t, main, decl)
-		if !strings.Contains(fn, "teardownTAPBehindStarts(v.tapName)") || strings.Contains(fn, "teardownTAP(v.tapName)") {
-			t.Errorf("%s must tear its TAP down behind queued starts (teardownTAPBehindStarts)", decl)
-		}
+	// A dead sandbox VM's, and a dead warm-capture or build VM's.
+	dead := funcBody(t, srcOf(t, "main.go"), "func releaseDeadVM(")
+	if n := strings.Count(dead, "teardownTAPBehindStarts(v.tapName)"); n != 2 || strings.Contains(dead, "teardownTAP(v.tapName)") {
+		t.Errorf("releaseDeadVM takes %d TAPs down behind queued starts (teardownTAPBehindStarts), want both", n)
 	}
-	for _, file := range []string{"snapshot.go", "pause.go", "network.go", "recovery_pending.go", "reaper.go"} {
-		if strings.Contains(srcOf(t, file), "teardownTAPBehindStarts(") && file != "network.go" {
-			t.Errorf("%s: a start, resume or sweep path tears a TAP down behind starts", file)
-		}
+	if end := funcBody(t, srcOf(t, "vm_end.go"), "func (e *endingVM) pass("); !strings.Contains(end, "teardownTAPBehindStarts(tap)") {
+		t.Error("endVM must take its TAP down behind queued starts (teardownTAPBehindStarts)")
 	}
-	if n := strings.Count(main, "teardownTAPBehindStarts("); n != 4 {
-		t.Errorf("main.go has %d teardownTAPBehindStarts calls, want 4 (teardownVM x2, reapStaleVM, releaseDeadVM)", n)
+	for file, want := range map[string]int{"main.go": 2, "vm_end.go": 1, "snapshot.go": 0, "pause.go": 0, "recovery_pending.go": 0, "reaper.go": 0} {
+		if n := strings.Count(srcOf(t, file), "teardownTAPBehindStarts("); n != want {
+			t.Errorf("%s has %d teardownTAPBehindStarts calls, want %d: a start, resume or sweep path must not tear a TAP down behind starts", file, n, want)
+		}
 	}
 }

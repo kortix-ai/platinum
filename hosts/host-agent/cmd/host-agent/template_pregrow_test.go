@@ -297,3 +297,76 @@ func TestPregrowKillSwitch(t *testing.T) {
 		}
 	}
 }
+
+// Cleanup can run between any two guestfs commands. In-progress copies are
+// private to the builder, even when eviction removes the source template.
+func TestPregrowCleanupSparesActiveCopy(t *testing.T) {
+	for _, cleanup := range []string{"sweep", "eviction"} {
+		t.Run(cleanup, func(t *testing.T) {
+			_, tpl := templateJournalFixture(t)
+			needResize2fs(t)
+			plain := templateJournalCopy
+			templateJournalCopy = func(src, dst string) error {
+				if err := plain(src, dst); err != nil {
+					return err
+				}
+				old := time.Now().Add(-2 * time.Hour)
+				if err := os.Chtimes(dst, old, old); err != nil {
+					return err
+				}
+				if cleanup == "eviction" {
+					if err := os.Remove(tpl); err != nil {
+						return err
+					}
+					removeTemplateVariants(tpl)
+				} else {
+					id, err := templateIdentity(tpl)
+					if err != nil {
+						return err
+					}
+					sweepTemplateVariants(tpl, id)
+				}
+				if _, err := os.Stat(dst); err != nil {
+					return fmt.Errorf("cleanup removed active pregrow: %w", err)
+				}
+				return nil
+			}
+			v, err := prepareVariant(tpl, 1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cleanup == "eviction" {
+				if v != "" {
+					t.Fatalf("published evicted template: %s", v)
+				}
+			} else if v == "" {
+				t.Fatal("no variant after sweep")
+			}
+			for _, p := range variantFiles(tpl) {
+				if strings.HasSuffix(p, ".tmp") {
+					t.Fatalf("temporary copy leaked: %s", p)
+				}
+			}
+		})
+	}
+}
+
+func TestPregrowSweepStillRemovesAbandonedCopy(t *testing.T) {
+	_, tpl := templateJournalFixture(t)
+	id, err := templateIdentity(tpl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmp := variantPath(tpl, 1, id) + ".tmp"
+	if err := os.WriteFile(tmp, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(tmp, old, old); err != nil {
+		t.Fatal(err)
+	}
+	sweepTemplateVariants(tpl, id)
+	if _, err := os.Stat(tmp); !os.IsNotExist(err) {
+		t.Fatalf("abandoned copy survived: %v", err)
+	}
+}

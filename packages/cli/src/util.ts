@@ -5,7 +5,7 @@ import { createInterface } from 'node:readline';
 import { Platinum, PlatinumError } from '@platinum-dev/sdk';
 import { CliError, resolveCtx, pickGlobalFrom, type Ctx } from './context';
 import { ApiError } from './client';
-import { paint } from './output';
+import { paint, termLines, termSafe } from './output';
 import { VERSION } from './version';
 
 // citty arg definitions shared by all commands (spread with ...GLOBAL_ARGS).
@@ -52,11 +52,12 @@ export function validatePorcelainResourceArgs(args: Record<string, unknown>): vo
   }
 }
 
+// Messages, codes and hints can hold text from the server, or from another member by way of it, so all are cleaned here.
 export function fail(e: unknown): never {
   if ((e as NodeJS.ErrnoException)?.code === 'EPIPE') process.exit(0);   // the pipe reader left; nothing to report
   if (e instanceof CliError) {
-    process.stderr.write(paint.red('✗ ') + e.message + '\n');
-    if (e.hint) process.stderr.write('  ' + paint.dim('→ ' + e.hint) + '\n');
+    process.stderr.write(paint.red('✗ ') + termLines(e.message) + '\n');
+    if (e.hint) process.stderr.write('  ' + paint.dim('→ ' + termLines(e.hint)) + '\n');
   } else if (e instanceof ApiError) {
     // A feature-gated namespace 404s wholesale when the feature is off — turn
     // that into a clear message instead of a bare "no such route".
@@ -66,11 +67,11 @@ export function fail(e: unknown): never {
       process.stderr.write('  ' + paint.dim('→ it is turned on per organization: ask for it to be turned on for yours') + '\n');
       process.exit(1);
     }
-    process.stderr.write(paint.red(`✗ (${e.status}) `) + e.message + (e.code ? ' ' + paint.dim(`[${e.code}]`) : '') + '\n');
+    process.stderr.write(paint.red(`✗ (${e.status}) `) + termLines(e.message) + (e.code ? ' ' + paint.dim(`[${termSafe(e.code)}]`) : '') + '\n');
   } else {
-    process.stderr.write(paint.red('✗ ') + ((e as any)?.message ?? String(e)) + '\n');
+    process.stderr.write(paint.red('✗ ') + termLines((e as any)?.message ?? e) + '\n');
   }
-  process.exit(1);
+  process.exit(e instanceof CliError ? e.exitCode : 1);
 }
 
 // Wrap a command body: resolve the run context (auth optional) + funnel every
@@ -81,32 +82,43 @@ export function handler(
 ) {
   return async (c: { args: any }) => {
     try {
+      const globals = pickGlobalFrom(c.args);   // first: it settles a flag given twice
       if (opts.resourceIds !== false) validatePorcelainResourceArgs(c.args);
-      const ctx = resolveCtx(pickGlobalFrom(c.args), opts.auth !== false);
+      const ctx = resolveCtx(globals, opts.auth !== false);
       await fn(ctx, c.args);
     } catch (e) { fail(e); }
   };
 }
 
-// Minimal spinner (no dep). No-ops when stderr isn't a TTY so CI logs stay clean.
+// Minimal spinner (no dep). No-ops when stderr isn't a TTY so CI logs stay clean. Its text is made safe for a terminal here,
+// since callers put in what an API or a program on a box said.
 export function spinner(text: string) {
   if (!process.stderr.isTTY || process.env.NO_COLOR) {
-    process.stderr.write(text + '…\n');
+    process.stderr.write(termSafe(text) + '…\n');
     return { update() {}, stop(_final?: string) {} };
   }
   const frames = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
-  let i = 0, label = text;
+  let i = 0, label = termSafe(text);
   const iv = setInterval(() => process.stderr.write(`\r${paint.cyan(frames[i = (i + 1) % frames.length])} ${label} `), 80);
   return {
-    update(s: string) { label = s; },
+    update(s: string) { label = termSafe(s); },
     stop(final?: string) { clearInterval(iv); process.stderr.write('\r\x1b[K' + (final ? final + '\n' : '')); },
   };
 }
 
+/** One line typed by a person. No answer (Ctrl-C, Ctrl-D, the end of a pipe) ends the command as a failure: readline
+ *  alone never settles then, so the command stopped in the middle and exited 0, as if it had done what was asked. */
 export async function ask(question: string): Promise<string> {
   const rl = createInterface({ input: process.stdin, output: process.stderr });
-  try { return (await new Promise<string>((res) => rl.question(question, res))).trim(); }
-  finally { rl.close(); }
+  let closed = () => {};
+  try {
+    return (await new Promise<string>((res, rej) => {
+      const none = (exitCode: number) => { rl.off('close', closed); process.stderr.write('\n'); rej(new CliError('cancelled: there was no answer', undefined, exitCode)); };
+      closed = () => none(1);
+      rl.once('SIGINT', () => none(130)).once('close', closed);
+      rl.question(question, (line) => { rl.off('close', closed); res(line); });
+    })).trim();
+  } finally { rl.close(); }   // its own close listeners must still be there: they stop it from reading and echoing keys
 }
 
 // Prompt for a value WITHOUT echoing it. Raw-mode keypress reader rather than
@@ -116,7 +128,7 @@ export async function ask(question: string): Promise<string> {
 // The echo goes off BEFORE the question is written, or what is typed the moment
 // it appears still shows; and it comes back on every way out.
 export async function promptHidden(question: string): Promise<string> {
-  const stdin = process.stdin as NodeJS.ReadStream & { setRawMode?: (v: boolean) => void };
+  const stdin = process.stdin as NodeJS.ReadStream & { setRawMode?: (v: boolean) => void; isRaw?: boolean };
   const hide = (on: boolean) => { try { stdin.setRawMode?.(on); } catch { /* not a TTY, or not any more */ } };
   let buf = '';
   return await new Promise<string>((resolve, reject) => {
@@ -130,7 +142,10 @@ export async function promptHidden(question: string): Promise<string> {
     const onError = (e: Error) => finish(() => reject(e));
     const onEnd = () => finish(() => reject(new CliError('cancelled')));               // the terminal went away
     const onData = (chunk: Buffer) => {
-      for (const ch of chunk.toString('utf8')) {
+      const text = chunk.toString('utf8');
+      // The first line of a pasted key is not the key.
+      if (/[\r\n]+[^\r\n]/.test(text)) return finish(() => reject(new CliError('that is more than one line, so none of it was used', 'pipe a value of several lines instead')));
+      for (const ch of text) {
         if (ch === '\r' || ch === '\n') return finish(() => resolve(buf));
         if (ch === '\u0004') return finish(() => resolve(buf));                      // Ctrl-D
         if (ch === '\u0003') return finish(() => reject(new CliError('cancelled'))); // Ctrl-C
@@ -140,6 +155,7 @@ export async function promptHidden(question: string): Promise<string> {
       }
     };
     hide(true);
+    if (!stdin.isRaw) return reject(new CliError('this terminal cannot hide what is typed, so nothing was asked', 'pipe the value instead'));
     try {
       process.stderr.write(question);
       stdin.on('data', onData).on('error', onError).on('end', onEnd);

@@ -24,7 +24,7 @@ const sandboxes: string[] = [];
 let prevOverrides: unknown = {};
 
 // GitHub's runs: id -> what GET /repos/{repo}/actions/runs/{id} answers (a number: that status).
-const ghRuns = new Map<number, Record<string, unknown> | number>();
+const ghRuns = new Map<number, Record<string, unknown> | number | string>();   // a string: that body, as it is
 let runReads = 0;
 const realFetch = globalThis.fetch;
 async function fakeGitHub(input: any, init?: RequestInit): Promise<Response> {
@@ -39,6 +39,7 @@ async function fakeGitHub(input: any, init?: RequestInit): Promise<Response> {
     runReads++;
     const r = ghRuns.get(Number(m[1]));
     if (typeof r === 'number') return json({ message: 'boom' }, r);
+    if (typeof r === 'string') return new Response(r, { status: 200 });
     return r ? json(r) : json({ message: 'Not Found' }, 404);
   }
   return json({ message: `not faked: ${url.pathname}` }, 404);
@@ -143,6 +144,19 @@ dbTest('a run GitHub will not describe is refused on a public repository, with t
   await jobDelivery(PUB, 5020, 9006);
   expect(await jobRow(5020)).toBeUndefined();
   expect((await refusals(5020))[0]!.reason).toStartWith('refused: GitHub would not say');
+});
+
+dbTest('a run answer that says nothing admits no job, and is asked for again', async () => {
+  for (const [job, answer] of [[5021, '{}'], [5022, '{"id":9007,"ev'], [5023, '{"id":9007}'], [5024, '{"id":1,"event":"push"}']] as const) {
+    ghRuns.set(9007, answer);
+    await jobDelivery(PUB, job, 9007);
+    expect(await jobRow(job)).toBeUndefined();
+    expect((await refusals(job))[0]!.reason).toStartWith('refused: GitHub would not say');
+  }
+  run(9007, 'push', { id: 41, full_name: 'acme/pub' });
+  await jobDelivery(PUB, 5025, 9007);
+  expect((await jobRow(5025))?.status).toBe('queued');
+  await pg`DELETE FROM runner_spawn_failures WHERE org_id = ${org} AND job_id BETWEEN 5021 AND 5024`;
 });
 
 let vmCount = 0;

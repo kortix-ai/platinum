@@ -32,6 +32,8 @@ export interface Computer {
   list(path: string): Promise<FileEntry[]>;
   /** Removes a file or a directory tree. */
   remove(path: string): Promise<void>;
+  /** Replaces the session's own variables for the commands started from now on. */
+  setEnv(env: Record<string, string>): void;
 }
 
 export interface FileEntry {
@@ -55,6 +57,10 @@ export class ComputerError extends Error {
 
 /** The worker's own variables, never handed to a command the agent runs. */
 const PRIVATE_ENV = /^(PT_AGENT_|PI_WORKER_)/;
+/** Names a session's own variables may not take: the worker's, the user's identity, and the loader's (setpriv starts as root). */
+const REFUSED_SESSION_ENV = /^(PT_AGENT_.*|PI_WORKER_.*|LD_.*|HOME|USER|LOGNAME)$/;
+/** By its full path: a session's own PATH never decides what runs before the user is dropped to. */
+const SETPRIV = Bun.which('setpriv') ?? 'setpriv';
 
 export interface ComputerOptions {
   /** Run every command and file operation as this user (setpriv). The worker must be root. */
@@ -63,6 +69,7 @@ export interface ComputerOptions {
 
 export class LocalComputer implements Computer {
   private readonly env: Record<string, string>;
+  private sessionEnv: Record<string, string> = {};
 
   constructor(readonly root: string, private readonly opts: ComputerOptions = {}) {
     const env: Record<string, string> = {};
@@ -70,6 +77,9 @@ export class LocalComputer implements Computer {
     const home = opts.runAs?.home ?? root;
     this.env = { ...env, HOME: home, ...(opts.runAs ? { USER: opts.runAs.user, LOGNAME: opts.runAs.user } : {}) };
   }
+
+  /** The session's own variables: every command started from now on has exactly these besides the machine's. */
+  setEnv(env: Record<string, string>) { this.sessionEnv = Object.fromEntries(Object.entries(env).filter(([k]) => !REFUSED_SESSION_ENV.test(k))); }
 
   /** Paths are the computer's absolute paths, rooted at `root` on this machine. */
   private local(path: string): string {
@@ -93,7 +103,7 @@ export class LocalComputer implements Computer {
     const u = this.opts.runAs?.user;
     if (!u) return [args[0], args.slice(1)];
     const { uid, gid } = await this.userIds(u);
-    return ['setpriv', [`--reuid=${uid}`, `--regid=${gid}`, '--init-groups', '--', ...args]];
+    return [SETPRIV, [`--reuid=${uid}`, `--regid=${gid}`, '--init-groups', '--', ...args]];
   }
 
   /** Runs argv as the computer's user, with `input` on stdin; stdout as bytes, stderr as text. */
@@ -103,7 +113,7 @@ export class LocalComputer implements Computer {
       // Its own process group: a timeout or an interrupt kills the command and
       // everything it started. Killing only the shell leaves its children
       // holding stdout, and the call would wait for them to finish.
-      const child = spawn(cmd, rest, { cwd: opts.cwd ?? this.root, env: this.env, detached: true });
+      const child = spawn(cmd, rest, { cwd: opts.cwd ?? this.root, env: { ...this.env, ...this.sessionEnv }, detached: true });
       const out: Buffer[] = [];
       let stderr = '';
       let timedOut = false;

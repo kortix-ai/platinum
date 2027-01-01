@@ -1,0 +1,65 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "cli-open-links",
+  "pr": 4889,
+  "commit": "4017a6b4f3c0b0a0f6f37c745adae50980a816e4",
+  "claim": "Links reach the browser as one argument and without a shell, and 0 of 6 links that are not plain https are opened, where all 6 were before.",
+  "metrics": [
+    {
+      "name": "links that are not plain https and were handed to the browser",
+      "unit": "links",
+      "before": 6,
+      "after": 0,
+      "n": 6,
+      "where": "local",
+      "source": "pt open with PLATINUM_WEB_URL set to each of 6 such links and a stand-in xdg-open that records the call; before is the source of ffec800c9"
+    },
+    {
+      "name": "ways to open a private preview without a working browser that print its access token",
+      "unit": "ways",
+      "before": 3,
+      "after": 0,
+      "n": 4,
+      "where": "dev",
+      "source": "pt sandbox open ID 8000 on a throwaway sandbox of api-dev.platinum.dev, with no xdg-open and with one that exits 3, each with and without --quiet; before is the source of 0c0fa854c"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_cli_open_links.py::cli.open_links",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 giga.py run --target dev --match cli.open_links",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/cli/src of a2742cc69: the plain http link was handed to the browser"
+    },
+    {
+      "id": "packages/cli/test/open-link.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/open-link.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with packages/cli/src of a2742cc69: 1 pass, 13 fail; on Windows the stand-in saw cmd /c start"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "4017a6b4f3c0b0a0f6f37c745adae50980a816e4",
+      "result": "pass",
+      "detail": "cli.open_links passed: pt open for api-dev.platinum.dev handed its https dashboard link to a stand-in browser as one argument, and a plain http link was printed only.",
+      "source": "cd verify/giga && python3 giga.py run --target dev --match cli.open_links, run 20261223T154020-5060b7"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a real Windows or macOS computer",
+      "why": "the tests ran on Linux, with the process call replaced for the other two systems"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. It changes only the CLI."
+}

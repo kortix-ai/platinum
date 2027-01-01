@@ -8,8 +8,8 @@ reply out without parsing it.
 
 The check sets the run's org to 256 with the operator key (meta.admin_key_file), waits for every control
 plane to load it, writes 64 MiB of random bytes in one sandbox, reads them back with `base64 < /tmp/f`,
-and holds the decoded bytes to the guest's own sha256sum. The org's previous value is put back. Other
-checks of the org are not affected: its small commands reserve nothing. Skips without the key, and when
+and holds the decoded bytes to the guest's own sha256sum. The org's previous value is put back. It
+runs alone, as that cap holds for every command of the org meanwhile. Skips without the key, and when
 the sandbox's host agent predates the per-call cap (it answers the usual 413 at 16 MiB).
 """
 from __future__ import annotations
@@ -45,7 +45,8 @@ def _patch(ctx, admin, org, body):
     return b
 
 
-@check("exec.large_output_per_org", "exec", kind="correctness", cost="light", needs=("fleet",))
+# Alone: while it runs, exec.output_over_cap on the same org would get its 64 MiB instead of the 413.
+@check("exec.large_output_per_org", "exec", kind="correctness", cost="light", needs=("fleet",), serial=True)
 def large_output_per_org(ctx):
     """With execOutputMaxMiB 256 on the org, `base64 < /tmp/f` of a 64 MiB file comes back whole in one exec
     (~85 MiB of stdout) and decodes to the guest's bytes: same length, same sha256."""
