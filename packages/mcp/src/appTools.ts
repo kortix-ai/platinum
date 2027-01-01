@@ -797,7 +797,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       keys: z.record(z.string(), z.enum(['secret', 'plain'])), deployment: refOut, truncated: z.boolean(),
     },
     annotations: { destructiveHint: true, idempotentHint: false },
-  }, async ({ app_id, target, set, unset, wait }) => {
+  }, async ({ app_id, target, set, unset, wait }, extra) => {
     try {
       const setKeys = Object.keys(set ?? {});
       const unsetKeys = [...new Set(unset ?? [])];
@@ -806,7 +806,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       if (both.length) throw refuse(`a key cannot be both set and unset: ${namesLine(both)}`);
       const field = target === 'build' ? 'build_env' : 'runtime_env';
       const patch: AppUpdateOptions = { env_mode: 'merge', [field]: envDelta(set, unsetKeys) };
-      const r = await client.apps.update(app_id, patch, { waitForLive: wait });
+      const r = await client.apps.update(app_id, patch, { waitForLive: wait, signal: extra.signal });
       const notLive = waitedNotLive(r.deployment, wait);
       if (notLive) throw notLive;
       const deployment = refOf(r.deployment);
@@ -834,9 +834,9 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
     },
     outputSchema: { app_id: z.string(), restoring: z.number().nullable(), deployment: refOut, release_cmd_may_have_run: ranOut },
     annotations: { destructiveHint: true, idempotentHint: false },
-  }, async ({ app_id, to_release, to_deployment_id, wait }) => {
+  }, async ({ app_id, to_release, to_deployment_id, wait }, extra) => {
     try {
-      const r = await client.apps.rollback(app_id, { to_release, to_deployment_id }, { waitForLive: wait });
+      const r = await client.apps.rollback(app_id, { to_release, to_deployment_id }, { waitForLive: wait, signal: extra.signal });
       const notLive = waitedNotLive(r.deployment, wait);
       if (notLive) throw notLive;
       const deployment = refOf(r.deployment);
@@ -916,10 +916,10 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
     },
     outputSchema: { ...appOut, created: z.boolean(), deployment: refOut, env_keys: z.array(z.string()), truncated: z.boolean(), note: z.string().optional() },
     annotations: { destructiveHint: true, idempotentHint: false, openWorldHint: true },
-  }, async (a) => {
+  }, async (a, extra) => {
     let app: AppInfo | null = null;
     try {
-      const wait = { waitForLive: a.wait };
+      const wait = { waitForLive: a.wait, signal: extra.signal };
       if (!a.app_id) {
         if (!a.slug || (a.port === undefined && a.source?.kind !== 'git' && a.access_mode !== 'none')) throw refuse('a new app needs slug and port; only one from a git repository, or with access_mode none, can leave port out (or pass app_id to deploy an existing one)');
         const spec: AppCreateOptions = { slug: a.slug, ...(a.port === undefined ? {} : { port: a.port }) };
