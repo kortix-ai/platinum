@@ -713,9 +713,10 @@ async function settleStrandedMount(sandboxId: string, m: typeof volumeMounts.$in
   const now = opts.now ?? Date.now();
   if (!m || !m.hostId || !['mounted', 'unmounting', 'unflushed'].includes(m.state)) return 'skipped';
   const [sbx] = await db.select({ state: sandboxes.state, metadata: sandboxes.metadata }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
-  // Stopped, or claimed by the start that asks (sandboxes.ts sets 'starting'
-  // before it re-points the root mount): never a sandbox that runs.
-  if (!sbx || !['stopped', 'starting', 'failed-start'].includes(sbx.state)) return 'skipped';
+  // Stopped, or claimed by the start that asks (sandboxes.ts sets 'starting',
+  // or 'unarchiving' for an archived one, before it re-points the root mount):
+  // never a sandbox that runs.
+  if (!sbx || !['stopped', 'starting', 'unarchiving', 'failed-start'].includes(sbx.state)) return 'skipped';
   const rs = (sbx.metadata as any)?.restart;
   const [h] = await db.execute(sql`SELECT state, last_heartbeat AS "lastHeartbeat" FROM hosts WHERE id = ${m.hostId}`) as any[];
   const force = fencedRelease({
