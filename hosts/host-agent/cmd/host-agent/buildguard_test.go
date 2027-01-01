@@ -53,6 +53,9 @@ func withBuildSlice(t *testing.T, on bool) {
 	oldStart := startBuildSlice
 	startBuildSlice = func() error { return errors.New("no systemd in tests") }
 	t.Cleanup(func() { startBuildSlice = oldStart })
+	oldSlice := startSlice
+	startSlice = func(string) error { return errors.New("no systemd in tests") }
+	t.Cleanup(func() { startSlice = oldSlice })
 	// A clean status between tests.
 	setBuildGuardStatus(buildGuardStatus{})
 	buildGuardMu.Lock()

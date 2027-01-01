@@ -2,7 +2,7 @@
 // reads it (app/dashboard/_apps/previews-page.tsx). No React, no fetch, like lib/apps.ts (test/app-previews.test.tsx).
 
 import {
-  appsHref, deploymentState, envChanged, ERROR_TITLE, errorOf, fmtMem, isActive, isAsleep, repoName, runtimePatch, runtimeRows, shortSha,
+  appsHref, deploymentState, envChanged, ERROR_TITLE, errorOf, extraUrls, fmtMem, isActive, isAsleep, repoName, runtimePatch, runtimeRows, shortSha,
   type AccessMode, type App, type Deployment, type EnvMask, type EnvRow, type StepStatus, type Tone,
 } from './apps';
 
@@ -10,7 +10,7 @@ import {
 export type PullRequest = {
   number: number; url: string; title: string | null; author: string | null; branch: string | null; sha: string | null; updated_at: string | null;
   /** The app that is its preview: the commit its address serves, and its newest deployment. */
-  preview: { id: string; slug: string; url: string; state: string; health: string; live_sha: string | null; deployment: Deployment | null } | null;
+  preview: { id: string; slug: string; url: string; port_urls?: Record<string, string>; state: string; health: string; live_sha: string | null; deployment: Deployment | null } | null;
   /** Its newest commit is not deployed yet. `message` says why, in words to be shown as they are. */
   waits: { code: string; message: string; until: string | null } | null;
   held: boolean;
@@ -68,6 +68,8 @@ export const pullTitle = (p: PullRequest) => p.title || `Pull request ${p.number
 export const pullAbout = ({ branch, sha, author }: PullRequest) => [branch && sha ? `${branch} at ${shortSha(sha)}` : branch, author].filter(Boolean).join(', ');
 /** The pull request that an app is a preview of, on GitHub. */
 export const pullUrl = (a: App): string | null => (a.preview_of && repoOf(a) ? `https://github.com/${repoOf(a)}/pull/${a.preview_of.pull_request}` : null);
+/** Where a preview answers beside its own address (lib/apps.ts extraUrls), once it serves a commit. */
+export const previewUrls = ({ preview: p }: PullRequest): ReturnType<typeof extraUrls> => (p?.live_sha ? extraUrls(p) : []);
 /** The number as people type it, `#` and all. */
 export const pullNumber = (v: string): number | null => (/^#?[1-9]\d{0,8}$/.test(v.trim()) ? Number(v.trim().replace('#', '')) : null);
 /** The list with what became of one of its pull requests. One it lacks comes with the next read, at its place. */
@@ -96,11 +98,12 @@ export function previewsBlocked(a: App, d: Previews): Blocked | null {
     return approve ? { title, paused, off: true, text: `The GitHub App waits for a permission on ${repo}.`, link: { label: 'Approve on GitHub', href: approve, github: true } }
       : { title, paused, off: true, text: `The GitHub App has no access to the pull requests of ${repo}.`, link: { label: 'GitHub accounts', href: appsHref({ page: 'github' }), github: true } };
   }
+  if (a.access_mode === 'none') return { title: 'This app has no address', paused: false, off: true, text: 'A preview is there to be looked at. Give the app an address first.', link: settings };
   if (!d.limits.at_once) return { title: 'This app is too large for previews', paused: false, off: true, text: `It has ${previewSize(d.estimate)}. Previews can take half of the organization’s pool, each with room for two VMs.`, link: settings };
   return d.paused_by ? { title, paused, off: false, text: `The app is built from another repository or connection since. Turn them on again for ${repo}.` } : null;
 }
 export const previewSize = (e: Previews['estimate']) => `${e.cpu} vCPU, ${fmtMem(e.ram_mb)}`;
-export const OPENED_BY: Record<AccessMode, string> = { public: 'Anyone', password: 'Whoever has the app’s password', token: 'Whoever has the app’s token' };
+export const OPENED_BY: Record<AccessMode, string> = { public: 'Anyone', password: 'Whoever has the app’s password', token: 'Whoever has the app’s token', none: 'Nobody' };
 /** Who gets no preview, and what of the app is not in one. */
 export const leftOut = (a: App, domains: number): string =>
   ['Forks', Object.keys(a.volumes ?? {}).length > 0 && 'volumes', !!a.release_cmd?.length && 'the release command', domains > 0 && 'custom domains'].filter(Boolean).join(', ');

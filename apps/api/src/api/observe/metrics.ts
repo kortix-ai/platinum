@@ -24,7 +24,7 @@ export type AppMetrics = {
   /** The oldest first. A time nothing was measured in, as while the app was asleep, has none. */
   points: Array<{
     /** Epoch seconds. */ t: number;
-    cpu_pct: number | null; mem_mb: number | null; vms?: number; mem_limit_mb?: number | null;
+    cpu_pct: number | null; mem_mb: number | null; vms?: number; mem_limit_mb?: number | null; mem_own_mb?: number; mem_own_limit_mb?: number;
     /** Of the VM whose disk was fullest. */ disk_used_mb: number | null; disk_limit_mb: number | null;
   }>;
   step_s: number;

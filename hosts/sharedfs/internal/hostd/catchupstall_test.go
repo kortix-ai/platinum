@@ -54,19 +54,23 @@ func TestCatchupHandoffRingMovedOn(t *testing.T) {
 	t.Cleanup(func() { testAfterCatchup = nil })
 	s.connect(t, r.hOps, "s", "e1")
 	<-stalled
+	last := ""
 	for i := 60; i < 70; i++ {
-		add(i)
+		last = add(i)
 	}
+	// A write's answer can come before its event. Events that still come once
+	// the writer goes on could push it out of so short a ring as a slow guest.
+	waitFor(t, "the ring at the last event", func() bool { return r.h.vols["hv"].ring.resumeStamp() >= last })
 	close(release)
 	deadline := time.Now().Add(10 * time.Second)
 	for len(s.l.names()) < len(want) && time.Now().Before(deadline) {
 		time.Sleep(5 * time.Millisecond)
 	}
 	time.Sleep(50 * time.Millisecond)
-	checkStream(t, "catch-up handoff", s.l.names(), want)
 	if s.l.resyncs != 0 {
-		t.Fatalf("resyncs=%d", s.l.resyncs)
+		t.Fatalf("resyncs=%d: got %d of %d events", s.l.resyncs, len(s.l.names()), len(want))
 	}
+	checkStream(t, "catch-up handoff", s.l.names(), want)
 }
 
 // The catch-up hands the guest off at the ring's oldest element, the next
