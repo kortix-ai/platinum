@@ -14,9 +14,7 @@ import { appRuntime, appVms, apps } from './schema';
 import type { AppRow } from './state';
 import { servesApp } from './serving';
 
-/** Minutes the app's VM may idle before it sleeps; 0 = always on. */
-export const sleepMinutesOf = (a: Pick<AppRow, 'sleepAfterMinutes'>): number =>
-  a.sleepAfterMinutes && a.sleepAfterMinutes > 0 ? a.sleepAfterMinutes : 0;
+export { sleepMinutesOf } from './state';
 
 /**
  * Leave to wake one app's VM for a visit. The start is claimed under claim(),

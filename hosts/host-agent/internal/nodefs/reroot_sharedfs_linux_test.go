@@ -36,10 +36,7 @@ func TestRerootOntoANewSharedfsClient(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	dirf, err := os.Open(g.path("d"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	dirf := openFile(t, g.path("d"), os.O_RDONLY)
 	defer dirf.Close()
 	first, err := dirf.Readdirnames(10)
 	if err != nil {

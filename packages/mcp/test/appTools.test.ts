@@ -89,7 +89,7 @@ describe('app tools: registration', () => {
     expect(await names(['read'])).toEqual(['app_domains_list', 'app_get', 'app_list', 'app_logs', 'app_status']);
     expect(await names(['write'])).toEqual(['app_env', 'app_lifecycle', 'app_rollback']);
     expect(await names(['exec'])).toEqual(['app_exec']);
-    expect(await names(['manage'])).toEqual(['app_delete', 'app_deploy', 'app_domain_add', 'app_domain_remove', 'app_domain_verify']);
+    expect(await names(['manage'])).toEqual(['app_delete', 'app_deploy', 'app_deploy_hook', 'app_domain_add', 'app_domain_remove', 'app_domain_verify']);
     expect(await names([...ALL_PERMISSIONS], { confinedSandboxId: 'sbx_c' })).toEqual([]);
     const all = await list([...ALL_PERMISSIONS]);
     const ann = (n: string) => all.find((t) => t.name === n)!.annotations!;
@@ -162,6 +162,18 @@ describe('app tools: environment', () => {
     const ok = await callTool(client, 'app_env', { app_id: AID, set: { MODE: PLAIN }, wait: true });
     expect(ok.isError).toBeFalsy();
     expect((ok.structuredContent as any).deployment).toEqual({ id: 'dpl_3', seq: 3, status: 'live' });
+    await close();
+  });
+
+  it('app_get shows the size an app gets where none was set, and what an API that does not say it leaves open', async () => {
+    let over: Record<string, unknown> = { ramMb: 1024, size: { cpu: 1, ram_mb: 1024, disk_gb: 2 } };
+    const { client, close } = await connect([{ method: 'GET', path: `/v1/apps/${AID}`, respond: () => ({ json: detail(over) }) }]);
+    const said = async () => { const r = await callTool(client, 'app_get', { app_id: AID }); return [r.text.split('\n').find((l) => l.startsWith('size: ')), (r.structuredContent as any).size]; };
+    expect(await said()).toEqual(['size: cpu=1 (default) ram_mb=1024 disk_gb=2 (default) replicas=1', over.size]);
+    over = { ramMb: 1024 };
+    expect(await said()).toEqual(['size: cpu=default ram_mb=1024 disk_gb=default replicas=1', null]);
+    over = { size: null };
+    expect(await said()).toEqual(['size: none: a static site has no VM', null]);
     await close();
   });
 
@@ -283,7 +295,7 @@ describe('app tools: errors by code, never the API text', () => {
     ]);
     const r = await callTool(client, 'app_deploy', { slug: 'web', port: 3000, source: { kind: 'image', image: 'nginx:1.27' } });
     expect(r.isError).toBe(true);
-    expect(r.text).toBe('Error: Error (400 bad_source): the source cannot be built: check the image, repository, branch or build context.');
+    expect(r.text).toBe('Error: Error (400 bad_source): the source cannot be built: check the image and its login, repository, branch or build context.');
     expect(errorOf(r)).toEqual({ status: 400, code: 'bad_source' });
     expect(leaks(r)).toEqual([]);
     await close();
@@ -413,6 +425,35 @@ describe('app tools: deploy', () => {
     await close();
   });
 
+  it('a new app from a git repository needs no port, and none is sent; one from an image does', async () => {
+    const { m, client, close } = await connect([{ method: 'POST', path: '/v1/apps', respond: () => ({ status: 201, json: app({ deployment: ref }) }) }]);
+    const made = { slug: 'web', source: { kind: 'git', repo: 'https://github.com/me/shop' } };
+    expect((await callTool(client, 'app_deploy', made)).isError).toBeFalsy();
+    expect((await callTool(client, 'app_deploy', { slug: 'web', source: { kind: 'image', image: 'nginx:1.27' } })).text).toContain('needs slug and port');
+    expect(m.calls.map((c) => c.body)).toEqual([made]);
+    await close();
+  });
+
+  it('app_deploy_hook answers the key once and says that it is a secret; it ends the hook an app has only when asked to', async () => {
+    let deploy_hook: { created_at: string } | null = null;
+    const created_at = '2026-12-28T10:00:00Z', at = `/v1/apps/${AID}/deploy-hook`;
+    const { m, client, close } = await connect([
+      { method: 'GET', path: `/v1/apps/${AID}`, respond: () => ({ json: app({ deploy_hook }) }) },
+      { method: 'POST', path: at, respond: () => ({ status: 201, json: { path: `${at}/run?key=the-key`, created_at } }) },
+      { method: 'DELETE', path: at, respond: () => ({ json: { deploy_hook: null } }) },
+    ]);
+    const call = (action: string) => callTool(client, 'app_deploy_hook', { app_id: AID, action });
+    const made = await call('create');
+    expect(made.structuredContent).toMatchObject({ url: `http://mock${at}/run`, key: 'the-key', created_at });
+    expect(made.text).toMatch(/Authorization: Bearer the-key[^]*is a secret, shown this once/);
+    deploy_hook = { created_at };
+    expect((await call('create')).text).toContain('Nothing was changed');
+    expect((await callTool(client, 'app_get', { app_id: AID })).structuredContent).toMatchObject({ deploy_hook });
+    expect([(await call('replace')).isError ?? false, (await call('remove')).isError ?? false]).toEqual([false, false]);
+    expect(m.calls.filter((c) => c.method !== 'GET').map((c) => `${c.method} ${c.path}`)).toEqual([`POST ${at}`, `POST ${at}`, `DELETE ${at}`]);
+    await close();
+  });
+
   it('app_deploy with app_id and env sends only those keys with env_mode merge, and deploys again when the edit queued nothing', async () => {
     const { m, client, close } = await connect([
       { method: 'PATCH', path: `/v1/apps/${AID}`, respond: () => ({ json: app({ redeploy_queued: false }) }) },
@@ -425,6 +466,18 @@ describe('app tools: deploy', () => {
     expect(m.calls[0].body).toEqual({ sleep_after_minutes: 0, env_mode: 'merge', runtime_env: { MODE: { value: PLAIN } } });
     expect((r.structuredContent as any).deployment).toEqual(ref);
     expect(leaks(r)).toEqual([]);
+    await close();
+  });
+
+  it('an app with no address is made, and what would show its URL says that it has none', async () => {
+    const none = { access_mode: 'none', url: '' };
+    const { m, client, close } = await connect([
+      { method: 'PATCH', path: `/v1/apps/${AID}`, respond: () => ({ json: app({ ...none, redeploy_queued: false }) }) },
+      { method: 'GET', path: `/v1/apps/${AID}`, respond: () => ({ json: detail(none) }) },
+    ]);
+    expect((await callTool(client, 'app_deploy', { app_id: AID, access_mode: 'none' })).isError).toBeFalsy();
+    expect(m.calls[0]!.body).toEqual({ access_mode: 'none' });
+    expect((await callTool(client, 'app_get', { app_id: AID })).text).toContain('url: (none: the app has no address)');
     await close();
   });
 

@@ -2,9 +2,10 @@
 // what a refused one answers, what is cut from Chromium's events, and the WebSocket relay over
 // real sockets (a fake Chromium on one side, a raw client on the other).
 
-import { afterEach, expect, test } from 'bun:test';
+import { afterEach, expect, spyOn, test } from 'bun:test';
 import { createServer, connect, type Socket } from 'node:net';
 import { hostname, networkInterfaces } from 'node:os';
+import { createSecureContext } from 'node:tls';
 import { POLICIES, type Policy } from '../liveScope';
 
 type Verdict = { forward?: string; reply?: string };
@@ -833,6 +834,17 @@ test('the policy proof\'s certificate: self-signed for 127.0.0.1, valid now, mad
   expect(new Date(x.validFrom).getTime()).toBeLessThan(Date.now());
   expect(new Date(x.validTo).getTime()).toBeGreaterThan(Date.now() + 3600e3);
   expect(new X509Certificate(b.cert).serialNumber).not.toBe(x.serialNumber);
+});
+
+test('the policy proof\'s certificate is one TLS takes, whatever its serial number: without one the proof fails, and the client is refused', () => {
+  const crypto = require('node:crypto') as typeof import('node:crypto'), random = spyOn(crypto, 'randomBytes');
+  try {
+    for (const [first, second] of [[0x00, 0x00], [0x00, 0x7f], [0x80, 0x01], [0x00, 0x80], [0x7f, 0xff], [0xff, 0xff]]) {
+      random.mockImplementation(((n: number) => Buffer.from([first!, second!, ...Array(n - 2).fill(7)])) as never);
+      const c = filter.selfSignedCert();
+      expect(() => [new crypto.X509Certificate(c.cert), createSecureContext(c)]).not.toThrow();
+    }
+  } finally { random.mockRestore(); }
 });
 
 test('a restricted client can ask the filter its generation; a live link cannot, and the question never reaches Chromium', () => {

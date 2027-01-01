@@ -331,7 +331,7 @@ When `state` is `done`, `result` says how it ended:
 | `result` | Meaning |
 | --- | --- |
 | `converted` | The volume is a Drive now. `live_mounts` sandboxes switched; `pause_ms` is how long writes under the mount path were refused (`EPERM`) during the switch. No write is lost. |
-| `busy` | A running sandbox held the mount, such as a process with a file or its working directory there. The volume is still a Disk. Start the move again once that sandbox is stopped. |
+| `busy` | A running sandbox held the mount, such as a process with a file or its working directory there, or a sandbox with the mount was starting. The volume is still a Disk. Start the move again once that sandbox is stopped, or has started. |
 | `already` | The volume already had the target type. Nothing changed. |
 | `rolled_back` | A move to a Drive could not attach the Drive mounts. The volume is a Disk again. |
 | `blocked`, `failed` | The volume is still a Disk. `detail` says why. |
@@ -383,6 +383,7 @@ Some limits depend on your tier. `pt vol limits` shows your organization's value
 | Disk mounts per sandbox | 8 |
 | Mounts per sandbox, any type | 64 |
 | Live read/write mounts of one Drive | 10,000 by default |
+| File names on a Disk | UTF-8. The volume keeps other names as written, but a sandbox that already has the Disk mounted gets the file with the replacement character U+FFFD in place of each byte that is not UTF-8 |
 
 A full volume behaves like a full disk inside the sandbox. The other limits are on [Volume files](volumes-files.md#limits), [S3 API](volumes-s3.md#limits), [Bring your own bucket](volumes-buckets.md#limits) and [Branches](volumes-branches.md#limits).
 
