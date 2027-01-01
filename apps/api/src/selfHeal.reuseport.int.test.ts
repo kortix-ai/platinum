@@ -14,6 +14,8 @@
 //
 // Run this file on its own (CI: xargs -n1 bun test).
 
+import { readFileSync } from 'node:fs';
+import net from 'node:net';
 import { test, expect } from 'bun:test';
 
 /**
@@ -116,6 +118,45 @@ test('a blue-green handover under continuous load drops no request', async () =>
   expect(seen).toContain('green');
   // And after the incumbent stopped, only the peer answers.
   expect(seen[seen.length - 1]).toBe('green');
+});
+
+/**
+ * The instant the load test above can only hit by luck (on 2026-11-05 it lost one
+ * connection, "threw ConnectionRefused", and failed a deploy's suite): a connection
+ * the kernel has finished accepting for blue, that blue has not picked up yet, when
+ * blue closes. The child blocks its thread so nothing is accepted, the test connects,
+ * then the child closes blue. Unless net.ipv4.tcp_migrate_req is 1 (infra/deploy-bundle.sh
+ * sets it on every CP, tests.yml here) the kernel resets blue's share of them.
+ */
+const SWAP_WITH_A_FULL_QUEUE = `
+const serve = (port, colour) => Bun.serve({ port, reusePort: true, fetch: () => new Response(colour) });
+const blue = serve(0, 'blue');
+const green = serve(blue.port, 'green');
+console.log(blue.port);
+Bun.sleepSync(400);
+blue.stop();
+`;
+
+const askOnce = (port: number) =>
+  new Promise<string>((resolve) => {
+    const s = net.connect(port, '127.0.0.1');
+    let reply = '';
+    s.on('connect', () => s.write('GET / HTTP/1.0\r\n\r\n'));
+    s.on('data', (d) => (reply += d));
+    s.on('end', () => resolve(reply.slice(-5)));
+    s.on('error', (e: NodeJS.ErrnoException) => resolve(`lost: ${e.code ?? e.message}`));
+  });
+
+test.if(process.platform === 'linux')('a connection queued on the outgoing listener moves to the peer', async () => {
+  const child = Bun.spawn([process.execPath, '-e', SWAP_WITH_A_FULL_QUEUE], { stdout: 'pipe' });
+  try {
+    const { value } = await child.stdout.getReader().read();
+    const port = Number(new TextDecoder().decode(value).trim());
+    const replies = await Promise.all(Array.from({ length: 64 }, () => askOnce(port)));
+    expect(replies.filter((r) => r !== 'green')).toEqual([]);
+  } finally {
+    child.kill();
+  }
 });
 
 test('stopping the LAST listener is what breaks it — the test can detect a gap', async () => {
