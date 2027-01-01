@@ -3,9 +3,11 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import { act } from 'react';
 import { AppsTab, OfOrg } from '../app/dashboard/_apps/AppsTab';
+import { AllDeployments } from '../app/dashboard/_apps/across';
 import { AppPage } from '../app/dashboard/_apps/app-page';
 import { Chart } from '../app/dashboard/_apps/chart';
 import { NewApp } from '../app/dashboard/_apps/new-app';
+import { AppUrl } from '../app/dashboard/_apps/parts';
 import type { App, AppCustomDomain, AppTab, OrgVolume } from '../lib/apps';
 import { API_ORIGIN } from '../lib/site';
 import { previewsBlocked } from '../lib/appPreviews';
@@ -121,6 +123,32 @@ test('a new app is given a password or a token with its create; one that will no
     await press(/^Docker image$/); await type('Image', 'nginx:1.27');
     await act(async () => { node.querySelector('form').dispatchEvent(new (globalThis as any).window.Event('submit', { bubbles: true, cancelable: true })); });
     assert.deepEqual([sent.length, Object.keys(sent[3]).filter((k) => /access/.test(k))], [4, []], 'left alone');
+  });
+});
+
+test('a new app is given an extra port with its create; what will not do is said, and nothing is sent', async () => {
+  const sent: any[] = [];
+  const post = async (_: string, body: any) => { sent.push(body); throw { body: { code: 'slug_taken', error: "'shop--admin' is the name of an app already; give the port another name than 'admin'" } }; };
+  await mount({ get: async (p: string) => (p === '/v1/apps' ? [{ slug: 'docs', url: 'https://docs.apps.test/' }] : []), post }, <NewApp />, async ({ node, press, type, text }) => {
+    const deploy = () => act(async () => { node.querySelector('form').dispatchEvent(new (globalThis as any).window.Event('submit', { bubbles: true, cancelable: true })); });
+    const box = [...node.querySelectorAll('details')].find((d: any) => /^Extra port/.test(d.textContent)), [name, port] = box.querySelectorAll('input');
+    const fill = (f: any, v: string) => act(async () => { Object.getOwnPropertyDescriptor(Object.getPrototypeOf(f), 'value')!.set!.call(f, v); f.dispatchEvent(new (globalThis as any).window.Event('input', { bubbles: true })); });
+    await press(/^Docker image$/); await type('Image', 'nginx:1.27');
+    await fill(name, 'admin'); await deploy();
+    assert.match(text(), /Enter the extra port, from 1 to 65535/);
+    await fill(port, '8080'); await deploy();
+    assert.match(text(), /8080 is the main port already/); assert.equal(sent.length, 0);
+    await fill(port, '9000');
+    assert.match(text(), /https:\/\/nginx--admin\.apps\.test\//); assert.match(box.querySelector('summary').textContent, /admin :9000$/);
+    await deploy();
+    // The address is another app's name: that is the port's, and not marked on the name of the app.
+    assert.deepEqual(sent[0].ports, { admin: 9000 }); assert.match(text(), /give the port another name than 'admin'/); assert.doesNotMatch(text(), /That name is taken/);
+    await fill(name, ''); await fill(port, ''); await deploy();
+    assert.ok(!('ports' in sent[1]));
+    // Without an address it has no second one either.
+    await fill(name, 'admin'); await fill(port, '9000'); await press(/^No address$/);
+    assert.ok(![...node.querySelectorAll('details')].some((d: any) => /^Extra port/.test(d.textContent)));
+    await deploy(); assert.ok(!('ports' in sent[2]));
   });
 });
 
@@ -258,6 +286,89 @@ test('an app with no address says so: nothing to open, no sleep to set, no domai
     await press(/^Docker image$/); await type('Image', 'nginx:1.27'); await press(/^5 min$/); await press(/^No address$/);
     await act(async () => { node.querySelector('form').dispatchEvent(new (globalThis as any).window.Event('submit', { bubbles: true, cancelable: true })); });
     assert.deepEqual([sent[1].access_mode, 'sleep_after_minutes' in sent[1]], ['none', false]);
+  });
+});
+
+test('an app that nobody opens shows a port, and what HTTP answers will do, only while it is asked over HTTP', async () => {
+  const sent: any[] = []; let now: App = { ...APP, access_mode: 'none', url: '', health_cmd: null, health_allow_auth: false };
+  const api = { get: reads(() => now), patch: async (_: string, body: any) => { sent.push(body); return now; } };
+  const line = 'Leave it empty if the app answers no HTTP.';
+  const shown = (node: any) => [/Port/.test([...node.querySelectorAll('label')].map((l: any) => l.textContent).join()), /Healthy on 401/.test(node.textContent), node.textContent.includes(line)];
+  await mount(api, page('settings'), async ({ node, type, press }) => {
+    assert.deepEqual(shown(node), [true, true, true]);
+    await type('Port', ''); await type('Health path', '');
+    assert.deepEqual(shown(node), [false, false, false]);
+    await press(/^Save/);   // the port that is not shown neither stops it nor is sent
+    assert.deepEqual(sent, [{ health_path: null }]);
+  });
+  now = { ...now, healthPath: null };
+  await mount(api, page('settings'), async ({ node, press, type }) => {
+    assert.deepEqual(shown(node), [false, false, false]);
+    await type('Health path', '/up'); assert.deepEqual(shown(node), [true, true, true]);
+    await type('Health command', 'pg_isready'); assert.deepEqual(shown(node), [false, false, false]);
+    await press(/^Public$/); assert.deepEqual(shown(node), [true, false, false], 'its address needs a port');
+    await type('Health command', ''); assert.deepEqual(shown(node), [true, true, false]);
+  });
+});
+
+test('the health path an app gets with an address is the one the page shows, and one that has an address already keeps what it has', async () => {
+  const sent: any[] = []; let now: App = { ...APP, access_mode: 'none', url: '', healthPath: null, health_cmd: null, health_allow_auth: false };
+  const api = { get: reads(() => now), patch: async (_: string, body: any) => { sent.push(body); return now; } };
+  const path = (node: any) => [...node.querySelectorAll('input')].find((i: any) => i.closest('.ui-field')?.textContent.startsWith('Health path'))?.placeholder;
+  const opens = async (typed: string | null, want: object) => mount(api, page('settings'), async ({ node, type, press, text }) => {
+    assert.equal(path(node), 'None: its program runs');
+    await press(/^Public$/); assert.equal(path(node), '/'); assert.match(text(), /Healthy on 401/);
+    if (typed) await type('Health path', typed);
+    await press(/^Save/); assert.deepEqual(sent.pop(), want);
+  });
+  await opens(null, { access_mode: 'public', health_path: '/' }); await opens('/up', { access_mode: 'public', health_path: '/up' });
+  now = { ...now, health_cmd: ['ask'] };
+  await mount(api, page('settings'), async ({ node, press }) => {
+    await press(/^Public$/); assert.equal(path(node), undefined, 'not asked while there is a command');
+    await press(/^Save/); assert.deepEqual(sent.pop(), { access_mode: 'public' });
+  });
+  now = { ...now, access_mode: 'public', url: 'https://shop.apps.test', health_cmd: null };
+  await mount(api, page('settings'), async ({ node, type, press, text }) => {
+    assert.equal(path(node), 'None: its program runs'); assert.doesNotMatch(text(), /Healthy on 401/);
+    await type('Display name', 'Shop'); await press(/^Save/); assert.deepEqual(sent.pop(), { name: 'Shop' });
+  });
+});
+
+test('an app that nobody opens has an extra port only if it has one saved, and that is not held against a port it does not show', async () => {
+  const sent: any[] = []; let now: App = { ...APP, port: 8080, access_mode: 'none', url: '', healthPath: null, health_cmd: null, ports: {} };
+  const api = { get: reads(() => now), patch: async (_: string, body: any) => { sent.push(body); return now; } };
+  await mount(api, page('settings'), async ({ text, press }) => {
+    assert.doesNotMatch(text(), /Extra port/); await press(/^Public$/); assert.match(text(), /Extra port/);
+  });
+  now = { ...now, ports: { admin: 8080 } };
+  await mount(api, page('settings'), async ({ text, type, press }) => {
+    assert.match(text(), /Extra port/);
+    await type('Name', 'ops'); await press(/^Save/); assert.deepEqual(sent, [{ ports: { ops: 8080 } }]);
+  });
+});
+
+test('how an app is asked whether it is well: a command, or whether its program runs, for one that nobody opens', async () => {
+  const sent: any[] = []; let now: App = { ...APP, access_mode: 'none', url: '', health_cmd: null };
+  const patch = async (_: string, body: any) => { sent.push(body); now = { ...now, ...(body.health_cmd !== undefined ? { health_cmd: body.health_cmd } : {}), ...(body.health_path !== undefined ? { healthPath: body.health_path } : {}) }; return { ...now, redeploy_queued: false }; };
+  await mount({ get: reads(() => now), patch }, page('settings'), async ({ node, press, type }) => {
+    await type('Health path', ''); await press(/^Save$/);
+    assert.deepEqual(sent.pop(), { health_path: null });
+    const cmd = node.querySelector('textarea[aria-label="Health command"]');
+    await act(async () => { Object.getOwnPropertyDescriptor(Object.getPrototypeOf(cmd), 'value')!.set!.call(cmd, 'pg_isready -q'); cmd.dispatchEvent(new (globalThis as any).window.Event('input', { bubbles: true })); });
+    await press(/^Save$/);
+    assert.deepEqual(sent.pop(), { health_cmd: ['pg_isready', '-q'] }, 'and the path is not sent again');
+  });
+  const shows = (app: Partial<App>, ...says: RegExp[]) => mount({ get: async (p: string) => (p === '/v1/apps/app_1' ? { ...now, state: 'degraded', currentDeploymentId: 'dpl_1', deployments: [{ id: 'dpl_1', seq: 1, status: 'live' }], ...app } : p.includes('/metrics') ? { points: [] } : []) },
+    <AppPage route={{ page: 'app', id: 'app_1', tab: 'overview' }} />, async ({ text }) => { for (const s of says) assert.match(text(), s); });
+  await shows({ healthPath: null, health_cmd: null }, /Its program runs/, /The program is not running/);
+  await shows({ healthPath: null, health_cmd: ['pg_isready', '-q'] }, /pg_isready -q does not exit 0/);
+  await shows({ healthPath: '/up', health_cmd: null }, /:80\/up/, /\/up on port 80 does not answer 2xx or 3xx/);
+  await mount({ get: async () => [], post: async (_: string, body: any) => { sent.push(body); throw { body: { error: 'no' } }; } }, <NewApp />, async ({ node, press, type, text }) => {
+    const deploy = () => act(async () => { node.querySelector('form').dispatchEvent(new (globalThis as any).window.Event('submit', { bubbles: true, cancelable: true })); });
+    await press(/^Docker image$/); await type('Image', 'postgres:17'); await press(/^No address$/);
+    assert.doesNotMatch(text(), /Health path/);
+    await deploy(); await type('Health command', 'pg_isready -q'); await deploy(); await press(/^Public$/); await deploy();
+    assert.deepEqual(sent.map((b) => [b.port, b.health_path, b.health_cmd]), [[undefined, undefined, undefined], [undefined, undefined, ['pg_isready', '-q']], [8080, '/', undefined]]);
   });
 });
 
@@ -547,6 +658,111 @@ test('a chart of several lines names each, says which one has no sample, and bre
   });
 });
 
+test('a command that the API took is no reason to refuse another edit in Settings, however long it is as one line', async () => {
+  const long = ['run', 'x'.repeat(3000), 'y'.repeat(3000)], sent: any[] = [];
+  let app: App = { ...APP, start_cmd: long, release_cmd: long, health_cmd: long };
+  const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ...body }); };
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ type, press }) => { await type('Display name', 'Shop'); await press(/^Save/); });
+  assert.deepEqual(sent, [{ name: 'Shop' }]);
+});
+
+test('the login of an image is asked for behind Private image, kept by its user name, and its password never comes back', async () => {
+  const image = 'r.example.com/acme/web:1', sent: any[] = [];
+  let app: App = { ...APP, source: { kind: 'image', image } };
+  const patch = async (_: string, body: any) => { sent.push(body.source); const { token, ...s } = { image: (app.source as any).image, ...body.source }; return (app = { ...app, source: s.username ? { ...s, has_token: true } : s }); };
+  const labels = (node: any) => [...node.querySelectorAll('label')].map((l: any) => l.textContent);
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ node, press, type }) => {
+    assert.ok(!labels(node).some((l) => /^User name/.test(l)), 'closed until it is asked for');
+    await press(/^Private image$/); await type('User name', 'robot'); await press(/^Save/);
+    assert.match(node.textContent, /Enter the password or access token/); assert.deepEqual(sent, []);
+    await type('Password or access token', 'open sesame'); await press(/^Save/);
+  });
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ node, press, type }) => {
+    const secret = node.querySelector('input[type="password"][autocomplete="new-password"][placeholder^="Stored"]');
+    assert.equal(secret.value, ''); assert.doesNotMatch(node.innerHTML, /open sesame/);
+    const offers = () => [!!node.querySelector('input[type="password"][placeholder^="Stored"]'), /Clear it to remove the login/.test(node.textContent)];
+    await type('Image', 'r.example.com/acme/api:1'); assert.deepEqual(offers(), [false, true]);
+    await press(/^Save/); assert.match(node.textContent, /Enter the password or access token/); assert.equal(sent.length, 1);
+    await type('Image', 'r.example.com/acme/web:2'); assert.deepEqual(offers(), [true, true]); await press(/^Save/);
+  });
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ press, type }) => { await type('User name', ''); await press(/^Save/); });
+  assert.deepEqual(sent, [{ kind: 'image', image, username: 'robot', token: 'open sesame' }, { kind: 'image', image: 'r.example.com/acme/web:2', username: 'robot' }, { kind: 'image', token: null }]);
+});
+
+test('a password typed before its user name stays, the bar says a login alone deploys nothing, and one added elsewhere shows', async () => {
+  const image = 'r.example.com/acme/web:1', sent: any[] = [], live = { deployments: [{ id: 'dpl_1', seq: 1, status: 'live' } as any], currentDeploymentId: 'dpl_1' };
+  let app: App = { ...APP, ...live, source: { kind: 'image', image } };
+  const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, source: { kind: 'image', image, username: 'robot', has_token: true } }); };
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ press, type, field, text, button, settle }) => {
+    await settle(); await press(/^Private image$/);
+    for (const typed of ['o', 'op', 'open sesame']) { await type('Password or access token', typed); assert.equal(field('Password or access token').value, typed); }
+    await type('User name', 'robot'); assert.equal(field('Password or access token').value, 'open sesame');
+    assert.match(text(), /does not redeploy the app\. The login is used from the next deploy/); assert.doesNotMatch(text(), /Save and redeploy|Saving redeploys/); assert.ok(button(/^Save$/));
+    await type('Image', 'r.example.com/acme/web:2'); assert.match(text(), /Saving redeploys the app/); assert.ok(button(/^Save and redeploy$/));
+    await type('Image', image); await press(/^Save$/);
+  });
+  assert.deepEqual(sent, [{ source: { kind: 'image', image, username: 'robot', token: 'open sesame' } }]);
+  app = { ...app, source: { kind: 'image', image } };
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ settle, node, field }) => {
+    await settle(); assert.equal(node.querySelector('input[type="password"]'), null);
+    app = { ...app, source: { kind: 'image', image, username: 'robot', has_token: true } };
+    await act(async () => { const { document: page, Event } = (globalThis as any).window; page.dispatchEvent(new Event('visibilitychange')); }); await settle();
+    assert.equal(field('User name').value, 'robot');
+  });
+  await mount({ get: async () => [] }, <NewApp />, async ({ press, type, field }) => {
+    await press(/^Docker image$/); await press(/^Private image$/); await type('Password or access token', 'open'); await type('Image', image);
+    assert.equal(field('Password or access token').value, 'open');
+  });
+});
+
+test('saving a login does not bring back an image that the app had when the page was opened, and keeps what was typed', async () => {
+  const one = 'r.example.com/acme/web:1', two = 'r.example.com/acme/web:2', sent: any[] = [];
+  let app: App = { ...APP, source: { kind: 'image', image: one, username: 'robot', has_token: true } };
+  const patch = async (_: string, body: any) => { sent.push(body); return app; };
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ press, type, field, text }) => {
+    await type('Password or access token', 'open sesame'); await type('Display name', 'Shop');
+    app = { ...app, source: { kind: 'image', image: two, username: 'robot', has_token: true } };
+    await press(/^Save/);
+    assert.deepEqual(sent, []); assert.match(text(), /was given another image while this page was open/);
+    assert.deepEqual([field('Image').value, field('User name').value, field('Password or access token').value, field('Display name').value], [two, 'robot', 'open sesame', 'Shop']);
+    await press(/^Save/);
+  });
+  assert.deepEqual(sent, [{ source: { kind: 'image', image: two, username: 'robot', token: 'open sesame' }, name: 'Shop' }]);
+  // An image that was typed here is meant, and a repository by now takes no login of an image.
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ press, type, text }) => {
+    await type('Image', one); app = { ...app, source: { kind: 'image', image: 'nginx:1.27' } }; await press(/^Save/);
+    assert.deepEqual(sent.splice(0).slice(1), [{ source: { kind: 'image', image: one, username: 'robot' } }]);
+    assert.doesNotMatch(text(), /another image while/);
+  });
+  app = { ...app, source: { kind: 'image', image: one, username: 'robot', has_token: true } };
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ press, type, text }) => {
+    await type('Password or access token', 'open sesame'); app = { ...app, source: { kind: 'git', repo: 'https://github.com/acme/shop' } }; await press(/^Save/);
+    assert.deepEqual(sent, []); assert.match(text(), /another image while/);
+  });
+});
+
+test('the login of an image, a health command and no address are one edit, which redeploys the app; the login alone does not', async () => {
+  const image = 'r.example.com/acme/db:1', login = { kind: 'image', image, username: 'robot', token: 'open sesame' }, sent: any[] = [];
+  let app: App = { ...APP, access_mode: 'public', health_cmd: null, source: { kind: 'image', image }, deployments: [{ id: 'dpl_1', seq: 1, status: 'live' } as any], currentDeploymentId: 'dpl_1' };
+  const patch = async (_: string, body: any) => { sent.push(body); return app; };
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ press, type, text, button, settle }) => {
+    await settle(); await press(/^Private image$/); await type('User name', 'robot'); await type('Password or access token', 'open sesame');
+    assert.ok(button(/^Save$/)); assert.match(text(), /does not redeploy the app/);
+    await type('Health command', 'pg_isready -q'); await press(/^No address$/); await press(/^Save and redeploy$/);
+  });
+  assert.deepEqual(sent, [{ source: login, health_cmd: ['pg_isready', '-q'], access_mode: 'none' }]);
+});
+
+test('a password without its user name is asked about, also when another change is saved with it', async () => {
+  const sent: any[] = [];
+  await mount({ get: reads(() => APP), patch: async (_: string, body: any) => { sent.push(body); return APP; } }, page('settings'), async ({ press, type, text }) => {
+    await press(/^Private image$/); await type('Password or access token', 'open sesame'); await type('Display name', 'Shop'); await press(/^Save/);
+    assert.deepEqual(sent, []); assert.match(text(), /Enter the user name/);
+    await type('Password or access token', ''); await press(/^Save/);
+  });
+  assert.deepEqual(sent, [{ name: 'Shop' }]);
+});
+
 for (const [label, field] of [['Release command', 'release_cmd'], ['Start command', 'start_cmd']]) test(`the ${label.toLowerCase()} is saved from Settings, and is not there with an API that has none`, async () => {
   let app: App = { ...APP, [field]: null }; const sent: any[] = [];
   const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ...body }); };
@@ -582,8 +798,40 @@ test('an app without a size shows the one it gets, marked as the default, and on
   assert.deepEqual(await seen({}), ['Default', 'Default', '', 'Default']);
 });
 
+test('the extra port is saved from Settings with its address in sight, and is not there with an API that has none', async () => {
+  let app: App = { ...APP }; const sent: any[] = [], heads = (node: any) => [...node.querySelectorAll('.ap-form h2')].map((h: any) => h.textContent);
+  const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ...body }); };
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ node }) => assert.ok(!heads(node).includes('Extra port')));
+  app = { ...APP, ports: {}, port_urls: {} };
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ node, press, text }) => {
+    assert.ok(heads(node).includes('Extra port')); assert.ok(!text().includes('shop--'));
+    const [name, port] = node.querySelectorAll('input[placeholder="admin"], input[placeholder="9000"]');
+    const fill = (box: any, value: string) => act(async () => { Object.getOwnPropertyDescriptor(Object.getPrototypeOf(box), 'value')!.set!.call(box, value); box.dispatchEvent(new (globalThis as any).window.Event('input', { bubbles: true })); });
+    await fill(name, 'admin'); await press(/^Save/);
+    assert.deepEqual(sent, []); assert.match(text(), /Enter the extra port, from 1 to 65535/);
+    await fill(port, '9000');
+    assert.match(text(), /https:\/\/shop--admin\.apps\.test\//); assert.match(text(), /Whoever can open the app can open this address too/);
+    await press(/^Save/);
+  });
+  assert.deepEqual(sent, [{ ports: { admin: 9000 } }]);
+});
+
+test('the address of an extra port is a link beside the app\'s own, on the list by its name, under Domains with a copy button and on the live release', async () => {
+  const live = { id: 'dpl_1', seq: 1, status: 'live', source: APP.source } as any, two = { ports: { admin: 9000 }, port_urls: { admin: 'https://shop--admin.apps.test/' } };
+  const own = 'https://shop.apps.test/', second = 'https://shop--admin.apps.test/', APPS = { ...APP, currentDeploymentId: 'dpl_1', deployments: [live] };
+  const links = (node: any) => [...node.querySelectorAll('a[target="_blank"]')].map((a: any) => [a.textContent.replace(' (opens in a new tab)', ''), a.getAttribute('href')]);
+  const show = async (app: App, ui: any, run: (node: any, text: string) => void) => mount({ get: async (p: string) => (p === '/v1/apps/app_1' ? app : p.endsWith('/deployments/dpl_1') ? live : p.endsWith('/logs?cursor=0') ? { text: '', done: true } : []) }, ui, async ({ node, text, settle }) => { await settle(); run(node, text()); });
+  const release = <AppPage key="app_1" route={{ page: 'deployment', id: 'app_1', deployment: 'dpl_1' } as any} />;
+  await show({ ...APPS, ...two }, page('overview'), (node, text) => { assert.deepEqual(links(node), [['shop.apps.test', own], ['shop--admin.apps.test', second]]); assert.match(text, /shop--admin\.apps\.testPort 9000/); });
+  await show({ ...APPS, ...two }, release, (node) => assert.deepEqual(links(node), [['Visit shop.apps.test', own], ['Visit admin', second]]));
+  await show(APPS, <AppUrl app={{ ...APPS, ...two }} className="" brief />, (node) => assert.deepEqual(links(node), [['shop.apps.test', own], ['admin', second]]));
+  // Nothing behind it: said, and no link. An app without one, an API that has none, and a site that kept one: as before.
+  await show({ ...APPS, ...two, state: 'stopped' }, page('overview'), (node, text) => { assert.deepEqual(links(node), []); assert.match(text, /shop--admin\.apps\.test/); });
+  for (const app of [APPS, { ...APPS, ports: {}, port_urls: {} }, { ...APPS, ...two, source: { kind: 'static', bundle_s3_key: 'k' } as const }]) await show(app, page('overview'), (node) => assert.deepEqual(links(node), [['shop.apps.test', own]]));
+});
+
 test('Settings of a static site: where it came from, who can open it, its name and Delete, and nothing about a VM', async () => {
-  let app: App = { ...APP, source: { kind: 'static', bundle_s3_key: 'k' }, volumes: {}, release_cmd: null, start_cmd: null, health_allow_auth: false, access_mode: 'public' }; const sent: any[] = [];
+  let app: App = { ...APP, source: { kind: 'static', bundle_s3_key: 'k' }, volumes: {}, release_cmd: null, start_cmd: null, ports: {}, health_allow_auth: false, access_mode: 'public' }; const sent: any[] = [];
   const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ...body, has_access_secret: true }); };
   await mount({ get: reads(() => app), patch }, page('settings'), async ({ node, press, text, type }) => {
     assert.match(text(), /Deployed from a folder with pt app deploy/);
@@ -826,6 +1074,48 @@ test('the list of apps has those of every page', async () => {
     window.location.hash = '#apps'; await settle();
     assert.equal(node.querySelectorAll('.ap-row-app').length, 201);
   });
+});
+
+test('an unhealthy app says what its check saw: one line, and the rest when it is opened', async () => {
+  const vm = (health: string, detail?: string | null) => ({ id: 'sbx_1', state: 'running', health, detail });
+  const says = async (vms: App['vms'], see: (node: any, text: string) => void) => mount({ get: reads(() => ({ ...APP, health: 'unhealthy', vms })) }, page('overview'), async ({ node, settle }) => {
+    await settle();
+    const alert = [...node.querySelectorAll('.ui-alert')].find((x: any) => /The health check is failing/.test(x.textContent));
+    see(alert, alert.textContent);
+  });
+  await says([vm('unhealthy', '/ answered 503'), vm('unhealthy', '/ answered 503'), vm('healthy', 'not said')], (alert, text) => {
+    assert.equal(text, 'The health check is failing/ answered 503View logs'); assert.equal(alert.querySelector('details'), null);
+  });
+  await says([vm('unhealthy', 'the health command exited 1: \x1b[31mno connection\x1b[0m\n\n  at db:5432\n<b>bold</b>'), vm('unhealthy', '/ answered 500')], (alert) => {
+    assert.equal(alert.querySelector('summary').textContent, 'the health command exited 1: no connection');
+    assert.deepEqual([alert.querySelector('details').open, alert.querySelector('pre').textContent, alert.querySelector('b')], [false, '  at db:5432\n<b>bold</b>\n/ answered 500', null]);
+  });
+  // An API that does not say it.
+  for (const vms of [undefined, [vm('unhealthy')]]) await says(vms, (_, text) => assert.match(text, /^The health check is failing\/ on port 80 does not answer 2xx or 3xx\./));
+});
+
+test('older deployments of all apps are shown when they are asked for, and stay when a new one comes on top', async () => {
+  const release = (n: number) => ({ id: `dpl_${n}`, appId: 'app_1', seq: n, status: 'superseded', trigger: 'manual', source: APP.source, createdAt: '2026-12-27T08:00:00Z', app: { id: 'app_1', slug: 'shop', name: null, state: 'running' } });
+  let newest = 5; const asked: string[] = [];
+  const get = async (p: string) => {
+    asked.push(p);
+    const from = Number(new URLSearchParams(p.split('?')[1]).get('cursor') ?? newest);
+    return { deployments: [from, from - 1].filter((n) => n > 0).map(release), next_cursor: from > 2 ? String(from - 2) : null };
+  };
+  await mount({ get }, <AllDeployments />, async ({ node, settle, press, polls }) => {
+    const seen = () => [...node.querySelectorAll('.ap-row-dpl .tabular-nums')].map((x: any) => x.textContent).filter((x: string) => x.startsWith('#')).join(' ');
+    await settle();
+    assert.equal(seen(), '#5 #4');
+    await press(/Show more/); await settle();
+    assert.equal(seen(), '#5 #4 #3 #2');
+    newest = 6;
+    await act(async () => polls.at(-1)!()); await settle();
+    assert.equal(seen(), '#6 #5 #4 #3');
+    await press(/Show more/); await settle();
+    assert.equal(seen(), '#6 #5 #4 #3 #2 #1');
+    assert.doesNotMatch(node.textContent, /Show more/);
+  });
+  assert.equal(asked[0], '/v1/apps/deployments?limit=100');
 });
 
 test('after a switch of organization nothing of the last one stays, nor does a read that was still on its way', async () => {

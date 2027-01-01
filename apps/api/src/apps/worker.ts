@@ -22,8 +22,9 @@
 // The release command runs at most once per release: in a VM of its own, made
 // under the release's name, and only after the run is taken
 // (Claim.claimReleaseRun). Its VM has ended before the release's own is made.
-// Once the run is taken, an answer that never came (a control plane that died, a
-// VM that is gone, a reply that did not fit) leaves the outcome unknown; the
+// It goes on in its VM by itself, and is started there under the release's name: a
+// control plane that dies leaves the next one to find that same run and wait for
+// it. Only where the VM does not have it, or is gone, the outcome is unknown; the
 // release then fails and says so, rather than run it twice. A release that restores an earlier one does not run it at all:
 // it is made from what that one was (deploys.ts), which was released already,
 // and what is recovered must not wait on it.
@@ -35,7 +36,7 @@
 import { and, asc, desc, eq, getTableColumns, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { appAuthority } from '../appDomain';
-import { NO_LOGIN_HOST, NO_OWN_STORE_HOST, NO_RAILPACK_HOST, NO_ROOM_HOST } from '../buildRetry';
+import { LOGIN_WANTED, NO_LOGIN_HOST, NO_OWN_STORE_HOST, NO_RAILPACK_HOST, NO_ROOM_HOST } from '../buildRetry';
 import { appsEnabled, cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
@@ -45,12 +46,15 @@ import { recheckDomains } from './domainChecks';
 import { AppGone, DRAIN_MS, RestoreRefused, act, WAITS_FOR_VOLUMES, hasVolumes, heldAs, liveRelease, lockApp, onEnqueued, pendingRelease, releaseConfig, releaseDeletedApp, sameBuild, startsEarly } from './deploys';
 import { appRouteChanged } from '../previewRouteCache';
 import { releaseSecrets } from './env';
-import { LOGIN_HINT } from './imageLogin';
+import { tellDeployEnded } from './deployWebhooks';
+import { LOGIN_COMMAND, LOGIN_HINT } from './imageLogin';
 import { healthOf, type Health } from './health';
 import { exposedPort, takesPort } from './expose';
+import { listensInstead, notListening } from './listening';
 import { platformLine, type Why } from './platformLines';
-import { NOT_SHOWN, appendLog, endedLog, followBuildLog, headBytes, logHas, readLog, releaseLogText, saveAppLog, storable, type Ran, type Tx } from './log';
-import { NotYet, Refused, VmNotWanted, platform, type Platform } from './platform';
+import { HEALTH_LOG_MAX, NOT_SHOWN, appendLog, endedLog, followBuildLog, headBytes, logHas, readLog, releaseLogText, saveAppLog, storable, type Ran, type Tx } from './log';
+import { LIMITS, releaseCmdMs, startMs } from './limits';
+import { NotYet, Refused, VmNotWanted, platform, type Platform, type ReleaseCmdEnd } from './platform';
 import { PREVIEWS, dropPullRequests } from './previews';
 import { appDeploymentLogs, appDeployments, appVms, apps, isSite } from './schema';
 import type { AppSource, DeployErrorCode, DeployStepName, ReleaseConfig } from './schema';
@@ -59,12 +63,12 @@ import { ACTIVE, PENDING, endedSteps, passes, refreshAppState, replicasOf, resto
 import { backoffMs, HEALTH, markLive } from './monitor';
 import { NoSiteStorage, removeSite, sweepSites } from './siteStore';
 import { ReleaseLost, SiteUploadError, SiteUploadMissing, UnpackTooLong, sweepUploads, unpackSite } from './siteUpload';
-import { drain, drainsOf, layOut, orphansOf, replaceVm, repoint, rowsOf, setVm, vmsOf, withVms, type VmRow } from './vms';
+import { drain, drainsOf, keptApart, layOut, orphansOf, replaceVm, repoint, rowsOf, setVm, vmsOf, withVms, type VmRow } from './vms';
 import { GUEST_AWAIT_CAP, recordGuestCaps } from '../vol/mounts';
 
 export const TUNING = {
   leaseMs: 60_000,
-  /** Steps in flight in one process. */
+  /** Steps in flight in one process. One that waits for a release command is not counted (Claim.onlyWaits). */
   perProcess: 4,
   /** And of those that unpack or remove a static site, which have slots of their own (`sites`): one an organization. */
   sitesPerProcess: 2,
@@ -72,6 +76,8 @@ export const TUNING = {
   overdueMs: 10 * 60_000,
   pollMs: 1500,
   drainMs: DRAIN_MS,
+  /** Webhooks of an ended release that could not be written down are tried again this long after (ended). */
+  tellAgainMs: 30_000,
   /** How many more VMs than it wants may run for an app that loses one after the other while no host answers (tend). */
   maxExtra: 2,
   /** The host gives a build 90 minutes of wall time; past this it is not coming back. A preview's has less (previews.ts PREVIEWS). */
@@ -79,12 +85,18 @@ export const TUNING = {
   bootMaxMs: 10 * 60_000,
   /** What an app is down without (waitsForRoom) is asked for again this often after that, for as long as it takes. */
   roomMs: 60_000,
-  /** The release command's wall time, after its VM is running. */
-  releaseCmdMaxMs: 5 * 60_000,
+  /** The release command's wall time, after its VM is running, where the release names none (limits.ts). */
+  releaseCmdMaxMs: LIMITS.release.usual * 60_000,
+  /** After that, for a VM that did not say that it stopped the command. */
+  releaseGraceMs: 2 * 60_000,
   /** Its VM is asked to end, and waited for, this long before the release fails rather than boot beside it. */
   releaseVmEndMaxMs: 5 * 60_000,
-  /** A first start can run migrations or unpack itself before it serves. */
-  healthMaxMs: 180_000,
+  /** A first start can run migrations or unpack itself before it serves. Where the release names no time of its own (limits.ts). */
+  healthMaxMs: LIMITS.start.usual * 60_000,
+  /** What the app listens on is looked at this long after its release went live: a program opens its ports one by one. */
+  portsLookMs: 30_000,
+  /** And no later than this, as after a restart of ours: by then a closed port says nothing of the release. */
+  portsLookMaxMs: 2 * 60_000,
   /** A step that keeps failing on our side is given up after this many tries in a row. */
   maxAttempts: 10,
   /** Releases whose template is kept to roll back to, per app. */
@@ -115,6 +127,8 @@ type Patch = Partial<Omit<typeof appDeployments.$inferInsert, 'runAt' | 'leaseEx
 class Claim {
   /** `at`: the database's time when the row was claimed. A later run_at is someone else's. */
   constructor(readonly token: string, public d: DeploymentRow, public at: string) {}
+  /** From here this step only waits, for minutes: its place goes to another deploy. */
+  onlyWaits: () => void = () => {};
 
   /**
    * Write to the release, as it still is ours and still in the status last read,
@@ -203,6 +217,12 @@ class Claim {
       .where(and(this.wantedRow(), isNull(appDeployments.releaseSentAt))).returning();
     if (row) { this.d = row; return 'taken'; }
     return await this.wanted() ? 'taken before' : 'not wanted';
+  }
+  /** Write down the name the command has in its VM. If that fails, only this process can still tell how it ends. */
+  async runsAs(process: string): Promise<void> {
+    await insist(() => db.update(appDeployments).set({ releaseProcess: process })
+      .where(and(eq(appDeployments.id, this.d.id), eq(appDeployments.leaseOwner, this.token))))
+      .catch((e: any) => console.warn(`[apps] release ${this.d.id}: the name of its command was not kept: ${e?.message ?? e}`));
   }
   /**
    * Write how the release command ended and its part of the log, both or
@@ -323,7 +343,7 @@ async function step(c: Claim): Promise<Next> {
   // EXPERIMENTAL Apps needs both switches at each step, including work queued
   // before an org lost its grant. Finish claimed operations; never block cleanup.
   if (pending && !appsEnabled(app.orgId)) {
-    if (c.d.releaseSandboxId && await endReleaseVm(c)) await c.write({ releaseSandboxId: null });
+    if (c.d.releaseSandboxId && await endReleaseCmd(c)) await c.write({ releaseSandboxId: null });
     return 5000;
   }
   switch (c.d.status) {
@@ -331,9 +351,16 @@ async function step(c: Claim): Promise<Next> {
     case 'building': return c.d.source.kind === 'static' || c.d.siteId ? unpack(c, app, c.d.source) : build(c, app);
     case 'booting': return bringUpInTurn(c, app);
     case 'checking': return c.d.switchingAt ? switchOver(c, app) : bringUpInTurn(c, app);
-    case 'live': return app.deletedAt ? giveBack(c, app) : tend(c, app);
-    default: return giveBack(c, app);
+    case 'live': return ended(c, app, app.deletedAt ? giveBack : tend);
+    default: return ended(c, app, giveBack);
   }
+}
+
+/** What is left to do for a release that ended. Its webhooks first, and once more when they could not be written down. */
+async function ended(c: Claim, app: AppRow, rest: (c: Claim, app: AppRow) => Promise<Next>): Promise<Next> {
+  const told = await tellDeployEnded(c.d, app);
+  const next = await rest(c, app);
+  return told ? next : Math.min(next ?? TUNING.tellAgainMs, TUNING.tellAgainMs);
 }
 
 /** Take the release off the queue, at the first step it needs. */
@@ -349,6 +376,17 @@ async function begin(c: Claim, app: AppRow): Promise<Next> {
     const [busy] = await tx.select({ id: appDeployments.id }).from(appDeployments)
       .where(and(eq(appDeployments.appId, app.id), inArray(appDeployments.status, ACTIVE as string[]))).limit(1);
     if (busy) return TUNING.pollMs;
+    // One that has ended, whose command may not have: two commands would write the same volumes, or the same database. A
+    // release that runs none has nothing to wait for, and a restore is often there to end an outage.
+    const runsCmd = !site && c.d.sandboxId === null && afterBuild(c.d, app).release === 'running';
+    const [left] = !runsCmd ? [] : await tx.select({ seq: appDeployments.seq, until: sql<string>`to_char(${cmdOverAt()} AT TIME ZONE 'UTC', 'HH24:MI')` }).from(appDeployments)
+      .where(and(eq(appDeployments.appId, app.id), isNotNull(appDeployments.releaseSandboxId), sql`${cmdOverAt()} >= now()`, ne(appDeployments.id, c.d.id)))
+      .orderBy(desc(appDeployments.releaseSentAt)).limit(1);
+    if (left) {
+      const why = `the release command of release ${left.seq} can still be running. This one starts when its VM has ended, at ${left.until} UTC at the latest`;
+      if (c.d.errorMessage !== why) await tx.update(appDeployments).set({ errorMessage: why }).where(and(eq(appDeployments.id, c.d.id), eq(appDeployments.leaseOwner, c.token), eq(appDeployments.status, 'queued')));
+      return TUNING.pollMs;
+    }
     if (ready && !c.d.templateId) {
       // An earlier release's, found before the lock: giveTemplateUp may have taken it since. Look again.
       const [there] = await tx.select({ id: appDeployments.id }).from(appDeployments)
@@ -361,7 +399,7 @@ async function begin(c: Claim, app: AppRow): Promise<Next> {
       : warm ? { build: 'skipped', release: 'skipped', boot: 'skipped', health: 'running' }
       : ready ? { build: 'skipped', ...afterBuild(c.d, app) } : { build: 'running' });
     const [row] = await tx.update(appDeployments).set({
-      status, steps, startedAt: new Date(), templateId: ready,
+      status, steps, startedAt: new Date(), templateId: ready, errorMessage: null,
       // Queued while the build of another found the port.
       ...(takesPort(app) && !c.d.restoreOf ? { config: { ...releaseConfig(c.d, app), port: app.port } } : {}),
     })
@@ -461,6 +499,13 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
   if (noHost) {
     return end(c, 'failed', { code: 'build_failed', message: `no host ${noHost} this build right now`, hint: 'Nothing is wrong with the app. Deploy again in a few minutes.' }, close);
   }
+  const src = c.d.source;
+  if (why && src.kind === 'image' && !src.username && LOGIN_WANTED.test(b.logs)) {
+    return end(c, 'failed', {
+      code: 'build_failed', message: `the registry asks for a login for ${src.image}`,
+      hint: `Save one in the app's settings, or ${LOGIN_COMMAND}. If the image is public, check its name.`,
+    }, close);
+  }
   return end(c, 'failed', {
     code: 'build_failed',
     message: b.state === 'gone' ? 'the build was deleted before it finished' : why ?? `the build failed ${NOT_SHOWN.trim()}`,
@@ -480,11 +525,12 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
 async function portFound(d: DeploymentRow, app: AppRow, logs: string): Promise<ReturnType<typeof exposedPort>> {
   if (!takesPort(app)) return null;
   // The stream is a window: an EXPOSE before a long step has left it, and is in what was kept.
-  const found = exposedPort(`${(await readLog(d.id)).build}\n${logs}`);
-  if (!found) return null;
+  const log = `${(await readLog(d.id)).build}\n${logs}`;
+  if (!exposedPort(log)) return null;
   try {
     return await act(app.id, async (x) => {
-      if (!takesPort(x.app)) return null;
+      const found = takesPort(x.app) ? exposedPort(log, Object.values(x.app.ports ?? {})) : null;
+      if (!found) return null;
       if (x.app.port !== found.port) await x.save({ port: found.port, portTaken: found.port });
       return found;
     }, { preview: true });
@@ -573,8 +619,8 @@ async function releaseFirst(c: Claim, app: AppRow): Promise<{ next: Next } | nul
 async function release(c: Claim, app: AppRow): Promise<Next> {
   const cfg = releaseConfig(c.d, app);
   const cmd = cfg.release_cmd!;
-  // Before anything is said of its VM: the command was sent, and whoever sent it is not here to say how it ended.
-  if (c.d.releaseSentAt) return concluded(c, cmd, LOST);
+  // Before anything is said of its VM: the command was sent. Whoever sent it is gone; it may still run.
+  if (c.d.releaseSentAt) return c.d.releaseSandboxId ? outcome(c, cfg, true) : concluded(c, cmd, LOST);
   const late = since(c.d, 'release') > TUNING.bootMaxMs;
   const notStarted = 'Nothing is wrong with the app. Deploy again in a few minutes.';
   if (!c.d.releaseSandboxId) {
@@ -603,14 +649,23 @@ async function release(c: Claim, app: AppRow): Promise<Next> {
   await pause('release:taken', c.d);
   // The last look before it is sent: a cancel since then has said the command may have run, but it need not.
   if (!await insist(() => c.wanted())) return notWanted(c);
-  const answer = await runWhileWanted(c, on.runReleaseCmd(id, cmd, TUNING.releaseCmdMaxMs));
+  return outcome(c, cfg);
+}
+
+/** Send the command, or wait for the one that was sent `before`, and go on from how it ended. */
+async function outcome(c: Claim, cfg: ReleaseConfig, before = false): Promise<Next> {
+  const cmd = cfg.release_cmd!;
+  c.onlyWaits();
+  const answer = await runWhileWanted(c, on.runReleaseCmd(c.d.releaseSandboxId!, cmd, releaseCmdMs(cfg, TUNING.releaseCmdMaxMs), {
+    name: `pt-release-${c.d.id}`, before, sentAt: c.d.releaseSentAt!, process: c.d.releaseProcess, started: (process) => c.runsAs(process),
+  }));
   if (!answer) return notWanted(c);
   // Cancelled while it ran, and it did answer: that is kept in the log, and changes nothing else.
   if (!await c.wanted().catch(() => true)) return notWanted(c, ranOf(cmd, answer));
   return concluded(c, cmd, answer);
 }
 
-type Answer = Awaited<ReturnType<Platform['runReleaseCmd']>>;
+type Answer = ReleaseCmdEnd;
 const LOST: Answer = { exitCode: null, stdout: '', stderr: '', error: 'the deploy stopped while it ran' };
 const howOf = (a: Answer): string =>
   a.exitCode === null ? `outcome unknown: ${a.error}` : a.error ? `could not be started: ${a.error}` : `exited ${a.exitCode}`;
@@ -624,7 +679,7 @@ async function concluded(c: Claim, cmd: string[], a: Answer): Promise<Next> {
   }
   return end(c, 'failed', a.exitCode === null ? {
     code: 'release_failed', message: `whether the release command finished is not known: ${a.error}`,
-    hint: `${a.hint ? `${a.hint} ` : ''}It may have run. Check what it changes before you deploy again: that runs it again.`,
+    hint: 'It may have run. Look at what it changes, such as your database, before you deploy again: that runs it again.',
   } : {
     code: 'release_failed', message: `the release command ${howOf(a)}`,
     hint: 'Its output is at the end of the log. The live release was not touched.',
@@ -657,6 +712,30 @@ async function endReleaseVm(c: Claim): Promise<boolean> {
   return on.vmEnded(id);
 }
 
+/**
+ * A sent command can still write until this: past its limit (limits.ts) the VM has stopped it by itself.
+ * Compared in the database only: its clock wrote release_sent_at, and a worker's can be ahead. Null: never sent.
+ */
+const cmdOverAt = () => sql`(${appDeployments.releaseSentAt} + coalesce((${appDeployments.config}->>'release_timeout_minutes')::int * interval '1 minute', ${`${TUNING.releaseCmdMaxMs} milliseconds`}::interval) + ${`${TUNING.releaseGraceMs} milliseconds`}::interval)`;
+/**
+ * Delete the VM of a release that ended with its command under way. False while the command can still write: it was
+ * sent, its time is not over, and the host has not said that the VM is gone. Until then the row keeps the VM's id, which
+ * is what the next release waits for (begin). A host whose agent has just started again can say so some seconds early.
+ *
+ * Past that time a delete that is refused holds up nothing more either: the VM has a lifetime (releaseVmTtlS), and
+ * the sweep of those (sandboxTtl.ts) goes on asking.
+ */
+async function endReleaseCmd(c: Claim): Promise<boolean> {
+  const id = c.d.releaseSandboxId!;
+  const [past] = await db.select({ id: appDeployments.id }).from(appDeployments).where(and(eq(appDeployments.id, c.d.id), sql`${cmdOverAt()} < now()`)).limit(1);
+  try { if ((await on.vmState(id)).state !== 'gone') await on.deleteVm(c.d, id); }
+  catch (e: any) {
+    if (!past) throw e;
+    console.warn(`[apps] release ${c.d.id}: its command's VM is left to its lifetime: ${e?.message ?? e}`);
+  }
+  return !!past || !c.d.releaseSentAt || await on.hostEndedVm(id);
+}
+
 /** What to do about a health check that does not pass, from what it last saw. */
 export function healthHint(seen: { kind: string; status?: number }, cfg: { port: number; health_path: string }): string {
   if (seen.kind === 'unreachable') return 'Platinum could not complete the health check. Deploy again in a few minutes.';
@@ -674,9 +753,15 @@ export function platformSaid(printed: string): string | null {
 }
 
 /** `printed`: what the app itself said, for the release's log. `why`: what the app's own log says, if that is more than the code. */
-type Failure = { code: DeployErrorCode; message: string; hint?: string | null; printed?: string; why?: Why };
-/** One VM after a look at it: what it came to, or why it will not serve. */
-type Look = { v: VmRow } | { v: VmRow; failed: Failure };
+/** `printed`: by the app. `asked`: the health command that failed it, with what that printed. */
+type Failure = { code: DeployErrorCode; message: string; hint?: string | null; printed?: string; asked?: Ran; why?: Why; listensOn?: number };
+/** One VM after a look at it: what it came to, with the time it has `left` to pass its health check, or why it will not serve. */
+type Look = { v: VmRow; left?: number } | { v: VmRow; failed: Failure };
+/**
+ * How long until these VMs are asked again: not past the end of their time. What was asked by then is waited for, and a
+ * good answer counts; nothing is asked after it, but once where no control plane was there to ask at the end.
+ */
+const nextLook = (looks: Look[]): number => Math.min(TUNING.pollMs, ...looks.map((l) => ('left' in l && l.left !== undefined ? l.left : TUNING.pollMs)));
 
 /**
  * Whether this release is what the app runs, or that again in the place of a VM it lost: until its VM is made, the app is
@@ -695,11 +780,14 @@ async function besideItsVm(d: DeploymentRow, app: AppRow): Promise<boolean> {
     && !!app.currentSandboxId && (await on.vmState(app.currentSandboxId)).state !== 'gone';
 }
 
+/** Of a release whose VMs were to run on different hosts, one of which did not start its VM. The next has no such wish (vms.ts keptApart). */
+const NOT_APART = 'The VMs of this release were to run on different hosts, and one of them did not start there. Deploy again: the next release starts its VMs on the host that has its image, where that has room.';
+
 /**
- * One step of one VM: make it, see that it runs, ask it for its health path.
+ * One step of one VM: make it, see that it runs, ask it for its health path. `of`: how many VMs its release has.
  * Throws what makes it impossible now (NotYet), or for good (Refused).
  */
-async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow): Promise<Look> {
+async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow, of: number): Promise<Look> {
   // Since this began: for a try that had to wait for its turn, since that came.
   const spent = () => Date.now() - Math.max(v.stateAt.getTime(), v.nextRestartAt?.getTime() ?? 0);
   const to = async (patch: Parameters<typeof setVm>[1]) => { const n = await setVm(v, patch); if (!n) throw new VmNotWanted(); return n; };
@@ -712,7 +800,7 @@ async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow): Pro
       if (!waits && late() && c.d.errorMessage) return refused(c.d.errorMessage);
       let sandboxId: string;
       await pause('vm:asked', c.d);
-      try { sandboxId = await on.createVm(app, c.d, cfg, v); }
+      try { sandboxId = await on.createVm(app, c.d, cfg, v, await keptApart(app, c.d, v, of, HEALTH.maxRecoveries)); }
       catch (e) {
         if (e instanceof NotYet && waits) throw late() ? new NotYet(e.message, Math.max(e.retryMs, TUNING.roomMs)) : e;
         if (e instanceof NotYet && late()) return refused(e.message);
@@ -726,7 +814,8 @@ async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow): Pro
     const vm = await on.vmState(v.sandboxId!);
     if (vm.state === 'running') return { v: await to({ state: 'checking' }) };
     if (late() || !['provisioning', 'starting'].includes(vm.state)) {
-      return { v, failed: { code: 'boot_failed', message: vm.error || (late() ? 'the VM did not start in time' : `the VM ended as ${vm.state}`) } };
+      return { v, failed: { code: 'boot_failed', message: vm.error || (late() ? 'the VM did not start in time' : `the VM ended as ${vm.state}`),
+        ...(c.d.status !== 'live' && await keptApart(app, c.d, v, of, HEALTH.maxRecoveries) ? { hint: NOT_APART } : {}) } };
     }
     return { v };
   }
@@ -736,31 +825,40 @@ async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow): Pro
     return vm && vm.state !== 'running' ? { v, failed: { code: 'boot_failed', message: vm.error || `the VM stopped before the release was switched to (${vm.state})` } } : { v };
   }
   const health = healthOf(cfg);
-  if (health.by !== 'http') return checkInside(c, v, health, spent, () => to({ state: 'ready' }));
+  if (health.by !== 'http') return checkInside(c, v, health, () => startMs(cfg, TUNING.healthMaxMs) - spent(), () => to({ state: 'ready' }));
   const seen = await on.probe(v.sandboxId!, { port: cfg.port, path: health.path, host: appAuthority(app.slug) });
   await pause('health:probed', c.d);
   if (seen.kind === 'answered' && passes(seen.status, cfg.health_allow_auth)) return { v: await to({ state: 'ready' }) };
   const vm = await on.vmState(v.sandboxId!);
   if (vm.state !== 'running') return { v, failed: { code: 'boot_failed', message: vm.error || `the VM stopped while the app was starting (${vm.state})` } };
-  if (spent() < TUNING.healthMaxMs) return { v };
-  const printed = await on.appLog(v.sandboxId!);
+  const left = startMs(cfg, TUNING.healthMaxMs) - spent();
+  if (left > 0) return { v, left };
+  // At once: a VM that does not answer costs either of them seconds.
+  const [printed, listening] = await Promise.all([on.appLog(v.sandboxId!), seen.kind === 'no_answer' ? on.listening(v.sandboxId!) : null]);
+  const elsewhere = listensInstead(listening, cfg);
+  if (elsewhere) {
+    return { v, failed: { code: 'health_failed', message: `the app listens on port ${elsewhere}, but it is set to ${cfg.port}`,
+      hint: `Set the app's port to ${elsewhere}, or have the app listen on the port that PORT names.`, printed, listensOn: elsewhere } };
+  }
   const what = seen.kind === 'answered' ? `answered ${seen.status}` : seen.kind === 'no_answer' ? `did not answer (${seen.detail})` : `could not be checked (${seen.detail})`;
   return { v, failed: { code: 'health_failed', message: `the app's ${health.path} on port ${cfg.port} ${what}`, hint: [platformSaid(printed), healthHint(seen, { port: cfg.port, health_path: health.path })].filter(Boolean).join(' '), printed, ...(seen.kind === 'unreachable' ? { why: 'unreachable' } : {}) } };
 }
 
 /** The same of an app that is not asked over HTTP. A program that ended does not come back by itself, so nothing is waited for. */
-async function checkInside(c: Claim, v: VmRow, health: Exclude<Health, { by: 'http' }>, spent: () => number, passed: () => Promise<VmRow>): Promise<Look> {
+async function checkInside(c: Claim, v: VmRow, health: Exclude<Health, { by: 'http' }>, leftMs: () => number, passed: () => Promise<VmRow>): Promise<Look> {
   const seen = await on.inside(v.sandboxId!, health);
   await pause('health:probed', c.d);
   if (seen.is === 'well') return { v: await passed() };
   const vm = await on.vmState(v.sandboxId!);
   if (vm.state !== 'running') return { v, failed: { code: 'boot_failed', message: vm.error || `the VM stopped while the app was starting (${vm.state})` } };
-  if (seen.is !== 'ended' && spent() < TUNING.healthMaxMs) return { v };
+  const left = leftMs();
+  if (seen.is !== 'ended' && left > 0) return { v, left };
   const printed = await on.appLog(v.sandboxId!);
+  const asked = health.by === 'cmd' && seen.is === 'cmd_failed' ? { asked: { cmd: health.cmd, stdout: '', stderr: '', ...seen.printed, how: seen.detail } } : {};
   const hint = seen.is === 'ended' ? 'It has to keep running, in the foreground: a program that puts itself in the background counts as ended. What it printed is below the build log.'
-    : seen.is === 'unreachable' ? 'Deploy again in a few minutes.' : "The app's own log is below the build log.";
+    : seen.is === 'unreachable' ? 'Deploy again in a few minutes.' : seen.is === 'cmd_failed' ? "How the health command went is at the end of the build log, and the app's own log below it." : "The app's own log is below the build log.";
   return { v, failed: { code: 'health_failed', message: seen.is === 'unreachable' ? `the app could not be checked (${seen.detail})` : seen.detail,
-    hint: [platformSaid(printed), hint].filter(Boolean).join(' '), printed, ...(seen.is === 'unreachable' || seen.is === 'ended' ? { why: seen.is } : {}) } };
+    hint: [platformSaid(printed), hint].filter(Boolean).join(' '), printed, ...asked, ...(seen.is === 'unreachable' || seen.is === 'ended' ? { why: seen.is } : {}) } };
 }
 
 const NOT_WAITING: Failure = {
@@ -809,14 +907,17 @@ async function bringUp(c: Claim, app: AppRow): Promise<Next> {
   await pause('boot:begun', c.d);
   const rows = await withVms(app.id, async (tx, a) => layOut(tx, a, await c.hold(tx), TUNING.drainMs));
   if (!rows) throw new NotOurs();
-  const looks = await Promise.allSettled(rows.map((v) => advance(c, app, cfg, v)));
+  const looks = await Promise.allSettled(rows.map((v) => advance(c, app, cfg, v, rows.length)));
   const thrown = looks.flatMap((l) => (l.status === 'rejected' ? [l.reason] : []));
   const done = looks.flatMap((l) => (l.status === 'fulfilled' ? [l.value] : []));
   if (thrown.some((e) => e instanceof VmNotWanted)) throw new NotOurs();
   const failed = done.find((l) => 'failed' in l);
   if (failed && 'failed' in failed) {
-    const { printed, ...why } = failed.failed;
-    return end(c, 'failed', why, printed === undefined ? undefined : (tx) => saveAppLog(tx, c.d.id, printed, releaseSecrets(c.d)));
+    const { printed, asked, ...why } = failed.failed;
+    return end(c, 'failed', why, async (tx) => {
+      if (asked) await appendLog(tx, c.d.id, releaseLogText(asked, releaseSecrets(c.d), 'health', HEALTH_LOG_MAX));
+      if (printed !== undefined) await saveAppLog(tx, c.d.id, printed, releaseSecrets(c.d));
+    });
   }
   if (thrown.length) throw thrown.find((e) => e instanceof Refused) ?? thrown.find((e) => !(e instanceof NotYet)) ?? thrown[0];
   if (c.d.status === 'booting') {
@@ -825,7 +926,7 @@ async function bringUp(c: Claim, app: AppRow): Promise<Next> {
     await c.write({ status: 'checking', steps: withSteps(c.d.steps, { boot: 'done', health: 'running' }) });
     return 0;
   }
-  if (done.some((l) => l.v.state !== 'ready')) return TUNING.pollMs;
+  if (done.some((l) => l.v.state !== 'ready')) return nextLook(done);
   // From here a cancel is refused: the URL is about to move.
   await c.write({ switchingAt: new Date(), steps: withSteps(c.d.steps, { health: 'done', switch: 'running' }) });
   return switchOver(c, app);
@@ -878,7 +979,7 @@ async function switchOver(c: Claim, app: AppRow): Promise<Next> {
   await expireOldReleases(app.id);
   await refreshAppState(app.id);
   // The count may have changed while it was on its way.
-  return tend(c, app);
+  return ended(c, app, tend);
 }
 
 /**
@@ -941,7 +1042,7 @@ async function tend(c: Claim, app: AppRow): Promise<Next> {
     if (v.nextRestartAt && !v.sandboxId && v.nextRestartAt.getTime() > now) return void wait.push(v.nextRestartAt.getTime() - now);
     if (!v.sandboxId && free-- < 1) return; // the ones that hold a place are looked at again
     let look: Look;
-    try { look = await advance(c, app, cfg, v); }
+    try { look = await advance(c, app, cfg, v, own.length); }
     catch (e) {
       if (e instanceof VmNotWanted) return void wait.push(TUNING.pollMs);
       if (e instanceof NotYet) { await setVm(v, { error: storable(e.message, c.d) }); return void wait.push(e.retryMs); }
@@ -950,12 +1051,29 @@ async function tend(c: Claim, app: AppRow): Promise<Next> {
     }
     if ('failed' in look) { wait.push(await again(c, look.v, look.failed)); return; }
     if (look.v.state === 'ready') came = await serve(c, look.v) || came;
-    wait.push(look.v.state === 'ready' ? 0 : TUNING.pollMs);
+    wait.push(look.v.state === 'ready' ? 0 : nextLook([look]));
   }));
   const broke = looks.find((l) => l.status === 'rejected');
   if (broke) throw broke.reason;
   if (came || going.length > idle) await refreshAppState(app.id);
+  const look = await lookAtPorts(c, cfg, rows);
+  if (look !== null) wait.push(look);
   return wait.length ? Math.max(0, Math.min(...wait)) : null;
+}
+
+/**
+ * The health check asks the main port alone. Of the others the release's log says, once, that nothing listens there: it is
+ * a note, and the release stays live. Returns how long until it is time to look; null when there is nothing to look at.
+ */
+async function lookAtPorts(c: Claim, cfg: ReleaseConfig, rows: VmRow[]): Promise<number | null> {
+  const vm = rows.find((v) => v.deploymentId === c.d.id && v.state === 'serving')?.sandboxId;
+  if (!vm || !c.d.finishedAt || !Object.keys(cfg.ports ?? {}).length) return null;
+  const since = Date.now() - c.d.finishedAt.getTime();
+  if (since < TUNING.portsLookMs) return TUNING.portsLookMs - since;
+  if (since > TUNING.portsLookMaxMs) return null;
+  const note = notListening(await on.listening(vm), cfg);
+  if (note) await c.whileOurs(async (tx) => { if (!await logHas(tx, c.d.id, note)) await appendLog(tx, c.d.id, note); });
+  return null;
 }
 
 /** A VM of the live release passed its check: it serves, if it is still wanted. */
@@ -982,6 +1100,7 @@ async function serve(c: Claim, v: VmRow): Promise<boolean> {
  */
 async function again(c: Claim, v: VmRow, failed: Failure): Promise<number> {
   const why = storable(failed.message, c.d), ms = backoffMs(v.restarts);
+  // `unhealthy`: it goes where any sandbox would (vms.ts keptApart).
   const next = { restarts: Math.min(v.restarts + 1, HEALTH.maxRecoveries - (failed.why === 'unreachable' ? 1 : 0)), nextRestartAt: new Date(Date.now() + ms), error: why, health: 'unhealthy' as const, detail: why, unhealthySince: v.unhealthySince ?? new Date() };
   const done = await withVms(v.appId, async (tx) => {
     await c.hold(tx);
@@ -1079,13 +1198,13 @@ const ERROR_MAX = 500;
  * End the release without it going live, and add the last of its log (`also`, or
  * `ran`: how its release command ended). It stays due until it holds nothing.
  */
-async function end(c: Claim, status: 'failed' | 'cancelled' | 'superseded', e: Omit<Failure, 'printed'> | null, also?: (tx: Tx) => Promise<void>, ran?: Ran): Promise<Next> {
+async function end(c: Claim, status: 'failed' | 'cancelled' | 'superseded', e: Omit<Failure, 'printed' | 'asked'> | null, also?: (tx: Tx) => Promise<void>, ran?: Ran): Promise<Next> {
   const running = c.d.steps.find((s) => s.status === 'running')?.name ?? null;
   // Whatever said it: a build, a VM, a refusal, or the app's own health path in it.
   const said = e && { message: headBytes(storable(e.message, c.d), ERROR_MAX), hint: e.hint ? storable(e.hint, c.d) : null };
   const patch: Patch = {
     status, steps: endedSteps(c.d.steps, status === 'failed' ? 'failed' : 'skipped'), finishedAt: new Date(),
-    error: e && { code: e.code, step: running, ...said! }, errorMessage: said?.message ?? null,
+    error: e && { code: e.code, step: running, ...said!, ...(e.listensOn ? { listens_on: e.listensOn } : {}) }, errorMessage: said?.message ?? null,
   };
   await (ran ? c.writeOutcome(patch, ran) : c.write(patch, { also }));
   const { orgId, appId: id, seq: release } = c.d;
@@ -1098,7 +1217,10 @@ async function end(c: Claim, status: 'failed' | 'cancelled' | 'superseded', e: O
 // ── giving back what a finished release holds ─────────────────────────────
 
 async function giveBack(c: Claim, app: AppRow): Promise<Next> {
-  if (c.d.releaseSandboxId) { await endReleaseVm(c); await c.write({ releaseSandboxId: null }); }
+  if (c.d.releaseSandboxId) {
+    if (!await endReleaseCmd(c)) return TUNING.pollMs;
+    await c.write({ releaseSandboxId: null });
+  }
   const d = c.d;
   if (d.status === 'live' && !app.deletedAt) return null;
   if (isSite(d.source)) return giveBackSite(c, app);
@@ -1406,21 +1528,26 @@ export function kickApps(): void {
 
 function run(lane: Lane): void {
   running[lane]++;
+  let counted = true;
+  const leave = () => { if (counted) { counted = false; running[lane]--; } };
   void (async () => {
     try {
-      for (;;) {
+      while (counted) {
         const c = await (lane === 'sites' ? claimSite() : claim('deploys'));
         if (!c) break;
+        c.onlyWaits = () => { leave(); kickApps(); };
         try { await drive(c); } finally { if (lane === 'sites') busy.delete(c.d.orgId); }
         // Its next step may be the other lane's, which could be asleep.
         if (isSite(c.d.source)) setTimeout(kickApps, 0);
       }
+      // Another has its place: what comes next is for whoever is free.
+      if (!counted) kickApps();
       await sleepUntilDue(lane);
     } catch (e: any) {
       console.warn(`[apps] deploy worker: ${e?.message ?? e}`);
       wakeIn(5000);
     } finally {
-      running[lane]--;
+      leave();
     }
   })();
 }

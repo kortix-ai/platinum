@@ -1,12 +1,14 @@
 """An app's alerts (/v1/apps/:id/alerts), as an organization that has Apps uses them: Apps is turned on for
 this org alone while a check runs (checks_apps.apps_on), and the target keeps its own settings.
 """
+import ast
 import secrets
 import time
+from pathlib import Path
 
 from checks_apps import IMAGE, _name, _until, apps_on
 from checks_deep_account import Receiver, Undo, envelope, hide, new_webhook, sig_ok
-from core import Fail, Skip, check
+from core import Fail, check
 
 
 def _empty_app(apps, ctx):
@@ -18,6 +20,36 @@ def _empty_app(apps, ctx):
 
 def _alerts(apps, app):
     return {a["kind"]: a for a in apps.call("GET", f"/{app}/alerts")["alerts"]}
+
+
+# The kinds of alert of this revision, as the SDKs have them: their models are generated from the API's spec
+# (apps/api/src/openapi/registry.ts, beside apps/alertRules.ts), and openapi-codegen.yml fails a pull request that leaves
+# them stale. The Python models are read, not imported: they need pydantic, which the bench has not, and the bench's tree
+# has the SDKs but not the spec. /openapi.json leaves Apps out.
+MODELS = Path(__file__).resolve().parents[2] / "packages/sdk-py/platinum/_generated/models.py"
+# Kinds that are there for good: one of them gone is a change an SDK user sees.
+KINDS_KEPT = {"app_down", "cpu", "deploy_failed", "disk", "memory"}
+
+
+def alert_kinds():
+    """The kinds an alert of an app may have in this revision (AppAlert.kind), sorted: an app that is neither a static site nor
+    a preview has one alert of each. A check that lists them reads them here, so a kind the API adds with its SDKs does not
+    fail it (memory, #5492, failed apps.sdk_ts_alerts on every gate after it), and one they name but the API does not answer
+    with, or one the API answers with that they do not name, still does."""
+    try:
+        tree = ast.parse(MODELS.read_text(encoding="utf-8"))
+    except (OSError, SyntaxError, UnicodeDecodeError) as e:
+        raise Fail(f"the kinds of alert of this revision are not readable in {MODELS}: {type(e).__name__}")
+    classes = {c.name: c for c in tree.body if isinstance(c, ast.ClassDef)}
+    kind = next((s.annotation for s in getattr(classes.get("AppAlert"), "body", ())
+                 if isinstance(s, ast.AnnAssign) and getattr(s.target, "id", None) == "kind"), None)
+    kinds = [s.value.value for s in getattr(classes.get(getattr(kind, "id", None)), "body", ())
+             if isinstance(s, ast.Assign) and isinstance(s.value, ast.Constant) and isinstance(s.value.value, str)]
+    if not kinds:
+        raise Fail(f"{MODELS} has no AppAlert whose kind is an enum")
+    if gone := sorted(KINDS_KEPT - set(kinds)):
+        raise Fail(f"this revision has no more alerts {gone}: its SDKs name {sorted(kinds)}")
+    return sorted(kinds)
 
 
 @check("apps.alert_settings", "lifecycle", kind="correctness", cost="light", serial=True)
@@ -238,7 +270,26 @@ def alert_memory(ctx):
         time.sleep(100)
         now = _alerts(apps, aid)["memory"]
         if now["state"] == "no_data":
-            raise Skip("no VM of this target reports its memory yet, and the alert says no_data, as it should")
+            # No VM of this target reports its own memory (sandboxes.metadata.vmMem): what ships here is an alert that never
+            # guesses. The host's number counts the file cache, so it is over the limit once the programs hold memory too,
+            # and still no alert may fire. A Skip here failed every release gate from #5492 on (apps.alert_memory: skip).
+            run("mount -o remount,size=90% /dev/shm; dd if=/dev/zero of=/dev/shm/held bs=1M count=600 2>/dev/null")
+            time.sleep(100)
+            now, fired = _alerts(apps, aid)["memory"], _event(apps, aid, "memory")
+            seen = [p for p in apps.call("GET", f"/{aid}/metrics?range=1h")["points"] if p.get("mem_mb") is not None and p.get("mem_limit_mb")]
+            run("rm -f /dev/shm/held")
+            if now["state"] != "no_data" or fired:
+                raise Fail(f"no VM reports its own memory, and with 600 MB held the alert is {now}, event {fired}")
+            if any("mem_own_mb" in p for p in seen):
+                # A VM did report its own memory, so no_data means the alerts are not being judged at all.
+                raise Fail(f"the app's points carry the VM's own memory and the alert still says no_data: {seen[-1]}")
+            if seen:
+                ctx.metrics["host_mem_pct"] = round(100 * seen[-1]["mem_mb"] / seen[-1]["mem_limit_mb"], 1)
+                if ctx.metrics["host_mem_pct"] <= 40:
+                    raise Fail(f"600 MB held and 900 MB cached, and the host's number is {seen[-1]}: the run proves nothing")
+            ctx.note("no VM of this target reports its own memory: proved the alert stays no_data and never fires on the host's number; "
+                     "the firing path runs where VMs report it")
+            return f"no VM reports its own memory: the alert stayed no_data with the host at {ctx.metrics.get('host_mem_pct')}% of {seen[-1]['mem_limit_mb'] if seen else '?'} MB"
         if now["state"] != "ok" or _event(apps, aid, "memory"):
             raise Fail(f"with {ctx.metrics['not_free_with_cache_pct']}% of the memory not free, most of it file cache, the alert is {now}")
         t = time.monotonic()

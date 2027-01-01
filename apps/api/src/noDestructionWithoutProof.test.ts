@@ -211,11 +211,21 @@ describe('the host side', () => {
     // the CP MARKS arrives at reapStaleVM, which used to os.RemoveAll the
     // jaildir. Mutant: put that line back "to stop leaking disk".
     const main = stripped(join(HOST_AGENT, 'main.go'));
-    const i = main.indexOf('func reapStaleVM');
-    expect(i).toBeGreaterThan(-1);
-    const fn = main.slice(i, main.indexOf('\n}\n', i));
-    expect(fn, 'reapStaleVM must not delete the customer disk').not.toContain('os.RemoveAll');
-    expect(fn, 'the resource half stays: process, TAP, IP, GPUs').toContain('teardownTAP');
+    const fn = bodyOf(main, 'func reapStaleVM(');
+    expect(fn, 'reapStaleVM must not delete the customer disk').not.toMatch(/os\.Remove|removeJail|trash\w*Jail/);
+    // endVM takes the process, the TAP, the IP and the GPUs, and the files as well unless
+    // its second argument, keepDisk, says no. Mutant: endVM(sandboxID, false, …).
+    expect(fn.match(/\bendVM\w*\([^,]*,[^,]*,/g)).toEqual(['endVM(sandboxID, true,']);
+    const end = stripped(join(HOST_AGENT, 'vm_end.go'));
+    expect(bodyOf(end, 'func (e *endingVM) pass('), 'the resource half stays: process, TAP, IP, GPUs').toContain('teardownTAP');
+    // On its way down keepDisk stays what the caller said, and is asked wherever the
+    // files could go. Mutant: take one `if !keepDisk` away, or have the follower of a VM
+    // that ended late settle(false, …).
+    expect(end).not.toMatch(/keepDisk\s*:?=[^=]/);
+    expect([...end.matchAll(/(?<!func )\bendVM\w*\([^,]*,([^,]*),/g)].map(m => m[1]!.trim())).toEqual(['keepDisk', 'keepDisk', 'keepDisk']);
+    expect(end.match(/\.settle\(\w+/g)).toEqual(['.settle(keepDisk', '.settle(true']);
+    expect([...end.matchAll(/\n\s*(.*)\n.*\.removeJail\(/g)].map(m => m[1])).toEqual(['if !keepDisk {', 'if !keepDisk {']);
+    expect(end.replace(bodyOf(end, 'func (e *endingVM) removeJail('), ''), 'nothing else removes them').not.toMatch(/os\.RemoveAll|trash\w*Jail/);
     // reapDisk is still the path that DOES delete, and it is CP-proof-carrying.
     // The beat moves the jaildir out of vms/; the delete itself runs off the beat.
     expect(main).toContain('resp.ReapDisk');

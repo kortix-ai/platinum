@@ -51,7 +51,10 @@ const PULLS = [
 let pages = false;  // GET /v1/apps comes in pages, of one app here
 let previews: Record<string, unknown> = {};
 let hooked: { created_at: string } | null = null;
-let notYet = false; // the API knows the start command and does not take it
+let notYet = false; // the API knows the start command and the extra port, and does not take them
+/** An app's extra port as the API shows it. */
+const ported = (ports?: Record<string, number> | null) => ({ ports: ports ?? {}, port_urls: Object.fromEntries(Object.keys(ports ?? {}).map((name) => [name, `https://shop--${name}.apps.test/`])) });
+let source: Record<string, unknown> | undefined; // of the app that is read
 let sentCmd = false; // the API says the release command of what was ended may have run
 
 beforeAll(() => {
@@ -63,6 +66,8 @@ beforeAll(() => {
     calls.push({ method: req.method, path: u.pathname + u.search, body });
     const d = { id: 'dpl_1', seq: 4, status: 'queued' }, ran = sentCmd ? { release_cmd_may_have_run: true } : {};
     if (notYet && body?.start_cmd) return Response.json({ error: 'start_cmd: not available yet; the app starts with the command its image names', code: 'bad_request' }, { status: 400 });
+    if (notYet && body?.ports) return Response.json({ error: 'ports: not available yet; the app answers on its main port', code: 'bad_request' }, { status: 400 });
+    if (refusal && req.method === 'PATCH') return Response.json({ error: refusal, code: 'bad_request' }, { status: 400 });
     if (broken.includes(`${req.method} ${u.pathname}`)) return Response.json({ error: 'it broke' }, { status: 400 });
     if (u.pathname === '/v1/apps' && req.method === 'GET') {
       if (!pages) return Response.json(mine);   // an API from before the list had pages
@@ -112,12 +117,14 @@ beforeAll(() => {
     if (req.method === 'PATCH' && body?.watch_paths) return Response.json({ id: 'app_1', redeploy_queued: false, ...(old ? {} : { watch_paths: body.watch_paths }) });
     if (req.method === 'PATCH' && body?.volumes) return Response.json({ id: 'app_1', source: { kind: 'git', repo: 'https://github.com/me/shop' }, redeploy_queued: false });
     if (req.method === 'PATCH' && body && 'release_cmd' in body) return Response.json({ id: 'app_1', redeploy_queued: true, deployment: d, release_cmd: body.release_cmd });
+    if (req.method === 'PATCH' && body && ('health_cmd' in body || body.health_path === null)) return Response.json({ id: 'app_1', redeploy_queued: true, deployment: d, ...body });
     if (req.method === 'PATCH' && body && 'start_cmd' in body) return Response.json({ id: 'app_1', redeploy_queued: true, deployment: d, start_cmd: body.start_cmd });
+    if (req.method === 'PATCH' && body && 'ports' in body) return Response.json({ id: 'app_1', redeploy_queued: true, deployment: d, ...ported(body.ports) });
     if (req.method === 'PATCH' && stopped) return Response.json({ id: 'app_1', state: 'stopped', redeploy_queued: false });
     if (req.method === 'GET' && noAddress) return Response.json({ id: 'app_1', slug: 'shop', url: '', access_mode: 'none' });
-    if (req.method === 'GET') return Response.json({ id: 'app_1', runtime_env: { TOKEN: { secret: true }, MODE: { secret: false, value: 'a' } }, ...(old ? {} : { release_cmd: null, start_cmd: null, deploy_hook: hooked }) });
-    if (u.pathname === '/v1/apps' && !old && (body?.access_mode || body?.release_cmd || body?.start_cmd)) {
-      return Response.json({ id: 'app_1', slug: 'shop', url: body.access_mode === 'none' ? '' : 'https://shop.apps.test/', access_mode: body.access_mode ?? 'public', has_access_secret: !!body.access_secret, release_cmd: body.release_cmd ?? null, start_cmd: body.start_cmd ?? null, ...(body.source ? { deployment: d } : {}) }, { status: 201 });
+    if (req.method === 'GET') return Response.json({ id: 'app_1', runtime_env: { TOKEN: { secret: true }, MODE: { secret: false, value: 'a' } }, source, ...(old ? {} : { release_cmd: null, start_cmd: null, health_cmd: null, ...ported(), deploy_hook: hooked }) });
+    if (u.pathname === '/v1/apps' && !old && (body?.access_mode || body?.release_cmd || body?.start_cmd || body?.health_cmd || body?.ports)) {
+      return Response.json({ id: 'app_1', slug: 'shop', url: body.access_mode === 'none' ? '' : 'https://shop.apps.test/', access_mode: body.access_mode ?? 'public', has_access_secret: !!body.access_secret, release_cmd: body.release_cmd ?? null, start_cmd: body.start_cmd ?? null, health_cmd: body.health_cmd ?? null, ...ported(body.ports), ...(body.source ? { deployment: d } : {}) }, { status: 201 });
     }
     if (req.method === 'DELETE' || u.pathname.endsWith('/stop')) return Response.json({ id: 'app_1', ...ran });
     return Response.json({ id: 'app_1', slug: 'shop', deployment: d, ...(body?.watch_paths && !old ? { watch_paths: body.watch_paths } : {}) }, { status: 202 });
@@ -125,7 +132,8 @@ beforeAll(() => {
 });
 afterAll(() => server?.stop(true));
 let noAddress = false;
-beforeEach(() => { noAddress = false; calls = []; end = { status: 'live' }; mine = []; uploaded = null; stopped = false; old = false; broken = []; verify = 'missing'; sentCmd = false; notYet = false; hooked = null; traced = {}; previews = {}; pages = false; });
+let refusal = ''; // what an edit is refused with
+beforeEach(() => { noAddress = false; refusal = ''; calls = []; end = { status: 'live' }; mine = []; uploaded = null; stopped = false; old = false; broken = []; verify = 'missing'; sentCmd = false; notYet = false; hooked = null; traced = {}; previews = {}; pages = false; source = undefined; });
 /** The last call of this method: a port scanner on the machine may ask this server a GET of its own. */
 const last = (method: string) => calls.filter((c) => c.method === method).at(-1)!;
 
@@ -135,7 +143,7 @@ const ptWith = (env: Record<string, string>, ...args: string[]) => ptRun({ env }
 async function ptRun({ env, cwd, stdin = '' }: { env?: Record<string, string>; cwd?: string; stdin?: string }, args: string[]): Promise<{ code: number; out: string; err: string }> {
   const p = Bun.spawn([process.execPath, MAIN, 'app', ...args, '--api-url', `http://127.0.0.1:${server.port}`], {
     cwd, stdin: new TextEncoder().encode(stdin), stdout: 'pipe', stderr: 'pipe',
-    env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', NO_COLOR: '1', PLATINUM_OUTPUT: 'json', PT_APP_ACCESS_SECRET: '', ...env },
+    env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', NO_COLOR: '1', PLATINUM_OUTPUT: 'json', PT_APP_ACCESS_SECRET: '', PT_APP_IMAGE_TOKEN: '', ...env },
   });
   const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
   return { code, out, err };
@@ -203,6 +211,48 @@ describe('pt app', () => {
     expect(bad.code).not.toBe(0);
     expect(bad.err).toContain('release 4 failed: answered 500');
     expect(bad.err).toContain('look at the app log');
+  });
+
+  test('the login of an image: its password from the variable or the flag, sent with the image and printed nowhere', async () => {
+    const image = 'r.example.com/acme/web:1', token = 'giga-mark', env = { PT_APP_IMAGE_TOKEN: token };
+    const made = await ptWith(env, 'create', 'shop', '--image', image, '--image-user', 'robot', '--port', '80');
+    expect(calls[0]!.body).toEqual({ slug: 'shop', port: 80, source: { kind: 'image', image, username: 'robot', token } });
+    const sent = async (e: Record<string, string>, ...args: string[]) => { calls = []; const r = await ptWith(e, 'deploy', 'app_1', ...args); return [r, calls[0]?.body.source] as const; };
+    const [flag, one] = await sent(env, '--image', image, '--image-user', 'robot', '--image-token', 'other-mark');
+    expect(one).toEqual({ kind: 'image', image, username: 'robot', token: 'other-mark' });
+    // Without a user name the variable stays here; a user name alone is for the login the app has.
+    expect((await sent(env, '--image', image))[1]).toEqual({ kind: 'image', image });
+    expect((await sent({}, '--image', image, '--image-user', 'robot'))[1]).toEqual({ kind: 'image', image, username: 'robot' });
+    broken = ['POST /v1/apps/app_1/deploy'];
+    const [bad] = await sent(env, '--image', image, '--image-user', 'robot');
+    expect(bad.code).not.toBe(0);
+    for (const r of [made, flag, bad]) expect(r.out + r.err).not.toMatch(/giga-mark|other-mark/);
+  });
+
+  test('a server that drops the login of an image is told apart, before a deploy is waited for; one that could not be read is not', async () => {
+    const image = 'r.example.com/acme/web:1', env = { PT_APP_IMAGE_TOKEN: 'giga-mark' }, login = ['--image', image, '--image-user', 'robot', '--wait'];
+    const both = () => Promise.all([ptWith(env, 'deploy', 'app_1', ...login), ptWith(env, 'create', 'shop', '--port', '80', '--start-cmd', 'node a.js', ...login)]);
+    source = { kind: 'image', image };
+    const dropped = await both();
+    for (const r of dropped) expect([r.code, r.err.includes('this server does not support image logins'), (r.out + r.err).includes('giga-mark'), r.err.includes('is live')]).toEqual([1, true, false, false]);
+    expect(dropped[1]!.err).toContain('created shop → app_1');
+    for (source of [{ kind: 'image', image, username: 'robot', has_token: true }, undefined]) for (const r of await both()) expect([r.code, r.err.includes('is live')]).toEqual([0, true]);
+    source = { kind: 'image', image };
+    expect((await pt('deploy', 'app_1', '--image', image)).code).toBe(0);
+  });
+
+  test('set --clear-image-login names no image, so none that was read before is put back, and says when it was refused', async () => {
+    const clear = () => pt('set', 'app_1', '--clear-image-login', '--name', 'Shop');
+    expect((await clear()).code).toBe(0);
+    expect(calls.filter((c) => c.path.startsWith('/v1/apps'))).toEqual([{ method: 'PATCH', path: '/v1/apps/app_1', body: { name: 'Shop', source: { kind: 'image', token: null } } }]);
+    for (const [error, said] of [
+      ['this app has no image login, so nothing was changed', 'this app has no image login, so nothing was changed'],
+      ['source.image: Invalid input: expected string, received undefined', 'this server does not support --clear-image-login, so nothing was changed'],
+    ] as const) {
+      refusal = error;
+      const no = await clear();
+      expect([no.code, no.err.includes(said)]).toEqual([1, true]);
+    }
   });
 
   test('env sends only what it names, without reading the rest first; alone it lists', async () => {
@@ -283,6 +333,16 @@ describe('pt app', () => {
     expect((await pt('create', 'shop', '--repo', 'https://github.com/me/shop', '--port', '80', '--watch-path', 'a')).err).toContain('every push deploys the app');
   }, 60_000);
 
+  test('set --replicas needs no redeploy, and is only from 1 to 10', async () => {
+    const r = await pt('set', 'app_1', '--replicas', '3');
+    expect([r.code, last('PATCH').body, r.err.includes('no redeploy needed')]).toEqual([0, { replicas: 3 }, true]);
+    calls = [];
+    for (const n of ['0', '11', 'two']) expect((await pt('set', 'app_1', '--replicas', n)).err).toContain('--replicas must be a whole number from 1 to 10');
+    expect(calls).toEqual([]);
+    await pt('create', 'shop', '--image', 'nginx:1.27', '--port', '80', '--replicas', '2');
+    expect(last('POST').body).toMatchObject({ slug: 'shop', replicas: 2 });
+  }, 30_000);
+
   test('a stopped app is not told its sleep setting is at work', async () => {
     stopped = true;
     expect((await pt('set', 'app_1', '--sleep-after', '15')).err).toContain('once started: sleeps after 15 idle minutes');
@@ -301,6 +361,22 @@ describe('pt app', () => {
     noAddress = true;
     const open = await pt('open', 'app_1');
     expect([open.code, open.err.includes('the app has no address'), open.err.includes('--access public')]).toEqual([1, true, true]);
+  });
+
+  test('set --health-cmd is run by a shell, --clear-health-cmd takes it away, and --health-path none leaves it on, as the help says', async () => {
+    const help = await ptWith({ NODE_ENV: '' }, 'set', '--help');   // no help is printed in a test
+    expect((help.out + help.err).replace(/\s+/g, ' ')).toContain('A health command the app has is still what is asked; --clear-health-cmd takes it away');
+    for (const [flags, body] of [
+      [['--health-cmd', 'pg_isready -q'], { health_cmd: ['sh', '-c', 'pg_isready -q'] }], [['--clear-health-cmd'], { health_cmd: null }], [['--health-path', 'none'], { health_path: null }],
+    ] as const) {
+      expect((await pt('set', 'app_1', ...flags)).code).toBe(0);
+      expect(last('PATCH').body).toEqual(body);
+    }
+    calls = [];
+    for (const [flags, says] of [[['--health-cmd', 'x', '--clear-health-cmd'], 'give one'], [['--health-cmd', ' '], '--health-cmd needs a value']] as const) expect((await pt('set', 'app_1', ...flags)).err).toContain(says);
+    old = true;
+    expect((await pt('set', 'app_1', '--health-cmd', 'x')).err).toContain('does not support health commands');
+    expect(calls.filter((c) => c.method === 'PATCH')).toEqual([]);
   });
 
   test('set --access changes who can open the app; the secret comes from its flag or the variable', async () => {
@@ -652,6 +728,32 @@ describe('pt app', () => {
     expect([no.code, no.err.includes('start_cmd: not available yet')]).toEqual([1, true]);
   }, 30_000);
 
+  test('set --extra-port sends the port by its name, prints its address and deploys again; --clear-extra-port takes it off', async () => {
+    const r = await pt('set', 'app_1', '--extra-port', 'admin=9000');
+    expect([last('PATCH').body, r.code, r.err.includes('admin: https://shop--admin.apps.test/'), r.err.includes('saved, deploying as release 4')]).toEqual([{ ports: { admin: 9000 } }, 0, true, true]);
+    expect((await pt('set', 'app_1', '--clear-extra-port', '--port', '90')).code).toBe(0);
+    expect(last('PATCH').body).toEqual({ ports: null, port: 90 });
+    calls = [];
+    for (const [flags, says] of [
+      [['--extra-port', 'a=1', '--clear-extra-port'], 'give one'], [['--extra-port', '9000'], 'NAME=PORT'], [['--extra-port', 'a=1=2'], 'NAME=PORT'], [['--extra-port', '=1'], 'NAME=PORT'],
+      [['--extra-port', 'a='], 'a whole number from 1 to 65535'], [['--extra-port', 'a=0'], 'a whole number from 1 to 65535'], [['--extra-port', 'a=1e3'], 'a whole number from 1 to 65535'],
+      [['--extra-port', 'Admin=9000'], 'lowercase'], [['--extra-port', 'a--b=9000'], 'lowercase'], [['--extra-port', 'a=90', '--port', '90'], '90 is the main port'],
+    ] as const) {
+      const bad = await pt('set', 'app_1', ...flags);
+      expect([flags, bad.code, bad.err.includes(says)]).toEqual([flags, 1, true]);
+    }
+    // One that would ignore it is sent nothing: the rest of the edit would deploy. One that refuses it says so itself.
+    old = true;
+    for (const flags of [['--extra-port', 'a=1', '--port', '90'], ['--clear-extra-port']]) {
+      const no = await pt('set', 'app_1', ...flags);
+      expect([no.code, no.err.includes('does not support an extra port, so nothing was changed')]).toEqual([1, true]);
+    }
+    expect(calls.filter((c) => c.method === 'PATCH')).toEqual([]);
+    old = false; notYet = true;
+    const no = await pt('set', 'app_1', '--extra-port', 'a=1');
+    expect([no.code, no.err.includes('ports: not available yet')]).toEqual([1, true]);
+  }, 60_000);
+
   test('volumes: create mounts each --volume; set replaces them all, or clears them', async () => {
     const both = { '/data': { volume: 'data' }, '/models': { volume: 'models', read_only: true, subdir: '/v2' } };
     await pt('create', 'shop', '--image', 'nginx:1.27', '--port', '80', '--volume', 'data:/data', '--volume', 'models:/models:ro:subdir=/v2');
@@ -703,6 +805,8 @@ describe('pt app', () => {
 test('flags that contradict or say nothing are refused', () => {
   expect(() => sourceOf({ image: 'a:1', repo: 'https://x/y' })).toThrow('give one');
   expect(() => sourceOf({ branch: 'dev' })).toThrow('go with --repo');
+  for (const args of [{ 'image-user': 'a' }, { 'image-token': 'b' }, { 'image-user': 'a', repo: 'https://x/y' }]) expect(() => sourceOf(args)).toThrow('go with --image');
+  expect(() => sourceOf({ image: 'a:1', 'image-token': 'b' })).toThrow('needs --image-user');
   expect(() => sourceOf({ image: 'a:1', branch: 'dev' })).toThrow('go with --repo');
   expect(sourceOf({})).toBeUndefined();
   expect(() => parseEnv('A', 'env')).toThrow('entry 1 is not KEY=value');
@@ -794,6 +898,31 @@ describe('pt app deploy <folder>', () => {
     }
   }, 60_000);
 
+  test('an app that nobody opens needs no port, on a create or from a folder, whatever its Dockerfile exposes', async () => {
+    const none = ['--access', 'none', '--health-cmd', 'pg_isready -q'], health_cmd = ['sh', '-c', 'pg_isready -q'];
+    expect((await pt('create', 'db', '--image', 'postgres:17', ...none)).code).toBe(0);
+    // In one request: an API from before asks for the port, and makes nothing.
+    expect(calls.map((c) => c.body)).toEqual([{ slug: 'db', access_mode: 'none', health_cmd, source: { kind: 'image', image: 'postgres:17' } }]);
+    calls = [];
+    expect((await pt('deploy', folder('db-folder', { Dockerfile: 'FROM postgres:17\nEXPOSE 5432\n' }), ...none)).code).toBe(0);
+    expect(last('POST')).toMatchObject({ path: '/v1/apps', body: { slug: 'db-folder', access_mode: 'none', health_cmd, source: { kind: 'source' } } });
+    expect(last('POST').body.port).toBeUndefined();
+    calls = [];
+    const open = await pt('create', 'shop', '--image', 'nginx:1.27');
+    expect([open.code, open.err.includes('which port does the app listen on?'), open.err.includes('--access none'), calls]).toEqual([1, true, true, []]);
+  });
+
+  test('a health path with neither an address nor a port is refused before anything is sent', async () => {
+    const asked = ['--access', 'none', '--health-path', '/up'], toml = folder('hp-toml', { ...APP, 'platinum.toml': 'access = "none"\nhealth_path = "/up"\n' });
+    for (const [args, says] of [[['create', 'bot', '--image', 'nginx:1.27', ...asked], '--health-path: which port'], [['deploy', folder('hp-folder', APP), ...asked], '--health-path: which port'], [['deploy', toml], 'platinum.toml']] as const) {
+      calls = []; uploaded = null;
+      const r = await pt(...args);
+      expect([r.code, r.err.includes(says), r.err.includes('which port does the app answer it on?'), calls.filter((c) => c.method !== 'GET'), uploaded]).toEqual([1, true, true, [], null]);
+    }
+    expect((await pt('create', 'bot', '--image', 'nginx:1.27', ...asked, '--port', '80')).code).toBe(0);
+    expect((await pt('create', 'bot', '--image', 'nginx:1.27', '--access', 'none', '--health-path', 'none')).code).toBe(0);
+  }, 30_000);
+
   test('a first deploy with --start-cmd sends its source only once the answer shows the command; any other API is left with no app', async () => {
     const dir = folder('sc-first', APP), start_cmd = ['sh', '-c', 'node worker.js'], source = { kind: 'source', context_s3_key: 'build-contexts/k.tar.gz' };
     const made = { method: 'POST', path: '/v1/apps', body: { slug: 'sc-first', port: 8080, start_cmd } };
@@ -823,6 +952,24 @@ describe('pt app deploy <folder>', () => {
       expect(calls.some((c) => c.path === '/upload')).toBe(wrote.length > 0);
     }
   }, 30_000);
+
+  test('--extra-port: a first deploy sends its source only once the answer shows it, a later one changes it with the folder; an API that would ignore it gets nothing', async () => {
+    const dir = folder('ep', { ...APP, Dockerfile: 'FROM nginx:1.27\nEXPOSE 8080/tcp\nEXPOSE 9000\n' }), ports = { admin: 9000 }, source = { kind: 'source', context_s3_key: 'build-contexts/k.tar.gz' };
+    const made = { method: 'POST', path: '/v1/apps', body: { slug: 'ep', port: 8080, ports } }, no = 'does not support an extra port, so nothing was deployed', there = (has: object) => [{ id: 'app_9', slug: 'ep', source: { kind: 'source' }, ...has }];
+    for (const [api, apps, wrote, says] of [
+      ['new', [], [made, { method: 'POST', path: '/v1/apps/app_1/deploy', body: { source } }], 'admin: https://shop--admin.apps.test/'],
+      ['old', [], [made, { method: 'DELETE', path: '/v1/apps/app_1', body: null }], no],
+      ['not yet', [], [made], 'ports: not available yet'],
+      ['new', there(ported()), [{ method: 'PATCH', path: '/v1/apps/app_9', body: { ports, source } }], 'also changes ports'],
+      ['new', there(ported(ports)), [{ method: 'POST', path: '/v1/apps/app_9/deploy', body: { source } }], 'admin: https://shop--admin.apps.test/'],
+      ['old', there({}), [], no],
+    ] as const) {
+      old = api === 'old'; notYet = api === 'not yet'; mine = apps as any; calls = []; uploaded = null;
+      const r = await pt('deploy', dir, '--extra-port', 'admin=9000');
+      expect([api, r.code, calls.filter((c) => c.path.startsWith('/v1/apps') && c.method !== 'GET')]).toEqual([api, api === 'new' ? 0 : 1, wrote as any]);
+      expect([api, r.err.includes(says), uploaded === null]).toEqual([api, true, api !== 'new']);
+    }
+  }, 60_000);
 
   test('--release-cmd changes the one an app has, in the release that brings the folder; an API that would ignore it gets nothing', async () => {
     const dir = folder('rc-again', APP), line = ['deploy', dir, '--release-cmd', 'npm run migrate'];
@@ -1014,7 +1161,7 @@ describe('pt app deploy <folder>', () => {
     calls = []; uploaded = null;
     expect((await pt('deploy', dir, '--static', '--app', 'Not A Name')).err).toContain('an app name is up to 63');
     expect(uploaded).toBeNull();
-    for (const [flag, value] of [['--port', '80'], ['--sleep-after', '80'], ['--volume', 'data:/data'], ['--release-cmd', 'x'], ['--start-cmd', 'x']]) expect((await pt('deploy', dir, '--static', flag!, value!)).err).toContain(`${flag}: a static site runs no process`);
+    for (const [flag, value] of [['--port', '80'], ['--replicas', '2'], ['--sleep-after', '80'], ['--volume', 'data:/data'], ['--release-cmd', 'x'], ['--start-cmd', 'x'], ['--extra-port', 'a=1']]) expect((await pt('deploy', dir, '--static', flag!, value!)).err).toContain(`${flag}: a static site runs no process`);
     expect((await pt('deploy', 'app_7', '--static')).err).toContain('only when deploying a folder');
   });
 
@@ -1143,6 +1290,8 @@ describe('pt app deploy <folder>', () => {
     expect(['app_01ABC', 'shop'].some(isFolder)).toBe(false);
     expect(slugOf('/x/My App (2)')).toBe('my-app-2');
     expect(exposedPort('EXPOSE 80\nFROM x\nexpose 3000/tcp')).toBe(3000);
+    // One the app has beside its main port is not that.
+    expect([exposedPort('EXPOSE 8080\nEXPOSE 9000', [9000]), exposedPort('EXPOSE 9000', [9000])]).toEqual([8080, undefined]);
     expect(exposedPort('EXPOSE $PORT')).toBeUndefined();
     expect(exposedPort('EXPOSE 1e2')).toBeUndefined();   // not port 1
     expect([exposedPort('EXPOSE 8000-8010/tcp'), exposedPort('EXPOSE 99999')]).toEqual([8000, 99999]);

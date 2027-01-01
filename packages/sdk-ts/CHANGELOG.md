@@ -3,6 +3,8 @@
 ## Unreleased
 
 ### Added
+- `health_cmd` on `apps.create` and `apps.update`: a command that says whether the app is well, in place of its health path. With
+  neither (`health_path: null`) it is well while its program runs. `port` is optional with `access_mode: 'none'`.
 - `access_mode: 'none'` on `apps.create` and `apps.update`: the app has no address, for a worker, a bot or a database. Its `url`
   is then an empty string.
 - `browsers.handoff.start(id, { mode: 'drive' })`: the person's live page also has an address bar and opens and closes tabs.
@@ -30,9 +32,16 @@
 - `apps.deployHook`: make the secret address that deploys an app (`create`, which shows its key this once), and remove it
   (`remove`). `apps.get` says when it was made.
 - `apps.create` needs no `port` for an app from a git repository: it takes the one its Dockerfile exposes, else 3000.
+- `ports` on `apps.create` and `apps.update`: a port beside the main one, by name (`{ admin: 9000 }`). The app answers on it at
+  an address of its own, which `apps.get` shows in `port_urls`. `null` takes it off. An API that cannot set it yet refuses it with a 400.
+- `username` and `token` on an `image` source of `apps.create`, `apps.update` and `apps.deploy`: the login of a registry that
+  asks for one. It is kept while the image stays in its repository, and `token: null` removes it: on `apps.update` also without
+  an `image`, which keeps the one the app has and deploys nothing. `apps.get` shows `username`
+  and `has_token`, never the token.
 
 ### Fixed
 - `apps.list` gives all apps of an organization that has more than 200. It gave the newest 200 and did not say so.
+- `apps.metrics` refuses an empty `vm`. It was dropped, and the answer was of all the app's VMs.
 - `process.stream()` on a sandbox whose runtime has no processes throws the API's `runtime_capability_unsupported` (501) at
   once. It used to reconnect five times and then say that the stream kept dropping. Other 5xx answers are still retried.
 

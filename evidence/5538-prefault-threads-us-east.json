@@ -1,0 +1,28 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "prefault-threads-us-east",
+  "pr": 5538,
+  "commit": "85196b425f527fb167ba6e2cb0020c92f9520ad2",
+  "claim": "The us-east hosts prefault a restore on 2 SCHED_IDLE threads; on Prod OVH a lone browser's prefault p50 went 227 -> 126 ms and board c100 85.94 -> 87.69.",
+  "metrics": [
+    {"name": "lone browser restore, CH prefault done p50 (OVH us-east)", "unit": "ms", "before": 227, "after": 126, "n": 15, "where": "prod", "window": "2026-12-28 14:44-15:02Z", "source": "~/dev/sbx-bench/scratch-prefault/pf_threads_ab3_1228.sh (pf_chlog.py over each probe browser's ch.log), log scratch-prefault/ab.log lines [before] and [n2] 'lone browser prefault, CH ch.log'; bench-lab org, 1 thread vs PT_CH_PREFAULT_THREADS=2 with PT_PREFAULT_SCHED_IDLE=1"},
+    {"name": "browser first CDP WebSocket open p95 (OVH us-east)", "unit": "ms", "before": 110, "after": 89, "n": 15, "where": "prod", "window": "2026-12-28 14:44-15:02Z", "source": "pf_probe.mjs via pf_threads_ab3_1228.sh, ab.log '[before] browsers' and '[n2] browsers' (OVH connect p50 83 -> 74, p95 110 -> 89)"},
+    {"name": "board c100 score (100 concurrent creates, client benchmark formula)", "unit": "points", "before": 85.94, "after": 87.69, "n_before": 2, "n_after": 2, "where": "prod", "window": "2026-12-28 14:35-14:56Z", "source": "the client's c100 harness on the US runner via pf_threads_ab3_1228.sh, ab.log: before 87.75 and 84.13, with 2 threads 88.1 and 87.29, every run 100/100"},
+    {"name": "100-restore burst time to interactive p50 (both us-east hosts)", "unit": "ms", "before": 799, "after": 784, "n": 100, "where": "prod", "window": "2026-12-28 14:40-14:59Z", "source": "burst 1x100 round in pf_threads_ab3_1228.sh, ab.log '[before] burst 1x100' and '[n2] burst 1x100' (100/100 each; with 4 threads 850, the reason for 2)"}
+  ],
+  "tests": [
+    {"id": "infra/test/deploy-hosts-host-tuning.test.sh", "kind": "shell", "command": "bash infra/test/deploy-hosts-host-tuning.test.sh", "result": "pass", "fails_without_change": true, "without_change": "With main's infra/host-tuning.tsv: FAIL us-node1's committed rows are 'PT_CH_ZERO_PUNCH=1 PT_TEARDOWN_IDLE_WEIGHT=1 PT_TEMPLATE_EVICT_AFTER_HOURS=168 net.ipv4.tcp_slow_start_after_idle=0'"},
+    {"id": "verify/giga/checks_browsers_prefault_threads.py::browsers.prefault_threads", "kind": "giga", "command": "cd verify/giga && python3 -m unittest test_browsers_prefault_threads (offline); live in every pre-prod gate, passed on the lane in gates 0162a043ee64 and c8e529d77964", "result": "pass", "fails_without_change": false},
+    {"id": "verify/giga/checks_lifecycle_prefault_sched_idle.py::lifecycle.prefault_sched_idle", "kind": "giga", "command": "cd verify/giga && python3 -m unittest test_lifecycle_prefault_sched_idle (offline); live in every pre-prod gate, passed on the lane in gates 0162a043ee64 and c8e529d77964", "result": "pass", "fails_without_change": false}
+  ],
+  "eval": [
+    {"kind": "bench", "commit": "85196b425f527fb167ba6e2cb0020c92f9520ad2", "detail": "Prod OVH us-east host, bench-lab org, 2026-12-28 14:35-15:15Z: the same two settings in host.env, 1 then 2 then 4 threads, us-node1 untouched as control (connect p50 393 then 390 ms); 2 kept: 0 journal errors, every burst 100/100.", "source": "~/dev/sbx-bench/scratch-prefault/ab.log and pf_threads_ab3_1228.sh", "result": "pass"},
+    {"kind": "ci", "commit": "eb318648c714908b15e6255f7388aa93c7a102bc", "detail": "On this head: infra/test/deploy-hosts-host-tuning.test.sh passes (3 new lines), and the offline giga tests of both prefault checks pass.", "source": "local runs in the PR worktree before push", "result": "pass"}
+  ],
+  "not_measured": [
+    {"what": "us-node1 with 2 prefault threads", "why": "the A/B changed only the OVH host; node1 gets the rows at the next deploy-hosts roll, and the roll's A/B on the client's benches measures it there"},
+    {"what": "pre-prod gate on this head", "why": "not run by hand; the gate runs at release on the candidate, with both prefault giga checks"}
+  ],
+  "rollback": "Revert this PR, then on each us-east host remove PT_CH_PREFAULT_THREADS from /etc/platinum/host.env and restart platinum-host-agent: the next restore prefaults on one thread (evidence/4938 rollback).",
+  "links": ["infra/host-tuning.tsv", "evidence/4938-ch-prefault-threads.json", "evidence/5009-prefault-sched-idle.json"]
+}

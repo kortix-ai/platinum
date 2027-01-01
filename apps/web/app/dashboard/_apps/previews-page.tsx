@@ -11,7 +11,7 @@ import { Button } from '@/components/ui/button';
 import { Alert, Skeleton } from '@/components/ui/feedback';
 import { Menu, MenuContent, MenuItem, MenuTrigger } from '@/components/ui/menu';
 import {
-  PREVIEW_GROUPS, previewsBlocked, previewsMove, previewState, pullAbout, pullCost, pullNumber, pullTitle, repoOf, withPull,
+  PREVIEW_GROUPS, previewsBlocked, previewsMove, previewState, previewUrls, pullAbout, pullCost, pullNumber, pullTitle, repoOf, withPull,
   type Blocked, type Previews, type PreviewsDraft, type PreviewState, type PullRequest,
 } from '@/lib/appPreviews';
 import { appsHref, canCancel, errText, isActive, shortSha, type App } from '@/lib/apps';
@@ -133,6 +133,7 @@ function Row({ p, off, deploy, change }: { p: PullRequest; off: boolean; deploy:
           <MenuContent align="end">
             {release && <MenuItem icon={<ListChecks size={15} />} onSelect={() => go(release)}>View deployment</MenuItem>}
             {serves && button !== 'open' && <MenuItem icon={<ArrowSquareOut size={15} />} onSelect={newTab(preview!.url)}>Open {shortSha(preview!.live_sha)}</MenuItem>}
+            {previewUrls(p).map(([name, url]) => <MenuItem key={name} icon={<ArrowSquareOut size={15} />} onSelect={newTab(url)}>Open {name}</MenuItem>)}
             {idle && button !== 'deploy' && <MenuItem icon={<Rocket size={15} />} disabled={off || busy} onSelect={again}>Deploy again</MenuItem>}
             {d && canCancel(d) && <MenuItem icon={<X size={15} />} disabled={busy} onSelect={() => run(() => change(() => cancelDeploy({ api, ui }, preview!.id, d)))}>Cancel deployment</MenuItem>}
             <MenuItem icon={<GithubMark size={15} />} onSelect={newTab(p.url)}>Open on GitHub</MenuItem>

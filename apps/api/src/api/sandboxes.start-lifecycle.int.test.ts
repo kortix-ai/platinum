@@ -324,7 +324,7 @@ describe('P4 relocation survives the inline wait', () => {
     expect(await alloc(tgt)).toMatchObject({ cpu: 0, ram: 0, disk: 0 });
   });
 
-  dbTest('the reconciler does not revert a claim whose fetch_snap is still open', async () => {
+  dbTest('the reconciler does not revert a claim whose fetch_snap is open or has just ended', async () => {
     const { selectStuckTransitionRows, revertStaleStartWithoutCommand, startInHandOff } = await import('../reconciler');
     const fam = family();
     const src = await host(fam);
@@ -337,9 +337,16 @@ describe('P4 relocation survives the inline wait', () => {
     expect(r.claim_fresh).toBe(true);
     expect(startInHandOff(r)).toBe(true);
     expect(await revertStaleStartWithoutCommand(r)).toBe(false);
+    // The waiter sees the end up to a second later.
     await completeOpen(tgt, 'sandbox.fetch_snap', 'done');
-    const [r2] = (await selectStuckTransitionRows(id)) as any[];
-    expect(r2.claim_fresh).toBe(false);
+    const [ended] = (await selectStuckTransitionRows(id)) as any[];
+    expect(startInHandOff(ended)).toBe(true);
+    expect(await revertStaleStartWithoutCommand(ended)).toBe(false);
+    // Nobody waits any more: the claim goes back.
+    await pg!`UPDATE host_commands SET finished_at = now() - interval '16 seconds' WHERE sandbox_id = ${id} AND op = 'sandbox.fetch_snap'`;
+    const [left] = (await selectStuckTransitionRows(id)) as any[];
+    expect(await revertStaleStartWithoutCommand(left)).toBe(true);
+    expect((await row(id)).state).toBe('stopped');
   });
 });
 

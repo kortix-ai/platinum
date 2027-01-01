@@ -6,7 +6,7 @@
 // customer-visible build-failure rate returns; these assertions catch that.
 
 import { test, expect, describe } from 'bun:test';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion, TERMINAL_BUILD_PATTERNS, isTenantBuildFault, TENANT_RUN_STEP_FAILURE , isBenignCommandFailure, isDataDiskHeadroomDeferral, isTransientCasGcAbort, isDeterministicInputFailure, hostRefusal, NO_OWN_STORE_HOST, NO_RAILPACK_HOST, NO_ROOM_HOST, NO_SITE_HOST, NO_VM_HOST } from './buildRetry';
+import { BUILD_MAX_ATTEMPTS, LOGIN_WANTED, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion, TERMINAL_BUILD_PATTERNS, isTenantBuildFault, TENANT_RUN_STEP_FAILURE , isBenignCommandFailure, isDataDiskHeadroomDeferral, isTransientCasGcAbort, isDeterministicInputFailure, hostRefusal, NO_OWN_STORE_HOST, NO_RAILPACK_HOST, NO_ROOM_HOST, NO_SITE_HOST, NO_VM_HOST } from './buildRetry';
 
 test('build retry budget is >1 (never silently reverts to no-retry)', () => {
   expect(BUILD_MAX_ATTEMPTS).toBeGreaterThan(1);
@@ -55,6 +55,7 @@ const TERMINAL: Array<[string, string, string]> = [
   ['boot-test failure (rootfs built but won\'t boot)',
     'template built but failed boot test: guest did not reach vsock-ready', `...\n\n[boot-test] FAILED: template failed boot test after 3 attempts`],
   ['disk full', 'template build failed', `write /rootfs.ext4: no space left on device\nexit status 1`],
+  ['an image behind a login', 'template build failed: exit status 125', 'Error: initializing source docker://r.example.com/acme/web:1: reading manifest 1 in r.example.com/acme/web: authentication required'],
   ['unauthorized base image', 'template build failed', `Error: initializing source: unauthorized: authentication required`],
 ];
 for (const [name, err, logs] of TERMINAL) {
@@ -612,6 +613,7 @@ describe("a tenant's unusable image or repo is their problem, not a page", () =>
     for (const log of [
       'Error: reading manifest v99 in docker.io/acme/app: manifest unknown',
       'Error: initializing source: unauthorized: authentication required',
+      'Error: initializing source docker://r.example.com/acme/web:1: reading manifest 1 in r.example.com/acme/web: authentication required',
       'Error: invalid reference format',
       "fatal: repository 'https://github.com/acme/private.git/' not found",
     ]) {
@@ -628,6 +630,35 @@ describe("a tenant's unusable image or repo is their problem, not a page", () =>
     'Error: creating build container: initializing source docker://ghcr.io/get-convex/convex-dashboard@sha256:f85cf0d0448b9c835ae3df5c7c1c6f0145dd4c8f0f92eb0245daf304efdd9f1a: Requesting bearer token: invalid status code from registry 403 (Forbidden)',
     '[build failed] podman build: exit status 125',
   ].join('\n');
+
+  // As podman writes a 401 and a 403 (host-agent registry_login_test.go): one list for the retry, the page and the hint.
+  const WANTS = [
+    'Requesting bearer token: invalid status code from registry 401 (Unauthorized)',
+    'Error: initializing source docker://r.io/a:1: unable to retrieve auth token: invalid username/password: unauthorized',
+    'Error: reading manifest 1 in r.io/a: unauthorized: access token has insufficient scopes',
+    'Error: reading manifest 1 in r.io/a: denied: Permission "x.get" denied on resource',
+    'Error: reading manifest 1 in r.io/a: errors:\ndenied: denied\nunauthorized: authentication required',
+    'Error: reading manifest 1 in r.io/a: received unexpected HTTP status: 403 Forbidden',
+    'Error: pinging container registry r.io:5000: StatusCode: 403, ""',
+  ];
+  test('a registry that wants a login is theirs, terminal and told as that, in each way podman writes it', () => {
+    for (const log of WANTS) {
+      expect([isTenantBuildFault('podman build: exit status 125', log), isTerminalBuildFailure('podman build: exit status 125', log), LOGIN_WANTED.test(log)], log).toEqual([true, true, true]);
+      for (const step of ['STEP 2/3:', '[1/2] STEP 2/3:']) {
+        const echoed = `${step} RUN echo '${log.replaceAll('\n', ' ')}'\nsome real output\n`;
+        expect([isTenantBuildFault('podman build: exit status 125', echoed), isTerminalBuildFailure('podman build: exit status 125', echoed)], echoed).toEqual([false, false]);
+      }
+    }
+  });
+  test('words like those that podman did not say of a registry decide nothing', () => {
+    for (const log of [
+      'denied: you may not', 'unauthorized: no', 'curl: (22) The requested URL returned error: 401', 'received unexpected HTTP status: 403 Forbidden', 'mkdir /x: permission denied: unknown',
+      'Error: reading manifest 1 in r.io/denied: exit status 1', 'Error: reading manifest 1 in r.io/a: received unexpected HTTP status: 503 Service Unavailable',
+      'Error: reading manifest 1 in r.io/a: toomanyrequests: slow down', 'Error: reading blob sha256:1: received unexpected HTTP status: 403 Forbidden',
+    ]) {
+      expect([isTenantBuildFault('podman build: exit status 125', log), isTerminalBuildFailure('podman build: exit status 125', log), LOGIN_WANTED.test(log)], log).toEqual([false, false, false]);
+    }
+  });
 
   test('a registry that refuses the pull token is theirs, and terminal', () => {
     expect(isTenantBuildFault('podman build: exit status 125', GHCR_DENIED)).toBe(true);
@@ -660,7 +691,8 @@ describe("a tenant's unusable image or repo is their problem, not a page", () =>
     // Strip comments: the block EXPLAINS why 'did not resolve to an alias' is
     // excluded, and a test that cannot tell code from prose would forbid saying so.
     const q = alert.slice(i, i + 2600).split('\n').filter((l: string) => !l.trim().startsWith('--')).join('\n');
-    expect(q).toContain('requested access to the resource is denied');
+    expect(q).toContain('!~* ${WANTS_LOGIN}');
+    expect(q).toContain('${ECHOED_STEP}');
     // The one that must still page.
     expect(q, 'a host missing unqualified-search-registries is OURS — it must not be filtered')
       .not.toContain('did not resolve to an alias');
