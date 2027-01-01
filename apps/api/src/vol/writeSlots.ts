@@ -14,11 +14,19 @@
 //   2. per class, process-wide: limits.vol_write_global_slots (read live) for
 //      all /v1 writers together, and the same again for host commit submits
 //      (`host:` keys). Without it, enough hot volumes at 4 each still fill the
-//      pool. The classes never share a gate: a /v1 writer holds its slots
-//      across a gateway call, so a host submit must never queue behind one.
+//      pool. The classes never share a gate: a host submit must never queue
+//      behind a /v1 writer.
+//
+// A class slot stands for a database connection, so a writer gives it up while
+// it holds none: during its gateway call (which waits up to 20 s for the
+// volume's lock there) and while it waits for its merge (up to 30 s). Held
+// across those, eight writers of two busy volumes stopped every other
+// volume's save (withoutClassSlot). The volume slot is kept throughout, so one
+// volume still runs four writers at a time.
 //
 // Only the outermost layer takes slots (api/volumes.ts, hostSubmitCommit),
 // never code a slot holder calls, so a holder never waits on its own slots.
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { K, cfgNumber } from '../config';
 
 const PER_VOLUME = 4;
@@ -48,24 +56,59 @@ const globalCap = () => {
 const classes = { api: new Gate(globalCap), host: new Gate(globalCap) };
 const classOf = (key: string) => (key.startsWith('host:') ? classes.host : classes.api);
 
+type Slot = { cls: Gate; held: boolean; done: boolean; waitedMs: number };
+const slotHere = new AsyncLocalStorage<Slot | undefined>();
+
+async function takeClass(slot: Slot): Promise<void> {
+  const t0 = Date.now();
+  await slot.cls.acquire();
+  if (slot.done) return slot.cls.release();   // its writer ended while this waited
+  slot.held = true;
+  slot.waitedMs += Date.now() - t0;
+}
+
 /** Run `fn` holding one of `volumeId`'s write slots and one of its class's. */
 export async function withVolumeWriteSlot<T>(volumeId: string, fn: () => Promise<T>): Promise<T> {
   let gate = perVolume.get(volumeId);
   if (!gate) { gate = new Gate(() => PER_VOLUME); perVolume.set(volumeId, gate); }
-  const cls = classOf(volumeId);
+  const t0 = Date.now();
   await gate.acquire();
+  const slot: Slot = { cls: classOf(volumeId), held: false, done: false, waitedMs: Date.now() - t0 };
   try {
-    await cls.acquire();
+    await takeClass(slot);
     try {
-      return await fn();
+      return await slotHere.run(slot, fn);
     } finally {
-      cls.release();
+      slot.done = true;
+      if (slot.held) slot.cls.release();
     }
   } finally {
     gate.release();
     if (gate.idle && perVolume.get(volumeId) === gate) perVolume.delete(volumeId);
   }
 }
+
+/**
+ * Run `fn`, a wait that holds no database connection, without the caller's
+ * class slot, and take one again before returning. Outside a slot, just `fn`.
+ * One writer's calls may nest but not overlap: the one that returned first
+ * would go on without a slot, past the cap.
+ */
+export async function withoutClassSlot<T>(fn: () => Promise<T>): Promise<T> {
+  const slot = slotHere.getStore();
+  if (!slot || slot.done) return fn();
+  if (!slot.held) throw new Error('withoutClassSlot: calls of one writer overlap');
+  slot.held = false;
+  slot.cls.release();
+  try {
+    return await slotHere.run(undefined, fn);
+  } finally {
+    if (!slot.done) await takeClass(slot);
+  }
+}
+
+/** How long the running writer has waited for its slots so far (its [perf] line). */
+export const writeSlotWaitMs = (): number => slotHere.getStore()?.waitedMs ?? 0;
 
 /** For tests: how many writers hold or wait for `volumeId`'s slots. */
 export function volumeWriteSlotState(volumeId: string): { held: number; waiting: number } {

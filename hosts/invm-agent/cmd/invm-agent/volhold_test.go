@@ -193,9 +193,16 @@ func TestVolAwaitPath(t *testing.T) {
 	vol := mountEntry{mountPoint: "/data", fsType: "ext4", source: "/dev/vdb"}
 	held := []mountEntry{root, hold}
 	await := func() (chan string, time.Time) {
+		volHoldMu.Lock()
+		delete(volAway, "/data") // a wait that ran out leaves its entry
+		volHoldMu.Unlock()
 		ch := make(chan string, 1)
 		go func() { ch <- volAwaitPath("/data/x") }()
-		time.Sleep(30 * time.Millisecond) // let it reach the wait
+		for end, waits := time.Now().Add(3*time.Second), false; !waits && time.Now().Before(end); time.Sleep(time.Millisecond) {
+			volHoldMu.Lock()
+			waits = volAway["/data"] != nil
+			volHoldMu.Unlock()
+		}
 		return ch, time.Now()
 	}
 	get := func(ch chan string) string {

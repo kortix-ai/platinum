@@ -16,6 +16,7 @@
 // many each opened (metering). A failed poll keeps the last bindings, so a
 // control-plane outage does not drop players.
 import type { Socket, TCPSocketListener } from 'bun';
+import { unfinished } from './endSocket';
 import { proxyV1Line } from './tcpTunnel';
 
 /** Silence before the first TCP keepalive probe on a direct-TCP client socket. */
@@ -109,6 +110,7 @@ export function createDirectTcp(deps: DirectTcpDeps) {
     if (c.closed) return;
     c.closed = true; c.client.data.closed = true;
     conns.delete(c);
+    unfinished.delete(c.client);
     try { c.guest?.end(); } catch {}
     try { c.client.end(); } catch {}
     if (why !== 'client closed' && why !== 'guest closed') log(`[edge-direct] :${c.binding.public_port} → ${c.binding.sbx_id}:${c.binding.port} closed (${why})`);
@@ -187,6 +189,7 @@ export function createDirectTcp(deps: DirectTcpDeps) {
           const c: Conn = { binding: live, client, closed: false };
           client.data.conn = c;
           conns.add(c);
+          unfinished.set(client, () => { c.closed = client.data.closed = true; c.guest?.terminate(); client.terminate(); });
           opened.set(live.sbx_id, (opened.get(live.sbx_id) ?? 0) + 1);
           void connectGuest(c);
         },

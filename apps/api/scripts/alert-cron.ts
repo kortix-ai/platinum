@@ -33,6 +33,7 @@ import { sharedfsHealthCheck } from '../src/sharedfsHealth';
 import { volApiHealthCheck, type VolApiLimits } from '../src/vol/volApiStats';
 import { globalReplicationCheck } from '../src/replicationAlert';
 import { globalDbCheck } from '../src/globalDbAlert';
+import { dbCapacityCheck, parseDbVcpus, PRODUCTION_DB_VCPUS } from '../src/dbCapacityAlert';
 import { controlPlaneDbConnections } from '../src/db/poolSize';
 
 export type Severity = 'critical' | 'warning';
@@ -106,6 +107,8 @@ export interface Config {
   // budget, a swap doubles it, and one leaked colour on top is a third — so
   // 2×controlPlaneDbConnections() + 2.
   dbConnLeakAt: number;
+  /** vCPUs of the database each label names (src/dbCapacityAlert.ts): production's own, then PT_ALERT_DB_VCPUS. A database with none gets no db_busy. */
+  dbVcpus: Record<string, number>;
   billingUnsettledCritSec: number;
   /** Seconds since the spend-limit evaluator last swept, at which to page. */
   spendGateStaleSec: number;
@@ -273,6 +276,12 @@ export function readConfig(env: Record<string, string | undefined> = process.env
     // wall-clock) is no longer keeping up — or nothing is sampling at all.
     billingUnsettledWarnSec: num('PT_ALERT_BILLING_UNSETTLED_WARN_SEC', 900),
     dbConnLeakAt: dbConnLeakThreshold(env),
+    // db_busy's denominator. Production's databases are known (dbCapacityAlert.ts PRODUCTION_DB_VCPUS);
+    // dev and staging get db_busy only where PT_ALERT_DB_VCPUS names their database.
+    dbVcpus: {
+      ...((env.PT_SENTRY_ENV || env.PT_ENV || env.NODE_ENV || 'dev') === 'production' ? PRODUCTION_DB_VCPUS : {}),
+      ...parseDbVcpus(env.PT_ALERT_DB_VCPUS),
+    },
     billingUnsettledCritSec: num('PT_ALERT_BILLING_UNSETTLED_CRIT_SEC', 3600),
     // GATE_MAX_AGE_MS is 10 minutes: past it every cached verdict is discarded
     // and the gate answers "not over limit" for everyone. 15 minutes is one
@@ -2338,12 +2347,13 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // chStuckExitAfter) and the orphan-device reaper usually fails its held
     // I/O within a minute or two; only one still there past
     // CH_STUCK_EXIT_CRIT_MIN is past that handoff. since is the host's UTC
-    // RFC3339 string; compare it as text so one malformed value can never throw
-    // the whole check. An entry without a valid timestamp is not long.
+    // RFC3339 string; validate without throwing (PostgreSQL 16), then compare
+    // as text. Shape alone admits 2026-99-99, falsely old after a year rollover.
     ['chStuckExitsLong', sql`SELECT count(*)::int AS n FROM hosts h, jsonb_array_elements(CASE WHEN jsonb_typeof(h.metadata->'chStuckExits') = 'array' THEN h.metadata->'chStuckExits' ELSE '[]'::jsonb END) e
         WHERE jsonb_typeof(h.metadata->'chStuckExits') = 'array' AND h.state <> 'gone'
           AND h.last_heartbeat > now() - interval '5 minutes'
           AND e->>'since' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+          AND pg_input_is_valid(e->>'since', 'timestamp with time zone')
           AND (e->>'since') < to_char((now() - make_interval(mins => ${CH_STUCK_EXIT_CRIT_MIN})) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS".000Z"')`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check
@@ -3488,6 +3498,8 @@ export interface RunDeps {
   volApi?: (sql: postgres.Sql, limits: VolApiLimits) => Promise<Alert[]>;
   /** This node's control plane's global-database breaker and the settlement/audit outboxes (main() passes globalDbCheck); unset = not checked. */
   globalDb?: (sql: postgres.Sql) => Promise<Alert[]>;
+  /** The database's connection slots and CPU (main() passes dbCapacityCheck); unset = not checked. */
+  dbCapacity?: (sql: postgres.Sql, cfg: Config) => Promise<Alert[]>;
 }
 
 /** Stamp cordonAlertedAt on every ready+cordoned host that has not been
@@ -3874,6 +3886,18 @@ export async function run(sql: postgres.Sql, cfg: Config, deps: RunDeps): Promis
       console.error('[alert-cron] global database check failed:', (e as Error)?.message ?? e);
     }
   }
+  // The database's own capacity (src/dbCapacityAlert.ts): connection slots in use, and
+  // backends on CPU against its vCPUs. Prod 2026-12-29: us-east's database refused a
+  // connection for want of slots, and the global one had sat at 97% CPU for 72 h; neither
+  // was measured. Its windows live in region_state, so only on a tick where it answered.
+  if (deps.dbCapacity && !alerts.some((a) => a.key === 'db_unreachable')) {
+    enterPhase('db-capacity');
+    try {
+      alerts.push(...await deps.dbCapacity(sql, cfg));
+    } catch (e) {
+      console.error('[alert-cron] database capacity check failed:', (e as Error)?.message ?? e);
+    }
+  }
   if (alerts.length === 0) return alerts;
 
   enterPhase('deliver');
@@ -4025,7 +4049,7 @@ async function main() {
     process.exit(2);
   }
   try {
-    const raised = await run(sql, cfg, { post: postAlerts, raise: raiseAlerts, rootDisk: () => readRootDisk('/'), inference: inferenceVendorCheck, sharedfs: (s) => sharedfsHealthCheck(s, { kv: { commitMs: cfg.sharedfsKvCommitMs, grvMs: cfg.sharedfsKvGrvMs } }), replication: (s) => globalReplicationCheck(s), volApi: (s, l) => volApiHealthCheck(s, l), globalDb: (s) => globalDbCheck(s) });
+    const raised = await run(sql, cfg, { post: postAlerts, raise: raiseAlerts, rootDisk: () => readRootDisk('/'), inference: inferenceVendorCheck, sharedfs: (s) => sharedfsHealthCheck(s, { kv: { commitMs: cfg.sharedfsKvCommitMs, grvMs: cfg.sharedfsKvGrvMs } }), replication: (s) => globalReplicationCheck(s), volApi: (s, l) => volApiHealthCheck(s, l), globalDb: (s) => globalDbCheck(s), dbCapacity: (s, c) => dbCapacityCheck(s, { vcpus: c.dbVcpus }) });
     enterPhase('heartbeat');
     await recordRunHeartbeat(sql, { ms: Date.now() - startedAt, alerts: raised.length,
       release: alertCronRelease(process.env.PT_SOURCE_VERSION), host: os.hostname() });
