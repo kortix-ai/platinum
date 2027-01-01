@@ -2036,7 +2036,9 @@ func (g volGuestFS) statAll(ctx context.Context, paths []string) (map[string]vol
 		if err != nil {
 			return nil, fmt.Errorf("%w: guest stat: %v", errVolSyncStalled, err)
 		}
-		if volParseLocal(stats[len(part)]).ctimeNs == 0 {
+		if root := stats[len(part)]; root == "MISSING" {
+			return nil, fmt.Errorf("%w: guest stat: no answer for the mount's own folder", errVolSyncStalled)
+		} else if volParseLocal(root).ctimeNs == 0 {
 			return nil, errVolGuestStat
 		}
 		for j, p := range part {
@@ -2047,9 +2049,11 @@ func (g volGuestFS) statAll(ctx context.Context, paths []string) (map[string]vol
 }
 
 // volStatAllScript stats each argument: "size|ino|type|mtime|ctime", with
-// "|<target>\n" appended for a symlink, or MISSING. Each answer ends with a NUL:
-// a target can hold any other byte. It only reads.
-const volStatAllScript = `for p in "$@"; do l=$(stat -c '%s|%i|%F|%y|%z' -- "$p" 2>/dev/null) || l=MISSING; printf %s "$l"; if [ "$l" != MISSING ] && [ -L "$p" ]; then printf '|'; readlink -- "$p"; fi; printf '\0'; done`
+// "|<target>\n" appended for a symlink, or MISSING, or REFUSED for a folder that
+// is there and that stat cannot look at (no stat, or one without -c; one that was
+// killed says nothing about the image). Each answer ends with a NUL: a target can
+// hold any other byte. It only reads.
+const volStatAllScript = `for p in "$@"; do l=$(stat -c '%s|%i|%F|%y|%z' -- "$p" 2>/dev/null) || { [ $? -lt 128 ] && [ -d "$p" ] && [ ! -L "$p" ] && l=REFUSED || l=MISSING; }; printf %s "$l"; if [ "$l" != MISSING ] && [ -L "$p" ]; then printf '|'; readlink -- "$p"; fi; printf '\0'; done`
 
 // volParseLocal reads one line of statAll's batched stat. A line without
 // the ctime ("size|ino|type|mtime", the format a copy is recorded by) reads

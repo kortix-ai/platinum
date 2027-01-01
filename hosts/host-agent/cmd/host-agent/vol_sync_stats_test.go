@@ -1,9 +1,12 @@
 package main
 
 import (
+	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"io"
+	"log"
 	"net"
 	"os"
 	"os/exec"
@@ -197,5 +200,92 @@ func TestVolSyncSaysWhenTheGuestsStatIsTooOld(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// guestStat puts a stat in the sandbox that runs script, and returns a func
+// that takes it away again. $REAL is the one that was there.
+func guestStat(t *testing.T, script string) func() {
+	t.Helper()
+	real, err := exec.LookPath("stat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir, path := t.TempDir(), os.Getenv("PATH")
+	if err := os.WriteFile(filepath.Join(dir, "stat"), []byte("#!/bin/sh\n"+script+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("REAL", real)
+	t.Setenv("PATH", dir+":"+path)
+	return func() { t.Setenv("PATH", path) }
+}
+
+// A stat of the mount's folder that was killed, or a folder that is not there
+// for a moment, says nothing about the image: the sync is put off, and nobody
+// is told to install anything.
+func TestVolSyncAsksAgainAfterAFailedStatOfTheMount(t *testing.T) {
+	const sbx, mount = "sbx_rootstat", "vm_rootstat"
+	for name, script := range map[string]string{
+		"killed": `for a; do :; done; [ "$a" != "$ROOT" ] || exit 137; exec "$REAL" "$@"`,
+		"gone":   `for a; do :; done; [ "$a" != "$ROOT" ] || { mv "$ROOT" "$ROOT.away"; (sleep 0.3; mv "$ROOT.away" "$ROOT") >/dev/null 2>&1 & exit 1; }; exec "$REAL" "$@"`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := newSwapDrive(t, sbx, mount)
+			x := d.has("x")
+			d.base, d.head = d.commit("vc_base", x), d.commit("vc_head")
+			swapGuest(t, sbx, func(files []volSwapReq) (lines []string) {
+				for _, f := range files {
+					_ = os.Remove(f.Path)
+					lines = append(lines, "DEL")
+				}
+				return lines
+			})
+			t.Setenv("ROOT", d.root)
+			back := guestStat(t, script)
+			if r, msg := d.rig.run(); msg != "" || r["deferred"] != "stalled" {
+				t.Errorf("the sync says %v %q, want it put off", r, msg)
+			}
+			back()
+			time.Sleep(400 * time.Millisecond)
+			if r, msg := d.rig.run(); msg != "" || r["mountedCommitId"] != "vc_head" {
+				t.Errorf("the next sync says %v %q", r, msg)
+			}
+		})
+	}
+}
+
+// The change log cannot put anything into such an image either. Its run ends
+// put off: the mount's syncs tell the owner, and no operator is called, however
+// often it runs.
+func TestVolLogApplyWithAStatThatIsTooOld(t *testing.T) {
+	const sbx, mount = "sbx_oldstatlog", "vm_oldstatlog"
+	d := newSwapDrive(t, sbx, mount)
+	d.base = d.commit("vc_base", d.has("x"))
+	d.head = d.base
+	swapGuest(t, sbx, func([]volSwapReq) []string { return nil })
+	guestStat(t, `"$REAL" "$@" | sed -E 's/(:[0-9]{2})\.[0-9]+ [+-][0-9]{4}/\1.000000000/g'`)
+	prevRun, prevLog := volLogRetryRun, log.Writer()
+	volLogRetryRun = func(json.RawMessage) {}
+	var logged bytes.Buffer
+	log.SetOutput(&logged)
+	t.Cleanup(func() {
+		log.SetOutput(prevLog)
+		volLogFollowUp(mount, nil, nil)
+		volLogRetryRun = prevRun
+		volLogMu.Lock()
+		delete(volLogCursors, mount)
+		delete(volLogPending, mount)
+		volLogMu.Unlock()
+	})
+	for i := range int64(2*volLogRetryTries + 2) {
+		payload, _ := json.Marshal(volApplyTarget{SandboxID: sbx, MountID: mount, Cursor: i, Prev: i, Last: i + 1, Entries: []volLogEntry{
+			{Seq: i + 1, Path: fmt.Sprintf("n%d", i), Op: "put", Vid: volimg.VidString([16]byte{2}), Size: 1, Inline: true, Mode: 0o100644, MtimeNs: 5, Data: []byte("n")}}})
+		if r, err := volCmdLogApply(context.Background(), payload); err != nil || r.(map[string]any)["deferred"] != "guest_stat_too_old" {
+			t.Fatalf("run %d says %v, %v, want it put off", i, r, err)
+		}
+	}
+	log.SetOutput(prevLog)
+	if strings.Contains(logged.String(), "ALERT") {
+		t.Errorf("an operator was called:\n%s", logged.String())
 	}
 }

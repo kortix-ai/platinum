@@ -251,6 +251,12 @@ func volCmdLogApply(ctx context.Context, payload json.RawMessage) (any, error) {
 			deferred = true
 			return volLogDeferRun(p.SandboxID, p.MountID, p.plain(), "commit_in_flight", total, err), nil
 		}
+		if errors.Is(err, errVolGuestStat) {
+			// The image is what to change, and the mount's syncs say so to its
+			// owner. Nothing failed here.
+			deferred = true
+			return volLogDeferRun(p.SandboxID, p.MountID, p.plain(), errVolGuestStat.Code, total, err), nil
+		}
 		if err != nil {
 			deferred = true
 			return nil, volLogFailRun(p.SandboxID, p.MountID, p.plain(), err)
@@ -313,8 +319,9 @@ type volLogRetry struct {
 }
 
 // volLogDeferRun ends a run that gave up on a stalled control plane or
-// commit: what it did not apply stays deferred, the host runs it again
-// itself, and the command ends done (a failed volume.logapply pages).
+// commit, or on a guest whose stat is too old: what it did not apply stays
+// deferred, the host runs it again itself, and the command ends done (a failed
+// volume.logapply pages).
 func volLogDeferRun(sandboxID, mountID string, payload json.RawMessage, why string, total map[string]int, err error) map[string]any {
 	log.Printf("[host-agent] %s: volume.logapply %s deferred (%s): %v", sandboxID, mountID, why, err)
 	volLogFollowUp(mountID, payload, err)
@@ -357,7 +364,7 @@ func volLogFollowUp(mountID string, payload json.RawMessage, why error) {
 	}
 	switch r.tries++; {
 	case r.tries > 2*volLogRetryTries:
-		if r.tries == 2*volLogRetryTries+1 {
+		if r.tries == 2*volLogRetryTries+1 && !errors.Is(why, errVolGuestStat) {
 			captureErr(fmt.Errorf("volume.logapply %s: deferred or failed %d times in a row, the last: %v; running it every %s",
 				mountID, r.tries-1, why, volLogRetryRare), "vol-logapply-stuck", map[string]string{"mount": mountID})
 		}
