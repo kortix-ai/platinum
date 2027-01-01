@@ -6,6 +6,7 @@
 //             cookie for 24 h. Any other client gets a 401.
 //   token     every request carries the secret, as `Authorization: Bearer` or
 //             `x-pt-app-token`.
+//   none      nobody: no name leads to the app (routeSql.ts), so its visitors never get here.
 //
 // The gate runs before the proxy counts activity, signs a route or dials the
 // host, so a visitor who is turned away never wakes the app or costs its owner
@@ -23,7 +24,7 @@ import { clientIp, rateCheck, rateIpKey } from '../rateLimit';
 import { decrypt, type EncryptedSecret } from '../secrets';
 import type { AppAccessMode } from './schema';
 
-export const APP_ACCESS_MODES = ['public', 'password', 'token'] as const satisfies readonly AppAccessMode[];
+export const APP_ACCESS_MODES = ['public', 'password', 'token', 'none'] as const satisfies readonly AppAccessMode[];
 /** Why an open WebSocket was closed, as its client reads it. */
 export const APP_ACCESS_CHANGED = "the app's access changed";
 export const APP_DELETED = 'the app was deleted';
@@ -214,11 +215,15 @@ async function readBounded(req: Request, max: number): Promise<string | null> {
 /**
  * A login posted from another origin is refused: nobody signs a visitor in on
  * someone else's behalf. The whole origin counts, scheme and port included.
+ * A front door that sets `Referrer-Policy: no-referrer` on every answer makes
+ * a browser post the app's own form with `Origin: null`: then Sec-Fetch-Site
+ * decides, which the browser sets and no page can.
  */
 function crossSite(req: Request, url: URL): boolean {
-  if (req.headers.get('sec-fetch-site')?.toLowerCase() === 'cross-site') return true;
+  const site = req.headers.get('sec-fetch-site')?.toLowerCase();
+  if (site === 'cross-site') return true;
   const origin = req.headers.get('origin');
-  if (origin === null) return false;
+  if (origin === null || (origin === 'null' && site === 'same-origin')) return false;
   try { return new URL(origin).origin !== new URL(`${isHttps(req, url) ? 'https' : 'http'}://${req.headers.get('host') ?? ''}`).origin; }
   catch { return true; }
 }

@@ -93,6 +93,37 @@ func (m *createFirstMutex) LockStart() {
 	m.wmu.Unlock()
 }
 
+// queueStart counts a start that will hold the lock later through someone
+// else's critical section (a grouped round, l2_bind_group.go), so teardowns
+// keep stepping aside for it while it waits. It reports whether it counted
+// (the flag was on): only a counted start is taken back by unqueueStarts.
+func (m *createFirstMutex) queueStart() bool {
+	if !netLocksCreateFirst.Load() {
+		return false
+	}
+	m.wmu.Lock()
+	if m.starts == 0 {
+		m.clear = make(chan struct{})
+	}
+	m.starts++
+	m.wmu.Unlock()
+	return true
+}
+
+// unqueueStarts stops counting n queued starts: their round holds the lock.
+func (m *createFirstMutex) unqueueStarts(n int) {
+	if n <= 0 {
+		return
+	}
+	m.wmu.Lock()
+	m.starts -= n
+	if m.starts <= 0 {
+		m.starts = 0
+		close(m.clear)
+	}
+	m.wmu.Unlock()
+}
+
 // queuedStarts is the number of starts queued on m and the channel closed when
 // there are none.
 func (m *createFirstMutex) queuedStarts() (int, chan struct{}) {

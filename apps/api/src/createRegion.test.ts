@@ -9,7 +9,7 @@ import { __setConfigValueForTest, K } from './config';
 import { __resetOrgDefaultTemplateWarnings, defaultTemplateName } from './defaultTemplate';
 import { createRegionsFor, imageCreateRegionOf, sandboxCreateRegion, type CreateRegionDeps } from './createRegion';
 
-type Row = { id: string; orgId: string | null; state: string; region?: string | null };
+type Row = { id: string; orgId: string | null; state: string; name?: string; region?: string | null };
 const ORG = 'org_create_region';
 const org = { role: 'org', orgId: ORG, apiKeyId: 'key_1' } as any;
 
@@ -60,6 +60,14 @@ describe('create_region: a sandbox create naming no region and no template', () 
       });
       expect(await sandboxCreateRegion(org, d.deps)).toBe('eu-west');
     } finally { w.mockRestore(); }
+  });
+
+  test('a GPU template is no default of a create without GPUs, so its region is not the answer', async () => {
+    __setConfigValueForTest(K.ORG_OVERRIDES, { [ORG]: { defaultTemplate: 'cuda', regions: ['us-east'] } });
+    const cuda = { id: 'tpl_gpu', orgId: ORG, state: 'ready', name: 'cuda', region: 'us-east' };
+    const base = { id: 'tpl_base', orgId: null, state: 'ready', name: 'pt-base', region: 'eu-west' };
+    expect(await sandboxCreateRegion(org, deps({ cuda, [defaultTemplateName()]: base }).deps)).toBe('eu-west');
+    expect(await sandboxCreateRegion(org, deps({ cuda, [defaultTemplateName()]: { ...cuda } }).deps)).toBe('eu-west');
   });
 
   test('a region the org may not use is left out: that create would be refused, not placed', async () => {

@@ -32,10 +32,7 @@ func (s *countingStore) Get(ctx context.Context, org, sha string) ([]byte, error
 func prewarmFixture(t *testing.T) (*Daemon, *countingStore, CommitRef) {
 	t.Helper()
 	dir := t.TempDir()
-	l1, err := NewL1(filepath.Join(dir, "l1"), 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	l1 := openScanned(t, filepath.Join(dir, "l1"))
 	st := &countingStore{memStore: memStore{m: map[string][]byte{}}}
 	d := &Daemon{cfg: Config{Store: st, DataDir: dir}, l1: l1, mounts: map[string]*Mount{}, raSem: make(chan struct{}, 8),
 		l2: newL2Tier(context.Background(), nil), s3Queue: make(chan fastAckPut, 8)}

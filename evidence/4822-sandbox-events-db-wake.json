@@ -1,0 +1,81 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sandbox-events-db-wake",
+  "pr": 4822,
+  "commit": "8b00f1b31ec99a5a2de3a52006bc1f3284dd64fc",
+  "claim": "A wait in one CP process for a change another process committed wakes in ~1 DB round trip, not at its 500 ms backstop (flag on); one events NOTIFY in flight per process.",
+  "metrics": [
+    {
+      "name": "commit-to-wake of a wait held in another process (waitForSandboxState, the wait behind ?wait_for_state=)",
+      "unit": "ms p50",
+      "before": 466.1,
+      "after": 0.7,
+      "n": 40,
+      "where": "local",
+      "source": "bun 1.4.2, Postgres 16 in docker, one bun process holding waitForSandboxState(id, 500) for 40 ids while a second Postgres connection sends the other process's pg_notify('pt_sbx_event', {from: other, d: ['sbx:' + id]}) 20-50 ms after each wait starts. Without installSandboxEventsDbWake (main): 0/40 woken by the event, p50 466.1 p90 478.1 max 480.1 ms (the backstop). With it: 40/40, p50 0.7 p90 0.8 max 4.3 ms."
+    },
+    {
+      "name": "events NOTIFYs in flight at once, 200 events 2.5 ms apart with a 10 ms send",
+      "unit": "NOTIFYs",
+      "before": 5,
+      "after": 1,
+      "n": 200,
+      "where": "local",
+      "source": "bun test src/dbWake.int.test.ts -t 'a few ms apart' (fake 10 ms sender counting concurrent sends): first commit 78ecc9e7c's 2 ms gather 'Expected: 1, Received: 5'; this commit max 1, every key sent once."
+    },
+    {
+      "name": "create request time via the us-east node the hosts do not report to (gap vs the node they do)",
+      "unit": "ms",
+      "before": 795,
+      "after": 0,
+      "n": 16,
+      "where": "prod",
+      "source": "prod us-east 2026-12-22 01:3xZ, bench-lab org, 8 sequential creates through each node (python3 viacp.py, SNI us-east.api.platinum.dev): journalctl '[req] POST /v1/sandboxes 201' second node 547-1048 ms vs us-cp 278-629 ms, [create-timing] total before the spawn commit 21-63 ms on both. 'before' is the second node's mean request time, 'after' is the target gap once both nodes run this change; the after-deploy number is in not_measured."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/dbWake.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun 1.4.2 test src/dbWake.int.test.ts src/sandboxEvents.test.ts (DATABASE_URL: postgres:16 in docker on 127.0.0.1, bun run db:migrate)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "installSandboxEventsDbWake returning at once (receiver not installed, as on main): '(fail) a create held here is woken by another process's sandbox event at once ... Expected: true Received: false' [3006 ms] and the gathered-NOTIFY test; 5 pass 2 fail. This commit: 29 pass 0 fail."
+    },
+    {
+      "id": "apps/api/src/sandboxEvents.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun 1.4.2 test src/sandboxEvents.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_sandbox_events_db_wake.py::ops.sandbox_events_db_wake",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_sandbox_events_db_wake: 7 pass, the registered check end to end against a fake CP (events sent: pass, flag restored; none sent: Fail; failed NOTIFY or deaf listener: Fail; no listener or key: Skip). Live: the lane's per-PR dynamic run and the pre-prod gate.",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "A control plane whose creates send no event key while the flag is on (server.ts without installSandboxEventsDbWake): Fail '23 creates with flags.sandbox_events_db_wake on, and no sandbox event went out (keys sent 0 -> 0)'."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "8b00f1b31ec99a5a2de3a52006bc1f3284dd64fc",
+      "result": "pass",
+      "detail": "bun 1.4.2: src/sandboxEvents.test.ts + src/dbWake.int.test.ts 29 pass 0 fail on migrated Postgres 16; tsc --noEmit clean; verify/giga test_sandbox_events_db_wake 7 pass; admin.invites/admin.regions tests pass alone (14/10).",
+      "source": "commands in tests[]"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the create time through the second us-east node after the change",
+      "why": "both us-east nodes must run it with the flag on: the hosts report to us-cp, which publishes, and the second node receives. Measured after the release that carries it, then added here."
+    },
+    {
+      "what": "a create woken across two control-plane processes on the lane",
+      "why": "the lane runs one control-plane process, so no create there is served by a process other than the one its host reports to; the lane's dynamic test proves the sending half through its database, the integration test the receiving half."
+    }
+  ],
+  "rollback": "DELETE /internal/admin/config/flags.sandbox_events_db_wake stops the sending within the config refresh (~20 s); waits fall back to their backstop. Revert the PR to remove the code."
+}

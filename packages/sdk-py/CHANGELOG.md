@@ -2,6 +2,46 @@
 
 ## Unreleased
 
+### Added
+- `browsers.handoff.start(id, mode="drive")`: the person's live page also has an address bar and opens and closes tabs.
+  The default stays `control`.
+- `client.apps` (sync and `platinum.aio`), the names of the TypeScript SDK: `list`, `get`, `create`, `update`, `delete`,
+  `deploy`, `rollback`, `stop`, `start`, `restart`, `list_deployments`, `deployments`, `get_deployment`,
+  `deployment_logs`, `cancel_deployment`. `wait_for_live=True` answers once the release has ended, and raises
+  `AppDeploymentNotLiveError` with the release when it did not go live. Apps are in preview, turned on per organization.
+- `client.apps.exec`, `logs` and `metrics`: run a command in an app's live VM, and read its output, CPU, memory and disk.
+- `client.apps.logs_search` and `logs_summary`: find and count an app's saved lines, also of VMs that are gone. `requests`: its
+  visits, how they were answered and how long they waited. `traces` and `trace`: the requests it sent traces of, and one step
+  by step. `telemetry`: how long that is kept and how much of the day's room is used. `exec` and `logs` take `vm`: which VM.
+- `client.apps.domains` (`list`, `add`, `verify`, `remove`), `client.apps.connections` (`list`, `create`, `delete`, `repos`) and
+  `client.apps.github_install`: hostnames of your own, and saved git credentials.
+- `client.apps.previews` (`list`, `deploy`): the previews of an app's pull requests.
+- `client.apps.alerts` (`list`, `set`, `reset`): what an app's owner is alerted about, from which value on and how they are told.
+- `client.apps.log_targets` (`list`, `create`, `update`, `delete`, `test`): send the log lines of your apps, or of one, to a service of
+  yours, and see how that goes. The address and the headers can hold a token, so no answer has them.
+- `ports` on `client.apps.create` and `update`: a port beside the main one, by name (`{"admin": 9000}`). The app answers on it at
+  an address of its own, which `get` shows in `port_urls`. `None` takes it off. An API that cannot set it yet refuses it with a 400.
+
+### Fixed
+- `platinum.inspect_ai`: a command that ended right after its start could be reported as timed out, once its whole
+  `timeout` had passed.
+
+## 0.12.0
+
+Framework integrations for Inspect AI, smolagents and the Deep Agents CLI (#4849), plus the API models of the releases since 0.11.1 (GPU types, coding agents in a sandbox, the public volume API). Every server feature this release calls is in Production at c5eb5e300.
+
+### Added
+- `platinum.inspect_ai`: the `platinum` sandbox environment for Inspect AI (extra `inspect-ai`), registered through
+  Inspect's `inspect_ai` entry point. One sandbox per sample, from `pt-base`, a template, an inline image or a
+  one-service compose file (its Dockerfile translated into template steps); `network_mode: none` or
+  `allow_internet_access=False` cuts egress; `inspect sandbox cleanup platinum` deletes what it made. Passes Inspect's
+  provider self-check as root and as a non-root user.
+- `platinum.smolagents.PlatinumExecutor`: a remote Python executor for smolagents' `CodeAgent`
+  (`CodeAgent(..., executor=PlatinumExecutor())`, extra `smolagents`), running the agent's code in a code context
+  of one sandbox; also declared under the `smolagents.executors` entry point proposed in huggingface/smolagents#2722.
+- `platinum.deepagents.PlatinumSandboxProvider`: the `platinum` provider of the Deep Agents CLI, registered under the
+  `deepagents_code.sandbox_providers` entry point (`dcode --sandbox platinum`).
+
 ### Deprecated
 - `sync_mode` on `volumes.open/create` and `volumes.set_sync_mode()`: the API accepts and ignores them. Every new
   volume of that type takes in other mounts' commits on its own.

@@ -810,7 +810,7 @@ func prepareAgentUpgrade(r req) (out resp, commit func(), abort func()) {
 	statePath := handoffStatePath()
 	var finalState *handoffState
 	var resumeOutputs func()
-	gateHeld, freezeHeld := false, false
+	gateHeld, freezeHeld, swapHeld := false, false, false
 	var undoOnce sync.Once
 	undo := func() {
 		undoOnce.Do(func() {
@@ -823,6 +823,10 @@ func prepareAgentUpgrade(r req) (out resp, commit func(), abort func()) {
 			if freezeHeld {
 				freezeMu.Unlock()
 				freezeHeld = false
+			}
+			if swapHeld {
+				swapMu.Unlock()
+				swapHeld = false
 			}
 			if gateHeld {
 				procHandoffGate.Unlock()
@@ -887,6 +891,12 @@ func prepareAgentUpgrade(r req) (out resp, commit func(), abort func()) {
 		// costs 50ms once per upgrade.
 		time.Sleep(handoffReplyGrace)
 
+		// The files of a swap_files call are half way between two names.
+		if swapHeld = swapLock(2 * swapFor); !swapHeld {
+			log.Printf("[invm-agent] upgrade: a swap_files call does not end — continuing on the old image")
+			undo()
+			return
+		}
 		// No process may start or finish its group cleanup while descriptors are
 		// rotated and captured. Closing the old readers wakes their pumps; waiting
 		// for pumpWG proves every byte they consumed reached the rings. New output

@@ -1,0 +1,7 @@
+{
+  "name": "railpack-fixture-node",
+  "version": "1.0.0",
+  "private": true,
+  "engines": { "node": "22.x" },
+  "scripts": { "build": "node build.js", "start": "node index.js" }
+}

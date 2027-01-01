@@ -7,7 +7,9 @@
 //   the host edge    a TCP server on the host's address that checks the signed
 //                    route hint, wakes a stopped VM through /resume when the
 //                    hint allows it, and answers as the app in that VM would;
-//   the guest agent  for the release command only: it "runs" as releaseCmds says.
+//   the guest agent  for the release command, which it "runs" as releaseCmds says,
+//                    for what it and its image can do (caps), and for whether an app
+//                    that is not asked over HTTP is well (inside).
 //
 // So nothing here proves a build or a boot. It proves what the control plane
 // asks for, in what order, and what it does with every answer.
@@ -24,68 +26,118 @@ process.env.PT_WEBHOOK_ALLOW_PRIVATE ||= '1';
 type Pg = ReturnType<typeof intPg>;
 export type BuildPlan = { ms?: number; fail?: string; log?: string };
 /** What the app in a VM answers, by the RELEASE variable of its environment ('*' = any). */
-export type AppPlan = { status?: number; down?: boolean; hang?: boolean };
+export type AppPlan = { status?: number; down?: boolean; hang?: boolean; /** The one port it listens on. */ on?: number };
 /** What a release command does, by the command joined with spaces ('*' = any). */
 export type ReleaseCmdPlan = { exit?: number; out?: string; err?: string; throws?: string; until?: Promise<unknown> };
 
 export class Rig {
   org = '';
   host = `host_apps_${process.pid}_${Math.random().toString(36).slice(2, 7)}`;
+  /** Hosts beside the first (addHost), those that take no new VM, and those that have gone silent (loseHost). */
+  more: string[] = [];
+  full = new Set<string>();
+  dark = new Set<string>();
   builds = new Map<string, BuildPlan>();
   answers = new Map<string, AppPlan>();
   /** VMs do not finish booting while this is set. */
   holdBoots = false;
+  /** What becomes of a new VM on a host: it runs, or never does, as its image cannot be fetched there, or is being fetched without end. */
+  boot: (host: string) => 'runs' | 'no image' | 'fetching' = () => 'runs';
   /** Deleted VMs do not end while this is set. */
   holdDeletes = false;
   /** What each build was sent, by template. */
   built = new Map<string, any>();
   releaseCmds = new Map<string, ReleaseCmdPlan>();
+  /** What the agent in a VM says it and its image can do; an error: it does not answer. */
+  caps: string[] | Error = ['vol1', 'vol1.nodefs', 'vol1.await'];
+  /** What it says of an app that is not asked over HTTP, and each time it was asked. */
+  inside: import('./health').Inside = { is: 'well' };
+  looks: { sandboxId: string; health: import('./health').Health }[] = [];
   /** Release commands run, oldest first. */
   ran: { sandboxId: string; cmd: string[] }[] = [];
   /** What the host's edge answers for a VM it no longer has, whatever the hint says of it. */
   edgeSays = new Map<string, string>();
   /** Requests the edge served to a guest, newest last. */
-  seen: { sandboxId: string; path: string; host: string | null; forwardedHost: string | null; received: Record<string, string> }[] = [];
+  seen: { sandboxId: string; path: string; host: string | null; forwardedHost: string | null; received: Record<string, string>; body: string }[] = [];
   /** Every signed hint the edge was handed, newest last: may it wake the VM, and is the request activity. */
   hints: { sandboxId: string; state: string; autoResume: boolean | undefined; activity: string | null }[] = [];
   /** What each /resume the edge sent was answered, newest last. */
   wakes: { sandboxId: string; status: number; code: string | null }[] = [];
+  /** What the app in a VM answers a path with, where no plan says. */
+  answer: (sandboxId: string, req: Request) => number = () => 200;
   api!: Hono<{ Variables: { auth: any } }>;
   private edge!: ReturnType<typeof Bun.serve>;
+  private guest: Partial<import('./platform').Platform> | null = null;
+  /** Whether a program asked to end has. */
+  ends: (sandboxId: string) => boolean | Promise<boolean> = () => true;
+  /** The VMs whose program was asked, each time it was. */
+  readonly asked: string[] = [];
   private agent: ReturnType<typeof setInterval> | null = null;
   private working: Promise<void> | null = null;
   private buildsStarted = new Map<string, number>();
 
   constructor(readonly pg: Pg) {}
 
-  async up(): Promise<void> {
-    this.edge = Bun.serve({ port: 0, hostname: '127.0.0.1', fetch: (req, srv) => this.serve(req, srv), idleTimeout: 60, websocket: { message(ws, m) { ws.send(m); } } });
+  /** The host of an org: its row, its edge on `port`, its agent. Alone it serves a control plane that is another process (standInHost.fixture.ts). */
+  async upHost(org: string, port = 0): Promise<void> {
+    this.org = org;
+    this.edge = Bun.serve({ port, hostname: '127.0.0.1', fetch: (req, srv) => this.serve(req, srv), idleTimeout: 60, websocket: { message(ws, m) { ws.send(m); } } });
     process.env.PT_EDGE_PORT = String(this.edge.port);
-    const { appsRoute } = await import('../api/apps');
-    const { apiOnError } = await import('../apiOnError');
     const { K, setConfig } = await import('../config');
-    this.org = await makeOrg(this.pg);
     const pg = this.pg;
     await pg`INSERT INTO credit_accounts (org_id, balance_micros, updated_at) VALUES (${this.org}, 1000000000000, now())`;
-    await pg`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at, proxy_reachable, metadata)
-             VALUES (${this.host}, 'fr-par', 'tz', '127.0.0.1', 'ready', 100000, 100000000, 10000000, now(), now(), true,
-                     ${pg.json({ s3Configured: true, cpu_used_pct: 1, mem_used_pct: 1, load1: 0, netPolicyV: 3 })})`;
-    await setConfig(K.APPS_ENABLED, true, 'apps-rig');
+    await this.makeHost(this.host);
     await setConfig(K.ORG_OVERRIDES, { [this.org]: { tier: 'enterprise', apps: 20, templates: 2, inflight: 1000, maxTotalCpu: 100000, maxTotalRamMb: 100000000, maxTotalDiskGb: 10000000, spawnRatePerS: 1000, spawnBurst: 1000 } }, 'apps-rig');
-    this.api = new Hono();
-    this.api.use('*', async (c, next) => { c.set('auth', { orgId: this.org, role: 'org', apiKeyId: null, userId: undefined }); await next(); });
-    this.api.route('/', appsRoute);
-    this.api.onError(apiOnError);
-    const { __setAppsPlatformForTests } = await import('./worker');
-    __setAppsPlatformForTests({ runReleaseCmd: (id, cmd) => this.runReleaseCmd(id, cmd) });
     this.agent = setInterval(() => {
       this.working ??= this.work().catch((e) => console.error('[rig]', e)).finally(() => { this.working = null; });
     }, 40);
   }
 
+  private makeHost = (id: string) => this.pg`INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb, last_heartbeat, created_at, proxy_reachable, metadata)
+    VALUES (${id}, 'fr-par', 'tz', '127.0.0.1', 'ready', 100000, 100000000, 10000000, now(), now(), true,
+            ${this.pg.json({ s3Configured: true, cpu_used_pct: 1, mem_used_pct: 1, load1: 0, netPolicyV: 3 })})`;
+  /** Another host, on the same edge. */
+  async addHost(): Promise<string> {
+    const id = `${this.host}_${this.more.length + 2}`;
+    await this.makeHost(id);
+    this.more.push(id);
+    return id;
+  }
+  /** The host says nothing any more, for `forMs` by now, and the control plane has noticed that much. */
+  async loseHost(id: string, forMs = 11 * 60_000): Promise<void> {
+    this.dark.add(id);
+    await this.working;
+    await this.pg`UPDATE hosts SET state = 'lost', last_heartbeat = now() - ${`${forMs} milliseconds`}::interval WHERE id = ${id}`;
+  }
+
+  async up(): Promise<void> {
+    await this.upHost(await makeOrg(this.pg));
+    const { appsRoute } = await import('../api/apps');
+    const { appProjectsRoute } = await import('../api/appProjects');
+    const { appAlertsRoute } = await import('../api/observe/alerts');
+    const { apiOnError } = await import('../apiOnError');
+    const { K, setConfig } = await import('../config');
+    await setConfig(K.APPS_ENABLED, true, 'apps-rig');
+    this.api = new Hono();
+    this.api.use('*', async (c, next) => { c.set('auth', { orgId: this.org, role: 'org', apiKeyId: null, userId: undefined }); await next(); });
+    this.api.route('/projects', appProjectsRoute);
+    this.api.route('/', appsRoute);
+    this.api.route('/', appAlertsRoute);
+    this.api.onError(apiOnError);
+    const { __setAppsPlatformForTests } = await import('./worker');
+    // On the platform itself, so that a test which stands in for more of it keeps this.
+    const { platform } = await import('./platform');
+    this.guest = { guestCaps: platform.guestCaps, programEnded: platform.programEnded, inside: platform.inside };
+    platform.programEnded = async (id) => { this.asked.push(id); return this.ends(id); };
+    platform.inside = async (sandboxId, health) => { this.looks.push({ sandboxId, health }); return this.inside; };
+    platform.guestCaps = async () => { if (this.caps instanceof Error) throw this.caps; return this.caps; };
+    __setAppsPlatformForTests({ runReleaseCmd: (id, cmd) => this.runReleaseCmd(id, cmd) });
+  }
+
   async down(): Promise<void> {
     if (this.agent) clearInterval(this.agent);
     await this.working;
+    if (this.guest) Object.assign((await import('./platform')).platform, this.guest);
     (await import('./worker')).__setAppsPlatformForTests(null);
     await this.edge?.stop(true);
     const { K, resetConfig } = await import('../config');
@@ -97,15 +149,15 @@ export class Rig {
       await t`SET LOCAL session_replication_role = replica`;
       await t`DELETE FROM app_deployment_logs WHERE deployment_id IN (SELECT id FROM app_deployments WHERE org_id = ${this.org})`;
       await t`DELETE FROM app_site_files WHERE site_id IN (SELECT id FROM app_sites WHERE org_id = ${this.org})`;
-      await t`DELETE FROM app_runtime WHERE app_id IN (SELECT id FROM apps WHERE org_id = ${this.org})`;
+      for (const tbl of ['app_runtime', 'app_vms', 'app_alert_events', 'app_alert_state']) await t`DELETE FROM ${t(tbl)} WHERE app_id IN (SELECT id FROM apps WHERE org_id = ${this.org})`;
       await t`DELETE FROM app_custom_domains WHERE org_id = ${this.org}`;
       for (const tbl of ['sandbox_billing_watermark', 'sandbox_idempotency_keys', 'billing_events']) {
         await t`DELETE FROM ${t(tbl)} WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${this.org})`;
       }
-      await t`DELETE FROM host_commands WHERE host_id = ${this.host}`;
-      for (const tbl of ['app_deployments', 'app_sites', 'apps', 'sandbox_spawn_admissions', 'sandboxes', 'templates']) await t`DELETE FROM ${t(tbl)} WHERE org_id = ${this.org}`;
-      await t`DELETE FROM host_recent_reservations WHERE host_id = ${this.host}`;
-      await t`DELETE FROM hosts WHERE id = ${this.host}`;
+      await t`DELETE FROM host_commands WHERE host_id = ANY(${[this.host, ...this.more]})`;
+      for (const tbl of ['app_deployments', 'app_sites', 'app_pull_requests', 'app_projects', 'app_log_targets', 'app_log_target_state', 'apps', 'sandbox_spawn_admissions', 'sandboxes', 'templates']) await t`DELETE FROM ${t(tbl)} WHERE org_id = ${this.org}`;
+      await t`DELETE FROM host_recent_reservations WHERE host_id = ANY(${[this.host, ...this.more]})`;
+      await t`DELETE FROM hosts WHERE id = ANY(${[this.host, ...this.more]})`;
       await t`DELETE FROM credit_accounts WHERE org_id = ${this.org}`;
     });
     await cleanupOrg(this.pg, this.org);
@@ -117,9 +169,12 @@ export class Rig {
 
   // ── the host agent ──────────────────────────────────────────────────────
   private async work(): Promise<void> {
+    for (const host of [this.host, ...this.more]) if (!this.dark.has(host)) await this.workOn(host);
+  }
+  private async workOn(host: string): Promise<void> {
     const pg = this.pg;
-    await pg`UPDATE hosts SET last_heartbeat = now(), state = 'ready' WHERE id = ${this.host}`;
-    const cmds = await pg`SELECT id, op, sandbox_id, payload FROM host_commands WHERE host_id = ${this.host} AND status IN ('pending', 'in_progress') ORDER BY created_at LIMIT 50`;
+    await pg`UPDATE hosts SET last_heartbeat = now(), state = ${this.full.has(host) ? 'draining' : 'ready'} WHERE id = ${host}`;
+    const cmds = await pg`SELECT id, op, sandbox_id, payload FROM host_commands WHERE host_id = ${host} AND status IN ('pending', 'in_progress') ORDER BY created_at LIMIT 50`;
     for (const c of cmds) {
       const p = c.payload as any;
       const done = () => pg`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${c.id}`;
@@ -129,6 +184,9 @@ export class Rig {
         if (at === undefined) {
           this.buildsStarted.set(c.id, Date.now());
           this.built.set(p.templateId, { op: c.op, ...p });
+          // One organization makes every build of a test file, and past 30 the API starts one every 20 s
+          // (api/templates.ts BUILD_START_PACE; templates.buildpace.test.ts holds it): each is given back here.
+          (await import('../rateLimit')).rateRefund(`build-start:${this.org}`, 30);
           await pg`UPDATE templates SET build_logs = ${plan.log ?? `pulling ${p.image ?? p.repo}\n`} WHERE id = ${p.templateId} AND state = 'building'`;
           continue;
         }
@@ -137,7 +195,13 @@ export class Rig {
         else await pg`UPDATE templates SET state = 'ready', manifest_s3_key = ${`templates/${p.templateId}/manifest.json`}, build_logs = build_logs || 'done' || chr(10) WHERE id = ${p.templateId} AND state = 'building'`;
         await done();
       } else if (c.op === 'sandbox.create') {
-        if (this.holdBoots) continue;
+        const boot = this.boot(host);
+        if (this.holdBoots || boot === 'fetching') continue;
+        if (boot === 'no image') {
+          await pg`UPDATE sandboxes SET state = 'failed-start', error_message = 'template materialize failed: manifest: 403 Forbidden' WHERE id = ${c.sandbox_id} AND state = 'provisioning'`;
+          await pg`UPDATE host_commands SET status = 'failed', finished_at = now() WHERE id = ${c.id}`;
+          continue;
+        }
         await pg`UPDATE sandboxes SET state = 'running', started_at = now(), internal_ip = ${this.address()} WHERE id = ${c.sandbox_id} AND state = 'provisioning'`;
         await done();
       } else if (c.op === 'sandbox.stop') {
@@ -187,16 +251,17 @@ export class Rig {
       if ((await this.resume(hint.id)).status >= 400) return refuse('not-running');
       await this.until('the VM to wake', async () => (await this.pg`SELECT state FROM sandboxes WHERE id = ${hint.id}`)[0]?.state === 'running');
     }
-    const [s] = await this.pg`SELECT env_vars, state FROM sandboxes WHERE id = ${hint.id}`;
+    const [s] = await this.pg`SELECT env_vars, state, host_id FROM sandboxes WHERE id = ${hint.id}`;
+    if (this.dark.has(s?.host_id)) return refuse('upstream-unreachable', 502);
     const plan = this.answers.get(String((s?.env_vars as any)?.RELEASE ?? '')) ?? this.answers.get('*') ?? {};
-    if (plan.down) return refuse('upstream-unreachable', 502);
+    if (plan.down || (plan.on && plan.on !== parsed.port)) return refuse('upstream-unreachable', 502);
     if (plan.hang) await Bun.sleep(30_000);
     const fwd = buildForwardHeaders(req.headers, hint.publicHost ?? host, parsed, '203.0.113.9');
     // received: the headers as the control plane sent them, before this edge's own stripping.
-    this.seen.push({ sandboxId: hint.id, path: new URL(req.url).pathname, host: fwd.get('host'), forwardedHost: fwd.get('x-forwarded-host'), received: Object.fromEntries(req.headers) });
+    this.seen.push({ sandboxId: hint.id, path: new URL(req.url).pathname, host: fwd.get('host'), forwardedHost: fwd.get('x-forwarded-host'), received: Object.fromEntries(req.headers), body: req.body ? await req.text() : '' });
     // The app echoes what a WebSocket sends it.
     if (req.headers.get('upgrade') && srv.upgrade(req, { data: undefined })) return undefined as unknown as Response;
-    return new Response(`sandbox ${hint.id}`, { status: plan.status ?? 200, headers: { 'x-pt-edge-served': '1' } });
+    return new Response(`sandbox ${hint.id}`, { status: plan.status ?? this.answer(hint.id, req), headers: { 'x-pt-edge-served': '1' } });
   }
 
   /** A call to /v1/sandboxes as the organization's owner makes it. */

@@ -6,8 +6,8 @@
 # admits it from the addresses the control plane reaches this host from:
 #   - EDGE_TRUSTED_PEERS (edge-proxy.env): the lane's CP addresses as this host sees them, the list
 #     :80's peer gate admits previews from (apps/edge/src/peerGate.ts); IPv4 addresses and CIDRs;
-#   - the host-agent's vsock_rpc chain (setup-vsock-rpc.sh): the install-time CP address and its
-#     on-link private addresses, then drop.
+#   - the host-agent's vsock_rpc chain (setup-vsock-rpc.sh): the install-time CP address, the
+#     region's other control-plane nodes (PT_CP_EXTRA_IPS) and its on-link private addresses, then drop.
 # Tagged rules (comment carries a hash of port and peers), idempotent, live and in
 # /etc/nftables.conf (before the base ruleset's drop) so they survive a reboot. A port the base
 # ruleset accepts from anyone (22 80 443 3000 8080, the direct TCP range) is refused: there the

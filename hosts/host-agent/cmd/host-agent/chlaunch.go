@@ -39,10 +39,15 @@ var (
 // become CH, relaunching when systemd failed to create the scope. The error means
 // CH never ran, so the caller's start-failure cleanup applies.
 //
+// Not beside a VM of the same sandbox that has not gone (vm_end.go), whoever asks.
+//
 // Under PT_CH_UID_PER_VM a launch is given its own uid here, once: a
 // scope relaunch reuses it. The uid is bound to CH's pid once CH runs, and marked
 // failed (to be released) when it never did.
 func startCH(sandboxID string, cpu, ramMb int, args []string, chLog *os.File) (*exec.Cmd, error) {
+	if isPendingRecovery(sandboxID) || vmEnding(sandboxID) {
+		return nil, errEarlierVMRuns
+	}
 	var id *chVMIdentity
 	if chPerVMEnabled() {
 		var err error
@@ -70,7 +75,9 @@ func startCH(sandboxID string, cpu, ramMb int, args []string, chLog *os.File) (*
 func startScoped(sandboxID string, build func() *exec.Cmd, chLog *os.File) (*exec.Cmd, error) {
 	for attempt := 0; ; attempt++ {
 		cmd := build()
-		cmd.Stdout, cmd.Stderr = chLog, chLog
+		if chLog != nil { // nil: build has set where the output goes
+			cmd.Stdout, cmd.Stderr = chLog, chLog
+		}
 		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 		if err := cmd.Start(); err != nil {
 			return nil, err

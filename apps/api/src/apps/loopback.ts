@@ -27,7 +27,7 @@ export async function loopback(
     method,
     headers: { ...(opts.body !== undefined ? { 'content-type': 'application/json' } : {}), ...opts.headers },
     ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
-  });
+  }, { __auth: auth });
   const retry = Number(res.headers.get('retry-after'));
   return { status: res.status, body: await res.json().catch(() => ({})), retryAfterS: Number.isFinite(retry) && retry > 0 ? retry : null };
 }

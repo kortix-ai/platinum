@@ -170,6 +170,8 @@ const webSocketAdmission = createProxyAdmission(webSocketLimits);
 
 /** A release function for one preview WebSocket, or a thrown ProxyAdmissionRefused. */
 export const acquireProxyWebSocket = (sandboxKey: string, clientKey?: string) => webSocketAdmission.acquire(sandboxKey, clientKey);
+/** Requests and WebSockets this process has open to a sandbox. */
+export const openTo = (sandboxKey: string): number => processAdmission.held(sandboxKey) + webSocketAdmission.held(sandboxKey);
 export const proxyWebSocketStats = () => webSocketAdmission.stats();
 export const _resetProxyWebSocketsForTests = () => webSocketAdmission.resetForTests();
 

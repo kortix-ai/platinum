@@ -3,10 +3,12 @@
 
 import { cpuFeaturesGate, type CpuFeatures } from './cpuFeatures';
 import { db } from './db/client';
+import { requestScope } from './db/backgroundStatements';
 import { inOrder, pipelinedTransaction } from './db/pipeline';
 import { fulfilled, KeyedBatcher, logBatchFailure, provenRolledBack, rejected, RESERVE_BATCH_MAX } from './gateBatch';
 import { PostgresJsTransaction } from 'drizzle-orm/postgres-js';
-import { hostCommands, hostRecentReservations, hosts, orgSecrets, sandboxes, sandboxSecretBindings, templates } from './db/schema';
+import { PgDialect } from 'drizzle-orm/pg-core';
+import { hostCapacityGivebacks, hostCommands, hostRecentReservations, hosts, orgSecrets, sandboxes, sandboxSecretBindings, templates } from './db/schema';
 import { and, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
 import { cfgNumber, cfgBool, cfgJson, K, ORG_RAM_OVERCOMMIT_MAX, POOL_RAM_RATIO_MAX, POOL_RAM_RATIO_MIN } from './config';
 import { waitingHostIds } from './commandWake';
@@ -17,6 +19,7 @@ import { isUniqueViolation, pgConstraintName } from './db/pgErrors';
 import { gpuTypeGate, type GpuAsk } from './gpuModels';
 import { GENERAL_POOL, poolTiers, type PoolFallback } from './hostPools';
 import { guestKernelGate } from './guestKernel';
+import { templatePresenceSql } from './hostTemplatePresence';
 
 /**
  * A list as ONE text[] parameter. The placement statement used to expand each
@@ -182,9 +185,113 @@ function recentReserved(column: AllocColumn): SQL {
                         WHERE r.host_id = h.id AND r.at > now() - make_interval(secs => ${RESERVATION_GRACE_S})), 0)`;
 }
 
-/** The recomputed value of one *_allocated column of hosts `h` from its live sum (see RESERVATION_GRACE_S). */
-export function recomputedAllocation(column: AllocColumn, live: SQL): SQL {
-  return sql`GREATEST(${live}, LEAST(h.${sql.raw(column)}, ${live} + ${recentReserved(column)}))`;
+/**
+ * The recomputed value of one *_allocated column of hosts `h` from its live sum (see RESERVATION_GRACE_S). `given`:
+ * the room its delete reports gave back and the statement took from host_capacity_givebacks (givebacksTakenFor), taken
+ * off first, as their per-report UPDATEs would have before the recompute (hosts.capacity_giveback_setwise).
+ */
+export function recomputedAllocation(column: AllocColumn, live: SQL, given: SQL = sql`0`): SQL {
+  const current = sql`GREATEST(h.${sql.raw(column)} - ${given}, 0)`;
+  return sql`GREATEST(${live}, LEAST(${current}, ${live} + ${recentReserved(column)}))`;
+}
+
+/**
+ * CTEs `g` and `gs` for a statement that recomputes or folds the counters of the hosts `targets` (a query of host
+ * ids): the given-back rows of those hosts, taken (deleted) by this very statement, and their sums per host (gs.host_id,
+ * gs.cpu, gs.ram_mb, gs.disk_gb, gs.gpus). Taken in the statement that reads the live sum, with its snapshot: a row is
+ * there exactly when its report committed, and its sandbox is then out of the live sum. A row another statement takes
+ * at the same time is taken once (the second DELETE skips it).
+ */
+export function givebacksTakenFor(targets: SQL): SQL {
+  return sql`g AS (
+      DELETE FROM ${hostCapacityGivebacks} gb WHERE gb.host_id IN (${targets})
+      RETURNING gb.host_id, gb.cpu, gb.ram_mb, gb.disk_gb, gb.gpus
+    ), gs AS (
+      SELECT host_id, SUM(cpu)::int AS cpu, SUM(ram_mb)::int AS ram_mb, SUM(disk_gb)::int AS disk_gb, SUM(gpus)::int AS gpus,
+             count(*)::int AS n
+        FROM g GROUP BY host_id
+    )`;
+}
+
+/**
+ * The fold of host `hostId`'s given-back rows into its counters (hosts.capacity_giveback_setwise): ONE statement takes
+ * them all and takes their sums off the row's *_allocated counters, each never below 0, as the per-report UPDATEs
+ * (releaseCapacitySql) would one after another (for room given back, max(max(c - a, 0) - b, 0) = max(c - a - b, 0)).
+ * One row lock of the host per fold, however many reports it carries.
+ */
+export function foldCapacityGivebacksSql(hostId: string): SQL {
+  return sql`
+    WITH ${givebacksTakenFor(sql`SELECT ${hostId}::text`)}
+    UPDATE ${hosts} h
+       SET cpu_allocated     = GREATEST(h.cpu_allocated - gs.cpu, 0),
+           ram_allocated_mb  = GREATEST(h.ram_allocated_mb - gs.ram_mb, 0),
+           disk_allocated_gb = GREATEST(h.disk_allocated_gb - gs.disk_gb, 0),
+           gpu_allocated     = GREATEST(h.gpu_allocated - gs.gpus, 0)
+      FROM gs
+     WHERE h.id = gs.host_id
+    RETURNING gs.n
+  `;
+}
+
+// The hosts with a fold due in this process, each once: in flight (running), or waiting for one of the
+// FOLDS_AT_ONCE. The reports that land while a host's fold is in flight are taken by one more fold, queued behind the
+// hosts already waiting.
+const FOLDS_AT_ONCE = 2;
+const folding = new Map<string, { again: boolean; running: boolean }>();
+const foldQueue: string[] = [];
+let foldsRunning = 0;
+/** Counters for /metrics and tests: folds sent, the given-back rows they took, and the folds that failed (their rows
+ *  stay for the next fold or recompute). */
+export const capacityFoldStats = { folds: 0, rows: 0, failed: 0 };
+/** Tests: the hosts with a fold in flight or waiting in this process. */
+export const capacityFoldsInFlight = (): number => folding.size;
+/** Tests only. hold: no fold is sent, as when the process that committed the reports died before folding them. */
+export const capacityFoldTestSeams = { hold: false };
+
+/**
+ * Fold host `hostId`'s given-back rows soon (foldCapacityGivebacksSql): at once when no fold of it is due in this
+ * process, else once more after the one in flight (behind the hosts waiting), which then takes every row committed
+ * meanwhile. A burst of N
+ * reports for one host thus costs about two statements on its row instead of N. At most FOLDS_AT_ONCE folds run at once
+ * per process, the rest wait in order: each holds a connection while it waits for its host's row. Sent outside any
+ * request's scope, on the background lane where the process has one (db/client.ts), so they hold none of the request
+ * pool. Never throws; a failed fold leaves its rows for the next fold of the host or the capacity recompute
+ * (reconcileHostCapacity, reconciler.ts recomputeRegionHostCapacity), which takes them in the statement that
+ * recomputes the counters.
+ */
+export function scheduleCapacityFold(hostId: string): void {
+  if (capacityFoldTestSeams.hold) return;
+  const f = folding.get(hostId);
+  if (f) { if (f.running) f.again = true; return; }   // one waiting takes every row committed until it runs
+  folding.set(hostId, { again: false, running: false });
+  foldQueue.push(hostId);
+  pumpCapacityFolds();
+}
+
+function pumpCapacityFolds(): void {
+  while (foldsRunning < FOLDS_AT_ONCE && foldQueue.length) {
+    const hostId = foldQueue.shift()!;
+    const state = folding.get(hostId)!;
+    state.running = true;
+    foldsRunning++;
+    requestScope.exit(() => void (async () => {
+      try {
+        capacityFoldStats.folds++;
+        const r: any = await db.execute(foldCapacityGivebacksSql(hostId));
+        capacityFoldStats.rows += Number((r as any[])?.[0]?.n ?? 0);
+      } catch (e: any) {
+        capacityFoldStats.failed++;
+        console.warn(`[capacity] fold of ${hostId}'s given-back room failed (the next fold or recompute takes it): ${e?.message ?? e}`);
+      } finally {
+        // Reports landed while it ran: one more fold, at the back of the line, so a host with a steady stream of reports
+        // does not keep a slot from the others.
+        if (state.again) { state.again = false; state.running = false; foldQueue.push(hostId); }
+        else folding.delete(hostId);
+        foldsRunning--;
+        pumpCapacityFolds();
+      }
+    })());
+  }
 }
 
 /** The recent reservations older than the grace: nothing reads them any more. */
@@ -214,28 +321,36 @@ export async function reconcileHostCapacity(excludeSandboxId: string | null = nu
          AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
          AND ${excludeSandboxId ? sql`${sandboxes.id} <> ${excludeSandboxId}` : sql`true`}
        GROUP BY host_id
-    )
+    ), ${givebacksTakenFor(sql`SELECT host_id FROM live`)}
     UPDATE hosts h
-       SET cpu_allocated     = ${recomputedAllocation('cpu_allocated', sql`COALESCE(l.cpu, 0)`)},
-           ram_allocated_mb  = ${recomputedAllocation('ram_allocated_mb', sql`COALESCE(l.ram_mb, 0)`)},
-           disk_allocated_gb = ${recomputedAllocation('disk_allocated_gb', sql`COALESCE(l.disk_gb, 0)`)},
-           gpu_allocated     = ${recomputedAllocation('gpu_allocated', sql`COALESCE(l.gpus, 0)`)}
-      FROM live l
+       SET cpu_allocated     = ${recomputedAllocation('cpu_allocated', sql`COALESCE(l.cpu, 0)`, sql`COALESCE(gs.cpu, 0)`)},
+           ram_allocated_mb  = ${recomputedAllocation('ram_allocated_mb', sql`COALESCE(l.ram_mb, 0)`, sql`COALESCE(gs.ram_mb, 0)`)},
+           disk_allocated_gb = ${recomputedAllocation('disk_allocated_gb', sql`COALESCE(l.disk_gb, 0)`, sql`COALESCE(gs.disk_gb, 0)`)},
+           gpu_allocated     = ${recomputedAllocation('gpu_allocated', sql`COALESCE(l.gpus, 0)`, sql`COALESCE(gs.gpus, 0)`)}
+      FROM live l LEFT JOIN gs ON gs.host_id = l.host_id
      WHERE h.id = l.host_id
   `);
   await db.execute(sql`
+    WITH idle AS (
+      SELECT h0.id FROM hosts h0
+       WHERE NOT EXISTS (
+         SELECT 1 FROM ${sandboxes} s
+          WHERE s.host_id = h0.id AND s.deleted_at IS NULL
+            AND s.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
+            AND ${excludeSandboxId ? sql`s.id <> ${excludeSandboxId}` : sql`true`}
+       )
+         -- A host with given-back rows is taken too, whatever its counters: a row left behind would otherwise be
+         -- folded later into counters that have taken new reservations since (givebacksTakenFor).
+         AND (h0.cpu_allocated > 0 OR h0.ram_allocated_mb > 0 OR h0.disk_allocated_gb > 0 OR h0.gpu_allocated > 0
+              OR EXISTS (SELECT 1 FROM ${hostCapacityGivebacks} gb0 WHERE gb0.host_id = h0.id))
+    ), ${givebacksTakenFor(sql`SELECT id FROM idle`)}
     UPDATE hosts h
-       SET cpu_allocated     = ${recomputedAllocation('cpu_allocated', sql`0`)},
-           ram_allocated_mb  = ${recomputedAllocation('ram_allocated_mb', sql`0`)},
-           disk_allocated_gb = ${recomputedAllocation('disk_allocated_gb', sql`0`)},
-           gpu_allocated     = ${recomputedAllocation('gpu_allocated', sql`0`)}
-     WHERE NOT EXISTS (
-       SELECT 1 FROM ${sandboxes} s
-        WHERE s.host_id = h.id AND s.deleted_at IS NULL
-          AND s.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
-          AND ${excludeSandboxId ? sql`s.id <> ${excludeSandboxId}` : sql`true`}
-     )
-       AND (h.cpu_allocated > 0 OR h.ram_allocated_mb > 0 OR h.disk_allocated_gb > 0 OR h.gpu_allocated > 0)
+       SET cpu_allocated     = ${recomputedAllocation('cpu_allocated', sql`0`, sql`COALESCE(gs.cpu, 0)`)},
+           ram_allocated_mb  = ${recomputedAllocation('ram_allocated_mb', sql`0`, sql`COALESCE(gs.ram_mb, 0)`)},
+           disk_allocated_gb = ${recomputedAllocation('disk_allocated_gb', sql`0`, sql`COALESCE(gs.disk_gb, 0)`)},
+           gpu_allocated     = ${recomputedAllocation('gpu_allocated', sql`0`, sql`COALESCE(gs.gpus, 0)`)}
+      FROM idle i LEFT JOIN gs ON gs.host_id = i.id
+     WHERE h.id = i.id
   `);
 }
 
@@ -893,7 +1008,10 @@ function volGate(v: VolRequirement, md: SQL = sql`${hosts.metadata}`) {
  * (for its re-check after a lock wait), and the presence itself would carry ~146 KB a
  * host through the sort. OFFSET 0 keeps the planner from folding the subquery into the
  * scan, which would put every read back on the stored value. Every key a gate or the
- * ranking reads is in `md`: `-` removes only the top-level templatePresence.
+ * ranking reads is in `md`: `-` removes only the top-level templatePresence. The
+ * presence is read where the last presence beat put it (hostTemplatePresence.ts): with
+ * flags.host_template_presence_column that is hosts.template_presence, and `md` is
+ * small.
  *
  * A ROW UPDATED SINCE THE SNAPSHOT (allocationStatement's FOR NO KEY UPDATE OF hosts, whether
  * it waited for the lock or not): its re-check reads the row's new columns but this
@@ -910,7 +1028,7 @@ function placementMetadata(preferTemplateDir: string | null): SQL {
   return sql`CROSS JOIN LATERAL (SELECT ${hosts.metadata} - 'templatePresence' AS md, ${preferTemplateDir
     ? sql`EXISTS (
         SELECT 1 FROM jsonb_array_elements(
-                 COALESCE(${hosts.metadata}->'templatePresence'->'templates', '[]'::jsonb)
+                 COALESCE(${templatePresenceSql(sql`${hosts.metadata}`, sql`${hosts.templatePresence}`)}->'templates', '[]'::jsonb)
                ) p
          WHERE p->>'name' = ${preferTemplateDir}
            AND COALESCE((p->>'hasRootfs')::boolean, false)
@@ -1046,6 +1164,30 @@ function snapshotRank(names: readonly string[]): SQL {
 }
 
 /**
+ * Template locality's rank of host `u` (allocationStatement's ORDER BY, spreadRankStatement's k_template, one text
+ * for both): 1 for a host whose heartbeat lists the template's rootfs dir (u.tpl_local), or that materialized the
+ * template recently, or that holds the create's warm snapshot; else 0.
+ *
+ * The snapshot term. A create that restores a stateful capture reads the capture's own rootfs, never the
+ * template's, so a host's [template-evict] removes the template rootfs as untouched for 72 h while the capture it
+ * restores from stays. Without the term, among hosts that all hold the capture, the ones that still had the unused
+ * file took every create: prod us-east, 2026-12-21 13:56Z on, node22-us placed 491 to 3 for four hours, a burst of
+ * 100 all on the slower host. The snapshot key above still ranks capture holders first; this one only stops a
+ * missing rootfs from splitting them.
+ */
+function templateLocalityRank(dir: boolean, tplId: string | null | undefined, snap: readonly string[] | null | undefined): SQL {
+  return sql`(
+              CASE WHEN
+                ${dir ? sql`u.tpl_local` : sql`false`}
+                OR ${tplId
+                  ? recentTemplateMaterialization(tplId, sql`u.md`)
+                  : sql`false`}
+                OR ${snap && snap.length ? sql`${snapshotRank(snap)} > 0` : sql`false`}
+              THEN 1 ELSE 0 END
+            )`;
+}
+
+/**
  * A GPU HOST TAKES A CPU SANDBOX LAST (allocationStatement's first ORDER BY key,
  * spreadRankStatement's k_no_gpu, the same text). A GPU host costs many times a
  * CPU host, and every CPU sandbox on it is RAM and vCPUs a GPU create can then
@@ -1062,7 +1204,7 @@ function noGpuRank(gpus: number): SQL | null {
 }
 
 function allocationStatement(
-  req: { cpu: number; ramMb: number; diskGb: number; gpuType?: string | null; runtime?: string | null; returnHostFacts?: boolean; excludeGpuHosts?: boolean },
+  req: { cpu: number; ramMb: number; diskGb: number; gpuType?: string | null; runtime?: string | null; returnHostFacts?: boolean; excludeGpuHosts?: boolean; preferSnapshotRestores?: boolean },
   gpus: number,
   datacenters: string[] | null,   // resolved DC codes to place on (region → DCs); null = anywhere
   preferTemplateDir: string | null,
@@ -1103,6 +1245,9 @@ function allocationStatement(
   // durable commit (the create's own) flushes the WAL up to and past it anyway.
   // Never inside a caller's transaction: its COMMIT is the create's.
   asyncCommit = false,
+  // flags.create_reserve_setwise (reservationSetwise): this reservation may apply set-wise in a batch of its host.
+  // Only a reservation that asks no GPU and remembers no host for a caller's transaction; the statements are unchanged.
+  setwise = false,
 ): Reservation {
   const exclude = excludeHostIds && excludeHostIds.length ? excludeHostIds : null;
   const polling = pollingHostIds && pollingHostIds.length ? pollingHostIds : null;
@@ -1138,20 +1283,14 @@ function allocationStatement(
         -- snapshot — anywhere else degrades to a multi-second cold boot. As
         -- snapshots propagate host-by-host after a (re)bake, this turns the
         -- propagation window from a cold-boot lottery into warm-whenever-
-        -- possible. Outranks rootfs locality: a host with the snapshot
-        -- necessarily has the rootfs, but not vice versa.
+        -- possible. Outranks rootfs locality. A host with the snapshot need not
+        -- hold the template rootfs (evicted as untouched: restores read the
+        -- capture's own), so the rootfs key counts the snapshot as local too.
         ${preferSnapshotName
           ? sql`${snapshotRank(preferSnapshotName)} DESC,`
           : sql``}
         ${preferTemplateDir || preferTemplateId
-          ? sql`(
-              CASE WHEN
-                ${preferTemplateDir ? sql`u.tpl_local` : sql`false`}
-                OR ${preferTemplateId
-                  ? recentTemplateMaterialization(preferTemplateId, sql`u.md`)
-                  : sql`false`}
-              THEN 1 ELSE 0 END
-            ) DESC,`
+          ? sql`${templateLocalityRank(!!preferTemplateDir, preferTemplateId, req.preferSnapshotRestores ? preferSnapshotName : null)} DESC,`
           : sql``}
         -- Volume locality: the hosts holding a live node replica of the
         -- sandbox's volumes (below its per-host cap), else the host that last
@@ -1335,7 +1474,26 @@ function allocationStatement(
     )
     SELECT * FROM upd
   `;
-  return { pick, apply, statements: [pick, apply] };
+  // The set-wise statement carries the counters as int[] and the factor as float8[]: anything else applies alone.
+  const plain = [req.cpu, req.ramMb, req.diskGb].every((x) => Number.isInteger(x) && x >= 0 && x <= 2_147_483_647) && Number.isFinite(ramOvercommit);
+  if (!setwise || gpus > 0 || rememberHost || !plain) return { pick, apply, statements: [pick, apply] };
+  // What a set-wise apply needs to judge this reservation as `apply` would (reservationSetwiseStatement): its three
+  // counters, its RAM factor, and the rest of apply's WHERE, which reads nothing an earlier apply of the batch changes.
+  const cpuRatio = cpuAllocRatio();
+  const ramRatio = ramAllocRatioSql();
+  const gate = sql`${hosts.secretPolicyV} >= ${minSecretPolicyV}
+       AND ${volGate(vol)}
+       AND ${guestKernelGate(guestKernel)}
+       AND ${hostRunnerKindGate(req.runtime || DEFAULT_RUNTIME)}
+       AND ${hosts.pool} = ${pool}`;
+  const facts = req.returnHostFacts === true;
+  return {
+    pick, apply, statements: [pick, apply],
+    setwise: {
+      cpu: req.cpu, ramMb: req.ramMb, diskGb: req.diskGb, factor: ramOvercommit, cpuRatio, ramRatio, gate, facts,
+      key: `${cpuRatio}\u0000${statementKey(ramRatio)}\u0000${statementKey(gate)}\u0000${facts}`,
+    },
+  };
 }
 
 /**
@@ -1364,7 +1522,17 @@ function allocationStatement(
  * own statement with its own snapshot, so it updates the version `pick` locked, and
  * never waits for anything: nobody else can update that row while it is locked.
  */
-export type Reservation = { pick: SQL; apply: SQL; statements: [SQL, SQL] };
+export type Reservation = { pick: SQL; apply: SQL; statements: [SQL, SQL]; setwise?: SetwiseReservation };
+
+/**
+ * A reservation as a set-wise apply judges it (flags.create_reserve_setwise): the counters `apply` adds and the
+ * terms of its WHERE. `key` is everything but the counters and the RAM factor; reservations apply set-wise together
+ * only when their keys are equal.
+ */
+export type SetwiseReservation = {
+  cpu: number; ramMb: number; diskGb: number; factor: number;
+  cpuRatio: number; ramRatio: SQL; gate: SQL; facts: boolean; key: string;
+};
 
 /**
  * The placed host's facts a create reads in its spawn transaction (api/sandboxes.ts
@@ -1377,6 +1545,12 @@ const HOST_FACTS_RETURNING = sql`, region AS facts_region,
        jsonb_build_object('netPolicyV', metadata->'netPolicyV', 'snapshotTemplates', metadata->'snapshotTemplates',
                           'cpuBurstV', metadata->'cpuBurstV') AS facts_metadata,
        secret_policy_v AS facts_secret_policy_v, pool AS facts_pool`;
+
+/** HOST_FACTS_RETURNING for an UPDATE with a FROM (reservationSetwiseStatement): the same columns, qualified. */
+const HOST_FACTS_RETURNING_QUALIFIED = sql`, ${hosts}.region AS facts_region,
+       jsonb_build_object('netPolicyV', ${hosts}.metadata->'netPolicyV', 'snapshotTemplates', ${hosts}.metadata->'snapshotTemplates',
+                          'cpuBurstV', ${hosts}.metadata->'cpuBurstV') AS facts_metadata,
+       ${hosts}.secret_policy_v AS facts_secret_policy_v, ${hosts}.pool AS facts_pool`;
 
 /** A placed host's facts, in placedReads' shape (api/sandboxes.ts). */
 export type ReservedHostFacts = { region: string | null; metadata: any; secretPolicyV: number | null; pool: string | null };
@@ -1492,26 +1666,21 @@ function candidateHostsWhere(
  * lottery draw. A read: nothing is locked or reserved. Each key is the ORDER BY's
  * own text (scheduler.burstSpread.test.ts renders both and holds them equal), so
  * with no uncommitted placement of this process anywhere the pick is the one
- * allocationStatement would make.
+ * allocationStatement would make. Only a create kept apart from others (KeepApart)
+ * reads one more: k_apart, how many of them each host has.
  */
-function spreadRankStatement(req: { cpu: number; ramMb: number; diskGb: number; gpuType?: string | null; runtime?: string | null; excludeGpuHosts?: boolean }, a: PlacementArgs, pool: string): SQL {
+function spreadRankStatement(req: { cpu: number; ramMb: number; diskGb: number; gpuType?: string | null; runtime?: string | null; excludeGpuHosts?: boolean; preferSnapshotRestores?: boolean }, a: PlacementArgs, pool: string, apart: KeepApart | null): SQL {
   const prefer = a.preferHosts.length ? a.preferHosts : null;
   const polling = a.pollingHostIds && a.pollingHostIds.length ? a.pollingHostIds : null;
   return sql`
     SELECT id,
       ${noGpuRank(a.gpus) ? sql`${noGpuRank(a.gpus)}::int` : sql`0`} AS k_no_gpu,
-      ${a.preferSnap
+      ${apart ? sql`cardinality(array_positions(ARRAY(${apart.hosts}), ${hosts.id})) AS k_apart,
+      ` : sql``}${a.preferSnap
         ? snapshotRank(a.preferSnap)
         : sql`0`} AS k_snapshot,
       ${a.preferTpl || a.preferTplId
-        ? sql`(
-              CASE WHEN
-                ${a.preferTpl ? sql`u.tpl_local` : sql`false`}
-                OR ${a.preferTplId
-                  ? recentTemplateMaterialization(a.preferTplId, sql`u.md`)
-                  : sql`false`}
-              THEN 1 ELSE 0 END
-            )`
+        ? templateLocalityRank(!!a.preferTpl, a.preferTplId, req.preferSnapshotRestores ? a.preferSnap : null)
         : sql`0`} AS k_template,
       ${prefer ? sql`(id = ANY(${textArrayParam(prefer)})${a.preferRamLine == null ? sql`` : sql` AND ram_allocated_mb + ${req.ramMb} <= ram_total_mb * ${a.preferRamLine}::float8`})::int` : sql`0`} AS k_prefer,
       ${polling ? sql`(id = ANY(${textArrayParam(polling)}))::int` : sql`0`} AS k_polling,
@@ -1559,15 +1728,20 @@ type ScheduleRequest = GpuAsk & {
     cpu: number; ramMb: number; diskGb: number;
     region?: string | null;
     // THE BURST-SPREAD PICK (reserveSpread): a customer create of an org with
-    // schedBurstSpread on passes its BurstSpread here, and is placed by the
-    // two-phase pick that counts this process's uncommitted placements in each
-    // host's depth. Absent or null = allocationStatement's pick, unchanged.
+    // schedBurstSpread on, or one kept apart from others (KeepApart), passes its
+    // BurstSpread here, and is placed by the two-phase pick that counts this
+    // process's uncommitted placements in each host's depth. Absent or null =
+    // allocationStatement's pick, unchanged.
     burstSpread?: BurstSpread | null;
     // flags.create_gate_batch (gateBatch.ts): the burst-spread pick's reservation,
     // outside a transaction, that queues behind two of its host's in flight goes
     // out with the others queued meanwhile as one transaction (reservationBatcher).
     // Which host is picked, the reservation's statements and its answer are unchanged.
     gateBatch?: boolean;
+    // flags.create_reserve_setwise (createReserveSetwiseEnabled): in such a batch this reservation may apply
+    // set-wise with the others of its host (reservationSetwise). Which host is picked and what each reservation
+    // is answered are unchanged.
+    reserveSetwise?: boolean;
     // reserveHost also returns the reserved host's facts (ReservedHostFacts), so a
     // create need not read the row again in its transaction. Only reserveHost's
     // answer changes; which host is picked and what is reserved do not.
@@ -1615,6 +1789,9 @@ type ScheduleRequest = GpuAsk & {
     // at its RAM first, then the plain capture its create restores when it
     // lands where the burst capture is not (api/sandboxes.ts BURST RAM).
     preferSnapshotName?: string | readonly string[] | null;
+    // The create boots from that snapshot where a host holds it (api/sandboxes.ts preferSnapshotRestores): only
+    // then does a host holding it count as template-local (templateLocalityRank). Absent = false, the rootfs alone.
+    preferSnapshotRestores?: boolean;
     // Require a host whose latest heartbeat says it can resolve S3 CAS refs.
     // Used by relocation paths that cannot fall back to source-host rsync.
     requireS3Configured?: boolean;
@@ -1713,7 +1890,7 @@ function placementArgs(req: ScheduleRequest) {
   // Snapshot once per placement (read before the query; a stale ms is harmless —
   // placement only reorders on it). Flag default off → null → inert. See the
   // ORDER BY key and placement.prefer_polling_hosts in config.ts.
-  const pollingHostIds = cfgBool(K.PREFER_POLLING_HOSTS) ? waitingHostIds() : null;
+  const pollingHostIds = cfgBool(K.PREFER_POLLING_HOSTS) ? waitingHostIds(cfgNumber(K.REPOLL_GRACE_MS)) : null;
   const preferRamLine = req.preferYieldsAtRamLine ? cfgNumber(K.VOLUME_AFFINITY_RAM_LINE_PCT) / 100 : null;
   return {
     gpus, datacenters, preferTpl, preferTplId, exclude, family, preferSnap, requireS3Configured,
@@ -1729,7 +1906,7 @@ function allocationFor(req: ScheduleRequest, a: PlacementArgs, pool: string, adm
     req, a.gpus, a.datacenters, a.preferTpl, a.preferTplId, a.exclude, a.family, a.preferSnap,
     a.requireS3Configured, a.requiredVsockCid, a.minSecretPolicyV, a.vol, a.preferHosts,
     a.pollingHostIds, pool, a.guestKernel, a.preferRamLine, a.memoryImageCpuFeatures, admitted, rememberHost, onlyHostId,
-    a.ramOvercommit, asyncCommit,
+    a.ramOvercommit, asyncCommit, req.reserveSetwise === true,
   );
 }
 
@@ -1765,7 +1942,9 @@ async function runReservation(r: Reservation, tx?: DBOrTx): Promise<any | undefi
  * The burst-spread pick's reservations outside a transaction (ScheduleRequest.gateBatch,
  * flags.create_gate_batch, gateBatch.ts). One that queues behind two of its host's in
  * flight goes out with the others queued meanwhile as ONE transaction: each reservation's two statements in
- * turn (its pick sets pt.reserve_pick, its own apply reads it), one COMMIT, one round
+ * turn (its pick sets pt.reserve_pick, its own apply reads it; with
+ * placement.reserve_pick_once a pick that repeats the one before it is left out,
+ * reservationBatchStatements), one COMMIT, one round
  * trip, instead of a transaction and a pooled connection each. A pick sees the
  * allocations applied ahead of it in the batch (the transaction's own writes), so every
  * capacity re-check is the one a reservation run after them would make, and a host row
@@ -1787,21 +1966,206 @@ async function runReservation(r: Reservation, tx?: DBOrTx): Promise<any | undefi
  */
 const reservationBatcher = new KeyedBatcher<Reservation, any | undefined>(async (_host, items) => {
   if (items.length === 1) return Promise.allSettled([runReservation(items[0]!)]);
+  const pickOnce = cfgBool(K.RESERVE_PICK_ONCE);
+  const setwise = reservationSetwise(items, pickOnce);
+  const { statements, applyAt } = setwise ?? reservationBatchStatements(items, pickOnce);
   let rows: any[][];
   try {
-    rows = await pipelinedTransaction(db, (t) => t.send(items.flatMap((r) => r.statements), { commit: true })) as any[][];
+    rows = await pipelinedTransaction(db, (t) => t.send(statements, { commit: true })) as any[][];
   } catch (e) {
     reservationBatcher.noteFailure();
     const rerun = provenRolledBack(e);
     logBatchFailure('reservation', items.length, e, rerun);
     return rerun ? Promise.allSettled(items.map((r) => runReservation(r))) : rejected(items.length, e);
   }
-  // Each reservation answers its apply: the second of its two statements.
-  return fulfilled(items.map((_, i) => rows[2 * i + 1]?.[0]));
+  // Each reservation answers its apply; set-wise, the row of its place in the batch.
+  if (setwise) {
+    setwiseCounts.batches += 1;
+    setwiseCounts.items += items.length;
+    return fulfilled(setwise.answers(rows[1] ?? []));
+  }
+  return fulfilled(applyAt.map((at) => rows[at]?.[0]));
 }, RESERVE_BATCH_MAX);
+
+const pickDialect = new PgDialect();
+const statementKey = (s: SQL): string => {
+  const q = pickDialect.sqlToQuery(s);
+  return `${q.sql}\u0000${JSON.stringify(q.params)}`;
+};
+
+/**
+ * ONE PICK FOR A RUN OF THE SAME PICK (placement.reserve_pick_once, off by default).
+ *
+ * WHY. A batch is up to 16 reservations of one host, and its transaction holds that host's
+ * row from its first pick to its COMMIT, so a host's batches run one after another on the
+ * database. Each pick of a batch names the same host (pinned: allocationStatement's
+ * onlyHostId), and each one is parsed, planned and run again: local PG16, host metadata
+ * shaped as prod's (1,300 template entries, 111 KB), one 16-reservation batch took 22-25 ms
+ * of server time with its statements prepared and 59-63 ms on a connection that had not
+ * prepared them, against 1.5 ms for a lone reservation; per pick 0.7 ms prepared, 2.4 ms
+ * not. Prod us-east 2026-12-22, 100 creates at once on 2 hosts: the reservation (resv~)
+ * p50 220-288 ms.
+ *
+ * WHAT. Each reservation's apply goes out behind its pick, as before, unless that pick is
+ * the same statement, text and parameters, as the pick sent last in the batch: then the
+ * apply goes out alone. A burst's picks of one host are that statement whenever their
+ * requests ask for the same shape and gates: with the flag the pinned pick carries nothing
+ * that only ranks (pinnedPickArgs).
+ *
+ * WHY THE APPLY ALONE ANSWERS WHAT THE PICK AND APPLY WOULD.
+ *  - Between that pick and this apply only applies of this batch ran. They change the
+ *    host row's *_allocated counters (and add host_recent_reservations rows, which no
+ *    pick reads); and no other transaction can change the row while the first pick holds
+ *    it FOR NO KEY UPDATE.
+ *  - The pick's capacity terms read those counters, and the apply re-checks every one of
+ *    them on the row as the applies ahead of it left it (its WHERE mirrors the pick's).
+ *    When the room ran out ahead of it, the apply matches no row and reserves nothing,
+ *    as it would after a pick that named no host.
+ *  - A pick that named no host locked nothing, and pt.reserve_pick stays '', so every
+ *    apply behind it reserves nothing: as if the batch had run before any commit (a
+ *    release, a heartbeat) that would have let a repeated pick name the host. Each of
+ *    those creates moves on as after any refused reservation.
+ *  - The pick's other terms (the disk-overcommit sum and the CID owner read sandboxes)
+ *    are read at the first pick's snapshot instead of one taken milliseconds later: as if
+ *    the reservations had run back to back with no commit in between.
+ * LOCKS. When the first pick named the host, a left-out pick would only have re-entered
+ * the row lock this transaction holds; when it named none, it would have tried to take
+ * one. The applies update the newest version of the row, as they did; nothing new is
+ * locked or waited on, so the deadlock analysis of Reservation is unchanged.
+ */
+export function reservationBatchStatements(items: readonly Reservation[], pickOnce: boolean): { statements: SQL[]; applyAt: number[] } {
+  const statements: SQL[] = [];
+  const applyAt: number[] = [];
+  let last: string | null = null;
+  for (const r of items) {
+    const key = pickOnce ? statementKey(r.pick) : null;
+    if (key === null || key !== last) statements.push(r.pick);
+    last = key;
+    applyAt.push(statements.length);
+    statements.push(r.apply);
+  }
+  return { statements, applyAt };
+}
+
+/**
+ * ONE APPLY FOR A BATCH OF ONE HOST (flags.create_reserve_setwise, off by default).
+ *
+ * WHY. A host's batch is its one pick and then one UPDATE of the host row per reservation, each with every capacity
+ * re-check, each a new version of a row a burst's batches all wait on (they run one after another on its lock): prod
+ * us-east 2026-12-28, 100 creates at once on 2 hosts, with the admissions set-wise: the reservation leg (resv~) p50
+ * 170-220 ms against admit~ 83-90.
+ *
+ * WHAT. When every reservation of a batch opted in (ScheduleRequest.reserveSetwise: its org has createGateBatch and
+ * this), asks no GPU, and the batch is one pick (placement.reserve_pick_once) and one set of host gates (equal
+ * SetwiseReservation.key), the applies go out as ONE statement (reservationSetwiseStatement). Any other batch is
+ * reservationBatchStatements', unchanged.
+ *
+ * WHY IT ANSWERS WHAT THE APPLIES WOULD. Each apply re-checks three counters (cpu, RAM, disk) against the row as the
+ * applies ahead of it left it, and terms that read nothing an apply changes (the host gates in `key`, the same for every
+ * reservation of the batch). The statement reads the row the pick locked once, walks the reservations in batch order
+ * with the room left by the ones admitted ahead of each, by the same expressions (cpu_total x ratio - allocated,
+ * ram_total_mb x RAM ratio x the reservation's own factor, 1 on a GPU host, - allocated, disk_total_gb - allocated),
+ * so a reservation that does not fit adds nothing and a later smaller one may still fit, exactly as a refused apply
+ * matches no row and changes nothing. It then updates the row once by the admitted sums, inserts one
+ * host_recent_reservations row per admitted reservation, and answers each admitted one the row the UPDATE returned (its
+ * id and, when asked, the host facts, which read no counter). A pick that named no host, or a row whose gates fail,
+ * admits none, as every apply would match no row.
+ */
+export function reservationSetwise(items: readonly Reservation[], pickOnce: boolean): { statements: SQL[]; applyAt: number[]; answers: (rows: any[]) => Array<any | undefined> } | null {
+  if (!pickOnce || items.length < 2) return null;
+  const first = items[0]!.setwise;
+  if (!first) return null;
+  const pickKey = statementKey(items[0]!.pick);
+  for (const r of items) {
+    if (!r.setwise || r.setwise.key !== first.key || statementKey(r.pick) !== pickKey) return null;
+  }
+  return {
+    statements: [items[0]!.pick, reservationSetwiseStatement(items.map((r) => r.setwise!))],
+    applyAt: [],
+    answers: (rows) => {
+      const byOrd = new Map<number, any>();
+      for (const row of rows) {
+        const { ord, ...rest } = row as Record<string, unknown>;
+        byOrd.set(Number(ord), rest);
+      }
+      return items.map((_, i) => byOrd.get(i + 1));
+    },
+  };
+}
+
+/** The one statement of a set-wise batch (reservationSetwise), behind its pick. Exported for its tests. */
+export function reservationSetwiseStatement(items: readonly SetwiseReservation[]): SQL {
+  const s0 = items[0]!;
+  const ints = (xs: number[]) => `{${xs.map((x) => Math.trunc(x)).join(',')}}`;
+  const floats = (xs: number[]) => `{${xs.map((x) => String(x)).join(',')}}`;
+  // Whether reservation i fits the room the ones admitted ahead of it left: apply's three re-checks, the same
+  // expressions (a recursive reference may not sit in a subquery, so it is spelled where it is used).
+  const fits = sql`((h.cpu_cap - w.ca) >= i.cpu
+                    AND (h.ram_cap * (CASE WHEN h.gpu_host THEN 1::float8 ELSE i.f END) - w.ra) >= i.ram
+                    AND (h.disk_cap - w.da) >= i.disk)`;
+  return reservationSql`
+    WITH RECURSIVE h AS MATERIALIZED (
+      SELECT id,
+             cpu_total * ${s0.cpuRatio}::float8 AS cpu_cap,
+             ram_total_mb * ${s0.ramRatio} AS ram_cap,
+             (gpu_total > 0) AS gpu_host,
+             disk_total_gb::float8 AS disk_cap,
+             cpu_allocated::float8 AS ca0, ram_allocated_mb::float8 AS ra0, disk_allocated_gb::float8 AS da0
+        FROM ${hosts}
+       WHERE id = NULLIF(current_setting('pt.reserve_pick', true), '')
+         AND ${s0.gate}
+    ), i AS (
+      SELECT * FROM unnest(${ints(items.map((r) => r.cpu))}::int[], ${ints(items.map((r) => r.ramMb))}::int[],
+                           ${ints(items.map((r) => r.diskGb))}::int[], ${floats(items.map((r) => r.factor))}::float8[])
+               WITH ORDINALITY AS t(cpu, ram, disk, f, ord)
+    ), w AS (
+      SELECT 0::bigint AS ord, h.ca0 AS ca, h.ra0 AS ra, h.da0 AS da, false AS ok FROM h
+      UNION ALL
+      SELECT i.ord,
+             w.ca + CASE WHEN ${fits} THEN i.cpu ELSE 0 END,
+             w.ra + CASE WHEN ${fits} THEN i.ram ELSE 0 END,
+             w.da + CASE WHEN ${fits} THEN i.disk ELSE 0 END,
+             ${fits}
+        FROM w JOIN i ON i.ord = w.ord + 1 CROSS JOIN h
+    ), tot AS (
+      SELECT sum(i.cpu) AS cpu, sum(i.ram) AS ram, sum(i.disk) AS disk FROM w JOIN i ON i.ord = w.ord WHERE w.ok
+    ), upd AS (
+      UPDATE ${hosts}
+         SET cpu_allocated     = cpu_allocated     + tot.cpu,
+             ram_allocated_mb  = ram_allocated_mb  + tot.ram,
+             disk_allocated_gb = disk_allocated_gb + tot.disk
+        FROM tot
+       WHERE ${hosts.id} = (SELECT id FROM h) AND tot.cpu IS NOT NULL
+      RETURNING ${hosts.id} AS id${s0.facts ? HOST_FACTS_RETURNING_QUALIFIED : sql``}
+    ), rec AS (
+      INSERT INTO ${hostRecentReservations} (host_id, cpu, ram_mb, disk_gb, gpus)
+      SELECT h.id, i.cpu, i.ram, i.disk, 0 FROM w JOIN i ON i.ord = w.ord CROSS JOIN h
+       WHERE w.ok AND EXISTS (SELECT 1 FROM upd) ORDER BY i.ord
+    )
+    SELECT w.ord, upd.* FROM w CROSS JOIN upd WHERE w.ok ORDER BY w.ord
+  `;
+}
+
+/**
+ * A pick pinned to one host (onlyHostId: id = that host, the primary key) has one
+ * candidate at most, so its ORDER BY compares nothing: built for it, a request's inputs
+ * that only rank (template, snapshot and volume locality, the polling hosts, the
+ * locality RAM line) are left out. Its WHERE, its lock and its apply are the same. Two
+ * creates' picks of one host are then one statement whatever their template or the
+ * polling hosts when each was built (reservationBatchStatements), and the pick no longer
+ * unpacks the host's template presence for a rank nothing is compared by.
+ */
+const pinnedPickArgs = (a: PlacementArgs): PlacementArgs => ({
+  ...a, preferTpl: null, preferTplId: null, preferSnap: null, preferHosts: [], pollingHostIds: null, preferRamLine: null,
+});
 
 /** For /metrics and tests: the reservation batches sent so far. */
 export const reservationBatchCounters = () => reservationBatcher.counters();
+
+/** Reservation batches that went set-wise (flags.create_reserve_setwise) and the reservations they carried. */
+const setwiseCounts = { batches: 0, items: 0 };
+/** For /metrics and tests: the set-wise reservation batches answered so far. */
+export const reservationSetwiseCounters = () => ({ ...setwiseCounts });
 
 /** Shared placement normalization and SQL, including every ranking and recheck. */
 export function reserveHostStatements(req: ScheduleRequest, admitted?: SQL, rememberHost = false, asyncCommit = false): Array<{ pool: string; reservation: Reservation }> {
@@ -1852,11 +2216,28 @@ export function reserveHostStatements(req: ScheduleRequest, admitted?: SQL, reme
 // process counts once its host command commits. A burst split over several
 // processes spreads within each of them.
 
+/**
+ * KEPT APART: sandboxes that serve as one, the VMs of an app's release (apps/vms.ts keptApart), and are to run on
+ * different hosts, so that a host that dies takes as few of them as can be. `group` names them in this process, and
+ * `hosts` selects the host of each one there is.
+ *
+ * Nothing else would: a new release's image is on the host that built it and on no other, template locality sends
+ * every VM there, and a deploy asks for all of them at the same moment. So such a create takes the pick above, which
+ * then puts the host with the fewest of its group first. Those there are it reads with the ranking; those this process
+ * is placing right now are in its notes, so creates of one moment see each other.
+ *
+ * A REORDER, never a filter: the candidates are the same, and what the pick does not place is placed as any other
+ * create is (reserveSpread). The key is below noGpuRank, as a GPU host stays the last resort, and above the locality
+ * keys, which bring the group together: a host without the image fetches it, so the VM there boots later. Within a pool
+ * tier, as every key. A create that is in no group reads none of this, and its statements stay as they are.
+ */
+export type KeepApart = { group: string; hosts: SQL };
+
 /** One placement made by the burst-spread pick whose host command is not committed yet. */
-export type SpawnNote = { hostId: string; at: number; committedAt: number | null };
+export type SpawnNote = { hostId: string; at: number; committedAt: number | null; group?: string };
 /** One create's placements under the burst-spread pick (ScheduleRequest.burstSpread), settled when it ends. */
-export type BurstSpread = { notes: SpawnNote[] };
-export const newBurstSpread = (): BurstSpread => ({ notes: [] });
+export type BurstSpread = { notes: SpawnNote[]; apart: KeepApart | null };
+export const newBurstSpread = (apart: KeepApart | null = null): BurstSpread => ({ notes: [], apart });
 
 // WHICH CREATES ARE A BURST (flags.sched_burst_spread_adaptive). A create is in a
 // burst when another create of the same org is IN FLIGHT in this process: it
@@ -1924,7 +2305,7 @@ const COMMITTED_NOTE_GRACE_MS = 5_000;
 const spawnNotes = new Set<SpawnNote>();
 
 function noteSpawn(spread: BurstSpread, hostId: string, now = performance.now()): SpawnNote {
-  const n: SpawnNote = { hostId, at: now, committedAt: null };
+  const n: SpawnNote = { hostId, at: now, committedAt: null, group: spread.apart?.group };
   spawnNotes.add(n);
   spread.notes.push(n);
   return n;
@@ -1936,8 +2317,8 @@ function forgetSpawn(spread: BurstSpread, n: SpawnNote): void {
   if (i >= 0) spread.notes.splice(i, 1);
 }
 
-/** Per host, this process's placements that a read sent at `sentAt` cannot see as committed host commands. */
-export function uncommittedSpawns(sentAt: number, now = performance.now()): Map<string, number> {
+/** Per host, this process's placements that a read sent at `sentAt` cannot see as committed host commands. `group`: only those of it. */
+export function uncommittedSpawns(sentAt: number, now = performance.now(), group?: string): Map<string, number> {
   const by = new Map<string, number>();
   for (const n of spawnNotes) {
     if (now - n.at >= SPAWN_NOTE_MAX_MS || (n.committedAt !== null && now - n.committedAt >= COMMITTED_NOTE_GRACE_MS)) {
@@ -1946,6 +2327,7 @@ export function uncommittedSpawns(sentAt: number, now = performance.now()): Map<
     }
     // Committed before the read was sent: the read counts its host command itself.
     if (n.committedAt !== null && n.committedAt <= sentAt) continue;
+    if (group !== undefined && n.group !== group) continue;
     by.set(n.hostId, (by.get(n.hostId) ?? 0) + 1);
   }
   return by;
@@ -1976,31 +2358,36 @@ export const lastSpreadHost = (spread: BurstSpread | null | undefined): string |
 
 /** A candidate of spreadRankStatement: allocationStatement's keys, as numbers. */
 export type SpreadCandidate = {
-  id: string; kNoGpu: number; kSnapshot: number; kTemplate: number; kPrefer: number; kPolling: number; depth: number; score: number;
+  id: string; kNoGpu: number; kApart: number; kSnapshot: number; kTemplate: number; kPrefer: number; kPolling: number; depth: number; score: number;
 };
 const spreadCandidate = (r: any): SpreadCandidate => ({
-  id: String(r.id), kNoGpu: Number(r.k_no_gpu), kSnapshot: Number(r.k_snapshot), kTemplate: Number(r.k_template), kPrefer: Number(r.k_prefer),
+  id: String(r.id), kNoGpu: Number(r.k_no_gpu), kApart: Number(r.k_apart ?? 0), kSnapshot: Number(r.k_snapshot), kTemplate: Number(r.k_template), kPrefer: Number(r.k_prefer),
   kPolling: Number(r.k_polling), depth: Number(r.depth), score: Number(r.score),
 });
 
 /**
  * allocationStatement's ORDER BY, key for key, with each candidate's depth
- * raised by this process's uncommitted placements on it. Synchronous on purpose.
+ * raised by this process's uncommitted placements on it. For a create kept apart
+ * from others (KeepApart) the fewest of them come first: kApart, raised by those
+ * of its group (`uncommittedApart`). Synchronous on purpose.
  */
-export function pickSpread(cands: readonly SpreadCandidate[], uncommitted: ReadonlyMap<string, number>): SpreadCandidate | null {
+export function pickSpread(cands: readonly SpreadCandidate[], uncommitted: ReadonlyMap<string, number>, uncommittedApart?: ReadonlyMap<string, number>): SpreadCandidate | null {
   let best: SpreadCandidate | null = null;
   let bestDepth = 0;
+  let bestApart = 0;
   for (const c of cands) {
     const d = c.depth + (uncommitted.get(c.id) ?? 0);
+    const apart = c.kApart + (uncommittedApart?.get(c.id) ?? 0);
     const above = best === null ? true
       : c.kNoGpu !== best.kNoGpu ? c.kNoGpu > best.kNoGpu
+      : apart !== bestApart ? apart < bestApart
       : c.kSnapshot !== best.kSnapshot ? c.kSnapshot > best.kSnapshot
       : c.kTemplate !== best.kTemplate ? c.kTemplate > best.kTemplate
       : c.kPrefer !== best.kPrefer ? c.kPrefer > best.kPrefer
       : c.kPolling !== best.kPolling ? c.kPolling > best.kPolling
       : d !== bestDepth ? d < bestDepth
       : c.score > best.score;
-    if (above) { best = c; bestDepth = d; }
+    if (above) { best = c; bestDepth = d; bestApart = apart; }
   }
   return best;
 }
@@ -2008,33 +2395,57 @@ export function pickSpread(cands: readonly SpreadCandidate[], uncommitted: Reado
 /**
  * reserveHost's tiers under the burst-spread pick: rank, pick and note, reserve
  * the pick. Outside a transaction a pick that lost its race moves on to the next
- * best candidate. Inside one it moves on to the next pool tier, as
- * allocationStatement's path does: Postgres keeps the row lock of a host whose
- * re-check failed, so walking on would hold two hosts' locks to COMMIT.
+ * best candidate. Inside one it moves on to the next pool tier: Postgres keeps
+ * the row lock of a host whose re-check failed, so walking on would hold two
+ * hosts' locks to COMMIT.
+ *
+ * A create kept apart from others (KeepApart) is refused, and leaves a pool, only
+ * where any other create is: what the pick did not place in a tier,
+ * allocationStatement places there, before the next tier. In a transaction that can
+ * lock a second host. It is what that statement does by itself when it waits for its
+ * first choice and loses it: it locks the next best, and keeps both.
  */
+/** The reservation a batched burst create sends for `hostId` (reserveSpread's, outside a transaction). For tests. */
+export function burstReservationFor(req: ScheduleRequest, hostId: string, pool: string): Reservation {
+  const a = placementArgs(req);
+  return allocationFor(req, cfgBool(K.RESERVE_PICK_ONCE) ? pinnedPickArgs(a) : a, pool, undefined, false, hostId, true);
+}
+
 async function reserveSpread(req: ScheduleRequest, spread: BurstSpread, dbOrTx: DBOrTx, inTx: boolean): Promise<{ id: string; pool: string; facts?: ReservedHostFacts } | undefined> {
   const a = placementArgs(req);
+  // The reservation of the chosen host ranks nothing (pinnedPickArgs): with
+  // placement.reserve_pick_once a batch of that host's reservations picks once.
+  const pinned = cfgBool(K.RESERVE_PICK_ONCE) ? pinnedPickArgs(a) : a;
+  const placed = (r: any, pool: string) => ({ id: r.id, pool, ...(req.returnHostFacts ? { facts: reservedFacts(r) } : {}) });
   for (const pool of poolTiers(req)) {
     const sentAt = performance.now();
-    const left = (await dbOrTx.execute(spreadRankStatement(req, a, pool)) as any[]).map(spreadCandidate);
+    const left = (await dbOrTx.execute(spreadRankStatement(req, a, pool, spread.apart)) as any[]).map(spreadCandidate);
+    // No host of this tier can take it, so the ordinary statement has none to place it on either.
+    if (!left.length) continue;
     while (left.length) {
       // From the pick to its note nothing awaits, so no other pick of this process runs in between.
-      const pick = pickSpread(left, uncommittedSpawns(sentAt))!;
+      const pick = pickSpread(left, uncommittedSpawns(sentAt), spread.apart ? uncommittedSpawns(sentAt, undefined, spread.apart.group) : undefined)!;
       const note = noteSpawn(spread, pick.id);
       let r: any;
       try {
-        const reservation = allocationFor(req, a, pool, undefined, false, pick.id, !inTx);
+        const reservation = allocationFor(req, pinned, pool, undefined, false, pick.id, !inTx);
         r = req.gateBatch && !inTx && dbOrTx === db
           ? await reservationBatcher.submit(pick.id, reservation)
           : await runReservation(reservation, inTx ? dbOrTx : undefined);
       }
       catch (e) { forgetSpawn(spread, note); throw e; }
-      if (r) return { id: r.id, pool, ...(req.returnHostFacts ? { facts: reservedFacts(r) } : {}) };
+      if (r) return placed(r, pool);
       // It filled up, or stopped being a candidate, since the read: nothing was placed there.
       forgetSpawn(spread, note);
       if (inTx) break;
       left.splice(left.indexOf(pick), 1);
     }
+    if (!spread.apart) continue;
+    const r = await runReservation(allocationFor(req, a, pool, undefined, false, null, !inTx), inTx ? dbOrTx : undefined);
+    if (!r) continue;
+    // Noted as a pick is: the next one of this moment is to stay clear of it.
+    noteSpawn(spread, r.id);
+    return placed(r, pool);
   }
   return undefined;
 }
@@ -2395,14 +2806,19 @@ export async function releaseRamAboveLive(hostId: string, ramMb: number): Promis
 }
 
 export async function releaseCapacity(hostId: string, cpu: number, ramMb: number, diskGb: number, gpus = 0, tx?: DBOrTx) {
-  await (tx ?? db).execute(sql`
+  await (tx ?? db).execute(releaseCapacitySql(hostId, cpu, ramMb, diskGb, gpus));
+}
+
+/** releaseCapacity's statement, for a caller that sends it in a batch of its own (api/hosts.ts completeStopInTwoTrips). */
+export function releaseCapacitySql(hostId: string, cpu: number, ramMb: number, diskGb: number, gpus = 0) {
+  return sql`
     UPDATE ${hosts}
        SET cpu_allocated = GREATEST(cpu_allocated - ${cpu}, 0),
            ram_allocated_mb = GREATEST(ram_allocated_mb - ${ramMb}, 0),
            disk_allocated_gb = GREATEST(disk_allocated_gb - ${diskGb}, 0),
            gpu_allocated = GREATEST(gpu_allocated - ${gpus}, 0)
      WHERE id = ${hostId}
-  `);
+  `;
 }
 
 // True when `e` is a unique-violation on the per-host vsock-cid index

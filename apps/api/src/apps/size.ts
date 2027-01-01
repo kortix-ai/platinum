@@ -1,7 +1,7 @@
 // How big an app's VM is, and how small it may be.
 import { sandboxSpecMin } from '../config';
 
-type Size = { cpu: number; ram_mb: number; disk_gb: number };
+export type Size = { cpu: number; ram_mb: number; disk_gb: number };
 type Field = keyof Size;
 const FIELDS: Record<Field, { name: string; unit: string; of?: string }> = {
   cpu: { name: 'CPU', unit: 'vCPU' }, ram_mb: { name: 'memory', unit: 'MB', of: ' of memory' }, disk_gb: { name: 'disk', unit: 'GB', of: ' of disk' },

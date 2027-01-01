@@ -2,10 +2,28 @@
 icon: Laptop
 title: agent-browser
 sidebarTitle: agent-browser
-description: Drive a Platinum browser with the agent-browser CLI, and pick full or restricted CDP for an AI agent.
+description: Drive a Platinum browser with the agent-browser CLI, as a provider plugin or over CDP, and pick full or restricted CDP for an AI agent.
 ---
 
 [agent-browser](https://www.npmjs.com/package/agent-browser) is a command-line browser for AI agents. Give it a browser's CDP URL and every command runs in the Platinum browser: navigation, snapshots with element refs, clicks and typing, screenshots, PDFs, tabs, frames, network routes, cookies, storage and dialogs. This page was checked with agent-browser 0.45.0.
+
+## Use the provider plugin
+
+The open-source [agent-browser-plugin-platinum](https://github.com/kortix-ai/agent-browser-plugin-platinum) makes Platinum an agent-browser provider. Each session gets its own Platinum browser, and `close` deletes it.
+
+```bash
+npm install -g agent-browser
+agent-browser plugin add kortix-ai/agent-browser-plugin-platinum
+
+export PLATINUM_API_KEY=pt_live_...
+agent-browser --provider platinum open https://example.com
+agent-browser snapshot -i
+agent-browser close        # deletes the Platinum browser
+```
+
+A key with the `browsers:write` scope covers every call the plugin makes. A browser whose agent-browser process died is deleted at its maximum duration, 60 minutes by default. `agent-browser plugin run platinum platinum.check` checks the key and options without creating a browser. Options such as the region, a managed proxy and captcha solving are in the plugin's README; captcha solving and paid proxies are off unless you set them.
+
+To attach agent-browser to a browser you created yourself, connect to its CDP URL instead.
 
 ## Connect
 

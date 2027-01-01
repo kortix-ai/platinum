@@ -21,6 +21,7 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -49,6 +50,24 @@ func TestMain(m *testing.M) {
 	// prune), never real host dirs made or deleted.
 	rootfulBuildCacheBase = func() string { return "/proc/self/build-cache-must-be-redirected-in-tests" }
 	rootlessHome = "/proc/self/pt-builder-home-must-be-redirected-in-tests"
+	buildStoreMounts = "/proc/self/build-stores-must-be-redirected-in-tests"
+	ownStoreConf = os.DevNull // there, as on a host that is set up
 	legacyRootfulBuildCaches = func() []string { return []string{"/proc/self/legacy-build-cache-must-be-redirected-in-tests"} }
-	os.Exit(m.Run())
+	// The process list, with the hypervisors of the machine in it (fake_ch_test.go).
+	procs, err := os.MkdirTemp("", "own-procs-")
+	if err != nil {
+		panic(err)
+	}
+	ownProcs, chProcRoot = procs, procs
+	// No podman to ask about a base image (build_step_scope.go).
+	inspectBase = func([]string, string) bool { return true }
+	key, err := os.MkdirTemp("", "build-step-key-")
+	if err != nil {
+		panic(err)
+	}
+	stepScopeKeyFile = func() string { return filepath.Join(key, "host/key") }
+	code := m.Run()
+	_ = os.RemoveAll(key)
+	_ = os.RemoveAll(procs)
+	os.Exit(code)
 }

@@ -52,8 +52,8 @@ const connection = async (pat: string) => {
   const { encryptJson } = await import('../secrets');
   const id = `gc_${rig.org}`, token = pg.json(encryptJson({ pat }) as any);
   await pg`INSERT INTO git_connections (id, org_id, provider, kind, token_enc) VALUES (${id}, ${rig.org}, 'github', 'pat', ${token}) ON CONFLICT (id) DO UPDATE SET token_enc = excluded.token_enc`;
-  // A commit named as the ref needs no answer from the git server.
-  return { kind: 'git', repo: 'http://127.0.0.1:9/repo', ref: 'a'.repeat(40), connection_id: id };
+  // A commit named as the ref needs no answer from the git server, and an address that names no repository none from GitHub's API.
+  return { kind: 'git', repo: 'https://github.com/acme', ref: 'a'.repeat(40), connection_id: id };
 };
 const command = async (templateId: string) => (await pg`SELECT payload, finished_at FROM host_commands WHERE op LIKE 'template.build_from%' AND payload->>'templateId' = ${templateId}`)[0]!;
 const kept = async (id: string) => (await pg`SELECT build_log FROM app_deployment_logs WHERE deployment_id = ${id}`)[0]?.build_log as string | undefined;
@@ -126,6 +126,25 @@ describe('secrets in what a release printed', () => {
     const live = await rig.call('GET', `/${a.id}/logs`);
     expect([live.status, live.body.logs]).toEqual([200, 'listening; API_KEY=[REDACTED] via https://[REDACTED]@x.test/ (abc)\n']);
     await done(a.id);
+  });
+
+  dbTest('what Postgres refuses, in an app\'s last words: its release still ends, and the health of its VM is still written down', async () => {
+    const { __setMonitorPlatformForTests, monitorPass } = await import('./monitor');
+    const env = { K: { value: 'rt-s3cret-42', secret: true } };
+    rig.answers.set('mute', { down: true });
+    // A NUL, one inside a secret, and an emoji that the cut at 500 characters halves: the hint is jsonb, which takes neither.
+    guestLog = `[platinum] The program quit:\0 rt-s3\0cret-42 ${'x'.repeat(500 - 'The program quit:\0 rt-s3\0cret-42 '.length - 1)}😀 and more\n`;
+    const a = await rig.create('web:7', 'mute', { runtime_env: { RELEASE: { value: 'mute' }, ...env } }), d = await rig.ended(a.d);
+    expect(d).toMatchObject({ status: 'failed', error: { code: 'health_failed' } });
+    expect(d.error.hint).toMatch(/^The program quit: \[REDACTED\] x+\uFFFD Nothing answered/);
+    await done(a.id);
+
+    const b = await rig.create('web:8', 'one', { runtime_env: { RELEASE: { value: 'one' }, ...env } });
+    expect((await rig.ended(b.d)).status).toBe('live');
+    __setMonitorPlatformForTests({ probe: async () => ({ kind: 'no_answer', detail: 'hung\0 on rt-s3\0cret-42' }) as any, vmAnswers: async () => true });
+    try { await monitorPass(); } finally { __setMonitorPlatformForTests(null); }
+    expect((await pg`SELECT detail FROM app_runtime WHERE app_id = ${b.id}`)[0]!.detail).toBe('hung on [REDACTED]');
+    await done(b.id);
   });
 
   dbTest('a health path that carries one, in the message and in the hint', async () => {

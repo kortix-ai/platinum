@@ -106,7 +106,7 @@ Other loops: warm-pool maintenance 2 s, billing sampler 60 s, webhook retry 30 s
 - **Host events**: structured timeline (`failed_start`, `ch_died`, `phantom_reap`, `disk_pressure_archive`, `warm_pool_fail`, `host_lost/recovered`), 7-day retention.
 - **Snapshot-compatibility family**: `<vendor>-<microarch>-<region>` (family.go) — `/restore` requires a CPUID subset; CP refuses cross-family migration up front (migration.ts:42).
 - **Providers**: `cloud_providers` holds AES-256-GCM-encrypted creds; `provision-host` decrypts in-process, mints a bootstrap token, forks `infra/scripts/providers/{aws,scaleway,hetzner}.sh`. **No terminate API** (delete the cloud instance manually; host falls off as `lost`).
-- **GPU**: whole-device VFIO passthrough (host-agent `gpu.go`; DEPLOY.md, GPU support). A released device is reset, with the result checked, before anyone else can claim it; one that cannot be reset is quarantined and leaves the capacity. CP gates `gpus>0` on org `gpuEnabled` + `gpu_total - gpu_allocated`; what needs a memory image answers `409 gpu_unsupported`.
+- **GPU (EXPERIMENTAL)**: off by default via the admin-managed org `gpuEnabled` grant (no global GPU switch or hosted offering). Whole-device VFIO passthrough (host-agent `gpu.go`; DEPLOY.md, GPU support). A released device is reset, with the result checked, before anyone else can claim it; one that cannot be reset is quarantined and leaves the capacity. CP gates `gpus>0` on org `gpuEnabled` + `gpu_total - gpu_allocated`; what needs a memory image answers `409 gpu_unsupported`.
 
 ---
 
@@ -210,7 +210,7 @@ State: `running → migrating → starting → running` (migration.ts).
 | `PT_CAS_COMPRESS` / `PT_CAS_PARALLELISM` | off / 64 | CAS |
 | `PT_STOP_SNAP_S3` | on (if S3) | cross-host resume |
 | `PT_WARMER_CPU_LIMIT_PCT` / `PT_TEMPLATE_EVICT_AFTER_HOURS` | 70 / 72 | host-agent |
-| `PT_VM_NET_MBPS` / `PT_VM_DISK_MBPS` / `PT_VM_DISK_IOPS` / `PT_VM_DISK_BURST_S` | off / off / off / 1 | host-agent: per-sandbox Cloud Hypervisor token buckets (fleet profile 500 / 200 / 10000). NIC Mb/s each way; each guest disk MB/s and IOPS. `PT_VM_DISK_BURST_S=N` makes each disk bucket N seconds deep and refill over N seconds: the sustained rate is unchanged, a quiet disk can spend N seconds of it at device speed; see `vm_ratelimit.go` |
+| `PT_VM_NET_MBPS` / `PT_VM_DISK_MBPS` / `PT_VM_DISK_IOPS` / `PT_VM_DISK_BURST_S` | off / off / off / 1 | host-agent: per-sandbox Cloud Hypervisor token buckets (fleet profile 500 / 200 / 10000). NIC Mb/s each way; each guest disk MB/s and IOPS. `PT_VM_DISK_BURST_S=N` makes each disk bucket N seconds deep and refill over N seconds: the sustained rate is unchanged, a quiet disk can spend N seconds of it at device speed; see `vm_ratelimit.go`. An org's own `vmDiskMBps` / `vmDiskIOPS` / `vmNetMbps` (limits.org_overrides) replace them for its sandboxes; see `vm_disklimits.go` |
 | `PT_CH_PRIVDROP` | off | host-agent: `1` execs every cloud-hypervisor through `setpriv --no-new-privs` with no capabilities; see `ch_privdrop.go` |
 | `PT_CH_UID` | off | host-agent: a user name (installers create `platinum-vmm`) every cloud-hypervisor runs as instead of uid 0; see `ch_uid.go` |
 | `PT_CH_UID_PER_VM` | off | host-agent: `1` runs every cloud-hypervisor as its own uid from `1610612736:65536` (gid = uid), its jail `0700` and owned by it, restore sources read through per-uid ACL entries; layered on the two above, unset falls back to them for the next launch; needs `infra/scripts/ensure-ch-uid-range.sh`; a host offers GPUs only with it; see `ch_pervm_uid.go` |

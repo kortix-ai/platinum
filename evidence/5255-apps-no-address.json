@@ -1,0 +1,64 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-no-address",
+  "pr": 5255,
+  "commit": "197404f7937a48ae00670aff5f710718b89cbf65",
+  "claim": "An app can be set to have no address: 20 of 20 visits reached it before that edit and 0 of 20 after, on the same VM and with nothing deployed.",
+  "metrics": [
+    {
+      "name": "visits that reach an app, before and after its owner takes its address away",
+      "unit": "visits",
+      "before": 20,
+      "after": 0,
+      "n": 20,
+      "where": "local",
+      "source": "apps_address_answered_before and apps_address_answered_after of the live check apps.no_address on this commit; its pass needs exactly 20 and 0"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_no_address.py::apps.no_address",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.no_address",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with a control plane of main 9b7b341c0: POST /v1/apps got HTTP 400, access_mode is one of public, password, token"
+    },
+    {
+      "id": "apps/api/src/apps/noAddress.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/apps/noAddress.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's code: 0 pass, 5 fail. The access mode is refused with a 400"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "197404f7937a48ae00670aff5f710718b89cbf65",
+      "result": "pass",
+      "detail": "apps.no_address passed in 49.4 s, of which most is switching Apps on and off: an app made without an address went live and its name is a 404, a domain for it is refused, and one that was up lost its address and got the same one back.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.no_address, on a control plane of this commit on a build machine, with Postgres and a stand-in for the VM host"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "an app without an address on a real VM",
+      "why": "the build machine has no VM host. Nothing in the VM differs: the access rule is read by the proxy and the control plane only"
+    },
+    {
+      "what": "this control plane beside one of main on one database",
+      "why": "read from the code: one from before this answers a value it does not know with a 401"
+    },
+    {
+      "what": "numbers from production",
+      "why": "no app there can have this access yet"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. An app with access none then answers 401 to everyone until its owner picks another access."
+}

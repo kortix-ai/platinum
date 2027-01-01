@@ -53,12 +53,12 @@ const events = (commandId: string) => rig.until('its event', async () => {
 });
 const done = async (id: string) => { await rig.call('DELETE', `/${id}`); await rig.settled(id, 30_000); };
 
-/** A repository deployed with the org's token. A commit named as the ref needs no answer from the git server. */
+/** A repository deployed with the org's token. A commit named as the ref needs no answer from the git server, and an address that names no repository none from GitHub's API. */
 const repository = async (pat: string) => {
   const { encryptJson } = await import('../secrets');
   const id = `gc_${rig.org}`, token = pg.json(encryptJson({ pat }) as any);
   await pg`INSERT INTO git_connections (id, org_id, provider, kind, token_enc) VALUES (${id}, ${rig.org}, 'github', 'pat', ${token}) ON CONFLICT (id) DO UPDATE SET token_enc = excluded.token_enc`;
-  return { kind: 'git', repo: 'http://127.0.0.1:9/repo', ref: 'a'.repeat(40), connection_id: id };
+  return { kind: 'git', repo: 'https://github.com/acme', ref: 'a'.repeat(40), connection_id: id };
 };
 
 const LOGS = `STEP 1\nusing ${SECRET} in plain-visible-1\nE: no package ${SECRET}\nwhile running runtime: exit status 100\n`;
@@ -261,7 +261,7 @@ dbTest('only a template of the app is taken for a release\'s build', async () =>
   await pg`DELETE FROM templates WHERE id = ${t}`;
 });
 
-dbTest('a template that is no app\'s keeps every byte', async () => {
+dbTest('a template that is no app\'s keeps every byte that was said, and only drops its token', async () => {
   const t = await makeTemplate(pg as any, { state: 'building' });
   await pg`UPDATE templates SET org_id = ${rig.org} WHERE id = ${t}`;
   const id = await makeHostCommand(pg as any, { hostId: rig.host, templateId: t }, { op: 'template.build_from_context', status: 'done' });
@@ -269,7 +269,9 @@ dbTest('a template that is no app\'s keeps every byte', async () => {
   const result = { templateId: t, buildLogs: LOGS };
   await complete(id, { status: 'failed', errorMessage: WHY, result });
   expect((await template(t)).build_logs).toBe(`${LOGS.trimEnd()}\n\n[build failed] ${WHY}`);
-  expect((await commands(t))[0]).toMatchObject({ error_message: WHY, result, payload: { token: SECRET } });
+  const [ended] = await commands(t);
+  expect(ended).toMatchObject({ error_message: WHY, result });
+  expect(ended.payload).toEqual({ templateId: t });
   const failed = (await events(id)).find((e) => e.kind.startsWith('cmd_failed'))!;
   expect(failed.message).toBe(`template.build_from_context: ${WHY}`);
   expect(failed.context.errorMessage).toBe(WHY);

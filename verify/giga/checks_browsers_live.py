@@ -8,8 +8,9 @@ and, until it ends, refuses connections made with the browser's CDP URL (the age
 The heavy check makes one browser and drives all of it over the public URLs: a view link gets
 screencast frames and has input and script refused; a control link clicks and still cannot read
 the cookie jar; a handoff refuses the agent's input until it is completed, shows on GET, and its
-link stops opening; a revoked link and a rotate cut links off. The light check asserts the
-request contract without making a browser.
+link stops opening; a revoked link and a rotate cut links off. A handoff started with mode "drive"
+lets its person go to an address and open, switch and close tabs while the agent is held. The light
+check asserts the request contract without making a browser.
 """
 import os
 import time
@@ -31,6 +32,7 @@ def browsers_live_links_contract(ctx):
             "live-url mode": ("POST", f"/v1/browsers/{nobody}/live-url", {"mode": "admin"}, 400),
             "live-url ttl": ("POST", f"/v1/browsers/{nobody}/live-url", {"ttl_seconds": 59}, 400),
             "handoff block": ("POST", f"/v1/browsers/{nobody}/handoff", {"block": "some"}, 400),
+            "handoff mode": ("POST", f"/v1/browsers/{nobody}/handoff", {"mode": "view"}, 400),
             "handoff timeout": ("POST", f"/v1/browsers/{nobody}/handoff", {"timeout_seconds": 3601}, 400),
             "live-url unknown browser": ("POST", f"/v1/browsers/{nobody}/live-url", {"mode": "view"}, 404),
             "complete unknown browser": ("POST", f"/v1/browsers/{nobody}/handoff/complete", {}, 404),
@@ -271,3 +273,80 @@ def browsers_live_links(ctx):
             code, b, _ = ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
         if code != 200:
             raise Fail(f"delete -> {code}: {str(b)[:160]}")
+
+
+@check("browsers.handoff_drive", "browsers", kind="correctness", cost="heavy", serial=True)
+def browsers_handoff_drive(ctx):
+    """A handoff with mode "drive": over its own link the person opens a tab, goes to an address, switches back and
+    closes a tab, and still holds the handoff; the agent opens none meanwhile; the link ends with the handoff."""
+    with browsers_on(ctx), failure_metric(ctx):
+        made = _create(ctx, prefix="pdev-handoff-drive-giga" if ctx.t.name == "dev" else "giga-handoff-drive")
+        bid = made["id"]
+        try:
+            with ExitStack() as stack:
+                def connect(url):
+                    c = _Cdp(url)
+                    stack.callback(c.sock.close)
+                    return c
+
+                agent = connect(made["cdp_url"])
+                first = (agent.call("Target.createTarget", {"url": "data:text/html,<title>first</title>"}) or {}).get("targetId")
+                code, h, _ = ctx.req("POST", f"/v1/browsers/{bid}/handoff", {"mode": "drive", "timeout_seconds": 300})
+                if code != 200 or not isinstance(h, dict) or h.get("mode") != "drive":
+                    raise Fail(f"handoff mode drive -> {code}: mode {h.get('mode') if isinstance(h, dict) else None!r}")
+                person = connect(h["cdp_url"])
+                person.call("Target.setDiscoverTargets", {"discover": True})
+
+                def holds():
+                    info = person.call("Platinum.getLiveInfo") or {}
+                    return info.get("mode") == "drive" and info.get("own_handoff") is True and bool(info.get("handoff"))
+
+                def pages():
+                    infos = (person.call("Target.getTargets") or {}).get("targetInfos") or []
+                    return {t["targetId"]: t["url"] for t in infos if t.get("type") == "page"}
+
+                def shown(session):
+                    r = agent.call("Runtime.evaluate", {"expression": "document.visibilityState", "returnByValue": True}, session=session) or {}
+                    return (r.get("result") or {}).get("value")
+
+                def attach(c, target):
+                    return (c.call("Target.attachToTarget", {"targetId": target, "flatten": True}) or {}).get("sessionId")
+
+                if not first or not holds():
+                    raise Fail("the drive link is not its handoff's own")
+                # Open a tab and go to an address in it.
+                tab = (person.call("Target.createTarget", {"url": "about:blank"}) or {}).get("targetId")
+                sid = attach(person, tab) if tab else None
+                went = person.call("Page.navigate", {"url": "data:text/html,<title>second</title>"}, session=sid, error=True) if sid else None
+                end = time.monotonic() + 15
+                while "second" not in pages().get(tab, "") and time.monotonic() < end:
+                    time.sleep(0.2)
+                if "second" not in pages().get(tab, ""):
+                    raise Fail(f"open a tab and go to an address: tab {bool(tab)}, navigate -> {str(went)[:160]}")
+                # Switch back: the first tab is drawn again (it was behind the new one).
+                back, watch = attach(person, first), attach(agent, first)
+                person.call("Page.bringToFront", session=back)
+                end = time.monotonic() + 15
+                while shown(watch) != "visible" and time.monotonic() < end:
+                    time.sleep(0.2)
+                if shown(watch) != "visible":
+                    raise Fail("the switched-to tab is not the front tab")
+                # The agent is held meanwhile; still no script for the person.
+                held = agent.call("Target.createTarget", {"url": "about:blank"}, error=True)
+                script = person.call("Runtime.evaluate", {"expression": "document.cookie"}, session=back, error=True)
+                if "a person has control" not in _msg(held) or "is refused" not in _msg(script):
+                    raise Fail(f"agent's new tab -> {_msg(held)[:120]!r}; person's script -> {_msg(script)[:120]!r}")
+                closed = person.call("Target.closeTarget", {"targetId": tab}, error=True)
+                end = time.monotonic() + 15
+                while tab in pages() and time.monotonic() < end:
+                    time.sleep(0.2)
+                if tab in pages() or first not in pages() or not holds():
+                    raise Fail(f"close a tab -> {str(closed)[:160]}; still in control: {holds()}")
+                code, _, _ = ctx.req("POST", f"/v1/browsers/{bid}/handoff/complete", {"result": "done"})
+                if code != 200 or _opens(h["cdp_url"]):
+                    raise Fail(f"complete -> {code}; the handoff's drive link still opens: {_opens(h['cdp_url'])}")
+                ctx.metric("handoff_drive_actions", 4)
+        finally:
+            code, _, _ = ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
+            if code != 200:
+                raise Fail(f"delete -> {code}")

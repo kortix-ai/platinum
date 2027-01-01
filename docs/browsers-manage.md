@@ -415,6 +415,8 @@ curl -X POST "$PT_API_URL/v1/browsers/$BROWSER_ID/handoff" \
 
 The answer is a `control` live link plus `handoff`. The page shows the instructions with a **Done** and a **Can't do it** button. A browser has one active handoff at a time.
 
+A `control` link cannot go to an address or open a tab. To let the person use the browser like their own, start the handoff with `mode: "drive"` (`mode="drive"` in Python, `--mode drive` in the CLI). The link is then a [`drive` link](#share-a-live-view): the page has an address bar, a new tab button and a close button on each tab. A `drive` link does not show a tab on a private address, so keep `control` for an app on localhost or an intranet.
+
 While the handoff is active, connections made with the browser's CDP URL (the agent's) are held back:
 
 - `block: "input"`, the default, refuses input, navigation, and opening, closing or switching tabs. Other commands pass, script included, so script can still change the page.

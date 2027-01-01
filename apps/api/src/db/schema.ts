@@ -457,6 +457,9 @@ export const hosts = pgTable('hosts', {
   lastHeartbeat: timestamp('last_heartbeat', { withTimezone: true }).notNull(),
   agentVersion: text('agent_version'),
   metadata: jsonb('metadata').$type<{ dataRoot?: string; gpuTotal?: number; agentInstanceId?: string; agentInstanceRegisteredAt?: string }>().default({}),
+  // The heartbeat's templatePresence, out of metadata (hostTemplatePresence.ts,
+  // flags.host_template_presence_column). NULL until a beat writes it with the flag on.
+  templatePresence: jsonb('template_presence'),
   gpuTotal: integer('gpu_total').notNull().default(0),
   gpuAllocated: integer('gpu_allocated').notNull().default(0),
   // Provider provenance — populated by host-agent at /register time from its
@@ -717,8 +720,29 @@ export const hostRecentReservations = pgTable('host_recent_reservations', {
   diskGb: integer('disk_gb').notNull(),
   gpus: integer('gpus').notNull().default(0),
   at: timestamp('at', { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+  // A hot pause's capacity hold (hotPause.ts): the stopped box whose paused VM it
+  // keeps booked, so the end of that pause takes the hold away. NULL for every
+  // placement's reservation.
+  sandboxId: text('sandbox_id'),
 }, (t) => ({
   hostAtIdx: index('host_recent_reservations_host_at_idx').on(t.hostId, t.at),
+}));
+
+// A host's room given back by a delete's report and not yet folded into its counters (hosts.capacity_giveback_setwise,
+// scheduler.ts foldCapacityGivebacks): written in the report's own transaction instead of an UPDATE of the host's row
+// (one row lock per host, every report of a burst in line for it), and folded into the row's *_allocated counters per
+// host in one statement, or by the capacity recomputes, which take the rows they read in the same statement. One row per
+// command: a report sent twice gives back once. No foreign key: a reference to hosts would take a lock on the host row.
+export const hostCapacityGivebacks = pgTable('host_capacity_givebacks', {
+  commandId: text('command_id').primaryKey(),
+  hostId: text('host_id').notNull(),
+  cpu: integer('cpu').notNull(),
+  ramMb: integer('ram_mb').notNull(),
+  diskGb: integer('disk_gb').notNull(),
+  gpus: integer('gpus').notNull().default(0),
+  at: timestamp('at', { withTimezone: true }).notNull().default(sql`clock_timestamp()`),
+}, (t) => ({
+  hostIdx: index('host_capacity_givebacks_host_idx').on(t.hostId),
 }));
 
 export const cloudProviders = pgTable('cloud_providers', {
@@ -899,6 +923,40 @@ export const webhooks = pgTable('webhooks', {
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 });
 
+// Global object-create receipts reuse the original webhook namespace and TTL.
+// webhookId is the legacy column name: for operation=secret it names org_secrets.
+// response stores only the original public projection, never credential values.
+// Enable secret writers only after all serving control planes understand operation.
+export const webhookCreateReceipts = pgTable('webhook_create_receipts', {
+  orgId: text('org_id').notNull().references(() => bauthOrganization.id),
+  key: text('key').notNull(),
+  operation: text('operation').$type<'webhook' | 'secret' | 'sandbox' | 'daytona' | 'e2b'>().notNull().default('webhook'),
+  requestHash: text('request_hash').notNull(),
+  webhookId: text('webhook_id').notNull(),
+  response: jsonb('response').$type<Record<string, unknown>>().notNull(),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  // Unused regional coordinator foundation. Retain its identity after response
+  // expiry until an acknowledged regional closure, never a time-based takeover.
+  operationId: text('operation_id'),
+  generation: bigint('generation', { mode: 'bigint' }),
+  ownerRegion: text('owner_region'),
+  phase: text('phase').$type<'active' | 'complete' | 'closing' | 'closed'>(),
+  responseStatus: integer('response_status'),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.orgId, t.key] }),
+  expiry: index('webhook_create_receipts_created_idx').on(t.createdAt),
+  coordinatorCk: check('webhook_create_receipts_coordinator_ck', sql`(
+    ${t.operationId} IS NULL AND ${t.generation} IS NULL AND ${t.ownerRegion} IS NULL AND ${t.phase} IS NULL AND ${t.responseStatus} IS NULL
+  ) OR (
+    ${t.operationId} IS NOT NULL AND ${t.operationId} <> '' AND ${t.generation} IS NOT NULL AND ${t.generation} > 0
+    AND ${t.operation} IN ('sandbox', 'daytona', 'e2b')
+    AND ${t.ownerRegion} IS NOT NULL AND ${t.ownerRegion} <> '' AND ${t.phase} IS NOT NULL
+    AND ${t.phase} IN ('active', 'complete', 'closing', 'closed')
+    AND (${t.responseStatus} IS NULL OR ${t.responseStatus} BETWEEN 200 AND 599)
+    AND (${t.phase} <> 'complete' OR (${t.responseStatus} IS NOT NULL AND ${t.webhookId} <> ''))
+  )`),
+}));
+
 // One row per delivery attempt cycle. The emitter writes a 'pending' row
 // up front, posts to the URL, then updates with success/failed. A background
 // loop picks failed-but-eligible rows (attempt < max, next_retry_at <= now)
@@ -1025,6 +1083,10 @@ export const sandboxes = pgTable('sandboxes', {
   gpus: integer('gpus').notNull().default(0),
   // The create's gpu_type (gpuModels.ts), kept so every later start and re-placement gets the same model; NULL = any.
   gpuType: text('gpu_type'),
+  // The model it last started on, for the GPU price (gpuPricing.ts): the PCI id its host reports, stamped by the
+  // trg_sandbox_gpu_model trigger at every start (migration 0286). NULL = no GPU, not started since that migration,
+  // or a host whose GPUs are not all one model: the default price.
+  gpuModel: text('gpu_model'),
   // Burst RAM (limits.org_overrides[org].sandboxBurstRamMb, config.ts sandboxBurstRamMbFor): the MiB of RAM the
   // guest was created with above ram_mb, NULL for every other sandbox. ram_mb stays what the create asked for and
   // is what billing reads; the host it runs on and the org's pool count GREATEST(ram_mb, burst_ram_mb) (scheduler.ts GUEST_RAM_SQL,
@@ -1132,6 +1194,12 @@ export const sandboxes = pgTable('sandboxes', {
   // reported none): placement then reads the stop host's current report.
   stopCpuFeatures: jsonb('stop_cpu_features').$type<Record<string, number>>(),
   stopKernelRelease: text('stop_kernel_release'),
+  // A HOT PAUSE (hotPause.ts): the stopped box's VM is still paused in place on
+  // its host until about this time, holding that host's capacity, and a
+  // resume before then runs it again without a restore. Written only by the
+  // host's completion of the pause; cleared when the host reports the pause
+  // ended (its stop ran) or the box runs again. Null for every other box.
+  hotPausedUntil: timestamp('hot_paused_until', { withTimezone: true }),
   // Cross-host fast-resume — S3 refs for this sandbox's pause-time state.
   // Set by the source host-agent's async upload after pauseAndSave. When
   // present, the migration path enqueues sandbox.fetch_snap on the target
@@ -1333,6 +1401,21 @@ export const sandboxProcessIdempotencyKeys = pgTable('sandbox_process_idempotenc
   createdAtIdx:    index('sbx_proc_idem_created_at_idx').on(t.createdAt),
 }));
 
+// Internal regional fencing foundation; no public create writer uses it yet.
+// A closed generation is permanent. No FK/TTL/cascade: deleting an object or
+// erasing an org must not let a paused old initializer reopen its generation.
+// Only opaque operation/resource identities are retained; never request bodies.
+export const regionalCreateGenerations = pgTable('regional_create_generations', {
+  orgId: text('org_id').notNull(),
+  operationId: text('operation_id').notNull(),
+  generation: bigint('generation', { mode: 'bigint' }).notNull(),
+  closedAt: timestamp('closed_at', { withTimezone: true }),
+  resourceId: text('resource_id'),
+}, (t) => ({
+  pk: primaryKey({ columns: [t.orgId, t.operationId, t.generation] }),
+  generationCk: check('regional_create_generations_positive_ck', sql`${t.generation} > 0`),
+}));
+
 // In-flight admissions for POST /v1/sandboxes when the create skips the
 // per-org spawn lock (limits.spawn_skip_lock_unlimited_orgs). One row per
 // create that the in-flight cap admitted and whose sandbox row is not
@@ -1402,6 +1485,8 @@ export const adminUsageHourly = pgTable('admin_usage_hourly', {
   micros:    doublePrecision('micros').notNull(),
   /** Σ quantity × unit_price_micros, undivided (request revenue reads it). */
   qtyPrice:  doublePrecision('qty_price').notNull(),
+  /** Σ gpu_secs, priced or not (usageSource.ts). NULL: built before the column (0291), so not known. */
+  gpuSeconds: doublePrecision('gpu_seconds'),
 }, (t) => ({
   pk: primaryKey({ columns: [t.bucket, t.orgId, t.eventType, t.sizeClass] }),
 }));
@@ -2157,6 +2242,9 @@ export const volumePendingCommits = pgTable('volume_pending_commits', {
   nodes: text('nodes').array(),
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
   lostAt: timestamp('lost_at', { withTimezone: true }),
+  // What the commit's uploaded bytes count for these blocks, whole, while the writer may still replace it with what
+  // they really stored (vol/fastack.ts settledSql). Null: the whole count stays.
+  provisionalBytes: bigint('provisional_bytes', { mode: 'number' }),
 }, (t) => ({
   pk: primaryKey({ columns: [t.commitId, t.hostId] }),
   volumeIdx: index('volume_pending_commits_volume_idx').on(t.volumeId).where(sql`${t.lostAt} is null`),
@@ -2911,8 +2999,8 @@ export const billingEvents = pgTable('billing_events', {
   quantity: bigint('quantity', { mode: 'number' }).notNull(),
   unitPriceMicros: bigint('unit_price_micros', { mode: 'number' }).notNull(),
   ts: timestamp('ts', { withTimezone: true }).notNull(),
-  // On a GPU sandbox's cpu row: the GPU-seconds of the same interval. Recorded, not priced
-  // (billingMeter.ts meterGpuSecs). Null everywhere else.
+  // The GPU-seconds of a GPU sandbox's interval: on its cpu row while they have no price, else on
+  // their own gpu row (billingMeter.ts meterGpu). Null everywhere else.
   gpuSecs: bigint('gpu_secs', { mode: 'number' }),
 }, (t) => ({
   orgTsIdx: index('bill_org_ts_idx').on(t.orgId, t.ts),
@@ -4803,8 +4891,11 @@ export const billingUsageSegments = pgTable('billing_usage_segments', {
   // instead of assumed.
   billedSecs:     bigint('billed_secs', { mode: 'number' }).notNull().default(0),
   // The sandbox's GPUs (0 on a storage segment). billed_secs * gpus are its
-  // GPU-seconds: recorded, not priced (billingMeter.ts meterGpuSecs).
+  // GPU-seconds (billingMeter.ts meterGpu).
   gpus:           integer('gpus').notNull().default(0),
+  // Their model, and the price of one of them for an hour, frozen as the prices above are. NULL price = not priced.
+  gpuModel:       text('gpu_model'),
+  gpuPriceMicros: bigint('gpu_price_micros', { mode: 'number' }),
 
   // The watermark value after the last settlement folded into this row, and how
   // many settlements that was.
@@ -5363,7 +5454,7 @@ export const leaderLease = pgTable('leader_lease', {
 // EXPERIMENTAL on-demand app deployment (flag flags.apps_enabled). Self-
 // contained module — re-exported here so drizzle-kit + migrate.ts see the
 // tables. Delete this line + the apps/ dir + the 00NN_apps migration to remove.
-export { apps, appDeployments, appDeploymentLogs, appRuntime, appCustomDomains, appSites, appSiteFiles } from '../apps/schema';
+export { apps, appDeployments, appDeploymentLogs, appRuntime, appVms, appCustomDomains, appSites, appSiteFiles, appAlertEvents, appAlertState, appPullRequests, appProjects, appLogTargets, appLogTargetState } from '../apps/schema';
 export { agents, agentVersions, agentSessions, agentSessionEvents, agentSessionBlobs } from '../agents/schema';
 
 // Org secrets (design v2). Same self-contained shape as apps/schema.ts above.
@@ -5458,6 +5549,7 @@ export const sandboxDeletions = pgTable('sandbox_deletions', {
   query:          text('query'),
   recordedAt:     timestamp('recorded_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
+  recordedIdx: index('sbx_del_recorded_idx').on(t.recordedAt.desc(), t.id.desc()),
   sandboxIdx: index('sbx_del_sandbox_idx').on(t.sandboxId),
   txidIdx:    index('sbx_del_txid_idx').on(t.txid, t.statementStart),
 }));

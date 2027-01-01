@@ -13,7 +13,7 @@ never publish — this README included). Sidebar order lives in `meta.json`.
 - **Inside a sandbox** — [exec](exec.md) · [processes](processes.md) · [filesystem](filesystem.md) · [terminal](terminal.md)
 - **Templates & volumes** — [templates](templates.md) · [volumes](volumes.md)
 - **SDKs & tools** — [sdk/typescript](sdk/typescript.md) · [sdk/python](sdk/python.md) · [cli](cli.md) · [agents](agents.md)
-- **Agent frameworks** — [frameworks/adk](frameworks/adk.md) · [frameworks/deepagents](frameworks/deepagents.md) · [frameworks/mastra](frameworks/mastra.md) · [frameworks/openai-agents](frameworks/openai-agents.md) · [frameworks/pydantic-ai](frameworks/pydantic-ai.md)
+- **Agent frameworks** — [frameworks/adk](frameworks/adk.md) · [frameworks/deepagents](frameworks/deepagents.md) · [frameworks/inspect-ai](frameworks/inspect-ai.md) · [frameworks/mastra](frameworks/mastra.md) · [frameworks/openai-agents](frameworks/openai-agents.md) · [frameworks/pydantic-ai](frameworks/pydantic-ai.md) · [frameworks/smolagents](frameworks/smolagents.md)
 - **Organization** — [api-keys](api-keys.md) · [secrets](secrets.md) · [webhooks](webhooks.md) · [audit](audit.md) · [billing](billing.md) · [referrals](referrals.md)
 - **More products** — [browsers](browsers.md) · [inference](inference.md)
 - **Migrate** — [sdk/daytona](sdk/daytona.md) · [migrate-from-e2b](migrate-from-e2b.md) · [migrate-from-modal](migrate-from-modal.md)

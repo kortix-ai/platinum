@@ -17,13 +17,14 @@ import { authBodyLimit } from './auth/bodyLimit';
 import { jsonBodyCap } from './jsonBodyCap';
 import { isAdminCrossSiteRead, isPreviewCsrf, isPreviewTerminalHijack } from './auth/previewCsrf';
 import { PLANTED_SESSION_HEADER, logPlantedSessionCookies, plantedSessionCookies, plantedSessionExpiry, type PlantedSessionCookies } from './auth/plantedSessionCookie';
-import { db, dbControl, sql, preflightDB, sqlControl, startPoolMonitor } from './db/client';
+import { db, dbControl, sql, preflightDB, sqlControl, stallOverflowMetricsLines, startPoolFloor, startPoolMonitor } from './db/client';
 import { applyWarmCap, seedWarmFromSnapshot, warmSnapshotPath, writeWarmSnapshot, WARM_SNAPSHOT_EVERY_MS } from './db/warmOnOpen';
 import { egressMetricsLines, startEgressReporter } from './db/egressMeter';
 import { conflictCopyMetricsLines } from './vol/commits';
 import { s3FallbackMetricsLines } from './s3';
 import { bootstrapTokenRegion, denyUnlessBootstrapped, readBootstrapToken } from './hostBootstrapAuth';
 import { installRegionBlock } from './installRegion';
+import { controlPlaneFilesBlock } from './installControlPlaneFiles';
 import { generateOpenApi } from './openapi/generate';
 import { authenticate, authenticateRequest, type AuthCtx, classifyBootstrapToken } from './auth';
 import { pathToResource, regionListAllowed, REGION_PLACED_RESOURCES, requiredScope, scopeAllows, suspiciousScopePath, terminalScopeAllowed } from './scopes';
@@ -31,7 +32,7 @@ import { scopedSandboxIds, inScope, sandboxIdFromPath } from './sandboxScope';
 import { scopedVolumeIds, volumeOutOfScope } from './volumeScope';
 import { drainWaiters, wakeLocal } from './commandWake';
 import { installPeerWake } from './peerWake';
-import { installHostDbWake, onDbWake, publishDbWake, startDbWake, stopDbWake } from './dbWake';
+import { installBootHintDbWake, installHostDbWake, installSandboxEventsDbWake, onDbWake, publishDbWake, startDbWake, stopDbWake } from './dbWake';
 import { installAccessChangeWake } from './apps/accessChange';
 import { hostConfinementDenial } from './hostConfinement';
 import { cacheConfinementDenial } from './cacheConfinement';
@@ -65,6 +66,7 @@ import { volumesRoute, sandboxVolumesRoute } from './api/volumes';
 import { cachesRoute } from './api/caches';
 import { startVolumeS3LifecycleLoop, volumeS3Front } from './api/volumeS3';
 import { startVolApiStatsFlush, volApiTotals } from './vol/volApiStats';
+import { configureMetadataEvidence } from './vol/sharedfsEvidence';
 import { internalAuth } from './internalRequest';
 import { startVolumeLoops, stopBlockSweep } from './vol/gc';
 import { browserRegionRouter, prefetchSandboxRegion, sandboxRegionRouter, volumeRegionRouter } from './crossRegionProxy';
@@ -79,6 +81,7 @@ import { hostsRoute } from './api/hosts';
 import { templatesRoute } from './api/templates';
 import { adminRoute, startAdminWarmers } from './api/admin';
 import { promotionsAdminRoute } from './api/promotionsAdmin';
+import { deployRoute } from './api/deploy';
 import { cardLinksAdminRoute, cardLinksPublicRoute } from './api/cardLinksAdmin';
 import { referralsRoute, referralsPublicRoute } from './api/referrals';
 import { referralsAdminRoute } from './api/referralsAdmin';
@@ -89,6 +92,7 @@ import { PTXP_ADMIN_PATH, ptxpAdminRoute } from './api/ptxpAdmin';
 import { PTXP_LINK_PATH, ptxpAgentLinkCheck, ptxpAgentLinkRoute } from './api/ptxpAgentLink';
 import { paymentsAdminRoute } from './api/paymentsAdmin';
 import { usageInvoicesAdminRoute } from './api/usageInvoicesAdmin';
+import { createRegionalCreateClosureRoute } from './regionalCreateClosure';
 import { startUsageStatementLoops } from './usageInvoices';
 import { makeAdminGate, adminAllowlistEnabled, adminIpAllowed, adminIpAllowedFor, adminIpGate } from './adminGate';
 import { providersRoute } from './api/providers';
@@ -102,12 +106,18 @@ import { inferenceRoute, refreshBoxModels } from './api/inference';
 import { startPromotionExpiry } from './promotionExpiry';
 import { adminInferenceRoute } from './api/adminInference';
 import { assertKeyringValid, keyringAbsent } from './orgSecrets/crypto';
-import { appsRoute, handleGitPush, handleGithubCallback } from './api/apps';
+import { APP_WEBHOOK_PATH } from './apps/github';
+import { appsRoute, handleGitPush, handleGithubAppWebhook, handleGithubCallback } from './api/apps';
+import { appProjectsRoute } from './api/appProjects';
+import { runHook } from './api/appDeployHook';
+import { appAlertsRoute } from './api/observe/alerts';
+import { appLogTargetsRoute } from './api/appLogTargets';
 import { agentsRoute, sessionsRoute, agentWorkerRoute } from './api/agents';
 import { browsersRoute, browsersGate } from './api/browsers';
 import { browserLiveRoute } from './api/browserLive';
 import { cdpMessage, earlyCdpReads, idleEndHold, liveUpgrade, retireLiveRelay, screenRefusal, tagCdpSocket } from './browsers/liveRelay';
 import { webBotAuthRoute } from './browsers/webBotAuth';
+import { otlpRoute } from './api/otlp';
 import { captchaGuestRoute, captchaMetricsLines, startCaptchaLoops } from './browsers/captcha';
 import { runnersRoute } from './api/runners';
 import { runnerCachesRoute, runnerLiveRoute } from './api/runnerCaches';
@@ -116,6 +126,12 @@ import { startSandboxExpirySweep } from './sandboxTtl';
 import { startRunnerGuard } from './runners/abuse';
 import { startAppsWorker } from './apps/worker';
 import { startAppsMonitor } from './apps/monitor';
+import { startCommitStatuses } from './apps/commitStatus';
+import { startPreviews } from './apps/previewPass';
+import { startAppsAlerts } from './apps/alerts';
+import { startLogFeed } from './apps/logFeed';
+import { startLogTargets } from './apps/logTargets';
+import { startAppLogTrim } from './apps/logTrim';
 import { drainBrowserFinishes, startBrowserOrphanReaper, startBrowserStaleStartSweep, startBrowserTemplateKeeper } from './browsers/service';
 import { drainDeleteSettlements } from './deleteSettlement';
 import { startBrowserWarmPool } from './browsers/warmPool';
@@ -145,6 +161,7 @@ import { auditSafetyNet, flushAudit, stopAuditFlush } from './audit';
 import { chunkReportsDrained } from './vol/chunks';
 import { automationIngress, automationRoute } from './automationPolicy';
 import { userAgentCollector, userAgentMetricsLines } from './userAgentTelemetry';
+import { flushRequestCounts } from './telemetry/requests';
 import { drainRequestUsage, startRequestMeter, requestMeterDiagnostics, requestMeterStreamCapacity } from './requestMeter';
 import { startUsageExport, startBacklogSampler, drainUsageExport, usageExportDiagnostics } from './openmeter/runtime';
 import { stripeWebhookHandler } from './api/stripeWebhook';
@@ -153,7 +170,7 @@ import { testsUploadHandler } from './runners/tests/upload';
 import { readiness as runnersReadiness } from './runners/ops/status';
 import { renderRunnerMetrics } from './runners/ops/metrics';
 import { startRunnerMaintenance } from './runners/maintenance';
-import { startSeedBaker } from './seedBaker';
+import { startSeedBaker, startSnapshotResolveFollower, stopSnapshotResolveFollower } from './seedBaker';
 import { startReconciler, transitionSettlementLosses } from './reconciler';
 import { startBillingSampler, startSpendLimitRefresher } from './billing';
 import { compactReadFrom } from './usageSource';
@@ -169,19 +186,23 @@ import { STREAMED_BODY_MAX_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
 import { cappedChunkedBody, declaredBodyRefusal } from './requestBodyCap';
 import { getStatus, renderStatusHtml, startStatusSampler, stopStatusSampler, statusWarm, warmStatusCaches } from './status';
 import { globalLeader, regionLeader, releaseLeadership } from './leader';
+import { startDbWaitSampler, stopDbWaitSampler } from './dbWaitRuntime';
 import { isHomeRegion, PT_REGION } from './cpRegion';
 import { startCapacityPlanner } from './capacitySampler';
 import { startAdminRollups } from './adminRollups';
 import { startStorageReclaimLoop } from './storageReclaim';
 import { startOrgErasureLoop } from './orgErasure';
+import { startTelemetrySelfTest } from './telemetry/store';
+import { startTelemetryClient, stopTelemetryClient } from './telemetry/client';
 import { startArchiveMemoryDropLoop } from './archiveMemoryDrop';
 import { startInferenceWarmer } from './inferenceWarm';
-import { AGENT_PROFILES, loadConfig, startConfigRefresh, cfgBool, cfgNumber, cfgString, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled, runnersOn, browserFastCdpConnectEnabled, agentsEnabled, agentsOnAnywhere, appsEnabled } from './config';
+import { AGENT_PROFILES, completeCrossProcessEnabled, loadConfig, startConfigRefresh, cfgBool, cfgNumber, cfgString, orgMayUseRegion, K, syncBillingPolicyRows, promoteMeteringIfReady, inferenceEnabled, runnersOn, browserFastCdpConnectEnabled, agentsEnabled, agentsOnAnywhere, appsEnabled } from './config';
 import { startAuthInvalidationPoller, startAuthInvalidationRetention } from './authInvalidation';
 import { isCrossOrgActor } from './api/_helpers';
 import { guardBillingEnforcement, assertLedgerDedupIndex, ledgerGuardReport, ledgerDedupReady } from './billingGuard';
 import { startBoundarySentinel, sentinelReport } from './billingCutover';
 import { joinMetricsText } from './metricsText';
+import { reliabilityMetricsLines, operationMetrics } from './reliabilityMetrics';
 import { readBillingHealth } from './billingHealth';
 import { billingSamplerCounters } from './billingSamplerCounters';
 import { ensureErrorCode } from './apiError';
@@ -197,7 +218,7 @@ import { createRegionsFor } from './createRegion';
 import { imageCreateCallerOf } from './imageCreateRegion';
 import { regionHealthLines } from './regionHealth';
 import { init as initSnapshotSig, publicKeyJwk } from './snapshotSig';
-import { startWebhookRetryLoop } from './webhookEmitter';
+import { startWebhookRetention, startWebhookRetryLoop } from './webhookEmitter';
 import { startSettlementShipper } from './billingSettlementShip';
 import { startAuditOutboxShipper } from './auditOutboxShip';
 import { startCasChunkGc, runCasChunkGc, liveManifestKeysForHost, localGcHostId, readSweepReport } from './casGC';
@@ -219,6 +240,7 @@ import { edgeListenPort, edgeAuthority } from './edgePort';
 import { appsTlsAsk, edgeTlsAsk, tlsAsk } from './tlsAsk';
 import { cachedProbe } from './probeCache';
 import { buildInfo, healthHandler } from './health';
+import { globalDbHealth } from './db/global';
 import { workersRoute } from './api/workers';
 import { handleWorkerStorage, WORKER_STORAGE_PATH, workerStorageServeOptions } from './api/workerStorage';
 import { startTcpIngress, stopTcpIngress } from './tcpIngress';
@@ -266,11 +288,18 @@ setInterval(() => { for (const l of internalReq.flush(INTERNAL_REQ_FLUSH_S)) con
 // The answer to a request ingress found a planted session cookie on
 // (auth/plantedSessionCookie.ts) expires every copy it could have come from.
 // Outermost, so a refusal from any later middleware carries it too.
+app.use('*', operationMetrics);
 app.use('*', plantedSessionExpiry(() => process.env.PT_COOKIE_DOMAIN || undefined));
 app.use('*', async (c: any, next: any) => {
   const started = performance.now();
   // Request arrival, for the inference hot-path phase timings (api/inference.ts).
   c.set('reqStart', started);
+  // A request a client sent this server. One the control plane sends a route in process (a loopback app) is a new
+  // request that never passes here, and one it re-enters this app with (app.fetch of an internalRequest(): the
+  // volume S3 front, browser compat, the volume lifecycle loop) carries the internal credential: neither is a
+  // client's. A route that serves a client differently from the control plane reads this (api/sandboxes.ts
+  // /stop's hot pause, hotPauseStop).
+  c.set('clientRequest', internalAuth(c.req.raw) === undefined);
   // A sandbox files request that asked (x-pt-timing: 1) is told where its time went (filesTiming.ts).
   filesTimingStart(c, started);
   try {
@@ -537,6 +566,7 @@ process.env.PT_SOURCE_VERSION ??= SOURCE_VERSION;
 // Error tracking. Uses SOURCE_VERSION as the release so an error spike ties
 // back to the deploy that caused it. No-op until PT_SENTRY_DSN is set.
 initObservability({ release: SOURCE_VERSION });
+configureMetadataEvidence(() => cfgBool(K.SHAREDFS_METADATA_EVIDENCE));
 
 // Write a stable VERSION file once at boot. The tarball endpoint includes
 // it as ./VERSION via tar's filename arg + --transform. Written to /tmp so
@@ -581,8 +611,9 @@ const INSTALL_BUNDLE_SNAPSHOT = (() => {
     fs.chmodSync(p.join(binStage, 'invm-agent'), 0o755);
     // pt-volfs (the volume helper) and pt-ka (the guest RX keepalive that
     // template builds bake in). Optional so a CP whose dist/ predates them
-    // still serves an installer; a host without pt-volfs takes no volumes.
-    for (const extra of ['pt-volfs', 'pt-ka']) {
+    // still serves an installer; a host without pt-volfs takes no volumes, and
+    // one without pt-sharedfs (the Drive client) takes no Drives.
+    for (const extra of ['pt-volfs', 'pt-ka', 'pt-sharedfs']) {
       const src = p.join(distDir, extra);
       if (fs.existsSync(src)) {
         fs.copyFileSync(src, p.join(binStage, extra));
@@ -650,6 +681,7 @@ const INSTALL_BUNDLE_SNAPSHOT = (() => {
 //   ./bin/host-agent            statically-linked, linux/amd64
 //   ./bin/invm-agent            statically-linked, linux/amd64
 //   ./bin/pt-volfs, ./bin/pt-ka  volume helper + guest keepalive (when the CP has them)
+//   ./bin/pt-sharedfs           the Drive client (when the CP has it)
 //   ./infra/                    bootstrap scripts (01-, 02-, 03-, ch/)
 //   ./infra/systemd/            platinum-*.service unit templates
 //   ./infra/scripts/            template-from-docker.sh + helpers
@@ -1032,19 +1064,35 @@ INSTALL_DIR="\${PT_INSTALL_DIR:-/opt/platinum}"
 # auto-detect (the public egress IP from ipify) is wrong — e.g. hosts enrolled
 # over a tailnet or private network. Used instead of auto-detect for
 # registration, the :18048 cert SAN, and host.env (PUBLIC_IP + PT_INTERNAL_IP,
-# which the CP prefers for :18048). Unset = auto-detect, unchanged.
+# which the CP prefers for :18048). Unset = auto-detect (below).
 PT_HOST_IP="\${5:-\${PT_HOST_IP:-}}"
 if [ -n "\$PT_HOST_IP" ] && ! [[ "\$PT_HOST_IP" =~ ^[0-9]{1,3}(\\.[0-9]{1,3}){3}\$ ]]; then
   echo "[install] HOST_IP / PT_HOST_IP must be an IPv4 address (got: \$PT_HOST_IP)"; exit 4
+fi
+# A CP on a private address can only be let through this host's firewall from that
+# address, so it reaches the host on the private network too: use the address this
+# host has on the route to it. The public egress IP would register a host that is
+# ready and never gets a sandbox.
+PT_HOST_IP_FROM="explicit; public-IP auto-detect off"
+is_private_ipv4() {
+  [[ "\$1" =~ ^(10|192\\.168|172\\.(1[6-9]|2[0-9]|3[01])|100\\.(6[4-9]|[7-9][0-9]|1[01][0-9]|12[0-7]))\\. ]]
+}
+if [ -z "\$PT_HOST_IP" ] && [ -z "\${PT_INTERNAL_IP:-}" ] && is_private_ipv4 '${vsockEnabled ? cpIp : ''}'; then
+  PT_ROUTE_IP="\$(ip -4 -o route get '${vsockEnabled ? cpIp : ''}' 2>/dev/null | sed -n 's/.* src \\([0-9.]*\\).*/\\1/p')"
+  if is_private_ipv4 "\$PT_ROUTE_IP"; then
+    PT_HOST_IP="\$PT_ROUTE_IP"
+    PT_HOST_IP_FROM="this host's address on the control plane's private network; a fifth argument overrides it"
+  fi
 fi
 
 echo "[install] Platinum host installer"
 echo "[install]   API_URL  = $API_URL"
 echo "[install]   target   = $INSTALL_DIR"
-[ -z "\$PT_HOST_IP" ] || echo "[install]   host IP  = \$PT_HOST_IP (explicit; public-IP auto-detect off)"
+[ -z "\$PT_HOST_IP" ] || echo "[install]   host IP  = \$PT_HOST_IP (\$PT_HOST_IP_FROM)"
 [ "\$PT_GPU_PREP" != 1 ] || echo "[install]   GPU prep = on (GPUs bound to vfio-pci at the reboot)"
 
 # Pre-flight
+${controlPlaneFilesBlock}
 [ -e /dev/kvm ] || { echo "[install] /dev/kvm not present — enable virtualisation in BIOS"; exit 2; }
 command -v apt-get >/dev/null || { echo "[install] needs apt (Ubuntu/Debian)"; exit 3; }
 
@@ -1237,16 +1285,22 @@ mkdir -p /etc/platinum
 cp "$INSTALL_DIR/VERSION" /etc/platinum/install-version
 echo "[install] version: \$(sed -n '1p' /etc/platinum/install-version)"
 
-# host-agent goes to /usr/local/bin — outside the XFS mount, install it now.
-install -m 0755 "$INSTALL_DIR/bin/host-agent" /usr/local/bin/host-agent
-echo "[install] host-agent installed at /usr/local/bin/host-agent"
-# pt-volfs: the agent probes it at startup and a host without it reports no
+# pt-volfs, outside the XFS mount: the agent probes it at startup and a host without it reports no
 # volume support, so the CP never places a sandbox with a volume here.
 if [ -s "$INSTALL_DIR/bin/pt-volfs" ]; then
   install -m 0755 "$INSTALL_DIR/bin/pt-volfs" /usr/local/bin/pt-volfs
   echo "[install] pt-volfs installed at /usr/local/bin/pt-volfs"
 else
   echo "[install] WARNING: bundle has no pt-volfs; this host will not take sandboxes with volumes"
+fi
+# pt-sharedfs: the Drive client. Renamed into place, never written over: on a
+# re-install the running agent hashes this file to move its clients to a new one.
+if [ -s "$INSTALL_DIR/bin/pt-sharedfs" ]; then
+  install -m 0755 "$INSTALL_DIR/bin/pt-sharedfs" /usr/local/bin/.pt-sharedfs.new
+  mv -f /usr/local/bin/.pt-sharedfs.new /usr/local/bin/pt-sharedfs
+  echo "[install] pt-sharedfs installed at /usr/local/bin/pt-sharedfs"
+else
+  echo "[install] WARNING: bundle has no pt-sharedfs; this host will not serve Drives"
 fi
 
 cd "$INSTALL_DIR"
@@ -1383,6 +1437,18 @@ fi
 # routinely lose it via git/rsync/tar permission quirks.
 stage "5/10 hardening verify (lenient)"
 PT_VERIFY_LENIENT=1 PT_VERIFY_ROLE=sandbox bash infra/02-verify.sh || true
+# GPU hosts: the image the host-agent clears GPU memory with between tenants. On
+# this host, because it holds NVIDIA's driver, and after the guest kernel, which
+# the driver must match. The agent offers no GPU without it, so no image, no host.
+if [ "\$PT_GPU_PREP" = 1 ]; then
+  stage "5b/10 GPU memory scrub image (takes some minutes)"
+  bash infra/gpu-scrub/build-image.sh
+fi
+# After that image, which this agent alone runs: on a host that is installed again
+# the unit restarts whatever is here (Restart=always), and one that could not have
+# the image keeps the agent it had.
+install -m 0755 "$INSTALL_DIR/bin/host-agent" /usr/local/bin/host-agent
+echo "[install] host-agent installed at /usr/local/bin/host-agent"
 
 ${vsockStage}# Per-host env. The bootstrap token doubles as the long-lived ADMIN_TOKEN
 # the host-agent uses to call the CP — rotate it via /v1/admin/hosts later
@@ -1441,6 +1507,9 @@ ${[
   ['PT_S3_ACCESS_KEY', process.env.PT_S3_ACCESS_KEY],
   ['PT_S3_SECRET_KEY', process.env.PT_S3_SECRET_KEY],
   ['PT_S3_PREFIX',     process.env.PT_S3_PREFIX],
+  // Where this host's Drive clients reach the metadata service (host:7600, a
+  // comma list). Unset, the host reports no Drive support and gets none.
+  ['PT_SHAREDFS_METAD', process.env.PT_SHAREDFS_METAD?.trim()],
   // Observability, forwarded from the CP so a whole fleet inherits one config
   // (host-install.sh does the same). Without PT_SENTRY_ENV every prod host
   // reported errors as env=dev until 2026-09-16, because only the manual
@@ -1560,7 +1629,7 @@ app.get('/internal/tls-ask', tlsAsk);
 app.get('/internal/apps/tls-ask', appsTlsAsk);
 app.get('/internal/edge/tls-ask', edgeTlsAsk);
 
-app.get('/health', healthHandler(healthProbe, buildInfo(SOURCE_VERSION)));
+app.get('/health', healthHandler(healthProbe, buildInfo(SOURCE_VERSION), () => ({ global_db: globalDbHealth() })));
 
 // /health proves the DB answers a SELECT. It does NOT prove the DB accepts
 // WRITES, and those are not the same failure: a node in recovery (or one with
@@ -1854,6 +1923,9 @@ const PUBLIC_AUTH_PATHS = new Set([
   // A CI job's OIDC token for a short-lived key: the token is the credential,
   // verified in the handler (oidc/routes.ts).
   '/v1/auth/oidc/exchange',
+  // What Deploy to Platinum starts for a public repository, shown before
+  // sign-in (api/deploy.ts): reads GitHub, changes nothing, throttled per IP.
+  '/v1/deploy/plan',
 ]);
 // Public GETs that vary by :id. Kept public so the login screen can render an
 // invite banner ("You were invited to <org> — sign in as <email>") BEFORE the
@@ -2047,10 +2119,15 @@ app.get('/v1/runners/readyz', async (c) => {
 // X-Hub-Signature-256 HMAC over the raw body, verified in the handler; 404s
 // when flags.apps_enabled is off. Remove this line with the apps feature.
 app.post('/v1/apps/:id/git-push', handleGitPush);
+// An app's deploy hook, PUBLIC like the push above: the secret in its address is the credential, checked in the handler.
+app.post('/v1/apps/:id/deploy-hook/run', runHook);
 // GitHub App install redirect target — PUBLIC (GitHub calls it after a user
 // installs the App; the org is carried in a signed state param, verified in the
 // handler). 404s when apps / the App are unconfigured.
 app.get('/v1/apps/github/callback', handleGithubCallback);
+// The GitHub App's own webhook, PUBLIC like the two above: signed with
+// github.webhook_secret, 503 until that is set.
+app.post(APP_WEBHOOK_PATH, handleGithubAppWebhook);
 
 // Web Bot Auth — PUBLIC, registered BEFORE the /v1/* authMiddleware: the key
 // directories verifiers fetch (the platform's at
@@ -2063,6 +2140,9 @@ app.route('/', webBotAuthRoute);
 // (browsers/captcha.ts GUEST_PREFIX), checked by the route's own middleware: PUBLIC, before the
 // /v1/* authMiddleware, like the Web Bot Auth sign call.
 app.route('/', captchaGuestRoute);
+// Traces of apps — what the OpenTelemetry SDK in an app's VM sends (api/otlp.ts), with the VM's own key,
+// checked in the handler: PUBLIC, before the /v1/* authMiddleware, like the routes above. 404 without a store.
+app.route('/', otlpRoute);
 
 // Marketing contact form — PUBLIC (visitors aren't signed in), registered
 // BEFORE the /v1/* authMiddleware like the other unauthenticated intake
@@ -2471,6 +2551,7 @@ app.route('/v1/workers', workersRoute);
 app.route('/v1/secrets/profiles', chatgptLoginRoute);
 app.route('/v1/secrets/profiles', agentProfilesRoute);
 app.route('/v1/secrets', secretsRoute);
+app.route('/v1/deploy', deployRoute);
 // EXPERIMENTAL on-demand apps (flags.apps_enabled). When the master flag is OFF
 // the whole namespace 404s BEFORE any apps handler/service/DB query runs —
 // feature invisible, not fingerprintable. Sits after authMiddleware +
@@ -2478,7 +2559,13 @@ app.route('/v1/secrets', secretsRoute);
 // lines + the import + the apps/ module + api/apps.ts + the migration to remove.
 app.use('/v1/apps', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
 app.use('/v1/apps/*', (c: any, next: any) => cfgBool(K.APPS_ENABLED) ? next() : c.json({ error: 'no such route', code: 'not_found' }, 404));
+// Ahead of appsRoute, so `projects` is never read as an app's id.
+app.route('/v1/apps/projects', appProjectsRoute);
+
+// Before the apps: there `log-targets` would be read as the id of one.
+app.route('/v1/apps/log-targets', appLogTargetsRoute);
 app.route('/v1/apps', appsRoute);
+app.route('/v1/apps', appAlertsRoute);
 // EXPERIMENTAL Platinum Agents (flags.agents_enabled, api/agents.ts). Off for
 // the caller (globally, or limits.org_overrides[org].agents = false): both
 // namespaces 404 before any agents handler, service or query runs.
@@ -2695,24 +2782,22 @@ app.get('/v1/regions', async (c) => {
 });
 
 // Cluster GPU capacity summary — used by the dashboard to show users what's
-// available before they pick gpus>0. Cheap, single row; requires auth like the rest of /v1.
+// available before they pick gpus>0, and what each model costs. One row per GPU host; requires auth like the rest of /v1.
 app.get('/v1/gpu/capacity', async (c) => {
   const { sql: sqlExpr } = await import('drizzle-orm');
   const { LISTS_GPUS_SQL } = await import('./scheduler');
-  const r = await db.execute(sqlExpr`
-    SELECT COALESCE(SUM(gpu_total),0)::int       AS gpu_total,
-           COALESCE(SUM(gpu_allocated),0)::int   AS gpu_allocated,
-           COUNT(*) FILTER (WHERE gpu_total > 0)::int AS gpu_hosts
+  const { gpuCapacityModels, gpusFree } = await import('./gpuPricing');
+  const rows = await db.execute(sqlExpr`
+    SELECT gpu_total, gpu_allocated, metadata->'gpus' AS gpus
       FROM hosts
      WHERE state = 'ready' AND ${LISTS_GPUS_SQL} -- the hosts a GPU create can be placed on (scheduler.ts gpuRoom)
   `);
-  const row = (r as any[])[0] ?? { gpu_total: 0, gpu_allocated: 0, gpu_hosts: 0 };
-  // GPU *units* free/total is a legit sizing signal; the host COUNT (gpu_hosts)
-  // is fleet topology and is deliberately not returned to clients.
-  return c.json({
-    gpuTotal: row.gpu_total, gpuAllocated: row.gpu_allocated,
-    gpuFree: Math.max(row.gpu_total - row.gpu_allocated, 0),
-  });
+  const hosts = rows as unknown as Array<{ gpus: unknown; gpu_total: number; gpu_allocated: number }>;
+  const gpuTotal = hosts.reduce((n, h) => n + h.gpu_total, 0);
+  const gpuAllocated = hosts.reduce((n, h) => n + h.gpu_allocated, 0);
+  // GPU *units* free/total is a legit sizing signal; the host COUNT is fleet
+  // topology and is deliberately not returned to clients.
+  return c.json({ gpuTotal, gpuAllocated, gpuFree: gpusFree(hosts), models: gpuCapacityModels(hosts) });
 });
 
 // Fleet-wide capacity for ALL resources, not just GPU. Used by the spawn-modal
@@ -2945,6 +3030,11 @@ app.get('/metrics', async (c) => {
     // flags.sandbox_pool_batch_claim (sandboxPool.ts claimBatch): the warm pool's claims, same families.
     pool_claim: (await import('./sandboxPool')).claimBatchCounters(),
   };
+  // flags.create_reserve_setwise (scheduler.ts reservationSetwise): the reservation batches applied as one statement.
+  const reserveSetwise = (await import('./scheduler')).reservationSetwiseCounters();
+  const capacityFolds = (await import('./scheduler')).capacityFoldStats;
+  // flags.delete_pool_share (deletePoolShare.ts): deletes holding a slot, waiting for one, and those that waited.
+  const dps = await import('./deletePoolShare');
   const lines = [
     `# HELP aec_hosts_healthy Number of hosts heartbeating in the last 60s`,
     `# TYPE aec_hosts_healthy gauge`,
@@ -3306,6 +3396,39 @@ app.get('/metrics', async (c) => {
     `platinum_create_gate_batched_total{gate="admit"} ${gateBatches.admit.items}`,
     `platinum_create_gate_batched_total{gate="reserve"} ${gateBatches.reserve.items}`,
     `platinum_create_gate_batched_total{gate="pool_claim"} ${gateBatches.pool_claim.items}`,
+    // Labelled with this process (as its per-instance health listener names it): /metrics answers from one
+    // control-plane process, and a reader comparing two reads (verify/giga/checks_create_reserve_setwise.py)
+    // compares only reads of one process.
+    `# HELP platinum_create_reserve_setwise_batches_total Reservation batches applied as one statement (flags.create_reserve_setwise), by process.`,
+    `# TYPE platinum_create_reserve_setwise_batches_total counter`,
+    `platinum_create_reserve_setwise_batches_total{instance="${HEALTH_INSTANCE_ID}"} ${reserveSetwise.batches}`,
+    `# HELP platinum_create_reserve_setwise_batched_total Reservations those set-wise batches carried, by process.`,
+    `# TYPE platinum_create_reserve_setwise_batched_total counter`,
+    `platinum_create_reserve_setwise_batched_total{instance="${HEALTH_INSTANCE_ID}"} ${reserveSetwise.items}`,
+    `# HELP platinum_delete_pool_share The slots of flags.delete_pool_share in this process, per kind (delete: a DELETE's transaction; report: its host's report): held, waiting, and the cap of each (a quarter of the request pool).`,
+    `# TYPE platinum_delete_pool_share gauge`,
+    ...(['delete', 'report'] as const).flatMap((k) => { const n = dps.deletePoolShareNow(k); return [
+      `platinum_delete_pool_share{instance="${HEALTH_INSTANCE_ID}",slot="${k}",kind="held"} ${n.held}`,
+      `platinum_delete_pool_share{instance="${HEALTH_INSTANCE_ID}",slot="${k}",kind="waiting"} ${n.waiting}`,
+      `platinum_delete_pool_share{instance="${HEALTH_INSTANCE_ID}",slot="${k}",kind="cap"} ${n.cap}`]; }),
+    `# HELP platinum_delete_pool_share_waits_total Those that waited for a slot, per kind.`,
+    `# TYPE platinum_delete_pool_share_waits_total counter`,
+    ...(['delete', 'report'] as const).map((k) => `platinum_delete_pool_share_waits_total{instance="${HEALTH_INSTANCE_ID}",slot="${k}"} ${dps.deletePoolShareStats[k].waited}`),
+    `# HELP platinum_delete_pool_share_timeouts_total Those that waited past the pool's connect deadline and answered 503, per kind.`,
+    `# TYPE platinum_delete_pool_share_timeouts_total counter`,
+    ...(['delete', 'report'] as const).map((k) => `platinum_delete_pool_share_timeouts_total{instance="${HEALTH_INSTANCE_ID}",slot="${k}"} ${dps.deletePoolShareStats[k].timedOut}`),
+    `# HELP platinum_delete_pool_share_wait_ms_total Milliseconds those that waited for a slot waited, in all, per kind.`,
+    `# TYPE platinum_delete_pool_share_wait_ms_total counter`,
+    ...(['delete', 'report'] as const).map((k) => `platinum_delete_pool_share_wait_ms_total{instance="${HEALTH_INSTANCE_ID}",slot="${k}"} ${Math.round(dps.deletePoolShareStats[k].waitedMs)}`),
+    `# HELP platinum_capacity_giveback_folds_total Folds of delete reports' given-back room into their host's counters, one statement per host per batch (hosts.capacity_giveback_setwise), by process.`,
+    `# TYPE platinum_capacity_giveback_folds_total counter`,
+    `platinum_capacity_giveback_folds_total{instance="${HEALTH_INSTANCE_ID}"} ${capacityFolds.folds}`,
+    `# HELP platinum_capacity_giveback_folded_total Given-back rows those folds took, one per delete report, by process.`,
+    `# TYPE platinum_capacity_giveback_folded_total counter`,
+    `platinum_capacity_giveback_folded_total{instance="${HEALTH_INSTANCE_ID}"} ${capacityFolds.rows}`,
+    `# HELP platinum_capacity_giveback_fold_failures_total Folds that failed (their rows stay for the next fold or capacity recompute), by process.`,
+    `# TYPE platinum_capacity_giveback_fold_failures_total counter`,
+    `platinum_capacity_giveback_fold_failures_total{instance="${HEALTH_INSTANCE_ID}"} ${capacityFolds.failed}`,
     `# HELP platinum_create_gate_batch_failures_total Batch transactions that failed (each gate then ran alone, or answered as a lost one), by gate.`,
     `# TYPE platinum_create_gate_batch_failures_total counter`,
     `platinum_create_gate_batch_failures_total{gate="admit"} ${gateBatches.admit.failures}`,
@@ -3502,6 +3625,9 @@ app.get('/metrics', async (c) => {
     ...s3FallbackMetricsLines(),
     // Database egress this process has received, per pool (db/egressMeter.ts).
     ...egressMetricsLines(),
+    // The acquire deadline's refusals and the stall overflow (db/acquireDeadline.ts, db.stall_overflow).
+    ...stallOverflowMetricsLines(),
+    ...reliabilityMetricsLines(),
     ...userAgentMetricsLines(),
     ...metricsQueryDurationLines(),
     ...hostLines,
@@ -3601,6 +3727,7 @@ app.post('/internal/wake/:hostId', async (c) => {
   if (auth?.role !== 'admin') return c.json({ error: 'admin credential required' }, 403);
   return c.json({ woken: wakeLocal(c.req.param('hostId')) });
 });
+app.route('/internal/regional-creates', createRegionalCreateClosureRoute());
 app.route('/internal/hosts', hostsRoute);
 app.route('/internal/cache-nodes', cacheNodesInternalRoute);
 app.route('/internal/admin', adminRoute);
@@ -3764,6 +3891,8 @@ if (import.meta.main) {
   await preflightDB();
   // Only the serving process: a script's idle pools say nothing about requests (db/client.ts).
   startPoolMonitor();
+  // The floor too: a script that loads node.env must not hold the API's PT_DB_POOL_MIN connections (db/client.ts).
+  startPoolFloor();
 }
 // Bootstrap platform admins from PT_ADMIN_EMAILS (idempotent, config-driven —
 // replaces manual `UPDATE bauth_user SET role='admin'` on fresh clusters).
@@ -3882,6 +4011,8 @@ globalLeader.runAsLeader(() => {
 });
 // auth_invalidations is global and append-only; the home-region leader prunes it.
 startAuthInvalidationRetention(() => globalLeader.isLeader());
+// webhook_deliveries is global too: the same leader deletes its old history.
+startWebhookRetention(() => globalLeader.isLeader());
 // The referral program: every cash ledger write (purchase, top-up, refund,
 // chargeback) accrues its referrer's earning right after it commits
 // (referralHook.ts), and the home-region leader's sweep releases held earnings
@@ -3909,6 +4040,7 @@ startUsageStatementLoops(() => regionLeader.isLeader(), () => globalLeader.isLea
 // loop has to keep its own leadership check so a lost lease stops the scans
 // rather than leaving two processes asking the same question.
 startBoundarySentinel(() => globalLeader.isLeader());
+startDbWaitSampler(() => regionLeader.isLeader());
 // Metering that resumed into 'dual' (segment writers not seen recently) moves
 // on to 'accumulators' as soon as the readiness gate accepts it. Leader-only;
 // a no-op without a read of the database unless the mode is 'dual'.
@@ -3925,15 +4057,29 @@ startOrgErasureLoop(() => regionLeader.isLeader());
 // every process writes its last minutes to region_state once a minute, for
 // alert-cron's vol_s3_* and vol_sharedfs_* alerts. One bounded row.
 startVolApiStatsFlush(sql, `${process.env.HOSTNAME ?? 'cp'}-${process.pid}-${Math.random().toString(36).slice(2, 8)}`);
+// The telemetry store proves that it keeps orgs apart, now and every 10 minutes, or nobody reads it
+// (telemetry/store.ts). Every process, for its own reads. Nothing without a store.
+startTelemetrySelfTest();
+// ... and what it is given to store goes to the process beside it (telemetry/client.ts). Nothing without a store.
+startTelemetryClient();
 // The archive memory drop (archiveMemoryDrop.ts): old archives stop pinning
 // their guest-RAM image in S3. Region leader, own leadership check per pass,
 // flags.archive_drop_memory OFF by default and dry run by default under it.
 startArchiveMemoryDropLoop(() => regionLeader.isLeader());
 // EXPERIMENTAL apps: the deploy queue's backstop (a deploy started on any control
-// plane is driven there; what a dead one held is picked up here) and the live
-// apps' health. Region leader: app_deployments is regional.
+// plane is driven there; what a dead one held is picked up here), the live apps'
+// health, what GitHub shows of a deploy, the previews of pull requests, and the alerts. Region leader: app_deployments is regional.
 startAppsWorker(() => regionLeader.isLeader());
 startAppsMonitor(() => regionLeader.isLeader());
+startCommitStatuses(() => regionLeader.isLeader());
+startPreviews(() => regionLeader.isLeader());
+startAppsAlerts(() => regionLeader.isLeader());
+// Which VMs' logs the telemetry process beside it reads (apps/logFeed.ts). Nothing without a store.
+startLogFeed(() => regionLeader.isLeader());
+// Where the lines go beside the store, if their owner named a place (apps/logTargets.ts). Every control plane tells the process on its own box.
+startLogTargets(() => regionLeader.isLeader());
+// What an app prints does not stay on its VM's disk for ever (apps/logTrim.ts).
+startAppLogTrim(() => regionLeader.isLeader());
 startBrowserOrphanReaper(() => regionLeader.isLeader());
 startBrowserStaleStartSweep(() => regionLeader.isLeader());
 // Each granted org's browser warm pool, in this region (browsers/warmPool.ts; browsers.warm_pool_size 0 = off).
@@ -3991,6 +4137,11 @@ startVolumeSourceRunLoop(() => regionLeader.isLeader());
 // Volume S3 lifecycle rules (api/volumeS3.ts sweepS3Lifecycle): the region
 // leader expires what a bucket's rules say has expired, bounded per run.
 startVolumeS3LifecycleLoop(() => regionLeader.isLeader(), (req) => app.fetch(req));
+// Every process that is not the region leader keeps the warm-snapshot configs a create restores
+// from (flags.snapshot_resolve_followers, off by default): the baker below fills them on the
+// leader only, so a create served anywhere else cold-booted (seedBaker.ts). Started outside
+// runAsLeader with the predicate injected; it stops for good once this process bakes.
+startSnapshotResolveFollower(() => regionLeader.isLeader());
 regionLeader.runAsLeader(() => {
   startSeedBaker();
   startReconciler();
@@ -4037,7 +4188,12 @@ installPeerWake();
 // Cross-process wakes within the region (dbWake.ts): a host's held poll on the
 // other process, and a webhook a follower recorded. Every process, leader or
 // not; a no-op behind a transaction pooler with no PT_DB_LISTEN_URL.
-if (import.meta.main) { installHostDbWake(); installAccessChangeWake({ onDbWake, publishDbWake }); startDbWake(); }
+if (import.meta.main) {
+  installHostDbWake(); installSandboxEventsDbWake(() => cfgBool(K.SANDBOX_EVENTS_DB_WAKE)); installAccessChangeWake({ onDbWake, publishDbWake });
+  // hosts.complete_cross_process: a boot of an org with the setting, handed to the other processes (bootOrgHint.ts).
+  installBootHintDbWake((orgId) => cfgBool(K.SANDBOX_EVENTS_DB_WAKE) && completeCrossProcessEnabled(orgId));
+  startDbWake();
+}
 // The vsock trust bundle must exist before the first host publishes its cert
 // (vsockCa.ts) — a fresh control plane without it left every host unschedulable.
 ensureVsockCaFile();
@@ -4279,7 +4435,7 @@ const server = Bun.serve(scopeServe({
           // Bun's type for `data` is too narrow vs runtime — same `as any` cast
           // the preview/terminal upgrades use. Runtime accepts arbitrary object.
           const ok = srv.upgrade(req, { data: r.data as any, ...(up.protocol ? { headers: { 'Sec-WebSocket-Protocol': up.protocol } } : {}) });
-          if (!ok) { abandonSandboxProxyUpstream(r.data); r.data.release?.(); }
+          if (!ok) { abandonSandboxProxyUpstream(r.data, req.signal); r.data.release?.(); }
           return ok ? (undefined as any) : new Response('upgrade failed', { status: 500 });
         }
         // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals
@@ -4325,7 +4481,7 @@ const server = Bun.serve(scopeServe({
           // Bun's type for `data` is too narrow vs runtime — same `as any` cast
           // the terminal upgrade below uses. Runtime accepts arbitrary object.
           const ok = srv.upgrade(req, { data: r.data as any, ...(up.protocol ? { headers: { 'Sec-WebSocket-Protocol': up.protocol } } : {}) });
-          if (!ok) { abandonSandboxProxyUpstream(r.data); r.data.release?.(); }
+          if (!ok) { abandonSandboxProxyUpstream(r.data, req.signal); r.data.release?.(); }
           return ok ? (undefined as any) : new Response('upgrade failed', { status: 500 });
         }
         // Pass the ORIGINAL req.signal: reconstructed Requests lose Bun internals
@@ -4847,6 +5003,9 @@ async function gracefulShutdown(signal: string) {
   try { stopTcpIngress(); } catch {}
   // A status sample taken from here on would read this process's own teardown as an outage (status.ts).
   stopStatusSampler();
+  stopDbWaitSampler();
+  // No follower resolve pass from here on: the pools close at the end of the drain.
+  stopSnapshotResolveFollower('shutdown');
   shuttingDown = true;
   drainDeadline = Date.now() + DRAIN_TIMEOUT_MS;
   // The block sweep stops at its next progress check, alongside the drain:
@@ -4918,6 +5077,12 @@ async function gracefulShutdown(signal: string) {
   // Stop metering admission, join any running flush, and drain with a hard deadline.
   // Remaining memory is explicitly reported; SIGKILL/outages are not crash-durable.
   await drainRequestUsage(5_000);
+  // The last visits to apps are counted, and then nothing offers telemetry any more. What waits goes to the process beside
+  // this one, or is marked as lost, as is what the flush did not get to in its second: 3 s at most for both, and nothing
+  // without a store.
+  const telemetryUntil = Date.now() + 3_000;
+  await Promise.race([flushRequestCounts().catch(() => {}), Bun.sleep(1_000)]);
+  await stopTelemetryClient(telemetryUntil - Date.now());
   // Shadow delivery drains after native settlement, never before: an abandoned
   // export lease is reclaimed by the next worker, but unsettled usage is money.
   try { await drainUsageExport(5_000); } catch {}

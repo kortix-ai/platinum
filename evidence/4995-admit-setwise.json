@@ -1,0 +1,124 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "admit-setwise",
+ "pr": 4995,
+ "commit": "a9849fd68030f67e7adc7bf51c06041667d667f2",
+ "claim": "With flags.create_admit_setwise an org's batched admissions are one statement: 50 at once, 7 ms RTT, answer p50 29 -> 20 ms; whole-route admit~ unchanged.",
+ "metrics": [
+  {
+   "name": "Prod us-east 50-create burst of one org (Ashburn CP, createGateBatch on): org admission admit~",
+   "unit": "ms p50",
+   "before": 210,
+   "n": 50,
+   "where": "prod",
+   "window": "2026-12-25T21:42Z/PT1M",
+   "source": "journalctl -u 'platinum-control-plane@*' on the Ashburn CP (read-only), [create-timing] lines of the burst, percentiles in python: admit~ p50 210 p90 238, resv~ p50 155, slot_wait p50 53, total p50 296"
+  },
+  {
+   "name": "Prod us-east DB from Ashburn: marginal cost of one more check_pool statement in a pipelined transaction",
+   "unit": "ms per statement",
+   "before": 0.18,
+   "n": 25,
+   "where": "prod",
+   "source": "BEGIN + N + COMMIT, N 1 -> 32: 8.1 -> 13.6 ms p50; read-only bun probe on the Ashburn CP with the deployed postgres.js, one connection, prepared: sandbox_spawn_check_pool on an org id that does not exist, default_transaction_read_only on, 25 runs per N; RTT (SELECT 1) p50 3.9 ms; server time of one call 0.22 ms (EXPLAIN ANALYZE)"
+  },
+  {
+   "name": "Server time of 32 admissions of one org: 32 sandbox_spawn_admit_pool calls vs one batch call",
+   "unit": "ms",
+   "before": 3.2,
+   "after": 0.58,
+   "n": 3,
+   "where": "local",
+   "source": "psql \\timing in a rolled-back transaction, PG16 in Docker with both migration lanes (runs: 3.11, 3.13, 3.52 ms vs 0.58, 0.61 and 1 item 0.42 ms, 128 items 1.26 ms)"
+  },
+  {
+   "name": "50 admissions of one org at once through the real batcher, 7 ms RTT, pool 16: answer p50",
+   "unit": "ms",
+   "before": 29,
+   "after": 20,
+   "n_before": 300,
+   "n_after": 300,
+   "where": "local",
+   "source": "CPB_SCRIPT=scripts/cp-admit-burst.ts CPB_RTT_MS=7 PT_DB_POOL_MAX=16 PT_DB_POOL_MIN=16 CPA_N=50 CPA_ARMS=b,s x6 apps/api/scripts/cp-burst.sh; median of 6 per-burst p50s (batch 36 37 24 31 26 27, set-wise 23 23 19 19 21 18)"
+  },
+  {
+   "name": "The same bursts: the last admission answered (the burst's admission wall time)",
+   "unit": "ms",
+   "before": 39,
+   "after": 23,
+   "n_before": 6,
+   "n_after": 6,
+   "where": "local",
+   "source": "the same runs, median of the per-burst maxima (batch 50 48 36 41 32 35, set-wise 32 27 21 22 24 20); at 2.6 ms RTT p50 20 -> 13.5 ms, last 25 -> 16.5 ms"
+  },
+  {
+   "name": "50 creates at once through the create route, 7 ms RTT, pool 16: admit~ (median of 5 per-burst p50s)",
+   "unit": "ms p50",
+   "before": 47,
+   "after": 43,
+   "n_before": 250,
+   "n_after": 250,
+   "where": "local",
+   "source": "apps/api/scripts/cp-burst.sh CPB_TRACE=1 CPB_RTT_MS=7 PT_DB_POOL_MAX=16 CPB_N=50, arms w,b,s x5 with every flag explicit in CPB_ARM_CONFIG; total p50 104 -> 97, within the per-burst spread of each arm; at pool 12 admit~ 50 -> 55 and total 102 -> 113, the same spread"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/spawnAdmitPoolBatch.int.test.ts: 300 random orgs (every sandbox state, deleted, warm-pool and burst-RAM rows, live and expired admissions, another org) and item sequences with refusals of every kind mid-batch; set-wise answers and rows left == the sequential statements'",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=(migrated PG16) bun test src/spawnAdmitPoolBatch.int.test.ts (bun 1.4.2)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "against a mutant function whose in-flight count does not grow after an admit, it fails: an item answered refusal cpu where the sequential statements answered refusal inflight (cap 3)"
+  },
+  {
+   "id": "apps/api/src/api/sandboxes.gateBatch.int.test.ts: set-wise cases (24 creates, the in-flight cap of 7 of 20, the org pool of 9 vCPU of 12 two-vCPU creates, a statement refused, its answer lost, its connection dropped)",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=(migrated PG16) bun test src/api/sandboxes.gateBatch.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "spawnInflightGate.ts reverted to main (the export stubbed): the 5 set-wise cases that assert the path fail (Expected 0 admission transactions, Received 1; failures counter Expected 1, Received 0); the 8 existing cases pass"
+  },
+  {
+   "id": "apps/api/src/spawnAdmitPoolBatch.test.ts: the batch's count statement, refusal conditions and admission INSERT columns equal sandbox_spawn_check_pool's and sandbox_spawn_admit_pool's newest definitions; flag off by default",
+   "kind": "unit",
+   "command": "cd apps/api && PT_SKIP_INT_TESTS=1 bun test src/spawnAdmitPoolBatch.test.ts src/createGateBatchFlag.test.ts src/spawnLockSkip.test.ts src/gateBatch.test.ts",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_create_admit_setwise.py::create.admit_setwise_burst",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=verify/giga/targets.example.json python3 verify/giga/giga.py run --target dev --check create.admit_setwise_burst --cost heavy",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "a9849fd68030f67e7adc7bf51c06041667d667f2",
+   "result": "pass",
+   "detail": "create.admit_setwise_burst on Development main, as-is mode (Dev has no such flag before this merges; the Dev target has no operator key): 18 creates at once each admitted once, all ran and each answered one exec; run 20261225T225609-4664ec, 6.1 s",
+   "source": "GIGA_TARGETS=verify/giga/targets.example.json python3 verify/giga/giga.py run --target dev --check create.admit_setwise_burst --cost heavy"
+  },
+  {
+   "kind": "load",
+   "commit": "a9849fd68030f67e7adc7bf51c06041667d667f2",
+   "result": "pass",
+   "detail": "cp-burst.sh and cp-admit-burst.sh as in metrics: every create 201 and every admission admitted in both arms; 4 admission batches per 50-admission burst, the largest 32",
+   "source": "apps/api/scripts/cp-burst.sh, Postgres 16 behind netem 2.6 and 7 ms, the us-east create-path config"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "the flag is off by default, so the gate's lane runs the unchanged path; the giga check turns it on there"
+  },
+  {
+   "what": "prod effect",
+   "why": "off by default; it acts only for orgs with createGateBatch, enabled by an operator after release"
+  }
+ ],
+ "rollback": "Turn flags.create_admit_setwise off (DELETE /internal/admin/config/flags.create_admit_setwise), live within a config refresh; or revert the PR. Migration 0284 only adds a function nothing calls with the flag off; it can stay."
+}

@@ -81,7 +81,9 @@ async function liveApp(): Promise<string> {
   const a = await call('POST', '/', { slug: `exec-${process.pid}-${Math.random().toString(36).slice(2, 8)}`, port: 80 });
   expect(a.status).toBe(201);
   const sbx = await makeSandbox(pg, { orgId: org, templateId: tpl });
-  await pg`UPDATE apps SET current_sandbox_id = ${sbx} WHERE id = ${a.body.id}`;
+  const d = `dpl_x${a.body.id}`;
+  await pg`INSERT INTO app_deployments (id, app_id, org_id, seq, source, status, sandbox_id) VALUES (${d}, ${a.body.id}, ${org}, 1, '{"kind": "image", "image": "web:1"}', 'live', ${sbx})`;
+  await pg`UPDATE apps SET current_sandbox_id = ${sbx}, current_deployment_id = ${d}, current_seq = 1 WHERE id = ${a.body.id}`;
   return a.body.id;
 }
 
@@ -101,6 +103,7 @@ afterAll(async () => {
     for (const o of [org, other]) await patchOrgOverride(o, { unset: ['apps'] }, ACTOR).catch(() => {});
     await flushAudit();
     for (const o of [org, other, off]) {
+      await pg`DELETE FROM app_deployments WHERE org_id = ${o}`;
       await pg`DELETE FROM apps WHERE org_id = ${o}`;
       await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (SELECT id FROM sandboxes WHERE org_id = ${o})`;
       await pg`DELETE FROM sandboxes WHERE org_id = ${o}`;
@@ -131,6 +134,13 @@ dbTest('only an org that has apps, owns the app and may write apps reaches the V
   expect([revoked.status, revoked.body.code]).toEqual([404, 'not_found']);
   expect(sent).toEqual([]);
   as(org, { scopes: ['apps:write'] });
+  expect((await call('POST', `/${id}/exec`, { cmd: ['true'] })).body.exit_code).toBe(0);
+  // What the live release mounts is not known: nor is what this key may do in its VM. A session may do all of it.
+  sent.length = 0;
+  await pg`UPDATE apps SET current_deployment_id = 'dpl_not_there' WHERE id = ${id}`;
+  const unknown = await call('POST', `/${id}/exec`, { cmd: ['true'] });
+  expect([unknown.status, unknown.body.code, sent]).toEqual([409, 'not_running', []]);
+  as(org);
   expect((await call('POST', `/${id}/exec`, { cmd: ['true'] })).body.exit_code).toBe(0);
 });
 

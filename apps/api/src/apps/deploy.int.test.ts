@@ -65,6 +65,73 @@ describe('a deploy', () => {
     await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
   });
 
+  dbTest('a revoked Apps grant pauses queued work; restoring it resumes the same deployment', async () => {
+    const { K, cfgJson, setConfig } = await import('../config');
+    const { kickApps } = await import('./worker');
+    const grants = cfgJson<Record<string, { apps?: boolean | number }>>(K.ORG_OVERRIDES);
+    const capacity = TUNING.perProcess;
+    TUNING.perProcess = 0;
+    const a = await rig.create('nginx:1.27-grant', 'grant');
+    try {
+      for (const grant of [undefined, false, 0]) {
+        const { apps: _apps, ...rest } = grants[rig.org];
+        await setConfig(K.ORG_OVERRIDES, { ...grants, [rig.org]: grant === undefined ? rest : { ...rest, apps: grant } }, 'apps-rig');
+        const [due] = await pg`UPDATE app_deployments SET run_at = now() WHERE id = ${a.d} RETURNING run_at::text`;
+        TUNING.perProcess = capacity;
+        kickApps();
+        await rig.until('the worker to evaluate this grant', async () => {
+          const [row] = await pg`SELECT run_at::text, lease_owner FROM app_deployments WHERE id = ${a.d}`;
+          return row.run_at !== due.run_at && row.lease_owner === null;
+        });
+        const held = await rig.release(a.d);
+        expect([held.status, held.template_id, held.sandbox_id]).toEqual(['queued', null, null]);
+      }
+    } finally {
+      TUNING.perProcess = capacity;
+      await setConfig(K.ORG_OVERRIDES, grants, 'apps-rig');
+      await pg`UPDATE app_deployments SET run_at = now() WHERE id = ${a.d}`;
+      kickApps();
+    }
+    expect((await rig.ended(a.d)).status).toBe('live');
+    // Cleanup remains allowed even if access is revoked after deletion.
+    await rig.call('DELETE', `/${a.id}`);
+    await setConfig(K.ORG_OVERRIDES, {}, 'apps-rig');
+    try { await rig.settled(a.id); }
+    finally { await setConfig(K.ORG_OVERRIDES, grants, 'apps-rig'); }
+  });
+
+  dbTest('revoking Apps during a release command retires its VM without creating the application VM', async () => {
+    const { K, cfgJson, setConfig } = await import('../config');
+    const { __setAppsPauseForTests } = await import('./worker');
+    const grants = cfgJson<Record<string, object>>(K.ORG_OVERRIDES);
+    let releaseVm = '';
+    __setAppsPauseForTests(async (point, d) => {
+      if (point !== 'release:taken') return;
+      releaseVm = d.releaseSandboxId ?? '';
+      await setConfig(K.ORG_OVERRIDES, {}, 'apps-rig');
+    });
+    let id = '';
+    try {
+      const a = await rig.call('POST', '/', { slug: `revoke-release-${Date.now()}`, source: { kind: 'image', image: 'nginx:1.27-release-grant' }, port: 80, release_cmd: ['true'] });
+      expect(a.status).toBe(201);
+      id = a.body.id;
+      await rig.until('the release command to run', async () => rig.ran.length > 0);
+      await rig.until('the release VM to be deleted while revoked', async () => {
+        const [vm] = await pg`SELECT deleted_at FROM sandboxes WHERE id = ${releaseVm}`;
+        return vm?.deleted_at;
+      });
+      await rig.until('the worker to record release VM retirement', async () => !(await rig.release(a.body.deployment.id)).release_sandbox_id);
+      const d = await rig.release(a.body.deployment.id);
+      expect(d.sandbox_id).toBeNull();
+      expect(d.release_sandbox_id).toBeNull();
+      expect((await pg`SELECT id FROM sandboxes WHERE metadata->>'app_id' = ${id} AND NOT metadata ? 'app_release_cmd'`)).toHaveLength(0);
+    } finally {
+      __setAppsPauseForTests(null);
+      await setConfig(K.ORG_OVERRIDES, grants, 'apps-rig');
+      if (id) { await rig.call('DELETE', `/${id}`); await rig.settled(id); }
+    }
+  });
+
   dbTest('waits while flags.apps_enabled is off, and goes on when it is back', async () => {
     const { K, setConfig } = await import('../config');
     const { kickApps } = await import('./worker');
@@ -213,6 +280,17 @@ describe('cancel and delete', () => {
     });
   }
 
+  dbTest('a delete is audited once, and a second one finds no app', async () => {
+    const a = await rig.create('web:1', 'audited');
+    await rig.ended(a.d);
+    const first = await rig.call('DELETE', `/${a.id}`);
+    const second = await rig.call('DELETE', `/${a.id}`);
+    expect([first, second]).toMatchObject([{ status: 200, body: { id: a.id, state: 'deleted' } }, { status: 404, body: { error: 'app not found' } }]);
+    expect((await pg`SELECT resource_type, status FROM audit_events WHERE resource_id = ${a.id} AND action = 'app.delete'`).map((e) => ({ ...e })))
+      .toEqual([{ resource_type: 'app', status: 'ok' }]);
+    await rig.settled(a.id);
+  });
+
   dbTest('an app deleted while a step cleans up its old release leaves no template', async () => {
     const { __setAppsPauseForTests } = await import('./worker');
     let reached!: () => void, go!: () => void;
@@ -234,10 +312,14 @@ describe('cancel and delete', () => {
     await rig.ended(a.d);
     await rig.settled(a.id); // the worker has let go of it: the sweep leaves a release that is being worked on
     await pg`UPDATE apps SET deleted_at = now(), current_sandbox_id = NULL WHERE id = ${a.id}`;
+    // Its alerts go with it: deleting an app only marks the row, so no cascade takes them.
+    await pg`INSERT INTO app_alert_events (id, app_id, org_id, kind) VALUES (${`ale_${a.id}`}, ${a.id}, ${rig.org}, 'app_down')`;
+    await pg`INSERT INTO app_alert_state (app_id, org_id, kind, state, since) VALUES (${a.id}, ${rig.org}, 'app_down', 'bad', now())`;
     const { sweepDeletedApps } = await import('./worker');
     expect(await sweepDeletedApps()).toBe(1);
     await rig.settled(a.id);
     expect([await rig.vms(), await rig.templates()]).toEqual([[], []]);
+    expect(await pg`SELECT app_id FROM app_alert_events WHERE app_id = ${a.id} UNION ALL SELECT app_id FROM app_alert_state WHERE app_id = ${a.id}`).toHaveLength(0);
     expect(await sweepDeletedApps()).toBe(0);
   });
 });

@@ -1,7 +1,7 @@
 // The site's chrome: one header and one footer for every Site page except the landing ("/", which keeps its own
-// tab bar and journey pane). Used by /blog, /blog/<slug>, /changelog, /contact, /design-system, /privacy, /terms,
-// /subprocessors and the 404. Server components; the Products disclosure and the phone menu are the client islands in
-// site-nav.tsx. Links come from lib/site-nav.ts; the Blog link appears only once a post is published.
+// tab bar and journey pane, and below 1024 px wears this header's actions and phone menu, site-actions.tsx). Used by
+// /blog, /blog/<slug>, /changelog, /contact, /design-system, /privacy, /terms, /subprocessors and the 404. Server
+// components; the Products disclosure and the phone menu are the client islands in site-nav.tsx. Links come from lib/site-nav.ts; the Blog link appears only once a post is published.
 //
 //   ■ PLATINUM   Products ▾  Pricing  Docs  Blog  Changelog  Contact        Sign in  [Start building]
 //
@@ -13,16 +13,12 @@ import './site.css';
 import '../_landing/grid.css';
 import type { ReactNode } from 'react';
 import BrandMenu from '@/components/brand-menu';
-import GitHubStar from '@/components/github-star';
 import { hasPosts } from '@/lib/blog-source';
-import { PRODUCTS, SIGN_IN, START, STATUS_PATH, footerColumns, headerLinks, type SiteSection } from '@/lib/site-nav';
+import { PRODUCTS, STATUS_PATH, footerColumns, headerLinks, type SiteSection } from '@/lib/site-nav';
 import { FooterStatus, ThemeSwitch } from './footer-bits';
-import { MobileMenu, ProductsMenu } from './site-nav';
-import { VOXELS } from '../design-system/voxels';
+import { ProductsMenu } from './site-nav';
+import { PRODUCT_ART, SiteActions } from './site-actions';
 import Row from '../_landing/row';
-
-/** Each product's voxel piece, drawn live (the --vox-* tones follow the theme), keyed by product id. */
-const PRODUCT_ART = Object.fromEntries(PRODUCTS.map((p) => [p.id, VOXELS.find((v) => v.id === p.art)?.art ?? null]));
 
 export function SiteHeader({ current = 'none' }: { current?: SiteSection }) {
   const links = headerLinks(hasPosts);
@@ -36,12 +32,7 @@ export function SiteHeader({ current = 'none' }: { current?: SiteSection }) {
             <a key={l.id} href={l.href} className="pt-site-link" aria-current={current === l.id ? 'page' : undefined}>{l.label}</a>
           ))}
         </nav>
-        <div className="pt-site-actions">
-          <GitHubStar className="pt-site-signin pt-site-star hit-area-y-3 hit-area-x-2" />
-          <a href={SIGN_IN.href} className="pt-site-signin hit-area-y-3 hit-area-x-2">{SIGN_IN.label}</a>
-          <a href={START.href} className="pt-btn-primary pt-site-start">{START.label}</a>
-          <MobileMenu products={PRODUCTS} art={PRODUCT_ART} links={links} current={current} signIn={SIGN_IN} start={START} />
-        </div>
+        <SiteActions links={links} current={current} />
       </div>
     </header>
   );

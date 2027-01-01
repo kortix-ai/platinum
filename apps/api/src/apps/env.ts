@@ -8,7 +8,8 @@
 // dashboard silently deleted every secret the app had.
 
 import { z } from 'zod';
-import { decrypt, encrypt } from '../secrets';
+import { canonicalJson } from '../idempotency';
+import { type EncryptedSecret, decrypt, encrypt } from '../secrets';
 import type { AppEnvValue, AppSource, appDeployments } from './schema';
 
 type EnvMap = Record<string, AppEnvValue>;
@@ -98,15 +99,51 @@ export function decryptEnv(env: StoredEnv): Record<string, string> {
 }
 
 /**
+ * Whether two stored secrets are one value. Sealed twice, one value is two texts, so the texts only tell that they are
+ * the same, never that they are not. Neither the values nor anything made from them leaves this function. A text that
+ * cannot be opened is only like itself: what it held is not known.
+ */
+export function sameSealed(a: EncryptedSecret, b: EncryptedSecret): boolean {
+  if (canonicalJson(a) === canonicalJson(b)) return true;
+  try { return decrypt(a) === decrypt(b); } catch { return false; }
+}
+const isObject = (v: unknown): v is object => typeof v === 'object' && v !== null && !Array.isArray(v);
+const isSecret = (v: unknown): v is { secret: EncryptedSecret } => isObject(v) && 'secret' in v;
+/**
+ * Whether two stored maps give an app the same variables, secret or not in the same way. Never throws: what a broken row
+ * has where a variable belongs is only like itself.
+ */
+export function sameEnv(a: StoredEnv, b: StoredEnv): boolean {
+  const x = a ?? {}, y = b ?? {};
+  if (!isObject(x) || !isObject(y)) return canonicalJson(x) === canonicalJson(y);
+  return Object.keys(x).length === Object.keys(y).length && Object.entries(x).every(([k, v]) => {
+    if (!Object.hasOwn(y, k)) return false;
+    const w = y[k]!;
+    return isSecret(v) && isSecret(w) ? sameSealed(v.secret, w.secret) : canonicalJson(v) === canonicalJson(w);
+  });
+}
+/** Whether two sources are the same, with the same token. An image is the same with another login: that only fetches it. */
+export function sameSource(a: AppSource, b: AppSource): boolean {
+  if (a.kind === 'image' && b.kind === 'image') return a.image === b.image;
+  if (a.kind !== 'git' || b.kind !== 'git' || !a.token_enc || !b.token_enc) return canonicalJson(a) === canonicalJson(b);
+  const { token_enc: x, ...restA } = a, { token_enc: y, ...restB } = b;
+  return canonicalJson(restA) === canonicalJson(restB) && sameSealed(x, y);
+}
+
+/** The names of the variables marked secret. */
+export const secretNames = (env: StoredEnv): string[] =>
+  Object.entries(normalized(env)).flatMap(([k, v]) => ('secret' in v ? [k] : []));
+
+/**
  * The secret values of `envs`, for redact.ts. Throws when one cannot be
  * decrypted: what may print it must then not be shown, as it could not be found.
  */
 export const secretsOf = (...envs: StoredEnv[]): string[] =>
   envs.flatMap((env) => Object.values(normalized(env))).flatMap((v) => 'secret' in v ? [decrypt(v.secret)] : []);
 
-/** The token stored with a git source, the same way. A connection's is not here: a build is given that when it starts. */
+/** The token or password stored with a source, the same way. A connection's is not here: a build is given that when it starts. */
 export const sourceSecrets = (source: AppSource | null | undefined): string[] =>
-  source?.kind === 'git' && source.token_enc ? [decrypt(source.token_enc)] : [];
+  (source?.kind === 'git' || source?.kind === 'image') && source.token_enc ? [decrypt(source.token_enc)] : [];
 
 /** Every secret a release was given, for redact.ts, or null when one cannot be decrypted. Not a connection's token (see above). */
 export function releaseSecrets(d: Pick<typeof appDeployments.$inferSelect, 'buildEnv' | 'envSnapshot' | 'source'>): string[] | null {

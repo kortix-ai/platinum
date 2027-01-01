@@ -13,7 +13,7 @@
 import { pgTable, text, integer, jsonb, timestamp, uniqueIndex, index, primaryKey } from 'drizzle-orm/pg-core';
 import { sql } from 'drizzle-orm';
 import { bauthOrganization } from '../auth/schema';
-import type { AgentDefinition } from './config';
+import type { AgentDefinition, SessionOverrides } from './config';
 
 /** An agent: a stable id and name. Its configuration is in agent_versions. */
 export const agents = pgTable('agents', {
@@ -84,6 +84,12 @@ export const agentSessions = pgTable('agent_sessions', {
   journalSeq: integer('journal_seq').notNull().default(0),
   lifecycle: jsonb('lifecycle').$type<Record<string, unknown>[]>().notNull().default([]),
   mounts: jsonb('mounts').$type<{ volume: string; path: string; read_only: boolean }[]>().notNull().default([]),
+  // What this session changes of its agent (config.ts effectiveConfig), and its
+  // own variables: a JSON object, encrypted, since clients put credentials there.
+  overrides: jsonb('overrides').$type<SessionOverrides>().notNull().default({}),
+  envEnc: jsonb('env_enc').$type<{ n: string; c: string }>(),
+  // The session this one is a fork of, and its last event at that moment.
+  forkedFrom: jsonb('forked_from').$type<{ session_id: string; at_seq: number }>(),
   // Where the control plane reaches the worker: its private preview URL, and
   // the preview token for it (encrypted). Null until the worker is exposed.
   workerUrl: text('worker_url'),
@@ -134,4 +140,6 @@ export const agentSessionBlobs = pgTable('agent_session_blobs', {
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
 }, (t) => ({
   pk: primaryKey({ columns: [t.sessionId, t.blob] }),
+  // A fork names the objects of the session it came from: a delete asks who else does.
+  keyIdx: index('agent_session_blobs_key_idx').on(t.storageKey),
 }));

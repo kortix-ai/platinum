@@ -106,6 +106,9 @@ log "host-agent built: $stamp"
 # 2. prod's Cloud Hypervisor (a read: scp of the installed binary)
 if [ -n "${CH_BIN:-}" ]; then cp "$CH_BIN" "$B/cloud-hypervisor"
 else scp -q -i "$PROD_KEY" "${SSHO[@]}" "$PROD_CH_HOST:/usr/local/bin/cloud-hypervisor" "$B/cloud-hypervisor"; fi
+# cp and scp keep the source's mode, and deploy-ch.sh runs the staged copy: 2026-12-25 a 0644 copy
+# failed every lane roll as "Permission denied is not v52".
+chmod 0755 "$B/cloud-hypervisor"
 ch_sha=$(sha256 "$B/cloud-hypervisor")
 case "$ch_sha" in "$CH_WANT"*) ;; *) die "CH from ${CH_BIN:-$PROD_CH_HOST} is ${ch_sha:0:12}, wanted $CH_WANT" ;; esac
 require=$(sed -n 's/^REQUIRE="\${PT_CH_REQUIRE:-\(.*\)}"$/\1/p' "$WORK/tree/infra/deploy-ch.sh")

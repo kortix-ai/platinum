@@ -1,0 +1,60 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-release-cmd-mcp",
+  "pr": 4789,
+  "commit": "324093072a6eceac9c2709a7487925d83159543e",
+  "claim": "app_deploy gives an app the release command an agent sends: 1 of 1 ran before the app was live, where main dropped it without a word.",
+  "metrics": [
+    {
+      "name": "release commands sent through app_deploy that the app got and ran before it was live",
+      "unit": "commands",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "apps.mcp_release_cmd: app_get and the release's log, on main c2a78e3fd and on this commit, on real VMs"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_mcp.py::apps.mcp_release_cmd",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.mcp_release_cmd",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on main c2a78e3fd: app_get shows None, want ['sh', '-c', 'echo giga-mcp-ran'], and the release's log has no output of the command"
+    },
+    {
+      "id": "packages/mcp/test/appReleaseCmd.test.ts",
+      "kind": "unit",
+      "command": "cd packages/mcp && bun test test/appReleaseCmd.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's appTools.ts at c2a78e3fd: 0 pass, 2 fail; the edit is sent as {} instead of { release_cmd }, and no answer says that a command may have run"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "324093072a6eceac9c2709a7487925d83159543e",
+      "result": "pass",
+      "detail": "apps.mcp_release_cmd passed through this commit's hosted handler on real VMs, one run, 66.3 s: a release ran its command and went live, app_get showed the command, and one whose command exits 7 answered with an error that says the command may have run, with the old release still serving.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.mcp_release_cmd, 2026-12-21 15:12 to 15:13 UTC"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "stop, rollback and delete while a command runs, over MCP on real VMs",
+      "why": "the unit tests cover what the tools say; apps.cli_release_cmd cancels a running command on real VMs"
+    },
+    {
+      "what": "a command with a credential in it, over MCP on real VMs",
+      "why": "a unit test covers the masking in app_get"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Apps keep the release command they have, and the API still takes it."
+}

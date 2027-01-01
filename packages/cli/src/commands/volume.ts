@@ -21,7 +21,7 @@ import { Readable } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
 import { NotFoundError, Sandbox, VolumeBusyError, VolumeMountSpec, VOLUME_CONVERT_TARGETS, type Volume, type VolumeConvertRun, type VolumeConvertTarget, type CommitResult, type VolumeFileEntry, type VolumeSourceInput } from '@platinum-dev/sdk';
 import { GLOBAL_ARGS, handler, note, promptHidden, sdk, spinner, viaSdk, resourceIdSegment } from '../util';
-import { render, paint, type Column } from '../output';
+import { render, paint, termLines, termSafe, type Column } from '../output';
 import { CliError, type Ctx } from '../context';
 import { mountCommands } from './volumeMount';
 
@@ -178,9 +178,9 @@ function noteCommit(ctx: Ctx, what: string, r: CommitResult | null | undefined):
   if (!r) return void note(ctx, paint.green('✓') + ` ${what}`);
   note(ctx, paint.green('✓') + ` ${what} → ${r.commit_id} (${r.outcome}${r.duration_ms !== undefined ? `, ${r.duration_ms} ms` : ''})`);
   const shown = r.overwritten?.length ?? 0;
-  for (const o of r.overwritten ?? []) note(ctx, paint.yellow('  overwrote ') + `${o.path} ${paint.dim(`(${o.reason})`)}`);
+  for (const o of r.overwritten ?? []) note(ctx, paint.yellow('  overwrote ') + `${termSafe(o.path)} ${paint.dim(`(${termSafe(o.reason)})`)}`);
   if ((r.overwritten_count ?? 0) > shown) note(ctx, paint.yellow(`  … and ${r.overwritten_count - shown} more`));
-  for (const s of r.skipped ?? []) note(ctx, paint.dim('  skipped ') + `${s.path} ${paint.dim(`(${s.reason})`)}`);
+  for (const s of r.skipped ?? []) note(ctx, paint.dim('  skipped ') + `${termSafe(s.path)} ${paint.dim(`(${termSafe(s.reason)})`)}`);
 }
 
 /** Run an SDK call; a `volume_busy` also names every process holding the mount. */
@@ -288,7 +288,7 @@ const sourceShow = defineCommand({
     if (!s) throw new CliError(`no bucket is connected to ${args.name}`, `pt vol source connect ${args.name} --bucket NAME`);
     render(s, ctx.output, ctx.output === 'table' ? SOURCE_COLS : undefined);
     if (ctx.output === 'table' && s.last_run?.problems.length) {
-      process.stdout.write('\n' + s.last_run.problems.map((p) => `${p.path}  ${paint.dim(p.reason)}`).join('\n') + '\n');
+      process.stdout.write('\n' + s.last_run.problems.map((p) => `${termSafe(p.path)}  ${paint.dim(termSafe(p.reason))}`).join('\n') + '\n');
     }
   }, { resourceIds: false }),
 });
@@ -976,7 +976,7 @@ function emitRun(ctx: Ctx, name: string, r: VolumeConvertRun) {
     : r.state === 'interrupted' ? `conversion interrupted; run \`pt vol convert ${name} ${r.to}\` again to resume`
     : r.result === 'converted' || r.result === 'already' ? `${volumeLabel(r.to ?? r.type)}${r.live_mounts ? ` (${r.live_mounts} running sandbox${r.live_mounts === 1 ? '' : 'es'} switched, writes paused ${r.pause_ms ?? 0} ms)` : ''}`
     : `not converted: ${r.result}${r.step ? ` at ${r.step}` : ''}`;
-  note(ctx, `${name}: ${how}${r.detail && r.result !== 'converted' ? paint.dim(`\n  ${r.detail}`) : ''}`);
+  note(ctx, `${name}: ${how}${r.detail && r.result !== 'converted' ? paint.dim(`\n  ${termLines(r.detail)}`) : ''}`);
   emit(ctx, r);
 }
 

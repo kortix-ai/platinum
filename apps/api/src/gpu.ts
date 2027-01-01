@@ -1,4 +1,6 @@
-// What a sandbox with GPUs may do (docs: DEPLOY.md, GPU support).
+// EXPERIMENTAL GPU sandbox prototype (docs: DEPLOY.md, GPU support).
+// Off by default via the existing admin-only organization gpuEnabled grant;
+// not a hosted GPU offering. Do not add a second flag beside that grant.
 //
 // A GPU is a whole PCI device handed to one VM by its host (host-agent gpu.go).
 // Its state lives in the device, so nothing that saves, copies or moves a
@@ -9,6 +11,7 @@ import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { hosts } from './db/schema';
 import { gpuModelsOf, hostGpus, hostServesGpuType } from './gpuModels';
+import { GPU_TEMPLATE_NAME } from './gpuTemplate';
 import { resolveRegionToDatacenters } from './regions';
 import { pgTextArray } from './scheduler';
 
@@ -16,9 +19,14 @@ import { pgTextArray } from './scheduler';
 export const CPU_MAX_WITHOUT_GPU = 16;
 export const RAM_MAX_MB_WITHOUT_GPU = 32768;
 
+/** The commands that boot a sandbox with GPUs; the other boots are refused here. */
+export const GPU_BOOT_OPS: readonly string[] = ['sandbox.create', 'sandbox.start', 'sandbox.resume', 'sandbox.restore_from_backup', 'sandbox.resize_boot'];
+
 type Sbx = { orgId: string; gpus?: number | null };
 
-/** Does the org have GPU access? The one switch: POST /internal/admin/orgs/:id/gpu-enabled. */
+/** EXPERIMENTAL feature metadata: gpuEnabled defaults off (absent/false).
+ * The one opt-in: POST /internal/admin/orgs/:id/gpu-enabled {"enabled":true}.
+ * Read by boot admission and mirrored in /v1/auth/me features.gpuEnabled. */
 async function gpuEnabled(orgId: string): Promise<boolean> {
   const [row] = (await db.execute(sql`
     SELECT COALESCE(metadata->>'gpuEnabled' = 'true', false) AS on FROM bauth_organization WHERE id = ${orgId} LIMIT 1`)) as any[];
@@ -34,6 +42,13 @@ export const gpuBootAllowedSql = () => sql`(s.gpus = 0 OR EXISTS (
          SELECT 1 FROM bauth_organization o WHERE o.id = s.org_id AND o.metadata->>'gpuEnabled' = 'true'))`;
 
 /**
+ * Whether rows of a template list are for `orgId`: a global GPU template (`cuda`, `cuda-pytorch-...`, gpuTemplate.ts)
+ * is listed only to an org with access. An org's own templates, whatever their name, are always its to see.
+ */
+export const gpuTemplateListedSql = (orgId: string) => sql`(NOT (org_id IS NULL AND name ~* ${GPU_TEMPLATE_NAME.source})
+  OR EXISTS (SELECT 1 FROM bauth_organization o WHERE o.id = ${orgId} AND o.metadata->>'gpuEnabled' = 'true'))`;
+
+/**
  * The answer to a boot with GPUs for an org without access, or null. Asked by
  * every route that boots one, not only create: an org switched off keeps what
  * is running and starts nothing. `bypass`: the admin token creates anywhere.
@@ -45,6 +60,13 @@ export async function gpuAccessRefusal(sbx: Sbx, bypass = false) {
     code: 'gpu_not_enabled', requested_gpus: sbx.gpus,
   } as const;
 }
+
+/** The 409 body of a create with GPUs and no template, where no template with the driver is ready. */
+export const GPU_TEMPLATE_UNAVAILABLE = {
+  error: 'No GPU template is ready here, so nothing was started: a sandbox from the usual default would hold a GPU without its driver. '
+    + 'Name a template with the NVIDIA driver in `template`, or ask the operator to publish cuda-pytorch.',
+  code: 'gpu_template_unavailable',
+} as const;
 
 /** The 409 body of an operation a sandbox with GPUs cannot do, or null. `instead`: what does work. */
 export function gpuUnsupported(sbx: Pick<Sbx, 'gpus'>, what: string, instead: string) {

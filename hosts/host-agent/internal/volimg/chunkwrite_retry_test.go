@@ -257,6 +257,18 @@ func (c *latentCatalog) Stored(ctx context.Context, org, vol, upload string, ref
 	return c.memCatalog.Stored(ctx, org, vol, upload, refs)
 }
 
+// claimsWithin is the most claims one lane can begin before it has spent
+// budget, with a catalog that takes at least delay to answer each: one at
+// first, then one more in flight than were answered, never more than the
+// write's width. On a busy machine a claim takes longer and fewer fit, so this
+// holds there too; a limit on how long the claims took does not.
+func claimsWithin(budget, delay time.Duration) (n int) {
+	for spent := time.Duration(0); spent < budget; spent += delay {
+		n = min(2*n+1, n+claimWidthMax)
+	}
+	return n
+}
+
 // main2, 2026-10-28: a backlog of thousands of chunks behind a catalog
 // that answers every claim slowly. The write asks in claims of at most
 // catalogClaimMax, stops asking once it has spent catalogBudget on claims
@@ -264,7 +276,8 @@ func (c *latentCatalog) Stored(ctx context.Context, org, vol, upload string, ref
 // the budget, not by claims x latency. Every block reads back.
 func TestChunkedBacklogBehindSlowCatalog(t *testing.T) {
 	old := catalogBudget
-	catalogBudget = 300 * time.Millisecond
+	// Five answers: with four the claim gate stays open and the registrar idle.
+	catalogBudget = 250 * time.Millisecond
 	t.Cleanup(func() { catalogBudget = old })
 	f := newRetryFixture(48<<20, 4)
 	small := NewChunker(CDCParams{Min: 256, Avg: 1024, Max: 4096}) // tens of thousands of chunks
@@ -284,18 +297,14 @@ func TestChunkedBacklogBehindSlowCatalog(t *testing.T) {
 	}
 	unbounded := time.Duration((res.NewChunks+catalogClaimMax-1)/catalogClaimMax) * cat.delay
 	// The budget is the time a claim is in flight, per lane: the planner's and
-	// the registrar's each spend catalogBudget and run over by the claims in
-	// flight when it ran out (one delay), never by a multiple of the width.
-	cat.bmu.Lock()
-	busy := cat.busy
-	cat.bmu.Unlock()
-	if limit := 2*(catalogBudget+cat.delay) + 100*time.Millisecond; busy > limit {
-		t.Fatalf("claims were in flight %s, past two lanes' %s budget (limit %s)", busy, catalogBudget, limit)
+	// the registrar's each begin claims until they have spent catalogBudget.
+	if n, most := int(cat.claims.Load()), 2*claimsWithin(catalogBudget, cat.delay); n > most {
+		t.Fatalf("%d claims, two lanes begin at most %d in a %s budget", n, most, catalogBudget)
 	}
-	if busy < catalogBudget/2 {
-		t.Fatalf("claims were in flight only %s: the budget was never reached", busy)
+	if res.CatalogClaims < catalogBudget {
+		t.Fatalf("the planner's claims were in flight only %s: the budget was never reached", res.CatalogClaims)
 	}
-	if n := cat.stored.Load(); time.Duration(n)*cat.delay > catalogBudget+cat.delay {
+	if n := cat.stored.Load(); time.Duration(n-1)*cat.delay >= catalogBudget {
 		t.Fatalf("%d reports past a %s budget", n, catalogBudget)
 	}
 	if cat.claims.Load() == 0 || cat.stored.Load() == 0 {

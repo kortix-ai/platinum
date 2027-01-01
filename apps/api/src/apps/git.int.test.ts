@@ -2,7 +2,7 @@
 // routes, with a real git repository behind a real ref advertisement
 // (apps/testRig.ts for the rest). Run: bun test src/apps/git.int.test.ts
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, spyOn } from 'bun:test';
-import { createHmac } from 'node:crypto';
+import { createHmac, generateKeyPairSync } from 'node:crypto';
 import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -23,11 +23,16 @@ const commit = (text: string) => { git('commit', '-q', '--allow-empty', '-m', te
 let server: ReturnType<typeof Bun.serve>;
 let repo = '';
 const TOKEN = 'tok3n';
+/** The credentials the repositories' server was sent. */
+const sent: string[] = [];
 /** What /slow waits for before it answers, and who to tell that it was asked. */
 let slow = Promise.resolve(), slowAsked = () => {};
+/** Whether /slow reads the refs before it waits, or after. */
+let slowReadsFirst = false;
 /** /slow does not answer until `answer`; `asked` is when it has been asked. */
-function holdSlow(): { asked: Promise<void>; answer: () => void } {
+function holdSlow({ madeFirst = false } = {}): { asked: Promise<void>; answer: () => void } {
   let answer!: () => void;
+  slowReadsFirst = madeFirst;
   slow = new Promise((r) => { answer = r; });
   return { asked: new Promise((r) => { slowAsked = r; }), answer };
 }
@@ -40,14 +45,16 @@ beforeAll(async () => {
   git('tag', '-a', 'v1', '-m', 'annotated'); git('tag', 'light');
   commit('after the tags'); git('checkout', '-q', 'trunk');
   server = Bun.serve({ port: 0, hostname: '127.0.0.1', async fetch(req) {
-    const u = new URL(req.url);
+    const u = new URL(req.url), auth = req.headers.get('authorization');
+    if (auth) sent.push(auth);
     if (u.pathname === '/old/info/refs') return Response.redirect(`${u.origin}/repo/info/refs${u.search}`, 301);
     if (u.pathname === '/private/info/refs' && req.headers.get('authorization') !== `Basic ${btoa(`x-access-token:${TOKEN}`)}`) return new Response('', { status: 401 });
     if (u.pathname === '/broken/info/refs') return new Response('', { status: 503 });
     if (u.pathname === '/page/info/refs') return new Response('<!doctype html><p>not git</p>');
-    if (u.pathname === '/slow/info/refs') { slowAsked(); await slow; }
     if (!['/repo/info/refs', '/private/info/refs', '/slow/info/refs'].includes(u.pathname)) return new Response('', { status: 404 });
-    const refs = Bun.spawnSync(['git', 'upload-pack', '--stateless-rpc', '--advertise-refs', dir]).stdout;
+    const read = () => Bun.spawnSync(['git', 'upload-pack', '--stateless-rpc', '--advertise-refs', dir]).stdout;
+    let refs = read();
+    if (u.pathname === '/slow/info/refs') { const first = slowReadsFirst, held = slow; slowAsked(); await held; if (!first) refs = read(); }
     return new Response(Buffer.concat([Buffer.from('001e# service=git-upload-pack\n0000'), refs]));
   } });
   repo = `http://127.0.0.1:${server.port}`;
@@ -82,6 +89,46 @@ describe('reading a ref', () => {
       expect(r.body.error).toContain(says);
     }
     expect(await pg`SELECT 1 FROM apps WHERE org_id = ${rig.org}`).toHaveLength(0);
+  });
+
+  dbTest('a GitHub connection\'s token goes to GitHub alone, whatever address the app names', async () => {
+    const { encryptJson } = await import('../secrets');
+    const id = `gc_${rig.org}`;
+    await pg`INSERT INTO git_connections (id, org_id, provider, kind, token_enc) VALUES (${id}, ${rig.org}, 'github', 'pat', ${pg.json(encryptJson({ pat: TOKEN }) as any)})`;
+    try {
+      sent.length = 0;
+      for (const at of [`${repo}/private`, 'http://github.com/acme/web', 'https://github.com.example.net/acme/web']) {
+        const r = await rig.call('POST', '/', { slug: rig.slug(), port: 80, source: { kind: 'git', repo: at, connection_id: id } });
+        expect([at, r.status, r.body.code, r.body.hint]).toEqual([at, 400, 'bad_source', expect.stringContaining('source.token')]);
+      }
+      expect(sent).toEqual([]);
+    } finally { await pg`DELETE FROM git_connections WHERE id = ${id}`; }
+  });
+
+  dbTest('a connection GitHub no longer accepts is the caller\'s to fix; GitHub failing is not', async () => {
+    const { K, setConfig, resetConfig } = await import('../config');
+    const id = `gc_${rig.org}`, key = generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }) as string;
+    await setConfig(K.GITHUB_APP_ID, '4242', 'apps-git'); await setConfig(K.GITHUB_APP_PRIVATE_KEY, key, 'apps-git');
+    await pg`INSERT INTO git_connections (id, org_id, provider, kind, installation_id) VALUES (${id}, ${rig.org}, 'github', 'github_app_installation', 987654)`;
+    const real = globalThis.fetch;
+    let answer: [number, string] = [404, 'Not Found'];
+    const spy = spyOn(globalThis, 'fetch').mockImplementation(((to: any, init: any) => String(to) === 'https://api.github.com/app/installations/987654/access_tokens'
+      ? Promise.resolve(Response.json({ message: answer[1] }, { status: answer[0] })) : real(to, init)) as any);
+    try {
+      for (const [says, status, code] of [
+        [[404, 'Not Found'], 400, 'bad_source'], [[403, 'This installation has been suspended'], 400, 'bad_source'],
+        [[403, 'API rate limit exceeded'], 502, 'git_unreachable'], [[503, 'unavailable'], 502, 'git_unreachable'],
+      ] as const) {
+        answer = [...says];
+        const r = await rig.call('POST', '/', { slug: rig.slug(), port: 80, source: { kind: 'git', repo: 'https://github.com/acme/web', connection_id: id } });
+        expect([says[1], r.status, r.body.code]).toEqual([says[1], status, code]);
+        if (status === 400) expect(r.body.hint).toContain('Connect GitHub again');
+      }
+    } finally {
+      spy.mockRestore();
+      await pg`DELETE FROM git_connections WHERE id = ${id}`;
+      await resetConfig(K.GITHUB_APP_ID, 'apps-git'); await resetConfig(K.GITHUB_APP_PRIVATE_KEY, 'apps-git');
+    }
   });
 
   dbTest('a stored token is kept for its own repository and never goes to another', async () => {
@@ -125,6 +172,44 @@ describe('what is built', () => {
   });
 });
 
+describe('who builds it', () => {
+  dbTest('Railpack, with the build variables, unless the app names a Dockerfile or the host was not rolled', async () => {
+    const { RAILPACK_FENCE } = await import('../api/templates');
+    const { NO_OWN_STORE_HOST, NO_RAILPACK_HOST, NO_ROOM_HOST } = await import('../buildRetry');
+    const rolled = (yes: boolean) => pg`UPDATE hosts SET metadata = (metadata - 'railpackV') || ${pg.json(yes ? { railpackV: 1 } : {})} WHERE id = ${rig.host}`;
+    const sent = (d: any) => { const p = rig.built.get(d.template_id); return [p.op, p.builder, p.dockerfile, p.buildEnv]; };
+    const build_env = { MODE: { value: 'prod' }, KEY: { value: 'k', secret: true } }, env = { MODE: 'prod', KEY: 'k' };
+    await rolled(true);
+    try {
+      const a = await rig.create('unused', 'rp', { source: { kind: 'git', repo: `${repo}/repo` }, build_env });
+      const first = await rig.ended(a.d);
+      expect(sent(first)).toEqual(['template.build_from_git', 'railpack', RAILPACK_FENCE, env]);
+      expect(rig.built.get(first.template_id)).toMatchObject({ buildSecrets: ['KEY'], noDockerfile: true });
+      const deploy = async (source: Record<string, unknown>) => {
+        const r = await rig.call('PATCH', `/${a.id}`, { source });
+        return sent(await rig.ended((r.body.deployment ?? (await rig.call('POST', `/${a.id}/deploy`)).body.deployment).id));
+      };
+      expect(await deploy({ kind: 'git', repo: `${repo}/repo`, dockerfile: 'deploy/Dockerfile' })).toEqual(['template.build_from_git', undefined, 'deploy/Dockerfile', env]);
+      const context_s3_key = 'build-contexts/01M8KNMSHBBP55RPEQV5ZTCJDK.tar.gz';
+      expect(await deploy({ kind: 'source', context_s3_key })).toEqual(['template.build_from_context', 'railpack', 'Dockerfile', env]);
+      // The same app on a host whose agent was rolled back: its own Dockerfile or a refusal, never nixpacks.
+      await rolled(false);
+      expect(await deploy({ kind: 'git', repo: `${repo}/repo` })).toEqual(['template.build_from_git', undefined, 'Dockerfile', env]);
+      // It has none, and the app says so in words that help: not a build step's failure.
+      rig.builds.set(`${repo}/repo`, { fail: NO_RAILPACK_HOST });
+      const failed = await rig.ended((await rig.call('PATCH', `/${a.id}`, { build_env: { MODE: { value: 'x' } } })).body.deployment.id);
+      expect(failed.error).toMatchObject({ code: 'build_failed', message: 'the app has no Dockerfile, and no host can build without one yet', hint: expect.stringContaining('Add a Dockerfile') });
+      // Nor is it when no host had room for the build, or a store to give it.
+      for (const [fail, message] of [[NO_ROOM_HOST, 'no host has room for this build right now'], [NO_OWN_STORE_HOST, 'no host can take this build right now']] as const) {
+        rig.builds.set(`${repo}/repo`, { fail });
+        const d = await rig.ended((await rig.call('POST', `/${a.id}/deploy`)).body.deployment.id);
+        expect(d.error).toMatchObject({ code: 'build_failed', message, hint: expect.stringContaining('Nothing is wrong with the app') });
+      }
+      await rig.call('DELETE', `/${a.id}`);
+    } finally { rig.builds.delete(`${repo}/repo`); await rolled(false); }
+  });
+});
+
 describe('the commit is of the source that is deployed', () => {
   dbTest('a deploy that waited for a repository the app no longer uses deploys what it uses now', async () => {
     const a = await rig.create('unused', 'slow', { source: { kind: 'git', repo: `${repo}/slow` } });
@@ -149,6 +234,25 @@ describe('the commit is of the source that is deployed', () => {
     await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
   });
 
+  dbTest('a variable sent along with the source and the token the app has ships the commit that is live, and leaves a rollback\'s pause', async () => {
+    const source = { kind: 'git', repo: `${repo}/private`, ref: 'trunk', token: TOKEN }, a = await rig.create('unused', 'same-token', { source });
+    const first = await rig.ended(a.d), was = first.commit.sha;
+    commit('nobody deployed this');
+    const edit = async (body: object) => rig.ended((await rig.call('PATCH', `/${a.id}`, body)).body.deployment.id);
+    const d = await edit({ source, env_mode: 'merge', runtime_env: { ONE: { value: '1' } } });
+    expect([d.status, d.trigger, d.commit.sha, d.template_id]).toEqual(['live', 'env', was, first.template_id]);
+    // By itself it is no edit at all.
+    expect((await rig.call('PATCH', `/${a.id}`, { source })).body.redeploy_queued).toBe(false);
+    await rig.ended((await rig.call('POST', `/${a.id}/rollback`, { to_release: 1 })).body.deployment.id);
+    const paused = async () => (await rig.app(a.id)).auto_deploy_hold;
+    const after = await edit({ source, env_mode: 'merge', runtime_env: { TWO: { value: '2' } } });
+    expect([after.trigger, after.commit.sha, await paused()]).toEqual(['env', was, 'rollback']);
+    // Another branch is another source: it goes to that commit, and ends the pause.
+    const moved = await edit({ source: { ...source, ref: 'feature/x' } });
+    expect([moved.trigger, moved.commit.sha, await paused()]).toEqual(['manual', git('rev-parse', 'feature/x'), null]);
+    await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+  });
+
   dbTest('a push still on its way when the app was given another source deploys nothing', async () => {
     const { handleGitPush } = await import('../api/apps');
     const a = await rig.create('unused', 'push', { source: { kind: 'git', repo: `${repo}/repo`, ref: 'trunk' } });
@@ -168,6 +272,120 @@ describe('the commit is of the source that is deployed', () => {
     expect(await (await pushed).json()).toEqual({ ok: true, ignored: 'the app is built from something else now' });
     expect(await pg`SELECT 1 FROM app_deployments WHERE app_id = ${a.id}`).toHaveLength(2);
     await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+  });
+});
+
+describe('one push, one deploy', () => {
+  /** An app on trunk, live, and a way to deliver pushes to it. */
+  async function pushed() {
+    const { handleGitPush } = await import('../api/apps');
+    const a = await rig.create('unused', 'once', { source: { kind: 'git', repo: `${repo}/repo`, ref: 'trunk' } });
+    await rig.ended(a.d);
+    const secret = (await rig.call('GET', `/${a.id}`)).body.git_webhook.secret;
+    const push = async (before: string, after?: string) => {
+      const raw = JSON.stringify({ ref: 'refs/heads/trunk', before, after });
+      return await (await new Hono().post('/:id', handleGitPush).request(`/${a.id}`, {
+        method: 'POST', body: raw, headers: { 'x-hub-signature-256': `sha256=${createHmac('sha256', secret).update(raw).digest('hex')}` },
+      })).json() as any;
+    };
+    const shas = async () => (await pg`SELECT commit->>'sha' AS sha FROM app_deployments WHERE app_id = ${a.id} ORDER BY seq`).map((r) => r.sha);
+    /** From now on the app is built from another path of the server. */
+    const from = (path: string) => pg`UPDATE apps SET source = ${pg.json({ kind: 'git', repo: `${repo}/${path}`, ref: 'trunk' })} WHERE id = ${a.id}`;
+    return { a, push, shas, from, end: async () => { await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id); } };
+  }
+
+  dbTest('a push delivered again, while it builds, once it is live, or by two webhooks at once, deploys nothing more', async () => {
+    const t = await pushed(), was = git('rev-parse', 'trunk'), now = commit('one push');
+    const both = await Promise.all([t.push(was, now), t.push(was, now)]);
+    const said = { ok: true, ignored: `commit ${now.slice(0, 7)} is deployed already` };
+    expect(both.filter((r) => r.deploying)).toHaveLength(1);
+    expect(both.filter((r) => r.ignored)).toEqual([said]);
+    const d = await rig.ended(both.find((r) => r.deploying).deployment.id);
+    expect([d.status, rig.built.get(d.template_id).commit]).toEqual(['live', now]);
+    expect(await t.push(was, now)).toEqual(said);
+    expect(await t.shas()).toEqual([was, now]);
+    await t.end();
+  });
+
+  dbTest('an older push that arrives last does not take the app back, and one that was missed is caught up with', async () => {
+    const t = await pushed(), one = git('rev-parse', 'trunk'), two = commit('two'), three = commit('three');
+    // `two` never arrived: `three` does not start from what the app runs, and is what the branch holds.
+    await rig.ended((await t.push(two, three)).deployment.id);
+    expect((await t.push(one, two)).ignored).toBe(`commit ${three.slice(0, 7)} is deployed already`);
+    expect(await t.shas()).toEqual([one, three]);
+    // The branch put back on purpose starts from what the app runs, and is followed.
+    git('reset', '-q', '--hard', two);
+    await rig.ended((await t.push(three, two)).deployment.id);
+    expect(await t.shas()).toEqual([one, three, two]);
+    await t.end();
+  });
+
+  dbTest('while the repository is down or silent nothing is queued, and the push can be sent again', async () => {
+    const { PUSH } = await import('../api/apps');
+    const t = await pushed(), one = git('rev-parse', 'trunk'), two = commit('older'), three = commit('newer'), was = { ...PUSH };
+    const refused = { code: 'git_unreachable', error: 'the git server answered 503' };
+    try {
+      await t.from('broken');
+      // Whether or not it starts from what the app runs, and one too long to name its commit.
+      for (const [before, after] of [[one, two], [two, three], [one]]) expect(await t.push(before!, after)).toEqual(refused);
+      await t.from('slow');
+      const { asked, answer } = holdSlow(); // never answered in time
+      PUSH.answerMs = 300;
+      const waiting = t.push(one, two);
+      await asked;
+      expect(await waiting).toMatchObject({ code: 'git_unreachable', error: expect.stringContaining('nothing was deployed') });
+      answer();
+    } finally { Object.assign(PUSH, was); }
+    expect(await t.shas()).toEqual([one]);
+    // Up again: the old push brings what the branch holds.
+    expect((await rig.ended((await t.push(one, two)).deployment.id)).commit.sha).toBe(three);
+    await t.end();
+  });
+
+  dbTest('an older push still waiting for the repository when a newer one is queued does not go after it', async () => {
+    const t = await pushed(), one = git('rev-parse', 'trunk'), two = commit('older');
+    await t.from('slow');
+    // The older push's answer is made while the branch is at `two`, and kept back until `three` is queued.
+    const { asked, answer } = holdSlow({ madeFirst: true });
+    const older = t.push(one, two);
+    await asked;
+    const three = commit('newer');
+    slow = Promise.resolve();
+    expect((await t.push(two, three)).deploying).toBe(true);
+    answer();
+    expect(await older).toEqual({ ok: true, ignored: `commit ${three.slice(0, 7)} is deployed already` });
+    expect(await t.shas()).toEqual([one, three]);
+    await t.end();
+  });
+
+  dbTest('a branch still where the push started is asked again; put back there for good, the push deploys nothing', async () => {
+    const { PUSH } = await import('../api/apps');
+    const t = await pushed(), one = git('rev-parse', 'trunk'), two = commit('caught up with'), was = { ...PUSH };
+    try {
+      Object.assign(PUSH, { answerMs: 5_000, againMs: 50 });
+      git('reset', '-q', '--hard', one);
+      const waiting = t.push(one, two);
+      await Bun.sleep(200);
+      expect(await t.shas()).toEqual([one]);
+      git('reset', '-q', '--hard', two);
+      await rig.ended((await waiting).deployment.id);
+      // Put back, and that push followed: the first one again is refused, though it starts from what the app runs.
+      git('reset', '-q', '--hard', one);
+      await rig.ended((await t.push(two, one)).deployment.id);
+      PUSH.answerMs = 300;
+      expect((await t.push(one, two)).code).toBe('push_not_found');
+    } finally { Object.assign(PUSH, was); }
+    expect(await t.shas()).toEqual([one, two, one]);
+    await t.end();
+  });
+
+  dbTest('a push whose deploy failed can be delivered again', async () => {
+    const t = await pushed(), was = git('rev-parse', 'trunk'), now = commit('fails at first');
+    rig.builds.set('*', { fail: 'the registry was away' });
+    try { expect((await rig.ended((await t.push(was, now)).deployment.id)).status).toBe('failed'); } finally { rig.builds.delete('*'); }
+    expect((await rig.ended((await t.push(was, now)).deployment.id)).status).toBe('live');
+    expect(await t.shas()).toEqual([was, now, now]);
+    await t.end();
   });
 });
 

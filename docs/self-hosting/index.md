@@ -45,6 +45,7 @@ Then use the [Quickstart](../quickstart.md) against your own API URL.
 - [Domains & TLS](domains-tls.md): HTTPS for the API, preview URLs and the console.
 - [Object storage](object-storage.md): templates across hosts, volumes and backups.
 - [Building templates](building-templates.md): a default template for every organization.
+- [Optional features](optional-features.md): browsers, runners, GPUs, apps and agents.
 
 ## Operate it
 

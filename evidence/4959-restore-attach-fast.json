@@ -1,0 +1,98 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "restore-attach-fast",
+  "pr": 4959,
+  "commit": "e84b322e511dfb6ed238c2071b61567c77823178",
+  "claim": "With flags.restore_attach_fast a burst's restores stop queueing in attach: relay check + bridge join for 50 concurrent starts, p90 113-117 -> 25-26 ms (saturated).",
+  "metrics": [
+    {
+      "name": "relay firewall check + bridge join per start, 50 concurrent attaches, 16 cores saturated (24 busy loops), p90",
+      "unit": "ms",
+      "before": 115,
+      "after": 26,
+      "n": 100,
+      "where": "local",
+      "source": "Fresh netns (sudo unshare -n), the agent's rcRelayFirewallAdmits and joinBridge on the prod us-east OVH ruleset (nft -j list ruleset, 57 KB), 50 goroutines released at once, flag off/on alternating, 2 rounds each: off p50 72.6/66.1 p90 117.4/113.2 ms, on p50 19.6/15.7 p90 25.9/25.1 ms."
+    },
+    {
+      "name": "the same, idle 16-core box, p90",
+      "unit": "ms",
+      "before": 63,
+      "after": 12,
+      "n": 100,
+      "where": "local",
+      "source": "Same replica without the busy loops: off p50 41.3/36.0 p90 67.5/59.1 ms, on p50 9.9/7.7 p90 12.8/11.0 ms."
+    },
+    {
+      "name": "relay firewall check CPU per start on the prod ruleset",
+      "unit": "us",
+      "before": 971,
+      "after": 254,
+      "n": 300,
+      "where": "local",
+      "source": "go test -bench on the prod OVH ruleset: FirewallAdmits (parse + evaluate) 970,512 ns, 313,169 B, 3,215 allocs per call; Policy.Admits (compiled once) 254,167 ns, 81,916 B, 1,307 allocs."
+    },
+    {
+      "name": "a restore's attach= in the 100-create burst on one us-east host, p90",
+      "unit": "ms",
+      "before": 248,
+      "after": null,
+      "n_before": 50,
+      "where": "prod",
+      "source": "host-agent journal restoreClone TOTAL attach= for the 50 restores OVH took in the 2026-12-24 09:02Z burst: p50 129, p90 248, max 525; 3 ms for the first five, 83-128 ms by the 9th, before any delete reached the host."
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/restore_attach_fast_test.go",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent -run 'RestoreAttachFast|JoinBridge|BridgeJoin|RelayFirewall|AttachSteps' -race -count=1 (TestBridgeJoinNetlinkJoinsInANetns needs root: go test -c, then sudo)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On gh/main restoreAttachFast, joinBridge, bridgeJoinRequest, bridgeJoinNetlink, rcFwCompile and attachSteps do not exist; the relay check parses the ruleset per call under rcFwMu."
+    },
+    {
+      "id": "hosts/host-agent/internal/rcrelay/fwpolicy_compile_test.go",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./internal/rcrelay -race -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On gh/main there is no Compile or Policy.Admits."
+    },
+    {
+      "id": "apps/api/src/api/hosts.restore-attach-fast.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/hosts.restore-attach-fast.int.test.ts (needs the integration Postgres)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On gh/main the heartbeat answer has no restoreAttachFast and the config has no flags.restore_attach_fast."
+    },
+    {
+      "id": "verify/giga/checks_restore_attach.py::sandbox.restore_attach_fast",
+      "kind": "giga",
+      "command": "python3 -m unittest discover -s verify/giga (registers the check; it is serial on the platform chain); live on the lane by the PR's dynamic run",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "e84b322e511dfb6ed238c2071b61567c77823178",
+      "result": "pass",
+      "detail": "On this commit: go vet clean; cmd/host-agent (with -skip '^TestVol|^TestPtGuard', this box's filesystems) and internal/rcrelay suites pass; apps/api tsc --noEmit exit 0 on bun 1.4.2; giga unit suite OK.",
+      "source": "local runs in the PR worktree, 2026-12-24"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "attach= p90 in a burst on Dev or prod with the flag",
+      "why": "needs the host agent with this change on the hosts (a host roll); then a c50 on one Dev host flag off vs on, reading the new attach-steps lines"
+    },
+    {
+      "what": "the meter and anti-spoof binding steps under a burst",
+      "why": "unchanged here; the attach-steps line splits them out on the next burst"
+    }
+  ],
+  "rollback": "PUT flags.restore_attach_fast false (or DELETE): the next heartbeat restores the per-call relay check and the ip join, no restart. Reverting the commit needs no migration; the attach-steps log line goes with it."
+}

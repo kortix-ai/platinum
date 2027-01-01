@@ -247,7 +247,7 @@ describe('docs/billing.md', () => {
     expectQuoted(at, text, re(String.raw`\| Target \| At least \$# above the threshold \|`), cfgNumber(K.TOPUP_MIN_GAP_USD));
     const [[lo, hi]] = quotes(at, text, re(String.raw`\| One charge \| \$# to \$# \|`));
     expect({ lo: num(lo), hi: num(hi) }).toEqual({ lo: cfgNumber(K.TOPUP_MIN_USD), hi: cfgNumber(K.TOPUP_MAX_USD) });
-    const [[attempts, cap]] = quotes(at, text, re(String.raw`\| Any 24 hours \| At most # attempts and \$# charged \|`));
+    const [[attempts, cap]] = quotes(at, text, re(String.raw`\| Charges started in the last 24 hours \| At most # attempts and \$#, checked before a new one starts\. `));
     expect({ attempts: num(attempts), cap: num(cap) })
       .toEqual({ attempts: cfgNumber(K.TOPUP_MAX_ATTEMPTS), cap: cfgNumber(K.TOPUP_DAILY_CAP_USD) });
     expectQuoted(at, text, re(String.raw`\| Between attempts \| At least # minutes \|`), cfgNumber(K.TOPUP_COOLDOWN_MIN));

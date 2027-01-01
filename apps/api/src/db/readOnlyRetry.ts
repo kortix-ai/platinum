@@ -377,7 +377,7 @@ function exhausted(last: unknown, what: StatementLabel): Error {
  */
 async function retrying<T>(
   run: () => PromiseLike<T>, what: StatementLabel, pureRead?: () => boolean,
-  connectRetryable: () => boolean = () => true,
+  connectRetryable: () => boolean = () => true, cancelled: () => boolean = () => false,
 ): Promise<T> {
   let drops = 0;
   let connects = 0;
@@ -422,6 +422,8 @@ async function retrying<T>(
       }
       return out;
     } catch (e) {
+      // The caller stopped waiting and cancelled (cancelledError): no other attempt.
+      if (cancelled()) throw e;
       if (isConnectTimeoutError(e) && connectRetryable()) {
         if (connects + 1 < CONNECT_ATTEMPTS) {
           connects++;
@@ -474,6 +476,14 @@ const REPLAYABLE = ['values', 'raw', 'simple', 'describe'] as const;
 const STREAMING = ['cursor', 'forEach', 'readable', 'writable'] as const;
 
 /**
+ * What a cancelled statement or transaction rejects with when it is stopped
+ * before its next attempt. No connection code: nothing retries it.
+ */
+function cancelledError(): Error {
+  return Object.assign(new Error('the statement was cancelled before it was sent again: its caller stopped waiting'), { ptCancelled: true });
+}
+
+/**
  * A lazy stand-in for a postgres.js Query that rebuilds the Query per attempt.
  *
  * It cannot simply wrap one Query: Query is single-shot (`executed` latches in
@@ -506,6 +516,17 @@ function retryingQuery(make: () => any, what: StatementLabel, text?: () => strin
 
   const q: any = new RetryingQuery((res, rej) => { resolve = res; reject = rej; });
   let started = false;
+  // CANCEL WHAT WAS NOT SENT. The global database's breaker (db/breaker.ts)
+  // stops waiting after its call deadline. Then no other attempt starts, and an
+  // attempt no connection has taken yet is dropped in the driver (postgres.js
+  // removes it from the pool's queue, or, when it was opening a connection,
+  // never runs it and hands the connection to the pool). An attempt a connection
+  // has taken is left to finish: it may already be running, and a CancelRequest
+  // would turn a slow success into a rollback after its caller was told the
+  // outcome is unknown. Without this, an attempt retried after a CONNECT_TIMEOUT
+  // ran a write after its caller had been answered "retry" (#5590 review).
+  let cancelled = false;
+  const inFlight = new Set<any>();
   q.start = () => {
     if (started) return;
     started = true;
@@ -516,7 +537,13 @@ function retryingQuery(make: () => any, what: StatementLabel, text?: () => strin
     let sends = 0;
     const attempt = () => {
       const mine = sends++;
-      return retrying(() => { const x = build(); if (mine === 0) first = x; return x; }, what, pure);
+      return retrying(() => {
+        if (cancelled) throw cancelledError();
+        const x = build();
+        if (mine === 0) first = x;
+        inFlight.add(x);
+        return Promise.resolve(x).finally(() => inFlight.delete(x));
+      }, what, pure, undefined, () => cancelled);
     };
     const onStuck = recycle && ((since: number, unanswered: () => boolean) => recycle(first, since, unanswered));
     (pure && hedges ? hedged(attempt, what, pure, onStuck) : attempt()).then(resolve, reject);
@@ -527,6 +554,16 @@ function retryingQuery(make: () => any, what: StatementLabel, text?: () => strin
   // path, not a second query alongside it.
   q.execute = () => (q.start(), q);
   q.cancel = () => live?.cancel?.();
+  q.ptCancelUnsent = () => {
+    cancelled = true;
+    for (const x of inFlight) if (x?.state == null) x.cancel?.();
+  };
+  // Whether an attempt in flight was taken by a connection (postgres.js sets
+  // `state` when a connection executes it), so it may have reached the server.
+  // An attempt that failed and was retried did not run, or is a pure read:
+  // retrying() re-runs a write only after a connect timeout or a drop before it
+  // was sent.
+  q.ptSent = () => [...inFlight].some((x) => x?.state != null) || (live?.state != null);
   return q;
 }
 
@@ -683,20 +720,30 @@ export function withReadOnlyRetry<T extends Sql<any>>(client: T, opts: { hedge?:
           // statement ran, is safe to retry here. A drop is retried when the
           // body never ran or the transaction is READ ONLY (DROP_ATTEMPTS).
           let entered = false;
+          let cancelled = false;
           const declared = args.length > 1 && READ_ONLY_TX.test(String(args[0]));
           let readOnly = declared;
           const body = (tx: any, ...a: any[]) => {
+            // Cancelled (db/breaker.ts deadline) before the body ran: run none of
+            // it. The transaction rolls back with nothing in it.
+            if (cancelled) throw cancelledError();
             entered = true;
             const watched = hedges ? watchTransaction(tx, recycle) : tx;
             return fn(declared ? watched : watchFirstStatement(watched, () => { readOnly = true; }), ...a);
           };
           const call = () => {
+            // Cancelled during a retry's backoff: no other BEGIN.
+            if (cancelled) throw cancelledError();
             entered = false;
             readOnly = declared;
             return (target as any).begin(...args.slice(0, -1), body);
           };
-          return retrying(call, () => (readOnly ? 'read-only transaction' : 'transaction'),
-            () => readOnly || !entered, () => !entered);
+          const p: any = retrying(call, () => (readOnly ? 'read-only transaction' : 'transaction'),
+            () => readOnly || !entered, () => !entered, () => cancelled);
+          // A body that started may still commit: this cannot stop it.
+          p.ptCancelUnsent = () => { cancelled = true; };
+          p.ptSent = () => entered;
+          return p;
         };
       }
       return Reflect.get(target, prop, recv);

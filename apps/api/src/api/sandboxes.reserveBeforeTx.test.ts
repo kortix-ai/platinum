@@ -13,7 +13,8 @@ const handler = SBX.slice(SBX.indexOf("\n  .post('/', "), SBX.indexOf("const fin
 
 test('only the unpinned path reserves early, and only behind the flag', () => {
   expect(handler).toContain(
-    'const reserveEarly = cfgBool(K.SPAWN_RESERVE_BEFORE_TX) && worker === null && !tpl.hostId;');
+    // Fenced canary keeps every capacity write inside the regional resource transaction.
+    'const reserveEarly = !fencedCreate && cfgBool(K.SPAWN_RESERVE_BEFORE_TX) && worker === null && !tpl.hostId;');
 });
 
 test('the early reservation and the in-transaction schedule() ask for the same placement', () => {

@@ -1,5 +1,6 @@
 """CH death evidence, only on the dedicated lane: an owned guest powers itself off,
-then its real watcher report must retain the wait status in the durable admin event.
+then its real watcher report must retain the wait status in the durable admin event
+and record the clean exit at warn (non-paging, not an error that groups in Better Stack).
 No host credential, synthetic completion or host process is touched by the check.
 """
 import time
@@ -49,8 +50,8 @@ def ch_exit_evidence(ctx):
                 if events:
                     event = events[0]
                     evidence = (event.get("context") or {}).get("chExit")
-                    if event.get("severity") != "error" or not isinstance(evidence, str) or not 1 <= len(evidence) <= 256:
-                        raise Fail("CH death lost its error severity or its bounded exit evidence")
+                    if event.get("severity") != "warn" or not isinstance(evidence, str) or not 1 <= len(evidence) <= 256:
+                        raise Fail("clean CH exit lost its non-paging warn severity or its bounded exit evidence")
                     if "exit status" not in evidence and "signal:" not in evidence:
                         raise Fail("CH death evidence names neither a wait status nor a signal")
                     ctx.metric("retained_exit_status_fields", 1)

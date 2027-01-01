@@ -5,7 +5,7 @@
 import { afterAll, beforeAll, describe, expect, setDefaultTimeout, spyOn, test } from 'bun:test';
 import { Hono } from 'hono';
 import { ulid } from 'ulid';
-import { cleanupOrg, makeOrg } from '../test/factories';
+import { cleanupOrg, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { Rig } from './testRig';
 
@@ -37,10 +37,10 @@ beforeAll(async () => {
   const { __setAppsPlatformForTests } = await import('./worker');
   const { platform, releaseAuth, releaseVmCreateBody, vmCreateBody } = await import('./platform');
   __setAppsPlatformForTests({
-    createVm: async (app, d, cfg) => {
+    createVm: async (app, d, cfg, v) => {
       sent.set(d.id, { body: vmCreateBody(app, d, cfg), scopes: releaseAuth(d, cfg).scopes as string[] });
       await beforeCreate();
-      return platform.createVm(app, d, cfg);
+      return platform.createVm(app, d, cfg, v);
     },
     createReleaseVm: async (app, d, cfg) => {
       sentFirst.set(d.id, { body: releaseVmCreateBody(app, d, cfg), scopes: releaseAuth(d, cfg).scopes as string[] });
@@ -68,13 +68,15 @@ const tag = () => Math.random().toString(36).slice(2, 8);
 async function volume(org: string, fsType: 'sharedfs' | 'block'): Promise<{ id: string; name: string }> {
   const id = `vol_${ulid()}`, name = `${fsType}-${tag()}`;
   await pg`INSERT INTO volumes (id, org_id, name, size_gb, state, type, driver, fs_type) VALUES (${id}, ${org}, ${name}, 1, 'available', 'vol', 'vold', ${fsType})`;
-  if (fsType === 'block') {
-    const head = `vc_${ulid()}`;
-    await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
-             VALUES (${head}, ${id}, ${org}, 1, true, 'init', 'system', ${'a'.repeat(64)}, ${'b'.repeat(64)}, 1073741824, true)`;
-    await pg`UPDATE volumes SET head_commit_id = ${head}, commit_seq = 1, max_bytes = 1073741824 WHERE id = ${id}`;
-  }
+  if (fsType === 'block') await asBlock(org, id);
   return { id, name };
+}
+/** What a block volume has that a shared one does not: a first version. */
+async function asBlock(org: string, id: string): Promise<void> {
+  const head = `vc_${ulid()}`;
+  await pg`INSERT INTO volume_commits (id, volume_id, org_id, seq, on_head, kind, author_kind, image_sha, index_sha, size_bytes, s3_written)
+           VALUES (${head}, ${id}, ${org}, 1, true, 'init', 'system', ${'a'.repeat(64)}, ${'b'.repeat(64)}, 1073741824, true)`;
+  await pg`UPDATE volumes SET fs_type = 'block', head_commit_id = ${head}, commit_seq = 1, max_bytes = 1073741824 WHERE id = ${id}`;
 }
 
 /** /v1/apps as an API key holding these scopes. */
@@ -107,6 +109,19 @@ describe('volumes on an app', () => {
     expect(sent.get(a.d)!.body.volumes).toEqual({ '/data': { volume: sfs.id } });
     expect(await mountsOf(d.sandbox_id)).toEqual([{ volume_id: sfs.id, mount_path: '/data', sub_path: '', read_only: false, needs_shared: true }]);
     expect(sent.get(a.d)!.scopes).toEqual(['templates:write', 'sandboxes:write', 'volumes:write']);
+    await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+  });
+
+  dbTest('a deploy that names volumes is refused, and says what changes them; one that names none mounts what the app has', async () => {
+    const [has, other] = [await volume(rig.org, 'sharedfs'), await volume(rig.org, 'sharedfs')], a = await rig.create('web:vol-deploy', 'deploys', { volumes: { '/data': { volume: has.id } } });
+    await rig.ended(a.d);
+    for (const volumes of [{ '/data': { volume: other.id } }, {}, null]) {
+      const no = await rig.call('POST', `/${a.id}/deploy`, { volumes });
+      expect([no.status, no.body.code, no.body.error]).toEqual([400, 'bad_request', 'volumes: a deploy mounts the volumes it has; change that with PATCH /v1/apps/:id']);
+    }
+    expect((await rig.call('GET', `/${a.id}/deployments`)).body).toHaveLength(1);
+    const d = await rig.ended((await rig.call('POST', `/${a.id}/deploy`)).body.deployment.id);
+    expect(d.config.volumes).toEqual({ '/data': { volume: has.id } });
     await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
   });
 
@@ -370,6 +385,8 @@ dbTest('a custom domain changes neither the mounts nor the webhook secret, and d
 
     expect((await rig.call('DELETE', `/${a.id}`)).status).toBe(200);
     await rig.settled(a.id);
+    // The sweep leaves a VM alone whose delete its host has still to carry out.
+    await rig.until('its host to have deleted it', async () => !(await pg`SELECT 1 FROM host_commands WHERE sandbox_id = ${vm} AND op = 'sandbox.delete' AND status IN ('pending', 'in_progress')`).length);
     // A real host says the VM is gone and its mounts end with that. The rig's does not: this is the sweep for one that never did.
     await pg`UPDATE sandboxes SET deleted_at = deleted_at - interval '11 minutes' WHERE id = ${vm}`;
     await (await import('../vol/gc')).reapDeletedSandboxMounts();
@@ -459,18 +476,63 @@ describe('an edit refused late', () => {
   }
 });
 
+/** /v1/sandboxes/:id/volumes, as the org. */
+const onSandbox = async (method: string, vm: string, mount: string, body?: unknown) => {
+  const { sandboxVolumesRoute } = await import('../api/volumes');
+  const { apiOnError } = await import('../apiOnError');
+  const api = new Hono<any>();
+  api.use('*', async (c, next) => { c.set('auth', { orgId: rig.org, role: 'org', apiKeyId: null, userId: undefined }); await next(); });
+  api.route('/', sandboxVolumesRoute as any);
+  api.onError(apiOnError);
+  const r = await api.request(`/${vm}/volumes/${encodeURIComponent(mount)}`, { method, headers: { 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
+  return { status: r.status, body: await r.json().catch(() => null) as any };
+};
+
+dbTest('on several VMs every one mounts all of it at once: shared and written by all, any volume read by all; none by hand', async () => {
+  const { monitorPass } = await import('./monitor');
+  const [data, site, disk] = [await volume(rig.org, 'sharedfs'), await volume(rig.org, 'sharedfs'), await volume(rig.org, 'block')];
+  const volumes = { '/data': { volume: data.id }, '/disk': { volume: disk.id, read_only: true }, '/site': { volume: site.id, read_only: true, subdir: '/public' } };
+  const want = [
+    { volume_id: data.id, mount_path: '/data', sub_path: '', read_only: false, needs_shared: true },
+    { volume_id: disk.id, mount_path: '/disk', sub_path: '', read_only: true, needs_shared: false },
+    { volume_id: site.id, mount_path: '/site', sub_path: 'public', read_only: true, needs_shared: false },
+  ];
+  const a = await rig.create('web:vol-many', 'many', { volumes });
+  expect((await rig.ended(a.d)).status).toBe('live');
+  await pg`UPDATE apps SET replicas = 3 WHERE id = ${a.id}`;
+  await monitorPass();
+  const serving = async () => (await pg`SELECT v.sandbox_id FROM app_vms v JOIN sandboxes s ON s.id = v.sandbox_id AND s.state = 'running' AND s.deleted_at IS NULL WHERE v.app_id = ${a.id} AND v.state = 'serving' ORDER BY v.id`).map((v) => v.sandbox_id as string);
+  const three = () => rig.until('three VMs', async () => { const v = await serving(); return v.length === 3 && v; });
+  const vms = await three();
+  for (const vm of vms) expect(await mountsOf(vm)).toEqual(want);
+
+  // Each of them is the app's, not only the first: its mounts are not a caller's to change.
+  for (const vm of vms) for (const r of [await onSandbox('POST', vm, '/more', { volume: disk.id }), await onSandbox('DELETE', vm, '/data')]) expect([r.status, r.body.code]).toEqual([409, 'managed_by_app']);
+
+  // One is lost: the one in its place has them too. A release: all six at once.
+  await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${vms[1]!}`;
+  await monitorPass();
+  for (const vm of await rig.until('another in its place', async () => { const v = await serving(); return v.length === 3 && !v.includes(vms[1]!) && v; })) expect(await mountsOf(vm)).toEqual(want);
+  rig.holdBoots = true;
+  const d = (await rig.call('PATCH', `/${a.id}`, { runtime_env: { RELEASE: { value: 'many-2' } } })).body.deployment.id;
+  const all = await rig.until('six VMs', async () => { const v = await pg`SELECT sandbox_id FROM app_vms WHERE app_id = ${a.id} AND sandbox_id IS NOT NULL AND state <> 'draining'`; return v.length === 6 && v; });
+  rig.holdBoots = false;
+  for (const v of all) expect(await mountsOf(v.sandbox_id)).toEqual(want);
+  expect((await rig.ended(d)).status).toBe('live');
+
+  // Moved to block since: no VM that would write to it is made again, and it is not tried without end.
+  await asBlock(rig.org, data.id);
+  const [lost, ...left] = await three();
+  await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${lost!}`;
+  await monitorPass();
+  const row = await rig.until('the refusal', async () => (await pg`SELECT * FROM app_vms WHERE app_id = ${a.id} AND state = 'starting' AND error IS NOT NULL`)[0]);
+  expect([row.sandbox_id, row.restarts, row.error]).toEqual([null, expect.any(Number), expect.stringContaining('shared')]);
+  expect(row.next_restart_at.getTime()).toBeGreaterThan(Date.now());
+  expect((await serving()).sort()).toEqual(left.sort());
+  await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+});
+
 describe("an app's VM mounts what its release says", () => {
-  /** /v1/sandboxes/:id/volumes, as the org. */
-  const onSandbox = async (method: string, vm: string, mount: string, body?: unknown) => {
-    const { sandboxVolumesRoute } = await import('../api/volumes');
-    const { apiOnError } = await import('../apiOnError');
-    const api = new Hono<any>();
-    api.use('*', async (c, next) => { c.set('auth', { orgId: rig.org, role: 'org', apiKeyId: null, userId: undefined }); await next(); });
-    api.route('/', sandboxVolumesRoute as any);
-    api.onError(apiOnError);
-    const r = await api.request(`/${vm}/volumes/${encodeURIComponent(mount)}`, { method, headers: { 'content-type': 'application/json' }, ...(body ? { body: JSON.stringify(body) } : {}) });
-    return { status: r.status, body: await r.json().catch(() => null) as any };
-  };
 
   dbTest('nothing is attached to it or taken off it by hand, whatever its metadata says', async () => {
     const sfs = await volume(rig.org, 'sharedfs'), blk = await volume(rig.org, 'block');
@@ -563,6 +625,93 @@ dbTest('more block mounts than a VM may have are refused when they are saved', a
   expect([r.status, r.body.code, r.body.max]).toEqual([403, 'quota_exceeded', max]);
 });
 
+describe('a volume another sandbox holds exclusively', () => {
+  /** A block volume, and the sandbox that is its one writer: there, or deleted and not yet closed by its host. */
+  async function held(deleted: boolean): Promise<{ id: string; name: string; by: string }> {
+    const blk = await volume(rig.org, 'block'), templateId = await makeTemplate(pg);
+    await pg`UPDATE templates SET org_id = ${rig.org} WHERE id = ${templateId}`; // rig.down deletes it with the sandbox
+    const by = await makeSandbox(pg, { orgId: rig.org, templateId, hostId: rig.host }, { state: deleted ? 'deleted' : 'running' });
+    if (deleted) await pg`UPDATE sandboxes SET deleted_at = now() WHERE id = ${by}`;
+    // Parked: its last save has landed, so a create does not wait 15 s for that first (vol/mounts.ts DEPARTING_WAIT_MS).
+    await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state, exclusive)
+             SELECT ${`vm_${ulid()}`}, id, org_id, ${by}, ${rig.host}, '/data', 1, head_commit_id, head_commit_id, 'parked', true FROM volumes WHERE id = ${blk.id}`;
+    return { ...blk, by };
+  }
+  /** The create is asked again when the volume said, not when this test does. */
+  const again = async (d: string) => { await pg`UPDATE app_deployments SET run_at = now() WHERE id = ${d}`; (await import('./worker')).kickApps(); };
+  const refusedOnce = (d: string) => rig.until('a create to be refused', async () => {
+    const [r] = await pg`SELECT status, EXTRACT(EPOCH FROM run_at - now())::float8 AS wait FROM app_deployments WHERE id = ${d} AND status = 'booting' AND lease_owner IS NULL AND run_at > now() + interval '5 seconds'`;
+    return r;
+  }, 10_000);
+  const reads = (v: { id: string }) => ({ volumes: { '/data': { volume: v.id, read_only: true } } });
+
+  for (const cmd of [null, ['migrate']]) {
+    dbTest(`deleted and still closing: the deploy waits as long as the volume says, then mounts it${cmd ? ', its release command first' : ''}`, async () => {
+      const v = await held(true), ran = rig.ran.length;
+      const a = cmd ? await rig.createWithCmd('web:vol-closing-cmd', 'closing-cmd', cmd, reads(v)) : await rig.create('web:vol-closing', 'closing', reads(v));
+      // EXCLUSIVE_RELEASE_RETRY_S; a refusal that says nothing is asked again after 5.
+      expect((await refusedOnce(a.d)).wait).toBeGreaterThan(8);
+      const waiting = await rig.release(a.d);
+      expect([waiting.sandbox_id, waiting.release_sandbox_id, rig.ran.length - ran]).toEqual([null, null, 0]);
+      await pg`UPDATE volume_mounts SET unmounted_at = now() WHERE sandbox_id = ${v.by}`;
+      await again(a.d);
+      const d = await rig.ended(a.d);
+      expect([d.status, rig.ran.length - ran]).toEqual(['live', cmd ? 1 : 0]);
+      expect(await mountsOf(d.sandbox_id)).toEqual([{ volume_id: v.id, mount_path: '/data', sub_path: '', read_only: true, needs_shared: false }]);
+      await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+    });
+  }
+  for (const cmd of [null, ['migrate']]) {
+    const first = cmd ? ', its release command first' : '', made = async (a: { id: string }) => (await pg`SELECT id FROM sandboxes WHERE metadata->>'app_id' = ${a.id}`).length;
+    const waiting = async (name: string) => {
+      const v = await held(true);
+      const a = cmd ? await rig.createWithCmd(`web:vol-${name}-cmd`, `${name}-cmd`, cmd, reads(v)) : await rig.create(`web:vol-${name}`, name, reads(v));
+      await refusedOnce(a.d);
+      return { ...a, v, free: () => pg`UPDATE volume_mounts SET unmounted_at = now() WHERE sandbox_id = ${v.by}` };
+    };
+    dbTest(`a newer deploy takes the place of one that waits${first}: also when the volume is free by the time that asks again`, async () => {
+      const a = await waiting('newer');
+      const newer = (await rig.call('PATCH', `/${a.id}`, { volumes: {} })).body.deployment.id;
+      expect((await rig.release(newer)).status).toBe('queued');
+      await a.free();
+      await again(a.d);
+      const d = await rig.ended(newer), old = await rig.ended(a.d);
+      expect([old.status, old.error.code, old.error.message]).toEqual(['cancelled', 'cancelled', expect.stringContaining(`a newer deploy took its place while it waited: `)]);
+      expect([d.status, await mountsOf(d.sandbox_id), await made(a)]).toEqual(['live', [], cmd ? 2 : 1]);
+      await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+    });
+    dbTest(`free just after the time to start was over${first}: the deploy fails, names who held the volume, and has made no VM`, async () => {
+      const a = await waiting('late'), was = TUNING.bootMaxMs;
+      try {
+        TUNING.bootMaxMs = 1;
+        await a.free();
+        await again(a.d);
+        const d = await rig.ended(a.d);
+        expect([d.status, d.error.code, d.error.message, d.error.hint]).toEqual(['failed', cmd ? 'release_failed' : 'boot_failed', expect.stringContaining(`still mounted exclusively by sandbox ${a.v.by}`), expect.stringContaining('Deploy again in a few minutes')]);
+        expect(await made(a)).toBe(0);
+        await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+      } finally { TUNING.bootMaxMs = was; }
+    });
+  }
+  dbTest('closing for longer than a VM may take to boot: the deploy ends when that time is over, not when the volume said to ask again', async () => {
+    const v = await held(true), was = TUNING.bootMaxMs;
+    try {
+      TUNING.bootMaxMs = 3000;
+      const a = await rig.create('web:vol-stuck', 'stuck', reads(v));
+      const d = await rig.ended(a.d, 8_000);
+      expect([d.status, d.error.code, d.error.message]).toEqual(['failed', 'boot_failed', expect.stringContaining(`still mounted exclusively by sandbox ${v.by}`)]);
+      await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+    } finally { TUNING.bootMaxMs = was; }
+  });
+  dbTest('one that lives: refused at once, naming it', async () => {
+    const v = await held(false);
+    const a = await rig.create('web:vol-held', 'held', reads(v));
+    const d = await rig.ended(a.d, 9_000);
+    expect([d.status, d.error.code, d.error.message]).toEqual(['failed', 'boot_failed', expect.stringContaining(`mounted exclusively by sandbox ${v.by}; it has one writer`)]);
+    await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+  });
+});
+
 describe('a writable mount is only ever of a shared volume', () => {
   dbTest('moved to block just before the VM is made: refused as the mount is written, and nothing is mounted', async () => {
     const sfs = await volume(rig.org, 'sharedfs');
@@ -639,13 +788,13 @@ test('a key confined to some volumes may mount only those', async () => {
 test('a subdir stored without its leading slash is sent to the VM with one', async () => {
   const { vmCreateBody } = await import('./platform');
   const cfg = { port: 80, health_path: '/', health_allow_auth: false, cpu: null, ram_mb: null, disk_gb: null, region: null, volumes: { '/s': { volume: 'vol_A', read_only: true, subdir: 'public' } } };
-  expect(vmCreateBody({ id: 'app_x' }, { templateId: 'tpl_x', envSnapshot: null }, cfg).volumes).toEqual({ '/s': { volume: 'vol_A', read_only: true, subdir: '/public' } });
+  expect(vmCreateBody({ id: 'app_x', slug: 'x' }, { templateId: 'tpl_x', envSnapshot: null }, cfg).volumes).toEqual({ '/s': { volume: 'vol_A', read_only: true, subdir: '/public' } });
 });
 
 test('the VM of an app is created exposing no port: its preview address would let a visitor past the app\'s password', async () => {
   const { vmCreateBody } = await import('./platform');
   const cfg = { port: 8080, health_path: '/', health_allow_auth: false, cpu: 2, ram_mb: 2048, disk_gb: 10, region: 'eu', volumes: { '/s': { volume: 'vol_A' } } };
-  const body = vmCreateBody({ id: 'app_x' }, { templateId: 'tpl_x', envSnapshot: null }, cfg);
+  const body = vmCreateBody({ id: 'app_x', slug: 'x' }, { templateId: 'tpl_x', envSnapshot: null }, cfg);
   expect(body.volumes).toBeDefined();
   expect(Object.keys(body).filter((k) => /expos|port/i.test(k))).toEqual([]);
 });

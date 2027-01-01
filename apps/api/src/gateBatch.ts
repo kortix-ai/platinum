@@ -43,7 +43,8 @@ export const ADMIT_BATCH_MAX = 32;
  *  34 statements, well under postgres.js's 100 in flight on a connection (max_pipeline), so a
  *  batch that lands behind other pipelined reads is not split across a round trip while it
  *  holds its host row. The pick is ~18 KB of SQL: on a connection that has not prepared it,
- *  every copy in the batch is parsed, so the batch stays small. */
+ *  every copy in the batch is parsed, so the batch stays small (with placement.reserve_pick_once
+ *  a pick that repeats the one before it is not sent: scheduler.ts reservationBatchStatements). */
 export const RESERVE_BATCH_MAX = 16;
 
 /** Batches of one key in flight at once. Two, so a batch's round trip overlaps

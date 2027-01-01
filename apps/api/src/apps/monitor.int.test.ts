@@ -1,7 +1,7 @@
 // A live app after its deploy: stopped, started, restarted, broken and brought
 // back. The real routes over a real Postgres (apps/testRig.ts).
 // Run: bun test src/apps/monitor.int.test.ts
-import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout } from 'bun:test';
+import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, spyOn } from 'bun:test';
 import { createHmac } from 'node:crypto';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { Rig } from './testRig';
@@ -163,6 +163,16 @@ describe('health after going live', () => {
     await remove(a.id);
   });
 
+  dbTest('a check is stamped when it is made, not when the pass over every app began', async () => {
+    const a = await live('x');
+    const { __setMonitorPlatformForTests } = await import('./monitor');
+    let asked = 0;
+    __setMonitorPlatformForTests({ probe: async () => { await Bun.sleep(700); asked = Date.now(); return { kind: 'answered', status: 200 }; } });
+    try { await monitorPass(); } finally { __setMonitorPlatformForTests(null); }
+    expect((await runtime(a.id)).checked_at.getTime()).toBeGreaterThanOrEqual(asked);
+    await remove(a.id);
+  });
+
   dbTest('a VM deleted behind the app\'s back is booted again by itself', async () => {
     const a = await live('x');
     await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${a.vm}`;
@@ -170,6 +180,24 @@ describe('health after going live', () => {
     const app = await rig.until('a new VM', async () => { const x = await rig.app(a.id); return x.current_seq === 2 && x; });
     expect(app.current_sandbox_id).not.toBe(a.vm);
     expect((await rig.visit(a.slug)).body).toBe(`sandbox ${app.current_sandbox_id}`);
+    await remove(a.id);
+  });
+
+  dbTest('a VM on its way to another state is waited for, never replaced: a host that is gone has its VMs restored on others', async () => {
+    const { SANDBOX_STATES } = await import('../sandboxState');
+    const a = await live('x');
+    const seen: Record<string, unknown> = {}, left: typeof seen = {};
+    for (const state of SANDBOX_STATES.filter((s) => !['running', 'stopped', 'archived', 'failed-start', 'deleted'].includes(s))) {
+      await pg`UPDATE sandboxes SET state = ${state} WHERE id = ${a.vm}`;
+      for (const ms of [0, 90_000]) await monitorPass(at(ms));
+      const { detail, health, restarts } = await runtime(a.id), { current_seq, current_sandbox_id } = await rig.app(a.id);
+      seen[state] = [detail, health, restarts, current_seq, current_sandbox_id];
+      left[state] = [`the VM is ${state}`, 'unknown', 0, 1, a.vm];
+    }
+    expect(seen).toEqual(left);
+    await pg`UPDATE sandboxes SET state = 'running' WHERE id = ${a.vm}`;
+    await monitorPass();
+    expect((await rig.call('GET', `/${a.id}`)).body).toMatchObject({ state: 'running', health: 'healthy' });
     await remove(a.id);
   });
 
@@ -207,6 +235,8 @@ describe('push to deploy', () => {
   const { Hono } = require('hono') as typeof import('hono');
   const sha = 'a'.repeat(40);
   async function push(id: string, payload: Record<string, unknown>): Promise<any> {
+    // The branch holds what is pushed; no repository is asked.
+    using _ = spyOn(await import('./git'), 'resolveCommit').mockImplementation(async (_org, _source, known) => known ?? null);
     const { handleGitPush } = await import('../api/apps');
     const { resolveAppsRootSecret } = await import('../bootSecrets');
     const raw = JSON.stringify({ ref: 'refs/heads/main', after: sha, repository: { default_branch: 'main' }, head_commit: { message: 'fix: it', author: { username: 'ada' } }, ...payload });

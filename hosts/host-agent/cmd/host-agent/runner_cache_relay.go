@@ -33,6 +33,7 @@ package main
 // restarted agent serves the VMs it adopted and a missed teardown is cleaned up.
 
 import (
+	"fmt"
 	"log"
 	"net"
 	"net/netip"
@@ -136,7 +137,20 @@ var (
 	rcFwErr    error
 	rcFwAt     time.Time
 	rcFwLogged string
+	// rcFwGen counts the refreshes: two in the same clock tick are still two
+	// rulesets.
+	rcFwGen uint64
+	// With flags.restore_attach_fast (restore_attach_fast.go): rcFwRaw read
+	// once (rcrelay.Compile), for the ruleset of refresh rcFwPolGen.
+	rcFwPol    *rcrelay.Policy
+	rcFwPolErr error
+	rcFwPolGen uint64
+	// rcFwCompileMu: one compile per ruleset, the others wait for it.
+	rcFwCompileMu sync.Mutex
 )
+
+// rcFwCompile reads a ruleset for rcRelayPolicy. A var for tests.
+var rcFwCompile = rcrelay.Compile
 
 // rcRelayRefreshFirewall re-reads the ruleset (reconcile: agent start and the
 // guard tick).
@@ -144,6 +158,7 @@ func rcRelayRefreshFirewall() {
 	raw, err := rcRelayListRuleset()
 	rcFwMu.Lock()
 	rcFwRaw, rcFwErr, rcFwAt = raw, err, time.Now()
+	rcFwGen++
 	rcFwMu.Unlock()
 }
 
@@ -160,23 +175,87 @@ func rcRelayFirewallAdmits(ip string) bool {
 	if stale {
 		rcRelayRefreshFirewall()
 	}
+	probe := rcrelay.Probe{
+		Iface: bridgeName,
+		Src:   src,
+		Dst:   netip.MustParseAddr(hostGwIP),
+		DPort: runnerCachePort(),
+	}
+	if restoreAttachFast.Load() {
+		ok, why := rcRelayAdmitsCompiled(probe)
+		rcFwMu.Lock()
+		defer rcFwMu.Unlock()
+		rcRelayLogDecision(ok, why)
+		return ok
+	}
 	rcFwMu.Lock()
 	defer rcFwMu.Unlock()
 	ok, why := false, ""
 	if rcFwErr != nil {
 		why = "cannot read the host firewall: " + rcFwErr.Error()
 	} else {
-		ok, why, err = rcrelay.FirewallAdmits(rcFwRaw, rcrelay.Probe{
-			Iface: bridgeName,
-			Src:   src,
-			Dst:   netip.MustParseAddr(hostGwIP),
-			DPort: runnerCachePort(),
-		})
+		ok, why, err = rcrelay.FirewallAdmits(rcFwRaw, probe)
 		if err != nil {
 			ok, why = false, err.Error()
 		}
 	}
-	// Log a change of decision once, not every VM on every tick.
+	rcRelayLogDecision(ok, why)
+	return ok
+}
+
+// rcRelayAdmitsCompiled is rcRelayFirewallAdmits' answer with
+// flags.restore_attach_fast: the ruleset is read once per refresh
+// (rcrelay.Compile, one compile while the others wait) and each VM's probe is
+// evaluated outside rcFwMu. Without the flag every VM start parsed the whole
+// `nft -j list ruleset` under rcFwMu, ~1 ms of CPU each on prod us-east's
+// 57 KB ruleset, one start after another in a burst.
+func rcRelayAdmitsCompiled(probe rcrelay.Probe) (bool, string) {
+	pol, err := rcRelayPolicy()
+	if err != nil {
+		return false, err.Error()
+	}
+	return pol.Admits(probe)
+}
+
+// rcRelayPolicy is the compiled form of the ruleset last read, compiled on
+// first use after each refresh.
+func rcRelayPolicy() (*rcrelay.Policy, error) {
+	current := func() (*rcrelay.Policy, error, bool) {
+		rcFwMu.Lock()
+		defer rcFwMu.Unlock()
+		if rcFwErr != nil {
+			return nil, fmt.Errorf("cannot read the host firewall: %w", rcFwErr), true
+		}
+		if rcFwPolGen == rcFwGen && (rcFwPol != nil || rcFwPolErr != nil) {
+			return rcFwPol, rcFwPolErr, true
+		}
+		return nil, nil, false
+	}
+	if pol, err, ok := current(); ok {
+		return pol, err
+	}
+	rcFwCompileMu.Lock()
+	defer rcFwCompileMu.Unlock()
+	if pol, err, ok := current(); ok {
+		return pol, err
+	}
+	rcFwMu.Lock()
+	raw, gen := rcFwRaw, rcFwGen
+	rcFwMu.Unlock()
+	pol, err := rcFwCompile(raw)
+	rcFwMu.Lock()
+	// A refresh that landed meanwhile keeps its own (newer) ruleset; this
+	// compile serves the probes that read the older one.
+	if rcFwGen == gen {
+		rcFwPol, rcFwPolErr, rcFwPolGen = pol, err, gen
+	}
+	rcFwMu.Unlock()
+	return pol, err
+}
+
+// rcRelayLogDecision logs a change of decision once, not every VM on every
+// tick. rcFwMu held.
+func rcRelayLogDecision(ok bool, why string) {
 	if state := strconv.FormatBool(ok) + why; state != rcFwLogged {
 		rcFwLogged = state
 		if ok {
@@ -185,7 +264,6 @@ func rcRelayFirewallAdmits(ip string) bool {
 			log.Printf("[host-agent] runner cache relay off: the host firewall denies guests the cache on the bridge (%s)", why)
 		}
 	}
-	return ok
 }
 
 func rcRelaySocketPath(sandboxID string) string {

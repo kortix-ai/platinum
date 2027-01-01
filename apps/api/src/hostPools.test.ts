@@ -119,8 +119,9 @@ describe('source guards', () => {
   const REC = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8');
   const SCHED = readFileSync(join(import.meta.dir, 'scheduler.ts'), 'utf8');
 
-  test('the scheduler fences BOTH the candidate select and the allocating UPDATE', () => {
-    expect((SCHED.match(/AND \$\{hosts\.pool\} = \$\{pool\}/g) ?? []).length).toBe(2);
+  test('the scheduler fences the candidate select, the allocating UPDATE and the set-wise apply\'s host gates', () => {
+    // The third is reservationSetwise's `gate` (flags.create_reserve_setwise): the same WHERE terms as the UPDATE.
+    expect((SCHED.match(/AND \$\{hosts\.pool\} = \$\{pool\}/g) ?? []).length).toBe(3);
   });
 
   test('the replica-aware resume picker filters on the same pool tiers', () => {

@@ -81,6 +81,10 @@
 		# the front door too so a client-supplied pair never reaches app code.
 		header_up -X-Pt-Route
 		header_up -X-Pt-Route-Sig
+		# Says "a customer's own hostname" (install-custom-domains.sh) and is that
+		# site's alone to set. A client that got it past us would only turn its own
+		# request into a 404: the API never answers a request that carries it.
+		header_up -X-Pt-Custom-Site
 
 		# WebSocket reliability: pin upstream to HTTP/1.1. Caddy 2.7+ supports
 		# RFC 8441 (WS over HTTP/2) but the h2c → h1 upgrade translation has

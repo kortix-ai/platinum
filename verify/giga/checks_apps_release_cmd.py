@@ -1,7 +1,10 @@
 """A command an app runs before each release serves (apps.release_cmd), as an organization that was granted Apps uses it."""
+import tempfile
 import time
+from pathlib import Path
 
-from checks_apps import DEPLOY_S, IMAGE, OVER, _until, apps_on
+from checks_apps import DEPLOY_S, IMAGE, OVER, _named, _pt, _until, apps_on
+from checks_cli_volume_labels import _cli
 from checks_deep_volumes import _VOL, Vols
 from core import Fail, Skip, check
 
@@ -94,3 +97,70 @@ def release_cmd(ctx):
                     raise Fail(f"{lost} of {asked} requests failed, and release #{first['seq']} is no longer what serves: {now['currentDeploymentId']}")
         finally:
             vols.cleanup()
+
+
+@check("apps.cli_release_cmd", "lifecycle", kind="correctness", cost="light", serial=True)
+def cli_release_cmd(ctx):
+    """pt app deploy <folder> --release-cmd makes an app that runs the command before it is live, and changes the command
+    of one that exists: a command that fails fails the deploy, and what was live stays. pt app cancel while a command runs
+    says that it may have run."""
+    slug = f"giga-relcli-{int(time.time())}"
+    with _cli() as cli, tempfile.TemporaryDirectory(prefix="giga-app-") as tmp, apps_on(ctx) as apps:
+        (Path(tmp) / "Dockerfile").write_text(f"FROM {IMAGE}\nEXPOSE 80\n")
+        deploy = lambda cmd, *more: _pt(ctx, cli, "deploy", tmp, "--app", slug, "--release-cmd", cmd, *more)
+        code, said = deploy("echo giga-ran-$((40 + 2))", "--wait")
+        a = _named(apps, slug)
+        if code or not a or apps.visit(a)[0] != 200:
+            raise Fail(f"pt app deploy --release-cmd --wait exited {code} and the app is {a and a['state']}: {said[-300:]}")
+        releases = lambda: apps.call("GET", f"/{a['id']}/deployments")
+        step = lambda d: next((s["status"] for s in d.get("steps", []) if s["name"] == "release"), None)
+        first = releases()[0]
+        log = apps.call("GET", f"/{a['id']}/deployments/{first['id']}/logs?cursor=0")["text"]
+        if step(first) != "done" or "giga-ran-42" not in log:
+            raise Fail(f"the release is live, its command's step is {step(first)}, and its log ends {log[-200:]!r}")
+
+        code, said = deploy("exit 7", "--wait")
+        serves = lambda: (apps.visit(a)[0], apps.call("GET", f"/{a['id']}")["currentDeploymentId"])
+        if not code or "changes release_cmd" not in said or "exited 7" not in said or serves() != (200, first["id"]):
+            raise Fail(f"a deploy whose command exits 7 exited {code}, and the app serves {serves()}, want (200, {first['id']}): {said[-300:]}")
+
+        code, said = deploy("sleep 240")
+        if code:
+            raise Fail(f"pt app deploy --release-cmd exited {code}: {said[-300:]}")
+        # The command is sent as soon as its VM runs; the API says so only once the deploy has ended.
+        vm = lambda: [s for s in _sandboxes(ctx) if (s.get("metadata") or {}).get("app_id") == a["id"] and s["metadata"].get("app_release_cmd") and s.get("state") == "running"]
+        _until("the third command's VM to run", vm, DEPLOY_S)
+        time.sleep(5)
+        code, said = _pt(ctx, cli, "cancel", a["id"])
+        ctx.metric("apps_cli_release_cmd_steps", 3)
+        if code or "had been sent, and may have run" not in said or serves() != (200, first["id"]):
+            raise Fail(f"pt app cancel while the command runs exited {code}, and the app serves {serves()}: {said[-300:]}")
+
+
+@check("apps.cli_set_release_cmd", "lifecycle", kind="correctness", cost="light", serial=True)
+def cli_set_release_cmd(ctx):
+    """pt app set --release-cmd gives an app that has none a command, which runs before the release it makes is live;
+    --clear-release-cmd takes it away, and the release after that runs none."""
+    slug = f"giga-relset-{int(time.time())}"
+    with _cli() as cli, apps_on(ctx) as apps:
+        code, said = _pt(ctx, cli, "create", slug, "--image", IMAGE, "--port", "80", "--wait")
+        a = _named(apps, slug)
+        if code or not a:
+            raise Fail(f"pt app create --wait exited {code}: {said[-300:]}")
+        done = 0
+        for flags, cmd, want in ((("--release-cmd", "echo giga-set-ran"), ["sh", "-c", "echo giga-set-ran"], "done"), (("--clear-release-cmd",), None, "skipped")):
+            code, said = _pt(ctx, cli, "set", a["id"], *flags, "--wait")
+            now, last = apps.call("GET", f"/{a['id']}"), apps.call("GET", f"/{a['id']}/deployments")[0]
+            step = next((s["status"] for s in last["steps"] if s["name"] == "release"), None)
+            log = apps.call("GET", f"/{a['id']}/deployments/{last['id']}/logs?cursor=0")["text"]
+            if code or now["release_cmd"] != cmd or (last["status"], step, "giga-set-ran" in log) != ("live", want, want == "done"):
+                raise Fail(f"pt app set {flags[0]} --wait exited {code}; the app has {now['release_cmd']}, release #{last['seq']} is {last['status']}, its command's step {step}: {said[-300:]}")
+            done += 1
+        ctx.metric("apps_cli_set_release_cmd_steps", done)
+
+
+def _sandboxes(ctx):
+    code, b, _ = ctx.req("GET", "/v1/sandboxes?limit=500")
+    if code != 200:
+        raise Fail(f"GET /v1/sandboxes -> HTTP {code}: {str(b)[:160]}")
+    return b if isinstance(b, list) else b.get("rows") or b.get("data") or b.get("sandboxes") or []

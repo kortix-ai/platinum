@@ -1,0 +1,17 @@
+[Unit]
+Description=Platinum region sandbox wildcard DNS failover: point the sandbox wildcard back at this CP while the edge node serving it is down
+Documentation=file:///opt/platinum/docs/internal/cp-dns-failover.md
+After=network-online.target caddy.service
+Wants=network-online.target
+ConditionPathExists=/etc/platinum/sbx-failover.env
+
+[Service]
+Type=simple
+Environment=FAILOVER_ENV=/etc/platinum/sbx-failover.env
+Environment=LOG=/var/log/platinum-sbx-dns-failover.log
+ExecStart=/opt/platinum/infra/scripts/cp-dns-failover.sh
+Restart=always
+RestartSec=15
+
+[Install]
+WantedBy=multi-user.target

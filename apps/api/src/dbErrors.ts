@@ -185,6 +185,20 @@ export function isUnsentStatementError(err: unknown): boolean {
 }
 
 /**
+ * A statement the global database's breaker gave up on after a connection had
+ * taken it (db/breaker.ts deadlineError): it was cancelled, but it may have been
+ * applied first. Not transient and not retryable: a caller that re-sent it could
+ * apply it twice.
+ */
+export function isDbOutcomeUnknownError(err: unknown): boolean {
+  return anyLink(err, isOutcomeUnknownLink);
+}
+
+function isOutcomeUnknownLink(err: unknown): boolean {
+  return (err as { ptOutcomeUnknown?: unknown } | null | undefined)?.ptOutcomeUnknown === true;
+}
+
+/**
  * A stable grouping key for infrastructure errors, so ONE episode is ONE alert.
  *
  * Without this every failing statement is its own exception — different SQL,
@@ -198,6 +212,7 @@ export function infraFingerprint(err: unknown): string | null {
   // the outermost infrastructure fault rather than the deepest one, so a
   // connection drop wrapped by a read-only complaint still groups by the drop.
   for (const link of causeChain(err)) {
+    if (isOutcomeUnknownLink(link)) return 'db-outcome-unknown';
     if (isAuthAdapterUnavailable(link)) return 'db-unavailable';
     if (isReadOnlyLink(link)) return 'db-read-only';
     if (isTransientConnectionLink(link)) return 'db-connection-transient';
