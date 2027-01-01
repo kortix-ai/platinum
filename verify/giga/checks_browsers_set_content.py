@@ -15,6 +15,7 @@ SET_CONTENT_MAX_MS with its content in the page, and deletes the browser.
 import json
 import os
 import shutil
+import ssl
 import subprocess
 import time
 
@@ -75,9 +76,27 @@ def verdict(version, out):
     return None
 
 
+# Node trusts only the CA list it was built with; this runner's Python trusts the system store, where a lane
+# installs its Caddy local CA (bench: /usr/local/share/ca-certificates/lane-caddy-local.crt). Without the
+# system store node refused the lane's wss on every run: "unable to get local issuer certificate" (gates
+# e6840d7da and c8e529d77, 2026-12-30), while the same runner's Python reached the same host.
+_SYSTEM_CA_FILES = ("/etc/ssl/certs/ca-certificates.crt", "/etc/pki/tls/certs/ca-bundle.crt", "/etc/ssl/cert.pem")
+
+
+def _system_ca_env(environ=None):
+    """NODE_EXTRA_CA_CERTS naming the system CA bundle Python verifies with; nothing if one is set or none exists."""
+    environ = os.environ if environ is None else environ
+    if environ.get("NODE_EXTRA_CA_CERTS"):
+        return {}
+    for f in (environ.get("SSL_CERT_FILE"), ssl.get_default_verify_paths().cafile, *_SYSTEM_CA_FILES):
+        if f and os.path.isfile(f):
+            return {"NODE_EXTRA_CA_CERTS": f}
+    return {}
+
+
 def _drive(node, pw_dir, cdp_url):
-    env = {**os.environ, "GIGA_PW_DIR": pw_dir, "GIGA_CDP_URL": cdp_url, "GIGA_WAITS": json.dumps(WAITS),
-           "GIGA_TIMEOUT_MS": str(TIMEOUT_MS)}
+    env = {**os.environ, **_system_ca_env(), "GIGA_PW_DIR": pw_dir, "GIGA_CDP_URL": cdp_url,
+           "GIGA_WAITS": json.dumps(WAITS), "GIGA_TIMEOUT_MS": str(TIMEOUT_MS)}
     limit = 60 + 2 * TIMEOUT_MS * len(WAITS) / 1000
     try:
         p = subprocess.run([node, "-e", DRIVE], env=env, capture_output=True, text=True, timeout=limit)

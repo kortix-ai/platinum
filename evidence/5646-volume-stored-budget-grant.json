@@ -1,0 +1,99 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "volume-stored-budget-grant",
+  "pr": 5646,
+  "commit": "34f76ffa7950608aa2540045d4eaea202be07ec4",
+  "claim": "An admin can raise 1 exact block volume's stored allowance from 4 GiB to 8 GiB and reset it without changing retention or filesystem size.",
+  "metrics": [
+    {
+      "name": "effective stored-byte cap of the owned synthetic volume",
+      "unit": "bytes",
+      "before": 4294967296,
+      "after": 8589934592,
+      "n": 1,
+      "where": "local",
+      "source": "QUOTA_LOCAL_TOKEN set to published local-dev credential; GIGA_TARGETS=output/pr/quota-targets.json python3 verify/giga/giga.py run --target local --check volume.stored_budget.exact_grant --parallel 1 --out output/pr/quota-giga-final.jsonl; run 20261230T224522-ead765, actual candidate API git:34f76ffa7950 with PostgreSQL 15"
+    },
+    {
+      "name": "effective stored-byte cap after reset",
+      "unit": "bytes",
+      "after": 4294967296,
+      "n": 1,
+      "where": "local",
+      "source": "same dynamic run 20261230T224522-ead765, cap_restored_bytes read through GET /v1/volumes/id after admin unset"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/storedBudgetOverride.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:5432/platinum_test bun-1.4.2 test src/vol/storedBudgetOverride.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Before production implementation: 0 pass, 3 fail; exact-volume grant PATCH expected 200, received 400. Restored candidate: 3 pass, 42 assertions; guard refuses 5 GiB stored under 4 GiB, accepts after 8 GiB grant, refuses again after reset. Independent org allowance and client maximum still refuse."
+    },
+    {
+      "id": "apps/api/src/vol/storedBudgetOverride.test.ts",
+      "kind": "unit",
+      "command": "bun-1.4.2 test apps/api/src/vol/storedBudgetOverride.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_volume_stored_budget.py::volume.stored_budget.exact_grant",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=output/pr/quota-targets.json python3 verify/giga/giga.py run --target local --check volume.stored_budget.exact_grant --parallel 1 --out output/pr/quota-giga-final.jsonl",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/test_volume_stored_budget.py",
+      "kind": "unit",
+      "command": "PYTHONPATH=verify/giga python3 -m unittest verify/giga/test_volume_stored_budget.py",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "34f76ffa7950608aa2540045d4eaea202be07ec4",
+      "result": "pass",
+      "detail": "Actual isolated candidate control plane git:34f76ffa7950 and migrated PostgreSQL 15: registered dynamic check 1 pass, 0 fail/error/skip, 0 sandboxes. Admin grant and unset 200, normal GET 4 GiB to 8 GiB to 4 GiB; sibling limits, filesystem size, retention, head and org allowance unchanged. No object-storage/GC operation.",
+      "source": "output/pr/quota-giga-final.jsonl, run 20261230T224522-ead765; output/pr/quota-recovery-final.mp4 and three step screenshots show actual requests/readback"
+    },
+    {
+      "kind": "bench",
+      "commit": "d0866d0d77f946c8d40eb24946c436532dfc5c98",
+      "result": "pass",
+      "detail": "Actual isolated local candidate control plane git:d0866d0d77f9 and PostgreSQL 15: registered dynamic check 1 pass, 0 fail/error/skip, 0 sandboxes. Explicit exclusively owned local org guard; grant and reset read back 4 GiB to 8 GiB to 4 GiB.",
+      "source": "output/pr/quota-giga-isolated.jsonl, run 20261230T225532-c691df"
+    },
+    {
+      "kind": "bench",
+      "commit": "75915045460a978da6e205eadeb75b80c1d0fc4a",
+      "result": "pass",
+      "detail": "After normal merge of main 2907f40e5: real local candidate API and PostgreSQL pass registered isolated-org grant/reset check (1 pass, 0 fail/error/skip); cap 4 to 8 to 4 GiB. Target regression 3 pass/42 assertions; pure tests 2 pass/25 assertions.",
+      "source": "output/pr/quota-giga-merged.jsonl, run 20261230T231336-da09fd; /workspace/quota-merge-int.log and quota-merge-unit.log"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "hosted Dev enabled admin grant and preprod-gate",
+      "why": "Scoped Dev key is org/owner, not admin. No access widening or deploy dispatch. Owned hosted Dev create/GET passed, cleanup GET returned 404. Enabled grant proved on full actual local candidate API and PostgreSQL instead."
+    },
+    {
+      "what": "production allowance change, storage diagnosis, settlement, retention and garbage collection",
+      "why": "This PR only adds opt-in reversible incident headroom. It changes no accounting or stored bytes, runs no cleanup, and makes no Production write or promotion. Related measurement work remains separate."
+    },
+    {
+      "what": "dynamic test on shared hosted Dev or preprod target",
+      "why": "Shared org grants cannot be safely arbitrated using cached config reads. The mutating check requires loopback and an explicitly owned isolated org with no other writers; hosted targets skip before grant acquisition. Production allowance code is unchanged by this isolation fix."
+    }
+  ],
+  "rollback": "PATCH /internal/admin/org-overrides/orgId with unset:[volStoredBudget], or set the exact saved prior volStoredBudget object. Poll normal GET limits.stored_bytes after runtime refresh. Reset can refuse future writes over inherited cap but deletes nothing. Code revert ignores grant; no migration.",
+  "links": [
+    "OPS.md",
+    "https://linear.app/kortix/issue/KRTX-6360"
+  ]
+}

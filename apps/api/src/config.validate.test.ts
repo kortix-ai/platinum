@@ -44,6 +44,13 @@ const bad = (key: string | Validator, v: unknown) => {
   return why as string;
 };
 
+test('wait sampling is off by default and bounds activation expiry through the real registry validator', () => {
+  const key = 'flags.db_wait_sampling_until_ms';
+  expect(REGISTRY[key]?.default).toBe(0);
+  ok(key, 0); ok(key, Date.now() + 59000);
+  bad(key, Date.now() + 3600001); bad(key, 1.5); bad(key, -1); bad(key, '20000');
+});
+
 describe('billing.credit_packs', () => {
   test('accepts the shipped default and a valid bonus', () => {
     ok(PACKS, cfgJson(K.CREDIT_PACKS));
