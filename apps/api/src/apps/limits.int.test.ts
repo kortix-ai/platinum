@@ -177,7 +177,7 @@ dbTest('they are of a release: changed they deploy nothing, and a rollback bring
   await limit(a.id, 10, 20);
   const [{ db }, { apps, appDeployments }, { eq }] = await Promise.all([import('../db/client'), import('./schema'), import('drizzle-orm')]);
   const app = (await db.select().from(apps).where(eq(apps.id, a.id)))[0]!, live = (await db.select().from(appDeployments).where(eq(appDeployments.id, a.d)))[0]!;
-  expect(editedSince(live, app)).toBe(false);
+  expect(editedSince(live, app, { runtimeEnv: {}, buildEnv: {} })).toBe(false);
   const second = await rig.ended(await rig.deploy(a.id, 'web:of'));
   expect([second.config.start_timeout_minutes, second.config.release_timeout_minutes]).toEqual([10, 20]);
   for (const [to, back] of [[first, [null, null]], [second, [10, 20]]] as const) {
