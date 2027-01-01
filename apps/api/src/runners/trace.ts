@@ -374,11 +374,28 @@ export async function jobTrace(jobId: string, opts: { traceOnly?: boolean } = {}
 /** Spans older than this go (pruneSpans, from the leader's maintenance). */
 export const TRACE_KEEP_DAYS = 14;
 
-/** Delete spans recorded more than TRACE_KEEP_DAYS ago, a batch at a time. Returns how many went. */
-export async function pruneSpans(batch = 5_000): Promise<number> {
-  const r = await db.execute(sql`DELETE FROM ${runnerTraceSpans} WHERE ctid IN (
-    SELECT ctid FROM ${runnerTraceSpans} WHERE recorded_at < now() - make_interval(days => ${TRACE_KEEP_DAYS}) LIMIT ${batch})`);
-  return (r as any)?.count ?? (r as any)?.rowCount ?? 0;
+/**
+ * Delete spans recorded more than TRACE_KEEP_DAYS ago, oldest first, a batch
+ * at a time with a pause between, until none is left, `budgetMs` ran out or
+ * `signal` aborts (leadership lost). One batch an hour was less than a busy
+ * fleet records in one. What a run leaves, the next takes. Returns how many went.
+ */
+export async function pruneSpans(
+  signal?: AbortSignal,
+  { batch = 5_000, pauseMs = 250, budgetMs = 60_000 }: { batch?: number; pauseMs?: number; budgetMs?: number } = {},
+): Promise<number> {
+  const started = Date.now();
+  let n = 0;
+  while (!signal?.aborted && Date.now() - started < budgetMs) {
+    const r = await db.execute(sql`DELETE FROM ${runnerTraceSpans} WHERE ctid IN (
+      SELECT ctid FROM ${runnerTraceSpans} WHERE recorded_at < now() - make_interval(days => ${TRACE_KEEP_DAYS})
+       ORDER BY recorded_at LIMIT ${batch})`);
+    const gone = Number((r as any)?.count ?? (r as any)?.rowCount ?? 0);
+    n += gone;
+    if (gone < batch) break;
+    await Bun.sleep(pauseMs);
+  }
+  return n;
 }
 
 /** Forget what this process collected (tests). */

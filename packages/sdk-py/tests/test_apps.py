@@ -72,6 +72,8 @@ ROUTES: List[Tuple[Call, str, str, Dict[str, str], Optional[Any]]] = [
     (lambda a: a.update("app_1", name=None, cpu=None, sleep_after_minutes=None, access_secret=None, volumes=None, release_cmd=None, start_cmd=None, ports=None),
      "PATCH", "/v1/apps/app_1", {},
      {"name": None, "cpu": None, "sleep_after_minutes": None, "access_secret": None, "volumes": None, "release_cmd": None, "start_cmd": None, "ports": None}),
+    # The login of the app's image is removed by a null.
+    (lambda a: a.update("app_1", source={"kind": "image", "token": None}), "PATCH", "/v1/apps/app_1", {}, {"source": {"kind": "image", "token": None}}),
     (lambda a: a.update("app_1", volumes={}, runtime_env={}), "PATCH", "/v1/apps/app_1", {}, {"volumes": {}, "runtime_env": {}}),
     (lambda a: a.delete("app_1"), "DELETE", "/v1/apps/app_1", {}, None),
     (lambda a: a.deploy("app_1"), "POST", "/v1/apps/app_1/deploy", {}, {}),

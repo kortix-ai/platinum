@@ -16,6 +16,9 @@
   [--webhook on|off]` changes one, and `pt app alert reset ID KIND` puts its default back.
 - `pt app preview ls ID` lists the pull requests that have a preview of an app, wait for one, or had theirs deleted, and
   `pt app preview deploy ID NUMBER` deploys one.
+- `--health-cmd "pg_isready -q"` on `pt app create`, `pt app deploy <folder>` and `pt app set`, and `health_cmd` in `platinum.toml`,
+  are asked whether an app is well in place of its health path; `--health-path none` asks only whether its program runs. An app with
+  `--access none` needs no port.
 - `--access none` on `pt app create`, `pt app deploy <folder>` and `pt app set`, and `access = "none"` in `platinum.toml`, give an app no
   address, for a worker, a bot or a database. `pt app open` says so instead of asking for a deploy.
 - `pt app log-target add --url URL [--format otlp|jsonl] [--app ID] [--header NAME]` sends the log lines of your apps, or of one, to a
@@ -41,6 +44,9 @@
 - `--env-file .env` on `pt app create`, `pt app deploy <folder>` and `pt app env` sets every variable of the file, each as a
   secret; `--plain LOG_LEVEL,NODE_ENV` names the ones that are none. It says which names it set, never a value. A line it cannot
   read, a name that is there twice and one the platform uses itself are refused with the number of the line, and nothing is set.
+- `--image-user NAME` with `--image`, on `pt app create` and `pt app deploy ID`, is the login of a registry that asks for one. The
+  password or access token comes from `PT_APP_IMAGE_TOKEN` or `--image-token`. Left out, an app keeps the login it has.
+  `pt app set ID --clear-image-login` forgets it, from the next deploy on.
 - `pt app project` groups apps that belong together: `ls`, `get ID`, `create NAME`, `rename ID NAME`, `rm ID`. `pt app set ID --project
   PROJECT_ID` puts an app in one, `--clear-project` takes it out, and `pt app create` takes `--project`. None of it deploys anything.
 - `pt sandbox expose --ttl 30d` sets how long a private link works, up to a year (default one day).

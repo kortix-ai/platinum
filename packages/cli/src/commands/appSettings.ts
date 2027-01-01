@@ -73,7 +73,7 @@ export function settingsOf(args: Record<string, any>, env: Record<string, string
   const body: Record<string, unknown> = {};
   if (args.name !== undefined) body.name = args.name.trim() || null;
   if (args.port !== undefined) body.port = digits(args.port);
-  if (args['health-path'] !== undefined) body.health_path = `/${args['health-path'].trim().replace(/^\/+/, '')}`;
+  if (args['health-path'] !== undefined) body.health_path = args['health-path'].trim() === 'none' ? null : `/${args['health-path'].trim().replace(/^\/+/, '')}`;   // null: none is asked
   if (args.cpu !== undefined) body.cpu = digits(args.cpu);
   if (args.ram !== undefined) body.ram_mb = digits(args.ram);
   if (args.replicas !== undefined) body.replicas = digits(args.replicas);
@@ -83,7 +83,7 @@ export function settingsOf(args: Record<string, any>, env: Record<string, string
   if (args['build-env']) body.build_env = parseEnv(args['build-env'], 'build-env');
   if (args['watch-path']) body.watch_paths = args['watch-path'];
   if (args.volume) body.volumes = appVolumes(args.volume);
-  for (const [flag, field] of [['release-cmd', 'release_cmd'], ['start-cmd', 'start_cmd']] as const) if (args[flag] !== undefined) body[field] = ['sh', '-c', args[flag]];
+  for (const [flag, field] of [['release-cmd', 'release_cmd'], ['start-cmd', 'start_cmd'], ['health-cmd', 'health_cmd']] as const) if (args[flag] !== undefined) body[field] = ['sh', '-c', args[flag]];
   if (args['extra-port'] !== undefined) body.ports = extraPort(args['extra-port']);
   if (args.region !== undefined) body.region = args.region;
   if (args.project !== undefined) body.project_id = args.project;
@@ -160,7 +160,7 @@ const LIMITS: Record<string, (v: any, body: Record<string, unknown>) => string |
   sleep_after_minutes: (v) => (v === null ? null : whole('--sleep-after', 0, 1440)(v)),
   watch_paths: (v: string[]) => (v.length > 20 ? `--watch-path: at most 20, and these are ${v.length}` : v.map(upTo('a --watch-path', 200)).find(Boolean) ?? null),
   region: upTo('the region', 64),
-  release_cmd: shellLine('--release-cmd'), start_cmd: shellLine('--start-cmd'), ports: extraPorts,
+  release_cmd: shellLine('--release-cmd'), start_cmd: shellLine('--start-cmd'), ports: extraPorts, health_cmd: shellLine('--health-cmd'),
   runtime_env: variables('runtime variables'), build_env: variables('build variables'), volumes: mounts,
   access_mode: (v, body) => (!isAccess(v) ? '--access is public, password, token or none'
     : isProtected(v) && body.access_secret === undefined ? `--access ${v} needs the ${v}: give --access-secret, or set PT_APP_ACCESS_SECRET` : null),
@@ -178,6 +178,11 @@ export function checkSettings<T extends Record<string, unknown>>(body: T, at: (s
     if (bad) throw new CliError(at(k) + bad);
   }
   return body;
+}
+
+/** A health path is asked on a port, and an app that is made with neither an address nor a port has none to ask it on. The API says so too, but only once a folder is uploaded. */
+export function pathNeedsPort(body: Record<string, unknown>, at = '--health-path: '): void {
+  if (body.port === undefined && typeof body.health_path === 'string') throw new CliError(`${at}which port does the app answer it on?`, 'give --port 3000, or leave the health path out: the app is then well while its program runs');
 }
 
 const camel = (k: string) => k.replace(/_(\w)/g, (_, c) => c.toUpperCase());

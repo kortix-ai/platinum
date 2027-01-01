@@ -10,9 +10,9 @@ Wants=network-online.target
 OnFailure=platinum-edge-proxy-alert.service
 # Crash-loop tripwire: >10 starts within 300s → unit enters 'failed' (which fires
 # OnFailure above) instead of restarting endlessly. A genuinely broken edge-proxy
-# (bad env, missing module, port conflict) now surfaces as a failed unit + alert
-# rather than an invisible restart storm. A healthy restart-on-deploy is well
-# under this budget.
+# (bad env, missing module) now surfaces as a failed unit + alert rather than an
+# invisible restart storm. A healthy restart-on-deploy is well under this budget.
+# An edge whose port is taken does not exit: it waits for it (server.ts listenOnMainPort).
 StartLimitIntervalSec=300
 StartLimitBurst=10
 

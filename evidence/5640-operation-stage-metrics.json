@@ -1,0 +1,75 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "operation-stage-metrics",
+  "pr": 5640,
+  "commit": "5111a444a168c467f66352fc01ffb106958a8568",
+  "claim": "Opt-in expose and volume-attach diagnostics measure actual API, DB, gateway and command waits; API queue remains unavailable.",
+  "metrics": [
+    {
+      "name": "fixed expose API and DB phase count series from synthetic refused request",
+      "unit": "series",
+      "after": 3,
+      "n": 1,
+      "where": "local",
+      "source": "GIGA_TARGETS=output/pr/targets.json python3 verify/giga/giga.py run --target local --check meta.reliability_operation_stages --parallel 1 --out output/pr/giga-stage-reviewed.jsonl (run 20261230T190837-5e6830)"
+    },
+    {
+      "name": "observed API total count from one synthetic Hono expose",
+      "unit": "observations",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "bun-1.4.2 test src/operationMetrics.test.ts: noteOperationStage body disabled: expected count 1 received 0; restored actual Hono request count 1 (/workspace/stage-red-assert.log, stage-unit-final.log)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/operationMetrics.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun-1.4.2 test src/operationMetrics.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Disable noteOperationStage body: actual Hono request assertion expected API count 1, received 0; restored 2 tests pass."
+    },
+    {
+      "id": "apps/api/src/expose.unchanged.int.test.ts, apps/api/src/api/volumes.attach.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:5432/platinum_test bun-1.4.2 test each file separately",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_meta.py::meta.reliability_operation_stages",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=output/pr/targets.json python3 verify/giga/giga.py run --target local --check meta.reliability_operation_stages --parallel 1 --out output/pr/giga-stage-reviewed.jsonl",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "5111a444a168c467f66352fc01ffb106958a8568",
+      "result": "pass",
+      "detail": "Actual local CP and owned PostgreSQL: dynamic Giga 1 pass, 0 fail/error/skip, operation_series=3, 0 sandboxes. Before/after counts increased; receipt SHA git:5111a444a168. Nonexistent synthetic expose refused 404, operator scrape 200.",
+      "source": "output/pr/giga-stage-reviewed.jsonl, run 20261230T190837-5e6830"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "API pre-dispatch queue, pure server SQL, storage server execution and host-only execution",
+      "why": "Runtime does not provide pre-dispatch timestamps or host-internal spans. Actual DB and gateway/command waits overlap; never a false additive decomposition."
+    },
+    {
+      "what": "hosted Dev telemetry/preprod-gate/Production measurement",
+      "why": "Scoped Dev key is org-only, not admin. Actual local CP/PG proves enabled behavior. No credential widening, Production deployment, promotion or collection setup."
+    }
+  ],
+  "rollback": "Disable existing flags.reliability_metrics or revert PR; no migration, pooling, timeout, retry, capacity or behavior change.",
+  "links": [
+    "OPS.md",
+    "https://linear.app/kortix/issue/KRTX-6310",
+    "https://github.com/kortix-ai/platinum/pull/5637"
+  ]
+}

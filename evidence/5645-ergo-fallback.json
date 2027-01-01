@@ -1,0 +1,94 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "ergo-fallback",
+ "pr": 5645,
+ "commit": "580291794a5f4ea7044e8c0da2ce2695adcbd421",
+ "claim": "With Morph answering 424, 2 of 2 ergo-1.0 requests are served by a second vendor for an org granted inferenceErgoFallback (0 of 2 before), and no caller sees a 424.",
+ "metrics": [
+  {
+   "name": "ergo-1.0 requests answered 200 while Morph answers 424, org granted the fallback",
+   "unit": "HTTP 200s",
+   "before": 0,
+   "after": 2,
+   "n": 2,
+   "where": "local",
+   "source": "POST /v1/inference/chat/completions model ergo-1.0, one plain and one streamed request; the real API (bun src/server.ts, local Postgres 15) with simulated vendors: PT_INFERENCE_MORPH_URL answers 424, PT_INFERENCE_ZEN_URL serves; 2026-12-30"
+  },
+  {
+   "name": "ergo-1.0 requests answered 424 while Morph answers 424, fallback off",
+   "unit": "HTTP 424s",
+   "before": 2,
+   "after": 0,
+   "n": 2,
+   "where": "local",
+   "source": "unit test 'Ergo without the grant stays on Morph alone' (after: 503, one attempt) and POST /v1/inference/chat/completions model ergo-1.0, one plain and one streamed request; the real API (bun src/server.ts, local Postgres 15) with simulated vendors: PT_INFERENCE_MORPH_URL answers 424, PT_INFERENCE_ZEN_URL serves; 2026-12-30"
+  },
+  {
+   "name": "requests over the second vendor's token limits that reached it",
+   "unit": "requests",
+   "after": 0,
+   "n": 10,
+   "where": "local",
+   "source": "bun test src/api/inference.router.test.ts -t \"token limits\": 5 oversized bodies, plain and streamed"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/api/inference.router.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/api/inference.router.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with main's api/inference.ts and inferenceModels.ts: 29 pass, 12 fail; Morph's 424 reached the caller and Zen was never asked"
+  },
+  {
+   "id": "verify/giga/checks_inference.py::inference.prototype_model_live",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target local --check inference.prototype_model_live",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "against main's API: FAIL, the box answered 424 and the caller got 424 (wanted 503)"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "580291794a5f4ea7044e8c0da2ce2695adcbd421",
+   "result": "pass",
+   "detail": "inference.prototype_model_live, inference.ergo_fallback and inference.ergo_served: 3 pass, 0 fail, on a local API with simulated vendors",
+   "source": "python3 verify/giga/giga.py run --target local --check ID, one run per id, 2026-12-30"
+  },
+  {
+   "kind": "ci",
+   "commit": "580291794a5f4ea7044e8c0da2ce2695adcbd421",
+   "result": "pass",
+   "detail": "inference unit suites 139 pass, 0 fail; inference integration suites 20 pass, 0 fail; tsc --noEmit exit 0",
+   "source": "cd apps/api && bun test src/api/inference src/inference; bunx tsc --noEmit"
+  },
+  {
+   "kind": "ci",
+   "commit": "b80dc1787384868c15179293f57a1ac25a901c9f",
+   "result": "pass",
+   "detail": "the PR's full Tests run: 20 of 20 jobs, 29,841 pass, 0 fail, 323 skip",
+   "source": "https://github.com/kortix-ai/platinum/actions/runs/52856258708"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "Zen's amazon-ergo-1.0 called with a real key",
+   "why": "no development session holds a Zen key; the giga check inference.ergo_fallback calls it alone on any target that has one, and the flag stays off until it passes"
+  },
+  {
+   "what": "the 2026-12-30 outage in production logs",
+   "why": "no access from this session; the cause is read from the code: the router creates no 424 and Morph was Ergo's only vendor"
+  },
+  {
+   "what": "live-dev eval and pre-prod gate run",
+   "why": "Development serves this only after the merge to main; the gate runs at the staging promotion"
+  }
+ ],
+ "rollback": "unset limits.org_overrides[org].inferenceErgoFallback or set flags.inference_ergo_fallback false to stop the fallback at once; git revert the merge commit to undo the 424 handling. No migration.",
+ "links": [
+  "docs/internal/inference-router.md"
+ ]
+}

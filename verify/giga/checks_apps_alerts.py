@@ -8,7 +8,7 @@ from pathlib import Path
 
 from checks_apps import IMAGE, _name, _until, apps_on
 from checks_deep_account import Receiver, Undo, envelope, hide, new_webhook, sig_ok
-from core import Fail, Skip, check
+from core import Fail, check
 
 
 def _empty_app(apps, ctx):
@@ -270,7 +270,26 @@ def alert_memory(ctx):
         time.sleep(100)
         now = _alerts(apps, aid)["memory"]
         if now["state"] == "no_data":
-            raise Skip("no VM of this target reports its memory yet, and the alert says no_data, as it should")
+            # No VM of this target reports its own memory (sandboxes.metadata.vmMem): what ships here is an alert that never
+            # guesses. The host's number counts the file cache, so it is over the limit once the programs hold memory too,
+            # and still no alert may fire. A Skip here failed every release gate from #5492 on (apps.alert_memory: skip).
+            run("mount -o remount,size=90% /dev/shm; dd if=/dev/zero of=/dev/shm/held bs=1M count=600 2>/dev/null")
+            time.sleep(100)
+            now, fired = _alerts(apps, aid)["memory"], _event(apps, aid, "memory")
+            seen = [p for p in apps.call("GET", f"/{aid}/metrics?range=1h")["points"] if p.get("mem_mb") is not None and p.get("mem_limit_mb")]
+            run("rm -f /dev/shm/held")
+            if now["state"] != "no_data" or fired:
+                raise Fail(f"no VM reports its own memory, and with 600 MB held the alert is {now}, event {fired}")
+            if any("mem_own_mb" in p for p in seen):
+                # A VM did report its own memory, so no_data means the alerts are not being judged at all.
+                raise Fail(f"the app's points carry the VM's own memory and the alert still says no_data: {seen[-1]}")
+            if seen:
+                ctx.metrics["host_mem_pct"] = round(100 * seen[-1]["mem_mb"] / seen[-1]["mem_limit_mb"], 1)
+                if ctx.metrics["host_mem_pct"] <= 40:
+                    raise Fail(f"600 MB held and 900 MB cached, and the host's number is {seen[-1]}: the run proves nothing")
+            ctx.note("no VM of this target reports its own memory: proved the alert stays no_data and never fires on the host's number; "
+                     "the firing path runs where VMs report it")
+            return f"no VM reports its own memory: the alert stayed no_data with the host at {ctx.metrics.get('host_mem_pct')}% of {seen[-1]['mem_limit_mb'] if seen else '?'} MB"
         if now["state"] != "ok" or _event(apps, aid, "memory"):
             raise Fail(f"with {ctx.metrics['not_free_with_cache_pct']}% of the memory not free, most of it file cache, the alert is {now}")
         t = time.monotonic()
