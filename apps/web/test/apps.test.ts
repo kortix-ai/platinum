@@ -175,6 +175,11 @@ describe('start and release command', () => {
     assert.match(says(`a && ${x(4092)}`)!, /^Keep the start command under 4,096/);
     assert.match(says([4096, 4096, 4096, 4096, 1].map(x).join(' '))!, /^Keep the start command under 16 KiB/);
   });
+  test('healthy on 401 and 403 is sent only while the app is asked over HTTP', () => {
+    const app: App = { id: 'a', slug: 'a', state: 'running', port: 80, health_cmd: null, health_allow_auth: false }, ticked = { ...draftOf(app), allowAuth: true };
+    assert.deepEqual(settingsPatch(app, ticked).body, { health_allow_auth: true });
+    assert.deepEqual(settingsPatch(app, { ...ticked, health: 'pg_isready' }).body, { health_cmd: ['pg_isready'] });
+  });
   test('changing it redeploys, clearing it sends null, and leaving it alone sends nothing', () => {
     const app: App = { id: 'a', slug: 'a', state: 'running', port: 80, release_cmd: ['bash', '-c', 'a b'], start_cmd: ['node', 'a b'] };
     assert.deepEqual(settingsPatch(app, draftOf(app)).body, {});

@@ -741,6 +741,18 @@ test('saving a login does not bring back an image that the app had when the page
   });
 });
 
+test('the login of an image, a health command and no address are one edit, which redeploys the app; the login alone does not', async () => {
+  const image = 'r.example.com/acme/db:1', login = { kind: 'image', image, username: 'robot', token: 'open sesame' }, sent: any[] = [];
+  let app: App = { ...APP, access_mode: 'public', health_cmd: null, source: { kind: 'image', image }, deployments: [{ id: 'dpl_1', seq: 1, status: 'live' } as any], currentDeploymentId: 'dpl_1' };
+  const patch = async (_: string, body: any) => { sent.push(body); return app; };
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ press, type, text, button, settle }) => {
+    await settle(); await press(/^Private image$/); await type('User name', 'robot'); await type('Password or access token', 'open sesame');
+    assert.ok(button(/^Save$/)); assert.match(text(), /does not redeploy the app/);
+    await type('Health command', 'pg_isready -q'); await press(/^No address$/); await press(/^Save and redeploy$/);
+  });
+  assert.deepEqual(sent, [{ source: login, health_cmd: ['pg_isready', '-q'], access_mode: 'none' }]);
+});
+
 test('a password without its user name is asked about, also when another change is saved with it', async () => {
   const sent: any[] = [];
   await mount({ get: reads(() => APP), patch: async (_: string, body: any) => { sent.push(body); return APP; } }, page('settings'), async ({ press, type, text }) => {
