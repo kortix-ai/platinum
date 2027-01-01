@@ -49,9 +49,13 @@
 // default templates so they get all four. Merged after every prod host ran the
 // template-from-docker.sh carrying both (Production roll 44863286187, 5435fe12a,
 // 8/8 hosts), so the rebuild cannot bake the old one.
-// 7 (2026-12-21, #4786): invm-agent and pt-ka hold about 110 MB less of a guest's
-// memory. The host's binaries, not the script: a host without them builds 7 with
-// the old ones, and nothing rebuilds that. Merge only once every host has them.
+// 7 (2027-01-02): the guest programs and the script's changes since 6, in one rebuild.
+//   - invm-agent and pt-ka hold about 110 MB less of a guest's memory (#4786).
+//   - a terminal ends with its shell and opens in its caller's size (#5568).
+//   - an image's program starts when its user has no group of its own name (#5270).
+//   - the changes noted below as "digest only" that reach a guest.
+// The first two are the host's binaries: a host without them builds 7 with the old
+// ones, and nothing rebuilds that. Merge only once every host runs all of them.
 export const GUEST_CONTRACT = 7;
 
 /** sha256 of infra/scripts/template-from-docker.sh that GUEST_CONTRACT covers.
