@@ -2,7 +2,7 @@
  "schema": "platinum.feature-evidence/v1",
  "feature": "computer-use",
  "pr": 4323,
- "commit": "ff076095016b8c96d4aecd013c1cadd4af9c73f2",
+ "commit": "dd2c379b4a5a2cb2198e99a5be4489dcd22b9ff5",
  "claim": "Desktop sandboxes (pt-desktop) take computer-use actions and screenshots via /computer routes: click 22 ms, screenshot 73 ms p50 on prod guests.",
  "metrics": [
   {
@@ -89,9 +89,9 @@
  ],
  "tests": [
   {
-   "id": "apps/api/src/computer/actions.test.ts (10 tests)",
+   "id": "apps/api/src/computer/actions.test.ts (12 tests)",
    "kind": "unit",
-   "command": "cd apps/api && bun test src/computer: 10 pass (bun 1.4.5)",
+   "command": "cd apps/api && bun test src/computer/actions.test.ts: 12 pass",
    "result": "pass",
    "fails_without_change": true,
    "without_change": "with main's runtimeGate.ts and browsers/sealedSandbox.ts: 'computer routes are gated like /exec' fails (expected 501 on a cell, received undefined); without actions.ts the file does not load"
@@ -106,21 +106,21 @@
   {
    "id": "packages/sdk-py/tests/test_computer.py (4 tests)",
    "kind": "unit",
-   "command": "cd packages/sdk-py && python -m pytest tests (482 pass, 5 skipped, incl. test_computer.py 4 pass)",
+   "command": "cd packages/sdk-py && python -m pytest tests/test_computer.py: 4 pass",
    "result": "pass",
    "fails_without_change": false
   },
   {
-   "id": "packages/mcp/test/computer.test.ts (4 tests)",
+   "id": "packages/mcp/test/computer.test.ts (5 tests)",
    "kind": "unit",
-   "command": "cd packages/mcp && bun test: 314 pass",
+   "command": "cd packages/mcp && bun test: 376 pass, 32 skipped (they need a Chromium)",
    "result": "pass",
    "fails_without_change": false
   },
   {
-   "id": "apps/api audit-coverage, runtimeGate, openapi, processes, exec-stream, exec-retry, config tests",
+   "id": "apps/api audit-coverage, runtimeGate, openapi tests",
    "kind": "unit",
-   "command": "cd apps/api && bun test, one file at a time: src/api/audit-coverage.test.ts 7, src/runtimeGate.test.ts 21, src/openapi/generate.test.ts 9, src/openapi/requestBodies.test.ts 5, src/api/sandboxes.processes.test.ts 39, src/api/exec-stream.test.ts 29, src/api/exec-retry.test.ts 8, src/config.validate.test.ts 34 pass; NODE_OPTIONS=--max-old-space-size=4096 bunx tsc --noEmit: clean",
+   "command": "cd apps/api && bun test, one file at a time: src/api/audit-coverage.test.ts 7, src/runtimeGate.test.ts 21, src/openapi/generate.test.ts 11, src/openapi/requestBodies.test.ts 6 pass; bunx tsc --noEmit: clean",
    "result": "pass",
    "fails_without_change": false
   }
@@ -146,6 +146,10 @@
   {
    "what": "a model-driven agent loop end to end",
    "why": "no model API key on the build box"
+  },
+  {
+   "what": "the timings again on this commit",
+   "why": "They were taken at ff07609501, before main was merged in. The guest script and the desktop template are the same; only how the answer is read back changed."
   }
  ],
  "rollback": "Revert this PR: the /computer routes, the SDK and MCP methods go with it, and nothing else depends on them. A global pt-desktop template, if built, is removed with DELETE /v1/templates/:id; without that template no sandbox has a desktop to drive (409 desktop_unavailable).",
