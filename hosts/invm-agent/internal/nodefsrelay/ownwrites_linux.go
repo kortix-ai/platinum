@@ -294,10 +294,10 @@ func (r *Relay) holdWrite(p []byte) bool {
 	if binary.LittleEndian.Uint32(p[4:]) == 0 && len(p) >= nodefswire.FuseOutHeaderLen+4 {
 		end += uint64(min(int(binary.LittleEndian.Uint32(p[nodefswire.FuseOutHeaderLen:])), len(w.msg)-writeHdr))
 	}
-	if end > w.off {
-		r.sizes.wrote(w.node, end)
-	}
 	if end == w.off || !w.f.touches(w.off, end) {
+		if end > w.off {
+			r.sizes.wrote(w.node, end)
+		}
 		o.answerWrite(unique, w)
 		o.mu.Unlock()
 		return false
@@ -315,7 +315,9 @@ func (r *Relay) holdWrite(p []byte) bool {
 		defer r.wg.Done()
 		c := &check{r: r, w: w, end: end, step: time.NewTicker(cmp.Or(r.own.testStep, checkStep)), left: checkSteps}
 		defer c.step.Stop()
-		if !c.older(wait) {
+		if c.older(wait) {
+			r.sizes.wrote(w.node, end)
+		} else {
 			p = eioReply(p)
 		}
 		if r.stopped() {
@@ -381,15 +383,18 @@ func await[T any](c *check, ch <-chan T) (v T, ok bool) {
 
 func (c *check) tryLater(try int) { await(c, time.After(time.Millisecond<<try)) }
 
-// notifyKernel sends the kernel a notification of the relay's own. ENOENT: it
-// does not know the file (any more), so it holds no page of it.
-func (r *Relay) notifyKernel(msg []byte) error {
+// notifyKernel sends the kernel a notification of the relay's own, of msg and
+// body. ENOENT: it does not know the file (any more), so it holds no page of it.
+func (r *Relay) notifyKernel(msg, body []byte) error {
 	if f := r.own.testNotify; f != nil {
 		if err, done := f(msg); done {
 			return err
 		}
 	}
-	err := writeDev(r.dev, msg)
+	err := error(unix.EINTR)
+	for err == unix.EINTR {
+		_, err = unix.Writev(r.dev, [][]byte{msg, body})
+	}
 	if err == unix.ENODEV {
 		r.fail(errClosedDev)
 	}
@@ -452,7 +457,7 @@ func (c *check) older(wait []*fileRead) bool {
 			lo += n
 		case !grown: // no page there, or past the size the kernel knows
 			if grown = c.grow(); !grown {
-				return false
+				return false // it may hold other bytes past that size
 			}
 		default:
 			lo = lo&^(pageSize-1) + pageSize
@@ -470,15 +475,27 @@ func (w *fileWrite) wrote(b []byte, off uint64) bool {
 // there. A READ that asks for it afterwards says that it is gone; what that one
 // brings is newer than the write.
 func (c *check) drop(at, next uint64) bool {
-	o, w, page := &c.r.own, c.w, at&^(pageSize-1)
+	o, w := &c.r.own, c.w
+	o.mu.Lock()
+	w.f.dropping, w.f.readAgain = at&^(pageSize-1), false
+	o.mu.Unlock()
+	return c.evict(at, next, pageSize, func(left []byte) bool {
+		o.mu.Lock()
+		defer o.mu.Unlock()
+		return w.f.readAgain || w.wrote(left, at)
+	})
+}
+
+// evict has the kernel drop its pages from the one of [at, next) on, as many
+// bytes as size, or all if that is 0. It reports whether that one is gone, which
+// the kernel does not say: gone is asked about what it still shows of it.
+func (c *check) evict(at, next, size uint64, gone func(left []byte) bool) bool {
+	msg := invalPages(c.w.node, at&^(pageSize-1), size)
 	for try := range askTries {
 		if try > 0 {
 			c.tryLater(try)
 		}
-		o.mu.Lock()
-		w.f.dropping, w.f.readAgain = page, false
-		o.mu.Unlock()
-		err, ok := await(c, c.aside(func() error { return c.r.notifyKernel(invalPages(w.node, page, pageSize)) }))
+		err, ok := await(c, c.aside(func() error { return c.r.notifyKernel(msg, nil) }))
 		if !ok {
 			return false
 		}
@@ -491,14 +508,11 @@ func (c *check) drop(at, next uint64) bool {
 		} else if err != nil {
 			continue
 		}
-		gone := w.wrote(got.data, at) // or nothing at all
+		ok = len(got.data) == 0 || gone(got.data)
 		if got.buf != nil {
 			bufPool.Put(got.buf)
 		}
-		o.mu.Lock()
-		gone = gone || w.f.readAgain
-		o.mu.Unlock()
-		if gone {
+		if ok {
 			return true
 		}
 	}
@@ -522,7 +536,7 @@ func (c *check) pages(off uint64, size uint32) (heldPages, error) {
 	binary.LittleEndian.PutUint64(b[24:], c.w.node)
 	binary.LittleEndian.PutUint64(b[32:], off)
 	binary.LittleEndian.PutUint32(b[40:], size)
-	err := c.r.notifyKernel(b)
+	err := c.r.notifyKernel(b, nil)
 	if err == nil {
 		if got, ok := await(c, ch); ok {
 			return got, nil
@@ -562,7 +576,7 @@ func (o *ownWrites) answered(buf *[]byte, msg []byte) bool {
 // FUSE_NOTIFY_STORE does that before it looks for the page of the bytes to
 // store. Here that is one byte which cannot be read, so it stores nothing: its
 // page may be locked until the write's answer, and a byte stored after that
-// could replace a newer one. false: there was no time for it.
+// could replace a newer one. false: the kernel may still take it to be shorter.
 func (c *check) grow() bool {
 	b := make([]byte, nodefswire.FuseOutHeaderLen+24) // fuse_notify_store_out
 	binary.LittleEndian.PutUint32(b, uint32(len(b)+1))
@@ -574,17 +588,13 @@ func (c *check) grow() bool {
 	if err != nil {
 		return true // not mounted then
 	}
-	done := c.aside(func() error {
-		for {
-			if _, err := unix.Writev(c.r.dev, [][]byte{b, hole[:1]}); err != unix.EINTR {
-				return err
-			}
-		}
-	})
+	done := c.aside(func() error { return c.r.notifyKernel(b, hole[:1]) })
 	for nap := 20 * time.Microsecond; !c.over(); nap = min(2*nap, 5*time.Millisecond) {
 		select {
-		case <-done:
-			return true
+		case err := <-done:
+			// The byte, or no memory for its page: it has the size by then.
+			// With any other error it did not get that far.
+			return err == unix.EFAULT || err == unix.ENOMEM
 		case <-c.step.C:
 			c.left--
 		case <-time.After(nap):

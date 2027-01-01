@@ -576,6 +576,42 @@ func TestAPageThatIsNotDropped(t *testing.T) {
 	}
 }
 
+// The kernel does not take the size a write makes the file, so it does not say
+// what it holds there: the program is not told that its write is done.
+func TestASizeTheKernelDoesNotTake(t *testing.T) {
+	if ownNamespace(t) {
+		return
+	}
+	for _, fails := range []bool{false, true} {
+		t.Run(errName(map[bool]error{true: unix.EINVAL}[fails]), func(t *testing.T) {
+			g := newOwnWriteGuest(t, 100)
+			store := isNotify(notifyStore)
+			g.r.own.testNotify = func(m []byte) (error, bool) { return unix.EINVAL, fails && store(m) }
+			g.f.hold(true)
+			mine := bytes.Repeat([]byte("n"), 50)
+			var err error
+			wrote := background(func() { _, err = unix.Pwrite(g.writer, mine, 100) })
+			w := g.f.next(t, opWrite)
+			g.drop(0, 4096)
+			read := background(func() { g.read(g.reader, 0, 100) })
+			rd := g.f.next(t, opRead)
+			g.f.mu.Lock()
+			g.f.held = false
+			g.f.answerRead(rd, g.f.at(rd)) // the page has zeros where the write goes
+			g.f.answerWrite(w)
+			g.f.mu.Unlock()
+			g.await(read, "the read")
+			g.await(wrote, "the write")
+			if want := map[bool]error{true: unix.EIO}[fails]; err != want {
+				t.Errorf("the write ends with %v, want %v, and the program reads %q", err, want, g.read(g.writer, 100, 50))
+			}
+			if want := map[bool]uint64{false: 150, true: 100}[fails]; g.least().least != want {
+				t.Errorf("the kernel is taken to have %d bytes of the file, want %d", g.least().least, want)
+			}
+		})
+	}
+}
+
 // Mounts that fail leave no mapping behind.
 func TestAFailedMountKeepsNothing(t *testing.T) {
 	maps := func() int {

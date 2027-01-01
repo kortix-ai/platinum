@@ -2,7 +2,10 @@ package nodefsrelay
 
 import (
 	"bytes"
+	"encoding/binary"
 	"os"
+	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -64,6 +67,12 @@ func (g *ownWriteGuest) telling() int {
 	g.r.sizes.mu.Lock()
 	defer g.r.sizes.mu.Unlock()
 	return len(g.r.sizes.tells)
+}
+
+func (g *ownWriteGuest) least() kernelSize {
+	g.r.sizes.mu.Lock()
+	defer g.r.sizes.mu.Unlock()
+	return g.r.sizes.least[fileNode]
 }
 
 func (g *ownWriteGuest) until(what string, f func() bool) time.Duration {
@@ -265,6 +274,92 @@ func TestAnAnswerWaitsForItsSizeInTime(t *testing.T) {
 	}
 }
 
+// The page with the old end stays in the kernel, or the kernel does not take the
+// size. It is told no size then, for it would show the zeros after the old end.
+func TestASizeIsNotToldBesideTheOldEnd(t *testing.T) {
+	if ownNamespace(t) {
+		return
+	}
+	drop, store, ask := isNotify(notifyInvalInode), isNotify(notifyStore), isNotify(notifyRetrieve)
+	for _, c := range []struct {
+		name  string
+		which func([]byte) bool
+		err   error // nil: as if it were done
+		times int
+		told  uint64
+	}{
+		{"the drop fails at first", drop, unix.ENOMEM, 2, 1},
+		{"the drop fails", drop, unix.ENOMEM, 1 << 30, 0},
+		{"the page stays at first", drop, nil, 2, 1},
+		{"the page stays", drop, nil, 1 << 30, 0},
+		{"the kernel cannot be asked", ask, unix.ENOMEM, 1 << 30, 0},
+		{"the size is not taken", store, unix.EINVAL, 1 << 30, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			g, asks := newGrownFile(t, 100, 5000)
+			var n atomic.Int64
+			g.r.own.testNotify = func(m []byte) (error, bool) {
+				if !c.which(m) || n.Add(1) > int64(c.times) {
+					return nil, false
+				}
+				return c.err, true
+			}
+			reads := func() (got []byte) {
+				read := background(func() { got = g.read(g.reader, 0, 1<<16) })
+				u := g.asked(asks)
+				g.opened() // so the kernel does not take the answer
+				g.answer(u, len(g.f.data))
+				g.await(read, "the read")
+				return got
+			}
+			got := reads()
+			if want := g.f.data[:100+5000*c.told]; !bytes.Equal(got, want) {
+				t.Errorf("read %d bytes, %d of them zeros, want %d", len(got), bytes.Count(got, []byte{0}), len(want))
+			}
+			if n := g.r.sizes.told.Load(); n != c.told {
+				t.Errorf("told %d sizes", n)
+			}
+			if c.told > 0 {
+				return
+			}
+			if k := g.least(); k != (kernelSize{least: 100}) {
+				t.Errorf("the kernel is taken to have %+v", k)
+			}
+			c.times = 0
+			if got := reads(); !bytes.Equal(got, g.f.data) {
+				t.Errorf("then read %d bytes of %d, %d of them zeros", len(got), len(g.f.data), bytes.Count(got, []byte{0}))
+			}
+		})
+	}
+}
+
+// The relay knows nothing of the file, and the kernel refuses the first answer
+// about it. The next one still finds the page with the kernel's old end.
+func TestASizeTheKernelMayHaveRefused(t *testing.T) {
+	if ownNamespace(t) {
+		return
+	}
+	g, asks := newGrownFile(t, 100, 5000)
+	g.r.sizes.mu.Lock()
+	clear(g.r.sizes.least)
+	g.r.sizes.mu.Unlock()
+	var got []byte
+	for _, size := range []int{5000, 5100} {
+		read := background(func() { got = g.read(g.reader, 0, 1<<16) })
+		u := g.asked(asks)
+		g.opened()
+		g.answer(u, size)
+		g.await(read, "the read")
+		g.opened()
+	}
+	if !bytes.Equal(got, g.f.data) {
+		t.Errorf("read %d bytes of %d, %d of them zeros", len(got), len(g.f.data), bytes.Count(got, []byte{0}))
+	}
+	if k := g.least(); k != (kernelSize{least: 5100}) {
+		t.Errorf("the kernel is taken to have %+v", k)
+	}
+}
+
 // Who has a file alone waits for nothing.
 func TestTheOwnFileGrowsAsBefore(t *testing.T) {
 	if ownNamespace(t) {
@@ -294,9 +389,17 @@ func TestSizesAreKeptForSoManyFiles(t *testing.T) {
 	var z sizes
 	z.init()
 	for n := range uint64(sizeFiles + 100) {
-		z.keep(n, n)
+		z.keep(n, kernelSize{least: n})
 	}
-	if len(z.least) != sizeFiles || z.least[sizeFiles+99] != sizeFiles+99 {
+	if len(z.least) != sizeFiles || z.least[sizeFiles+99].least != sizeFiles+99 || !z.full {
 		t.Errorf("%d kept", len(z.least))
+	}
+	name := make([]byte, entryOut) // the kernel may know this one, with a size from before
+	binary.LittleEndian.PutUint64(name, sizeFiles+100)
+	binary.LittleEndian.PutUint64(name[entryOut-nodefswire.AttrLen+8:], 7)
+	binary.LittleEndian.PutUint32(name[entryOut-nodefswire.AttrLen+60:], syscall.S_IFREG|0o644)
+	z.named(name)
+	if k := z.least[sizeFiles+100]; k != (kernelSize{7, true}) {
+		t.Errorf("the kernel is taken to have %+v", k)
 	}
 }
