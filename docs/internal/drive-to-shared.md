@@ -73,6 +73,10 @@ lists the shared commits made since the flip and then the drive's block commits,
 7. **Attach.** If any attach fails, the volume is rolled back at once (§5): a sandbox without its
    drive is worse than a drive not moved.
 
+While a mount is off, a detach of it answers 503 `volume_converting` (retryable): ended there, it
+would come back. Once it is back, the detach also takes it off the journal (`leaveMove`), so no
+later pass of the same move puts it back again.
+
 The writers' pause is step 4 to step 7's answer. During it a write fails (`EPERM`, retried by a
 well-behaved writer); none is silently lost.
 

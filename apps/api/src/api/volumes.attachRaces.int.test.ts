@@ -48,6 +48,11 @@ const post = async (path: string, body?: unknown): Promise<Response> => app.requ
   method: 'POST', ...(body === undefined ? {} : { headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }),
 });
 const attach = (sbx: string, body: Record<string, unknown>) => post(`/v1/sandboxes/${sbx}/volumes/${encodeURIComponent('/data')}`, body);
+/** What a detach of the mount, named by its path or its id, is answered. */
+const detach = async (sbx: string, mount = '/data') => {
+  const res = await app.request(`/v1/sandboxes/${sbx}/volumes/${encodeURIComponent(mount)}`, { method: 'DELETE' });
+  return [res.status, ((await res.json()) as any).code];
+};
 
 /** The mount whose next attach the stand-in host fails. */
 let failOnce = '';
@@ -67,6 +72,7 @@ function completionOf(c: any) {
 }
 
 // The stand-in host: off while a test drives the host side itself.
+const ANSWERS = new Set(['volume.mount', 'volume.share.attach', 'volume.unmount', 'volume.share.detach']);
 let hostOn = true;
 let running = true;
 const hostLoop = (async () => {
@@ -74,7 +80,7 @@ const hostLoop = (async () => {
     if (!DB_READY || !HOST || !hostOn) { await Bun.sleep(20); continue; }
     const cmds = (await (await post(`/internal/hosts/${HOST}/commands/poll?max=8&wait_ms=100`)).json().catch(() => [])) as any[];
     for (const c of Array.isArray(cmds) ? cmds : []) {
-      if (c.op !== 'volume.mount' && c.op !== 'volume.share.attach') continue;
+      if (!ANSWERS.has(c.op)) continue;
       await post(`/internal/hosts/${HOST}/commands/complete`, completionOf(c));
     }
   }
@@ -130,7 +136,7 @@ async function oneWriter(vol: { name: string }, as: 'exclusive' | 'root') {
 /** `sbxs` had `vol` at /data, a move took it off, and its control plane died: the mounts are only in the move's journal. */
 const movedOff = (vol: { id: string }, sbxs: string[], required = true) => pg`INSERT INTO volume_move_recovery (volume_id, slots, frozen)
   VALUES (${vol.id}, ${pg.json(sbxs.map((sandboxId) => ({ sandboxId, hostId: HOST, mountPath: '/data', subPath: '', readOnly: false, required })))}, false)`;
-const journalOf = (vol: { id: string }) => pg`SELECT 1 FROM volume_move_recovery WHERE volume_id = ${vol.id}`;
+const journalOf = (vol: { id: string }) => pg`SELECT jsonb_array_length(slots) AS n FROM volume_move_recovery WHERE volume_id = ${vol.id}`;
 
 /**
  * Hold `lock` (exclusively, as a delete or an exclusive create takes it) while
@@ -347,8 +353,7 @@ dbTest('a mount that waits since a move is attached once the volume is free, wai
     expect(await retry(sbx, id), ends).toMatchObject({ id, state: 'pending', code: 'volume_in_use', error: expect.stringContaining(other.id), attempts: 1 });
     expect(await commandsOf(sbx), ends).toHaveLength(0);
     if (ends === 'detached') {
-      const res = await app.request(`/v1/sandboxes/${sbx}/volumes/${encodeURIComponent('/data')}`, { method: 'DELETE' });
-      expect(res.status, await res.clone().text()).toBeLessThan(300);
+      expect(await detach(sbx), ends).toEqual([200, undefined]);
     }
     // The other sandbox is deleted, and has been for a while.
     await onSandboxState(other.id, 'deleted');
@@ -370,6 +375,84 @@ dbTest('a mount that waits since a move is attached once the volume is free, wai
     expect([(await told())[0], (await told()).at(-1)], ends).toMatchObject([{ state: 'pending', code: 'volume_in_use' }, { state: 'mounted', code: null }]);
   }
 }, 60_000);
+
+dbTest('a mount a move has off can be detached once it is back, and stays gone then, while the move still waits for another sandbox', async () => {
+  const { recoverVolumeMoves } = await import('../vol/driveToShared');
+  const { db } = await import('../db/client');
+  for (const back of ['mounted', 'mounted, a shared volume', 'pending', 'parked'] as const) {
+    const vol = back.includes('shared') ? await sharedVolume() : await blockVolume();
+    const [sbx, starting] = [await sandbox(), await sandbox('starting')];
+    await movedOff(vol, [sbx, starting]);
+    const id = newMountId();
+    await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, state)
+             VALUES (${id}, ${vol.id}, ${ORG}, ${sbx}, ${HOST}, '/data', 1, 'unmounting')`;
+    const refused = [[503, 'volume_converting'], [503, 'volume_converting']];
+    expect([await detach(sbx), await detach(sbx, id)], `${back}, coming off`).toEqual(refused);
+    expect((await liveRows(sbx)).map((r: any) => r.state), back).toEqual(['unmounting']);
+    await pg`UPDATE volume_mounts SET state = 'unmounted', unmounted_at = now() WHERE id = ${id}`;
+    expect([await detach(sbx), await detach(sbx, id)], `${back}, off`).toEqual(refused);
+    expect(await detach(await sandbox()), back).toEqual([404, 'mount_not_found']);
+    // Another volume mounted there meanwhile is detached as ever.
+    expect((await attach(sbx, { volume: (await blockVolume()).name })).status, back).toBe(201);
+    expect(await detach(sbx), back).toEqual([200, undefined]);
+
+    // Back: attached, waiting for a sandbox that took the volume meanwhile, or for the next start of its own.
+    if (back === 'pending') await db.transaction((await oneWriter(vol, 'exclusive')).create);
+    if (back === 'parked') await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${sbx}`;
+    await recoverVolumeMoves();
+    const [state] = back.split(',') as [string];
+    expect((await liveRows(sbx)).map((r: any) => r.state), back).toEqual([state]);
+    // A detach that is refused leaves it in the move's hands.
+    let late!: Promise<any>;
+    await pg.begin(async (tx: any) => {
+      await tx`UPDATE volume_mounts SET state = 'pulling' WHERE sandbox_id = ${sbx} AND unmounted_at IS NULL`;
+      late = detach(sbx);
+      await rowWaiter();
+    });
+    expect(await late, back).toEqual([409, 'mount_state_changed']);
+    expect((await journalOf(vol))[0]!.n, back).toBe(2);
+    await pg`UPDATE volume_mounts SET state = ${state} WHERE sandbox_id = ${sbx} AND unmounted_at IS NULL`;
+    expect(await detach(sbx), back).toEqual([200, undefined]);
+    await recoverVolumeMoves();
+    expect([(await liveRows(sbx)).length, (await journalOf(vol)).map((r: any) => r.n)], back).toEqual([0, [1]]);
+    await pg`UPDATE sandboxes SET state = 'running' WHERE id = ${starting}`;
+    await recoverVolumeMoves();
+    expect([(await liveRows(sbx)).length, (await liveRows(starting)).length, (await journalOf(vol)).length], back).toEqual([0, 1, 0]);
+  }
+}, 60_000);
+
+dbTest('a mount detached while a pass of its move waits for another sandbox is not put back by that pass', async () => {
+  const { recoverVolumeMoves } = await import('../vol/driveToShared');
+  const vol = await blockVolume();
+  const [slow, sbx] = [await sandbox('starting'), await sandbox()];
+  await movedOff(vol, [slow, sbx]);
+  await recoverVolumeMoves();
+  expect((await liveRows(sbx)).map((r: any) => r.state)).toEqual(['mounted']);
+  await pg`UPDATE sandboxes SET state = 'running' WHERE id = ${slow}`;
+  const claimed = async (of: string) => {
+    for (let i = 0; i < 200; i++, await Bun.sleep(20)) {
+      const got = (await (await post(`/internal/hosts/${HOST}/commands/poll?max=8`)).json()) as any[];
+      const cmd = got.find((c) => c.sandboxId === of || c.payload?.sandboxId === of);
+      if (cmd) return cmd;
+    }
+    throw new Error(`no command for ${of}`);
+  };
+  hostOn = false;
+  await Bun.sleep(150);
+  try {
+    const pass = recoverVolumeMoves();
+    const attaching = await claimed(slow);
+    const gone = detach(sbx);
+    await post(`/internal/hosts/${HOST}/commands/complete`, completionOf(await claimed(sbx)));
+    expect(await gone).toEqual([200, undefined]);
+    await post(`/internal/hosts/${HOST}/commands/complete`, completionOf(attaching));
+    hostOn = true;
+    await pass;
+  } finally {
+    hostOn = true;
+  }
+  expect([(await liveRows(sbx)).length, (await liveRows(slow)).length, (await journalOf(vol)).length]).toEqual([0, 1, 0]);
+}, 30_000);
 
 dbTest('a mount a move puts back on a free volume is mounted again, or opened by the next start of a stopped sandbox', async () => {
   const { recoverVolumeMoves } = await import('../vol/driveToShared');
