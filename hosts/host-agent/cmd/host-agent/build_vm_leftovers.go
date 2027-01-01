@@ -58,23 +58,26 @@ var teardownLeftTAP = teardownTAP // a seam for the tests
 
 // killLeftBuildVMs kills the hypervisors of the jails, all together, until none runs or
 // the deadline is over. It returns the jails no process serves, and the TAPs that only
-// ended ones had. A hypervisor is a jail's by its --api-socket, as for sweepOrphanCH.
+// ended ones had. Whose a hypervisor is, vm_process.go says.
 func killLeftBuildVMs(jails []string, deadline time.Time) (gone, taps []string) {
 	left := map[string]bool{} // TAPs, by name; only the process knows it
 	for {
-		procs, ok := scanCHProcs()
+		sure := true
 		running := map[string]bool{}
 		for _, jail := range jails {
-			if pid := procs[filepath.Join(jail, "api.sock")]; pid > 0 {
+			procs, ok := vmLook(filepath.Base(jail))
+			sure = sure && ok
+			for _, p := range procs {
 				running[jail] = true
-				if tap, _ := chTAP(pid); tap != "" {
+				if tap, _ := chTAP(p.pid); tap != "" {
 					left[tap] = true
 				}
-				_ = killPid(pid)
+				_ = p.kill()
+				p.release()
 			}
 		}
-		if ok && len(running) == 0 || time.Now().After(deadline) {
-			if !ok { // which is no proof that anything is gone
+		if sure && len(running) == 0 || time.Now().After(deadline) {
+			if !sure { // which is no proof that anything is gone
 				log.Printf("[build-vm] /proc cannot be read: %d build VM(s) of an earlier agent stay", len(jails))
 				return nil, nil
 			}
@@ -85,21 +88,25 @@ func killLeftBuildVMs(jails []string, deadline time.Time) (gone, taps []string) 
 					gone = append(gone, jail)
 				}
 			}
-			return gone, unclaimedTAPs(left, procs)
+			return gone, unclaimedTAPs(left)
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
 }
 
-// unclaimedTAPs is those of taps that none of the hypervisors has. One whose TAP cannot
-// be told may have any of them.
-func unclaimedTAPs(taps map[string]bool, procs map[string]int) (free []string) {
-	for _, pid := range procs {
-		tap, ok := chTAP(pid)
-		if !ok {
-			return nil // sweepOrphanTaps looks at who has them open
+// unclaimedTAPs is those of taps that none of this host's hypervisors has. One whose TAP
+// cannot be told may have any of them.
+func unclaimedTAPs(taps map[string]bool) (free []string) {
+	byVM, sure := scanVMs()
+	for _, pids := range byVM {
+		for _, pid := range pids {
+			tap, ok := chTAP(pid)
+			sure = sure && ok
+			delete(taps, tap)
 		}
-		delete(taps, tap)
+	}
+	if !sure {
+		return nil // sweepOrphanTaps looks at who has them open
 	}
 	for tap := range taps {
 		free = append(free, tap)
