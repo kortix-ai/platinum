@@ -178,3 +178,18 @@ dbTest('a plain list returns every visible template, the global one behind 55 ne
   expect(page.rows.length).toBe(50);
   expect(page.has_more).toBe(true);
 });
+
+// PATCH answered the stored datacenter ('fr-par') where list and get answer the public region ('eu-west').
+// Found by the docs E2E on Dev (2026-11-27): `region` read off a PATCH was a value no other route uses.
+dbTest('PATCH answers the same public region as GET', async () => {
+  const id = await makeTemplate(pg, { state: 'ready', region: 'fr-par' });
+  ids.push(id);
+  await pg`UPDATE templates SET org_id = ${org} WHERE id = ${id}`;
+  const got = await (await request(`/${id}`)).json() as any;
+  const r = await request(`/${id}`, { method: 'PATCH', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ default_cpu: 2 }) });
+  const patched = await r.json() as any;
+  expect(r.status, JSON.stringify(patched).slice(0, 300)).toBe(200);
+  expect(got.region).toBe('eu-west');
+  expect(patched.region).toBe(got.region);
+  expect(patched.defaultCpu).toBe(2);
+});
