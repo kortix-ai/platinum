@@ -689,31 +689,12 @@ func (r *Relay) readLoop(conn net.Conn) error {
 		}
 		r.leaseReply(p)
 		r.own.opened(p)
-		if !r.holdSize(p) && r.deliver(p) == unix.ENODEV {
+		if !r.holdSize(p) && r.toKernel(p) == unix.ENODEV {
 			return &RejectedError{Code: nodefswire.RejectClosed, Msg: "fuse connection ended"}
 		}
-		r.own.readDone(unique)
 		r.recvSeq.Store(h.Seq)
 		r.kickAck() // the acker waits a moment for more to coalesce
 	}
-}
-
-// deliver gives the kernel answer p.
-func (r *Relay) deliver(p []byte) error {
-	err := writeDev(r.dev, p)
-	switch err {
-	case nil, unix.ENODEV, unix.ENOENT:
-		// ENOENT: a reply to a request the kernel already gave up on
-		// (interrupted). Nothing to do.
-	default:
-		// The kernel refused the reply. If it refused it before
-		// matching it to its request (a length or errno it does not
-		// take), that request would wait for an answer forever: answer
-		// it EIO. If the kernel had matched it (and failed it EIO
-		// itself), this write finds no request (ENOENT) and does nothing.
-		_ = writeDev(r.dev, eioReply(p))
-	}
-	return err
 }
 
 // notify queues a notification for its own writer. Writing one can block
@@ -806,6 +787,25 @@ func eioReply(p []byte) []byte {
 	binary.LittleEndian.PutUint32(b[4:], uint32(errno))
 	copy(b[8:16], p[8:16])
 	return b
+}
+
+// toKernel gives the kernel answer p of the server.
+func (r *Relay) toKernel(p []byte) error {
+	err := writeDev(r.dev, p)
+	switch err {
+	case nil, unix.ENODEV, unix.ENOENT:
+		// ENOENT: a reply to a request the kernel already gave up on
+		// (interrupted). Nothing to do.
+	default:
+		// The kernel refused the reply. If it refused it before
+		// matching it to its request (a length or errno it does not
+		// take), that request would wait for an answer forever: answer
+		// it EIO. If the kernel had matched it (and failed it EIO
+		// itself), this write finds no request (ENOENT) and does nothing.
+		_ = writeDev(r.dev, eioReply(p))
+	}
+	r.own.readDone(binary.LittleEndian.Uint64(p[8:]))
+	return err
 }
 
 func writeDev(dev int, msg []byte) error {

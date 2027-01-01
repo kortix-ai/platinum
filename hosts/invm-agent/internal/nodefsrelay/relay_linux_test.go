@@ -53,8 +53,8 @@ type stub struct {
 	down     bool              // refuse to connect at all
 	sessions int
 	conns    int
-	answers  chan int  // the connection each answer of the kernel to a question came on
-	file     *stubFile // the root's only file, if there is one
+	answers  chan int                                      // the connection each answer of the kernel to a question came on
+	file     func(op uint32, unique uint64, p []byte) bool // answers a request itself, or says no
 }
 
 func newStub() *stub {
@@ -149,7 +149,7 @@ func (s *stub) reply(unique uint64, errno syscall.Errno, body []byte) {
 func (s *stub) handle(p []byte) {
 	op := binary.LittleEndian.Uint32(p[4:])
 	unique := binary.LittleEndian.Uint64(p[8:])
-	if s.file != nil && s.file.handle(op, unique, p) {
+	if s.file != nil && s.file(op, unique, p) {
 		return
 	}
 	switch op {

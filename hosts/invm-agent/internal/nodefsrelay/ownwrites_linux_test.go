@@ -168,12 +168,13 @@ func newOwnWriteGuest(t *testing.T, size int) *ownWriteGuest {
 	needFuse(t)
 	mnt := t.TempDir()
 	s := newStub()
-	s.file = &stubFile{s: s, data: bytes.Repeat([]byte("o"), size), how: 2 /* FOPEN_KEEP_CACHE */, reqs: make(chan fileReq, 16)}
+	f := &stubFile{s: s, data: bytes.Repeat([]byte("o"), size), how: 2 /* FOPEN_KEEP_CACHE */, reqs: make(chan fileReq, 16)}
+	s.file = f.handle
 	r, err := Mount(Options{Target: mnt, Attachment: "a", Dial: s.dial})
 	if err != nil {
 		t.Fatal(err)
 	}
-	g := &ownWriteGuest{t: t, r: r, f: s.file, mnt: mnt}
+	g := &ownWriteGuest{t: t, r: r, f: f, mnt: mnt}
 	for _, fd := range []*int{&g.writer, &g.reader} {
 		if *fd, err = unix.Open(filepath.Join(mnt, "f"), unix.O_RDWR, 0); err != nil {
 			t.Fatal(err)

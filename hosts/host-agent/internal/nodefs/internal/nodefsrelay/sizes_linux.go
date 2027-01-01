@@ -273,7 +273,7 @@ func (r *Relay) later(p []byte, f func()) {
 	go func() {
 		defer r.wg.Done()
 		f()
-		if !r.stopped() && r.deliver(p) == unix.ENODEV {
+		if !r.stopped() && r.toKernel(p) == unix.ENODEV {
 			r.fail(errClosedDev)
 		}
 	}()
