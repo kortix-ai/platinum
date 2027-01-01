@@ -273,10 +273,16 @@ func volLogVidNewer(a, b string) bool {
 }
 
 // volNSScript runs planned steps in order, each guarded in place. The moves
-// only where the agent cannot (runNSSteps): a file that a program puts at dst
-// after the guard is overwritten.
+// only where the agent cannot (runNSSteps).
 //
-//	M src dst expSrc expDst  rename src to dst if src is still expSrc and
+// A move to a name that is free is a link, which a file that a program puts
+// there after the guard refuses. Only then does src go, by way of the name
+// aside: an rm of src would take what a program has saved there by then. Nothing
+// is overwritten, and the file always has one of the three names. A move over a
+// file is an mv: what a program writes to that file after the guard is lost.
+//
+//	M src dst expSrc expDst aside
+//	                         move src to dst if src is still expSrc and
 //	                         dst still expDst (MISSING: absent), in a folder
 //	K path mode owner        make the folder if path is absent, in a folder;
 //	                         owner "-" keeps the agent's
@@ -288,12 +294,25 @@ const volNSScript = `
 st() { stat -c '%s|%i|%F|%y' -- "$1" 2>/dev/null || echo MISSING; }
 dirok() { [ -d "$1" ] && [ ! -L "$1" ]; }
 absent() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
+link() {
+  ln -- "$1" "$2" 2>/dev/null || return 1
+  [ -d "$2" ] || return 0
+  rm -f -- "$2/${1##*/}"; return 1
+}
+move() {
+  if [ "$ed" != MISSING ]; then mv -f -- "$s" "$d"; return; fi
+  absent "$a" && link "$s" "$d" || return 1
+  if mv -n -- "$s" "$a" 2>/dev/null && ! absent "$a"; then
+    if [ "$a" -ef "$d" ] || link "$a" "$s"; then rm -f -- "$a"; fi
+  fi
+  return 0
+}
 while [ $# -gt 0 ]; do
   op=$1; shift
   case $op in
-  M) s=$1; d=$2; es=$3; ed=$4; shift 4
+  M) s=$1; d=$2; es=$3; ed=$4; a=$5; shift 5
      if [ "$ed" = MISSING ]; then absent "$d"; else [ "$(st "$d")" = "$ed" ]; fi
-     if [ $? = 0 ] && l=$(stat -c '%s|%i|%F|%y|%z' -- "$s" 2>/dev/null) && [ "${l%|*}" = "$es" ] && dirok "${d%/*}" && mv -f -- "$s" "$d"; then
+     if [ $? = 0 ] && l=$(stat -c '%s|%i|%F|%y|%z' -- "$s" 2>/dev/null) && [ "${l%|*}" = "$es" ] && dirok "${d%/*}" && move; then
        echo "OK ${l##*|}|$(stat -c '%s|%i|%F|%y|%z' -- "$d" 2>/dev/null)"
      else echo KEPT; fi ;;
   K) p=$1; m=$2; o=$3; shift 3
@@ -307,6 +326,13 @@ while [ $# -gt 0 ]; do
   esac
 done`
 
+// volNSAside is the name beside p that a moved file has for a moment. What is
+// left there when the guest is cut off reads as a conflict copy.
+func volNSAside(p string) string {
+	base := volimg.BaseOf(p)
+	return volimg.Join(volimg.ParentOf(p), strings.ToValidUTF8(base[:min(len(base), 200)], "")+" ("+volSwapLabel()+")")
+}
+
 // volNSArgs is the script's argument list for steps; dirs gives a mkdir's
 // mode and owner.
 func volNSArgs(abs func(string) string, steps []volNSStep, dirs map[string]*volimg.Entry) []string {
@@ -314,7 +340,7 @@ func volNSArgs(abs func(string) string, steps []volNSStep, dirs map[string]*voli
 	for _, s := range steps {
 		switch s.kind {
 		case 'M':
-			args = append(args, "M", abs(s.e.SrcPath), abs(s.e.Path), s.expSrc, s.expDst)
+			args = append(args, "M", abs(s.e.SrcPath), abs(s.e.Path), s.expSrc, s.expDst, abs(volNSAside(s.e.Path)))
 		case 'K':
 			mode, owner := uint32(0o755), "-"
 			if d := dirs[s.e.Path]; d != nil {

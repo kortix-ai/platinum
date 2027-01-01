@@ -607,6 +607,64 @@ func TestVolLogMovesGoThroughSwapFiles(t *testing.T) {
 	}
 }
 
+// The script moves a file of a guest whose agent cannot. What a program puts at
+// a name that was free, or saves at the old one, right before a command of the
+// move, is kept.
+func TestVolNSScriptMoveKeepsWhatAProgramDoes(t *testing.T) {
+	for _, tc := range []struct {
+		name, at, program string
+		said              string
+		want              string
+	}{
+		{"nobody comes", "", "", "OK", "dst=moved"},
+		{"a file at the new name", "ln", "printf mine > dst", "KEPT", "dst=mine src=moved"},
+		{"a link to nothing at the new name", "ln", "ln -s nothing dst", "KEPT", "dst->nothing src=moved"},
+		{"a folder at the new name", "ln", "mkdir dst", "KEPT", "dst/ src=moved"},
+		{"a link to a folder at the new name", "ln", "mkdir to; ln -s to dst", "KEPT", "dst->to src=moved to/"},
+		{"saved at the old name", "mv", "printf mine > new; mv new src", "OK", "dst=moved src=mine"},
+		{"removed at the old name", "mv", "rm src", "OK", "dst=moved"},
+		{"removed at the new name", "mv", "rm dst", "OK", "src=moved"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, bin, path := t.TempDir(), t.TempDir(), os.Getenv("PATH")
+			if tc.at != "" {
+				if err := os.WriteFile(filepath.Join(bin, tc.at), []byte("#!/bin/sh\nPATH='"+path+"'\n[ -e "+bin+"/came ] || { : > "+bin+"/came; cd "+root+" && "+tc.program+"; }\nexec "+tc.at+" \"$@\"\n"), 0o755); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(root+"/src", []byte("moved"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			exp := volParseLocal(volGuardSh(t, volStatAllScript, root+"/src")).raw
+			args := volNSArgs(func(p string) string { return filepath.Join(root, p) }, []volNSStep{{kind: 'M', e: volLogEntry{Op: "mv", Path: "dst", SrcPath: "src"}, expSrc: exp, expDst: "MISSING"}}, nil)
+			t.Setenv("PATH", bin+":"+path)
+			out := volGuardSh(t, args[2], args[4:]...)
+			t.Setenv("PATH", path)
+			if said, _, _ := strings.Cut(out, " "); said != tc.said {
+				t.Errorf("it says %q, want %s", out, tc.said)
+			}
+			var has []string
+			es, err := os.ReadDir(root)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, e := range es {
+				p := filepath.Join(root, e.Name())
+				if to, err := os.Readlink(p); err == nil {
+					has = append(has, e.Name()+"->"+to)
+				} else if b, err := os.ReadFile(p); err == nil {
+					has = append(has, e.Name()+"="+string(b))
+				} else {
+					has = append(has, e.Name()+"/")
+				}
+			}
+			if got := strings.Join(has, " "); got != tc.want {
+				t.Errorf("there is %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 // volStageGuest is a guest with these capabilities. swap answers swap_files:
 // lines, or an error, or, with neither, not at all; ran sees every command.
 func volStageGuest(t *testing.T, sandboxID string, caps []string, swap func(files []volSwapReq) (lines []string, failed string), ran func(cmd []string)) {
