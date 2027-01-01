@@ -333,7 +333,20 @@ func TestRailpackFailures(t *testing.T) {
 		return railpackPlanError(exit(code), info)
 	}
 	step := func(code string) error {
-		return railpackBuildError(errors.New("exit status 1"), "#9 ERROR: x\nerror: failed to solve: process \"sh -c 'npm ci'\" did not complete successfully: exit code: "+code+"\n")
+		return railpackBuildError(errors.New("exit status 1"), "#9 ERROR: x\nerror: failed to solve: process \"sh -c 'npm ci'\" did not complete successfully: exit code: "+code+"\n", "")
+	}
+	// The words of a real build whose vite.config.mjs names another folder.
+	const spa = `{"success":true,"metadata":{"nodeIsSPA":"true","staticOutputDir":"/app/dist"}}`
+	noSourceOf := func(err error, info, line string) error {
+		file := filepath.Join(t.TempDir(), "info.json")
+		if err := os.WriteFile(file, []byte(info), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return railpackBuildError(err, "#21 copy /app/dist\n"+line+"\n", file)
+	}
+	noSource := func(info, line string) error { return noSourceOf(errors.New("exit status 1"), info, line) }
+	missing := func(path string) string {
+		return `error: failed to solve: failed to compute cache key: failed to calculate checksum of ref k89y::uclg: "` + path + `": not found`
 	}
 	for _, c := range []struct {
 		name   string
@@ -341,12 +354,20 @@ func TestRailpackFailures(t *testing.T) {
 		tenant bool
 		says   string
 	}{
+		{"the site is in another folder", noSource(spa, missing("/app/dist")), true, `made no folder "dist", which Railpack was to serve. If it writes the site to another folder, name that one in the build variable RAILPACK_SPA_OUTPUT_DIR`},
+		{"another path is missing", noSource(spa, missing("/Caddyfile")), false, "exit status 1"},
+		{"a path below the folder is missing", noSource(spa, missing("/app/dist/x")), false, "exit status 1"},
+		{"an image is missing", noSource(spa, `error: failed to solve: ghcr.io/x/y:1: failed to resolve source metadata for ghcr.io/x/y:1: ghcr.io/x/y:1: not found`), false, "exit status 1"},
+		{"a step printed the words", noSource(spa, "#20 0.4 "+missing("/app/dist")), false, "exit status 1"},
+		{"no single-page app", noSource(`{"success":true,"metadata":{"staticOutputDir":"/app/dist"}}`, missing("/app/dist")), false, "exit status 1"},
+		{"no info file", railpackBuildError(errors.New("exit status 1"), missing("/app/dist"), filepath.Join(t.TempDir(), "none")), false, "exit status 1"},
+		{"it ran out of memory, and made no folder", noSourceOf(errBuildMemory{2}, spa, missing("/app/dist")), true, errBuildMemory{2}.Error()},
 		{"no start command", plan(`{"success":false,"logs":[{"level":"error","msg":"No start command detected\n\nadvice"}]}`, "1"), true, "No start command detected"},
 		{"a download failed", plan(`{"success":false}`, "75"), false, "download"},
 		{"podman failed", plan(``, "125"), false, "125"},
 		{"a step failed", step("1"), true, "status 1"},
 		{"a step was killed", step("137"), false, "exit status 1"},
-		{"buildkit failed", railpackBuildError(errors.New("exit status 125"), "buildkitd did not start\n"), false, "125"},
+		{"buildkit failed", railpackBuildError(errors.New("exit status 125"), "buildkitd did not start\n", ""), false, "125"},
 	} {
 		if got := isTenantBuildInputFault("template.build_from_git", c.err.Error(), nil); got != c.tenant || !strings.Contains(c.err.Error(), c.says) {
 			t.Errorf("%s: tenant fault %v: %v", c.name, got, c.err)
@@ -426,7 +447,7 @@ func TestGitBuildPicksItsBuilder(t *testing.T) {
 		railpack, done, err := startBuilder(context.Background(), "", c.builder)
 		var logs string
 		if err == nil {
-			logs, err = buildTemplateFromGit(context.Background(), "", "", "t", "file://"+repo, "", "", "", dockerfile, "", railpack, nil, c.env, 0, 0, filepath.Join(t.TempDir(), "rootfs.ext4"))
+			logs, err = buildTemplateFromGit(context.Background(), "", "", "t", "file://"+repo, "", "", "", dockerfile, repoToken{}, railpack, nil, c.env, 0, 0, filepath.Join(t.TempDir(), "rootfs.ext4"))
 		}
 		done()
 		if err == nil {

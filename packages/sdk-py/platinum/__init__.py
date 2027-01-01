@@ -543,6 +543,8 @@ class Platinum:
         self.secrets = _Secrets(self)
         #: Runners: sandboxes sized, imaged and placed for CI work by the API.
         self.runners = _Runners(self)
+        #: Apps: a service from an image, a git repository or a folder, behind a stable URL. See :class:`_Apps`.
+        self.apps = _Apps(self)
         self.auth = _Auth(self)
         #: Volumes: named, versioned filesystems you mount into sandboxes or
         #: reach directly with ``vol.files``. See :class:`Volume`.
@@ -610,9 +612,10 @@ class Platinum:
                     headers: Optional[Dict[str, str]] = None,
                     raw: bool = False,
                     raw_response: bool = False,
-                    timeout: Optional[float] = None,
+                    timeout: Union[float, httpx.Timeout, None] = None,
                     anonymous: bool = False,
-                    single: bool = False) -> Any:
+                    single: bool = False,
+                    redirects: bool = True) -> Any:
 
         kwargs: dict[str, Any] = {}
         if json is not None:
@@ -631,6 +634,8 @@ class Platinum:
                 kwargs["params"] = params
         if timeout is not None:
             kwargs["timeout"] = timeout
+        if not redirects:
+            kwargs["follow_redirects"] = False
         # Retries (_retry.py): their waits stay inside the request's timeout.
         once = single or not resendable(content, files)
         if once:
@@ -655,6 +660,9 @@ class Platinum:
                         None, f"{method} {path} timed out client-side ({e.__class__.__name__})") from e
                 except httpx.HTTPError as e:
                     raise PlatinumConnectionError(None, f"{method} {path} failed: {e}") from e
+                if not redirects and r.is_redirect:
+                    raise PlatinumError(r.status_code, None, f"{method} {path} answered {r.status_code}, a redirect, which is not "
+                                        "followed: it would carry the request elsewhere", "redirect_refused")
                 if r.status_code >= 400:
                     try:
                         body: Any = r.json()
@@ -4420,13 +4428,14 @@ from ._volumes import (  # noqa: E402
 )
 
 from ._agent_runs import AgentRun, AsyncAgentRun, _SandboxAgents  # noqa: E402
+from ._apps import AppDeploymentNotLiveError, _Apps  # noqa: E402
 
 # ── async client ──────────────────────────────────────────────────────────
 # Imported last so platinum.aio can reference every name defined above (this
 # module is already in sys.modules and fully populated at this point).
 from .aio import AsyncPlatinum, AsyncProcess, AsyncSandbox  # noqa: E402
 
-__all__ += ["AsyncPlatinum", "AsyncSandbox", "AsyncProcess", "AgentRun", "AsyncAgentRun"]
+__all__ += ["AsyncPlatinum", "AsyncSandbox", "AsyncProcess", "AgentRun", "AsyncAgentRun", "AppDeploymentNotLiveError"]
 
 # ── Workers: deploy a built module to the folder cells boot from ─────────────
 def parse_jsonc(text: str) -> Any:

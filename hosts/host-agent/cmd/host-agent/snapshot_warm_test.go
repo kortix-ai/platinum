@@ -49,11 +49,14 @@ func newWarmRig(t *testing.T) *warmRig {
 	oldDisk, oldHold := dataDiskUsage, warmBeforeHold
 	dataDiskUsage = func() (int, bool) { return 50, true }
 	t.Cleanup(func() {
+		// A capture that is still ending reads what is put back below.
+		warmQuiesceWait = oldQuiesce
+		quiesceWarm(dataRoot)()
 		dataDiskUsage, warmBeforeHold = oldDisk, oldHold
 		dataRoot, warmOps = oldRoot, oldOps
 		snapshotWarmCapture.Store(oldFlag)
 		snapshotWarmCaptureAny.Store(oldAny)
-		warmRestoreWait, warmRestoreFn, warmQuiesceWait = oldWait, oldRestore, oldQuiesce
+		warmRestoreWait, warmRestoreFn = oldWait, oldRestore
 		vmsMu.Lock()
 		vms = oldVMs
 		vmsMu.Unlock()

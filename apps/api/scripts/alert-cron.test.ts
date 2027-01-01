@@ -8,6 +8,7 @@ import {
   type Metrics, type Config,
 } from './alert-cron';
 import { controlPlaneDbConnections } from '../src/db/poolSize';
+import { dbCapacityCheck } from '../src/dbCapacityAlert';
 
 const cfg: Config = {
   stuckProvisioningMin: 3, stuckStoppingMin: 2, hostSilentMin: 3, queueBacklogMin: 2,
@@ -19,7 +20,7 @@ const cfg: Config = {
   buildWindowMin: 30, buildFailThreshold: 1,
   billingCeilingWarnPct: 80, billingCeilingCritPct: 100,
   billingUnsettledWarnSec: 900,
-  dbConnLeakAt: 34, billingUnsettledCritSec: 3600,
+  dbConnLeakAt: 34, dbVcpus: { global: 1 }, billingUnsettledCritSec: 3600,
   spendGateStaleSec: 900,
   usageExportLagSec: 6 * 3600, usageExportNoRetentionDays: 30, usageExportDedupHours: 768,
   volUnflushedMin: 15, volMergeBacklogMin: 30, volSweepStaleHours: 36, casSweepStaleHours: 48,
@@ -29,7 +30,7 @@ const cfg: Config = {
   runnerQueueStuckMin: 15, runnerSpawnWindowMin: 15, runnerSpawnFailCount: 5, runnerVmMaxHours: 13, runnerVmAfterJobMin: 30,
   runnerWebhookSilentCheckEnabled: true, runnerWebhookSilentMin: 60, runnerWebhookMinDeliveries: 20, runnerQueueP90Sec: 300, runnerQueueP90WindowMin: 15,
 };
-const zero: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, readyHosts: 0, unreachableReadyHosts: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, staleBackups: 0 };
+const zero: Metrics = { stuckProvisioning: 0, stuckStopping: 0, silentHosts: 0, readyHosts: 0, unreachableReadyHosts: 0, queueBacklog: 0, queueStalled: 0, failedCommands: 0, fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0, userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, buildsWithoutHost: 0, staleBackups: 0 };
 
 describe('evaluate', () => {
   test('all-clear → no alerts', () => {
@@ -110,6 +111,11 @@ describe('evaluate', () => {
   test('a host that claims heavy work but finishes none pages critical', () => {
     const a = evaluate({ ...zero, heavyStalledHosts: 5 }, cfg);
     expect(a.map((x) => [x.key, x.severity, x.count])).toEqual([['heavy_ops_wedged', 'critical', 5]]);
+  });
+
+  test('builds that no host takes for minutes page critical', () => {
+    const a = evaluate({ ...zero, buildsWithoutHost: 2 }, cfg);
+    expect(a.map((x) => [x.key, x.severity, x.count])).toEqual([['builds_without_host', 'critical', 2]]);
   });
 
   test('the count that pages is the stalled one, never the raw depth', () => {
@@ -489,7 +495,7 @@ const CHECK_KEYS = [
   // Volumes v1: committed data not where it should be.
   'volUnflushedStale', 'volMergeFailed', 'volMergeBacklogAgeSec', 'volSweepStaleSec', 'volSweepStallSec', 'volSweepVolumes', 'casSweepStaleSec', 'volCommitJsonLag', 'volSweepAborted', 'volOrgsUnmeasured',
   'volMetaFlushLag', 'volFastAckPendingStale', 'volFastAckLost',
-  'heavyStalledHosts',
+  'buildsWithoutHost', 'heavyStalledHosts',
   'casGcStuckHosts',
   // Publisher-side WAL held back by logical replication slots (2026-10-16).
   'walSlotRetainedMb',
@@ -874,7 +880,7 @@ describe('re-notify gate — no alert may page twice for the same thing', () => 
     // grouping. Normalising to a deficit is what makes "worse" mean worse.
     const zero: any = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0,
       fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0,
-      userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, hostVmLoss: 0, ourDbConns: 0 };
+      userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, buildsWithoutHost: 0, hostVmLoss: 0, ourDbConns: 0 };
     const at = (slots: number) => evaluate({ ...zero, fleetSlots: slots }, cfg, Number.MAX_SAFE_INTEGER)
       .filter((a) => a.key === 'fleet_capacity_low');
 
@@ -893,7 +899,7 @@ describe('re-notify gate — no alert may page twice for the same thing', () => 
     // end, not just decideDeliveries in isolation.
     const zero: any = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0,
       fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0,
-      userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, hostVmLoss: 0, ourDbConns: 0 };
+      userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, buildsWithoutHost: 0, hostVmLoss: 0, ourDbConns: 0 };
     let state: any = {};
     const delivered: Array<{ slots: number; severity: string }> = [];
     let t = T0;
@@ -1073,6 +1079,58 @@ describe('run', () => {
     const broken = await run(makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] } } }), webhookCfg,
       { ...deps().deps, replication: async () => { throw new Error('boom'); } });
     expect(broken).toHaveLength(0);
+  });
+
+  // 2026-12-29: one us-east process refused every global-database call for 2 h 46 min,
+  // ~1,650 settlement rows waited up to 3.2 h, and nothing paged.
+  test('the global database breaker and outbox alerts page through run(); never on a tick the database is down', async () => {
+    const page = { key: 'global_db_unreachable', severity: 'critical' as const, count: 1,
+      message: 'the control plane on cp has refused every global-database call for 165+ min (circuit open)' };
+    let calls = 0;
+    const globalDb = async () => { calls += 1; return [page]; };
+    const { posts, deps: d } = deps();
+    const alerts = await run(makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] } } }), webhookCfg, { ...d, globalDb });
+    expect(alerts.map((a) => a.key)).toEqual(['global_db_unreachable']);
+    expect(posts[0].payload.severity).toBe('critical');
+    expect(calls).toBe(1);
+    const dbDown = await run(makeSql(['fail', 'fail', 'fail'], 'fail'), webhookCfg, { ...deps().deps, globalDb });
+    expect(dbDown.map((a) => a.key)).toEqual(['db_unreachable']);
+    expect(calls).toBe(1);
+    const broken = await run(makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] } } }), webhookCfg,
+      { ...deps().deps, globalDb: async () => { throw new Error('boom'); } });
+    expect(broken).toHaveLength(0);
+  });
+
+  // 2026-12-29 22:02:19Z: us-east's database refused a connection for want of slots, and the global
+  // one had averaged 97% CPU for 72 h. Neither was measured, so neither paged.
+  test('a database out of connection slots pages through run(); never on a tick the database is down', async () => {
+    let calls = 0;
+    const saved: unknown[] = [];
+    const dbCapacity = (s: any, c: typeof webhookCfg) => { calls += 1; return dbCapacityCheck(s, {
+      label: 'us-east', vcpus: c.dbVcpus, now: () => Date.UTC(2026, 11, 29, 22, 2, 19),
+      sample: async () => Array.from({ length: 5 }, () => ({ maxConn: 100, reserved: 3, used: 89, onCpu: 0 })),
+      load: async () => ({ connSince: null, busy: [] }), save: async (_s, _l, st) => { saved.push(st); },
+    }); };
+    const { posts, deps: d } = deps();
+    const alerts = await run(makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] } } }), webhookCfg, { ...d, dbCapacity });
+    expect(alerts.map((a) => `${a.key} ${a.severity}`)).toEqual(['db_connections_high:us-east critical']);
+    expect(posts[0].payload.severity).toBe('critical');
+    expect(alerts[0]!.message).toContain('89 of 97 connection slots in use (91%');
+    expect(calls).toBe(1);
+    expect(saved).toHaveLength(1);
+    const dbDown = await run(makeSql(['fail', 'fail', 'fail'], 'fail'), webhookCfg, { ...deps().deps, dbCapacity });
+    expect(dbDown.map((a) => a.key)).toEqual(['db_unreachable']);
+    expect(calls).toBe(1);
+    const broken = await run(makeKeyedSql({ checks: { fleetSlots: { rows: [{ n: 39 }] } } }), webhookCfg,
+      { ...deps().deps, dbCapacity: async () => { throw new Error('boom'); } });
+    expect(broken).toHaveLength(0);
+  });
+
+  test("readConfig: production's databases have their vCPUs for db_busy; PT_ALERT_DB_VCPUS adds or overrides", () => {
+    expect(readConfig({ PT_ENV: 'production' }).dbVcpus).toEqual({ global: 1, 'us-east': 0.25 });
+    expect(readConfig({ PT_ENV: 'production', PT_ALERT_DB_VCPUS: 'us-east=0.5' }).dbVcpus).toEqual({ global: 1, 'us-east': 0.5 });
+    expect(readConfig({ PT_ENV: 'staging' }).dbVcpus).toEqual({});
+    expect(readConfig({ PT_ALERT_DB_VCPUS: 'global=0.125' }).dbVcpus).toEqual({ global: 0.125 });
   });
 
   test('volume S3 API and shared volume file API alerts page through run() with the configured limits', async () => {
@@ -1303,7 +1361,7 @@ describe('the connection-leak threshold tracks the connection ARCHITECTURE', () 
   // connections older than 5 minutes, which is what an actual leak looks like.
   const zero: any = { stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0,
     fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0, recurringFailure: 0,
-    userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, hostVmLoss: 0, ourDbConns: 0 };
+    userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, buildsWithoutHost: 0, hostVmLoss: 0, ourDbConns: 0 };
   const leakAt = (n: number, threshold = dbConnLeakThreshold({})) =>
     evaluate({ ...zero, ourDbConns: n }, { ...cfg, dbConnLeakAt: threshold }, Number.MAX_SAFE_INTEGER)
       .filter((a) => a.key === 'db_conn_leak');
@@ -1350,7 +1408,7 @@ describe('failed builds', () => {
   const m = (over: Partial<Metrics> = {}): Metrics => ({
     stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0,
     fullHosts: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, recurringFailure: 0,
-    userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, ...over,
+    userFacingDenials: 0, fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, buildsWithoutHost: 0, ...over,
   });
 
   test('ONE failed build pages — a build that reached failed already spent its retries', () => {
@@ -1513,7 +1571,7 @@ const cpBase = (over: Partial<Record<string, number>> = {}) => ({
   stuckProvisioning: 0, silentHosts: 0, queueBacklog: 0, failedCommands: 0, fullHosts: 0,
   ourDbConns: 0, hostErrorSpike: 0, cordonedOrDiskCrit: 0, diskCritical: 0,
   recurringFailure: 0, readyHosts: 3, hostVmLoss: 0, userFacingDenials: 0,
-  fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, cpSamplerStaleSec: 0, ...over,
+  fleetSlots: Number.POSITIVE_INFINITY, failedBuilds: 0, buildsWithoutHost: 0, cpSamplerStaleSec: 0, ...over,
 }) as any;
 
 test('THE INCIDENT: a wedged CP pages even though every host is healthy', () => {

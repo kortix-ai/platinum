@@ -17,12 +17,12 @@ func TestSharedOpOvertakesUnrelatedLeaseBatch(t *testing.T) {
 	a := e.client("a", "", false, 2*time.Second)
 	b := e.client("b", "", false, 2*time.Second)
 	d := leasedDir(t, a, "slow")
-	s := sharedMkdir(t, b, 1, "shared") // b made it: no lease of a's covers it
+	s := sharedMkdir(t, b, 1, "shared")   // b made it: no lease of a's covers it
+	entered, release := holdBatches(t, d) // before the create: its batch leaves by itself soon
 	ino, errno := lcreate(t, a, d, "f", "x")
 	if errno != 0 {
 		t.Fatal(errno)
 	}
-	entered, release := holdBatches(t, d)
 	go a.flushFor(d)
 	waitClosed(t, entered, "batch parked")
 

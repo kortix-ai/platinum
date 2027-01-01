@@ -70,10 +70,8 @@ func TestGuestHungNeverAnsweredWaitsOutBoot(t *testing.T) {
 }
 
 func TestTeardownForgetsGuestLiveness(t *testing.T) {
-	src := srcOf(t, "main.go")
-	td := funcBody(t, src, "func teardownVM(sandboxID string, keepDisk bool) {")
-	if !strings.Contains(td, "forgetGuestLiveness(sandboxID)") {
-		t.Fatal("teardownVM must forget the guest's liveness record")
+	if !strings.Contains(funcBody(t, srcOf(t, "vm_end.go"), "func endVMWithin("), "forgetGuestLiveness(sandboxID)") {
+		t.Fatal("endVM must forget the guest's liveness record")
 	}
 	hb := srcOf(t, "main.go")
 	if !strings.Contains(hb, "noteGuestProbe(id, alive)") {
@@ -165,7 +163,7 @@ func stubHungSteps(t *testing.T, kill, commit, close time.Duration) *hungSteps {
 	t.Helper()
 	h := &hungSteps{t0: time.Now(), at: map[string]time.Duration{}}
 	pk, pc, pcl, pkd := hungStopKill, hungStopCommit, hungStopClose, hungStopKillKeepDisk
-	hungStopKill = func(string) { time.Sleep(kill); h.note("kill") }
+	hungStopKill = func(string) error { time.Sleep(kill); h.note("kill"); return nil }
 	hungStopKillKeepDisk = func(string) { time.Sleep(kill); h.note("kill") }
 	hungStopCommit = func(_ string, budget, _ time.Duration) map[string]bool {
 		d := commit

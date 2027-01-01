@@ -195,9 +195,10 @@ func endOrphanScrubVMs() {
 		if err != nil {
 			continue
 		}
-		if comm, ok := procCommAt(gpuProcRoot, e.Name()); ok && comm == gpuScrubProgram {
+		isOne := func() bool { comm, ok := procCommAt(gpuProcRoot, e.Name()); return ok && comm == gpuScrubProgram }
+		if isOne() {
 			log.Printf("[gpu] ending an earlier agent's scrub VM (pid %d)", pid)
-			chUIDKill(pid)
+			chUIDKill(pid, isOne)
 		}
 	}
 }

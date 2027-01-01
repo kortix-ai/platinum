@@ -2,7 +2,7 @@ package main
 
 // A build with a store of its own.
 //
-// A git or context build whose command says "store": "own" gets a filesystem that is
+// A git, context or image build whose command says "store": "own" gets a filesystem that is
 // only its own, and that goes with it. In it are its image store and cache folders,
 // its work dir and the scratch of the image export:
 //
@@ -43,8 +43,8 @@ import (
 
 const (
 	ownStore = "own"
-	// ownStoreWireVersion is metadata.ownStoreV: this agent gives a git or a context
-	// build a store of its own when asked, or refuses the build.
+	// ownStoreWireVersion is metadata.ownStoreV: this agent gives a git, a context or
+	// an image build a store of its own when asked, or refuses the build.
 	ownStoreWireVersion = 1
 )
 
@@ -52,9 +52,14 @@ const (
 // its own; the path the build means follows it, or nothing. An agent that does not
 // know "store" skips the field and would build in the shared store, but it refuses
 // this path: it is outside the source from any subdir, as railpackFence is, which
-// may itself be what follows. Only a git and a context build carry such a path, so
-// only they can ask.
+// may itself be what follows. In front of an image's name it makes one that podman
+// takes for no image. A build from a spec carries neither, so it cannot ask.
 var ownStoreFence = strings.Repeat("../", 101) + "this-host-agent-cannot-give-a-build-its-own-store/"
+
+// noRegistryLogin is what an agent says of an image that needs a login, when it cannot
+// pull with one. The control plane knows the words and gives the build to another host
+// (apps/api buildRetry.ts hostRefusal).
+const noRegistryLogin = "this host cannot pull an image with a login"
 
 // ownStoreConf is what ensure-build-rootless.sh writes for it, and what
 // pt-builder-podman.sh --store refuses to go without.
@@ -79,7 +84,7 @@ type buildStore struct{ name string }
 var buildStores sync.Map
 
 // startBuildStore reads what a command says of its store: the build's own, or nil
-// for the shared one, and the Dockerfile path without the fence. The build ends it.
+// for the shared one, and the Dockerfile path or image without the fence. The build ends it.
 func startBuildStore(store, dockerfile string, railpack *railpackBuild) (*buildStore, string, error) {
 	if store == "" {
 		return nil, dockerfile, nil
@@ -89,7 +94,7 @@ func startBuildStore(store, dockerfile string, railpack *railpackBuild) (*buildS
 	}
 	path, fenced := strings.CutPrefix(dockerfile, ownStoreFence)
 	if !fenced { // an older agent would have built it in the shared store
-		return nil, "", errors.New("a build with a store of its own must name its Dockerfile behind the fence older agents refuse")
+		return nil, "", errors.New("a build with a store of its own must name its Dockerfile or image behind the fence older agents refuse")
 	}
 	if ownStoreCapability() == 0 {
 		return nil, "", fmt.Errorf("this host cannot give a build a store of its own: it needs %s=1, the build slice and %s", buildRootlessEnv, ownStoreConf)
@@ -108,7 +113,7 @@ func refuseOwnStore(store string) error {
 	if store == "" {
 		return nil
 	}
-	return fmt.Errorf("only a git or a context build can have a store of its own (store %q)", store)
+	return fmt.Errorf("only a git, a context or an image build can have a store of its own (store %q)", store)
 }
 
 // args is what pt-builder-podman.sh and template-from-docker.sh get for it. Both run
