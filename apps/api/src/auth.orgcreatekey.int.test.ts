@@ -14,6 +14,7 @@ import { _resetOrgSuspensionCache } from './orgSuspension';
 import { _resetOrgTombstoneCache } from './orgTombstone';
 import { requiredScope } from './scopes';
 import { sha256Hex } from './crypto';
+import { __setConfigValueForTest, K } from './config';
 import type { AuthCtx } from './auth';
 
 const pg = intPg(2);
@@ -45,12 +46,12 @@ async function caller(key: { expiresAt?: Date; revoked?: boolean; oidc?: boolean
   return { orgId, userId, apiKeyId, role: 'org', orgRole: 'owner', scopes: ['*'] } as AuthCtx;
 }
 
-async function create(auth: AuthCtx, body: unknown) {
+async function create(auth: AuthCtx, body: unknown, idemKey?: string) {
   const app = new Hono();
   app.use('*', async (c: any, next: any) => { c.set('auth', auth); await next(); });
   app.onError((e: any, c: any) => c.json({ code: e?.name === 'ZodError' ? 'bad_request' : 'internal', error: String(e) }, e?.name === 'ZodError' ? 400 : 500));
   app.route('/v1/auth', authRoute);
-  const res = await app.request('/v1/auth/orgs', { method: 'POST', body: JSON.stringify(body), headers: { 'content-type': 'application/json' } });
+  const res = await app.request('/v1/auth/orgs', { method: 'POST', body: JSON.stringify(body), headers: { 'content-type': 'application/json', ...(idemKey ? { 'idempotency-key': idemKey } : {}) } });
   return { status: res.status, json: (await res.json()) as any };
 }
 
@@ -196,5 +197,58 @@ describe('who is refused, as on POST /v1/auth/api-keys', () => {
     for (const key of [{}, { name: '' }, { name: 'cli', expires_at: '2020-01-01T00:00:00Z' }, { name: 'cli', expires_at: 'soon' }, true]) {
       await refused(await caller(), 400, 'bad_request', key);
     }
+  });
+});
+
+describe('a create whose answer was lost, sent again with its Idempotency-Key', () => {
+  const body = { name: 'Side Org', api_key: { name: 'cli' } };
+
+  dbTest('finds the first org and key and makes neither again; the token is not handed over twice', async () => {
+    const a = await caller();
+    const first = await create(a, body, 'try-of-today');
+    const again = await create(a, body, 'try-of-today');
+    expect(first.json.api_key.token).toStartWith('pt_live_');
+    expect(again).toEqual({ status: 200, json: { ...first.json, api_key: { ...first.json.api_key, token: null } } });
+    expect(await madeBy(a)).toHaveLength(1);
+    expect(await keysOf(first.json.id)).toHaveLength(1);
+    // Without a key the caller asked for two, and another key is another create.
+    expect((await create(a, body)).json.id).not.toBe(first.json.id);
+    expect((await create(a, body, 'try-of-tomorrow')).json.id).not.toBe(first.json.id);
+  });
+
+  dbTest('eight at once make one org and one key, and one answer has the token', async () => {
+    const a = await caller();
+    const all = await Promise.all(Array.from({ length: 8 }, () => create(a, body, 'all-at-once')));
+    expect(all.map((r) => r.status)).toEqual(Array(8).fill(200));
+    expect(new Set(all.map((r) => r.json.id)).size).toBe(1);
+    expect(all.filter((r) => r.json.api_key.token)).toHaveLength(1);
+    expect(await madeBy(a)).toHaveLength(1);
+    expect(await keysOf(all[0].json.id)).toHaveLength(1);
+  });
+
+  dbTest('the first create may have filled the cap: the repeat is still answered', async () => {
+    const a = await caller();
+    const first = await create(a, body, 'fills-the-cap');
+    __setConfigValueForTest(K.MAX_ORGS_PER_USER, 1);
+    try {
+      expect((await create(a, body, 'another-org')).json.code).toBe('org_limit_reached');
+      expect((await create(a, body, 'fills-the-cap')).json.id).toBe(first.json.id);
+    } finally { __setConfigValueForTest(K.MAX_ORGS_PER_USER, undefined); }
+  });
+
+  dbTest('the same key for another name, without the key, by another user, or of a deleted org', async () => {
+    const a = await caller();
+    const first = await create(a, body, 'one-key-only');
+    for (const other of [{ ...body, name: 'Other Org' }, { name: body.name }]) {
+      const r = await create(a, other, 'one-key-only');
+      expect({ status: r.status, code: r.json.code }).toEqual({ status: 409, code: 'idempotency_key_reused' });
+    }
+    expect(await madeBy(a)).toHaveLength(1);
+    const b = await create(await caller(), body, 'one-key-only');
+    expect(b.status).toBe(200);
+    expect(b.json.id).not.toBe(first.json.id);
+    await pg`INSERT INTO org_tombstones (org_id) VALUES (${first.json.id})`;
+    expect((await create(a, body, 'one-key-only')).json.code).toBe('idempotency_key_reused');
+    expect((await create(a, body, 'short')).json.code).toBe('idempotency_key_invalid');
   });
 });

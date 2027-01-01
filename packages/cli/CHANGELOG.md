@@ -80,6 +80,8 @@
 - `pt runner tests summary|flaky|quarantined` show the test results of GitHub Actions jobs, and
   `pt runner tests quarantine|unquarantine <id>` mark a test as quarantined, or not.
 - `pt org list` shows the organizations you belong to and marks the one the key acts in. `pt org current` shows that one.
+- `pt org create "Side Project"` creates an organization. `--save-profile side` also gets one key for it and saves it as a
+  profile, without printing it.
 - `pt org rename "New Name"` renames the organization the key acts in. Owners and admins only.
 - `pt runner runs` lists the GitHub Actions runs on Platinum Runners, by `--status`, `--repo`, `--branch`, `--workflow`,
   `--label`, `--search` and `--range`; `--jobs` lists single jobs and `pt runner runs <run>` shows one run and its jobs.

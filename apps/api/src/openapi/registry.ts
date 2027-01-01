@@ -4707,6 +4707,7 @@ export const HEADER_PARAMS: Record<string, JSON[]> = {
     { name: 'X-Hub-Signature-256', in: 'header', required: true, schema: { type: 'string' }, description: '`sha256=` and the HMAC-SHA256 of the body in hex, with the secret in `git_webhook` of the app. It takes the place of an API key.' },
     { name: 'X-GitHub-Event', in: 'header', required: false, schema: { type: 'string', default: 'push' }, description: '`push` or `ping`. Any other is answered and ignored.' },
   ],
+  'POST /v1/auth/orgs': [{ name: 'Idempotency-Key', in: 'header', required: false, schema: { type: 'string', minLength: 8, maxLength: 255 }, description: 'Send a create whose answer was lost again with the same key and body: it answers the organization the first one made, never a second one. With another body it is refused (409 idempotency_key_reused).' }],
   'POST /v1/browsers': [{ name: 'Idempotency-Key', in: 'header', required: false, schema: { type: 'string', minLength: 8, maxLength: 255 }, description: 'Replaying the same key returns the same browser (200) with a fresh CDP URL.' }],
   'GET /v1/volumes/{v}/files/content': [{ name: 'Range', in: 'header', required: false, schema: { type: 'string' } }],
   'PUT /v1/volumes/{v}/files/content': [{ name: 'If-Match', in: 'header', required: false, schema: { type: 'string' }, description: 'Write only while the file is at this version (the ETag a read returned, or * for any existing file); otherwise 412 and nothing is written.' }],
@@ -4798,6 +4799,39 @@ RESPONSES['PATCH /v1/auth/orgs/current'] = {
     required: ['id', 'name', 'previous_name', 'slug', 'my_role'],
   },
   '400': ref('ApiError'), '403': ref('ApiError'), '404': ref('ApiError'), '410': ref('ApiError'),
+};
+REQUEST_BODIES['POST /v1/auth/orgs'] = {
+  type: 'object', required: ['name'],
+  properties: {
+    name: { type: 'string', minLength: 2, maxLength: 80 },
+    api_key: {
+      type: 'object', required: ['name'],
+      description: 'Ask for one API key of the new organization, with the * scope. Left out, no key is made.',
+      properties: {
+        name: { type: 'string', minLength: 1, maxLength: 120 },
+        expires_at: { type: ['string', 'null'], format: 'date-time', description: 'Never later than the expiry of the key making this call. Left out, it is that expiry, or none when that key never expires.' },
+      },
+    },
+  },
+};
+RESPONSES['POST /v1/auth/orgs'] = {
+  '200': {
+    type: 'object',
+    properties: {
+      id: { type: 'string' }, name: { type: 'string' }, slug: { type: 'string' }, my_role: { type: 'string', description: '`owner`. In a repeat, your role there now.' },
+      api_key: {
+        type: 'object', description: 'Only when the request asked for it.',
+        properties: {
+          id: { type: 'string' }, name: { type: 'string' }, prefix: { type: 'string' },
+          token: { type: ['string', 'null'], description: 'A pt_live_ key, shown once: null in the answer to a repeat (`Idempotency-Key`), which has the ids of the first create and makes nothing.' },
+          scopes: { type: 'array', items: { type: 'string' } }, expiresAt: { type: ['string', 'null'], format: 'date-time' },
+        },
+        required: ['id', 'name', 'prefix', 'token', 'scopes', 'expiresAt'],
+      },
+    },
+    required: ['id', 'name', 'slug', 'my_role'],
+  },
+  '401': ref('ApiError'), '403': ref('ApiError'), '409': ref('ApiError'), '410': ref('ApiError'),
 };
 
 /** The documented responses of "METHOD path", for the live document and the committed codegen spec alike. */
