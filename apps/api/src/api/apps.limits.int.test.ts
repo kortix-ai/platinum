@@ -52,7 +52,12 @@ dbTest('a change of them deploys nothing and counts from the next deploy, which 
       expect([field, r.status, JSON.stringify(r.body).includes('PATCH')]).toEqual([field, 400, true]);
     }
   }
-  const second = await rig.ended(await rig.deploy(a.id, 'web:limits'));
+  const slow = await rig.deploy(a.id, 'web:limits');
+  // Who waits for it goes by what it was queued with, and not by what the app is set to since.
+  const waits = async (d: string) => { const r = await rig.call('GET', `/${a.id}/deployments/${d}`), all = await rig.call('GET', `/${a.id}/deployments`); return [r.body.wait_ms, all.body.find((x: any) => x.id === d).wait_ms].map((ms) => ms / 60_000); };
+  await rig.call('PATCH', `/${a.id}`, { start_timeout_minutes: null, release_timeout_minutes: null });
+  expect([await waits(slow), await waits(a.d)]).toEqual([[42, 42], [20, 20]]);
+  const second = await rig.ended(slow);
   expect([second.seq, limits(second.config)]).toEqual([2, [10, 20]]);
   // Nor are they a reason to deploy what else waits for a release.
   await pg`UPDATE apps SET start_cmd = '["serve"]' WHERE id = ${a.id}`;

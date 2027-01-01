@@ -566,6 +566,8 @@ export function deploymentView(d: DeploymentRow) {
     steps: d.steps, error: errorOf(d), ...mayHaveRun(d),
     started_at: iso(d.startedAt), finished_at: iso(d.finishedAt),
     duration_ms: d.startedAt ? (d.finishedAt ?? new Date()).getTime() - d.startedAt.getTime() : null,
+    // How long who waits for it does, by the limits it was queued with: as ?wait_for_state=live (waitForEnd).
+    wait_ms: waitMs(d.config),
     // One that served can be restored while its template, or its static site, is there.
     can_rollback: d.status === 'superseded' && restorable(d),
   };

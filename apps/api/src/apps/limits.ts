@@ -17,6 +17,6 @@ export const moreTime = (what: 'start' | 'release', cfg: ReleaseConfig): string 
 export const startMs = (cfg: ReleaseConfig, usualMs = LIMITS.start.usual * 60_000): number => (cfg.start_timeout_minutes ? cfg.start_timeout_minutes * 60_000 : usualMs);
 /** The limit of its release command, or `usualMs`. */
 export const releaseCmdMs = (cfg: ReleaseConfig, usualMs = LIMITS.release.usual * 60_000): number => (cfg.release_timeout_minutes ? cfg.release_timeout_minutes * 60_000 : usualMs);
-/** How long a request waits for a release to end: 20 minutes, and as much more as this one may take longer than usual. */
+/** How long a request, or a client that asks for it by its id (`wait_ms`), waits for a release to end: 20 minutes, and as much more as this one may take longer than usual. */
 export const waitMs = (cfg: ReleaseConfig | null): number =>
   20 * 60_000 + (cfg ? Math.max(0, startMs(cfg) - LIMITS.start.usual * 60_000) + Math.max(0, releaseCmdMs(cfg) - LIMITS.release.usual * 60_000) : 0);
