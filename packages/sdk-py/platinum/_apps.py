@@ -28,6 +28,7 @@ if TYPE_CHECKING:
 _WAIT_FOR_LIVE_S = 21 * 60.0
 #: What the API gives a command that names no ``timeout_ms``, and the room its answer gets beyond the command's own time.
 _EXEC_DEFAULT_MS, _EXEC_ANSWER_S = 30_000, 30.0
+_LOG_TARGETS = "/v1/apps/log-targets"
 
 #: One environment value: a bare string is a plain value; ``{"value": "...", "secret": True}`` is never shown again. An
 #: update also takes ``{"keep": True}`` (leave a stored one as it is) and ``None`` (remove it).
@@ -41,6 +42,8 @@ AppMetricsRange = Literal["1h", "6h", "24h", "7d", "30d"]
 AppLogLevel = Literal["info", "warn", "error"]
 #: What an app's owner can be alerted about.
 AppAlertKind = Literal["app_down", "deploy_failed", "cpu", "disk"]
+#: How log lines are sent to a place of yours: OpenTelemetry over HTTP (protobuf), or one JSON object a line.
+AppLogFormat = Literal["otlp", "jsonl"]
 
 
 class _Omitted:
@@ -121,6 +124,26 @@ def _alert_body(fields: Dict[str, Any]) -> Dict[str, Any]:
     return body
 
 
+def _log_target(target_id: str, *rest: str) -> str:
+    return "/".join((_LOG_TARGETS, _resource_id_segment(target_id, "log target id"), *rest))
+
+
+def _log_target_body(fields: Dict[str, Any]) -> Dict[str, Any]:
+    """What is refused is not repeated: it can be a token."""
+    body = _compact(fields)
+    headers = body.get("headers")
+    if headers is not None and (not isinstance(headers, dict) or not all(isinstance(x, str) for kv in headers.items() for x in kv)):
+        raise _refused("headers", "headers must be a dict of name: string")
+    return body
+
+
+def _log_target_change(url: Optional[str], headers: Optional[Dict[str, str]], resume: bool) -> Dict[str, Any]:
+    body = _log_target_body({"url": url, "headers": headers, "resume": True if resume else None})
+    if not body:
+        raise _refused("options", "log_targets.update needs at least one of url, headers and resume=True")
+    return body
+
+
 def _send(c: Any, method: str, path: str, body: Optional[Dict[str, Any]] = None, *,
           query: Optional[Dict[str, Any]] = None, read_s: Optional[float] = None) -> Any:
     """One Apps request, of the sync client or (awaited) of the async one.
@@ -166,6 +189,8 @@ def _body(fields: Dict[str, Any]) -> Dict[str, Any]:
             body[k] = _env(body[k], k)
     if body.get("volumes") is not None and not isinstance(body["volumes"], dict):
         raise _refused("volumes", "volumes must be a dict of path: volume, or None")
+    if body.get("ports") is not None and not isinstance(body["ports"], dict):
+        raise _refused("ports", "ports must be a dict of name: port, or None")
     for k in ("release_cmd", "start_cmd"):
         if body.get(k) is not None:
             body[k] = _argv(body[k], k)
@@ -321,6 +346,42 @@ class _AppAlerts:
         return cast("Dict[str, Any]", _send(self._c, "DELETE", _alert(app_id, kind)))
 
 
+class _AppLogTargets:
+    """``client.apps.log_targets``: places outside the platform that the log lines of the organization's apps are sent to. Only
+    its owners and admins change them. The address and the headers can hold a token, so an answer has only the ``host`` and the
+    ``header_names``."""
+
+    def __init__(self, c: "Platinum") -> None:
+        self._c = c
+
+    def list(self) -> Dict[str, Any]:
+        """The ``log_targets``, each with how it does (``status``: ``ok``, ``failing``, ``off`` or ``no_data``), what waits for it
+        and what was lost, and the ``limit`` of how many there can be."""
+        return cast("Dict[str, Any]", _send(self._c, "GET", _LOG_TARGETS))
+
+    def create(self, *, format: AppLogFormat, url: str, headers: Optional[Dict[str, str]] = None, app_id: Optional[str] = None) -> Dict[str, Any]:
+        """Send lines to ``url`` from now on: https, on port 443, and outside the platform. ``headers`` (at most 5) go with every
+        request. ``app_id`` sends the lines of that app only; without it, those of every app, also of apps to come. An address
+        that nothing can be sent to is a 400 ``bad_url``."""
+        return cast("Dict[str, Any]", _send(self._c, "POST", _LOG_TARGETS, _log_target_body(
+            {"format": format, "url": url, "headers": headers, "app_id": app_id})))
+
+    def update(self, target_id: str, *, url: Optional[str] = None, headers: Optional[Dict[str, str]] = None, resume: bool = False) -> Dict[str, Any]:
+        """Change where it sends to; lines that wait go there too. ``headers`` take the place of all it has, and ``{}`` is none. A
+        new ``url`` needs them again (400 ``headers_required``). ``resume=True`` tries again now, also a target that was switched
+        off because it failed for days; any other change does that too."""
+        return cast("Dict[str, Any]", _send(self._c, "PATCH", _log_target(target_id), _log_target_change(url, headers, resume)))
+
+    def delete(self, target_id: str) -> Dict[str, Any]:
+        """Stop sending. Lines that still wait for it are not sent."""
+        return cast("Dict[str, Any]", _send(self._c, "DELETE", _log_target(target_id)))
+
+    def test(self, target_id: str) -> Dict[str, Any]:
+        """Send it one line now. A target that does not take it is an answer with ``ok`` False, its ``http_status``, or the
+        ``error`` that says why there was none."""
+        return cast("Dict[str, Any]", _send(self._c, "POST", _log_target(target_id, "test"), {}))
+
+
 class _Apps:
     """``client.apps``. Each create, edit, deploy or rollback queues a release: the API builds it, boots it, checks its
     health path and switches the URL to it. With ``wait_for_live=True`` the call answers once that release has ended, and
@@ -335,6 +396,7 @@ class _Apps:
         self.connections = _AppConnections(c)
         self.previews = _AppPreviews(c)
         self.alerts = _AppAlerts(c)
+        self.log_targets = _AppLogTargets(c)
 
     def _release(self, method: str, path: str, body: Dict[str, Any], wait_for_live: bool) -> Dict[str, Any]:
         try:
@@ -358,13 +420,15 @@ class _Apps:
                region: Optional[str] = None, replicas: Optional[int] = None, sleep_after_minutes: Optional[int] = None,
                access_mode: Optional[AppAccessMode] = None, access_secret: Optional[str] = None,
                volumes: Optional[AppVolumes] = None, release_cmd: Optional[List[str]] = None,
-               start_cmd: Optional[List[str]] = None, wait_for_live: bool = False) -> Dict[str, Any]:
+               start_cmd: Optional[List[str]] = None, ports: Optional[Dict[str, int]] = None,
+               wait_for_live: bool = False) -> Dict[str, Any]:
         """Create an app; with a ``source`` its first release is queued (``deployment``).
 
         - ``slug``: one DNS label, the first part of the app's URL.
         - ``port``: the port the app serves HTTP on. A static site needs none.
         - ``source``, one of:
-          ``{"kind": "image", "image"}``: pinned, by a tag other than ``latest`` or by digest;
+          ``{"kind": "image", "image", "username", "token"}``: pinned, by a tag other than ``latest`` or by digest; the last
+          two are the login of a registry that asks for one (``token`` is never shown again);
           ``{"kind": "git", "repo", "ref", "subdir", "dockerfile", "token", "connection_id"}``: a private repository needs
           ``token`` (never shown again) or ``connection_id``;
           ``{"kind": "source", "context_s3_key", "dockerfile"}``: a build context uploaded with
@@ -383,13 +447,16 @@ class _Apps:
         - ``release_cmd``: a command run once for each release before it serves (a migration, say), in a VM of its own. If
           it fails the release does not go live.
         - ``start_cmd``: the program the app starts with, in place of its image's command, word for word: no shell reads it.
+        - ``ports``: a port beside ``port``, by name (``{"admin": 9000}``), at most one. The app answers on it at an address
+          of its own, which :meth:`get` shows in ``port_urls``, to whom it lets in on the main one.
         """
         return self._release("POST", "/v1/apps", _body(_compact({
             "slug": slug, "port": port, "source": source, "name": name, "health_path": health_path,
             "health_allow_auth": health_allow_auth, "auto_deploy": auto_deploy, "build_env": build_env, "runtime_env": runtime_env,
             "cpu": cpu, "ram_mb": ram_mb, "disk_gb": disk_gb, "region": region, "replicas": replicas,
             "sleep_after_minutes": sleep_after_minutes, "access_mode": access_mode, "access_secret": access_secret,
-            "volumes": volumes, "release_cmd": release_cmd, "start_cmd": start_cmd})), wait_for_live)
+            "volumes": volumes, "release_cmd": release_cmd, "start_cmd": start_cmd, "ports": ports})),
+            wait_for_live)
 
     def update(self, app_id: str, *, name: Optional[str] = OMITTED, source: Dict[str, Any] = OMITTED, port: int = OMITTED,
                runtime_env: AppEnv = OMITTED, build_env: AppEnv = OMITTED,
@@ -399,10 +466,12 @@ class _Apps:
                sleep_after_minutes: Optional[int] = OMITTED, access_mode: AppAccessMode = OMITTED,
                access_secret: Optional[str] = OMITTED, volumes: Optional[AppVolumes] = OMITTED,
                release_cmd: Optional[List[str]] = OMITTED, start_cmd: Optional[List[str]] = OMITTED,
-               wait_for_live: bool = False) -> Dict[str, Any]:
+               ports: Optional[Dict[str, int]] = OMITTED, wait_for_live: bool = False) -> Dict[str, Any]:
         """Edit the app; the arguments mean what they do in :meth:`create`. One left out is not changed, and ``None``
         clears one that can be empty. An edit of what runs queues a release, and the live one serves until it is replaced;
         the name, ``replicas``, sleep, access and ``auto_deploy`` apply without one.
+
+        ``source={"kind": "image", "token": None}`` removes the login of the image the app has, and deploys nothing.
 
         ``env_mode`` says how ``runtime_env`` and ``build_env`` apply. ``"replace"`` (the API's default): a plain value the
         edit does not name is removed, a secret it does not name is kept. ``"merge"``: only the keys named change. In both,
@@ -413,7 +482,7 @@ class _Apps:
             "health_path": health_path, "health_allow_auth": health_allow_auth, "auto_deploy": auto_deploy, "cpu": cpu,
             "ram_mb": ram_mb, "disk_gb": disk_gb, "replicas": replicas, "sleep_after_minutes": sleep_after_minutes,
             "access_mode": access_mode, "access_secret": access_secret, "volumes": volumes, "release_cmd": release_cmd,
-            "start_cmd": start_cmd}, env_mode), wait_for_live)
+            "start_cmd": start_cmd, "ports": ports}, env_mode), wait_for_live)
 
     def delete(self, app_id: str) -> Dict[str, Any]:
         """Delete the app, its releases and its VMs."""
@@ -611,6 +680,29 @@ class _AsyncAppAlerts:
         return cast("Dict[str, Any]", await _send(self._c, "DELETE", _alert(app_id, kind)))
 
 
+class _AsyncAppLogTargets:
+    """``client.apps.log_targets``: the async mirror of :class:`_AppLogTargets`."""
+
+    def __init__(self, c: "AsyncPlatinum") -> None:
+        self._c = c
+
+    async def list(self) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "GET", _LOG_TARGETS))
+
+    async def create(self, *, format: AppLogFormat, url: str, headers: Optional[Dict[str, str]] = None, app_id: Optional[str] = None) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "POST", _LOG_TARGETS, _log_target_body(
+            {"format": format, "url": url, "headers": headers, "app_id": app_id})))
+
+    async def update(self, target_id: str, *, url: Optional[str] = None, headers: Optional[Dict[str, str]] = None, resume: bool = False) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "PATCH", _log_target(target_id), _log_target_change(url, headers, resume)))
+
+    async def delete(self, target_id: str) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "DELETE", _log_target(target_id)))
+
+    async def test(self, target_id: str) -> Dict[str, Any]:
+        return cast("Dict[str, Any]", await _send(self._c, "POST", _log_target(target_id, "test"), {}))
+
+
 class _AsyncApps:
     """``client.apps``: the async mirror of :class:`_Apps`."""
 
@@ -620,6 +712,7 @@ class _AsyncApps:
         self.connections = _AsyncAppConnections(c)
         self.previews = _AsyncAppPreviews(c)
         self.alerts = _AsyncAppAlerts(c)
+        self.log_targets = _AsyncAppLogTargets(c)
 
     async def _release(self, method: str, path: str, body: Dict[str, Any], wait_for_live: bool) -> Dict[str, Any]:
         try:
@@ -642,13 +735,15 @@ class _AsyncApps:
                      replicas: Optional[int] = None, sleep_after_minutes: Optional[int] = None,
                      access_mode: Optional[AppAccessMode] = None, access_secret: Optional[str] = None,
                      volumes: Optional[AppVolumes] = None, release_cmd: Optional[List[str]] = None,
-                     start_cmd: Optional[List[str]] = None, wait_for_live: bool = False) -> Dict[str, Any]:
+                     start_cmd: Optional[List[str]] = None, ports: Optional[Dict[str, int]] = None,
+                     wait_for_live: bool = False) -> Dict[str, Any]:
         return await self._release("POST", "/v1/apps", _body(_compact({
             "slug": slug, "port": port, "source": source, "name": name, "health_path": health_path,
             "health_allow_auth": health_allow_auth, "auto_deploy": auto_deploy, "build_env": build_env, "runtime_env": runtime_env,
             "cpu": cpu, "ram_mb": ram_mb, "disk_gb": disk_gb, "region": region, "replicas": replicas,
             "sleep_after_minutes": sleep_after_minutes, "access_mode": access_mode, "access_secret": access_secret,
-            "volumes": volumes, "release_cmd": release_cmd, "start_cmd": start_cmd})), wait_for_live)
+            "volumes": volumes, "release_cmd": release_cmd, "start_cmd": start_cmd, "ports": ports})),
+            wait_for_live)
 
     async def update(self, app_id: str, *, name: Optional[str] = OMITTED, source: Dict[str, Any] = OMITTED,
                      port: int = OMITTED, runtime_env: AppEnv = OMITTED, build_env: AppEnv = OMITTED,
@@ -658,14 +753,14 @@ class _AsyncApps:
                      sleep_after_minutes: Optional[int] = OMITTED, access_mode: AppAccessMode = OMITTED,
                      access_secret: Optional[str] = OMITTED, volumes: Optional[AppVolumes] = OMITTED,
                      release_cmd: Optional[List[str]] = OMITTED, start_cmd: Optional[List[str]] = OMITTED,
-                     wait_for_live: bool = False) -> Dict[str, Any]:
+                     ports: Optional[Dict[str, int]] = OMITTED, wait_for_live: bool = False) -> Dict[str, Any]:
         path = _app(app_id)
         return await self._release("PATCH", path, _update_body({
             "name": name, "source": source, "port": port, "runtime_env": runtime_env, "build_env": build_env,
             "health_path": health_path, "health_allow_auth": health_allow_auth, "auto_deploy": auto_deploy, "cpu": cpu,
             "ram_mb": ram_mb, "disk_gb": disk_gb, "replicas": replicas, "sleep_after_minutes": sleep_after_minutes,
             "access_mode": access_mode, "access_secret": access_secret, "volumes": volumes, "release_cmd": release_cmd,
-            "start_cmd": start_cmd}, env_mode), wait_for_live)
+            "start_cmd": start_cmd, "ports": ports}, env_mode), wait_for_live)
 
     async def delete(self, app_id: str) -> Dict[str, Any]:
         return cast("Dict[str, Any]", await _send(self._c, "DELETE", _app(app_id)))

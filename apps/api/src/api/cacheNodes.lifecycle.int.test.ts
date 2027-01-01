@@ -248,6 +248,8 @@ describe('regional cache-node registry lifecycle', () => {
       body: JSON.stringify({
         agent_version: 'cache-agent/int', endpoint, capacity_bytes: capacity,
         storage_kind: 'sata-ssd', filesystem: 'ext4',
+        // Hosts accept no network endpoint without a pin, so topology ships none.
+        spki_pin_sha256: 'cd'.repeat(32),
       }),
     });
     const raced = await Promise.all([registerRequest(), registerRequest()]);
@@ -364,7 +366,7 @@ describe('regional cache-node registry lifecycle', () => {
 
     resetCacheTopologyForTest();
     const live = await regionalCacheConfigForHost('host-int', region);
-    expect(live.endpoints).toEqual([{ url: endpoint, weight: 125 }]);
+    expect(live.endpoints).toEqual([{ url: endpoint, weight: 125, pin: ['cd'.repeat(32)] }]);
     expect(live.grant).toMatch(/^v1\.cache-registry-int\./);
     expect(typeof live.grantExpiresAt).toBe('string');
 

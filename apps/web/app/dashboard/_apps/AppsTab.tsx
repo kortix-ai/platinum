@@ -66,7 +66,7 @@ function AppsList({ login }: { login: string }) {
             <li key={a.id} className="ap-row ap-row-app">
               <span className="ap-row-main">
                 <a className="ap-row-link" href={appsHref({ page: 'app', id: a.id, tab: 'overview' })}>{a.name || a.slug}</a>
-                <AppUrl app={a} className="ap-row-url" />
+                <AppUrl app={a} className="ap-row-url" brief />
               </span>
               <span className="ap-row-state"><StateBadge app={a} /></span>
               <span className="ap-row-src ap-meta-item">{sourceLabel(a.source) && <><SourceMark source={a.source} size={15} /><span className="truncate">{sourceLabel(a.source)}</span></>}</span>

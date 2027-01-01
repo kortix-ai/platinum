@@ -591,6 +591,7 @@ func (m *Mount) putFlushBlocks(ctx context.Context, ls *layerSet, blks []int64) 
 // else in S3, retrying until ctx ends. onL2 says the L2 took it (and the
 // store did not).
 func (m *Mount) putFlushObject(ctx context.Context, sha string, raw []byte) (onL2 bool, err error) {
+	m.keepWhole()
 	d, org := m.d, m.org()
 	useL2 := m.st.Policy.L2 && d.l2.c != nil
 	var last error

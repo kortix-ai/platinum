@@ -150,6 +150,14 @@ export function initObservability(opts: { release: string }): void {
           level: event.level, message: event.message, release: event.release, environment: event.environment,
           fingerprint: event.fingerprint, tags: { alertKey: 'vol_sharedfs_metadata_evidence', region: process.env.PT_REGION ?? 'home' }, extra };
       }
+      if (event.tags?.alertKey === 'vol_handled_failure') {
+        // Handled upstream errors can contain private paths/provider text.
+        // Keep only fixed labels, never inherited request/scope data.
+        event = { type: event.type, event_id: event.event_id, timestamp: event.timestamp, platform: event.platform,
+          level: event.level, message: 'handled volume server failure', release: event.release, environment: event.environment,
+          fingerprint: event.fingerprint, tags: { alertKey: 'vol_handled_failure' },
+          extra: { alertKey: 'vol_handled_failure', source: event.extra?.source, suppressed: event.extra?.suppressed } };
+      }
       // Scrub request-borne secrets. Only relevant if request data is ever
       // attached (a future HTTP integration, or PT_SENTRY_TRACES_SAMPLE_RATE>0)
       // — but redact defensively so the scrubber can't advertise protection it

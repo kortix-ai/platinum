@@ -2,17 +2,20 @@
 // the flags it stands for, so a setting is checked, compared and sent one way wherever it was written (appSettings.ts).
 //
 //   name = "shop"              the app; its name on the first deploy
-//   port = 3000
-//   health_path = "/healthz"
+//   port = 3000                not needed with access = "none"
+//   extra_port = "admin=9000"  another port it answers on, at an address of its own: name=port
+//   health_path = "/healthz"   or "none": well while its program runs
+//   health_cmd = "pg_isready -q"    asked in place of the health path
 //   cpu = 2
 //   ram = 1024                 MB
+//   replicas = 2               how many VMs run it, each of that size
 //   region = "eu"
 //   dockerfile = "Dockerfile"
 //   start_cmd = "node worker.js"     in place of the image's own command; both are run with sh -c
 //   release_cmd = "npm run migrate"  runs once a release, before it goes live
 //   volumes = ["uploads:/data", "assets:/srv/assets:ro"]    all of the app's; [] for none
 //   sleep = 15                 idle minutes before it sleeps; 0: always on
-//   access = "password"        or "token" or "public". The password itself is never here
+//   access = "password"        "token", "public", or "none" for no address. The password itself is never here
 //
 //   [env]
 //   LOG_LEVEL = "info"
@@ -22,13 +25,13 @@ import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parse, TomlError } from 'smol-toml';
 import { CliError } from '../context';
-import { appVolumes, isProtected } from './appSettings';
+import { appVolumes, isAccess } from './appSettings';
 
 export const APP_FILE = 'platinum.toml';
 /** A key of the file: the flag of `pt app deploy` it stands for, and the type its value has. */
 const KEYS: Record<string, { flag: string; type: 'string' | 'number' | 'list' }> = {
-  name: { flag: 'app', type: 'string' }, port: { flag: 'port', type: 'number' }, health_path: { flag: 'health-path', type: 'string' },
-  cpu: { flag: 'cpu', type: 'number' }, ram: { flag: 'ram', type: 'number' }, region: { flag: 'region', type: 'string' }, dockerfile: { flag: 'dockerfile', type: 'string' },
+  name: { flag: 'app', type: 'string' }, port: { flag: 'port', type: 'number' }, extra_port: { flag: 'extra-port', type: 'string' }, health_path: { flag: 'health-path', type: 'string' }, health_cmd: { flag: 'health-cmd', type: 'string' },
+  cpu: { flag: 'cpu', type: 'number' }, ram: { flag: 'ram', type: 'number' }, replicas: { flag: 'replicas', type: 'number' }, region: { flag: 'region', type: 'string' }, dockerfile: { flag: 'dockerfile', type: 'string' },
   start_cmd: { flag: 'start-cmd', type: 'string' }, release_cmd: { flag: 'release-cmd', type: 'string' },
   volumes: { flag: 'volume', type: 'list' }, sleep: { flag: 'sleep-after', type: 'number' }, access: { flag: 'access', type: 'string' },
 };
@@ -106,7 +109,7 @@ export function readAppFile(dir: string): AppFile {
     if (value === '') throw new CliError(`${where([key])}${key} is empty`, 'leave the key out instead');
     // `postgres://user:$DB_PASSWORD@host` names one, and holds none.
     if (key.endsWith('_cmd') && (value as string).split(/[\s"'=]+/).some((w) => hasPassword(w) && !w.includes('$'))) throw secret([key], `${key} has a password in a URL`);
-    if (key === 'access' && value !== 'public' && !isProtected(value)) throw new CliError(`${where([key])}access is public, password or token`, 'the password or token itself never goes in this file: set PT_APP_ACCESS_SECRET, or type it when the deploy asks');
+    if (key === 'access' && !isAccess(value)) throw new CliError(`${where([key])}access is public, password, token or none`, 'the password or token itself never goes in this file: set PT_APP_ACCESS_SECRET, or type it when the deploy asks');
     if (Array.isArray(value)) {
       try { appVolumes(value); } catch (e: any) { throw new CliError(where([key]) + e.message, e.hint); }
       args[known.flag] = value;

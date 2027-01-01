@@ -96,7 +96,7 @@ def _granted(ctx, grants):
     an operator credential."""
     key = _operator_key(ctx)
     if not key:
-        raise Skip("no operator credential (meta.admin_key_file) to grant captchaSolving and captchaClick to the check's org")
+        raise Skip(f"no operator credential (meta.admin_key_file) to grant {' and '.join(grants)} to the check's org")
     code, me, _ = ctx.req("GET", "/v1/me", retry_503=False)
     org = me.get("orgId") if code == 200 and isinstance(me, dict) else None
     if not org:

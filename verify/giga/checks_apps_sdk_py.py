@@ -7,7 +7,9 @@ import time
 import uuid
 
 from checks_apps import IMAGE, _name, _named, _until, apps_on
+from checks_apps_alerts import alert_kinds
 from checks_apps_observe import STORED_S, Printing, Tracing, _iso, _needs_store
+from checks_apps_telemetry import _missing
 from checks_apps_vms import _two
 from core import Fail, check
 
@@ -202,10 +204,54 @@ async def _alerts(pt, slug, saw):
 
 @check("apps.sdk_py_alerts", "lifecycle", kind="correctness", cost="light", serial=True)
 def sdk_py_alerts(ctx):
-    """This revision's Python SDK, sync and async, lists an app's alerts, changes one a field at a time, turns it off and puts
-    it back to its default, and is told about a field or an alert that is not there."""
-    _both(ctx, "apps_sdk_py_alerts", _alerts, {"list": (["app_down", "cpu", "deploy_failed", "disk"], {True}), "set": (True, 80, 5, False), "off, and the rest kept": ("off", (False, 80, 5, False)),
+    """This revision's Python SDK, sync and async, lists an app's alerts, one of each kind the API names, changes one a field
+    at a time, turns it off and puts it back to its default, and is told about a field or an alert that is not there."""
+    _both(ctx, "apps_sdk_py_alerts", _alerts, {"list": (alert_kinds(), {True}), "set": (True, 80, 5, False), "off, and the rest kept": ("off", (False, 80, 5, False)),
                                                "reset": True, "a threshold where there is none": 400, "no such alert": 404})
+
+
+async def _log_targets(pt, slug, saw):
+    """An app without a source: nothing is deployed, so this needs no VM, and no line is sent. `log_targets.test` would send one,
+    so it is in packages/sdk-py/tests/test_apps.py alone."""
+    from platinum import ValidationError
+
+    def shown(t):
+        return (t["host"], t["header_names"], t["status"])
+    a = await do(pt.apps.create(slug=slug, port=80))
+    to, headers = pt.apps.log_targets, {"authorization": "Bearer giga-the-token"}
+    try:
+        await do(to.create(format="jsonl", url=f"https://{a['url'].split('/')[2]}/", headers=headers, app_id=a["id"]))
+    except ValidationError as e:
+        saw["an address of ours"] = e.code
+    t = await do(to.create(format="jsonl", url="https://1.1.1.1/giga-in-the-url", headers=headers, app_id=a["id"]))
+    try:
+        saw["create"] = shown(t)
+        try:
+            await do(to.update(t["id"], url="https://1.0.0.1/"))
+        except ValidationError as e:
+            saw["a new address alone"] = e.code
+        now = await do(to.update(t["id"], url="https://1.0.0.1/", headers={"x-key": "giga-the-token"}))
+        saw["update"] = shown(now)
+        every = await do(to.list())
+        saw["list"] = ([x for x in every["log_targets"] if x["id"] == t["id"]] == [now], "giga-" in repr([t, now, every]).replace(slug, ""))
+    finally:
+        saw["delete"] = await do(to.delete(t["id"]))
+    saw["gone"] = t["id"] not in [x["id"] for x in (await do(to.list()))["log_targets"]]
+    await do(pt.apps.delete(a["id"]))
+
+
+@check("apps.sdk_py_log_targets", "lifecycle", kind="correctness", cost="light", serial=True)
+def sdk_py_log_targets(ctx):
+    """This revision's Python SDK, sync and async, sets where the logs of an app go, changes and deletes it, is told why an app's own address or a new address without the headers is refused, and is never answered the token."""
+    with apps_on(ctx):
+        code, before, _ = ctx.req("GET", "/v1/apps/log-targets", retry_503=False)
+        if code == 404 and before.get("code") == "telemetry_off":
+            raise _missing(ctx, before)
+        if code != 200 or len(before["log_targets"]) >= before["limit"]:
+            raise Fail(f"GET /v1/apps/log-targets -> HTTP {code}: {str(before)[:300]}; this check needs one free place")
+        _both(ctx, "apps_sdk_py_log_targets", _log_targets,
+              {"an address of ours": "bad_url", "create": ("1.1.1.1", ["authorization"], "no_data"), "a new address alone": "headers_required",
+               "update": ("1.0.0.1", ["x-key"], "no_data"), "list": (True, False), "delete": {"ok": True}, "gone": True})
 
 
 async def _reads(pt, p, t, word, trace, saw):
@@ -277,3 +323,29 @@ def sdk_py_choose_vm(ctx):
         a, vms = _two(ctx, apps)
         _both(ctx, "apps_sdk_py_choose_vm", lambda pt, _, saw: _each_vm(pt, a["id"], vms, saw),
               {"exec": True, "logs": True, "any": True, "exec of another": ("vm_not_found", True), "logs of another": ("vm_not_found", True)})
+
+
+async def _ports(pt, slug, saw):
+    """An app without a source: nothing is deployed, so this needs no VM."""
+    from platinum import ValidationError
+
+    async def kept(a, ports):
+        now = await do(pt.apps.get(a["id"]))
+        return now["ports"] == ports and now["port_urls"] == {n: a["url"].replace(".", f"--{n}.", 1) for n in ports}
+    a = await do(pt.apps.create(slug=slug, port=80, ports={"admin": 9000}))
+    saw["create"] = await kept(a, {"admin": 9000})
+    await do(pt.apps.update(a["id"], ports={"site": 3211}))
+    saw["update"] = await kept(a, {"site": 3211})
+    try:
+        await do(pt.apps.update(a["id"], ports={"site": 80}))
+    except ValidationError as e:
+        saw["the main port"] = (e.status, e.code)
+    await do(pt.apps.update(a["id"], ports=None))
+    saw["cleared"] = await kept(a, {})
+    await do(pt.apps.delete(a["id"]))
+
+
+@check("apps.sdk_py_ports", "lifecycle", kind="correctness", cost="light", serial=True)
+def sdk_py_ports(ctx):
+    """This revision's Python SDK, sync and async, gives an app another port, on a create and on an edit, and reads its address; the main port is refused, and None takes it off."""
+    _both(ctx, "apps_sdk_py_ports", _ports, {"create": True, "update": True, "the main port": (400, "port_refused"), "cleared": True})

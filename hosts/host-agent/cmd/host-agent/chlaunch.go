@@ -39,10 +39,15 @@ var (
 // become CH, relaunching when systemd failed to create the scope. The error means
 // CH never ran, so the caller's start-failure cleanup applies.
 //
+// Not beside a VM of the same sandbox that has not gone (vm_end.go), whoever asks.
+//
 // Under PT_CH_UID_PER_VM a launch is given its own uid here, once: a
 // scope relaunch reuses it. The uid is bound to CH's pid once CH runs, and marked
 // failed (to be released) when it never did.
 func startCH(sandboxID string, cpu, ramMb int, args []string, chLog *os.File) (*exec.Cmd, error) {
+	if isPendingRecovery(sandboxID) || vmEnding(sandboxID) {
+		return nil, errEarlierVMRuns
+	}
 	var id *chVMIdentity
 	if chPerVMEnabled() {
 		var err error
