@@ -37,17 +37,18 @@ export const asksFor = (d: SettingsDraft): { http: boolean; port: boolean; extra
   return { http, port: open || http, extra: open || !!portForm(d.from.ports).name };
 };
 
+type SettingsBody = Record<string, unknown> & { start_cmd?: string[] | null; release_cmd?: string[] | null; health_cmd?: string[] | null };
 /** The PATCH for what changed, and nothing else. `deploys`: the change only takes effect through a new release.
  *  The rest does not: the API applies the name, the paths a push has to touch, the number of VMs, sleeping and who can open it to the running app as it is. */
-export function settingsPatch(a: App, d: SettingsDraft): { body: Record<string, unknown>; deploys: boolean } {
-  const was = draftOf(a), asks = asksFor(d), body: Record<string, unknown> = {};
+export function settingsPatch(a: App, d: SettingsDraft): { body: SettingsBody; deploys: boolean } {
+  const was = draftOf(a), asks = asksFor(d), body: SettingsBody = {};
   if (!fromFolder(a.source) && JSON.stringify(sourceOf(d.source)) !== JSON.stringify(sourceOf(was.source))) body.source = sourceOf(d.source);
   const num = (key: keyof RuntimeForm, to: string) => { if (d.run[key] !== was.run[key] && d.run[key] !== '') body[to] = Number(d.run[key]); };
   if (asks.port) num('port', 'port');
   num('cpu', 'cpu'); num('ram', 'ram_mb'); num('disk', 'disk_gb');
   // Not while a command is asked in its place. One that gets an address is asked for the path the form then shows.
   if (!d.health.trim() && a.source?.kind !== 'static' && (d.run.health.trim() !== was.run.health || (a.healthPath === null && asks.http))) body.health_path = pathOf(d);
-  if (d.allowAuth !== was.allowAuth) body.health_allow_auth = d.allowAuth;
+  if (asks.http && d.allowAuth !== was.allowAuth) body.health_allow_auth = d.allowAuth;
   if (a.ports !== undefined && asks.extra && JSON.stringify(d.extra) !== JSON.stringify(was.extra)) body.ports = portsValue(d.extra);
   if (a.volumes !== undefined && volumesChanged(d.volumes, was.volumes)) body.volumes = volumesValue(d.volumes);
   if (a.start_cmd !== undefined && d.start.trim() !== was.start.trim()) body.start_cmd = cmdWords(d.start);
@@ -81,7 +82,7 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
   const org = useOrgVolumes(hasVm && app.volumes !== undefined, d.volumes.map((r) => r.volume));
 
   const save = async () => {
-    const problem = (body.source ? sourceProblem(d.source) : null) || (asks.port ? portProblem(d.run.port) : null) || (hasVm && app.ports !== undefined && asks.extra ? extraPortProblem(d.extra, asks.port ? d.run.port : '', app.slug) : null) || cmdProblem('start', d.start) || cmdProblem('release', d.release) || cmdProblem('health', d.health) || (d.access.mode === 'none' ? null : sleepProblem(d.sleep)) || accessProblem(d.access, !!d.from.has_access_secret) || (body.volumes ? volumesProblem(d.volumes, org.vols ?? []) : null);
+    const problem = (body.source ? sourceProblem(d.source) : null) || (asks.port ? portProblem(d.run.port) : null) || (hasVm && app.ports !== undefined && asks.extra ? extraPortProblem(d.extra, asks.port ? d.run.port : '', app.slug) : null) || cmdProblem('start', body.start_cmd) || cmdProblem('release', body.release_cmd) || cmdProblem('health', body.health_cmd) || (d.access.mode === 'none' ? null : sleepProblem(d.sleep)) || accessProblem(d.access, !!d.from.has_access_secret) || (body.volumes ? volumesProblem(d.volumes, org.vols ?? []) : null);
     if (problem) { form.refuse(problem); return; }
     const r = await form.save(() => api.patch(`/v1/apps/${app.id}`, body, { quiet: true }), withAnswer) as any;
     if (r?.deployment?.id || r?.redeploy_queued) go(afterDeployHref(app.id, r));

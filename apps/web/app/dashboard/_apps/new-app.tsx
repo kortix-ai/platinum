@@ -59,7 +59,7 @@ export function NewApp() {
     if (busy) return;
     setTried(true); setErr('');
     if (sourceProblem(source) || slugProblem(name) || (asked && portProblem(run.port) && !portFree)) return;
-    const bad = envProblem(env) || envProblem(build) || accessProblem(access, false) || (asked ? extraPortProblem(extra, run.port, name) || sleepProblem(sleep) : cmdProblem('health', healthCmd));
+    const bad = envProblem(env) || envProblem(build) || accessProblem(access, false) || (asked ? extraPortProblem(extra, run.port, name) || sleepProblem(sleep) : cmdProblem('health', cmdWords(healthCmd)));
     if (bad) { setErr(bad); return; }
     setBusy(true);
     try {

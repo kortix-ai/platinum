@@ -658,6 +658,14 @@ test('a chart of several lines names each, says which one has no sample, and bre
   });
 });
 
+test('a command that the API took is no reason to refuse another edit in Settings, however long it is as one line', async () => {
+  const long = ['run', 'x'.repeat(3000), 'y'.repeat(3000)], sent: any[] = [];
+  let app: App = { ...APP, start_cmd: long, release_cmd: long, health_cmd: long };
+  const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ...body }); };
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ type, press }) => { await type('Display name', 'Shop'); await press(/^Save/); });
+  assert.deepEqual(sent, [{ name: 'Shop' }]);
+});
+
 for (const [label, field] of [['Release command', 'release_cmd'], ['Start command', 'start_cmd']]) test(`the ${label.toLowerCase()} is saved from Settings, and is not there with an API that has none`, async () => {
   let app: App = { ...APP, [field]: null }; const sent: any[] = [];
   const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ...body }); };

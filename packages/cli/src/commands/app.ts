@@ -372,7 +372,7 @@ const env = defineCommand({
 const SET_ARGS = {
   name: { type: 'string', empty: true, description: 'Display name ("" clears it)' },
   port: { type: 'string', description: 'Port the app listens on' },
-  'health-path': { type: 'string', description: 'Health check path; it must answer 2xx or 3xx. none: well while its program runs' },
+  'health-path': { type: 'string', description: 'Health check path; it must answer 2xx or 3xx. none: well while its program runs. A health command the app has is still what is asked; --clear-health-cmd takes it away' },
   'health-cmd': RUNTIME_ARGS['health-cmd'],
   'clear-health-cmd': { type: 'boolean', description: 'Ask the health path again, or whether the program runs if it has none' },
   ...REPLICAS_ARG, ...SLEEP_ARG,

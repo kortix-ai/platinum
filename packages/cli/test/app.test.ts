@@ -318,7 +318,8 @@ describe('pt app', () => {
     expect([open.code, open.err.includes('the app has no address'), open.err.includes('--access public')]).toEqual([1, true, true]);
   });
 
-  test('set --health-cmd is run by a shell, --clear-health-cmd takes it away, and --health-path none asks only whether it runs', async () => {
+  test('set --health-cmd is run by a shell, --clear-health-cmd takes it away, and --health-path none leaves it on, as the help says', async () => {
+    expect((await pt('set', '--help')).out.replace(/\s+/g, ' ')).toContain('A health command the app has is still what is asked; --clear-health-cmd takes it away');
     for (const [flags, body] of [
       [['--health-cmd', 'pg_isready -q'], { health_cmd: ['sh', '-c', 'pg_isready -q'] }], [['--clear-health-cmd'], { health_cmd: null }], [['--health-path', 'none'], { health_path: null }],
     ] as const) {

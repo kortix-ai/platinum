@@ -421,7 +421,11 @@ export function healthOf(a: Pick<App, 'port' | 'healthPath' | 'health_cmd'>): { 
   if (a.healthPath === null) return { by: 'program', ask: 'Its program runs', fails: 'The program ended. It is started again, with longer waits in between.' };
   return { by: 'http', ask: `:${a.port}${a.healthPath || '/'}`, fails: 'does not answer 2xx or 3xx.' };
 }
-export const cmdProblem = (what: string, line: string): string | null => (line.trim().length > 4096 ? `Keep the ${what} command under 4,096 characters.` : null);
+/** What the API refuses in a command that is sent: an argument over 4,096 characters, and over 16 KiB in all. */
+export function cmdProblem(what: string, cmd?: string[] | null): string | null {
+  if (cmd?.some((w) => w.length > 4096)) return `Keep ${cmd[0] === 'sh' && cmd[1] === '-c' ? '' : 'each word of '}the ${what} command under 4,096 characters.`;
+  return new TextEncoder().encode(cmd?.join('')).length > 16 * 1024 ? `Keep the ${what} command under 16 KiB in all.` : null;
+}
 /** Said when a deploy was ended after its release command had been sent (`release_cmd_may_have_run`). */
 export const RELEASE_MAY_HAVE_RUN = 'The cancelled deployment’s release command may already have run.';
 
