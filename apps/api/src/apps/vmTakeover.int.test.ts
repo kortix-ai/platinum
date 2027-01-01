@@ -238,6 +238,8 @@ describe('from one VM to two, and back', () => {
   dbTest('restarted for its health while it gets its second VM: that it is to be started again goes with it', async () => {
     const { __setMonitorPlatformForTests } = await import('./monitor'), { platform } = await import('./platform');
     const a = await live();
+    // Sick for that long, in a VM that runs for longer: one that has only just started has its time to (limits.ts).
+    await pg`UPDATE sandboxes SET started_at = now() - interval '20 minutes' WHERE id = ${a.vm}`;
     await pg`UPDATE app_runtime SET unhealthy_since = now() - interval '10 minutes', healthy_since = NULL WHERE app_id = ${a.id}`;
     __setMonitorPlatformForTests({
       probe: async () => ({ kind: 'answered', status: 500 }) as any,
