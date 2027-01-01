@@ -335,7 +335,7 @@ def test_detach_sends_nothing_past_the_callers_timeout_and_no_request_outlasts_i
     def answer(r):
         waits.append(r.extensions["timeout"]["read"])
         clock[0] += 3
-        return _DETACHING
+        return _DETACHING if r.method == "DELETE" else (200, _LEAVING)
 
     monkeypatch.setattr("platinum._volumes.time.monotonic", lambda: clock[0])
     e, calls = detach([answer], timeout=5)
