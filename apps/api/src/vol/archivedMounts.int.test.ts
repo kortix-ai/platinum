@@ -8,7 +8,7 @@
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { dbTest, intPg, DB_READY } from '../test/integration';
-import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
+import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { newCommitId, newMountId, newVolumeId } from './paths';
 import { objectStorageForFile } from '../test/objectStorage';
 import { db } from '../db/client';
@@ -72,13 +72,15 @@ async function sandbox(state: string, ago = '1 hour'): Promise<string> {
   return id;
 }
 
-type MountOpts = { state?: string; path?: string; exclusive?: boolean; dirty?: number; retryAt?: boolean; touchedAgo?: string; error?: string | null; readOnly?: boolean };
+type MountOpts = { state?: string; path?: string; exclusive?: boolean; dirty?: number; retryAt?: boolean; touchedAgo?: string; error?: string | null; readOnly?: boolean; detach?: object };
 async function mount(v: { id: string; head: string }, sbx: string, o: MountOpts = {}): Promise<string> {
   const id = newMountId();
+  const cmd = o.detach ? await makeHostCommand(pg, { hostId: hostA, sandboxId: sbx }, { op: 'volume.unmount', status: 'failed' }) : null;
+  if (cmd) await pg`UPDATE host_commands SET payload = ${pg.json(o.detach as any)} WHERE id = ${cmd}`;
   await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, read_only, generation, base_commit_id, mounted_commit_id,
-             state, exclusive, dirty_bytes, retry_at, required, error, updated_at)
+             command_id, state, exclusive, dirty_bytes, retry_at, required, error, updated_at)
            VALUES (${id}, ${v.id}, ${orgId}, ${sbx}, ${hostA}, ${o.path ?? '/m/' + id}, ${o.readOnly ?? false}, 2, ${v.head}, ${v.head},
-             ${o.state ?? 'mounted'}, ${o.exclusive ?? false}, ${o.dirty ?? 0}, ${o.retryAt ? pg`now() + interval '1 hour'` : null},
+             ${cmd}, ${o.state ?? 'mounted'}, ${o.exclusive ?? false}, ${o.dirty ?? 0}, ${o.retryAt ? pg`now() + interval '1 hour'` : null},
              ${o.retryAt ? false : true}, ${o.error ?? null}, now() - ${o.touchedAgo ?? '1 hour'}::interval)`;
   return id;
 }
@@ -109,9 +111,9 @@ dbTest('the reaper parks the stray rows of archived sandboxes and leaves every o
   const sbx = await sandbox('archived');
   const lost = await mount(v, sbx, { state: 'lost', error: 'its host stopped answering' });
   const mounted = await mount(v, sbx, { state: 'mounted' });
-  const unmounting = await mount(v, sbx, { state: 'unmounting' });
+  const unmounting = await mount(v, sbx, { state: 'unmounting', detach: {} });
   const pending = await mount(v, sbx, { state: 'pending' });
-  // Left: saving, held, root, exclusive, unsaved, just touched, already parked.
+  // Left: saving, held, root, exclusive, unsaved, just touched, already parked, half detached (its host ends it).
   const unflushed = await mount(v, sbx, { state: 'unflushed', dirty: 5 });
   const held = await mount(v, sbx, { state: 'pending', retryAt: true });
   const root = await mount(await volume('git'), sbx, { state: 'mounted', path: '/' });
@@ -119,6 +121,8 @@ dbTest('the reaper parks the stray rows of archived sandboxes and leaves every o
   const dirty = await mount(v, sbx, { state: 'mounted', dirty: 7 });
   const fresh = await mount(v, sbx, { state: 'mounted', touchedAgo: '1 minute' });
   const parked = await mount(v, sbx, { state: 'parked' });
+  const leaving = await mount(v, sbx, { state: 'unmounting', detach: { unmounted: true } });
+  const left = await mount(v, sbx, { state: 'lost', detach: { unmounted: true } });
   // Other sandboxes: one archived a minute ago, one stopped, one running.
   const recent = await mount(v, await sandbox('archived', '1 minute'), { state: 'mounted' });
   const stopped = await mount(v, await sandbox('stopped'), { state: 'lost' });
@@ -130,7 +134,7 @@ dbTest('the reaper parks the stray rows of archived sandboxes and leaves every o
   // The lost row keeps what was lost.
   expect((await row(lost)).error).toBe('its host stopped answering');
   for (const [id, st] of [[unflushed, 'unflushed'], [held, 'pending'], [root, 'mounted'], [excl, 'mounted'], [dirty, 'mounted'],
-    [fresh, 'mounted'], [parked, 'parked'], [recent, 'mounted'], [stopped, 'lost'], [running, 'mounted']] as const) {
+    [fresh, 'mounted'], [parked, 'parked'], [leaving, 'unmounting'], [left, 'lost'], [recent, 'mounted'], [stopped, 'lost'], [running, 'mounted']] as const) {
     expect(await row(id)).toMatchObject({ state: st, unmounted_at: null });
   }
   // Idempotent: nothing of this test's is left to park.

@@ -4,7 +4,7 @@
 // route requires volume_mounts.host_id = the caller, a gateway route requires
 // volumes.gateway_host_id = the caller. Anything else is a 403.
 
-import { and, eq, isNotNull, isNull, ne, sql, type SQL } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull, isNull, ne, sql, type SQL } from 'drizzle-orm';
 import { z } from 'zod';
 import { decodeTime } from 'ulid';
 import { db } from '../db/client';
@@ -20,7 +20,7 @@ import { capsEvidenceTemplate, endGhostUnflushed, ensureSubimage, HOST_LOST_ERRO
 const TEMPLATE_LACKS_VOL = 'template_lacks_volume_support';
 import { recordEmptyImage, splitOverwritten } from './service';
 import { appliedKey, headKey, mountKey, notifyVol, subimageKey, waitUntil } from './events';
-import { DETACH_HALF_DONE, detachHalfDone, guardedMountUpdate, HALF_DETACHED, type MountState } from './volumeMountState';
+import { DETACH_HALF_DONE, detachHalfDone, detachIsHalfDone, guardedMountUpdate, type MountState } from './volumeMountState';
 import { hostReportedMetaFlushed, loadMetaBody, MetaRejected, META_INLINE_MAX_BYTES, META_INLINE_MAX_ENTRIES, META_KINDS, sha256Hex, verifyInlineMeta, type MetaKind } from './meta';
 import { blocksFlushed, blocksFlushedUnscoped, onFlushL2Complete, PENDING_BLOCKS_MAX, settleFlushed } from './fastack';
 import { clearSubCurrent, scheduleFolderSync, scheduleMountSync } from './driveSync';
@@ -652,7 +652,8 @@ export async function hostVolSave(hostId: string, raw: unknown[], complete = fal
   // it on (it syncs only mounted rows), so every later commit merged against
   // a given weeks old, which retention had purged: each one parked, and its
   // host gave it up. Only rows lost for that reason: any other lost row names
-  // the data that went with it.
+  // the data that went with it. Nor one whose detach is half done: its guest
+  // has unmounted it, and the detach goes on (resendHalfDoneDetaches).
   const revived = await db.execute(sql`
     WITH x AS MATERIALIZED (
       SELECT * FROM jsonb_to_recordset(${JSON.stringify(rows.map((r) => ({ id: r.id, gen: r.gen })))}::jsonb) AS x(id text, gen int)),
@@ -661,6 +662,7 @@ export async function hostVolSave(hostId: string, raw: unknown[], complete = fal
         JOIN sandboxes s ON s.id = m.sandbox_id AND s.host_id = ${hostId} AND s.state = 'running' AND s.deleted_at IS NULL
        WHERE m.host_id = ${hostId} AND m.generation = x.gen AND m.unmounted_at IS NULL AND m.state = 'lost'
          AND m.replica_id IS NULL AND (m.error IS NULL OR m.error = ${HOST_LOST_ERROR})
+         AND NOT ${detachIsHalfDone()}
        ORDER BY m.id FOR NO KEY UPDATE OF m SKIP LOCKED)
     UPDATE volume_mounts m SET state = 'mounted', error = NULL, updated_at = now()
       FROM l WHERE m.id = l.id AND m.state = 'lost' AND m.unmounted_at IS NULL
@@ -1322,6 +1324,8 @@ const DETACH_DAEMON_UNAVAILABLE = 'volume_unavailable';
  * stuck-command reaper gave back, and this command did not take it out.
  */
 const DETACH_ENDS_FROM: readonly MountState[] = ['unmounting', 'parked', 'unflushed', 'lost'];
+/** The same rows, for an answer that leaves the detach open: its save failed, or it is half done. */
+const DETACH_OPEN_FROM: readonly MountState[] = ['unmounting', 'parked', 'lost'];
 /** How long a detach the daemon could not take waits before it is sent again. Overridable for tests only. */
 const detachResendDelayMs = () => Number(process.env.PT_DETACH_RESEND_DELAY_MS) || 5_000;
 const AGENT_RESTARTED = 'host agent restarted while this was running';
@@ -1397,10 +1401,11 @@ export async function afterVolCommandsDiedWithAgent(hostId: string, dead: Array<
  *
  * Only while the row still waits on THAT command, on the host it ran on, and
  * its sandbox still runs there: a stop or delete ends its mounts itself, and a
- * newer detach or a late report owns the row.
+ * newer detach or a late report owns the row. One that is half done goes on
+ * whatever became of its sandbox (volumeMountState.ts).
  */
 async function resumeDetach(hostId: string, deadCmdId: string, p: Record<string, unknown>): Promise<void> {
-  const mountId = p.mountId as string;
+  const mountId = p.mountId as string, half = p.unmounted === true;
   const resumes = Number(p.detachResumes ?? 0);
   if (!Number.isFinite(resumes) || resumes >= DETACH_RESUMES_MAX) {
     console.warn(`[vol] detach of ${mountId} did not finish on ${hostId} ${resumes} time(s); left to the reapers`);
@@ -1408,16 +1413,17 @@ async function resumeDetach(hostId: string, deadCmdId: string, p: Record<string,
   }
   const sent = await db.transaction(async (tx: any) => {
     const [m] = await tx.select({ sandboxId: volumeMounts.sandboxId }).from(volumeMounts).where(and(
-      eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt), eq(volumeMounts.state, 'unmounting'),
+      eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt), inArray(volumeMounts.state, half ? ['unmounting', 'lost'] : ['unmounting']),
       eq(volumeMounts.commandId, deadCmdId), eq(volumeMounts.hostId, hostId))).limit(1).for('update');
     if (!m) return null;
-    const [sbx] = await tx.select({ id: sandboxes.id }).from(sandboxes).where(and(
+    const [sbx] = half ? [m] : await tx.select({ id: sandboxes.id }).from(sandboxes).where(and(
       eq(sandboxes.id, m.sandboxId), eq(sandboxes.hostId, hostId), eq(sandboxes.state, 'running'), isNull(sandboxes.deletedAt))).limit(1);
     if (!sbx) return null;
     const id = await enqueueHostCommand({ hostId, sandboxId: m.sandboxId, op: 'volume.unmount',
       payload: { ...p, detachResumes: resumes + 1 } } as any, tx);
     // One that is half done keeps the time since when (health.ts says how long).
-    await tx.update(volumeMounts).set({ commandId: id, ...(p.unmounted ? {} : { updatedAt: new Date() }) }).where(eq(volumeMounts.id, mountId));
+    await tx.update(volumeMounts).set({ commandId: id, ...(half ? { state: 'unmounting', error: DETACH_HALF_DONE } : { updatedAt: new Date() }) })
+      .where(eq(volumeMounts.id, mountId));
     return id;
   });
   if (!sent) return;
@@ -1430,13 +1436,16 @@ async function resumeDetach(hostId: string, deadCmdId: string, p: Record<string,
  * Detaches that are half done (volumeMountState.ts) past their quick resends:
  * one more each, two minutes after the last ended. A done one too: this
  * control plane ended before it took the mount off, and its host finds
- * nothing to do. Run by the reapers every minute.
+ * nothing to do. So does one whose host was lost and is back. Run by the
+ * reapers every minute, and at once for a sandbox that has stopped or was
+ * deleted: its VM was all that the detach waited for.
  */
-export async function resendHalfDoneDetaches(): Promise<void> {
+export async function resendHalfDoneDetaches(sandboxId?: string): Promise<void> {
   const rows = await db.execute(sql`
-    SELECT c.id, c.host_id, c.payload FROM volume_mounts m JOIN host_commands c ON c.id = m.command_id
-     WHERE m.unmounted_at IS NULL AND ${HALF_DETACHED} AND c.status IN ('done', 'failed')
-       AND COALESCE(c.finished_at, c.created_at) < now() - interval '2 minutes'
+    SELECT c.id, c.host_id, c.payload FROM volume_mounts m JOIN host_commands c ON c.id = m.command_id JOIN hosts h ON h.id = m.host_id
+     WHERE m.unmounted_at IS NULL AND (m.state = 'unmounting' OR m.state = 'lost' AND m.error = ${HOST_LOST_ERROR})
+       AND ${detachIsHalfDone()} AND h.state NOT IN ('lost', 'gone') AND c.status IN ('done', 'failed')
+       AND ${sandboxId ? sql`m.sandbox_id = ${sandboxId}` : sql`COALESCE(c.finished_at, c.created_at) < now() - interval '2 minutes'`}
   `) as any[];
   for (const c of rows) {
     await resumeDetach(c.host_id, c.id, { ...c.payload, unmounted: true, detachResumes: DETACH_RESUMES_MAX - 1 })
@@ -1668,7 +1677,7 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
           const deadId = cmd.id, payload = { ...p };
           if (detachHalfDone({ payload: p, result: r })) {
             payload.unmounted = true;
-            await guardedMountUpdate(db, mountId, ['unmounting'], { error: DETACH_HALF_DONE }, { hostId: cmd.hostId, commandId: cmd.id });
+            await guardedMountUpdate(db, mountId, DETACH_OPEN_FROM, { state: 'unmounting', error: DETACH_HALF_DONE }, { hostId: cmd.hostId, commandId: cmd.id });
           }
           setTimeout(() => {
             resumeDetach(cmd.hostId, deadId, payload).catch((e: any) =>
@@ -1677,7 +1686,7 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
         } else if (r.code === 'commit_failed') {
           // commandId remembers that a DETACH left it unflushed: once it drains,
           // the mount ends instead of parking (mounts.ts detachRequested).
-          await guardedMountUpdate(db, mountId, ['unmounting', 'parked'], { state: 'unflushed', commandId: cmd.id, error: body.errorMessage ?? 'final commit failed', updatedAt: now },
+          await guardedMountUpdate(db, mountId, DETACH_OPEN_FROM, { state: 'unflushed', commandId: cmd.id, error: body.errorMessage ?? 'final commit failed', updatedAt: now },
             { hostId: cmd.hostId, commandId: cmd.id });
         } else {
           // Busy or refused: the device is still attached and serving, and

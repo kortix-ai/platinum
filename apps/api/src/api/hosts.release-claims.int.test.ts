@@ -262,14 +262,22 @@ dbTest('a detach the volume daemon could not take yet is sent again, and the mou
 // Half done: the guest has unmounted the volume, and its disk is still in the VM (a
 // guest that stands still does not let go of one). The mount serves nothing and its
 // disk is still open: it is not mounted again, and its volume is not free.
-const answer = async (cmd: string, status: 'done' | 'failed', result: Record<string, unknown>) => {
+const answer = async (cmd: string, status: 'done' | 'failed', result: Record<string, unknown>, also: Record<string, unknown> = {}) => {
   asHost = HOST;
   const res = await app.request(`/${HOST}/commands/complete`, {
     method: 'POST', headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ commandId: cmd, status, result, ...(status === 'failed' ? { errorMessage: 'as the host says it' } : {}) }),
+    body: JSON.stringify({ commandId: cmd, status, result, ...(status === 'failed' ? { errorMessage: 'as the host says it' } : {}), ...also }),
   });
   expect(res.status).toBe(200);
 };
+const HALF_DONE = expect.stringContaining('its host has not released the disk yet');
+/** The mount's row once it is in `state`: the volume half of a completion runs just after its commit. */
+async function until(mount: string, state: string) {
+  let m = await mountRow(mount);
+  for (let i = 0; i < 100 && m.state !== state; i++) { await Bun.sleep(20); m = await mountRow(mount); }
+  expect(m.state).toBe(state);
+  return m;
+}
 async function detachNo(mount: string, n: number) {
   let cmds = await unmountsOf(mount);
   for (let i = 0; i < 100 && cmds.length < n; i++) { await Bun.sleep(20); cmds = await unmountsOf(mount); }
@@ -284,7 +292,7 @@ dbTest('a half done detach goes on until the disk is out of the VM', async () =>
     await answer(cmd, 'failed', { code: 'volume_unavailable', retryable: true, unmounted: true });
     const second = await detachNo(mount, 2);
     expect(second.payload).toMatchObject({ detachResumes: 1, unmounted: true });
-    expect(await mountRow(mount)).toMatchObject({ state: 'unmounting', command_id: second.id, error: expect.stringContaining('not let go of its disk') });
+    expect(await mountRow(mount)).toMatchObject({ state: 'unmounting', command_id: second.id, error: HALF_DONE });
     // "The guest did not answer, nothing changed" is this try's word, not the detach's.
     await answer(second.id, 'failed', { code: 'guest_unavailable', retryable: true });
     const third = await detachNo(mount, 3);
@@ -296,8 +304,7 @@ dbTest('a half done detach goes on until the disk is out of the VM', async () =>
     expect(await kinds()).toEqual(['cmd_failed', 'cmd_failed_benign']);
     // The disk is out and the last save failed: the host goes on with that, no detach does.
     await answer(third.id, 'failed', { code: 'commit_failed', retryable: true });
-    for (let i = 0; i < 100 && (await mountRow(mount)).state === 'unmounting'; i++) await Bun.sleep(20);
-    expect((await mountRow(mount)).state).toBe('unflushed');
+    await until(mount, 'unflushed');
     await detachNo(mount, 3);
   } finally { delete process.env.PT_DETACH_RESEND_DELAY_MS; }
 });
@@ -305,22 +312,20 @@ dbTest('a half done detach goes on until the disk is out of the VM', async () =>
 dbTest('past its quick tries a half done detach is sent again by the reapers; any other one is given back', async () => {
   const { runReapers } = await import('../vol/gc');
   const half = await detaching({ half: true, resumes: 3 }), other = await detaching({ resumes: 3 });
-  const stopping = await detaching({ half: true, resumes: 3, sandboxState: 'stopping' });
   // Its host was done; the control plane ended before it took the mount off.
   const lost = await detaching({ half: true });
-  const all = [half, other, stopping, lost];
+  const all = [half, other, lost];
   await pg!`UPDATE host_commands SET status = CASE WHEN id = ${lost.cmd} THEN 'done' ELSE 'failed' END, finished_at = now() - interval '3 minutes'
              WHERE id = ANY(${all.map((d) => d.cmd)}::text[])`;
   await pg!`UPDATE volume_mounts SET updated_at = now() - interval '3 minutes' WHERE id = ANY(${all.map((d) => d.mount)}::text[])`;
   const since = async () => String((await pg!`SELECT updated_at::text AS t FROM volume_mounts WHERE id = ${half.mount}`)[0]!.t);
   const began = await since();
   await runReapers();
-  for (const d of [other, stopping]) expect(await mountRow(d.mount)).toMatchObject({ state: 'mounted', error: expect.stringContaining('detach again') });
+  expect(await mountRow(other.mount)).toMatchObject({ state: 'mounted', error: expect.stringContaining('detach again') });
   const next = await detachNo(half.mount, 2);
   expect(next.payload.unmounted).toBe(true);
   await answer((await detachNo(lost.mount, 2)).id, 'done', { finalCommit: null });
-  for (let i = 0; i < 100 && !(await mountRow(lost.mount)).unmounted_at; i++) await Bun.sleep(20);
-  expect((await mountRow(lost.mount)).state).toBe('unmounted');
+  await until(lost.mount, 'unmounted');
   expect(await mountRow(half.mount)).toMatchObject({ state: 'unmounting', command_id: next.id });
   // Not while it runs, however long, nor right after it failed; and how long the detach takes stays to be seen.
   await pg!`UPDATE host_commands SET created_at = now() - interval '3 minutes' WHERE id = ${next.id}`;
@@ -330,6 +335,136 @@ dbTest('past its quick tries a half done detach is sent again by the reapers; an
   await detachNo(half.mount, 2);
   expect(await mountRow(half.mount)).toMatchObject({ state: 'unmounting', command_id: next.id });
   expect(await since()).toBe(began);
+}, 30_000);
+
+// Whatever becomes of the sandbox meanwhile, only the host knows whether all of the
+// volume is saved: nothing but its answer ends the mount.
+/** Detaches past their quick tries, the last one failed this long ago. */
+async function halfDone(ago = '3 minutes', o: { sandboxState?: string; half?: boolean } = {}) {
+  const d = await detaching({ half: true, resumes: 3, ...o });
+  await tried(d.cmd, ago);
+  return d;
+}
+const tried = (cmd: string, ago: string) => pg!`UPDATE host_commands SET status = 'failed', finished_at = now() - ${ago}::interval WHERE id = ${cmd}`;
+/** The host ends the sandbox's own command, and says what became of the sandbox. */
+async function ends(sbx: string, state: 'stopped' | 'deleted') {
+  const cmd = await makeHostCommand(pg!, { hostId: HOST, sandboxId: sbx }, { op: state === 'stopped' ? 'sandbox.stop' : 'sandbox.delete', status: 'in_progress' });
+  await answer(cmd, 'done', {}, { sandboxStateUpdate: { sandboxId: sbx, state } });
+}
+/** The volumes that the sandbox's next start on `host` mounts. */
+async function started(sbx: string, host: string) {
+  const { db } = await import('../db/client');
+  const { volMountsForCommand } = await import('../vol/mounts');
+  await pg!`UPDATE hosts SET vol_v = 17 WHERE id = ${host}`;
+  return (await volMountsForCommand(db, sbx, host, 'sandbox.start', true)).volMounts;
+}
+
+dbTest('a stop leaves a half done detach to its host, which is asked at once and then until it answers', async () => {
+  const { runReapers } = await import('../vol/gc');
+  const half = await halfDone('0 s', { sandboxState: 'stopping' }), other = await halfDone('0 s', { sandboxState: 'stopping', half: false });
+  const runs = await halfDone('0 s'); // another sandbox's, its next try is not due
+  for (const d of [half, other]) await ends(d.sbx, 'stopped');
+  await until(other.mount, 'parked');
+  let last = await detachNo(half.mount, 2);
+  await detachNo(runs.mount, 1);
+  // It may be lost on its way, or its host be away: again each time. And it goes to the
+  // host that has the disk, though the sandbox has moved to another one.
+  await pg!`UPDATE sandboxes SET host_id = ${OTHER} WHERE id = ${half.sbx}`;
+  for (const n of [3, 4, 5]) {
+    expect(await mountRow(half.mount)).toMatchObject({ state: 'unmounting', command_id: last.id, unmounted_at: null, error: HALF_DONE });
+    await tried(last.id, '3 minutes');
+    await runReapers();
+    last = await detachNo(half.mount, n);
+    expect(last.payload.unmounted).toBe(true);
+  }
+  await answer(last.id, 'done', { finalCommit: null });
+  expect((await until(half.mount, 'unmounted')).unmounted_at).not.toBeNull();
+}, 30_000);
+
+dbTest('started again before its host has answered, a sandbox comes up without the volume; what was not saved stays, and says why', async () => {
+  const { runReapers } = await import('../vol/gc');
+  const { reportMount } = await import('../vol/mounts');
+  const half = await halfDone('0 s', { sandboxState: 'stopping' });
+  await ends(half.sbx, 'stopped');
+  const asked = await detachNo(half.mount, 2);
+  for (const host of [HOST, OTHER]) expect(await started(half.sbx, host)).toEqual([]);
+  expect(await mountRow(half.mount)).toMatchObject({ state: 'unmounting', command_id: asked.id, error: HALF_DONE });
+  await answer(asked.id, 'failed', { code: 'commit_failed', retryable: true });
+  for (const _ of [1, 2]) {
+    expect(await until(half.mount, 'unflushed')).toMatchObject({ unmounted_at: null, error: 'as the host says it' });
+    expect(await started(half.sbx, HOST)).toEqual([]);
+    await runReapers();
+  }
+  await detachNo(half.mount, 2); // the host goes on with that by itself, and says when it is saved
+  await reportMount(HOST, half.mount, { state: 'unmounted', dirtyBytes: 0, generation: 1 });
+  await until(half.mount, 'unmounted');
+}, 30_000);
+
+dbTest('a stop around the first try of a detach: the answer that it is half done counts, unless the sandbox was started again', async () => {
+  const isHalf = (cmd: string) => answer(cmd, 'failed', { code: 'volume_unavailable', retryable: true, unmounted: true });
+  const said = await detaching({ sandboxState: 'stopping' }), half = await detaching({ sandboxState: 'stopping' }), again = await detaching({ sandboxState: 'stopping' });
+  await isHalf(said.cmd);
+  await ends(said.sbx, 'stopped');
+  expect((await detachNo(said.mount, 2)).payload.unmounted).toBe(true);
+  for (const d of [half, again]) { await ends(d.sbx, 'stopped'); await until(d.mount, 'parked'); }
+  expect(await started(again.sbx, HOST)).toMatchObject([{ mountId: again.mount, generation: 2 }]);
+  for (const d of [half, again]) await isHalf(d.cmd);
+  expect(await until(half.mount, 'unmounting')).toMatchObject({ error: HALF_DONE });
+  expect(await mountRow(again.mount)).toMatchObject({ state: 'pending', command_id: null });
+}, 30_000);
+
+dbTest('a deleted sandbox keeps a half done detach until its host has answered', async () => {
+  const { reapDeletedSandboxMounts } = await import('../vol/gc');
+  const saved = await halfDone('0 s'), unsaved = await halfDone('0 s'), other = await halfDone('0 s', { half: false }), unheard = await detaching();
+  for (const d of [saved, unsaved, other]) await ends(d.sbx, 'deleted');
+  await until(other.mount, 'unmounted');
+  const [a, b] = [await detachNo(saved.mount, 2), await detachNo(unsaved.mount, 2)];
+  // What a deleted sandbox leaves behind otherwise is ended by its age.
+  for (const d of [saved, unsaved, unheard]) await pg!`UPDATE sandboxes SET deleted_at = now() - interval '11 minutes' WHERE id = ${d.sbx}`;
+  for (const full of [false, true]) await reapDeletedSandboxMounts({ full });
+  await until(unheard.mount, 'unmounted');
+  for (const d of [saved, unsaved]) expect(await mountRow(d.mount)).toMatchObject({ state: 'unmounting', unmounted_at: null, error: HALF_DONE });
+  await answer(a.id, 'done', { finalCommit: null });
+  await answer(b.id, 'failed', { code: 'commit_failed', retryable: true });
+  await until(saved.mount, 'unmounted');
+  expect(await until(unsaved.mount, 'unflushed')).toMatchObject({ unmounted_at: null, error: 'as the host says it' });
+}, 30_000);
+
+dbTest('a half done detach of a lost host goes on once the host is back, and ends with a sandbox that is gone or runs elsewhere', async () => {
+  const { runReapers } = await import('../vol/gc');
+  const { hostVolSave } = await import('../vol/hostApi');
+  const back = await halfDone(), elsewhere = await halfDone(), deleted = await halfDone(), reported = await halfDone();
+  const mounted = await detaching(), first = await detaching(), late = await detaching(), died = await detaching();
+  await pg!`UPDATE volume_mounts SET state = 'mounted', command_id = NULL WHERE id = ${mounted.mount}`;
+  await pg!`UPDATE volume_mounts SET state = 'lost', error = 'its host restarted without it' WHERE id = ${reported.mount}`;
+  await pg!`UPDATE sandboxes SET deleted_at = now() - interval '11 minutes' WHERE id = ${deleted.sbx}`;
+  await pg!`UPDATE hosts SET state = 'lost' WHERE id = ${HOST}`;
+  try {
+    await runReapers();
+    for (const d of [back, elsewhere, mounted, first, late, died]) expect(await mountRow(d.mount)).toMatchObject({ state: 'lost', error: expect.stringContaining('its host stopped answering') });
+    await until(deleted.mount, 'unmounted');
+    expect(await started(elsewhere.sbx, OTHER)).toEqual([]);
+    await until(elsewhere.mount, 'unmounted');
+    // One that had not come that far may have changed nothing: mounted again, as ever.
+    expect(await started(first.sbx, OTHER)).toMatchObject([{ mountId: first.mount, generation: 2 }]);
+    await detachNo(back.mount, 1);
+  } finally { await pg!`UPDATE hosts SET state = 'ready' WHERE id = ${HOST}`; }
+  // The host lists what it still has. What its sandbox uses is mounted again, this is not.
+  await hostVolSave(HOST, [back, mounted].map((d) => ({ mountId: d.mount, generation: 1, dirtyBytes: 0 })), true);
+  expect([(await mountRow(mounted.mount)).state, (await mountRow(back.mount)).state]).toEqual(['mounted', 'lost']);
+  await runReapers();
+  const next = await detachNo(back.mount, 2);
+  expect(await mountRow(back.mount)).toMatchObject({ state: 'unmounting', command_id: next.id, error: HALF_DONE });
+  await answer(next.id, 'done', { finalCommit: null });
+  await until(back.mount, 'unmounted');
+  // What the host says of a detach it still had counts too; what it has said to be gone stays so.
+  await answer(late.cmd, 'failed', { code: 'commit_failed', retryable: true });
+  await until(late.mount, 'unflushed');
+  await release(HOST);
+  await tried(died.cmd, '3 minutes');
+  await runReapers();
+  for (const d of [died, reported]) await detachNo(d.mount, 1);
+  expect(await mountRow(reported.mount)).toMatchObject({ state: 'lost', error: 'its host restarted without it' });
 }, 30_000);
 
 dbTest('an UNACKED claim is left to the poll redelivery, which hands it to the new agent', async () => {

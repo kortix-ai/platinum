@@ -12,7 +12,7 @@
 
 import { reconcileDriveSync } from './driveSync';
 import { compactDriveLog, drainDriveLog } from './driveLog';
-import { HALF_DETACHED, HOST_LOSABLE_STATES } from './volumeMountState';
+import { halfDetached, HOST_LOSABLE_STATES } from './volumeMountState';
 import { and, eq, inArray, isNotNull, isNull, lt, sql } from 'drizzle-orm';
 import { createHash, randomBytes } from 'node:crypto';
 import { existsSync } from 'node:fs';
@@ -2372,7 +2372,8 @@ async function reapAll(): Promise<void> {
  * (volUnflushed), which an ended row no longer takes. A delete held behind a
  * backup, or redelivered after a CP outage, finishes well past 10 minutes.
  * Waited on for an hour: a delete queued to a host that never polls again
- * must not keep the rows open for good.
+ * must not keep the rows open for good. And so does a detach that is half
+ * done: its host is asked until it answers, or is lost (volumeMountState.ts).
  *
  * A root disk or an exclusive mount never ends by its age: its open row is
  * what keeps a second writer off the volume, and a delete that failed leaves
@@ -2399,7 +2400,7 @@ export async function reapDeletedSandboxMounts(opts: { full?: boolean; ask?: Ask
         FROM sandboxes s
        WHERE s.id = m.sandbox_id AND s.deleted_at IS NOT NULL AND s.deleted_at < now() - interval '10 minutes'
          AND m.unmounted_at IS NULL AND m.state <> 'unflushed' AND m.mount_path <> '/' AND NOT m.exclusive
-         AND ${pending}
+         AND NOT ${halfDetached()} AND ${pending}
     `);
   } else {
     // Materialized, so the recent deletes are read on their own, by their
@@ -2412,6 +2413,7 @@ export async function reapDeletedSandboxMounts(opts: { full?: boolean; ask?: Ask
       UPDATE volume_mounts m SET state = 'unmounted', unmounted_at = now(), updated_at = now()
         FROM gone g
        WHERE m.sandbox_id = g.id AND m.unmounted_at IS NULL AND m.state <> 'unflushed' AND m.mount_path <> '/' AND NOT m.exclusive
+         AND NOT ${halfDetached()}
     `);
   }
   await (await import('./rootVolume')).endDeletedSoleMounts({ full, ask: opts.ask });
@@ -2461,7 +2463,7 @@ async function settleStuckMountCommands(): Promise<void> {
     UPDATE volume_mounts m SET state = 'mounted', updated_at = now(),
            error = CASE m.state WHEN 'unmounting' THEN 'the detach did not finish; detach again' ELSE 'the pull did not finish; pull again' END
      WHERE m.unmounted_at IS NULL AND m.state IN ('unmounting', 'pulling')
-       AND m.updated_at < now() - interval '2 minutes' AND NOT ${HALF_DETACHED}
+       AND m.updated_at < now() - interval '2 minutes' AND NOT ${halfDetached()}
        AND NOT EXISTS (
          SELECT 1 FROM host_commands c
           WHERE c.sandbox_id = m.sandbox_id AND c.op IN ('volume.unmount', 'volume.pull', 'volume.share.detach')

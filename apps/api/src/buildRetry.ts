@@ -595,8 +595,8 @@ export function isOptionalMountAttach(op?: string | null, payload?: unknown): bo
 
 /**
  * A detach sent again because it is half done (vol/volumeMountState.ts): its
- * first answer said so, and the mount shows it. It fails every two minutes
- * until the sandbox lets go of the disk, and pages for the first time only.
+ * first answer said so, and the mount shows it. It may fail every two minutes
+ * until the disk is released, and pages for the first time only.
  */
 export function isDetachGoingOn(op?: string | null, payload?: unknown): boolean {
   return op === 'volume.unmount' && (payload as Record<string, unknown> | null)?.unmounted === true;

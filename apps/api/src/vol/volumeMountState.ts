@@ -56,7 +56,8 @@ export const MOUNT_TRANSITIONS: Readonly<Record<MountState, readonly MountState[
   // parked -> unmounting: the detach of a shared-volume attachment a running
   // guest got back from its start (api/volumes.ts parkedShareInGuest).
   parked: ['pending', 'mounted', 'unmounting', 'unmounted', 'unflushed', 'parked', 'lost', 'failed'],
-  lost: ['pending', 'mounted', 'unmounted', 'unflushed', 'parked', 'lost', 'failed'],
+  // lost -> unmounting: a half done detach goes on once its host is back.
+  lost: ['pending', 'mounted', 'unmounting', 'unmounted', 'unflushed', 'parked', 'lost', 'failed'],
   failed: ['pending', 'failed', 'parked', 'unmounted'],
   unmounted: [],
 };
@@ -75,17 +76,21 @@ export function canMoveMount(from: MountState, to: MountState): boolean {
  * carries it on in its payload: what the host answers next ("the guest did not
  * answer, nothing changed") does not know of it. Such a mount serves nothing
  * and its disk is open: neither mounted again nor ended, it stays 'unmounting'
- * and is sent again until the disk is out or the sandbox stops. A final commit
- * that failed is answered once the disk is out.
+ * and is sent again until its host answers that the disk is closed, and whether
+ * all of it is saved (a final commit that failed leaves it unflushed). Nothing
+ * else ends it, parks it or mounts it again: not a stop of the sandbox, which
+ * only ends what it waited for, nor a start, a delete or a move.
  */
 export function detachHalfDone(cmd: { payload: unknown; result: unknown }): boolean {
   const r = cmd.result as any;
   return r?.code !== 'commit_failed' && (r?.unmounted === true || (cmd.payload as any)?.unmounted === true);
 }
-export const DETACH_HALF_DONE = 'the volume is unmounted in the sandbox, but the sandbox has not let go of its disk yet; the detach is retried by itself';
-/** The same in SQL: `m` waits on such a detach, and its sandbox still runs where it was sent. */
-export const HALF_DETACHED = sql.raw(`(m.state = 'unmounting' AND EXISTS (SELECT 1 FROM host_commands d JOIN sandboxes s ON s.id = m.sandbox_id
-  WHERE d.id = m.command_id AND s.state = 'running' AND s.host_id = d.host_id AND 'true' IN (d.payload->>'unmounted', d.result->>'unmounted')))`);
+export const DETACH_HALF_DONE = 'the volume is unmounted in the sandbox, but its host has not released the disk yet; the detach is retried by itself';
+/** The same in SQL, of the detach that the mount row `m` (its name in the query) was last sent: one look by its key, whatever the plan around it. */
+export const detachIsHalfDone = (m = 'm') => sql.raw(`COALESCE((SELECT 'true' IN (d.payload->>'unmounted', d.result->>'unmounted')
+  FROM host_commands d WHERE d.id = ${m}.command_id), false)`);
+/** The row `m` waits on such a detach. */
+export const halfDetached = (m = 'm') => sql`(${sql.raw(m)}.state = 'unmounting' AND ${detachIsHalfDone(m)})`;
 
 /** What a guarded write re-checks besides the from-states: the row as the caller read it. */
 type MountFence = {

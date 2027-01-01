@@ -2757,7 +2757,11 @@ export const sandboxVolumesRoute = new Hono<Env>()
     // a stop parking it) must not be overwritten by a decision made on the
     // state before it.
     const changed = () => new VolConflict(409, 'mount_state_changed', 'the mount changed state while the detach was deciding; retry', { retryable: true });
-    if (sbx.state !== 'running' || !sbx.hostId || !attached) {
+    // A detach that is half done is its host's to finish, whatever became of
+    // the sandbox: only that host knows whether all of the mount is saved.
+    const last = m.state === 'unmounting' ? await lastDetach(m.commandId) : null;
+    const halfDone = last !== null && detachHalfDone(last);
+    if (!halfDone && (sbx.state !== 'running' || !sbx.hostId || !attached)) {
       const ended = await db.update(volumeMounts).set({ state: 'unmounted', unmountedAt: new Date(), updatedAt: new Date() })
         .where(and(eq(volumeMounts.id, m.id), isNull(volumeMounts.unmountedAt), eq(volumeMounts.state, m.state))).returning({ id: volumeMounts.id });
       if (!ended.length) {
@@ -2772,15 +2776,15 @@ export const sandboxVolumesRoute = new Hono<Env>()
     // last writes: a new mount of the volume opened without them, and a detach
     // the host then refused had no mount to go back to. One that has failed is
     // sent again.
-    const last = m.state === 'unmounting' ? await lastDetach(m.commandId) : null;
     const running = last?.status !== 'failed' ? last : null;
+    const hostId = halfDone ? m.hostId! : sbx.hostId!;
     const { cmdId, since } = running ?? await db.transaction(async (tx: any) => {
       const [{ now }] = await tx.execute(sql`SELECT now() AS now`) as Array<{ now: Date | string }>;
       // A shared-volume attachment commits nothing of its own: the host only
       // takes the share out of the guest.
       const id = m.shareEffective === 'node'
-        ? await enqueueTx(sbx.hostId!, sbx.id, SHARE_DETACH_OP, { sandboxId: sbx.id, attachmentId: m.id, mountPath: m.mountPath }, tx)
-        : await enqueueTx(sbx.hostId!, sbx.id, 'volume.unmount', { sandboxId: sbx.id, mountId: m.id, commit, ...(last && detachHalfDone(last) ? { unmounted: true } : {}) }, tx);
+        ? await enqueueTx(hostId, sbx.id, SHARE_DETACH_OP, { sandboxId: sbx.id, attachmentId: m.id, mountPath: m.mountPath }, tx)
+        : await enqueueTx(hostId, sbx.id, 'volume.unmount', { sandboxId: sbx.id, mountId: m.id, commit, ...(halfDone ? { unmounted: true } : {}) }, tx);
       // commandId names the detach: a late 'unmounted' report of this mount
       // ends it (mounts.ts detachRequested) instead of parking it.
       const moved = await tx.update(volumeMounts).set({ state: 'unmounting', commandId: id, updatedAt: new Date() })
@@ -2788,7 +2792,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
       if (!moved.length) throw changed(); // rolls the command back too
       return { cmdId: id, since: new Date(now) };
     });
-    if (!running) wakeHost(sbx.hostId);
+    if (!running) wakeHost(hostId);
     await audit(c, 'sandbox.volume.detach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id, commit, joined: !!running } });
     const cmd = await waitForCommand(cmdId, DETACH_WAIT_MS);
     if (!cmd) {

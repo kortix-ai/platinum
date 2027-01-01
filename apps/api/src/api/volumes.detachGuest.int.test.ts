@@ -182,21 +182,23 @@ dbTest('a detach asked again, as a 503 says, goes to the host again', async () =
   expect((await mountRow(mountId)).state).toBe('unmounted');
 }, 30_000);
 
-// The guest has unmounted the volume, and its disk is still in the VM.
+// The guest has unmounted the volume, and its disk is still in the VM. Stopped or moved
+// since, the sandbox has no say in it: the host that has the disk is asked.
 dbTest('a detach that is half done says so, and asked again it goes on', async () => {
   const { sbx, mountId } = await mountedSandbox('/drives/half');
   unmountFailure = { code: 'volume_unavailable', unmounted: true, message: 'the volume\'s disk is still in the VM, the detach is not finished' };
-  for (const _ of [1, 2]) {
+  for (const on of [hostId, hostId, null]) {
+    await pg`UPDATE sandboxes SET host_id = ${on}, state = ${on ? 'running' : 'stopped'} WHERE id = ${sbx}`;
     const r = await detach(sbx, '/drives/half');
     expect(r.status).toBe(503);
-    expect(await r.json()).toMatchObject({ code: 'unavailable', retryable: true, error: expect.stringContaining('not let go of its disk') });
+    expect(await r.json()).toMatchObject({ code: 'unavailable', retryable: true, error: expect.stringContaining('its host has not released the disk yet') });
     expect(await mountRow(mountId)).toEqual({ state: 'unmounting', unmounted_at: null });
     // Next time the guest stands still, and the host says that it changed nothing.
     unmountFailure = { code: 'guest_unavailable', message: 'guest unmount: guest vsock unreachable after 3s: EOF; the detach changed nothing' };
   }
   unmountFailure = null;
   expect((await detach(sbx, '/drives/half')).status).toBe(200);
-  expect(await unmountsOf(sbx)).toBe(3);
+  expect(await unmountsOf(sbx)).toBe(4);
   expect((await mountRow(mountId)).state).toBe('unmounted');
 }, 30_000);
 
