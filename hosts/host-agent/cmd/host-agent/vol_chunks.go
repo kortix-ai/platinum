@@ -41,6 +41,7 @@ func (c volChunker) WriteChunked(ctx context.Context, r vold.ChunkedReq) (vold.C
 	// claims of its packs; only the blocks they do not cover are planned.
 	// A recipe is stored only for a block this write stores.
 	var prepared map[volimg.SHA]bool
+	var preparedMs int64
 	if len(r.Prepared) > 0 {
 		raw := make(map[volimg.SHA][]byte, len(r.Prepared))
 		for _, s := range r.Blocks {
@@ -49,9 +50,11 @@ func (c volChunker) WriteChunked(ctx context.Context, r vold.ChunkedReq) (vold.C
 			}
 		}
 		var err error
+		t0 := time.Now()
 		if prepared, err = volimg.StorePreparedEncoded(ctx, c.st, r.Org, raw, 32); err != nil {
 			return vold.ChunkedResult{}, err
 		}
+		preparedMs = time.Since(t0).Milliseconds()
 	}
 	shas := make(map[int64]volimg.SHA, len(r.Blocks))
 	blocks := make([]int64, 0, len(r.Blocks))
@@ -63,7 +66,7 @@ func (c volChunker) WriteChunked(ctx context.Context, r vold.ChunkedReq) (vold.C
 		blocks = append(blocks, blk)
 	}
 	if len(blocks) == 0 {
-		return vold.ChunkedResult{Recipes: len(prepared), Prepared: len(prepared)}, nil
+		return vold.ChunkedResult{Recipes: len(prepared), Prepared: len(prepared), PreparedMs: preparedMs}, nil
 	}
 	sort.Slice(blocks, func(i, j int) bool { return blocks[i] < blocks[j] })
 	files := make([]volimg.FileExtents, 0, len(r.Files))
@@ -185,7 +188,14 @@ func (c volChunker) WriteChunked(ctx context.Context, r vold.ChunkedReq) (vold.C
 		PlanBlockedMs: res.PlanBlocked.Milliseconds(), PlanDrainMs: res.PlanDrain.Milliseconds(),
 		ClaimsMs: res.CatalogClaims.Milliseconds(), RegMs: res.CatalogReg.Milliseconds(),
 		PollsMs: res.CatalogPolls.Milliseconds(), ReportsMs: res.CatalogReports.Milliseconds(),
+		PreparedMs: preparedMs, TailFlushMs: res.TailFlush.Milliseconds(),
+		PackDrainMs: res.PackDrain.Milliseconds(), RecipeMs: res.RecipeDur.Milliseconds(),
+		PackPuts: volPutTimes(res.PackPuts), RecipePuts: volPutTimes(res.RecipePuts),
 	}, err
+}
+
+func volPutTimes(p volimg.PutTimes) vold.PutTimes {
+	return vold.PutTimes{Calls: p.Calls, GateMs: p.Gate.Milliseconds(), StoreMs: p.Store.Milliseconds(), SlotMs: p.Slot.Milliseconds()}
 }
 
 // volCatalog is the control plane's chunk catalog for one volume's commits.
