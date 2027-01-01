@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-use-port-button",
+  "pr": 5259,
+  "commit": "b004d4a1774ea480f2f0e5537751b973644c0926",
+  "claim": "A deploy that failed since the app listens on another port has a button that sets it: 1 press, where main leaves the owner to find the field in the settings.",
+  "metrics": [
+    {
+      "name": "buttons on the page of such a failed release that set the port",
+      "unit": "buttons",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "the new test in apps/web/test/apps-pages.test.tsx, which presses it and reads the request. Before: main 9b7b341c0"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with apps/web of main 9b7b341c0: the dashboard lacks 'Use port'"
+    },
+    {
+      "id": "apps/web/test/apps-pages.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/apps-pages.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's pages: the new test fails, the page has no button that sets the port"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "b004d4a1774ea480f2f0e5537751b973644c0926",
+      "result": "pass",
+      "detail": "web.apps_pages passed on a production build of this commit, in 61.6 s.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the button against a real API",
+      "why": "the unit test covers the request, which is the one of the settings page; the live check apps.wrong_port_named of the API's change covers the field it reads and a deploy after the port is set"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. The message has its link to the settings again."
+}

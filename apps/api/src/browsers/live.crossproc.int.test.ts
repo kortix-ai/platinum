@@ -69,7 +69,7 @@ const cp = Bun.serve<any>({
     const link: LiveClaims = { s: sbx, b: 'brw_XP', o: 'org_xp', m: 'control', k: 'lvl_XP', g: 0, x: Math.floor(Date.now() / 1000) + 600, h: q.get('h')! };
     await tagCdpSocket(data, link);
     data.prepared = await prepareGuestWebSocket({ hostname: '127.0.0.1', port: guestPort, pathAndQs: '/', headers: {} },
-      { maxMessageBytes: 64 << 20, pendingBufferBytes: 16 << 20 }, { log: () => {} });
+      { maxMessageBytes: 64 << 20, answerMs: 10_000 }, { log: () => {} });
     return srv.upgrade(req, { data }) ? undefined : new Response('no upgrade', { status: 400 });
   },
   websocket: {

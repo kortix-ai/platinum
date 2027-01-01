@@ -54,7 +54,7 @@ func (r *choreRecorder) boot(id string, epoch uint64) {
 	r.epochs[id] = epoch
 }
 
-// gone untracks id's VM (as teardownVM's delete from vms does).
+// gone untracks id's VM, as its end does.
 func (r *choreRecorder) gone(id string) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -201,7 +201,7 @@ func TestRestoreCloneDefersChoresFromThePayload(t *testing.T) {
 	if !strings.Contains(readSource(t, "main.go"), "DeferChores bool `json:\"deferChores,omitempty\"`") {
 		t.Fatal("restore_clone must read the payload's deferChores")
 	}
-	if !strings.Contains(funcBody(t, readSource(t, "main.go"), "func teardownVM("), "dropGuestChores(sandboxID)") {
-		t.Fatal("teardownVM must drop the sandbox's deferred chores")
+	if !strings.Contains(funcBody(t, readSource(t, "vm_end.go"), "func endVMWithin("), "dropGuestChores(sandboxID)") {
+		t.Fatal("endVM must drop the sandbox's deferred chores")
 	}
 }

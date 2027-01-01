@@ -14,6 +14,7 @@
 import postgres, { type Sql } from 'postgres';
 import { egressOption } from './db/egressMeter';
 import { BLOCKERS_DB_MAX } from './db/poolSize';
+import type { WaitSnapshot } from './dbWaitSampling';
 
 const BLOCKERS_MIN_INTERVAL_MS = 30_000;
 const OVERALL_DEADLINE_MS = 5_000;
@@ -66,26 +67,81 @@ function getClient(): Sql | undefined {
   return client;
 }
 
-async function snapshot(): Promise<string> {
+// Both diagnostics share the existing max-one pool and never queue behind each other.
+let diagnosticBusy = false;
+export async function diagnosticRead<T>(read: (tx: postgres.TransactionSql) => Promise<T>, statementMs: number, deadlineMs: number): Promise<T | undefined> {
+  if (diagnosticBusy) return undefined;
   const c = getClient();
-  if (!c) return 'skipped (no DATABASE_URL)';
-  const run = c.begin('read only', async (tx) => {
-    await tx`SET LOCAL statement_timeout = '3s'`;
+  if (!c) return undefined;
+  diagnosticBusy = true;
+  const run = c.begin('read only', async tx => {
+    await tx`SELECT set_config('statement_timeout', ${String(statementMs)}, true)`;
+    return { value: await read(tx) };
+  });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  try {
+    const result = await Promise.race([run, new Promise<never>((_, reject) => {
+      timer = setTimeout(() => { timedOut = true; reject(new Error('diagnostic deadline')); }, deadlineMs);
+    })]);
+    return result.value;
+  } catch (e) {
+    // Terminate only our private socket. No pg_cancel_backend, grants or request pool.
+    if (client === c) {
+      await c.end({ timeout: 0 });
+      await run.catch(() => {});
+      // Closing a TCP socket does not cancel an executing backend immediately.
+      // Keep admission closed for its server-side budget before a replacement.
+      if (timedOut) await new Promise(resolve => setTimeout(resolve, statementMs));
+      client = undefined;
+    }
+    throw e;
+  } finally { if (timer) clearTimeout(timer); diagnosticBusy = false; }
+}
+
+// Only fixed categories and numeric aggregates cross the SQL boundary. Hidden rows
+// remain unknown; do not ask for pg_read_all_stats or query/client identifiers.
+export const WAIT_SNAPSHOT_SQL = `
+WITH activity AS MATERIALIZED (
+ SELECT pid,
+   CASE WHEN application_name ~ '^platinum-cp-[0-9]+$' THEN 'request'
+        WHEN application_name LIKE 'platinum-cp-ctl-%' THEN 'control'
+        WHEN application_name LIKE 'platinum-cp-status%' THEN 'status'
+        WHEN application_name LIKE 'platinum-%' THEN 'background' ELSE 'other' END AS pool,
+   CASE WHEN state IS NULL THEN 'hidden'
+        WHEN state IN ('active', 'idle', 'idle in transaction', 'idle in transaction (aborted)', 'disabled') THEN state ELSE 'other' END AS state,
+   CASE WHEN wait_event_type IS NULL THEN 'none'
+        WHEN lower(wait_event_type) IN ('lock','lwlock','io','ipc','timeout','client','activity','bufferpin','extension') THEN lower(wait_event_type) ELSE 'other' END AS wait,
+   greatest(0, coalesce(extract(epoch FROM clock_timestamp()-query_start)*1000, 0))::bigint AS age_ms,
+   CASE WHEN state = 'active' AND wait_event_type = 'Lock' THEN pg_blocking_pids(pid) ELSE ARRAY[]::integer[] END AS blockers
+ FROM pg_stat_activity WHERE datname = current_database() AND pid <> pg_backend_pid()
+), groups AS (
+ SELECT pool, state, wait, count(*)::int AS count, max(age_ms)::float8 AS "maxAgeMs"
+ FROM activity GROUP BY pool, state, wait
+)
+SELECT coalesce((SELECT json_agg(g ORDER BY pool,state,wait) FROM groups g), '[]'::json) AS groups,
+ (SELECT count(*)::int FROM activity WHERE cardinality(blockers)>0) AS blocked,
+ (SELECT count(DISTINCT b)::int FROM activity CROSS JOIN LATERAL unnest(blockers) b) AS blockers,
+ (SELECT count(*)::int FROM activity WHERE state='hidden') AS hidden`;
+
+export async function readWaitSnapshot(): Promise<WaitSnapshot | undefined> {
+  return diagnosticRead(async tx => {
+    const [row] = await tx.unsafe<WaitSnapshot[]>(WAIT_SNAPSHOT_SQL);
+    if (!row) throw new Error('missing diagnostic aggregate');
+    return row;
+  }, 500, 1000);
+}
+
+async function snapshot(): Promise<string> {
+  const result = await diagnosticRead(async (tx) => {
     const rows = await tx.unsafe(BLOCKERS_SQL);
     const [sum] = await tx.unsafe(SUMMARY_SQL);
     return { rows, sum };
-  });
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  const deadline = new Promise<never>((_, rej) => { timer = setTimeout(() => rej(new Error('deadline')), OVERALL_DEADLINE_MS); });
-  try {
-    const { rows, sum } = await Promise.race([run, deadline]);
-    return JSON.stringify({ active: sum?.active ?? 0, idle_in_tx: sum?.idle_in_tx ?? 0,
-      longest_xact_s: sum?.longest_xact_s ?? null, longest_xact_q: sum?.longest_xact_q ?? null, waiters: rows });
-  } catch (e) {
-    // A hung snapshot must not pin the private socket for the next one.
-    if (client === c) { client = undefined; try { void c.end({ timeout: 0 }); } catch { /* best effort */ } }
-    throw e;
-  } finally { if (timer) clearTimeout(timer); run.catch(() => {}); }
+  }, 3000, OVERALL_DEADLINE_MS);
+  if (!result) return 'skipped (busy or no DATABASE_URL)';
+  const { rows, sum } = result;
+  return JSON.stringify({ active: sum?.active ?? 0, idle_in_tx: sum?.idle_in_tx ?? 0,
+    longest_xact_s: sum?.longest_xact_s ?? null, longest_xact_q: sum?.longest_xact_q ?? null, waiters: rows });
 }
 
 const allow = makeRateLimiter(BLOCKERS_MIN_INTERVAL_MS);

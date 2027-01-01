@@ -149,13 +149,13 @@ export function given(of: AppRow, number: number) {
   const about = { PT_PREVIEW_PR: { value: String(number) }, PT_PREVIEW_URL: { value: `${appScheme()}://${appAuthority(previewSlug(of, number))}` } };
   return {
     // Which commit is said by each release, so no branch is named here.
-    source: { kind: 'git' as const, repo: on.address, connection_id: on.connection_id, subdir: source.subdir, dockerfile: source.dockerfile },
+    source: { kind: 'git' as const, repo: on.address, connection_id: on.connection_id, subdir: source.subdir, dockerfile: source.dockerfile, static_dir: source.static_dir, spa: source.spa },
     // One that was chosen under the same name wins, as with PORT.
     runtimeEnv: { ...about, ...on.runtime_env }, buildEnv: { ...about, ...on.build_env },
-    port: of.port, healthPath: of.healthPath, healthAllowAuth: of.healthAllowAuth, startCmd: of.startCmd, ports: of.ports,
+    port: of.port, portTaken: of.portTaken, healthPath: of.healthPath, healthAllowAuth: of.healthAllowAuth, startCmd: of.startCmd, healthCmd: of.healthCmd, ports: of.ports, startTimeoutMinutes: of.startTimeoutMinutes,
     cpu: of.cpu, ramMb: of.ramMb, diskGb: of.diskGb, region: of.region, accessMode: of.accessMode, accessSecretEnc: of.accessSecretEnc,
     sleepAfterMinutes: sleepsAfter(of),
-    replicas: 1, volumes: {}, releaseCmd: null, autoDeploy: false, autoDeployHold: null,
+    replicas: 1, autoscale: null, volumes: {}, releaseCmd: null, releaseTimeoutMinutes: null, autoDeploy: false, autoDeployHold: null, watchPaths: null, skippedPush: null, deployHook: null,
   };
 }
 
@@ -165,7 +165,7 @@ export const sleepsAfter = (of: Pick<AppRow, 'sleepAfterMinutes'>): number => Ma
 /** The row of a new preview. A column that is added to apps does not compile here until somebody says what a preview has of it. */
 export const previewRow = (of: AppRow, pr: Pick<PullRequest, 'repositoryId' | 'number'>, id: string): Required<typeof apps.$inferInsert> => ({
   ...given(of, pr.number),
-  id, orgId: of.orgId, slug: previewSlug(of, pr.number), name: null, createdBy: of.previews!.on_by,
+  id, orgId: of.orgId, slug: previewSlug(of, pr.number), name: null, projectId: null, createdBy: of.previews!.on_by,
   previewOf: of.id, previewRepository: pr.repositoryId, previewNumber: pr.number, previews: null, alerts: {},
   state: 'created', currentDeploymentId: null, currentSandboxId: null, currentSeq: null, stoppedAt: null, createdAt: new Date(), updatedAt: new Date(), deletedAt: null,
 });
