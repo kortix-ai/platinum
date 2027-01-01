@@ -242,3 +242,43 @@ dbTest('the fleet slope is shared by capacity, not charged to the smallest host'
     await pg!`UPDATE hosts SET state = 'lost' WHERE id = ${small}`;
   }
 });
+
+// A fleet expansion is capacity arriving, not bytes written by existing hosts.
+dbTest('membership-safe trend rejects an unchanged added host', async () => {
+  await fleet(4, 10);
+  await pg!`INSERT INTO app_config (key, value, updated_by)
+    VALUES ('flags.disk_anchor_same_fleet', 'true'::jsonb, 'test')
+    ON CONFLICT (key) DO UPDATE SET value = EXCLUDED.value`;
+  try {
+    await pg!`DELETE FROM region_state WHERE key = 'alert.disk_anchor'`;
+    await rollDiskAnchor(pg!);
+    await pg!`UPDATE region_state SET value = jsonb_set(value, '{ts}', to_jsonb(now() - interval '25 hours'))
+      WHERE key = 'alert.disk_anchor'`;
+    // Same population and capacity: sustained writes still produce a deadline.
+    await pg!`UPDATE hosts SET metadata = jsonb_set(metadata, '{diskUsage,fsAvailBytes}', to_jsonb(${5 * TiB}::bigint))
+      WHERE id = ${HOSTS[0]}`;
+    expect(await days()).toBeGreaterThan(0);
+    expect(await days()).toBeLessThan(DISK_DAYS_WARN);
+    await pg!`UPDATE hosts SET metadata = jsonb_set(metadata, '{diskUsage,fsAvailBytes}', to_jsonb(${6 * TiB}::bigint))
+      WHERE id = ${HOSTS[0]}`;
+    const added = await makeHost(pg!, { state: 'ready' });
+    HOSTS.push(added);
+    await pg!`UPDATE hosts SET metadata = jsonb_build_object('diskUsage',
+      jsonb_build_object('fsTotalBytes', ${10 * TiB}::bigint, 'fsAvailBytes', ${6 * TiB}::bigint))
+      WHERE id = ${added}`;
+    expect(await days()).toBe(Number.POSITIVE_INFINITY);
+    await pg!`UPDATE hosts SET state = 'lost' WHERE id = ${added}`;
+    // Same host IDs, different disk size is also a different population of bytes.
+    await pg!`UPDATE hosts SET metadata = jsonb_build_object('diskUsage',
+      jsonb_build_object('fsTotalBytes', ${20 * TiB}::bigint, 'fsAvailBytes', ${12 * TiB}::bigint))
+      WHERE id = ${HOSTS[0]}`;
+    expect(await days()).toBe(Number.POSITIVE_INFINITY);
+    // Old aggregate-only rows are not silently accepted after enablement.
+    await pg!`UPDATE region_state SET value = value - 'fleet' WHERE key = 'alert.disk_anchor'`;
+    expect(await days()).toBe(Number.POSITIVE_INFINITY);
+    await pg!`UPDATE app_config SET value = 'false'::jsonb WHERE key = 'flags.disk_anchor_same_fleet'`;
+    expect(Number.isFinite(await days())).toBe(true);
+  } finally {
+    await pg!`DELETE FROM app_config WHERE key = 'flags.disk_anchor_same_fleet'`;
+  }
+});

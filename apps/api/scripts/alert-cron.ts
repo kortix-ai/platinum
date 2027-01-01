@@ -1488,7 +1488,8 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // shrinking under cas-gc a few hours later.
     ['diskDaysToValve', sql`
       WITH cur AS (
-        SELECT SUM((metadata->'diskUsage'->>'fsTotalBytes')::numeric
+        SELECT md5(string_agg(id || ':' || (metadata->'diskUsage'->>'fsTotalBytes')::numeric::text, ',' ORDER BY id)) AS fleet,
+               SUM((metadata->'diskUsage'->>'fsTotalBytes')::numeric
                    - (metadata->'diskUsage'->>'fsAvailBytes')::numeric) AS used,
                SUM((metadata->'diskUsage'->>'fsTotalBytes')::numeric)   AS total,
                MIN(((metadata->'diskUsage'->>'fsAvailBytes')::numeric
@@ -1499,13 +1500,18 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
            AND metadata->'diskUsage'->>'fsTotalBytes' IS NOT NULL
            AND (metadata->'diskUsage'->>'fsTotalBytes')::numeric > 0
       ), anchor AS (
-        SELECT (value->>'used')::numeric AS used,
+        SELECT (value->>'used')::numeric AS used, value->>'fleet' AS fleet,
                (value->>'ts')::timestamptz AS ts
           FROM region_state WHERE key = 'alert.disk_anchor'
       )
       SELECT CASE
                WHEN cur.used IS NULL THEN 'Infinity'
                WHEN anchor.ts IS NULL THEN 'Infinity'
+               -- Aggregate bytes are comparable only for the same hosts and disks.
+               -- A legacy anchor has no identity and must first be re-sampled.
+               WHEN COALESCE((SELECT value = 'true'::jsonb FROM app_config
+                              WHERE key = 'flags.disk_anchor_same_fleet'), false)
+                    AND anchor.fleet IS DISTINCT FROM cur.fleet THEN 'Infinity'
                WHEN anchor.ts > now() - (${DISK_ANCHOR_MIN_H}::int * interval '1 hour') THEN 'Infinity'
                WHEN cur.used <= anchor.used THEN 'Infinity'
                -- Already AT or past the valve: diskCritical and fullHosts own
@@ -3597,7 +3603,8 @@ export async function rollDiskAnchor(sql: postgres.Sql): Promise<boolean> {
       SELECT 'alert.disk_anchor',
              jsonb_build_object('ts', now(), 'used',
                SUM((metadata->'diskUsage'->>'fsTotalBytes')::numeric
-                   - (metadata->'diskUsage'->>'fsAvailBytes')::numeric)),
+                   - (metadata->'diskUsage'->>'fsAvailBytes')::numeric),
+               'fleet', md5(string_agg(id || ':' || (metadata->'diskUsage'->>'fsTotalBytes')::numeric::text, ',' ORDER BY id))),
              'alert-cron'
         FROM hosts
        WHERE state = 'ready'
