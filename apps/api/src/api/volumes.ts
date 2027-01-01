@@ -2576,7 +2576,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
       // known before the batch (liveRows): a sandbox at it sends its checks
       // alone, so a refusal they give still comes first, and is refused.
       const { attachBesideChecks, releaseOwnershipQuery } = await import('../vol/rootVolume');
-      const beside = attachBesideChecks(prepared!.vol, { refuseInSql: true });
+      const beside = attachBesideChecks(prepared!.vol, { refuseInSql: true, pinned: !!prepared!.pinnedCommitId });
       const release = prepared!.vol.deleteWithSandbox !== false ? [releaseOwnershipQuery(tx, prepared!.vol.id)] : [];
       const writers = prepared!.sharedfs ? sharedfsWriterChecks(prepared!.vol.id, prepared!.readOnly, [], { refuseInSql: true }) : null;
       // The image it was prepared with is still its version's (a redaction may
