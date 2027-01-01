@@ -1,0 +1,110 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "snapshot-warm-capture-org",
+ "pr": 5205,
+ "commit": "134a15e488dcf3028e5d30d4402cc32d7508a5ba",
+ "claim": "One org's snapshotWarmCapture override gives its user snapshots warm capture and warm creates with the global flag off: prod create from snapshot 569 ms cold vs 349-369 ms warm.",
+ "metrics": [
+  {
+   "name": "create from a user snapshot to running, cold (no warm image) vs warm (the image an opted-in org now gets)",
+   "unit": "ms",
+   "before": 569,
+   "after": 359,
+   "n_before": 1,
+   "n_after": 2,
+   "where": "prod",
+   "window": "2026-12-27",
+   "source": "the operator's prod runs as org bench-lab on 2026-12-27, flags.snapshot_warm_capture on, off, on (one run per arm), snapshot restore 369 / 569 / 349 ms; after is the mean of the two on arms. The host path an org's override takes is the flag's (same capture, same restore); only the source of the decision differs"
+  },
+  {
+   "name": "restore fanout, slowest create from one snapshot (restoreMax), cold vs warm",
+   "unit": "ms",
+   "before": 620,
+   "after": 431,
+   "n_before": 1,
+   "n_after": 2,
+   "where": "prod",
+   "window": "2026-12-27",
+   "source": "the same operator prod runs (bench-lab, flag on, off, on): fanout restoreMax 457 / 620 / 405 ms; after is the mean of the two on arms. fs-snapshot and fidelity checks passed 6 of 6 in the on arms (343 and 336 ms)"
+  },
+  {
+   "name": "orgs that can have warm capture without turning it on for every org",
+   "unit": "count",
+   "before": 0,
+   "after": 1,
+   "n": 6,
+   "where": "local",
+   "source": "cd apps/api && bun test ./src/api/sandboxes.snapshotWarmCaptureOrg.int.test.ts (bun 1.4.2, Postgres 16 migrated as api-int does): with the flag off, org ON's snapshot command says warmCapture true and its from-snapshot and clone say warmRestore true; orgs OFF and NONE say false on all of them. On gh/main no command carries either field and the PATCH refuses the field as not patchable"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/api/sandboxes.snapshotWarmCaptureOrg.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test ./src/api/sandboxes.snapshotWarmCaptureOrg.int.test.ts (DATABASE_URL: a Postgres 16 migrated as the api-int job does)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With apps/api/src/api/sandboxes.ts and hosts.ts as on gh/main: 6 of 6 fail (warmCapture and warmRestore undefined on every snapshot, from-snapshot, clone and fork command; the operator case too)."
+  },
+  {
+   "id": "apps/api/src/snapshotWarmCaptureOrg.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test ./src/snapshotWarmCaptureOrg.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With sandboxes.ts as on gh/main: 'the snapshot command and every disk copy carry the snapshot org's answer' fails: sandboxes.ts still reads cfgBool(K.SNAPSHOT_WARM_CAPTURE)."
+  },
+  {
+   "id": "apps/api/src/api/hosts.snapshot-warm-capture.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test ./src/api/hosts.snapshot-warm-capture.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With hosts.ts as on gh/main: 'snapshotWarmCaptureAny: the flag or one org's override on' fails, the heartbeat answer has no snapshotWarmCaptureAny."
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/snapshot_warm_org_test.go",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go test ./cmd/host-agent/ -run 'Warm' -count=1 (go 1.26.10; also -race over Warm|Snapshot|Clone)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With the agent following the flag alone (warmWanted ignoring the command's field, warmCaptureOn the flag only): 5 tests fail, e.g. 'an org with it on, the flag off: captured=false, want true', 'an org with it off, the flag on: captured=true', 'an org with warm capture: the builder address must be claimed'."
+  },
+  {
+   "id": "verify/giga/checks_snapshot_warm_org.py::snapshot.warm_org_scope",
+   "kind": "giga",
+   "command": "cd verify/giga && python3 -m unittest test_snapshot_warm_org (12 pass: the check end to end against a fake control plane and host; the lane's state, no override and the flag off, is judged with and without the operator key and never Skips); live on the lane at the pre-prod gate",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "Against a control plane that refuses the field: Fail 'not patchable'; an agent that follows only the flag: Fail 'no capture logged' (with host access) or 'booted separately'; an agent that captures every snapshot: Fail 'considered a warm capture' or 'share a boot id'."
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "134a15e488dcf3028e5d30d4402cc32d7508a5ba",
+   "result": "pass",
+   "detail": "Local on this commit (bun 1.4.2, go 1.26.10, Postgres 16): apps/api tsc 0; the new unit and integration files plus 19 snapshot and clone neighbours pass; host-agent cmd/host-agent warm tests pass, -race over Warm|Snapshot|Clone ok; giga unit runner 249 modules, 2244 tests, 0 failed; an independent fresh-context review.",
+   "source": "the commands in tests[] and the PR body, run in .worktrees/warmcap-org"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test snapshot.warm_org_scope live on this head",
+   "why": "the PR lane is off and Dev's hosts run main's agent; the release gate runs it on the lane against staging's head after merge (lane: no override, flag off, then the lane org opted in alone with the operator key)"
+  },
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "the release gate runs on staging's head after merge"
+  },
+  {
+   "what": "prod latency of an org with only its override on",
+   "why": "needs a release, a host roll and the PATCH; this PR makes no Staging or Production write. The flag-on arms above take the same host path"
+  }
+ ],
+ "rollback": "Unset the org's override (PATCH /internal/admin/org-overrides/:orgId {\"unset\":[\"snapshotWarmCapture\"]}) and let it reach the hosts (~25 s), then revert this PR. Images already captured stay with their snapshots until deleted. No migration.",
+ "links": [
+  "evidence/4845-snapshot-warm-capture.json",
+  "evidence/4992-snapshot-warm-burst-ram.json"
+ ]
+}

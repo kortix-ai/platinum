@@ -11,7 +11,7 @@ The control plane reads its settings from `infra/compose/.env`. `setup.sh` write
 Edit `.env`, or run `setup.sh` again with the flag. Then recreate the containers:
 
 ```bash
-# on the control plane, in /opt/platinum/infra/compose
+# on the control plane, in /opt/platinum-control-plane/infra/compose
 docker compose up -d
 ```
 
@@ -48,6 +48,7 @@ Compose derives these, so `.env` stays short. Set one only to override it.
 | `COMPOSE_PROFILES` | `s3` | Optional services: `s3` for the bundled store, `console` |
 | `PT_POSTGRES_PORT` | `5432` | The host port Postgres is published on |
 | `PT_HTTP_PORT`, `PT_HTTPS_PORT` | `80`, `443` | The host ports Caddy publishes |
+| `PT_TCP_PORT_RANGE` | `20000-20049` | The public ports for [raw TCP exposures](../networking.md), one per exposure. Open them in the control plane's firewall. Without `PT_SBX_DOMAIN`, connect to the control plane's own address with the returned port: the returned hostname resolves only on the control plane. |
 | `PT_DEFAULT_IMAGE` | `python:3.12-slim` | The image a create with no template builds, while no `pt-base` template exists |
 
 ## Keep the secrets
@@ -104,6 +105,8 @@ Without a provider, the server logs the subject and recipient of each message an
 | `PT_S3_PREFIX` | empty | A key prefix inside the bucket |
 | `PT_S3_ACCESS_KEY`, `PT_S3_SECRET_KEY` | generated for the bundled store | The store's keys |
 | `PT_S3_PORT` | `9000` | The port the bundled store is published on |
+| `PT_SHAREDFS_FILES_TOKEN` | generated with object storage | Turns [Drives](object-storage.md#run-drives) on, and signs each host's access to them |
+| `PT_SHAREDFS_CACHE_MAX` | `20G` | The Drive service's local cache on the control plane's disk |
 | `PT_CAS_GC_IN_PROCESS` | `1` | Runs the nightly storage garbage collection inside the server |
 
 The installer copies the `PT_S3_*` values to each host. Volumes are on whenever these are set.

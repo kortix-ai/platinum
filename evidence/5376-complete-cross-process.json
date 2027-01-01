@@ -1,0 +1,130 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "complete-cross-process",
+ "pr": 5376,
+ "commit": "7a166b43df59b6ba26f2238a4060ba133faf0688",
+ "claim": "With hosts.complete_cross_process a boot reported to another CP process commits there in one trip and wakes its waiter at that commit: report to answer p50 53.5 -> 18 ms in a two-process burst.",
+ "metrics": [
+  {
+   "name": "Prod us-east c100 via the Ashburn CP, hosts reporting to NYC: host report start to its event heard at Ashburn",
+   "unit": "ms p50",
+   "before": 79,
+   "n": 200,
+   "where": "prod",
+   "window": "2026-12-28T12:36Z/PT15M",
+   "source": "runs w1 12:36Z and w2 12:49Z (release 9b7b341c0, 100/100 each): read-only LISTEN on pt_sbx_event on the Ashburn CP (listen_probe.mjs) against host_commands.finished_at (NYC's clock at the report's start): p50 74 and 84 (mean 79), p95 159 and 304; 57-78 ms for the first reports with no queue"
+  },
+  {
+   "name": "The same runs: host report start to the client holding the create's answer",
+   "unit": "ms p50",
+   "before": 140,
+   "n": 200,
+   "where": "prod",
+   "window": "2026-12-28T12:36Z/PT15M",
+   "source": "the runs' client log (runner 2, clock offset from Ashburn's exec arrivals) against host_commands.finished_at: p50 109 and 171 (mean 140); the 00:40Z runs d16a and d16b, whose reports came denser, 287 and 179"
+  },
+  {
+   "name": "Round trips of a start's host report before its waiter wakes, at a process without the boot's hint",
+   "unit": "round trips",
+   "before": 5,
+   "after": 1,
+   "n": 2,
+   "where": "local",
+   "source": "apps/api/scripts/cp-roundtrips.ts CPRT_ONLY=start CPRT_LATENCY_MS=7, with CPRT_FOREIGN_REPORT=1 (the hint forgotten before the report) vs 0: start_complete_db_rt 5 vs 1"
+  },
+  {
+   "name": "100 waited creates, hosts reporting to a second CP process, 7 ms RTT, pools 16: host report to answer",
+   "unit": "ms p50",
+   "before": 53.5,
+   "after": 18,
+   "n": 4,
+   "where": "local",
+   "source": "apps/api/scripts/cp-burst.sh with CPB_COMPLETE=1 CPB_PEER=1 CPB_HOST_RUN_MS=200-400 CPB_N=100, arms w,off,on x4 (hosts.complete_cross_process false/true), the warm burst dropped: median of per-burst p50s, off 53 54 49 57, on 30 17 18 18; p95 off 74-90, on 20-82; report to event heard here 41-48 -> 9-22"
+  },
+  {
+   "name": "The same, each answered create deleted at once (the board's pattern): host report to answer",
+   "unit": "ms p50",
+   "before": 68.5,
+   "after": 40.5,
+   "n": 4,
+   "where": "local",
+   "source": "the same harness with CPB_AFTER=delete on commit eaf731a09104, arms w,on,off x4: per-burst p50 off 69 59 75 68, on 52 26 36 45"
+  },
+  {
+   "name": "Whole create answer in the two-process burst (median of per-burst p50s)",
+   "unit": "ms p50",
+   "before": 525.5,
+   "after": 496,
+   "n": 4,
+   "where": "local",
+   "source": "the first harness series above: off 524 546 527 521, on 507 480 512 485"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/api/hosts.complete-one-trip.int.test.ts: a create and a restore noted only by a peer complete in one trip with the ordinary path's exact outcome; opted-out, no-createGateBatch and clone-off peer hints not tried; a wrong-org peer hint falls back",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=(migrated PG16) bun test ./src/api/hosts.complete-one-trip.int.test.ts (bun 1.4.2)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "peer hints not noted: the peer create case fails (path not-tried); a peer hint taken for an org without the setting: the opted-out case fails; no org check on a peer hint: the wrong-org case fails (path one-trip)"
+  },
+  {
+   "id": "apps/api/src/api/hosts.complete-one-trip.int.test.ts: a peer-noted completion's events heard once AT its commit from its own process, none flushed after; a same-process report flushed as before; a fallback and a command with no row tell nothing from the batch",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=(migrated PG16) bun test ./src/api/hosts.complete-one-trip.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the in-commit NOTIFY removed the case fails (keys flushed after the commit, eventsInCommit 0); with the notify statement unguarded the no-row case fails (its NOTIFY heard)"
+  },
+  {
+   "id": "apps/api/src/dbWake.int.test.ts: boot hints of an opted-in org only go out, batched (fewer NOTIFYs than hints); another process's are noted here and dropped when their command's event arrives",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=(migrated PG16) bun test ./src/dbWake.int.test.ts",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/completeCrossProcessFlag.test.ts: off by default; reaches only orgs with createGateBatch and completePipelined; the override opts in or out; peer hint semantics and cleanup",
+   "kind": "unit",
+   "command": "cd apps/api && bun test ./src/completeCrossProcessFlag.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with peer hints not noted, three of its cases fail (taken once, own entry wins, cleanup)"
+  },
+  {
+   "id": "verify/giga/checks_complete_cross_process.py::create.complete_cross_process_burst",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=verify/giga/targets.example.json python3 verify/giga/giga.py run --target dev --check create.complete_cross_process_burst --cost heavy",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "7a166b43df59b6ba26f2238a4060ba133faf0688",
+   "result": "pass",
+   "detail": "create.complete_cross_process_burst on Development main, as-is mode (no such setting there before this merges; the Dev target has no operator key): 12 waited creates at once all ran and each answered one exec; run 20261228T134322-c9fd67",
+   "source": "GIGA_TARGETS=verify/giga/targets.example.json python3 verify/giga/giga.py run --target dev --check create.complete_cross_process_burst --cost heavy"
+  },
+  {
+   "kind": "load",
+   "commit": "7a166b43df59b6ba26f2238a4060ba133faf0688",
+   "result": "pass",
+   "detail": "two-process cp-burst as in metrics: 900 waited creates over 9 bursts, all running in both arms; the on arms' peer process noted every hint and told every event in its commit",
+   "source": "apps/api/scripts/cp-burst.sh CPB_COMPLETE=1 CPB_PEER=1, Postgres 16 behind netem 7 ms, the us-east create-path config"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "the setting is off by default, so the gate's lane runs the unchanged path; the giga check turns it on there for its own org"
+  },
+  {
+   "what": "prod effect",
+   "why": "off by default; after release bench-lab opts in and runs c100 through the Ashburn CP (iad) with the setting off and on, outside the client windows"
+  }
+ ],
+ "rollback": "Unset the org's override (PATCH /internal/admin/org-overrides/{org id} with unset completeCrossProcess) or keep hosts.complete_cross_process off: no hint leaves its process within a config refresh; or revert the PR. No migration."
+}

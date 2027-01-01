@@ -205,11 +205,11 @@ export async function rebuildUsage(ex: Exec, fromMs: number, toMs: number): Prom
   return inTx(ex, async (tx) => {
     await tx.execute(sql`DELETE FROM admin_usage_hourly WHERE bucket >= ${ts(fromMs)}::timestamptz AND bucket < ${ts(toMs)}::timestamptz`);
     const r = await tx.execute(sql`
-      INSERT INTO admin_usage_hourly (bucket, org_id, event_type, size_class, quantity, micros, qty_price)
+      INSERT INTO admin_usage_hourly (bucket, org_id, event_type, size_class, quantity, micros, qty_price, gpu_seconds)
       SELECT date_trunc('hour', ts AT TIME ZONE 'UTC') AT TIME ZONE 'UTC',
              COALESCE(org_id, ''), COALESCE(event_type, ''), COALESCE(size_class, ''),
              COALESCE(sum(quantity), 0)::float8, COALESCE(sum(${usageMicros()}), 0)::float8,
-             COALESCE(sum(quantity * unit_price_micros), 0)::float8
+             COALESCE(sum(quantity * unit_price_micros), 0)::float8, COALESCE(sum(gpu_secs), 0)::float8
         FROM ${usageSeries(fromMs, toMs, 'hour')} usage_events
        GROUP BY 1, 2, 3, 4
       RETURNING 1`);

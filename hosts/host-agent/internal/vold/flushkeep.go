@@ -198,6 +198,7 @@ func (m *Mount) committedFlushEpoch(ctx context.Context) (int, bool) {
 // the store already has (a flush that fell back to it) is put again fresh:
 // nothing references it, and a replay may still need it.
 func (m *Mount) storeFlushRecord(ctx context.Context, r *flushRecord) error {
+	m.keepWhole()
 	org := m.org()
 	return m.parallel(ctx, len(r.shas), func(i int, _ []byte) error {
 		sha := r.shas[i]

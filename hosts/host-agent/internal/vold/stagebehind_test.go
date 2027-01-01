@@ -238,10 +238,7 @@ func TestStagedNeverCommittedLeavesNothing(t *testing.T) {
 	if pins := pendingPins(m.d.cfg.DataDir); len(pins) != 0 {
 		t.Fatalf("a restart would pin %d staged blocks", len(pins))
 	}
-	l1, err := newL1(filepath.Join(m.d.cfg.DataDir, "l1"), 0, pendingPins(m.d.cfg.DataDir))
-	if err != nil {
-		t.Fatal(err)
-	}
+	l1 := openL1(t, filepath.Join(m.d.cfg.DataDir, "l1"), 0, pendingPins(m.d.cfg.DataDir)...)
 	if l1.PinnedBytes() != 0 {
 		t.Fatalf("a fresh L1 pins %d bytes", l1.PinnedBytes())
 	}

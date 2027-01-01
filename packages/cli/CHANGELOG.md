@@ -3,6 +3,59 @@
 ## Unreleased
 
 ### Added
+- `pt deploy OWNER/NAME [--ref] [--dir] [--key NAME] [--yes]` runs a GitHub repository that has a `platinum.json`, as the
+  Deploy to Platinum button does: it shows what runs and what it costs, asks for each key at a hidden prompt (or reads the
+  environment variable of each `--key NAME`, never one the manifest picks), stores it as a secret only its hosts receive,
+  starts the sandbox and prints its private link.
+- `pt sandbox create --image REF` starts from an image instead of a template (the first create builds it), `--expose 8080`
+  opens ports behind private links and prints them, and `--auto-stop 10m` stops it after that long idle.
+- `pt app traces ID [--since 1h] [--slow 1s] [--errors] [--route R] [--cursor C]` lists the requests an app sent traces of, and
+  `pt app trace ID TRACE` shows one step by step.
+- `pt app domain redirect ID DOMAIN www.example.com` sends visitors of one of an app's domains to another; `--off` ends it.
+- `pt app alert ls ID` lists an app's alerts, `pt app alert set ID KIND [--on] [--off] [--above N] [--for 5m] [--email on|off]
+  [--webhook on|off]` changes one, and `pt app alert reset ID KIND` puts its default back.
+- `pt app preview ls ID` lists the pull requests that have a preview of an app, wait for one, or had theirs deleted, and
+  `pt app preview deploy ID NUMBER` deploys one.
+- `--health-cmd "pg_isready -q"` on `pt app create`, `pt app deploy <folder>` and `pt app set`, and `health_cmd` in `platinum.toml`,
+  are asked whether an app is well in place of its health path; `--health-path none` asks only whether its program runs. An app with
+  `--access none` needs no port.
+- `--access none` on `pt app create`, `pt app deploy <folder>` and `pt app set`, and `access = "none"` in `platinum.toml`, give an app no
+  address, for a worker, a bot or a database. `pt app open` says so instead of asking for a deploy.
+- `pt app log-target add --url URL [--format otlp|jsonl] [--app ID] [--header NAME]` sends the log lines of your apps, or of one, to a
+  service of yours. `ls` shows how that goes, `test ID` sends one line now, `set ID` changes the address or the headers, `--resume`
+  turns one on again that was switched off, and `rm ID` ends it. The values of headers are asked for or read from a pipe, never taken
+  from the command line, and so is the address with `--url -`.
+- `--start-cmd "node worker.js"` on `pt app create`, `pt app deploy <folder>` and `pt app set` is what an app starts with, in place
+  of its image's own command; `pt app set --clear-start-cmd` goes back to the image's. A server that cannot set it yet is
+  told apart, and nothing is deployed there.
+- `start_cmd` and `release_cmd` in `platinum.toml` set the two commands of an app, as `--start-cmd` and `--release-cmd` do.
+- `pt app template ls` lists programs that are ready to run as an app, and `pt app template deploy ID SLUG [--secret K=V] [--wait]`
+  makes one. What the template needs and was not given is asked for without showing it; passwords made for the app are told once.
+- `--watch-path apps/web --watch-path go.mod` on `pt app create` and `pt app set`: only a push that changes one of them deploys
+  the app. `pt app set --clear-watch-paths` deploys on every push again. `pt app get` shows the last push that was left out.
+- `pt app hook create ID` makes an app's deploy hook, a secret address that deploys it, and prints it once as a `curl` line;
+  `--replace` ends the one it has, and `pt app hook rm ID` removes it.
+- `pt app create NAME --repo URL` needs no `--port`: the app takes the one its Dockerfile exposes, else 3000.
+- `--extra-port admin=9000` on `pt app create`, `pt app deploy <folder>` and `pt app set` has an app answer on another port too, at
+  an address of its own, which `pt` prints. `pt app set --clear-extra-port` takes it off. A server that cannot do it yet is told apart in the same way.
+  `extra_port = "admin=9000"` in `platinum.toml` does the same.
+- `--replicas 3` on `pt app create`, `pt app deploy <folder>` and `pt app set`, and `replicas = 3` in `platinum.toml`: how many
+  VMs run an app. `pt app set` changes it without a redeploy.
+- `--env-file .env` on `pt app create`, `pt app deploy <folder>` and `pt app env` sets every variable of the file, each as a
+  secret; `--plain LOG_LEVEL,NODE_ENV` names the ones that are none. It says which names it set, never a value. A line it cannot
+  read, a name that is there twice and one the platform uses itself are refused with the number of the line, and nothing is set.
+- `--image-user NAME` with `--image`, on `pt app create` and `pt app deploy ID`, is the login of a registry that asks for one. The
+  password or access token comes from `PT_APP_IMAGE_TOKEN` or `--image-token`. Left out, an app keeps the login it has.
+  `pt app set ID --clear-image-login` forgets it, from the next deploy on.
+- `pt sandbox expose --ttl 30d` sets how long a private link works, up to a year (default one day).
+
+### Changed
+- `--debug` shows no value of `headers` in a request and only the host of a `url`, as either can be a secret.
+- `pt app set --sleep-after` also says that background jobs stop while the app sleeps.
+
+## 0.12.0
+
+### Added
 - `pt browser handoff start ID --mode drive`: the person's live page also has an address bar and opens and closes tabs.
 - `pt member invite EMAIL [--role admin]`, `pt member role MEMBER ROLE`, `pt member rm MEMBER` and `pt member invites revoke EMAIL`
   manage who is in your organization. A member is an email or a user id. `rm`, `revoke` and making an owner ask
@@ -77,6 +130,8 @@
   create in. If a region does not answer, the error says that the search was incomplete and names the region.
 
 ### Fixed
+- `pt app list` shows all apps of an organization that has more than 200, and `pt app deploy FOLDER` finds the folder's app among
+  all of them. Both knew the newest 200, without saying so.
 - Stored keys that exist but cannot be read are an error. They used to count as no key, so another one could be used without a word.
   Commands that store a key, such as `pt login`, say so before they make one.
 - `--no-profile`, `--no-api-url` and `--no-output` are refused as unknown flags by the commands that use the profile's settings or key.

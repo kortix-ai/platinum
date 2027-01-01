@@ -114,9 +114,9 @@
   ],
   "tests": [
     {
-      "id": "verify/giga/checks_apps_railpack.py::apps.railpack_enrolled",
+      "id": "verify/giga/checks_apps_railpack.py::apps.railpack_builds",
       "kind": "giga",
-      "command": "cd verify/giga && GIGA_RAILPACK_REF=feat/apps-railpack-host python3 giga.py run --target lab --check apps.railpack_enrolled",
+      "command": "cd verify/giga && python3 giga.py run --target lab --check apps.railpack_builds",
       "result": "pass",
       "fails_without_change": false
     },

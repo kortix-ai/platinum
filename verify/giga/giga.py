@@ -62,6 +62,11 @@ def select(reg, a, target, required_ids=None):
         allowed = a.cost.split(",") if a.cost else list(target.allow)
         if c.cost not in allowed:
             continue
+        # A check that needs its target set up for it (Check.requires_meta) is not selected until the target's meta
+        # names every key: not a Skip, which a release gate counts against the release.
+        meta = getattr(target, "meta", None) or {}
+        if any(not meta.get(k) for k in getattr(c, "requires_meta", ())):
+            continue
         out.append(c)
     return out
 
@@ -152,7 +157,7 @@ def cmd_catalog(a):
                 selected = select(reg, a, target, result["check_ids"])
                 allowed = {c.id for c in selected}
                 result = {**result, "selected_check_ids": [c.id for c in selected],
-                          "excluded_checks": [{"id": cid, "reason": "excluded by kind/category/cost filters"}
+                          "excluded_checks": [{"id": cid, "reason": "excluded by kind/category/cost filters or target meta"}
                                               for cid in result["check_ids"] if cid not in allowed],
                           "execution_scope": "Giga checks only; suite refs require tests/test.ts resolution",
                           "target_safety": "not evaluated; run retains target, fixture and budget gates",
@@ -184,7 +189,7 @@ def cmd_run(a):
     requested = set(selection["check_ids"]) if selection else {x.strip() for x in (a.check or "").split(",") if x.strip()}
     omitted = requested - {c.id for c in checks}
     if omitted or not checks:
-        print("No valid run: " + ("requested checks unknown or excluded by filters/cost: "
+        print("No valid run: " + ("requested checks unknown or excluded by filters/cost/target meta: "
                                   + ", ".join(sorted(omitted)) if omitted else "no checks selected"),
               file=sys.stderr)
         if selection:
@@ -365,6 +370,7 @@ SERIAL_CHAINS = {
         "sandbox.restore_attach_fast", "sandbox.l2_bind_group_commit", "sandbox.meter_bind_group_commit",
         "template.stateful_page_cache_warm",
         "sandbox.inline_stateful", "guest.srso_org_override", "agents.session_roundtrip",
+        "agents.session_fork", "agents.secret_on_own_host",
     }),
 }
 SERIAL_CHAIN_OF = {cid: name for name, ids in SERIAL_CHAINS.items() for cid in ids}
@@ -414,6 +420,27 @@ def one_at_a_time(checks, target, run_id):
         yield core.run_check(c, target, run_id)
 
 
+def needs_apps(c):
+    """Whether this check has Apps switched on for it (checks_apps.apps_on)."""
+    return c.id.startswith("apps.") and hasattr(sys.modules.get(c.fn.__module__), "apps_on")
+
+
+def with_apps_on(checks, target, run_id):
+    """The checks that need Apps, one at a time, with Apps switched on once for all of them, 2026-12-27: turning it on
+    takes 45 s, and the 59 checks of a gate did it each for itself (44 of their 66 min). The first that needs it does
+    it, as it does when it runs alone, and fails if it cannot; where all of them Skip before that, nothing waits. If Apps
+    cannot be put back the last check fails."""
+    if not checks:
+        return
+    try:
+        with importlib.import_module("checks_apps").kept_on():
+            yield from one_at_a_time(checks[:-1], target, run_id)
+            last = core.run_check(checks[-1], target, run_id)
+    except core.Fail as e:
+        last = {**last, "status": "fail", "detail": " | ".join(filter(None, (last["detail"], str(e))))}
+    yield last
+
+
 def at_once(checks, width, target, run_id):
     with cf.ThreadPoolExecutor(max(1, width)) as ex:
         yield from ex.map(lambda c: core.run_check(c, target, run_id), checks)
@@ -450,7 +477,7 @@ def correctness(corr, serial, target, run_id, parallel, width, walls=None):
     """Every correctness check once. Width 1: the parallel checks, then each serial one alone. Wider: the browser side
     (the pool, the browsers chain, then the launch checks together) beside the other side (the parallel checks, then the
     platform chain), because no parallel check reaches a browser (test_serial_pool) and what the browser side switches
-    is read for browsers only; then the rest, alone."""
+    is read for browsers only; then the rest, alone, those that need Apps at the end."""
     pooled, launch, chained, alone = serial_plan(serial, width)
     chain = lambda name: [c for c in chained if SERIAL_CHAIN_OF[c.id] == name]
 
@@ -476,7 +503,9 @@ def correctness(corr, serial, target, run_id, parallel, width, walls=None):
         if pooled:
             yield from serial_pool(pooled, target, run_id, width, walls)
         yield from one_at_a_time(chain("browsers") + launch, target, run_id)
-    yield from one_at_a_time(alone, target, run_id)
+    # Apps last: nothing else runs while it is on.
+    yield from one_at_a_time([c for c in alone if not needs_apps(c)], target, run_id)
+    yield from with_apps_on([c for c in alone if needs_apps(c)], target, run_id)
 
 
 def longest_first(checks, path):

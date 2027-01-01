@@ -60,6 +60,8 @@ returns 409 rather than recreating the subscription; its key becomes reusable at
 
 `auth_invalidations` (credential-cache invalidations, `apps/api/src/authInvalidation.ts`) is such a table. Until it is published, a regional control plane learns of a key revoked or a member removed in another region only through the 30 s auth-cache TTL, and logs the `auth.invalidation.unreplicated` capability loss at startup. Once it is published, the revoke and its invalidation row apply in one replica transaction, and the regional cache drops the credential within about one poll (1 s) of the replica applying the revoke.
 
+`app_pull_requests` (the pull requests an organization's app previews are made for, `apps/api/src/apps/schema.ts`) is global and needs no publishing: like `webhook_create_receipts` it is read and written through `dbGlobal` only, here by the home region alone. A preview is a row in `apps`, made in one transaction with its row in this table. `app_log_targets` (where an organization wants the log lines of its apps sent) is the same: every region reads it through `dbGlobal`.
+
 PlanetScale Postgres documents publications and replication slots (outbound). It does not document acting as a subscriber. Until that is confirmed with them, the regional database must be one that can run `CREATE SUBSCRIPTION` (RDS/Aurora, Neon, Crunchy, self-managed). Fallback if a subscriber is impossible: read global tables through `dbGlobal` with the existing caches (auth, templates, config, webhooks), at one home round trip per cache miss.
 
 ## Failure behaviour

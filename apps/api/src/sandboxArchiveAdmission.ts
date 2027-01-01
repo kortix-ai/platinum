@@ -2,14 +2,16 @@ import { and, eq, isNull, sql, type SQL } from 'drizzle-orm';
 import { sandboxes } from './db/schema';
 import { enqueueHostCommand } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
-import { finalizeInterval, noteDeferredSettlement } from './billingFinalize';
+import { finalizeInterval, noteDeferredSettlement, noteWriteOff, type FinalizeResult } from './billingFinalize';
 
 /** Publish the archive claim and its command together, on the caller's pool. */
 export async function claimAndEnqueueSandboxArchive(
   database: any,
   args: { sandboxId: string; hostId: string; extraWhere?: SQL },
 ): Promise<string | null> {
+  let settled: FinalizeResult | undefined;
   const commandId = await database.transaction(async (tx: any) => {
+    settled = undefined; // a re-run transaction settles again
     // A committed archiving row without its new command lets the reconciler
     // apply a PREVIOUS archive's success. Production 2026-09-27 then resumed
     // the old tarball while this archive was still uploading the current stop.
@@ -41,6 +43,7 @@ export async function claimAndEnqueueSandboxArchive(
         archive: true,
         tx,
       });
+      settled = flush;
       if (flush.deferred) noteDeferredSettlement(c.id, 'archive');
     } catch (e: any) {
       console.error(`[billing] archive flush FAILED for ${c.id} — storage tail unbilled: ${e?.message ?? e}`);
@@ -61,6 +64,7 @@ export async function claimAndEnqueueSandboxArchive(
       payload: { sandboxId: args.sandboxId },
     }, tx);
   });
+  noteWriteOff(settled);
   if (commandId && commandId !== ROOT_VOLUME_ARCHIVED) wakeHost(args.hostId);
   return commandId;
 }

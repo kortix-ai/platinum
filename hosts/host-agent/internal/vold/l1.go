@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"runtime/debug"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -41,6 +42,14 @@ type L1 struct {
 	// not landed, for which this cache is one of only two copies.
 	pinned map[string]int
 
+	// rebooted: the host has started again since the cache's files were last
+	// marked (scan), so one this process did not store is checked before it
+	// is used.
+	rebooted bool
+	// checking lets a block be checked once, and at most this many at a time
+	// (check holds 1 MiB for each).
+	checking [32]sync.Mutex
+
 	// admit, when set, is asked before a block is stored. The daemon refuses
 	// while the data disk is inside the reserve kept for running guests; a
 	// refused block is served from the fetched bytes and not kept.
@@ -70,6 +79,9 @@ type l1Entry struct {
 	since time.Time
 	// fromL2: the fetch that filled it took the block from the L2 (markFromL2).
 	fromL2 bool
+	// unchecked: found after a reboot and not compared with its name yet
+	// (check). Under L1.mu.
+	unchecked bool
 }
 
 type l1Call struct {
@@ -133,6 +145,8 @@ func newL1(dir string, maxBytes int64, pins [][2]string) (*L1, error) {
 	for _, p := range pins {
 		l.pinned[l1Key(p[0], p[1])]++
 	}
+	boot, _ := os.ReadFile(filepath.Join(dir, l1BootFile))
+	l.rebooted = len(boot) == 0 || string(boot) != BootID()
 	l.max.Store(maxBytes)
 	go l.scan()
 	return l, nil
@@ -215,16 +229,34 @@ func (l *L1) Bytes() int64 {
 	return l.bytes
 }
 
+// l1BootFile, in the cache's directory, names the boot that every block there
+// was stored in, or is marked with uncheckedMode. After a crash of the host it
+// names an earlier boot, or nothing.
+const l1BootFile = ".boot"
+
+// uncheckedMode is the mode of a file found after a reboot, until its block is
+// checked: so what is still to be checked outlives a restart of the daemon.
+const uncheckedMode = 0o400
+
+// scan indexes what an earlier process left. After a reboot it marks all of
+// it first (l1BootFile).
 func (l *L1) scan() {
 	type found struct {
-		key   string
-		size  int64
-		mtime time.Time
+		key       string
+		size      int64
+		mtime     time.Time
+		unchecked bool
 	}
 	var all []found
+	marked := true
+	missed := func(err error) { marked = marked && errors.Is(err, fs.ErrNotExist) }
 	start := time.Now()
 	_ = filepath.WalkDir(l.dir, func(p string, d fs.DirEntry, err error) error {
-		if err != nil || d.IsDir() {
+		if err != nil {
+			missed(err)
+			return nil
+		}
+		if d.IsDir() {
 			return nil
 		}
 		name := d.Name()
@@ -244,9 +276,20 @@ func (l *L1) scan() {
 		org := filepath.Base(filepath.Dir(filepath.Dir(p)))
 		info, err := d.Info()
 		if err != nil {
+			missed(err)
 			return nil
 		}
-		all = append(all, found{l1Key(org, name), info.Size(), info.ModTime()})
+		if !wholeBlock(info) {
+			return nil
+		}
+		unchecked := info.Mode().Perm() == uncheckedMode
+		if l.rebooted && !unchecked {
+			unchecked = true
+			if err := os.Chmod(p, uncheckedMode); err != nil {
+				missed(err)
+			}
+		}
+		all = append(all, found{l1Key(org, name), info.Size(), info.ModTime(), unchecked})
 		return nil
 	})
 	sort.Slice(all, func(i, j int) bool { return all[i].mtime.Before(all[j].mtime) })
@@ -255,48 +298,119 @@ func (l *L1) scan() {
 		if _, ok := l.entries[f.key]; ok {
 			continue
 		}
-		e := &l1Entry{key: f.key, size: f.size, since: f.mtime}
+		e := &l1Entry{key: f.key, size: f.size, since: f.mtime, unchecked: f.unchecked}
 		e.elem = l.lru.PushFront(e)
 		l.entries[f.key] = e
 		l.bytes += f.size
 	}
 	l.mu.Unlock()
+	if l.rebooted && marked {
+		if err := os.WriteFile(filepath.Join(l.dir, l1BootFile), []byte(BootID()), 0o600); err != nil {
+			log.Printf("[vold] l1: %v; the next start marks every block again", err)
+		}
+	}
 	l.scanned.Store(true)
 	l.maybeEvict()
 }
 
-// lookup returns the entry, touching it, or nil.
+// lookup returns the entry of a block that is present and may be used,
+// touching it, or nil.
 func (l *L1) lookup(key string) *l1Entry {
+	e, unchecked := l.find(key)
+	if unchecked {
+		return l.check(key)
+	}
+	return e
+}
+
+// find is lookup for a block that may still have to be checked.
+func (l *L1) find(key string) (e *l1Entry, unchecked bool) {
 	l.mu.Lock()
-	e := l.entries[key]
-	if e != nil {
+	if e = l.entries[key]; e != nil {
 		l.lru.MoveToFront(e.elem)
+		unchecked = e.unchecked
 		l.mu.Unlock()
-		return e
+		return e, unchecked
 	}
 	l.mu.Unlock()
 	if l.scanned.Load() {
-		return nil
+		return nil, false
 	}
 	info, err := os.Stat(l.path(key))
-	if err != nil {
-		return nil
+	if err != nil || !wholeBlock(info) {
+		return nil, false
 	}
-	return l.adopt(key, info.Size())
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	e = l.adoptLocked(key, info.Size(), l.rebooted || info.Mode().Perm() == uncheckedMode)
+	return e, e.unchecked
 }
 
+// errNotItsBlock: a file whose bytes do not hash to its name.
+var errNotItsBlock = errors.New("not the block of its name")
+
+// check compares a block found after a reboot with its name, before its first
+// use, and returns its entry, or nil if it cannot be used. insert does not
+// sync, so a host that loses power can keep a file of a block's size whose
+// last part reached the disk and whose first did not. Such a block counts as
+// absent, and the next insert replaces it. A right one is kept whoever needs
+// it, so also one that has no other copy yet, and so is one that cannot be
+// read now.
+func (l *L1) check(key string) *l1Entry {
+	_, sha, _ := strings.Cut(key, "/")
+	n, _ := strconv.ParseUint(sha[:2], 16, 8)
+	turn := &l.checking[n%uint64(len(l.checking))]
+	turn.Lock()
+	defer turn.Unlock()
+	e, unchecked := l.find(key)
+	if !unchecked {
+		return e // checked, or stored again, while this one waited
+	}
+	raw := make([]byte, BlockSize)
+	err := l.readEntry(e, raw, 0)
+	if err == nil && sum(raw).String() != sha {
+		err = errNotItsBlock
+	}
+	l.mu.Lock()
+	if e == l.entries[key] {
+		e.unchecked = err != nil
+		if err == errNotItsBlock || errors.Is(err, fs.ErrNotExist) {
+			l.removeLocked(key)
+		}
+	}
+	if e = l.entries[key]; e != nil && e.unchecked {
+		e = nil
+	}
+	l.mu.Unlock()
+	if err != nil {
+		log.Printf("[vold] l1 %s: found after a reboot, not used: %v", key, err)
+		return e
+	}
+	_ = os.Chmod(l.path(key), 0o600) // else it is checked again after a restart
+	return e
+}
+
+// wholeBlock reports whether a file found in the cache has a block's size. One
+// written just before its host lost power can have its name but not its bytes
+// (insert does not sync). It counts as absent, and the next insert replaces it.
+func wholeBlock(info fs.FileInfo) bool { return info.Size() == BlockSize }
+
+// adopt indexes a block this process has just stored.
 func (l *L1) adopt(key string, size int64) *l1Entry {
 	l.mu.Lock()
 	defer l.mu.Unlock()
-	return l.adoptLocked(key, size)
+	if e := l.entries[key]; e != nil && e.unchecked {
+		l.removeLocked(key) // it may have the file open that was there before
+	}
+	return l.adoptLocked(key, size, false)
 }
 
-func (l *L1) adoptLocked(key string, size int64) *l1Entry {
+func (l *L1) adoptLocked(key string, size int64, unchecked bool) *l1Entry {
 	if e := l.entries[key]; e != nil {
 		l.lru.MoveToFront(e.elem)
 		return e
 	}
-	e := &l1Entry{key: key, size: size, since: time.Now()}
+	e := &l1Entry{key: key, size: size, since: time.Now(), unchecked: unchecked}
 	e.elem = l.lru.PushFront(e)
 	l.entries[key] = e
 	l.bytes += size
@@ -358,8 +472,12 @@ func (l *L1) readEntry(e *l1Entry, p []byte, off int64) error {
 // admits reports whether a new block may be stored now.
 func (l *L1) admits() bool { return l.admit == nil || l.admit() }
 
-// Has reports presence without fetching.
-func (l *L1) Has(org, sha string) bool { return l.lookup(l1Key(org, sha)) != nil }
+// Has reports presence without fetching. It does not check a block found after
+// a reboot: its reader does, and fetches it if it is wrong.
+func (l *L1) Has(org, sha string) bool {
+	e, _ := l.find(l1Key(org, sha))
+	return e != nil
+}
 
 // ReadAt reads p at off within block sha, fetching it with fetch on a miss
 // (single-flight per block). miss reports whether a fetch was needed.
@@ -409,7 +527,7 @@ func (l *L1) Ensure(ctx context.Context, org, sha string, fetch func(context.Con
 // batch that claimed its block.
 func (l *L1) ensure(ctx context.Context, org, sha string, fetch func(context.Context) ([]byte, error), demand bool) ([]byte, error) {
 	key := l1Key(org, sha)
-	var c *l1Call
+	c := &l1Call{done: make(chan struct{})}
 	// A caller that joined another's fetch and saw it fail fetches for
 	// itself: the other may have used a narrower fetch (a readahead reads S3
 	// only, and a fast-acked block is not there yet).
@@ -417,9 +535,11 @@ func (l *L1) ensure(ctx context.Context, org, sha string, fetch func(context.Con
 		if l.lookup(key) != nil {
 			return nil, nil
 		}
-		l.mu.Lock()
-		if other := l.flight[key]; other != nil {
-			l.mu.Unlock()
+		other, landed := l.claim(key, c)
+		if landed {
+			return nil, nil
+		}
+		if other != nil {
 			var grace <-chan time.Time
 			if demand && other.batch {
 				t := time.NewTimer(l.joinGrace(other))
@@ -441,9 +561,6 @@ func (l *L1) ensure(ctx context.Context, org, sha string, fetch func(context.Con
 				return nil, ctx.Err()
 			}
 		}
-		c = &l1Call{done: make(chan struct{})}
-		l.flight[key] = c
-		l.mu.Unlock()
 		break
 	}
 
@@ -479,6 +596,23 @@ func (l *L1) ensure(ctx context.Context, org, sha string, fetch func(context.Con
 		}
 		return raw, nil
 	})
+}
+
+// claim makes c the one fetch of a block that lookup did not find. It does not
+// if another fetch is in flight, which it returns, or if the block has landed
+// since that lookup: a fetch stores its block before it leaves flight, so a
+// caller that saw neither would fetch it again.
+func (l *L1) claim(key string, c *l1Call) (other *l1Call, landed bool) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if other = l.flight[key]; other != nil {
+		return other, false
+	}
+	if e := l.entries[key]; e != nil && !e.unchecked {
+		return nil, true
+	}
+	l.flight[key] = c
+	return nil, false
 }
 
 type giveUpKey struct{}
@@ -728,7 +862,7 @@ func (l *L1) unlinkVictims(victims []*l1Entry) int64 {
 				continue
 			}
 			if l.pinned[e.key] > 0 {
-				l.adoptLocked(e.key, e.size)
+				l.adoptLocked(e.key, e.size, e.unchecked)
 				continue
 			}
 			if err := os.Remove(l.path(e.key)); err != nil && !os.IsNotExist(err) {

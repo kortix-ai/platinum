@@ -11,11 +11,11 @@ import { pipelinedTransaction, refuseWhen, refusalDetail } from '../db/pipeline'
 import { dbGlobal, GLOBAL_DB_IS_SEPARATE } from '../db/global';
 import { CAN_PIN_TEMPLATE_HOST } from '../templateHostPin';
 import { templateHotHours } from '../templateHot';
-import { hosts, hosts as hostsTable, hostCommands, hostRecentReservations, sandboxes, snapshots, auditEvents, apiKeys, orgSuspensions, orgTombstones, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
+import { hosts, hosts as hostsTable, hostCapacityGivebacks, hostCommands, hostRecentReservations, sandboxes, snapshots, auditEvents, apiKeys, orgSuspensions, orgTombstones, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
 import { eq, and, or, sql, ne, isNull, inArray, notInArray, gt, lt, getTableColumns } from 'drizzle-orm';
 import { hostLossKeptDiskSql } from '../hostLossMarks';
 import { ulid } from 'ulid';
-import { GUEST_RAM_SQL, releaseCapacity, releaseCapacitySql } from '../scheduler';
+import { GUEST_RAM_SQL, releaseCapacity, releaseCapacitySql, scheduleCapacityFold } from '../scheduler';
 import { HOT_PAUSE_KEPT_OPS, dropHotPauseHold, endHotPause, holdHotPauseCapacity, hotPauseFromResult, hotPausedUntilSql } from '../hotPause';
 import { snapRefsFreshForCurrentStop } from '../migration';
 import { enqueueHostCommand } from '../hostCommandPolicy';
@@ -23,8 +23,10 @@ import { newestLifecycleCommand } from '../lifecycleLookup';
 import { isKnownDatacenter, isPublicRegion } from '../regions';
 import { claimedGuestIps, CLAIMED_IPS_VERSION } from '../claimedGuestIps';
 import { redactError } from '../apps/redact';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, hostLacksRailpack, NO_RAILPACK_HOST, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, templateEvictDeferral, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, isRequeuedMergeConflict, isOptionalMountAttach, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
-import { BUILD_PRODUCING_OPS_SQL } from '../buildOps';
+import { NOT_SHOWN } from '../apps/log';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, hostRefusal, NO_ROOM_HOST, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, templateEvictDeferral, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, isRequeuedMergeConflict, isOptionalMountAttach, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
+import { BUILD_PRODUCING_OPS_SQL, ENDED_PAYLOAD_SQL } from '../buildOps';
+import { buildToken, tokenOf } from '../buildToken';
 import { desiredSnapshotNames, BUILDER_ORG_ID } from '../seedBaker';
 import { orphanTemplateDirs, templateManifestsFor } from '../hostTemplateDirs';
 import { sha256Hex, b32 } from '../crypto';
@@ -65,6 +67,7 @@ import { attachArchiveRefs } from '../archiveTarballReap';
 import { attachEnvByRef } from '../hostCommandEnv';
 import { pollTimingLine, pollTimingWorthLogging, type PollPhases } from '../hostPollTiming';
 import { deleteSupersededTarball } from '../storageReclaim';
+import { GPU_BOOT_OPS } from '../gpu';
 import { hostServesGpuType } from '../gpuModels';
 import { claimHostCommands, claimHostCommandsWithin, releaseLateClaim, pollClaimLimit, HOST_COMMAND_ACK_MAX } from '../hostCommandClaim';
 import { MAX_REQUEST_BODY_BYTES } from '../limits';
@@ -76,7 +79,7 @@ import { ingestL1ProbeResult, L2ProbeResultBody, nextL1Probe } from '../cacheNod
 import { regionalCacheConfigForHost } from '../cacheTopology';
 import { cacheGrantPublicKeys } from '../cacheGrant';
 import { VOL_GRANT_PURPOSE } from '../vol/gateway';
-import { cfgBool, cfgNumber, K, execRoutePrimeAnyOrg, execRoutePrimeEnabled, completePipelinedEnabled, completePipelinedCloneEnabled, completePipelinedOrgs } from '../config';
+import { cfgBool, cfgNumber, K, execRoutePrimeAnyOrg, execRoutePrimeEnabled, completePipelinedEnabled, completePipelinedCloneEnabled, completePipelinedOrgs, snapshotWarmCaptureAnyOrg } from '../config';
 import { templatePresenceSql } from '../hostTemplatePresence';
 import { bootHintIsHot, takeBootHint } from '../bootOrgHint';
 import { takeStopCommand } from '../stopCompletionHint';
@@ -89,7 +92,8 @@ import { hostAppendDriveLog, hostReadDriveLog } from '../vol/driveLog';
 import { hostBeginIntent, hostReleaseIntent, hostSubmitCommit, hostMountHead, hostMountWait, hostReportMount, hostCompleteMerge, hostExtendMerge, hostMetaFlushed, hostBlocksFlushed, hostReports, hostGetMeta, hostClaimChunks, hostChunksStored, onVolCommandComplete, mountLandedStatements, recordSyncedHead, carriedMountReports, applyCarriedMountReports, failVolCommandsOfDeadAgent, afterVolCommandsDiedWithAgent, VOL_SAVE_MAX } from '../vol/hostApi';
 import { handLandedMount, markUnflushedOnDelete, recordSandboxGuestCaps, sandboxMountsEventProjection } from '../vol/mounts';
 import { coldPayloadFromRestore, isRestoreColdFallbackFailure, RESTORE_FALLBACK_MARK, RESTORE_FALLBACK_META_KEY } from '../restoreColdFallback';
-import { completePipelinedSnapshotEnabled } from '../config';
+import { completePipelinedSnapshotEnabled, completeCrossProcessEnabled, capacityGivebackSetwiseEnabled } from '../config';
+import { takeGatedDelete, withDeleteSlot } from '../deletePoolShare';
 import { takeSnapshotCapture, type SnapshotCaptureHint } from '../snapshotCaptureHint';
 import { hostReportFromStates } from '../sandboxState';
 import { cacheBindingFor, guestIp } from '../runners/cacheBinding';
@@ -136,6 +140,7 @@ const { envVars: _omitEnvVars, ...SANDBOX_NO_ENV } = getTableColumns(sandboxes);
 // prime from it (flags.exec_route_prime, on in Prod), and an import() per report cost CPU (importOnce.ts).
 const sandboxesModule = importOnce(() => import('./sandboxes'));
 // The webhook emitter, imported once: every running report fires sandbox.state_updated from it.
+const dbWakeModule = importOnce(() => import('../dbWake'));
 const webhookEmitterModule = importOnce(() => import('../webhookEmitter'));
 // flags.exec_route_prime: the running row's host address and region, for the
 // transition UPDATE's RETURNING (api/sandboxes.ts ExecRoutePrime). The same
@@ -148,6 +153,8 @@ const EXEC_ROUTE_OF_SANDBOX = sql<ExecRoutePrime['route']>`(SELECT json_build_ob
   'host_alive', h.last_heartbeat > now() - interval '60 seconds',
   'host_region', COALESCE(h.region, "sandboxes"."region")) FROM "hosts" h WHERE h.id = "sandboxes"."host_id")`;
 type LockedSandboxRow = Omit<typeof sandboxes.$inferSelect, 'envVars'>;
+// hosts.capacity_giveback_setwise: each counter of a host and its column in host_capacity_givebacks.
+const GIVEBACK_COLUMN: Record<string, string> = { cpu_allocated: 'cpu', ram_allocated_mb: 'ram_mb', disk_allocated_gb: 'disk_gb', gpu_allocated: 'gpus' };
 // What the one-trip completion reads of the sandbox row it locks (completeRunningInOneTrip): its org (the
 // audit row, the exec prime), its runtime (a cell resets the peer cache), and its relocation origin and stop
 // epoch. The lock is the same with 4 columns as with 77, and the other 73 were built into the statement,
@@ -750,6 +757,9 @@ const HeartbeatBody = z.object({
   volSave: z.array(z.unknown()).max(VOL_SAVE_MAX).nullable().optional(),
   volSaveAll: z.boolean().optional(),
   snapRepushV: z.number().int().min(0).max(1000).optional(),
+  // The agent reaps the VM its beat reported and no later one, and syncs a GPU guest first
+  // (host-agent staleReapWireVersion). Sent on every beat; absent = an older agent. Read off the beat, not stored.
+  staleReapV: z.number().int().min(0).max(1000).optional(),
   // The agent honours sandbox.stop keepForkMemory (host stop_discard_memory.go). Sent on every
   // beat, so absent = an older agent; verify/giga browsers.pause_keeps_tabs reads it.
   forkKeepMemoryV: z.number().int().min(0).max(1000).optional(),
@@ -809,8 +819,8 @@ const HeartbeatBody = z.object({
   // still has in progress and the list lacks died with an earlier process
   // (failVolCommandsOfDeadAgent).
   heldCommands: z.array(z.string().max(64)).max(2000).nullish(),
-  // Sandboxes whose cloud-hypervisor survived SIGKILL and is still alive here
-  // (host-agent wedged_vmm.go: the 6.8.0-88 UFFD-release deadlock). /start
+  // Sandboxes whose cloud-hypervisor was killed here and has not ended
+  // (host-agent vm_end.go: the 6.8.0-88 UFFD-release deadlock). /start
   // relocates a listed box through its S3 stop-snap, or refuses it with
   // host_wedged_for_sandbox, instead of sending it a start this host can never
   // complete (wedgedSandbox.ts). Malformed is dropped like an absent field.
@@ -1183,12 +1193,14 @@ const DELETING_OPS = new Set(['sandbox.delete', 'sandbox.snapshot', 'template.sn
  * only once: the entry is taken here. Anything else (another op's report, a boot sent elsewhere, a duplicate
  * or late completion) is never tried, so it pays neither the batch's round trip nor its row lock.
  */
-function oneTripWanted(sandboxId: string, commandId: string): boolean {
+function oneTripWanted(sandboxId: string, commandId: string): { orgId: string; peer: boolean } | null {
   const hint = takeBootHint(sandboxId, commandId);
-  if (!hint || !completePipelinedEnabled(hint.orgId)) return false;
+  if (!hint || !completePipelinedEnabled(hint.orgId)) return null;
+  // A boot another process noted (flags.complete_cross_process): only while its org still has that setting.
+  if (hint.peer && !completeCrossProcessEnabled(hint.orgId)) return null;
   // A clone's report also needs the clone setting now, not only when its boot was noted: switching it off
   // stops the clones already in flight too (hosts.complete_pipelined_clone).
-  return hint.op !== 'sandbox.clone' || completePipelinedCloneEnabled(hint.orgId);
+  return hint.op !== 'sandbox.clone' || completePipelinedCloneEnabled(hint.orgId) ? { orgId: hint.orgId, peer: !!hint.peer } : null;
 }
 
 /** The ops whose running report may complete in one round trip. sandbox.clone: POST /:id/clone and
@@ -1231,9 +1243,24 @@ export function oneTripCompletionEligible(body: CompleteBodyT, hotResume = false
  * The one-trip completion (see above). Answers the host's response, or null when the completion must go
  * through the ordinary path (nothing was kept).
  */
-async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBodyT): Promise<Response | null> {
+async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBodyT, peerHintOrgId?: string): Promise<Response | null> {
   const u = body.sandboxStateUpdate!;
   const sbxId = u.sandboxId;
+  // flags.complete_cross_process, a boot ANOTHER process sent (a peer's hint, bootOrgHint.ts): its waiter is there, so
+  // the other processes hear this completion's events from a NOTIFY in its own transaction, delivered at its COMMIT
+  // and only with a transition that landed, instead of a NOTIFY behind it queued on this process's request pool. Only
+  // while this process sends sandbox events at all (flags.sandbox_events_db_wake). A report of a boot this process
+  // sent wakes its waiter in process, and its peers as before: no transaction of it carries a NOTIFY (one that does
+  // holds Postgres's notify lock through its COMMIT, one at a time across the database).
+  // dbWake is loaded only here, on a peer's report: it holds the listener's client (several hosts.ts tests mock db/client).
+  let peerText: string | null = null;
+  let wake: Awaited<ReturnType<typeof dbWakeModule>> | null = null;
+  try {
+    if (peerHintOrgId && completeCrossProcessEnabled(peerHintOrgId) && cfgBool(K.SANDBOX_EVENTS_DB_WAKE)) {
+      wake = await dbWakeModule();
+      peerText = wake.peerEventNotifyText([`cmd:${body.commandId}`, `sbx:${sbxId}`]);
+    }
+  } catch { peerText = null; }
   // One instant for the finalize, so the transition and the audit row can tell that THIS completion's
   // finalize wrote the command row (as the attach's landedIf does).
   const finishedAt = new Date();
@@ -1322,6 +1349,8 @@ async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBo
         tx.update(sandboxes).set(upd).where(and(
           eq(sandboxes.id, sbxId),
           eq(sandboxes.hostId, hostId),
+          // A peer's hint names the org it was sent for: only that org's row (the payload is not taken on its word).
+          ...(peerHintOrgId ? [eq(sandboxes.orgId, peerHintOrgId)] : []),
           sql`${sandboxes.deletedAt} IS NULL`,
           inArray(sandboxes.state, hostReportFromStates('running') ?? []),
           landed,
@@ -1344,11 +1373,17 @@ async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBo
               AND current_setting('pt.complete_one_trip', true) = ${marker}`,
         sql`SELECT ${refuseWhen(sql`coalesce(current_setting('pt.complete_one_trip', true), '') <> ${marker}`, sql`hc.id`)} AS refused
               FROM ${hostCommands} hc WHERE hc.id = ${body.commandId}`,
+        // Behind the refusal, and only when the transition landed (a command with no row reads no row for the
+        // refusal to refuse on): delivered by that COMMIT, never otherwise.
+        ...(peerText && wake ? [sql`SELECT pg_notify(${wake.SANDBOX_EVENT_CHANNEL}::text, ${peerText}::text) AS told
+                              WHERE current_setting('pt.complete_one_trip', true) = ${marker}`] : []),
       ], { commit: true });
     });
   } catch (e) {
     settlePrime?.(undefined);
-    if (refusalDetail(e) === null) throw e;
+    // A full notify queue refuses the COMMIT of a transaction that notifies (54000): nothing was kept, and the ordinary
+    // path, which notifies after its own commit, takes the report.
+    if (refusalDetail(e) === null && !(peerText && (e as any)?.code === '54000')) throw e;
     oneTripCompletionCounts.fellBack++;
     return null;
   }
@@ -1387,9 +1422,11 @@ async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBo
     }
   }
 
-  // After the COMMIT: what the ordinary path does after its own, in its order.
-  notifyCommand(body.commandId, finalizedRow);
-  notifySandbox(sbxId, { ...appliedStateRow, ...(committedLastStart !== undefined ? { lastStart: committedLastStart } : {}) });
+  // After the COMMIT: what the ordinary path does after its own, in its order. The other processes heard both events
+  // at that COMMIT already when its batch carried them (peerText).
+  if (peerText && wake) wake.bootHintStats.eventsInCommit++;
+  notifyCommand(body.commandId, finalizedRow, { peersTold: !!peerText });
+  notifySandbox(sbxId, { ...appliedStateRow, ...(committedLastStart !== undefined ? { lastStart: committedLastStart } : {}) }, { peersTold: !!peerText });
   if (lockedSandboxRow?.runtime === 'cell') resetPeerGroupCache();
   if (appliedStateRow.pendingPolicy) void import('./secrets').then((m) => m.settlePendingPolicy(sbxId));
   if (hasMounts) void onVolCommandComplete(finalizedRow as any, body, { sandboxId: sbxId, state: appliedStateRow.state });
@@ -1837,6 +1874,24 @@ export function resumedSnapshotIdentity(result: unknown): ResumedSnapshotIdentit
   return { captureToken, generation, from };
 }
 
+/**
+ * A host's JSON with its text as Postgres takes it. A build prints what it likes
+ * and the host sends it as it is, but Postgres refuses a NUL (text, jsonb) and
+ * half an emoji (jsonb), and with it the whole write, at every resend. A NUL
+ * shows nothing in a log, so it goes; the half becomes U+FFFD. Not in a queued
+ * exec's output (guestExec, vsockclient.go): its caller gets what the command
+ * printed or an error, never a part of it.
+ */
+function parseHostJson(text: string): unknown {
+  if (!/\\u(?:0000|d[89a-f])/i.test(text)) return JSON.parse(text);
+  return JSON.parse(text, (key, v) => {
+    if (typeof v !== 'string' || key === 'stdout' || key === 'stderr') return v;
+    // A log is known as cut by its length: marked before it gets shorter.
+    const said = key === 'buildLogs' ? buildLogsForCompletion(true, v) ?? v : v;
+    return said.replaceAll('\0', '').toWellFormed();
+  });
+}
+
 type BoundedJsonBody =
   | { ok: true; value: unknown; rawBodyHash: string; byteLength: number }
   | { ok: false; tooLarge: boolean; reason?: string };
@@ -1937,7 +1992,7 @@ async function readBoundedJsonBody(c: any): Promise<BoundedJsonBody> {
     return { ok: false, tooLarge: false, reason: String(error?.message ?? error) };
   }
   try {
-    return { ok: true, value: JSON.parse(text), rawBodyHash: hash.digest('hex'), byteLength: total };
+    return { ok: true, value: parseHostJson(text), rawBodyHash: hash.digest('hex'), byteLength: total };
   } catch (error: any) {
     return { ok: false, tooLarge: false, reason: String(error?.message ?? error) };
   }
@@ -2303,7 +2358,12 @@ const STALE_DEFER_OPS_SQL = sql.raw(`(${STALE_DEFER_OPS.map(o => `'${o}'`).join(
 // VM the control plane now records as running. Ids are unnested rather than
 // matched against sandboxes, so a row that was deleted or moved to another host
 // is still answered.
-async function staleAmong(hostId: string, owned: string[]): Promise<string[]> {
+//
+// Nor is one with GPUs that is down and has no boot or teardown left to run here: a VM it still has is that of a boot
+// nobody waits for any more, on GPUs nobody counts (orgPool.ts orgGpusHeld). A sandbox with GPUs never hot-pauses
+// (sandboxStopAdmission.ts), so none is meant to be there; without GPUs a stopped one may be hot-paused. Its disk is
+// kept and it can start again at any moment, so only an agent with staleReapV (reapsStoppedGpus) is told.
+async function staleAmong(hostId: string, owned: string[], reapsStoppedGpus: boolean): Promise<string[]> {
   const arrLit = `{${owned.join(',')}}`;
   // failed-start is NOT live: the host already gave up on that VM (or the
   // phantom reaper marked it). Treating it as live kept a kernel-panicked
@@ -2321,7 +2381,11 @@ async function staleAmong(hostId: string, owned: string[]): Promise<string[]> {
                         WHERE s.id = o.id
                           AND s.host_id = ${hostId}
                           AND s.deleted_at IS NULL
-                          AND s.state NOT IN ('deleted', 'failed-start'))
+                          AND s.state NOT IN ('deleted', 'failed-start')
+                          AND NOT (${reapsStoppedGpus}::boolean AND s.gpus > 0 AND s.state IN ('stopped', 'archiving', 'archived') AND NOT EXISTS (
+                            SELECT 1 FROM ${hostCommands} hc
+                             WHERE hc.sandbox_id = s.id AND hc.host_id = ${hostId} AND hc.finished_at IS NULL
+                               AND hc.op IN ${STALE_DEFER_OPS_SQL})))
   `) as any[];
   const booting = rows.filter(r => r.booting === true).map(r => String(r.id));
   if (booting.length) {
@@ -2331,9 +2395,6 @@ async function staleAmong(hostId: string, owned: string[]): Promise<string[]> {
   const stale = new Set(rows.filter(r => r.booting !== true).map(r => String(r.id)));
   return owned.filter(sid => stale.has(sid));
 }
-
-// What boots a sandbox with GPUs (gpu.ts refuses the other boots).
-const GPU_BOOT_OPS = new Set(['sandbox.create', 'sandbox.start', 'sandbox.resume', 'sandbox.restore_from_backup', 'sandbox.resize_boot']);
 
 /**
  * The claimed commands this host may still run. Its agent and its cards can have changed since a boot was queued here:
@@ -2345,7 +2406,7 @@ const GPU_BOOT_OPS = new Set(['sandbox.create', 'sandbox.start', 'sandbox.resume
 async function withholdWrongGpuBoots(hostId: string, claimed: any[]): Promise<any[]> {
   const boots = new Map<string, string | null>();   // command id -> the gpu_type its sandbox asked for
   for (const r of claimed) {
-    if (r.sandbox_gpus > 0 && GPU_BOOT_OPS.has(r.op)) boots.set(r.id, r.sandbox_gpu_type ?? null);
+    if (r.sandbox_gpus > 0 && GPU_BOOT_OPS.includes(r.op)) boots.set(r.id, r.sandbox_gpu_type ?? null);
     delete r.sandbox_gpus; delete r.sandbox_gpu_type;   // the claim's, not the host's
   }
   if (!boots.size) return claimed;
@@ -2399,13 +2460,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       registrationMetadata.agentInstanceId = body.agentInstanceId;
       registrationMetadata.agentInstanceRegisteredAt = new Date().toISOString();
     }
-    // cpuBurstV (host-agent cpu_burst.go), diskCloneRamV (host-agent restoreVM) and railpackV (host-agent
-    // build_railpack.go) are capabilities that have to be able to fall: an agent rolled back below one registers
-    // without it, and a merged key never falls. Dropped here, so only the registering agent's own body sets them
-    // (seedBaker.ts hostCanBurst, sandboxes.ts hostBootsDiskCopyAtRam, templates.ts pickHealthyBuildHost).
+    // cpuBurstV (host-agent cpu_burst.go), diskCloneRamV (host-agent restoreVM), railpackV (host-agent
+    // build_railpack.go), ownStoreV (host-agent build_store.go), registryLoginV (host-agent registry_login.go), repoTokenV (host-agent repo_token.go) and vmBuildV (host-agent build_vm_room.go) are capabilities that have to be able to fall:
+    // an agent rolled back below one registers without it, and a merged key never falls. Dropped here, so only the
+    // registering agent's own body sets them (seedBaker.ts hostCanBurst, sandboxes.ts hostBootsDiskCopyAtRam,
+    // templates.ts pickHealthyBuildHost).
     const registrationMetadataUpdate = body.agentInstanceId
-      ? sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`
-      : sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'agentInstanceId' - 'agentInstanceRegisteredAt' - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`;
+      ? sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'ownStoreV' - 'registryLoginV' - 'repoTokenV' - 'vmBuildV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`
+      : sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'agentInstanceId' - 'agentInstanceRegisteredAt' - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'ownStoreV' - 'registryLoginV' - 'repoTokenV' - 'vmBuildV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`;
     const id = body.id ?? `host_${ulid()}`;
     const auth = c.get('auth');
     const bs = auth?.apiKeyId?.startsWith('bootstrap:') ? auth.apiKeyId.slice('bootstrap:'.length) : null;
@@ -3409,6 +3471,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                  )) ELSE '{}'::jsonb END)
              || (CASE WHEN v.cpu_usage IS NOT NULL THEN jsonb_build_object('res', jsonb_build_object(
                    'cpuUsageUsec', v.cpu_usage, 'memCurrentBytes', v.mem, 'at', ${statsAt}::text,
+                   -- From when cpuPct is the average: the report before, which is longer ago if one was missed.
+                   'since', s.metadata->'res'->'at',
                    -- memLimitBytes is memory.max for the same scope, so a
                    -- consumer has a denominator from the same domain as
                    -- memCurrentBytes. COALESCE keeps the last known limit when
@@ -3486,7 +3550,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const owned = body.ownedSandboxes.slice(0, 2000)
         .filter(s => /^sbx_[A-Za-z0-9_-]+$/.test(s));
       if (owned.length) {
-        stale = await staleAmong(id, owned);
+        stale = await staleAmong(id, owned, (body.staleReapV ?? 0) >= 1);
       }
     }
     // Inverse direction: reap PHANTOMS — sandboxes the DB thinks are running
@@ -3938,7 +4002,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // flags.guest_kvm: the guest baseline loads the CPU's kvm module, so /dev/kvm exists where svm or vmx does.
       guestKvm: cfgBool(K.GUEST_KVM),
       // flags.snapshot_warm_capture: a user snapshot gets a memory image of its disk, and a create from it restores that.
+      // The flag alone: an agent that predates warmCapture/warmRestore on the commands follows only this.
       snapshotWarmCapture: cfgBool(K.SNAPSHOT_WARM_CAPTURE),
+      // The flag, or any org's snapshotWarmCapture override: the host keeps its warm builder's address claimed. Which
+      // snapshot is captured and which create restores warm is each command's own field, by the snapshot's org.
+      snapshotWarmCaptureAny: snapshotWarmCaptureAnyOrg(),
       // Sandbox ids whose scratch file this host should delete; absent when it
       // did not report or the reconcile failed (absent = no opinion).
       ...(scratchDrop === undefined ? {} : { scratchDrop }),
@@ -4341,6 +4409,17 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const r = await hostReports(id, body.json);
     return c.json(r.body, r.status as any);
   })
+  // What a build on this host needs and its command does not say, asked for as it starts: a repository's
+  // token (buildToken.ts), or the login of an image it pulls for an app (apps/imageLogin.ts).
+  .post('/:id/build-login', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const { buildLogin } = await import('../apps/imageLogin');
+    const asked = await c.req.json().catch(() => null);
+    const r = await buildToken(id, asked) ?? await buildLogin(id, asked);
+    c.header('cache-control', 'no-store');
+    return c.json(r.body, r.status as any);
+  })
   // Shared volumes: a credential per volume this host serves an attachment
   // of, for its clients to present to metad (vol/sharedfsAccess.ts).
   .post('/:id/vol/sharedfs/credentials', async (c) => {
@@ -4450,8 +4529,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // (completeRunningInOneTrip). Null: nothing was kept, and the ordinary path below takes it.
     const hotResume = (body.result as any)?.hotPause === true && !!body.sandboxStateUpdate?.sandboxId
       && bootHintIsHot(body.sandboxStateUpdate.sandboxId, body.commandId);
-    if (oneTripCompletionEligible(body, hotResume) && oneTripWanted(body.sandboxStateUpdate!.sandboxId, body.commandId)) {
-      const answered = await completeRunningInOneTrip(c, hostId, body);
+    const oneTrip = oneTripCompletionEligible(body, hotResume) ? oneTripWanted(body.sandboxStateUpdate!.sandboxId, body.commandId) : null;
+    if (oneTrip) {
+      const answered = await completeRunningInOneTrip(c, hostId, body, oneTrip.peer ? oneTrip.orgId : undefined);
       if (answered) return answered;
     }
     // hosts.complete_pipelined_snapshot: the done report of a user snapshot this control plane enqueued, in one
@@ -4662,19 +4742,20 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // and STILL RUNNING → two builds racing one rootfs write.
     const isBuild = isBuildOp(origCmd?.op);
     // Said in our words before anything judges, bills or keeps it (buildRetry.ts).
-    const lacksRailpack = isBuild && body.status === 'failed' && hostLacksRailpack(origCmd!.payload, body.errorMessage);
-    if (lacksRailpack) {
+    const refusal = isBuild && body.status === 'failed' ? hostRefusal(origCmd!.payload, body.errorMessage, (body.result as { buildLogs?: string } | undefined)?.buildLogs) : null;
+    if (refusal) {
       const said = body.errorMessage!, r = (body.result ?? {}) as { buildLogs?: unknown };
-      if (typeof r.buildLogs === 'string') r.buildLogs = r.buildLogs.replaceAll(said, NO_RAILPACK_HOST);
-      body.errorMessage = NO_RAILPACK_HOST;
+      if (typeof r.buildLogs === 'string') r.buildLogs = r.buildLogs.replaceAll(said, refusal);
+      body.errorMessage = refusal;
     }
     // An app's build can print what it was given. All of it, plain variables too,
     // stays out of what is told on from here (events, alerts, this log): nothing
     // can take it out of those later. What stays in the build's own rows is masked
     // when its log is closed, and only of secrets, as the log is (apps/platform.ts).
-    const { appId, token, buildEnv } = (origCmd?.payload ?? {}) as { appId?: string; token?: string; buildEnv?: Record<string, string> };
+    const { appId, buildEnv } = (origCmd?.payload ?? {}) as { appId?: string; buildEnv?: Record<string, string> };
+    const token = appId ? tokenOf(origCmd?.payload) : '';
     const toldError = body.errorMessage && appId
-      ? redactError(body.errorMessage, [token ?? '', ...Object.values(buildEnv ?? {})]) : body.errorMessage;
+      ? token === null ? NOT_SHOWN.trim() : redactError(body.errorMessage, [token, ...Object.values(buildEnv ?? {})]) : body.errorMessage;
     const buildTerminal = isBuild && body.status === 'failed'
       && isTerminalBuildFailure(body.errorMessage, (body.result as any)?.buildLogs);
     const snapshotStartRetryRefs = body.status === 'failed'
@@ -4691,7 +4772,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const effMaxAttempts = isBuild ? BUILD_MAX_ATTEMPTS
       : snapshotStartRetryRefs || restoreColdPayload ? 2
       : (origCmd?.maxAttempts ?? 1);
-    const attemptsAfter = (origCmd?.attempts ?? 0) + 1;
+    // A host without room did not try the build. Each is asked once (afterRefusal).
+    const attemptsAfter = (origCmd?.attempts ?? 0) + (refusal === NO_ROOM_HOST ? 0 : 1);
     // A benign failure means the command's subject is already gone (box
     // stopped/deleted between enqueue and execution) — there is nothing a
     // retry can do except send the host another no-op and log another failure.
@@ -4700,15 +4782,15 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // cmd_failed noise the benign classifier exists to suppress.
     const benignFailure = body.status === 'failed'
       && isBenignCommandFailure(origCmd?.op, body.errorMessage);
-    // Such a build is only worth another attempt on a host that has it: this one, if
-    // it was rolled since. It waits there for a slot, as on any host it is given.
-    const railpackHost = lacksRailpack && attemptsAfter < effMaxAttempts
-      ? await import('../buildScheduler').then((m) => m.railpackHostFor((origCmd!.payload as any)?.templateId, hostId)).catch((e: any) => {
-        console.warn(`[hosts] build ${body.commandId}: no host with Railpack picked (${e?.message ?? e})`);
+    // A build its host refused is only worth another attempt on a host that can take it.
+    // It waits there for a slot, as on any host it is given.
+    const taker = refusal && attemptsAfter < effMaxAttempts
+      ? await import('../buildScheduler').then((m) => m.afterRefusal(origCmd!, hostId, refusal)).catch((e: any) => {
+        console.warn(`[hosts] build ${body.commandId}: no host picked after a refusal (${e?.message ?? e})`);
         return null;
       }) : null;
     const willRetry = body.status === 'failed' && !!origCmd
-      && attemptsAfter < effMaxAttempts && !buildTerminal && !benignFailure && (!lacksRailpack || !!railpackHost);
+      && attemptsAfter < effMaxAttempts && !buildTerminal && !benignFailure && (!refusal || !!taker);
     let staleSnapshotStartCompletion = false;
     // The restore's sandbox was deleted, re-placed or otherwise moved on: no
     // cold boot. The completion then finalizes like any other failure.
@@ -4737,9 +4819,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // middle attempt stays to reuse this host's layer cache. Safe to move: the
       // host reported 'failed', so its build has exited, and the payload names no
       // host. A failed pick keeps the retry here.
-      let movedTo: string | null = railpackHost && railpackHost !== hostId ? railpackHost : null;
+      let movedTo: string | null = taker && taker.hostId !== hostId ? taker.hostId : null;
       const movedTemplateId = isBuild ? (origCmd!.payload as any)?.templateId : null;
-      if (isBuild && !lacksRailpack && attemptsAfter === effMaxAttempts - 1 && typeof movedTemplateId === 'string') {
+      if (isBuild && !refusal && attemptsAfter === effMaxAttempts - 1 && typeof movedTemplateId === 'string') {
         try {
           const [t] = await db.execute(sql`
             SELECT t.org_id, t.name, COALESCE(t.region, h.region) AS region
@@ -4748,13 +4830,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           `) as any[];
           if (t) {
             const { buildMoveTarget } = await import('../buildScheduler');
-            movedTo = await buildMoveTarget({ orgId: t.org_id, name: t.name, region: t.region, builder: (origCmd!.payload as any)?.builder }, hostId, { sourceCanRun: true });
+            movedTo = await buildMoveTarget({ orgId: t.org_id, name: t.name, region: t.region, payload: origCmd!.payload }, hostId, { sourceCanRun: true });
           }
         } catch (e: any) {
           console.warn(`[hosts] build retry ${body.commandId}: no other host picked (${e?.message ?? e}); retrying on ${hostId}`);
         }
       }
-      const asRailpack = railpackHost ? (await import('./templates')).railpackRetry(origCmd!.op) : null;
       const rotated = await db.transaction(async (tx) => {
         // Match terminal completion's command -> sandbox lock order. Two
         // contradictory completion posts can race, but neither can deadlock
@@ -4812,7 +4893,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           await tx.update(sandboxes).set({
             metadata: sql`jsonb_set(COALESCE(${sandboxes.metadata}, '{}'::jsonb), ${'{' + RESTORE_FALLBACK_META_KEY + '}'}::text[], ${JSON.stringify({
               at: new Date().toISOString(), from: body.commandId, to: retryId,
-              reason: String(body.errorMessage ?? '').slice(0, 300),
+              reason: String(body.errorMessage ?? '').slice(0, 300).toWellFormed(),
             })}::jsonb)`,
           }).where(eq(sandboxes.id, origCmd.sandboxId));
         }
@@ -4828,13 +4909,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           ...(restoreColdPayload ? { op: 'sandbox.create', payload: restoreColdPayload } : {}),
           // The row now ends on the target, so lineage health (buildScheduler.ts)
           // reads the source's failure from here. The host ignores the field.
-          ...(railpackHost ? {
-            hostId: railpackHost,
-            payload: sql`${hostCommands.payload} || ${JSON.stringify(asRailpack)}::jsonb`,
+          ...(taker ? {
+            hostId: taker.hostId,
+            payload: sql`${hostCommands.payload} || ${JSON.stringify(taker.payload)}::jsonb`,
           } : movedTo ? {
             hostId: movedTo,
             payload: sql`${hostCommands.payload} || ${JSON.stringify({
-              retryMovedFrom: { hostId, err: String(body.errorMessage ?? '').slice(0, 300) },
+              retryMovedFrom: { hostId, err: String(body.errorMessage ?? '').slice(0, 300).toWellFormed() },
             })}::jsonb`,
           } : {}),
         }).where(and(
@@ -4898,7 +4979,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
               ? `${origCmd!.op}: failed — cold-boot fallback (sandbox.create): ${(body.errorMessage ?? 'no error message').slice(0, 200)}`
               : `${origCmd!.op}: failed — retry ${attemptsAfter}/${effMaxAttempts}: ${(body.errorMessage ?? 'no error message').slice(0, 200)}`,
             context: { commandId: retryId, retriedFrom: origCmd!.id, op: origCmd!.op,
-              ...(restoreColdPayload ? { fallbackOp: 'sandbox.create' } : {}), ...(movedTo ? { movedTo } : {}), attempt: attemptsAfter, maxAttempts: effMaxAttempts, reason: (toldError ?? '').slice(0, 300),
+              ...(restoreColdPayload ? { fallbackOp: 'sandbox.create' } : {}), ...(movedTo ? { movedTo } : {}), attempt: attemptsAfter, maxAttempts: effMaxAttempts, reason: (toldError ?? '').slice(0, 300).toWellFormed(),
               ...(resumedSnapshotIdentity(body.result)?.from ? { resumedFrom: resumedSnapshotIdentity(body.result)!.from } : {}) },
           });
         }
@@ -4981,6 +5062,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       errorMessage: body.errorMessage,
       finishedAt,
       attempts: attemptsAfter,
+      ...(isBuild ? { payload: ENDED_PAYLOAD_SQL } : {}),
     }).where(and(
       eq(hostCommands.id, body.commandId),
       eq(hostCommands.hostId, hostId),
@@ -5010,6 +5092,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       ? body.sandboxStateUpdate.sandboxId : null;
     const settlePrime = primeId ? (await sandboxesModule()).armExecRoutePrime(primeId) : null;
     let primed: ExecRoutePrime | undefined;
+    let countWriteOff: (() => void) | undefined;
+    // flags.delete_pool_share: the report of a delete this process sent for an org with the setting holds one of the
+    // deletes' slots with its transaction (it waits on its host's row to give the capacity back, deletePoolShare.ts).
+    const deleteSlot = origCmd?.op === 'sandbox.delete' && origCmd.sandboxId && takeGatedDelete(origCmd.sandboxId);
+    // hosts.capacity_giveback_setwise: the host whose given-back row this report's transaction wrote, folded after its commit.
+    let foldHostAfterCommit: string | null = null;
     if (landed) {
       const [finalized, ...answers] = await pipelinedTransaction(db, async (tx: any) => {
         const again = mountLandedStatements(tx, origCmd, body, landedIf)!;
@@ -5021,7 +5109,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const finalized = await finalize(db);
       if (finalized.length) finalizedRow = finalized[0];
       else duplicateRace = true;
-    } else await db.transaction(async (tx) => {
+    } else await withDeleteSlot(!!deleteSlot, () => db.transaction(async (tx) => {
       // Conditional finalize: WHERE finished_at IS NULL closes the race two
       // concurrent duplicate completes could win past the early check above —
       // only the first finalizes; the loser sees 0 rows and skips all side
@@ -5032,6 +5120,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // transaction ends and releases it.
       snapshotInserted = false;   // a re-run transaction reports its own insert
       primed = undefined;         // and its own prime
+      countWriteOff = undefined;  // and its own settlement
       const lockSandboxId = body.sandboxStateUpdate?.sandboxId ?? null;
       const [finalized, lockedRows] = await Promise.all([
         finalize(tx),
@@ -5285,7 +5374,12 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
             ),
             true
           )`,
-        }).where(eq(hosts.id, hostId));
+        }).where(and(
+          eq(hosts.id, hostId),
+          // Locality is advisory: legacy non-object metadata must not roll back
+          // a completed command or be replaced (it may contain cordon data).
+          sql`(${hosts.metadata} IS NULL OR jsonb_typeof(${hosts.metadata}) = 'object')`,
+        ));
       }
 
       if (body.sandboxStateUpdate && sandboxStateUpdateCausallyOwned) {
@@ -5488,7 +5582,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // makes this a no-op), and a 'failed-start' box is not terminal — it can
           // still be resized or restarted.
           if (u.state === 'stopped' && sbx) {
-            const { finalizeInterval, isComputeState, noteDeferredSettlement } = await import('../billingFinalize');
+            const { finalizeInterval, isComputeState, noteDeferredSettlement, noteWriteOff } = await import('../billingFinalize');
             // AWAITED, and settled inside THIS transaction. Fire-and-forget was a
             // straight revenue hole: the residual was metered by a promise nobody
             // waited on, whose result nobody read, and which charged nothing at
@@ -5509,6 +5603,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                 terminal: false,
                 tx,
               });
+              countWriteOff = () => noteWriteOff(flush);
               // The stop commits either way — it must, or the box wedges in
               // 'stopping' — so a deferral here is the residual of every stop on
               // the fleet going unbilled while the guard is broken. It said
@@ -5533,6 +5628,23 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           // the recomputes from taking it back before then.
           if (sbx?.hostId && !freed && hot) await holdHotPauseCapacity(tx, sbx.hostId, sbx, hot.windowS);
           // A kept hot pause keeps its room; a resize's own booking at the new size (/resize reserved it) goes.
+          // hosts.capacity_giveback_setwise: a delete's report of an org with the setting writes its give-back as a row,
+          // folded into the host's counters per host after the commit (scheduler.ts foldCapacityGivebacksSql), instead
+          // of an UPDATE of the host's row that every report of a burst waits for in turn. The row holds what that UPDATE
+          // would take off now: the sandbox's room, or less when the host has less booked than it once the rows not
+          // folded yet are counted (GREATEST(... - room, 0) floors there), read without locking the row. No host row,
+          // no row, as the UPDATE would change nothing. The command's finalize above makes this once per command.
+          else if (sbx?.hostId && !freed && origCmd?.op === 'sandbox.delete' && capacityGivebackSetwiseEnabled(sbx.orgId)) {
+            const left = (col: string, own: number) => sql`LEAST(${own}::int, GREATEST(h.${sql.raw(col)}
+              - COALESCE((SELECT sum(g.${sql.raw(GIVEBACK_COLUMN[col]!)}) FROM ${hostCapacityGivebacks} g WHERE g.host_id = h.id), 0), 0))`;
+            await tx.execute(sql`
+              INSERT INTO ${hostCapacityGivebacks} (command_id, host_id, cpu, ram_mb, disk_gb, gpus)
+              SELECT ${origCmd.id}, h.id, ${left('cpu_allocated', sbx.cpu)}, ${left('ram_allocated_mb', sbx.ramMb)},
+                     ${left('disk_allocated_gb', sbx.diskGb)}, ${left('gpu_allocated', sbx.gpus ?? 0)}
+                FROM ${hostsTable} h WHERE h.id = ${sbx.hostId}
+              ON CONFLICT (command_id) DO NOTHING`);
+            foldHostAfterCommit = sbx.hostId;
+          }
           else if (sbx?.hostId && !freed && (!keptHot || origCmd?.op === 'sandbox.resize_boot')) await releaseCapacity(sbx.hostId, sbx.cpu, sbx.ramMb, sbx.diskGb, sbx.gpus ?? 0, tx);
         }
         // DESTROY(host-reports-deleted): UNSAFE, tracked. A host-reported
@@ -5656,9 +5768,9 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // budget of a warm exec, and the same row was just locked and written.
         webhookSbxRow = appliedState[0].pooled ? undefined : { orgId: appliedState[0].orgId };
       }
-    }).then(
-      // Committed: the prime may store. Rolled back: it stores nothing.
-      (v) => { settlePrime?.(primed); return v; },
+    }), 'report').then(
+      // Committed: the prime may store, what the stop wrote off counts. Rolled back (or no slot came): neither.
+      (v) => { settlePrime?.(primed); countWriteOff?.(); if (foldHostAfterCommit) scheduleCapacityFold(foldHostAfterCommit); return v; },
       (e) => { settlePrime?.(undefined); throw e; },
     );
     // A branch above that never ran the transaction settles with nothing.
@@ -6252,7 +6364,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // bumps liveness — but such agents don't send heartbeats at all, and a real
       // output chunk still counts as progress via the `|| chunk<>''` below.
       progress:   z.boolean().optional(),
-    }).parse(await c.req.json());
+    }).parse(parseHostJson(await c.req.text()));
     const { templates } = await import('../db/schema');
     // A real (non-empty) output chunk is ALWAYS progress, regardless of the flag
     // (covers agents that ship output without setting progress). An empty chunk

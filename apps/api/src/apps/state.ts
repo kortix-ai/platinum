@@ -19,11 +19,16 @@ import { and, asc, desc, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm'
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { sandboxes } from '../db/schema';
-import { MAX_REPLICAS, apps, appDeployments, appRuntime, appVms } from './schema';
+import { MAX_REPLICAS, apps, appDeployments, appRuntime, appVms, isSite } from './schema';
 import type { AppHealth, DeployStep, DeployStepName, ReleaseConfig } from './schema';
 
 export type AppRow = typeof apps.$inferSelect;
 export type DeploymentRow = typeof appDeployments.$inferSelect;
+
+/** Minutes the app's VM may idle before it sleeps; 0 = always on, as an app without an address is: nobody could wake it. */
+export const sleepMinutesOf = (a: Pick<AppRow, 'sleepAfterMinutes' | 'accessMode'>): number =>
+  a.accessMode !== 'none' && a.sleepAfterMinutes && a.sleepAfterMinutes > 0 ? a.sleepAfterMinutes : 0;
+
 export type DeploymentStatus = 'queued' | 'building' | 'booting' | 'checking' | 'live' | 'superseded' | 'failed' | 'cancelled';
 
 /** The worker is on it; at most one per app (app_deployments_one_active). */
@@ -56,6 +61,17 @@ export function endedSteps(steps: DeployStep[], as: 'failed' | 'skipped'): Deplo
     .filter((s) => s.status === 'running' || s.status === 'pending')
     .map((s) => [s.name, s.status === 'running' ? as : 'skipped'])));
 }
+
+/** Whether a release was live, if only for a while. One superseded while it waited never was; one from before steps were recorded was. */
+export const served = (d: Pick<DeploymentRow, 'status' | 'steps'>): boolean =>
+  d.status === 'live' || (d.status === 'superseded' && (!d.steps.length || d.steps.some((s) => s.name === 'switch' && s.status === 'done')));
+
+/**
+ * Whether a release can be gone back to: it served, and still has its image (the template or the static site it runs).
+ * The API offers a rollback by this, and the worker counts by it which old images an app keeps (worker.ts rollbackTargets).
+ */
+export const restorable = (d: Pick<DeploymentRow, 'status' | 'steps' | 'templateId' | 'siteId' | 'templateDeletedAt'>): boolean =>
+  served(d) && !!(d.templateId ?? d.siteId) && !d.templateDeletedAt;
 
 export const runningStep = (steps: DeployStep[]): DeployStepName | null => steps.find((s) => s.status === 'running')?.name ?? null;
 
@@ -129,9 +145,12 @@ export const COLD_RESTART = 'restarting without its memory';
 /** The VM is still to be stopped or started for it. */
 export const isRestarting = (r: VmRestart | null | undefined): boolean => r === 'cold' || r === 'start';
 
-/** How many VMs an app is to have for a release: none for a static one, whose files the control plane serves. */
-export const replicasOf = (a: Pick<AppRow, 'replicas'>, d: Pick<DeploymentRow, 'source'>): number =>
-  (d.source.kind === 'static' ? 0 : Math.min(MAX_REPLICAS, Math.max(1, a.replicas)));
+/**
+ * How many VMs an app is to have for a release: none for a static one, whose files the control plane serves. Never more
+ * than its range allows, whoever wrote the number. One under the range stays: going up is asked for first (autoscale.ts).
+ */
+export const replicasOf = (a: Pick<AppRow, 'replicas' | 'autoscale'>, d: Pick<DeploymentRow, 'source'>): number =>
+  (isSite(d.source) ? 0 : Math.min(MAX_REPLICAS, a.autoscale?.max ?? MAX_REPLICAS, Math.max(1, a.replicas)));
 
 /** The live VM's state as appStateOf reads it. */
 export async function liveVmState(sandboxId: string | null): Promise<string | null> {
@@ -170,46 +189,62 @@ export async function healthOf(appIds: string[]): Promise<Map<string, Health>> {
     : { health: k.health, restarting: k.detail === RESTARTING || k.detail === COLD_RESTART }]));
 }
 
-/** The VMs that serve an app, as appStateOf reads them: the state of the one worst off, asleep only when all are. */
-async function servingState(a: AppRow): Promise<{ vm: string | null; short: boolean } & Health> {
-  const { health = 'unknown', restarting = false, several = false } = (await healthOf([a.id])).get(a.id) ?? {};
-  const rows = several ? await db.select({ state: sandboxes.state, deletedAt: sandboxes.deletedAt }).from(appVms)
-    .leftJoin(sandboxes, eq(sandboxes.id, appVms.sandboxId)).where(and(eq(appVms.appId, a.id), eq(appVms.state, 'serving'), eq(appVms.deploymentId, a.currentDeploymentId ?? ''))) : [];
-  // Of several with none that serves, the one the app's row names is not asked: it does not serve either.
-  const states = !several ? [await liveVmState(a.currentSandboxId)]
-    : rows.length ? rows.map((r) => (!r.state || r.deletedAt ? 'gone' : r.state)) : [a.currentSandboxId ? 'gone' : null];
-  const sleeps = (a.sleepAfterMinutes ?? 0) > 0 && states.includes('running') ? states.filter((x) => x !== 'stopped') : states;
-  return {
-    vm: sleeps.find((x) => x === 'gone') ?? sleeps.find((x) => x !== 'running') ?? sleeps[0]!, health, restarting,
-    short: !!a.currentSandboxId && states.length < Math.min(MAX_REPLICAS, a.replicas),
-  };
+/** The VMs that serve each of these apps, as appStateOf reads them: the state of the one worst off, asleep only when all are. */
+async function servingStates(list: AppRow[]): Promise<Map<string, { vm: string | null; short: boolean } & Health>> {
+  const known = await healthOf(list.map((a) => a.id));
+  const several = list.filter((a) => known.get(a.id)?.several), one = list.flatMap((a) => (!known.get(a.id)?.several && a.currentSandboxId) || []);
+  const vm = { id: sandboxes.id, state: sandboxes.state, deletedAt: sandboxes.deletedAt };
+  const [named, rows] = await Promise.all([
+    one.length ? db.select(vm).from(sandboxes).where(inArray(sandboxes.id, one)).limit(one.length) : [],
+    several.length ? db.select({ ...vm, appId: appVms.appId, deploymentId: appVms.deploymentId }).from(appVms).leftJoin(sandboxes, eq(sandboxes.id, appVms.sandboxId))
+      .where(and(inArray(appVms.appId, several.map((a) => a.id)), eq(appVms.state, 'serving'))) : [],
+  ]);
+  const stateOf = (s?: { state: string | null; deletedAt: Date | null }) => (!s?.state || s.deletedAt ? 'gone' : s.state);
+  return new Map(list.map((a) => {
+    const { health = 'unknown', restarting = false, several: many = false } = known.get(a.id) ?? {};
+    const mine = many ? rows.filter((r) => r.appId === a.id && r.deploymentId === a.currentDeploymentId) : [];
+    // Of several with none that serves, the one the app's row names is not asked: it does not serve either.
+    const states = many && mine.length ? mine.map(stateOf) : [!a.currentSandboxId ? null : many ? 'gone' : stateOf(named.find((s) => s.id === a.currentSandboxId))];
+    const sleeps = sleepMinutesOf(a) > 0 && states.includes('running') ? states.filter((x) => x !== 'stopped') : states;
+    return [a.id, {
+      vm: sleeps.find((x) => x === 'gone') ?? sleeps.find((x) => x !== 'running') ?? sleeps[0]!, health, restarting,
+      short: !!a.currentSandboxId && states.length < Math.min(MAX_REPLICAS, a.autoscale?.min ?? a.replicas),
+    }];
+  }));
 }
 
 /**
  * Write the app's state from the facts as they are now. Called after anything
  * that can change it; a refresh that raced another is put right by the next
- * health pass (apps/monitor.ts), which calls it for every app.
+ * health pass (apps/monitor.ts), which does it for every app.
  */
-export async function refreshAppState(appId: string): Promise<AppState | null> {
-  const [a] = await dbGlobal.select().from(apps).where(and(eq(apps.id, appId), isNull(apps.deletedAt))).limit(1);
-  if (!a) return null;
-  const [[pending], [latest], now, [live]] = await Promise.all([
-    db.select({ id: appDeployments.id }).from(appDeployments)
-      .where(and(eq(appDeployments.appId, appId), inArray(appDeployments.status, PENDING as string[]))).limit(1),
-    db.select({ status: appDeployments.status }).from(appDeployments)
-      .where(and(eq(appDeployments.appId, appId), sql`${appDeployments.status} <> 'cancelled'`)).orderBy(desc(appDeployments.seq)).limit(1),
-    servingState(a),
-    db.select({ siteId: appDeployments.siteId }).from(appDeployments).where(eq(appDeployments.id, a.currentDeploymentId ?? '')).limit(1),
+export const refreshAppState = async (appId: string): Promise<AppState | null> => (await refreshAppStates([appId])).get(appId) ?? null;
+/** The same for many apps, in no more queries than for one. An app that is deleted has none. */
+export async function refreshAppStates(ids: string[]): Promise<Map<string, AppState>> {
+  const list = ids.length ? await dbGlobal.select().from(apps).where(and(inArray(apps.id, ids), isNull(apps.deletedAt))).limit(ids.length) : [];
+  if (!list.length) return new Map();
+  const [releases, serving] = await Promise.all([
+    db.execute(sql`SELECT a.id,
+        EXISTS (SELECT 1 FROM app_deployments d WHERE d.app_id = a.id AND d.status IN (${sql.join(PENDING.map((s) => sql`${s}`), sql`, `)})) AS pending,
+        (SELECT d.status FROM app_deployments d WHERE d.app_id = a.id AND d.status <> 'cancelled' ORDER BY d.seq DESC LIMIT 1) AS latest,
+        EXISTS (SELECT 1 FROM app_deployments d WHERE d.id = a.live AND d.site_id IS NOT NULL) AS static
+      FROM unnest(${sql.param(list.map((a) => a.id))}::text[], ${sql.param(list.map((a) => a.currentDeploymentId ?? ''))}::text[]) AS a(id, live)`) as unknown as Promise<{ id: string; pending: boolean; latest: DeploymentStatus | null; static: boolean }[]>,
+    servingStates(list),
   ]);
-  const state = appStateOf({
-    stopped: !!a.stoppedAt, pending: !!pending, latest: latest ?? null, vm: now.vm, health: now.health, short: now.short,
-    sleepEnabled: (a.sleepAfterMinutes ?? 0) > 0 && !now.restarting,
-    isStatic: !!live?.siteId,
-  });
-  if (state !== a.state) {
-    await dbGlobal.update(apps).set({ state }).where(and(eq(apps.id, appId), isNull(apps.deletedAt)));
+  const of = new Map(releases.map((r) => [r.id, r])), states = new Map<string, AppState>();
+  for (const a of list) {
+    const r = of.get(a.id)!, now = serving.get(a.id)!;
+    states.set(a.id, appStateOf({
+      stopped: !!a.stoppedAt, pending: r.pending, latest: r.latest ? { status: r.latest } : null, vm: now.vm, health: now.health, short: now.short,
+      sleepEnabled: sleepMinutesOf(a) > 0 && !now.restarting,
+      isStatic: r.static,
+    }));
   }
-  return state;
+  for (const state of new Set(states.values())) {
+    const moved = list.filter((a) => a.state !== state && states.get(a.id) === state).map((a) => a.id);
+    if (moved.length) await dbGlobal.update(apps).set({ state }).where(and(inArray(apps.id, moved), isNull(apps.deletedAt)));
+  }
+  return states;
 }
 
 /** Whether an HTTP status passes the health check. */

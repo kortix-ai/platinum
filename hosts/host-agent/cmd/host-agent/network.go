@@ -234,6 +234,7 @@ func guestMAC(n int) string {
 func releaseIP(o int) {
 	ipMu.Lock()
 	delete(usedIPs, o)
+	delete(liveHeldIP, o) // no hypervisor is on it any more
 	ipMu.Unlock()
 }
 
@@ -303,7 +304,8 @@ func createTapLink(tapName string) error {
 	// first, so it can never reach this new TAP.
 	claimDeferredTeardown(tapName)
 	delLinkIfPresent(tapName)
-	if out, err := exec.Command("ip", "tuntap", "add", "dev", tapName, "mode", "tap").CombinedOutput(); err != nil {
+	// `ip tuntap add`, or the same TAP made natively with PT_NET_NOSPAWN=1 (net_nospawn.go).
+	if out, err := tapCreate(tapName, false); err != nil {
 		return fmt.Errorf("ip tuntap add %s: %w: %s", tapName, err, out)
 	}
 	return nil
@@ -313,11 +315,9 @@ func createTapLink(tapName string) error {
 // already be staged: from here on its frames cross the bridge.
 func joinTapBridge(tapName string) error {
 	// One `ip` process runs both, in order: master, then up. `ip -batch` stops at
-	// the first failing line and exits non-zero.
-	if out, err := ipBatch(
-		fmt.Sprintf("link set dev %s master %s", tapName, bridgeName),
-		fmt.Sprintf("link set dev %s up", tapName),
-	); err != nil {
+	// the first failing line and exits non-zero. With PT_NET_NOSPAWN=1 the two are
+	// rtnetlink requests in the same order (net_nospawn.go).
+	if out, err := tapJoinUp(tapName); err != nil {
 		return fmt.Errorf("join %s to %s: %w: %s", tapName, bridgeName, err, out)
 	}
 	return nil
@@ -425,7 +425,7 @@ func linkExists(name string) bool {
 // then setupTAP) inside its network_setup phase (lane p50 77 ms, 2026-10-28).
 func delLinkIfPresent(name string) {
 	if linkExists(name) {
-		exec.Command("ip", "link", "del", "dev", name).Run()
+		linkDel(name) // `ip link del`, or RTM_DELLINK with PT_NET_NOSPAWN=1 (net_nospawn.go)
 	}
 }
 
@@ -448,10 +448,9 @@ func ipBatch(lines ...string) ([]byte, error) {
 func setupTAPDetached(tapName, mac string) error {
 	claimDeferredTeardown(tapName) // teardown_yield.go, as createTapLink
 	delLinkIfPresent(tapName)
-	if out, err := ipBatch(
-		fmt.Sprintf("tuntap add dev %s mode tap", tapName),
-		fmt.Sprintf("link set dev %s up", tapName),
-	); err != nil {
+	// One `ip -batch` (tuntap add, then up), or the same two natively with
+	// PT_NET_NOSPAWN=1 (net_nospawn.go): this is a restore's tapup=.
+	if out, err := tapCreate(tapName, true); err != nil {
 		return fmt.Errorf("create detached %s: %w: %s", tapName, err, out)
 	}
 	if err := fairShareAttachTap(tapName, mac); err != nil {
@@ -495,7 +494,7 @@ func attachTAPBridge(tapName string, binds ...l2iso.Binding) error {
 // order. A start's or resume's own TAP cleanup (a stale TAP before setupTAP,
 // a start that fails before its VM is registered) uses it, so that cleanup
 // never waits behind other starts. A start that fails after registering is
-// stopped through teardownVM, which yields: that create has already failed.
+// stopped through endVM, which yields: that create has already failed.
 func teardownTAP(tapName string) { teardownTAPOrdered(tapName, false) }
 
 // teardownTAPBehindStarts is teardownTAP for a VM that is going away (a

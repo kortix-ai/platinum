@@ -12,10 +12,7 @@ import (
 // A limit lowered under a full cache frees at most passMax per eviction, so a
 // cache far over its limit never unlinks in one burst.
 func TestL1SizeEvictionIsBoundedPerPass(t *testing.T) {
-	l, err := NewL1(t.TempDir(), 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	l := openScanned(t, t.TempDir())
 	raw := bytes.Repeat([]byte{1}, 4096)
 	for i := 0; i < 20; i++ {
 		if err := l.InsertDurable("org", strings.Repeat(fmt.Sprintf("%02x", i), 32), raw); err != nil {
@@ -43,6 +40,7 @@ func TestL1DeriveMaxLoopAsksAfterScan(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	t.Cleanup(l.awaitScan)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	got := make(chan bool, 4)

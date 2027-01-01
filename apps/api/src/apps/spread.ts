@@ -30,20 +30,25 @@ export function pick<V extends { sbxId: string }>(vms: V[], openTo: (sbxId: stri
 /** How long this process sends an app's visitors elsewhere after it could not reach one of its VMs. The monitor's next look says more. */
 export const SHUN_MS = 10_000;
 const SHUNNED_MAX = 10_000;
+/** By VM, and by VM and port. */
 const shunned = new Map<string, number>();
-export function shun(sbxId: string, now = Date.now()): void {
+/**
+ * With `port`, nothing listens on that one: a VM whose second port is closed goes on being chosen for its main one.
+ * Without, it is the VM or its host that cannot be reached, on any port.
+ */
+export function shun(sbxId: string, port?: number, now = Date.now()): void {
   if (shunned.size >= SHUNNED_MAX) {
     for (const [id, until] of shunned) if (until <= now) shunned.delete(id);
     if (shunned.size >= SHUNNED_MAX) shunned.clear();
   }
-  shunned.set(sbxId, now + SHUN_MS);
+  shunned.set(port === undefined ? sbxId : `${sbxId}:${port}`, now + SHUN_MS);
 }
 /** Test seam. */
 export const __forgetShunnedForTests = (): void => shunned.clear();
-export function isShunned(sbxId: string, now = Date.now()): boolean {
-  const until = shunned.get(sbxId);
-  if (until === undefined) return false;
-  if (until > now) return true;
-  shunned.delete(sbxId);
-  return false;
+export function isShunned(sbxId: string, port: number, now = Date.now()): boolean {
+  return [sbxId, `${sbxId}:${port}`].some((key) => {
+    const until = shunned.get(key);
+    if (until !== undefined && until <= now) shunned.delete(key);
+    return until !== undefined && until > now;
+  });
 }

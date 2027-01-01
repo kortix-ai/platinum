@@ -268,6 +268,7 @@ type Store struct {
 	eviction         *evictionRun
 	remove           func(string) error
 	rename           func(string, string) error
+	syncDir          func(string) error
 	diskAvailable    func(string) (int64, error)
 	diskTotal        func(string) (int64, error)
 	diskInodes       func(string) (int64, int64, error)
@@ -433,6 +434,7 @@ func NewStore(cfg StoreConfig, verify VerifyFunc) (*Store, error) {
 		evicting:            make(map[string]chan struct{}),
 		remove:              os.Remove,
 		rename:              os.Rename,
+		syncDir:             syncDir,
 		diskAvailable:       cfg.DiskAvailableBytes,
 		diskTotal:           cfg.DiskTotalBytes,
 		diskInodes:          cfg.DiskInodes,
@@ -852,6 +854,17 @@ func (s *Store) PutClass(ctx context.Context, sha string, r io.Reader, class str
 		return false, 0, err
 	}
 	if exists && valid {
+		s.mu.Lock()
+		_, indexed := s.entries[sha]
+		s.mu.Unlock()
+		if !indexed {
+			// A file this store did not publish: one whose directory did not
+			// sync and that could not be removed either.
+			if err := s.syncDir(filepath.Dir(path)); err != nil {
+				s.noteDiskFailure(err)
+				return false, 0, fmt.Errorf("regional cache: sync chunk directory: %w", err)
+			}
+		}
 		if err := s.reconcileExisting(ctx, sha, existingSize, classIdx); err != nil {
 			return false, 0, err
 		}
@@ -918,6 +931,13 @@ func (s *Store) PutClass(ctx context.Context, sha string, r io.Reader, class str
 		s.noteDiskFailure(err)
 		return false, 0, fmt.Errorf("regional cache: publish chunk: %w", err)
 	}
+	// A pinned write is acknowledged on this answer. Until the directory is on
+	// disk too, a power cut can take the name of a file whose bytes survive.
+	if err := s.syncDir(dir); err != nil {
+		s.noteDiskFailure(err)
+		s.dropUnsynced(sha, path)
+		return false, 0, fmt.Errorf("regional cache: sync chunk directory: %w", err)
+	}
 	s.mu.Lock()
 	if old, ok := s.entries[sha]; ok {
 		s.removeEntryLocked(sha, old)
@@ -934,11 +954,28 @@ func (s *Store) PutClass(ctx context.Context, sha string, r io.Reader, class str
 	created = true
 	s.mu.Unlock()
 	s.noteDiskSuccess()
-	if d, err := os.Open(dir); err == nil {
-		_ = d.Sync()
-		_ = d.Close()
-	}
 	return created, size, nil
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+	return d.Sync()
+}
+
+// dropUnsynced takes back a publication whose directory did not sync: left
+// in place, the writer's next try would find it and be told it is stored.
+func (s *Store) dropUnsynced(sha, path string) {
+	_ = os.Remove(path)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if old, ok := s.entries[sha]; ok { // the copy this one replaced
+		s.removeEntryLocked(sha, old)
+		s.used -= old.size
+	}
 }
 
 // inspectExisting reads one stable inode snapshot. Atomic replacement or
