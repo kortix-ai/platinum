@@ -1,0 +1,64 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "docs-chrome",
+  "pr": 4093,
+  "commit": "fa95b9ac14fe9b38631db398306cba23b844a971",
+  "claim": "The docs say how much of a page is read, mark the open section in the sidebar and in the list of headings, and put date and actions on 1 row.",
+  "metrics": [
+    {
+      "name": "share of the page read, shown beside the headings of /docs/sandboxes",
+      "unit": "numbers",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "Chromium on a production build at 1440x1000, main b95a2dd65 against this commit: count of .pt-toc-pct, scrolled half way; it said 63%"
+    },
+    {
+      "name": "headings of /docs/sandboxes with a mark of their own",
+      "unit": "marks",
+      "before": 0,
+      "after": 10,
+      "n": 1,
+      "where": "local",
+      "source": "Chromium on a production build at 1440x1000, main b95a2dd65 against this commit: count of .pt-toc-mark"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/web/test/docs-toc.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/docs-toc.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's list: 1 pass, 1 fail. The rows have no mark and there is no share"
+    },
+    {
+      "id": "verify/giga/checks_web_docs_seo.py::web.docs_seo",
+      "kind": "giga",
+      "command": "verify/giga run against `next start` of a production build of this commit on a Linux machine: web.docs_seo",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "fa95b9ac14fe9b38631db398306cba23b844a971",
+      "result": "pass",
+      "detail": "web.docs_seo and web.site_chrome pass: titles, sitemap and the shared header are as before.",
+      "source": "verify/giga run against `next start` of a production build of this commit on a Linux machine: web.docs_seo web.site_chrome"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the canvas of the /docs hero on a slow machine",
+      "why": "only looked at in a desktop browser"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge"
+    }
+  ],
+  "rollback": "Revert the commits. Only the docs pages change."
+}
