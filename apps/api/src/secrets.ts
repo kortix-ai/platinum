@@ -2,18 +2,16 @@
 // (right now: cloud-provider credentials per cloud_providers row). The key
 // lives outside the DB so that a DB compromise alone doesn't disclose creds.
 //
-// PT_SECRETS_KEY format: 64 hex chars (32 bytes). If unset on boot we
-// generate one and fail loud — operator must commit it to /etc/platinum.env so
-// it survives restarts.
+// PT_SECRETS_KEY format: 64 hex chars (32 bytes). If unset we fail loud: the
+// operator makes one and puts it in /etc/platinum.env so it survives restarts.
 //
 // ROTATION. PT_SECRETS_PREVIOUS_KEY (optional, same format) is the key being
 // rotated away from. Every new seal uses PT_SECRETS_KEY; a ciphertext that
 // PT_SECRETS_KEY does not open is tried once under the previous key, so rows
-// sealed before the switch keep opening while they are re-sealed:
-//   1. PT_SECRETS_PREVIOUS_KEY = the old key, PT_SECRETS_KEY = a new one. Deploy.
-//   2. Re-seal the stored rows. webhooks.secret_enc:
-//      scripts/backfill-webhook-enc.ts (it re-keys every row the old key opens).
-//   3. Remove PT_SECRETS_PREVIOUS_KEY once nothing opens only under it. Deploy.
+// sealed before the switch keep opening while they are re-sealed. The steps, with
+// the deploys they need, are in docs/env-management.md, "Replace PT_SECRETS_KEY";
+// scripts/rekey-secrets.ts seals the rows again, and rekey/rekey.ts knows every
+// place that has one (a new `_enc` column has to be named there).
 // The name is not PT_SECRETS_KEY_<x>: that prefix is the v2 org-secret keyring's
 // (orgSecrets/crypto.ts parseKeyring), which would load it as a kid.
 //
@@ -32,12 +30,9 @@ export type SecretKeys = { current: Buffer; previous: Buffer | null };
 export function parseSecretKeys(env: Record<string, string | undefined> = process.env): SecretKeys {
   const raw = env.PT_SECRETS_KEY;
   if (!raw) {
-    // Fail loud with a generated example so the operator can paste it in.
-    const sample = randomBytes(32).toString('hex');
     throw new Error(
-      `PT_SECRETS_KEY is required for stored-secret encryption. Add to /etc/platinum.env:\n` +
-      `  PT_SECRETS_KEY=${sample}\n` +
-      `and restart the control plane. Changing it without PT_SECRETS_PREVIOUS_KEY set to the old value ` +
+      `PT_SECRETS_KEY is required for stored-secret encryption. Add it to /etc/platinum.env ` +
+      `(64 hex chars, made with: openssl rand -hex 32) and restart the control plane. Changing it without PT_SECRETS_PREVIOUS_KEY set to the old value ` +
       `leaves every stored row unreadable (see the ROTATION note in secrets.ts).`
     );
   }

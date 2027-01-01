@@ -19,9 +19,9 @@ const ROUTE_CHANNEL = 'pt_app_route';
 /** Tells the other processes; unset until installAccessChangeWake (server.ts), and then only the sweep covers them. */
 let tell: typeof DbWake.publishDbWake | null = null;
 
-/** Call it once the change has committed. */
-export function accessChanged(app: { id: string; slug: string }, reason: string): void {
-  evictAppRoute(app, reason);
+/** Call it once the change has committed. `rule`: the app's from now on (accessRule), unless it was deleted. */
+export function accessChanged(app: { id: string; slug: string }, reason: string, rule?: string): void {
+  evictAppRoute(app, reason, rule);
   tell?.(CHANNEL, { id: app.id, slug: app.slug });
 }
 

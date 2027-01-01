@@ -394,7 +394,7 @@ function solverDown(code: SolverCode): boolean {
 // ── a solve ─────────────────────────────────────────────────────────────────
 
 type SolveRow = typeof browserCaptchaSolves.$inferSelect;
-const solutionAad = (orgId: string, id: string) => Buffer.from(`browser-captcha:${orgId}:${id}`);
+export const solutionAad = (orgId: string, id: string) => Buffer.from(`browser-captcha:${orgId}:${id}`);
 
 export type SolveOutcome =
   | { id: string; status: 'solved'; type: CaptchaType; solution: Solution; price_usd: number }
