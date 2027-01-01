@@ -628,7 +628,7 @@ const proxyServe = (port: number, tls?: { cert: string; key: string }) => Bun.se
       const ok = srv.upgrade(req, {
         data: { upstreamUrl: `tcp://${target.hostname}:${target.port}`, upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0, prepared, release },
       });
-      if (!ok) { prepared.close(); release(); return new Response('upgrade failed', { status: 500 }); }
+      if (!ok) { prepared.close(1011, 'client upgrade failed'); release(); return new Response('upgrade failed', { status: 500 }); }
       console.log(`[edge-tcp] ${host} → ${target.hostname}:${target.port} open ${(performance.now() - start).toFixed(1)}ms claim=${tcpClaim?.ok ? 'ok' : tcpClaim?.reason}`);
       return undefined as any;
     }
@@ -664,7 +664,7 @@ async function upgradeToGuest(req: Request, srv: import('bun').Server<WSData>, c
   const release = c.direct?.release ? () => { if (released) return; released = true; admitted(); c.direct!.release!(); } : admitted;
   const prepareTo = (url: string, signal: AbortSignal) => prepareWsProxy({
     upstreamUrl: url, upstreamHeaders: fwHeaders, pendingFromClient: [], pendingBytes: 0,
-  }, { pendingBufferBytes: PENDING_BUFFER_BYTES, sandboxKey: parsed.shortId }, signal);
+  }, { sandboxKey: parsed.shortId }, signal);
   let prepared: Awaited<ReturnType<typeof prepareWsProxy>>;
   try {
     if (justWoke || !GUEST_RECHECK_MS) {
