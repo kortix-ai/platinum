@@ -328,9 +328,9 @@ dbTest('what it may change of its app, and what not', async () => {
   await pg`UPDATE apps SET source = ${pg.json({ kind: 'image', image: 'web:1' })} WHERE id = ${id}`;
   await refused('POST', '/rollback', { to_release: 1 });
 
-  const r = await call(token, 'PATCH', `/v1/apps/${id}`, { runtime_env: { MINE: { value: 'x' } }, env_mode: 'merge', cpu: 2, health_path: '/up', watch_paths: ['web/**'] });
+  const r = await call(token, 'PATCH', `/v1/apps/${id}`, { runtime_env: { MINE: { value: 'x' } }, env_mode: 'merge', cpu: 2, health_path: '/up', health_cmd: ['true'] });
   expect(r.status).toBe(200);
-  expect(await row()).toMatchObject({ cpu: 2, health_path: '/up', watch_paths: ['web/**'], runtime_env: { ...was.runtime_env, MINE: { value: 'x' } } });
+  expect(await row()).toMatchObject({ cpu: 2, health_path: '/up', health_cmd: ['true'], runtime_env: { ...was.runtime_env, MINE: { value: 'x' } } });
 }, 60_000);
 
 /** The fields of an edit that such a key is refused, and why. */
