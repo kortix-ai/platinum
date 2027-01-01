@@ -123,6 +123,9 @@
 .ap-row-age { text-align: right; white-space: nowrap; }
 .ap-row-act { position: relative; z-index: 1; min-width: 32px; min-height: 32px; }
 .ap-row .ap-meta { flex-wrap: nowrap; max-width: 100%; white-space: nowrap; overflow: hidden; }
+/* Beside a commit's message, which gives way when the line is too long, a branch and an author keep their width up to a quarter of it. */
+.ap-row-main > .ap-meta:has(> .truncate) { width: 100%; }
+.ap-row-main > .ap-meta > .truncate ~ .ap-meta-item { flex: none; max-width: min(26ch, 25%); }
 
 /* alerts: a switch, what sets it off, how it is now; its settings open under it */
 .ap-alert { border-bottom: 1px solid var(--dx-line); }

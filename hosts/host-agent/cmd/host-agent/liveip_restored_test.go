@@ -77,6 +77,7 @@ func startDecoyCH(t *testing.T, chArgs ...string) {
 		_ = cmd.Process.Kill()
 		_, _ = cmd.Process.Wait()
 	})
+	own(t, cmd.Process.Pid)
 	// The scan reads /proc/<pid>/cmdline; give the kernel a moment to publish it.
 	deadline := time.Now().Add(3 * time.Second)
 	for time.Now().Before(deadline) {

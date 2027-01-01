@@ -819,8 +819,8 @@ const HeartbeatBody = z.object({
   // still has in progress and the list lacks died with an earlier process
   // (failVolCommandsOfDeadAgent).
   heldCommands: z.array(z.string().max(64)).max(2000).nullish(),
-  // Sandboxes whose cloud-hypervisor survived SIGKILL and is still alive here
-  // (host-agent wedged_vmm.go: the 6.8.0-88 UFFD-release deadlock). /start
+  // Sandboxes whose cloud-hypervisor was killed here and has not ended
+  // (host-agent vm_end.go: the 6.8.0-88 UFFD-release deadlock). /start
   // relocates a listed box through its S3 stop-snap, or refuses it with
   // host_wedged_for_sandbox, instead of sending it a start this host can never
   // complete (wedgedSandbox.ts). Malformed is dropped like an absent field.
@@ -3471,6 +3471,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
                  )) ELSE '{}'::jsonb END)
              || (CASE WHEN v.cpu_usage IS NOT NULL THEN jsonb_build_object('res', jsonb_build_object(
                    'cpuUsageUsec', v.cpu_usage, 'memCurrentBytes', v.mem, 'at', ${statsAt}::text,
+                   -- From when cpuPct is the average: the report before, which is longer ago if one was missed.
+                   'since', s.metadata->'res'->'at',
                    -- memLimitBytes is memory.max for the same scope, so a
                    -- consumer has a denominator from the same domain as
                    -- memCurrentBytes. COALESCE keeps the last known limit when

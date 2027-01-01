@@ -19,6 +19,8 @@ runs there on 127.0.0.1 instead (see _box for why); every assertion is the same.
                                    completion answers 200 under the public id with a positive
                                    usage.cost, served by Morph (morph-ergo). One completion of at most
                                    256 output tokens: under $0.01 a run.
+  inference.ergo_fallback          Ergo's second vendor alone (the operator's x-platinum-upstream header) answers a plain and a
+                                   streamed completion under ergo-1.0. Skip where the target has no key for it.
 """
 import base64
 import contextlib
@@ -54,6 +56,8 @@ class H(http.server.BaseHTTPRequestHandler):
                                 "auth": bool(self.headers.get("authorization"))}) + "\n")
         if not self.path.endswith("/chat/completions"):
             return self._json(404, {"error": {"message": "not found"}})
+        if "giga-424" in json.dumps(body.get("messages")):
+            return self._json(424, {"error": {"message": "a dependency of the box failed", "code": 424}})
         usage = {"prompt_tokens": 9, "completion_tokens": 2, "total_tokens": 11}
         if body.get("stream"):
             self.send_response(200)
@@ -242,6 +246,11 @@ def _lifecycle(ctx, admin, org, before, mark, pid, base, box_log):
             c, b = _chat(ctx, pid)
             if c != 404:
                 raise Fail(f"ungranted org call {i + 1}/3 -> {c}: {str(b)[:160]} (a private model answers 404)")
+        # The box's own dependency failing (424) is an outage, never the caller's error: 503, retryable (KRTX-6358).
+        c, b, _ = ctx.req("POST", "/v1/inference/chat/completions", {"model": pid, "messages": [{"role": "user", "content": "giga-424"}]},
+                          timeout=60, retry_503=False, headers=_as(admin))
+        if c != 503:
+            raise Fail(f"the box answered 424 and the caller got {c}: {str(b)[:160]} (wanted 503)")
         if _listed(ctx, pid):
             raise Fail(f"{pid} is listed in /v1/inference/models for an org that was never granted it")
         row = _listed(ctx, pid, _as(admin))
@@ -365,6 +374,31 @@ def ergo_served(ctx):
     if b.get("model") != ERGO or not isinstance(cost, (int, float)) or cost <= 0:
         raise Fail(f"{ERGO} completion answered model={b.get('model')!r} usage={b.get('usage')!r}")
     ctx.metric("ergo_cost_usd", cost)
+
+
+@check("inference.ergo_fallback", "inference", kind="correctness", cost="light")
+def ergo_fallback(ctx):
+    """Ergo's second vendor itself, not Morph, answers a plain and a streamed completion under ergo-1.0: the operator's
+    x-platinum-upstream header sends the request to that vendor alone. Run it before flags.inference_ergo_fallback goes on."""
+    admin = _operator_key(ctx)
+    if not admin:
+        raise Skip("no operator credential for this target (meta.admin_key_file)")
+    # An API that ignored the header would let Morph answer below, and prove nothing.
+    c, b = _chat(ctx, ERGO, headers={**_as(admin), "x-platinum-upstream": "no-such-vendor"})
+    if c != 503 or "model_unavailable" not in str(b):
+        raise Fail(f"x-platinum-upstream: no-such-vendor -> {c} {str(b)[:200]} (wanted 503 model_unavailable: the header is not honoured)")
+    for stream in (False, True):
+        c, b, _ = ctx.req("POST", "/v1/inference/chat/completions", {
+            "model": ERGO, "max_tokens": 256, "reasoning_effort": "low", "stream": stream,
+            "messages": [{"role": "user", "content": "Reply with OK."}]}, timeout=120, retry_503=False, raw=True,
+            headers={**_as(admin), "x-platinum-upstream": "zen"})
+        text = b.decode("utf-8", "replace") if isinstance(b, bytes) else str(b)
+        if c == 503 and "model_unavailable" in text:
+            raise Skip("this target has no key for Ergo's second vendor")
+        if c != 200 or f'"model":"{ERGO}"' not in text:
+            raise Fail(f"{ERGO} on its second vendor, stream={stream} -> {c} {text[:300]}")
+        if stream and "[DONE]" not in text:
+            raise Fail(f"{ERGO} on its second vendor: the stream did not end with [DONE]: {text[-200:]}")
 
 
 ABLITERATED = {

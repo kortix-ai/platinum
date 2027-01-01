@@ -20,6 +20,8 @@
 
 import { expect, beforeAll, afterAll } from 'bun:test';
 import { Hono } from 'hono';
+import { operationMetrics, operationStageSeconds, syncReliabilityMetrics } from './reliabilityMetrics';
+import { requestScope } from './db/backgroundStatements';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } from './test/factories';
@@ -31,6 +33,7 @@ let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', HOST = '', TPL = '', SBX = '';
 
 const app = new Hono<{ Variables: { auth: any } }>();
+app.use('*', operationMetrics);
 app.use('*', async (c, next) => {
   c.set('auth', { role: 'admin', orgId: ORG, apiKeyId: null, userId: null, scopes: null });
   await next();
@@ -238,4 +241,19 @@ dbTest('a re-expose after a revoke is a new grant and is recorded', async () => 
   await expose(3000, { public: false });
   const after = await auditActions();
   expect(after.slice(before)).toEqual(['sandbox.unexpose', 'sandbox.expose']);
+});
+
+
+dbTest('real expose route charges only actual DB phases and total, not invented storage/host stages', async () => {
+  await reset(); syncReliabilityMetrics(true); operationStageSeconds.reset();
+  try {
+    await requestScope.run(true, () => expose(8787, { public: false }));
+    const labels = (stage: string) => ({ operation: 'expose', stage, outcome: 'ok' });
+    expect(operationStageSeconds.count(labels('api_total'))).toBe(1);
+    expect(operationStageSeconds.count(labels('db_driver_wait'))).toBeGreaterThan(0);
+    expect(operationStageSeconds.count(labels('db_assigned_round_trip'))).toBeGreaterThan(0);
+    expect(operationStageSeconds.count(labels('host_command_wait'))).toBe(0);
+    expect(operationStageSeconds.count(labels('storage_gateway_round_trip'))).toBe(0);
+    expect(operationStageSeconds.render().join('\n')).not.toContain(SBX);
+  } finally { syncReliabilityMetrics(false); operationStageSeconds.reset(); }
 });
