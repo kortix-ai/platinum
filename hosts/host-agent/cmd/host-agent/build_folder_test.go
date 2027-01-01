@@ -323,6 +323,13 @@ func TestSiteFolderFence(t *testing.T) {
 			t.Errorf("%+v: %v, %q, %v", c, s, df, err)
 		}
 	}
+
+	// A host that builds in VMs says that it cannot, and refuses one that comes all the same.
+	t.Setenv(buildRootlessEnv, "1")
+	t.Setenv("PT_BUILD_VM", "1")
+	if _, _, err := startSiteFolder("dist", "cmd_1", siteFolderFence); err == nil || siteFolderCapability() != 0 {
+		t.Errorf("on a host that builds in VMs: %v, siteFolderV %d", err, siteFolderCapability())
+	}
 }
 
 func TestSiteWithRailpack(t *testing.T) {

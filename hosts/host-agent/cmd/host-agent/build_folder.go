@@ -72,8 +72,11 @@ var (
 	siteMaxPacked int64 = 250 << 20
 )
 
+// siteFolderCapability is siteFolderWireVersion on a host that can keep a folder, else 0. One
+// set to build in VMs (PT_BUILD_VM) gets a finished disk from the build, and no image to take a
+// folder out of.
 func siteFolderCapability() int {
-	if !buildRootless() {
+	if !buildRootless() || os.Getenv("PT_BUILD_VM") == "1" {
 		return 0
 	}
 	return siteFolderWireVersion
@@ -95,7 +98,7 @@ func startSiteFolder(dir, commandID, dockerfile string) (*siteFolder, string, er
 	case dir == "" || !fenced:
 		return nil, "", errors.New("a build that keeps a folder must name it, and its Dockerfile behind the fence older agents refuse")
 	case siteFolderCapability() == 0:
-		return nil, "", fmt.Errorf("this host cannot keep a folder of a build: it needs %s=1", buildRootlessEnv)
+		return nil, "", fmt.Errorf("this host cannot keep a folder of a build: it needs %s=1, and no builds in VMs", buildRootlessEnv)
 	}
 	return &siteFolder{dir, commandID}, path, nil
 }
