@@ -31,6 +31,7 @@ const pg = intPg();
 const sha = (c: string) => c.repeat(64).slice(0, 64);
 const FP = 'd'.repeat(64);
 let ORG = '', HOST = '', TPL = '';
+const HOOK = `wh_test_${process.pid}`;
 const sbxIds: string[] = [];
 const volIds: string[] = [];
 
@@ -48,8 +49,15 @@ const post = async (path: string, body?: unknown): Promise<Response> => app.requ
 });
 const attach = (sbx: string, body: Record<string, unknown>) => post(`/v1/sandboxes/${sbx}/volumes/${encodeURIComponent('/data')}`, body);
 
+/** The mount whose next attach the stand-in host fails. */
+let failOnce = '';
+
 /** What the stand-in host sends for a claimed command, as the real one does. */
 function completionOf(c: any) {
+  if (failOnce === (c.payload.mount?.mountId ?? c.payload.attachmentId)) {
+    failOnce = '';
+    return { commandId: c.id, status: 'failed', errorMessage: 'the host could not attach it', result: { code: 'device_open_failed' } };
+  }
   if (c.op === 'volume.mount') {
     const m = c.payload.mount;
     return { commandId: c.id, status: 'done', errorMessage: '',
@@ -72,8 +80,8 @@ const hostLoop = (async () => {
   }
 })();
 
-async function sandbox(): Promise<string> {
-  const id = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST }, { state: 'running' });
+async function sandbox(state = 'running'): Promise<string> {
+  const id = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST }, { state });
   sbxIds.push(id);
   return id;
 }
@@ -108,6 +116,22 @@ async function otherMount(tx: any, volId: string, cols: { exclusive?: boolean; h
              'mounted', ${cols.exclusive ?? false})`;
 }
 
+/** A create that takes `vol` for its sandbox alone, as an exclusive mount or as its root disk: prepared here, its rows written by `create` in its transaction. */
+async function oneWriter(vol: { name: string }, as: 'exclusive' | 'root') {
+  const { prepareRootMount } = await import('../vol/rootVolume');
+  const { prepareMounts } = await import('../vol/mounts');
+  const { writeCreateMounts } = await import('../vol/createMounts');
+  const id = await sandbox();
+  const mount = as === 'root' ? await prepareRootMount(ORG, { volume: vol.name } as any, {} as any, 1, { kind: 'system', id: null } as any)
+    : (await prepareMounts(ORG, [{ mountPath: '/work', volume: vol.name, readOnly: false, subdir: '', exclusive: true } as any], { subimageWaitMs: 0, mayCreateSubdirs: false }))[0]!;
+  return { id, create: (tx: any) => writeCreateMounts(tx, id, ORG, HOST, [mount], TPL, [], false) };
+}
+
+/** `sbxs` had `vol` at /data, a move took it off, and its control plane died: the mounts are only in the move's journal. */
+const movedOff = (vol: { id: string }, sbxs: string[], required = true) => pg`INSERT INTO volume_move_recovery (volume_id, slots, frozen)
+  VALUES (${vol.id}, ${pg.json(sbxs.map((sandboxId) => ({ sandboxId, hostId: HOST, mountPath: '/data', subPath: '', readOnly: false, required })))}, false)`;
+const journalOf = (vol: { id: string }) => pg`SELECT 1 FROM volume_move_recovery WHERE volume_id = ${vol.id}`;
+
 /**
  * Hold `lock` (exclusively, as a delete or an exclusive create takes it) while
  * an attach starts and parks on it, run `under` inside that transaction, then
@@ -118,17 +142,34 @@ async function attachUnderLock(lock: string, sbx: string, body: Record<string, u
   await pg.begin(async (tx: any) => {
     await tx`SELECT pg_advisory_xact_lock(hashtext(${lock}))`;
     res = attach(sbx, body);
-    // The attach reads and prepares outside its transaction, then parks on the lock.
-    for (let i = 0; i < 100; i++) {
-      const [w] = await tx`SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`;
-      if (w.n > 0) break;
-      await Bun.sleep(20);
-    }
+    await parkedOn(lock);
     await under(tx);
   });
   return res;
 }
 
+/** Until something waits for `lock`: the attach reads and prepares outside its transaction, then parks on it. */
+async function parkedOn(lock: string): Promise<void> {
+  for (let i = 0; i < 100; i++) {
+    const [w] = await pg`SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+      AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND objid = (hashtext(${lock})::bigint & 4294967295)::oid`;
+    if (w!.n > 0) return;
+    await Bun.sleep(20);
+  }
+}
+
+/** Until some statement of this database waits for a row lock. */
+async function rowWaiter(): Promise<void> {
+  for (let i = 0; i < 200; i++) {
+    const [w] = await pg`SELECT count(*)::int AS n FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND datname = current_database()`;
+    if (w!.n > 0) return;
+    await Bun.sleep(20);
+  }
+  throw new Error('nothing waited for the row');
+}
+
+/** A sandbox's mounts, as its owner reads them. */
+const mountsOf = async (sbx: string) => ((await (await app.request(`/v1/sandboxes/${sbx}/volumes`)).json()) as any).mounts as any[];
 const liveRows = (sbx: string) => pg`SELECT id, state FROM volume_mounts WHERE sandbox_id = ${sbx} AND unmounted_at IS NULL`;
 const commandsOf = (sbx: string) => pg`SELECT id, op FROM host_commands WHERE sandbox_id = ${sbx}`;
 
@@ -139,11 +180,14 @@ beforeAll(async () => {
   HOST = await makeHost(pg, { state: 'ready' });
   await pg`UPDATE hosts SET vol_v = 5, vol_config_fingerprint = ${FP},
              metadata = coalesce(metadata, '{}'::jsonb) || '{"sharedfsV": 1}'::jsonb WHERE id = ${HOST}`;
+  await pg`INSERT INTO webhooks (id, org_id, url, events) VALUES (${HOOK}, ${ORG}, 'http://127.0.0.1:9/hook', '["sandbox.volume_mount_updated"]'::jsonb)`;
 });
 
 afterAll(async () => {
   running = false; await hostLoop;
   if (!DB_READY) return pg.end();
+  await pg`DELETE FROM webhook_deliveries WHERE webhook_id = ${HOOK}`;
+  await pg`DELETE FROM webhooks WHERE id = ${HOOK}`;
   await pg`DELETE FROM volume_mounts WHERE sandbox_id IN ${pg(sbxIds)} OR volume_id IN ${pg(volIds)}`;
   await pg`DELETE FROM host_commands WHERE host_id = ${HOST}`;
   await pg`DELETE FROM volume_commits WHERE volume_id IN ${pg(volIds)}`;
@@ -196,6 +240,148 @@ dbTest('an exclusive mount that lands while the attach waits refuses it (409 vol
     expect(((await res.json()) as any).code).toBe('volume_in_use');
     expect(await liveRows(sbx)).toHaveLength(0);
     expect(await commandsOf(sbx)).toHaveLength(0);
+  }
+}, 30_000);
+
+dbTest('a sandbox created on the volume as its root disk while the attach waits stays its one writer: the attach is refused, unless it is pinned to a version', async () => {
+  const { prepareRootMount } = await import('../vol/rootVolume');
+  const { writeCreateMounts } = await import('../vol/createMounts');
+  const { db } = await import('../db/client');
+  for (const [name, body, status] of [
+    ['read-write', {}, 409], ['optional', { required: false }, 409], ['read-only', { read_only: true }, 409], ['pinned', { read_only: true, ref: '' }, 201],
+  ] as Array<[string, Record<string, unknown>, number]>) {
+    const vol = await blockVolume();
+    const [sbx, boots] = [await sandbox(), await sandbox()];
+    const root = await prepareRootMount(ORG, { volume: vol.name } as any, {} as any, 1, { kind: 'system', id: null } as any);
+    // The create's own transaction: its lock, its row and its checks. The attach prepares beside it and sees no root disk yet.
+    let res!: Promise<Response>;
+    await db.transaction(async (tx: any) => {
+      await writeCreateMounts(tx, boots, ORG, HOST, [root], TPL, [], false);
+      res = attach(sbx, { volume: vol.name, ...body, ...('ref' in body ? { ref: vol.head } : {}) });
+      await parkedOn(`rootvol:${vol.id}`);
+    });
+    const r = await res;
+    expect(r.status, `${name}: ${await r.clone().text()}`).toBe(status);
+    if (status === 409) expect(((await r.json()) as any).code, name).toBe('root_volume_in_use');
+    expect((await liveRows(boots)).length, name).toBe(1);
+    expect((await liveRows(sbx)).length, name).toBe(status === 409 ? 0 : 1);
+    expect((await commandsOf(sbx)).length, name).toBe(status === 409 ? 0 : 1);
+  }
+}, 60_000);
+
+// A volume that changes between block and shared is off its sandboxes for a
+// moment. The move, or the next pass over its journal when its control plane
+// died, puts each mount back.
+dbTest('a mount a move puts back never lands beside a sandbox that took the volume for itself meanwhile: it waits, and its owner reads why', async () => {
+  const { recoverVolumeMoves } = await import('../vol/driveToShared');
+  const { volMountsForCommand } = await import('../vol/mounts');
+  const { db } = await import('../db/client');
+  for (const as of ['exclusive', 'root'] as const) for (const state of ['running', 'stopped'] as const) for (const required of [true, false])
+    for (const when of ['before it is prepared', 'once it is prepared', 'while it waits for the volume'] as const) {
+      const name = `${as}, ${when}: ${state}, ${required ? 'required' : 'optional'}`;
+      const vol = await blockVolume();
+      const sbx = await sandbox(state);
+      const other = await oneWriter(vol, as);
+      await movedOff(vol, [sbx], required);
+      let back!: Promise<void>;
+      if (when === 'before it is prepared') {
+        await db.transaction(other.create);
+        back = recoverVolumeMoves();
+      } else if (when === 'once it is prepared') {
+        await pg.begin(async (tx: any) => {
+          await tx`SELECT 1 FROM sandboxes WHERE id = ${sbx} FOR UPDATE`;
+          back = recoverVolumeMoves();
+          await rowWaiter();
+          await db.transaction(other.create);
+        });
+      } else {
+        await db.transaction(async (tx: any) => { await other.create(tx); back = recoverVolumeMoves(); await parkedOn(`rootvol:${vol.id}`); });
+      }
+      await back;
+      const mounts = await mountsOf(sbx);
+      expect(mounts, name).toHaveLength(1);
+      expect(mounts[0], name).toMatchObject({ mount_path: '/data', required, attempts: 0, state: state === 'stopped' ? 'parked' : 'pending', retry_at: state === 'stopped' ? null : expect.any(String),
+        code: as === 'root' ? 'root_volume_in_use' : 'volume_in_use', error: expect.stringContaining(as === 'root' ? 'root disk' : 'mounted exclusively') });
+      expect(await commandsOf(sbx), name).toHaveLength(0);
+      // A start opens every mount it finds but one that waits.
+      if (state === 'stopped') expect((await db.transaction((tx: any) => volMountsForCommand(tx, sbx, HOST, 'sandbox.start', true))).volMounts ?? [], name).toEqual([]);
+      expect(await journalOf(vol), name).toHaveLength(0);
+    }
+  // A mount that waits is settled for the passes that come back for another of the same move.
+  const vol = await blockVolume();
+  const [waits, starting] = [await sandbox(), await sandbox('starting')];
+  await db.transaction((await oneWriter(vol, 'exclusive')).create);
+  await movedOff(vol, [waits, starting]);
+  await recoverVolumeMoves();
+  expect([(await mountsOf(waits)).length, (await mountsOf(starting)).length, (await journalOf(vol)).length]).toEqual([1, 0, 1]);
+  await pg`UPDATE sandboxes SET state = 'running' WHERE id = ${starting}`;
+  await recoverVolumeMoves();
+  expect([(await mountsOf(waits)).length, (await mountsOf(starting)).length, (await journalOf(vol)).length]).toEqual([1, 1, 0]);
+}, 120_000);
+
+dbTest('a mount that waits since a move is attached once the volume is free, waits on when its host fails it, and stays gone once its owner detached it', async () => {
+  const { recoverVolumeMoves } = await import('../vol/driveToShared');
+  const { onSandboxState } = await import('../vol/mounts');
+  const { retryHeldMounts } = await import('../vol/optionalMounts');
+  const { db } = await import('../db/client');
+  /** The retry loop's next look at `id`, and the mount after it. */
+  const retry = async (sbx: string, id: string) => {
+    const [m] = await pg`UPDATE volume_mounts SET retry_at = now() WHERE id = ${id} RETURNING attempts`;
+    await retryHeldMounts();
+    for (let i = 0; ; i++) {
+      const [now] = await mountsOf(sbx);
+      if ((now.attempts > m!.attempts && (now.state === 'mounted' || now.retry_at)) || i === 100) return now;
+      await Bun.sleep(20);
+    }
+  };
+  for (const ends of ['attached', 'attached, a shared volume by then', 'detached'] as const) {
+    const vol = await blockVolume();
+    const sbx = await sandbox();
+    const other = await oneWriter(vol, 'exclusive');
+    await db.transaction(other.create);
+    await movedOff(vol, [sbx]);
+    await recoverVolumeMoves();
+    const [waits] = await mountsOf(sbx);
+    expect(waits, ends).toMatchObject({ mount_path: '/data', required: true, state: 'pending', code: 'volume_in_use' });
+    const id = waits.id as string;
+    expect(await retry(sbx, id), ends).toMatchObject({ id, state: 'pending', code: 'volume_in_use', error: expect.stringContaining(other.id), attempts: 1 });
+    expect(await commandsOf(sbx), ends).toHaveLength(0);
+    if (ends === 'detached') {
+      const res = await app.request(`/v1/sandboxes/${sbx}/volumes/${encodeURIComponent('/data')}`, { method: 'DELETE' });
+      expect(res.status, await res.clone().text()).toBeLessThan(300);
+    }
+    // The other sandbox is deleted, and has been for a while.
+    await onSandboxState(other.id, 'deleted');
+    await pg`UPDATE volume_mounts SET unmounted_at = unmounted_at - interval '2 minutes' WHERE sandbox_id = ${other.id}`;
+    if (ends.includes('shared')) await pg`UPDATE volumes SET fs_type = 'sharedfs' WHERE id = ${vol.id}`;
+    if (ends === 'detached') {
+      await recoverVolumeMoves(); await retryHeldMounts();
+      expect(await mountsOf(sbx), ends).toHaveLength(0);
+      expect(await commandsOf(sbx), ends).toHaveLength(0);
+      continue;
+    }
+    // No request waits for this attach: a failure on the host does not end it.
+    failOnce = id;
+    expect(await retry(sbx, id), ends).toMatchObject({ id, required: true, state: 'pending', code: 'device_open_failed', attempts: 3 });
+    expect(await retry(sbx, id), ends).toMatchObject({ id, required: true, state: 'mounted', code: null, retry_at: null });
+    // Its owner's webhook heard of the wait and of its end.
+    const told = async () => (await pg`SELECT payload->'mount' AS m FROM webhook_deliveries WHERE webhook_id = ${HOOK} AND payload->'mount'->>'id' = ${id} ORDER BY id`).map((d: any) => d.m);
+    for (let i = 0; i < 100 && (await told()).at(-1)?.state !== 'mounted'; i++) await Bun.sleep(20);
+    expect([(await told())[0], (await told()).at(-1)], ends).toMatchObject([{ state: 'pending', code: 'volume_in_use' }, { state: 'mounted', code: null }]);
+  }
+}, 60_000);
+
+dbTest('a mount a move puts back on a free volume is mounted again, or opened by the next start of a stopped sandbox', async () => {
+  const { recoverVolumeMoves } = await import('../vol/driveToShared');
+  const { volMountsForCommand } = await import('../vol/mounts');
+  const { db } = await import('../db/client');
+  for (const state of ['running', 'stopped'] as const) {
+    const vol = await blockVolume();
+    const sbx = await sandbox(state);
+    await movedOff(vol, [sbx]);
+    await recoverVolumeMoves();
+    expect(await mountsOf(sbx), state).toMatchObject([{ mount_path: '/data', state: state === 'running' ? 'mounted' : 'parked', code: null, retry_at: null, mounted_commit_id: vol.head }]);
+    if (state === 'stopped') expect((await db.transaction((tx: any) => volMountsForCommand(tx, sbx, HOST, 'sandbox.start', true))).volMounts, state).toHaveLength(1);
   }
 }, 30_000);
 
