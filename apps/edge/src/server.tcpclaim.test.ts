@@ -12,8 +12,8 @@
 // sandbox is stopped, and the wake goes to a fake control plane that says no,
 // except in the last test, which needs a machine with a guest address.
 import { test, expect, beforeAll, afterAll } from 'bun:test';
-import { join } from 'node:path';
 import { networkInterfaces } from 'node:os';
+import { EDGE_BOOT_LIMIT_MS, startEdge, stopEdges, type Edge } from './edgeProcess.fixture';
 import { signTcpClaim } from './tcpTunnel';
 
 const HINT_KEY = 'tcpclaim-test-hint-key';
@@ -24,40 +24,19 @@ const CLIENT = '203.0.113.7 51234', DST = '198.51.100.1 20001';
 // A guest is dialled only at a guest address (upstreamPin.ts: 10.42.x); a Platinum box has one.
 const GUEST_IP = Object.values(networkInterfaces()).flat().find((a) => a && a.family === 'IPv4' && /^10\.42\.(?!0\.1$)\d+\.\d+$/.test(a.address))?.address;
 
-type Edge = { port: number; proc: ReturnType<typeof Bun.spawn>; logs: () => string };
 let strict: Edge, lenient: Edge;
 let cp: ReturnType<typeof Bun.serve>;
 const resumes: string[] = [];
 /** A wake is refused, unless a test sets what /resume waits for and the row that is running after it. */
 let wake: { resumed: () => Promise<void>; row: object } | undefined;
 
-async function freePort(): Promise<number> {
-  const l = Bun.listen({ hostname: '127.0.0.1', port: 0, socket: { data() {} } });
-  const p = l.port; l.stop(true); return p;
-}
-
-async function spawnEdge(extra: Record<string, string>): Promise<Edge> {
-  const port = await freePort();
-  const proc = Bun.spawn([process.execPath, join(import.meta.dir, 'server.ts')], {
-    env: {
-      PATH: process.env.PATH ?? '', HOME: process.env.HOME ?? '/tmp',
-      EDGE_PORT: String(port),
-      DATABASE_URL: `postgres://edge:edge@127.0.0.1:${await freePort()}/none`,
-      EDGE_HINT_SECRET: HINT_KEY, EDGE_HMAC_SECRET: HMAC_KEY,
-      CONTROL_PLANE_URL: `http://127.0.0.1:${cp.port}`, ADMIN_TOKEN: 'tcpclaim-test-admin',
-      PT_DIRECT_TCP: '0', AUTO_RESUME_MS: '1000',
-      ...extra,
-    },
-    stdout: 'pipe', stderr: 'pipe',
-  });
-  let out = '';
-  for (const stream of [proc.stdout, proc.stderr] as ReadableStream<Uint8Array>[]) {
-    void (async () => { const d = new TextDecoder(); for await (const c of stream) out += d.decode(c); })();
-  }
-  for (let i = 0; i < 200 && !out.includes('[edge-proxy] listening on'); i++) await Bun.sleep(25);
-  if (!out.includes('[edge-proxy] listening on')) throw new Error(`edge did not start:\n${out}`);
-  return { port, proc, logs: () => out };
-}
+const spawnEdge = (name: string, extra: Record<string, string>) => startEdge(name, {
+  DATABASE_URL: 'postgres://edge:edge@127.0.0.1:9/none',   // nobody listens there
+  EDGE_HINT_SECRET: HINT_KEY, EDGE_HMAC_SECRET: HMAC_KEY,
+  CONTROL_PLANE_URL: `http://127.0.0.1:${cp.port}`, ADMIN_TOKEN: 'tcpclaim-test-admin',
+  AUTO_RESUME_MS: '1000',
+  ...extra,
+});
 
 /** The edge logs a line before it answers, but the line comes through a pipe of its own, and can come later. */
 async function expectLogged(edge: Edge, line: string): Promise<void> {
@@ -71,10 +50,9 @@ beforeAll(async () => {
     if (p.endsWith('/resume')) { resumes.push(p); await wake?.resumed(); }
     return wake ? Response.json(wake.row) : new Response('no', { status: 403 });
   } });
-  strict = await spawnEdge({ EDGE_TCP_REQUIRE_CLAIM: '1' });
-  lenient = await spawnEdge({});
-});
-afterAll(() => { strict?.proc.kill(); lenient?.proc.kill(); cp?.stop(true); });
+  [strict, lenient] = await Promise.all([spawnEdge('strict', { EDGE_TCP_REQUIRE_CLAIM: '1' }), spawnEdge('lenient', {})]);
+}, EDGE_BOOT_LIMIT_MS);
+afterAll(() => { stopEdges(); cp?.stop(true); });
 
 const toB64u = (u: Uint8Array) => {
   let s = ''; for (const b of u) s += String.fromCharCode(b);
