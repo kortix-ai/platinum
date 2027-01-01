@@ -401,9 +401,10 @@ var OpRetain = 5 * time.Minute
 // are kept unless the holder said, with its renew, that it will not send
 // that id again: an id below the holder's Done ("opdone", cid, ep;
 // client2/opdone.go) is trimmed like any other. A holder that never sent
-// Done (an older client) keeps all its records. The newest stamp deleted is
-// noted (opFloor), for a request that is sent again later still (forgotten).
-// Returns the number deleted.
+// Done (an older client) keeps all its records. Up to where records may be
+// deleted is noted first (opFloor), for a request that is sent again later still
+// (forgotten); also when there is none to delete, as a metad that notes nothing
+// may have been here before. Returns the number deleted.
 func TrimOps(kv KV, prefix, vol string, cutoff []byte) (int64, error) {
 	k, err := volKeys(kv, prefix, vol, false)
 	if err != nil {
@@ -417,6 +418,19 @@ func TrimOps(kv KV, prefix, vol string, cutoff []byte) (int64, error) {
 		if bytes.Compare(floor, cutoff) < 0 {
 			cutoff = floor
 		}
+	}
+	if _, _, _, err := kv.Update(func(tx Tx) (any, error) {
+		// not past the head: a request that knew it is younger than all of them
+		fl := cutoff
+		if head := must(tx.SnapGet(k.head())); bytes.Compare(head, fl) < 0 {
+			fl = head
+		}
+		if bytes.Compare(must(tx.Get(k.opFloor())), fl) < 0 {
+			tx.Set(k.opFloor(), fl)
+		}
+		return nil, nil
+	}); err != nil {
+		return 0, err
 	}
 	opP := cat(k.p, pack("op"))
 	type holder struct {
@@ -471,20 +485,13 @@ func TrimOps(kv KV, prefix, vol string, cutoff []byte) (int64, error) {
 		}
 		kvs := r.([]KVPair)
 		var del [][]byte
-		var last []byte
 		for _, p := range kvs {
 			if len(p.Value) >= stampLen && bytes.Compare(p.Value[:stampLen], cutoff) <= 0 && !holds(p.Key) {
 				del = append(del, p.Key)
-				if bytes.Compare(p.Value[:stampLen], last) > 0 {
-					last = p.Value[:stampLen]
-				}
 			}
 		}
 		if len(del) > 0 {
 			if _, _, _, err := kv.Update(func(tx Tx) (any, error) {
-				if fl := must(tx.Get(k.opFloor())); fl == nil || bytes.Compare(fl, last) < 0 {
-					tx.Set(k.opFloor(), last)
-				}
 				for _, d := range del {
 					tx.Clear(d)
 				}

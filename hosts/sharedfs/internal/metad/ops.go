@@ -303,6 +303,9 @@ func (v *Volume) DoAt(cid, ep string, at []byte, req *wire2.Req) *wire2.Resp {
 }
 
 func (v *Volume) do(cid, ep string, at []byte, req *wire2.Req) (resp *wire2.Resp, attempts int) {
+	// open: an attempt ended without the store saying whether it committed. A
+	// later one that fails before it can look leaves that as it is.
+	open := false
 	defer func() {
 		if p := recover(); p != nil {
 			e, ok := p.(error)
@@ -310,6 +313,9 @@ func (v *Volume) do(cid, ep string, at []byte, req *wire2.Req) (resp *wire2.Resp
 				panic(p)
 			}
 			resp = &wire2.Resp{Errno: kvErrno(e), Detail: e.Error()}
+			if open {
+				resp.Errno = wire2.EUNKNOWN
+			}
 		}
 	}()
 	deadline := time.Now().Add(v.ttl() + 5*time.Second)
@@ -343,11 +349,17 @@ func (v *Volume) do(cid, ep string, at []byte, req *wire2.Req) (resp *wire2.Resp
 			// recovering) is retried in a fresh transaction: reads are
 			// side-effect free and mutations carry idempotency records, so
 			// a retry after an unknown outcome returns the stored result.
-			if (resp.Errno == wire2.EIO || resp.Errno == wire2.EUNKNOWN) && resp.KV && kvRetries < 8 {
-				kvRetries++
-				v.srv.stats.kvRetries.Add(1)
-				time.Sleep(time.Duration(kvRetries*kvRetries) * 50 * time.Millisecond)
-				continue
+			if failed := (resp.Errno == wire2.EIO || resp.Errno == wire2.EUNKNOWN) && resp.KV; failed {
+				open = open || resp.Errno == wire2.EUNKNOWN
+				if kvRetries < 8 {
+					kvRetries++
+					v.srv.stats.kvRetries.Add(1)
+					time.Sleep(time.Duration(kvRetries*kvRetries) * 50 * time.Millisecond)
+					continue
+				}
+				if open {
+					resp.Errno = wire2.EUNKNOWN
+				}
 			}
 			resp.KV = false
 			return &resp.Resp, attempts
