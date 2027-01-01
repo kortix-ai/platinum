@@ -419,11 +419,14 @@ describe('pull still running', () => {
 });
 
 describe('detach still running', () => {
-  const RUNNING = { commit: null, mount: { id: 'vm_1', volume_id: VOL.id, state: 'unmounting' }, command_id: 'cmd_7' };
+  const RUNNING = { commit: null, mount: { id: 'vm_1', volume_id: VOL.id, state: 'unmounting', generation: 2, last_commit_id: 'vc_2' }, command_id: 'cmd_7' };
   const GONE = json(404, { code: 'mount_not_found', error: 'mount not found' });
   // Newest first: another sandbox's commit on the head, this mount's beside it, and an older one of this mount.
   const HISTORY = [['vc_4', true, 'vm_2'], ['vc_3', false, 'vm_1'], ['vc_2', true, 'vm_1']].map(([id, on_head, mount_id]) => (
-    { id, on_head, author: { kind: 'sandbox', id: 'sbx_1', mount_id }, overwritten_count: 0, stats: { duration_ms: 30_000 } }));
+    { id, on_head, author: { kind: 'sandbox', id: 'sbx_1', mount_id }, overwritten_count: 3, stats: { duration_ms: 30_000 } }));
+  const LIST = json(200, { commits: HISTORY, next_cursor: null });
+  const REPLACED = [{ path: '/a', reason: 'newer_remote_replaced' }];
+  const READ = json(200, { ...HISTORY[1], overwritten: REPLACED, skipped: [] });
   /** Answers each request with the next of `answers`: a mount state, or a whole answer. */
   function fake(...answers: Array<string | Response>) {
     const calls: string[] = [];
@@ -440,18 +443,19 @@ describe('detach still running', () => {
   afterAll(() => { globalThis.setTimeout = real; });
 
   test('a 202 is followed until the volume is out, with one DELETE, and names the last commit', async () => {
-    const { mount, calls } = fake(json(202, RUNNING), 'unmounting', 'unmounting', GONE, json(200, { commits: HISTORY, next_cursor: null }));
+    const { mount, calls } = fake(json(202, RUNNING), 'unmounting', 'unmounting', GONE, LIST, READ);
     expect(await mount.detach('/data')).toEqual({ commit: {
-      commit_id: 'vc_3', outcome: 'queued', head_commit_id: 'vc_4', overwritten: [], skipped: [], overwritten_count: 0, duration_ms: 30_000 } });
+      commit_id: 'vc_3', outcome: 'queued', head_commit_id: 'vc_4', overwritten: REPLACED, skipped: [], overwritten_count: 3, duration_ms: 30_000 } } as any);
     expect(calls).toEqual([
       'DELETE sandboxes/sbx_1/volumes/%2Fdata?commit=true',
       'GET sandboxes/sbx_1/volumes/vm_1', 'GET sandboxes/sbx_1/volumes/vm_1', 'GET sandboxes/sbx_1/volumes/vm_1',
-      `GET volumes/${VOL.id}/commits?limit=200&include_side=true`]);
+      `GET volumes/${VOL.id}/commits?limit=200&include_side=true`, `GET volumes/${VOL.id}/commits/vc_3`]);
   });
 
   test('a mount that says mounted meanwhile: the DELETE sent for it ends the detach, and the commit is still named', async () => {
-    const history = json(200, { commits: HISTORY, next_cursor: null });
-    const { mount, calls } = fake(json(202, RUNNING), 'mounted', json(202, RUNNING), 'mounted', json(200, { commit: null }), history);
+    // The first try saved vc_3, so the mount already has it when the second one is under way.
+    const again = json(202, { ...RUNNING, mount: { ...RUNNING.mount, last_commit_id: 'vc_3' } });
+    const { mount, calls } = fake(json(202, RUNNING), 'mounted', again, 'mounted', json(200, { commit: null }), LIST, READ);
     expect((await mount.detach('/data')).commit!.commit_id).toBe('vc_3');
     expect(calls.filter((c) => c.startsWith('DELETE'))).toHaveLength(3);
     const merged = { commit_id: 'vc_5', outcome: 'merged' };
@@ -475,11 +479,53 @@ describe('detach still running', () => {
     expect(e.body.command_id).toBe('cmd_7');
   });
 
+  test('a mount that a later start of the sandbox made is not detached', async () => {
+    for (const commit of [true, false]) {
+      const { mount, calls } = fake(json(202, RUNNING), json(200, { ...RUNNING.mount, state: 'mounted', generation: 3 }));
+      const e: any = await mount.detach('/data', { commit }).catch((x) => x);
+      expect(e).toBeInstanceOf(ConflictError);
+      expect(e.code).toBe('detach_interrupted');
+      expect(calls.filter((c) => c.startsWith('DELETE'))).toHaveLength(1);
+    }
+  });
+
+  test('a commit the mount made before the detach is not named as its own', async () => {
+    const saved = { ...RUNNING, mount: { ...RUNNING.mount, last_commit_id: 'vc_3' } };
+    const { mount, calls } = fake(json(202, saved), GONE, LIST, READ);
+    expect(await mount.detach('/data')).toEqual({ commit: null });
+    expect(calls).toHaveLength(3);
+  });
+
+  test("no request outlasts the caller's timeout, and none is sent after it", async () => {
+    // Each answer takes `ms`, unless the client gives up first.
+    const slow = (ms: number, ...answers: Response[]) => {
+      const calls: string[] = [];
+      const fetch = ((_u: any, init?: any) => new Promise((done, fail) => {
+        calls.push(init?.method ?? 'GET');
+        const a = answers[Math.min(calls.length, answers.length) - 1]!.clone();
+        const t = real(() => done(a), ms);
+        init?.signal?.addEventListener('abort', () => { clearTimeout(t); fail(init.signal.reason); });
+      })) as typeof globalThis.fetch;
+      return { mount: new Sandbox(new Platinum({ token: 't', apiUrl: 'http://t', fetch }), 'sbx_1').volumes, calls };
+    };
+    const hung = slow(5_000, json(202, RUNNING));
+    const from = Date.now();
+    expect(await hung.mount.detach('/data', { timeoutMs: 200 }).catch((x) => x)).toBeInstanceOf(PlatinumTimeoutError);
+    expect(Date.now() - from).toBeLessThan(2_000);
+    // The deadline passes between the DELETE's answer and the next look at the mount.
+    const { mount, calls } = slow(50, json(202, RUNNING), json(200, { ...RUNNING.mount, state: 'mounted' }));
+    const e: any = await mount.detach('/data', { timeoutMs: 200 }).catch((x) => x);
+    expect(e).toBeInstanceOf(PlatinumTimeoutError);
+    expect(e.body.command_id).toBe('cmd_7');
+    expect(calls).toEqual(['DELETE']);
+  });
+
   test('no commit is named without one asked for, or when the history cannot be read', async () => {
     const quiet = fake(json(202, RUNNING), GONE);
     expect(await quiet.mount.detach('/data', { commit: false })).toEqual({ commit: null });
     expect(quiet.calls).toHaveLength(2);
     expect(await fake(json(202, RUNNING), GONE, json(403, { code: 'forbidden' })).mount.detach('/data')).toEqual({ commit: null });
+    expect(await fake(json(202, RUNNING), GONE, LIST, json(403, { code: 'forbidden' })).mount.detach('/data')).toEqual({ commit: null });
   });
 });
 

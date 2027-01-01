@@ -265,7 +265,7 @@ console.log(await vol.files.readText("/result.txt"));   // "done\n"
 | `sbx.volumes` | Returns |
 | --- | --- |
 | `attach(path, volume)` | The mount. Mounts a volume on a running sandbox |
-| `detach(path, { commit?, timeoutMs? })` | `{ commit }`, once the volume is out of the sandbox. Commits first unless `commit: false` |
+| `detach(path, { commit?, timeoutMs? })` | `{ commit }`, once the volume is out of the sandbox. `commit` is `null` when the detach made none, or when a slow one cannot tell. Commits first unless `commit: false` |
 | `list()` | The mounts of this sandbox |
 | `get(path).commit()` | The commit, durable when the call returns |
 | `get(path).pull()` | Commits, then moves the mount to the latest head |

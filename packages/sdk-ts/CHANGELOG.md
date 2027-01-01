@@ -21,7 +21,9 @@
 ### Fixed
 - `volumes.detach` on a sandbox returns once the volume is out of it. A detach that took longer than 20 s, as with much left
   to save, returned `{ commit: null }` while it was still running, also when it failed later. It now waits for up to 15
-  minutes (`timeoutMs`), names the mount's last commit, and throws what a failed detach answers (`VolumeBusyError`).
+  minutes (`timeoutMs`), names the commit the detach made (`null` when that cannot be told), and throws what a failed detach
+  answers (`VolumeBusyError`). If the sandbox started again meanwhile it throws a `ConflictError` (`detach_interrupted`) and
+  leaves the new mount alone.
 - `apps.list` gives all apps of an organization that has more than 200. It gave the newest 200 and did not say so.
 - `process.stream()` on a sandbox whose runtime has no processes throws the API's `runtime_capability_unsupported` (501) at
   once. It used to reconnect five times and then say that the stream kept dropping. Other 5xx answers are still retried.

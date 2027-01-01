@@ -289,7 +289,7 @@ print(vol.files.read_text("/result.txt"))   # 'done\n'
 | `sbx.volumes` | Returns |
 | --- | --- |
 | `attach(path, volume)` | The mount. Mounts a volume on a running sandbox |
-| `detach(path, commit=True, timeout=None)` | `{commit}`, once the volume is out of the sandbox. Commits first unless `commit=False` |
+| `detach(path, commit=True, timeout=None)` | `{commit}`, once the volume is out of the sandbox. `commit` is `None` when the detach made none, or when a slow one cannot tell. Commits first unless `commit=False` |
 | `list()` | The mounts of this sandbox |
 | `get(path).commit()` | The commit, durable when the call returns |
 | `get(path).pull()` | Commits, then moves the mount to the latest head |

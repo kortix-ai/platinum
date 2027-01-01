@@ -228,14 +228,18 @@ def test_async_pull_202_is_polled_by_command_id():
     assert [b for b, _ in reqs] == [{}, {"command_id": "cmd_9"}]
 
 
-_LEAVING = {"id": "vm_1", "volume_id": VOL["id"], "state": "unmounting"}
+_LEAVING = {"id": "vm_1", "volume_id": VOL["id"], "state": "unmounting", "generation": 2,
+            "last_commit_id": "vc_2"}
 _DETACHING = (202, {"commit": None, "mount": _LEAVING, "command_id": "cmd_7"})
 _GONE = (404, {"code": "mount_not_found", "error": "mount not found"})
 #: Newest first: another sandbox's commit on the head, this mount's beside it, and an older one of this mount.
-_HISTORY = (200, {"next_cursor": None, "commits": [
+_COMMITS = [
     {"id": i, "on_head": on_head, "author": {"kind": "sandbox", "id": "sbx_1", "mount_id": mount},
-     "overwritten_count": 0, "stats": {"duration_ms": 30_000}}
-    for i, on_head, mount in (("vc_4", True, "vm_2"), ("vc_3", False, "vm_1"), ("vc_2", True, "vm_1"))]})
+     "overwritten_count": 3, "stats": {"duration_ms": 30_000}}
+    for i, on_head, mount in (("vc_4", True, "vm_2"), ("vc_3", False, "vm_1"), ("vc_2", True, "vm_1"))]
+_HISTORY = (200, {"next_cursor": None, "commits": _COMMITS})
+_REPLACED = [{"path": "/a", "reason": "newer_remote_replaced"}]
+_READ = (200, {**_COMMITS[1], "overwritten": _REPLACED, "skipped": []})
 
 
 @pytest.fixture(params=["sync", "async"])
@@ -254,6 +258,7 @@ def detach(request, monkeypatch):
         def h(r):
             calls.append(f"{r.method} {r.url.raw_path.decode().replace('/v1/', '')}")
             a = left.pop(0) if len(left) > 1 else left[0]
+            a = a(r) if callable(a) else a
             status, body = (200, {**_LEAVING, "state": a}) if isinstance(a, str) else a
             return httpx.Response(status, json=body)
 
@@ -273,16 +278,19 @@ def detach(request, monkeypatch):
 
 
 def test_detach_202_is_followed_until_the_volume_is_out(detach):
-    r, calls = detach([_DETACHING, "unmounting", "unmounting", _GONE, _HISTORY])
-    assert r == {"commit": {"commit_id": "vc_3", "outcome": "queued", "head_commit_id": "vc_4", "overwritten": [],
-                            "skipped": [], "overwritten_count": 0, "duration_ms": 30_000}}
+    r, calls = detach([_DETACHING, "unmounting", "unmounting", _GONE, _HISTORY, _READ])
+    assert r == {"commit": {"commit_id": "vc_3", "outcome": "queued", "head_commit_id": "vc_4", "overwritten": _REPLACED,
+                            "skipped": [], "overwritten_count": 3, "duration_ms": 30_000}}
     look = "GET sandboxes/sbx_1/volumes/vm_1"
     assert calls == ["DELETE sandboxes/sbx_1/volumes/%2Fdata?commit=true", look, look, look,
-                     f"GET volumes/{VOL['id']}/commits?limit=200&include_side=true"]
+                     f"GET volumes/{VOL['id']}/commits?limit=200&include_side=true",
+                     f"GET volumes/{VOL['id']}/commits/vc_3"]
 
 
 def test_detach_of_a_mount_that_says_mounted_meanwhile_still_names_the_commit(detach):
-    r, calls = detach([_DETACHING, "mounted", _DETACHING, "mounted", (200, {"commit": None}), _HISTORY])
+    # The first try saved vc_3, so the mount already has it when the second one is under way.
+    again = (202, {**_DETACHING[1], "mount": {**_LEAVING, "last_commit_id": "vc_3"}})
+    r, calls = detach([_DETACHING, "mounted", again, "mounted", (200, {"commit": None}), _HISTORY, _READ])
     assert r["commit"]["commit_id"] == "vc_3" and len([c for c in calls if c.startswith("DELETE")]) == 3
     merged = {"commit": {"commit_id": "vc_5", "outcome": "merged"}}
     assert detach([_DETACHING, "mounted", (200, merged)])[0] == merged
@@ -305,6 +313,41 @@ def test_detach_names_no_commit_without_one_asked_for_or_a_history_it_can_read(d
     r, calls = detach([_DETACHING, _GONE], commit=False)
     assert r == {"commit": None} and len(calls) == 2
     assert detach([_DETACHING, _GONE, (403, {"code": "forbidden"})])[0] == {"commit": None}
+    assert detach([_DETACHING, _GONE, _HISTORY, (403, {"code": "forbidden"})])[0] == {"commit": None}
+
+
+@pytest.mark.parametrize("commit", [True, False])
+def test_detach_leaves_a_mount_that_a_later_start_of_the_sandbox_made(detach, commit):
+    e, calls = detach([_DETACHING, (200, {**_LEAVING, "state": "mounted", "generation": 3})], commit=commit)
+    assert isinstance(e, ConflictError) and e.code == "detach_interrupted"
+    assert len([c for c in calls if c.startswith("DELETE")]) == 1
+
+
+def test_detach_does_not_name_a_commit_the_mount_made_before(detach):
+    saved = (202, {**_DETACHING[1], "mount": {**_LEAVING, "last_commit_id": "vc_3"}})
+    r, calls = detach([saved, _GONE, _HISTORY, _READ])
+    assert r == {"commit": None} and len(calls) == 3
+
+
+def test_detach_sends_nothing_past_the_callers_timeout_and_no_request_outlasts_it(detach, monkeypatch):
+    clock, waits = [1000.0], []
+
+    def answer(r):
+        waits.append(r.extensions["timeout"]["read"])
+        clock[0] += 3
+        return _DETACHING
+
+    monkeypatch.setattr("platinum._volumes.time.monotonic", lambda: clock[0])
+    e, calls = detach([answer], timeout=5)
+    assert isinstance(e, PlatinumTimeoutError) and e.body == {"command_id": "cmd_7"}
+    assert waits == [5, 2] and len(calls) == 2
+
+    def hang(r):
+        clock[0] += 5
+        raise httpx.ReadTimeout("slow", request=r)
+
+    e, calls = detach([hang], timeout=5)
+    assert isinstance(e, PlatinumTimeoutError) and e.body == {"command_id": None} and len(calls) == 1
 
 
 _PUBLISH = {"commit_id": "vc_3", "head_commit_id": "vc_3",

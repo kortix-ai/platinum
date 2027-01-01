@@ -13,8 +13,9 @@
 ### Fixed
 - `volumes.detach` on a sandbox (sync and `platinum.aio`) returns once the volume is out of it. A detach that took longer
   than 20 s, as with much left to save, returned `{"commit": None}` while it was still running, also when it failed later.
-  It now waits for up to 15 minutes (`timeout`), names the mount's last commit, and raises what a failed detach answers
-  (`VolumeBusyError`).
+  It now waits for up to 15 minutes (`timeout`), names the commit the detach made (`None` when that cannot be told), and
+  raises what a failed detach answers (`VolumeBusyError`). If the sandbox started again meanwhile it raises a
+  `ConflictError` (`detach_interrupted`) and leaves the new mount alone.
 - `platinum.inspect_ai`: a command that ended right after its start could be reported as timed out, once its whole
   `timeout` had passed.
 
