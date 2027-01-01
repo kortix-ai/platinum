@@ -195,7 +195,7 @@ const create = defineCommand({
     if (args.project !== undefined) await ctx.client.get(`/v1/apps/projects/${resourceIdSegment(args.project, 'project id')}`).catch(orNoProjects);
     const r = await createApp(ctx, settings, async () => from);
     note(ctx, paint.green('✓') + ` created ${r.slug || args.slug} → ${r.id || ''}`);
-    saySet(ctx, args, fromFile, settings.runtime_env);
+    saySet(ctx, args, fromFile, (settings as Record<string, unknown>).runtime_env);
     if (args['watch-path'] && r.watch_paths === undefined) note(ctx, paint.yellow('•') + ' this server does not support --watch-path: every push deploys the app');
     sayPorts(ctx, r);
     await mustHaveLogin(ctx, r.id, source);
