@@ -6,9 +6,9 @@
 //    installer with HOME unset; the Bun installer dereferences $HOME under
 //    `set -u`, so all three attempts died with "HOME: unbound variable" and the
 //    whole host install aborted at stage 2.
-// 2. Hugepages on a control-plane box. The 8 GB reservation backs microVM guest
-//    RAM; a PT_HOST_ROLE=cp box runs no VMs, and the bench CP (8 GB total) came
-//    up with 6 GB pinned in hugetlb and 1.3 GB left for the CP and Postgres.
+// 2. Hugepages. The script used to reserve an 8 GB hugetlb pool "for guest RAM";
+//    guest RAM is a shared memfd with THP, so the pool backed nothing (bench CP: 6 GB
+//    pinned, 1.3 GB left; every prod host: 8 GiB at Free == Total, 2026-10-17).
 import { test, expect } from 'bun:test';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
@@ -49,19 +49,24 @@ test('the HOME default really yields a home directory when HOME is unset (set -u
   expect(r.stdout.toString()).toMatch(/^\/\S+/);
 });
 
-test('the hugepage reservation is never written on a PT_HOST_ROLE=cp box', () => {
-  const write = lineOf(/vm\.nr_hugepages = 4096/);
-  expect(write).toBeGreaterThan(-1);
-  // Walk upward from the write to the nearest enclosing `if`; it must be the cp guard,
-  // and the write must sit in its else-branch.
-  let depth = 0, guard = -1, elseLine = -1;
-  for (let i = write - 1; i >= 0; i--) {
-    const t = lines[i].trim();
-    if (t === 'fi') depth++;
-    else if (t === 'else' && depth === 0 && elseLine === -1) elseLine = i;
-    else if (/^if /.test(t)) { if (depth === 0) { guard = i; break; } depth--; }
-  }
-  expect(guard).toBeGreaterThan(-1);
-  expect(lines[guard]).toMatch(/if \[ "\$HOST_ROLE" = "cp" \]; then/);
-  expect(elseLine).toBeGreaterThan(guard);
+test('no hugepage pool is reserved: guest RAM is a memfd with THP, never hugetlbfs', () => {
+  // Every prod host carried a 4096-page (8 GiB) pool at Free == Total, Rsvd 0 (2026-10-17):
+  // nothing backs guest RAM with hugetlbfs, so the pool only took memory from the host.
+  expect(lineOf(/vm\.nr_hugepages\s*=\s*[1-9]/)).toBe(-1);
+  const agent = readFileSync(join(import.meta.dir, '..', '..', '..', 'hosts', 'host-agent', 'cmd', 'host-agent', 'main.go'), 'utf8');
+  const mem = agent.split('\n').find((l) => l.includes('"--memory"'));
+  expect(mem).toBeDefined();
+  // If guest RAM ever moves to hugetlbfs, this reservation has to come back with it.
+  expect(mem).not.toMatch(/hugepages=on/);
+  expect(mem).toMatch(/shared=on/);
+});
+
+test('an old reservation is removed and released only when no page is in use', () => {
+  const rm = lineOf(/rm -f \/etc\/sysctl\.d\/99-platinum-hugepages\.conf/);
+  const release = lineOf(/echo 0 > \/proc\/sys\/vm\/nr_hugepages/);
+  expect(rm).toBeGreaterThan(-1);
+  expect(release).toBeGreaterThan(rm);
+  const guard = lines.slice(rm, release).join('\n');
+  expect(guard).toMatch(/HugePages_Free/);
+  expect(guard).toMatch(/HugePages_Rsvd/);
 });

@@ -119,24 +119,23 @@ EOF
 sysctl --system >/dev/null 2>&1 || true
 ok "sysctls applied"
 
-# Hugepages back microVM guest RAM — a control-plane-only box runs no VMs, and
-# reserving them there pins 8 GB the CP and Postgres can never use (the bench
-# CP, 8 GB total, came up with 6 GB in hugetlb and 1.3 GB available).
-if [ "$HOST_ROLE" = "cp" ]; then
-  log "3/10 hugepages skipped (PT_HOST_ROLE=cp runs no microVMs)"
-  rm -f /etc/sysctl.d/99-platinum-hugepages.conf
-else
-  log "3/10 hugepages reserve (8 GB worth of 2 MB pages)"
-  echo "vm.nr_hugepages = 4096" > /etc/sysctl.d/99-platinum-hugepages.conf
-  # The /etc/sysctl.d entry is what matters at boot. The live `sysctl -p` only
-  # applies the new value to the running kernel — that fails in unprivileged
-  # / containerised environments because /proc/sys/vm/nr_hugepages isn't
-  # exposed. On real bare metal the file always exists and this succeeds.
-  if [ -e /proc/sys/vm/nr_hugepages ]; then
-    sysctl -p /etc/sysctl.d/99-platinum-hugepages.conf >/dev/null
-    ok "hugepages reserved (will fully apply on reboot)"
+# No hugepage reservation. Guest RAM is a shared memfd with THP
+# (`--memory size=…,thp=on,shared=on`, host-agent main.go), never hugetlbfs, so a
+# hugetlb pool backs nothing: on every prod host the old 4096-page (8 GiB) pool sat
+# Free == Total with Rsvd 0 (2026-10-17) — 8 GiB per host the kernel could not use
+# for page cache or host services, and that the measured memory guard counted as
+# "used". The step now removes an old reservation, and releases the pool live only
+# when nothing holds a page.
+log "3/10 hugepages: none reserved (guest RAM is memfd + THP, not hugetlbfs)"
+rm -f /etc/sysctl.d/99-platinum-hugepages.conf
+if [ -w /proc/sys/vm/nr_hugepages ] && [ "$(cat /proc/sys/vm/nr_hugepages)" != "0" ]; then
+  hp_total=$(awk '/^HugePages_Total:/{print $2}' /proc/meminfo)
+  hp_free=$(awk '/^HugePages_Free:/{print $2}' /proc/meminfo)
+  hp_rsvd=$(awk '/^HugePages_Rsvd:/{print $2}' /proc/meminfo)
+  if [ "${hp_free:-0}" = "${hp_total:-0}" ] && [ "${hp_rsvd:-1}" = "0" ]; then
+    echo 0 > /proc/sys/vm/nr_hugepages && ok "released ${hp_total} unused hugepages"
   else
-    warn "/proc/sys/vm/nr_hugepages absent (containerised env?) — sysctl.d entry written for next boot"
+    warn "hugepages in use (total=${hp_total} free=${hp_free} rsvd=${hp_rsvd}) — left in place; reboot or release by hand"
   fi
   # The served installer reaches this script, not host-install.sh: without the
   # pin the NVMe default `none` scheduler makes every host-agent ionice a no-op.
