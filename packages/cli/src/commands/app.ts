@@ -51,6 +51,8 @@ const get = defineCommand({
 
 const SOURCE_ARGS = {
   image: { type: 'string', description: 'Container image, e.g. nginx:1.27' },
+  'image-user': { type: 'string', description: 'User name for the registry of --image, when it asks for a login' },
+  'image-token': { type: 'string', description: 'The password or access token of --image-user (or PT_APP_IMAGE_TOKEN, which keeps it out of shell history)' },
   repo: { type: 'string', description: 'Git repository URL, e.g. https://github.com/me/app' },
   branch: { type: 'string', description: 'Branch or tag (default: the repository\'s default branch)' },
   dockerfile: { type: 'string', description: 'Path of the Dockerfile in the repository' },
@@ -61,10 +63,15 @@ const SOURCE_ARGS = {
 /** The source the flags name, or undefined when they name none. */
 export function sourceOf(args: Record<string, unknown>): Record<string, unknown> | undefined {
   if (args.image && args.repo) throw new CliError('--image and --repo are two different sources; give one');
+  const username = args['image-user'];
+  if (!args.image && (username !== undefined || args['image-token'] !== undefined)) throw new CliError('--image-user and --image-token go with --image');
+  if (args['image-token'] !== undefined && username === undefined) throw new CliError('--image-token needs --image-user');
+  // The variable is for a login that is named: without --image-user the app keeps the one it has. With it and no password, the API says whether it has one for that user.
+  const token = username === undefined ? undefined : args['image-token'] ?? (process.env.PT_APP_IMAGE_TOKEN || undefined);
   const git = { ref: args.branch, dockerfile: args.dockerfile, subdir: args.subdir, connection_id: args.connection };
   if (args.repo) return { kind: 'git', repo: args.repo, ...Object.fromEntries(Object.entries(git).filter(([, v]) => v !== undefined)) };
   if (Object.values(git).some((v) => v !== undefined)) throw new CliError('--branch, --dockerfile, --subdir and --connection go with --repo');
-  if (args.image) return { kind: 'image', image: args.image };
+  if (args.image) return { kind: 'image', image: args.image, ...(username === undefined ? {} : { username }), ...(token === undefined ? {} : { token }) };
   return undefined;
 }
 
@@ -161,6 +168,14 @@ async function createApp(ctx: Ctx, settings: Record<string, unknown>, source: ()
   }
 }
 
+/** An API from before image logins keeps the image, and drops its login without a word. */
+async function mustHaveLogin(ctx: Ctx, id: string, sent: Record<string, unknown> | undefined): Promise<void> {
+  if (sent?.kind !== 'image' || sent.token === undefined) return;
+  // The release is queued: a read that fails is not a deploy that did.
+  const now = await ctx.client.get(`/v1/apps/${id}`).catch(() => null);
+  if (now?.source && now.source.has_token !== true) throw new CliError('this server does not support image logins: the release was queued without one, and the password was not stored', 'update the server');
+}
+
 /** Which variables --env-file set. Names only. */
 function saySet(ctx: Ctx, args: Record<string, any>, fromFile: EnvIn, sent: Record<string, unknown>): void {
   if (args['env-file'] !== undefined) note(ctx, paint.green('✓') + ` set ${setFrom(args['env-file'], fromFile, (sent.runtime_env ?? {}) as EnvIn)}`);
@@ -187,6 +202,7 @@ const create = defineCommand({
     saySet(ctx, args, fromFile, settings);
     if (args['watch-path'] && r.watch_paths === undefined) note(ctx, paint.yellow('•') + ' this server does not support --watch-path: every push deploys the app');
     sayPorts(ctx, r);
+    await mustHaveLogin(ctx, r.id, source);
     await queued(ctx, args, r.id, r.deployment, 'deploying');
     render(r, ctx.output);
   }),
@@ -221,7 +237,7 @@ const deploysFrom = (app: any): string =>
  *  With --static the folder's files are the site, served as they are with no VM: no Dockerfile, no port. Without a
  *  Dockerfile Railpack plans the build, from the language's own files. */
 async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): Promise<void> {
-  if (flags.image || flags.repo || flags.branch || flags.subdir || flags.connection) throw new CliError('a folder is the source; leave --image, --repo and their options out');
+  if (flags.image || flags['image-user'] || flags['image-token'] || flags.repo || flags.branch || flags.subdir || flags.connection) throw new CliError('a folder is the source; leave --image, --repo and their options out');
   if (flags.spa && !flags.static) throw new CliError('--spa goes with --static', 'to serve this folder\'s files as a single-page app: --static --spa');
   mustBeFolder(dir);
   const file = readAppFile(dir), args: Record<string, any> = { ...file.args, ...flags };
@@ -328,6 +344,7 @@ const deploy = defineCommand({
     const only = ['app', 'static', 'spa', ...FOLDER_ONLY].filter((k) => args[k] !== undefined);
     if (only.length) throw new CliError(`${only.map((k) => `--${k}`).join(', ')}: only when deploying a folder`, 'for a folder give its path, e.g. `pt app deploy .`');
     const r = await ctx.client.post(`/v1/apps/${id}/deploy`, source ? { source } : {});
+    await mustHaveLogin(ctx, id, source);
     await queued(ctx, args, id, r.deployment, 'queued');
   }, { resourceIds: false }),
 });
@@ -379,6 +396,7 @@ const SET_ARGS = {
   'clear-start-cmd': { type: 'boolean', description: 'Start with the image\'s own command again' },
   'extra-port': RUNTIME_ARGS['extra-port'],
   'clear-extra-port': { type: 'boolean', description: 'Answer on the main port only' },
+  'clear-image-login': { type: 'boolean', description: 'Forget the login of the image\'s registry (--image-user), from the next deploy on' },
   access: { type: 'string', description: 'Who may open the URL: public, password, token, or none for an app without an address (a worker, a bot, a database)' },
   'access-secret': { type: 'string', description: 'The password or token, 8+ characters (or PT_APP_ACCESS_SECRET, which keeps it out of shell history)' },
 } as const;
@@ -394,11 +412,17 @@ const set = defineCommand({
     const body: Record<string, unknown> = checkSettings({
       ...settingsOfExisting(args), ...(args['clear-volumes'] ? { volumes: {} } : {}), ...(args['clear-watch-paths'] ? { watch_paths: [] } : {}), ...(args['clear-release-cmd'] ? { release_cmd: null } : {}), ...(args['clear-start-cmd'] ? { start_cmd: null } : {}), ...(args['clear-extra-port'] ? { ports: null } : {}),
     });
+    // No image is named: one read here first would undo a deploy of another that comes meanwhile.
+    if (args['clear-image-login']) body.source = { kind: 'image', token: null };
     if (!Object.keys(body).length) throw new CliError('nothing to change', `give ${Object.keys(SET_ARGS).map((k) => `--${k}`).join(', ')}`);
     // Asked first: one from before one of these would save the rest of the edit, and deploy it without.
     const later = LATER.filter(([k]) => k in body), app = later.length ? await ctx.client.get(`/v1/apps/${args.id}`) : null;
     for (const [k, what] of later) if (app[k] === undefined) throw new CliError(`this server does not support ${what}, so nothing was changed`, 'update the server');
-    const r = await ctx.client.patch(`/v1/apps/${args.id}`, body);
+    const r = await ctx.client.patch(`/v1/apps/${args.id}`, body).catch((e) => {
+      // One from before asks for the image, and refuses the whole edit.
+      throw args['clear-image-login'] && e instanceof ApiError && e.status === 400 && e.message.startsWith('source.image:')
+        ? new CliError('this server does not support --clear-image-login, so nothing was changed', 'update the server') : e;
+    });
     // An API from before access rules ignores them, and the app would stay as open as it was.
     if (body.access_mode && r?.access_mode !== body.access_mode) throw new CliError('this server does not support --access: who can open the app did not change', 'update the server');
     if (args['watch-path'] && r?.watch_paths === undefined) throw new CliError('this server does not support --watch-path: every push still deploys the app', 'update the server');

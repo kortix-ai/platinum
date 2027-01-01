@@ -8,11 +8,11 @@ import {
   lineTone, logLines, looksSecret, metricPoints, normalizeRepo, parseAppsHash, repoLooksValid, runtimePatch, runtimeRows, slugFrom, slugProblem, SLUG_MAX, stepsOf, type AppsRoute, type Deployment, type Step,
   accessProblem, cmdWords, cmdLine, cmdProblem, fmtSleep, isAsleep, sleepForm, sleepProblem, sleepValue, type AccessForm, type App,
   needsReadOnly, volumeOf, volumeRows, volumesProblem, volumesValue, type OrgVolume, type VolumeRow,
-  extraPortProblem, portUrl,
+  extraPortProblem, imageRepository, portUrl,
   dnsRecords, domainLive, domainNeedsDns, domainState, type AppCustomDomain, hostnameProblem, normalizeHostname,
 } from '../lib/apps';
 import { draftOf, settingsPatch } from '../app/dashboard/_apps/settings';
-import { formOf } from '../app/dashboard/_apps/source-fields';
+import { formOf, sourceOf, sourceProblem } from '../app/dashboard/_apps/source-fields';
 import { MockReply, mockApps, mockAppsWrite } from '../app/dashboard/devtools-apps';
 
 const d = (p: Partial<Deployment>): Deployment => ({ id: 'dpl', seq: 1, status: 'live', ...p });
@@ -329,4 +329,39 @@ describe('the dev tools mock', () => {
     const tools = readFileSync(resolve(import.meta.dirname, '../app/dashboard/devtools.tsx'), 'utf8');
     assert.ok(tools.includes("export const DEVTOOLS_ON = process.env.NODE_ENV === 'development';")); assert.ok(tools.includes('if (!DEVTOOLS_ON || installed || !isLocal()) return;'));
   });
+});
+
+test('an image with a login: what is saved, kept, changed and removed, and what is asked for', () => {
+  const image = 'r.example.com/acme/web:1', blank = { ...formOf(), kind: 'image' as const, image }, kept = formOf({ kind: 'image', image, username: 'robot', has_token: true });
+  assert.deepEqual([kept.user, kept.password, kept.stored], ['robot', '', { user: 'robot', image }]);
+  assert.deepEqual(sourceOf(blank), { kind: 'image', image });
+  for (const [form, source, problem] of [
+    [{ ...blank, user: ' robot ', password: ' p ' }, { kind: 'image', image, username: 'robot', token: ' p ' }, null],
+    [kept, { kind: 'image', image, username: 'robot' }, null],
+    [{ ...kept, password: 'new' }, { kind: 'image', image, username: 'robot', token: 'new' }, null],
+    // A login is removed from the image the app has by then; one that is changed with it is named.
+    [{ ...kept, user: '' }, { kind: 'image', token: null }, null],
+    [{ ...kept, user: '', image: 'nginx:1.27' }, { kind: 'image', image: 'nginx:1.27', token: null }, null],
+    // Kept for another tag, asked for again for another repository.
+    [{ ...kept, image: 'r.example.com/acme/web:2' }, { kind: 'image', image: 'r.example.com/acme/web:2', username: 'robot' }, null],
+    [{ ...kept, image: 'r.example.com/acme/api:1' }, { kind: 'image', image: 'r.example.com/acme/api:1', username: 'robot' }, 'Enter the password or access token.'],
+    [{ ...kept, image: 'r.example.com/acme/api:1', password: 'p' }, { kind: 'image', image: 'r.example.com/acme/api:1', username: 'robot', token: 'p' }, null],
+    [{ ...kept, user: 'eve' }, { kind: 'image', image, username: 'eve' }, 'Enter the password or access token.'],
+    [{ ...blank, password: 'p' }, { kind: 'image', image }, 'Enter the user name.'],
+    [{ ...blank, user: 'a:b', password: 'p' }, { kind: 'image', image, username: 'a:b', token: 'p' }, 'A user name has no colon.'],
+  ] as const) assert.deepEqual([sourceOf(form), sourceProblem(form)], [source, problem]);
+  // No release has the login, so with the same image nothing is deployed for it.
+  const app = (source: any) => ({ id: 'app_1', slug: 'shop', state: 'running', port: 80, url: '', source } as App);
+  const open = app({ kind: 'image', image }), locked = app({ kind: 'image', image, username: 'robot', has_token: true });
+  for (const [a, edit, more, deploys] of [
+    [open, { user: 'robot', password: 'p' }, {}, false], [locked, { password: 'new' }, {}, false], [locked, { user: '' }, {}, false], [locked, { user: '' }, { name: 'Shop' }, false],
+    [locked, { user: '', image: 'nginx:1.27' }, {}, true], [locked, { password: 'new', image: 'r.example.com/acme/web:2' }, {}, true], [locked, { password: 'new' }, { start: 'node a.js' }, true],
+  ] as const) {
+    const d = draftOf({ ...a, start_cmd: null }), patch = settingsPatch({ ...a, start_cmd: null }, { ...d, ...more, source: { ...d.source, ...edit } });
+    assert.deepEqual([!!patch.body.source, patch.deploys], [true, deploys], JSON.stringify([edit, more]));
+  }
+  for (const one of ['web:1', 'docker.io/library/web:2', 'index.docker.io/web@sha256:ab']) assert.equal(imageRepository(one), 'docker.io/library/web');
+  assert.equal(imageRepository('R.example.com:5000/acme/web'), 'r.example.com:5000/acme/web');
+  // A token typed for a repository is not sent to a registry, nor the other way round.
+  assert.doesNotMatch(JSON.stringify([sourceOf({ ...blank, token: 'of-the-repository' }), sourceOf({ ...formOf(), repo: 'https://github.com/a/b', user: 'u', password: 'of-the-registry' })]), /of-the-/);
 });

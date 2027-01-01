@@ -29,6 +29,9 @@
 - `app_deploy` of a new app from a git repository needs no `port`: it takes the one its Dockerfile exposes, else 3000.
 - `app_deploy` takes `ports`, a port beside the main one, by name, and `app_get` shows it with its address. An API that
   cannot set it yet is told apart in the same way.
+- An `image` source of `app_deploy` takes `username` and `token`, the login of a registry that asks for one;
+  `{ kind: "image", token: null }` removes it and deploys nothing. `app_get` says who
+  the app signs in as, never the token.
 - `browser_create` takes `profile_id` and `persist`: the browser starts from the saved profile and, with `persist`,
   saves itself into it at every stop. Browser rows carry `profile_id` and `persist`. `browser_load_profile` (manage)
   loads a profile into a running browser, replacing what it stores. Neither starts or loads a sealed profile:

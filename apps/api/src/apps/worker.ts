@@ -36,7 +36,7 @@
 import { and, asc, desc, eq, getTableColumns, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { appAuthority } from '../appDomain';
-import { NO_LOGIN_HOST, NO_OWN_STORE_HOST, NO_RAILPACK_HOST, NO_ROOM_HOST } from '../buildRetry';
+import { LOGIN_WANTED, NO_LOGIN_HOST, NO_OWN_STORE_HOST, NO_RAILPACK_HOST, NO_ROOM_HOST } from '../buildRetry';
 import { appsEnabled, cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
@@ -47,7 +47,7 @@ import { AppGone, DRAIN_MS, RestoreRefused, act, WAITS_FOR_VOLUMES, hasVolumes, 
 import { appRouteChanged } from '../previewRouteCache';
 import { releaseSecrets } from './env';
 import { tellDeployEnded } from './deployWebhooks';
-import { LOGIN_HINT } from './imageLogin';
+import { LOGIN_COMMAND, LOGIN_HINT } from './imageLogin';
 import { healthOf, type Health } from './health';
 import { exposedPort, takesPort } from './expose';
 import { listensInstead, notListening } from './listening';
@@ -498,6 +498,13 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
   const noHost = why?.startsWith(NO_ROOM_HOST) ? 'has room for' : why?.startsWith(NO_OWN_STORE_HOST) || why?.startsWith(NO_LOGIN_HOST) ? 'can take' : null;
   if (noHost) {
     return end(c, 'failed', { code: 'build_failed', message: `no host ${noHost} this build right now`, hint: 'Nothing is wrong with the app. Deploy again in a few minutes.' }, close);
+  }
+  const src = c.d.source;
+  if (why && src.kind === 'image' && !src.username && LOGIN_WANTED.test(b.logs)) {
+    return end(c, 'failed', {
+      code: 'build_failed', message: `the registry asks for a login for ${src.image}`,
+      hint: `Save one in the app's settings, or ${LOGIN_COMMAND}. If the image is public, check its name.`,
+    }, close);
   }
   return end(c, 'failed', {
     code: 'build_failed',

@@ -54,6 +54,7 @@ let hooked: { created_at: string } | null = null;
 let notYet = false; // the API knows the start command and the extra port, and does not take them
 /** An app's extra port as the API shows it. */
 const ported = (ports?: Record<string, number> | null) => ({ ports: ports ?? {}, port_urls: Object.fromEntries(Object.keys(ports ?? {}).map((name) => [name, `https://shop--${name}.apps.test/`])) });
+let source: Record<string, unknown> | undefined; // of the app that is read
 let sentCmd = false; // the API says the release command of what was ended may have run
 
 beforeAll(() => {
@@ -66,6 +67,7 @@ beforeAll(() => {
     const d = { id: 'dpl_1', seq: 4, status: 'queued' }, ran = sentCmd ? { release_cmd_may_have_run: true } : {};
     if (notYet && body?.start_cmd) return Response.json({ error: 'start_cmd: not available yet; the app starts with the command its image names', code: 'bad_request' }, { status: 400 });
     if (notYet && body?.ports) return Response.json({ error: 'ports: not available yet; the app answers on its main port', code: 'bad_request' }, { status: 400 });
+    if (refusal && req.method === 'PATCH') return Response.json({ error: refusal, code: 'bad_request' }, { status: 400 });
     if (broken.includes(`${req.method} ${u.pathname}`)) return Response.json({ error: 'it broke' }, { status: 400 });
     if (u.pathname === '/v1/apps' && req.method === 'GET') {
       if (!pages) return Response.json(mine);   // an API from before the list had pages
@@ -119,7 +121,7 @@ beforeAll(() => {
     if (req.method === 'PATCH' && body && 'ports' in body) return Response.json({ id: 'app_1', redeploy_queued: true, deployment: d, ...ported(body.ports) });
     if (req.method === 'PATCH' && stopped) return Response.json({ id: 'app_1', state: 'stopped', redeploy_queued: false });
     if (req.method === 'GET' && noAddress) return Response.json({ id: 'app_1', slug: 'shop', url: '', access_mode: 'none' });
-    if (req.method === 'GET') return Response.json({ id: 'app_1', runtime_env: { TOKEN: { secret: true }, MODE: { secret: false, value: 'a' } }, ...(old ? {} : { release_cmd: null, start_cmd: null, ...ported(), deploy_hook: hooked }) });
+    if (req.method === 'GET') return Response.json({ id: 'app_1', runtime_env: { TOKEN: { secret: true }, MODE: { secret: false, value: 'a' } }, source, ...(old ? {} : { release_cmd: null, start_cmd: null, ...ported(), deploy_hook: hooked }) });
     if (u.pathname === '/v1/apps' && !old && (body?.access_mode || body?.release_cmd || body?.start_cmd || body?.ports)) {
       return Response.json({ id: 'app_1', slug: 'shop', url: body.access_mode === 'none' ? '' : 'https://shop.apps.test/', access_mode: body.access_mode ?? 'public', has_access_secret: !!body.access_secret, release_cmd: body.release_cmd ?? null, start_cmd: body.start_cmd ?? null, ...ported(body.ports), ...(body.source ? { deployment: d } : {}) }, { status: 201 });
     }
@@ -129,7 +131,8 @@ beforeAll(() => {
 });
 afterAll(() => server?.stop(true));
 let noAddress = false;
-beforeEach(() => { noAddress = false; calls = []; end = { status: 'live' }; mine = []; uploaded = null; stopped = false; old = false; broken = []; verify = 'missing'; sentCmd = false; notYet = false; hooked = null; traced = {}; previews = {}; pages = false; });
+let refusal = ''; // what an edit is refused with
+beforeEach(() => { noAddress = false; refusal = ''; calls = []; end = { status: 'live' }; mine = []; uploaded = null; stopped = false; old = false; broken = []; verify = 'missing'; sentCmd = false; notYet = false; hooked = null; traced = {}; previews = {}; pages = false; source = undefined; });
 /** The last call of this method: a port scanner on the machine may ask this server a GET of its own. */
 const last = (method: string) => calls.filter((c) => c.method === method).at(-1)!;
 
@@ -139,7 +142,7 @@ const ptWith = (env: Record<string, string>, ...args: string[]) => ptRun({ env }
 async function ptRun({ env, cwd, stdin = '' }: { env?: Record<string, string>; cwd?: string; stdin?: string }, args: string[]): Promise<{ code: number; out: string; err: string }> {
   const p = Bun.spawn([process.execPath, MAIN, 'app', ...args, '--api-url', `http://127.0.0.1:${server.port}`], {
     cwd, stdin: new TextEncoder().encode(stdin), stdout: 'pipe', stderr: 'pipe',
-    env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', NO_COLOR: '1', PLATINUM_OUTPUT: 'json', PT_APP_ACCESS_SECRET: '', ...env },
+    env: { ...process.env, PLATINUM_API_KEY: 'pt_live_test', NO_COLOR: '1', PLATINUM_OUTPUT: 'json', PT_APP_ACCESS_SECRET: '', PT_APP_IMAGE_TOKEN: '', ...env },
   });
   const [out, err, code] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text(), p.exited]);
   return { code, out, err };
@@ -207,6 +210,48 @@ describe('pt app', () => {
     expect(bad.code).not.toBe(0);
     expect(bad.err).toContain('release 4 failed: answered 500');
     expect(bad.err).toContain('look at the app log');
+  });
+
+  test('the login of an image: its password from the variable or the flag, sent with the image and printed nowhere', async () => {
+    const image = 'r.example.com/acme/web:1', token = 'giga-mark', env = { PT_APP_IMAGE_TOKEN: token };
+    const made = await ptWith(env, 'create', 'shop', '--image', image, '--image-user', 'robot', '--port', '80');
+    expect(calls[0]!.body).toEqual({ slug: 'shop', port: 80, source: { kind: 'image', image, username: 'robot', token } });
+    const sent = async (e: Record<string, string>, ...args: string[]) => { calls = []; const r = await ptWith(e, 'deploy', 'app_1', ...args); return [r, calls[0]?.body.source] as const; };
+    const [flag, one] = await sent(env, '--image', image, '--image-user', 'robot', '--image-token', 'other-mark');
+    expect(one).toEqual({ kind: 'image', image, username: 'robot', token: 'other-mark' });
+    // Without a user name the variable stays here; a user name alone is for the login the app has.
+    expect((await sent(env, '--image', image))[1]).toEqual({ kind: 'image', image });
+    expect((await sent({}, '--image', image, '--image-user', 'robot'))[1]).toEqual({ kind: 'image', image, username: 'robot' });
+    broken = ['POST /v1/apps/app_1/deploy'];
+    const [bad] = await sent(env, '--image', image, '--image-user', 'robot');
+    expect(bad.code).not.toBe(0);
+    for (const r of [made, flag, bad]) expect(r.out + r.err).not.toMatch(/giga-mark|other-mark/);
+  });
+
+  test('a server that drops the login of an image is told apart, before a deploy is waited for; one that could not be read is not', async () => {
+    const image = 'r.example.com/acme/web:1', env = { PT_APP_IMAGE_TOKEN: 'giga-mark' }, login = ['--image', image, '--image-user', 'robot', '--wait'];
+    const both = () => Promise.all([ptWith(env, 'deploy', 'app_1', ...login), ptWith(env, 'create', 'shop', '--port', '80', '--start-cmd', 'node a.js', ...login)]);
+    source = { kind: 'image', image };
+    const dropped = await both();
+    for (const r of dropped) expect([r.code, r.err.includes('this server does not support image logins'), (r.out + r.err).includes('giga-mark'), r.err.includes('is live')]).toEqual([1, true, false, false]);
+    expect(dropped[1]!.err).toContain('created shop → app_1');
+    for (source of [{ kind: 'image', image, username: 'robot', has_token: true }, undefined]) for (const r of await both()) expect([r.code, r.err.includes('is live')]).toEqual([0, true]);
+    source = { kind: 'image', image };
+    expect((await pt('deploy', 'app_1', '--image', image)).code).toBe(0);
+  });
+
+  test('set --clear-image-login names no image, so none that was read before is put back, and says when it was refused', async () => {
+    const clear = () => pt('set', 'app_1', '--clear-image-login', '--name', 'Shop');
+    expect((await clear()).code).toBe(0);
+    expect(calls.filter((c) => c.path.startsWith('/v1/apps'))).toEqual([{ method: 'PATCH', path: '/v1/apps/app_1', body: { name: 'Shop', source: { kind: 'image', token: null } } }]);
+    for (const [error, said] of [
+      ['this app has no image login, so nothing was changed', 'this app has no image login, so nothing was changed'],
+      ['source.image: Invalid input: expected string, received undefined', 'this server does not support --clear-image-login, so nothing was changed'],
+    ] as const) {
+      refusal = error;
+      const no = await clear();
+      expect([no.code, no.err.includes(said)]).toEqual([1, true]);
+    }
   });
 
   test('env sends only what it names, without reading the rest first; alone it lists', async () => {
@@ -743,6 +788,8 @@ describe('pt app', () => {
 test('flags that contradict or say nothing are refused', () => {
   expect(() => sourceOf({ image: 'a:1', repo: 'https://x/y' })).toThrow('give one');
   expect(() => sourceOf({ branch: 'dev' })).toThrow('go with --repo');
+  for (const args of [{ 'image-user': 'a' }, { 'image-token': 'b' }, { 'image-user': 'a', repo: 'https://x/y' }]) expect(() => sourceOf(args)).toThrow('go with --image');
+  expect(() => sourceOf({ image: 'a:1', 'image-token': 'b' })).toThrow('needs --image-user');
   expect(() => sourceOf({ image: 'a:1', branch: 'dev' })).toThrow('go with --repo');
   expect(sourceOf({})).toBeUndefined();
   expect(() => parseEnv('A', 'env')).toThrow('entry 1 is not KEY=value');

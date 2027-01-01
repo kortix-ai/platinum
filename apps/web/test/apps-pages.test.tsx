@@ -575,6 +575,91 @@ test('a chart of several lines names each, says which one has no sample, and bre
   });
 });
 
+test('the login of an image is asked for behind Private image, kept by its user name, and its password never comes back', async () => {
+  const image = 'r.example.com/acme/web:1', sent: any[] = [];
+  let app: App = { ...APP, source: { kind: 'image', image } };
+  const patch = async (_: string, body: any) => { sent.push(body.source); const { token, ...s } = { image: (app.source as any).image, ...body.source }; return (app = { ...app, source: s.username ? { ...s, has_token: true } : s }); };
+  const labels = (node: any) => [...node.querySelectorAll('label')].map((l: any) => l.textContent);
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ node, press, type }) => {
+    assert.ok(!labels(node).some((l) => /^User name/.test(l)), 'closed until it is asked for');
+    await press(/^Private image$/); await type('User name', 'robot'); await press(/^Save/);
+    assert.match(node.textContent, /Enter the password or access token/); assert.deepEqual(sent, []);
+    await type('Password or access token', 'open sesame'); await press(/^Save/);
+  });
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ node, press, type }) => {
+    const secret = node.querySelector('input[type="password"][autocomplete="new-password"][placeholder^="Stored"]');
+    assert.equal(secret.value, ''); assert.doesNotMatch(node.innerHTML, /open sesame/);
+    const offers = () => [!!node.querySelector('input[type="password"][placeholder^="Stored"]'), /Clear it to remove the login/.test(node.textContent)];
+    await type('Image', 'r.example.com/acme/api:1'); assert.deepEqual(offers(), [false, true]);
+    await press(/^Save/); assert.match(node.textContent, /Enter the password or access token/); assert.equal(sent.length, 1);
+    await type('Image', 'r.example.com/acme/web:2'); assert.deepEqual(offers(), [true, true]); await press(/^Save/);
+  });
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ press, type }) => { await type('User name', ''); await press(/^Save/); });
+  assert.deepEqual(sent, [{ kind: 'image', image, username: 'robot', token: 'open sesame' }, { kind: 'image', image: 'r.example.com/acme/web:2', username: 'robot' }, { kind: 'image', token: null }]);
+});
+
+test('a password typed before its user name stays, the bar says a login alone deploys nothing, and one added elsewhere shows', async () => {
+  const image = 'r.example.com/acme/web:1', sent: any[] = [], live = { deployments: [{ id: 'dpl_1', seq: 1, status: 'live' } as any], currentDeploymentId: 'dpl_1' };
+  let app: App = { ...APP, ...live, source: { kind: 'image', image } };
+  const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, source: { kind: 'image', image, username: 'robot', has_token: true } }); };
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ press, type, field, text, button, settle }) => {
+    await settle(); await press(/^Private image$/);
+    for (const typed of ['o', 'op', 'open sesame']) { await type('Password or access token', typed); assert.equal(field('Password or access token').value, typed); }
+    await type('User name', 'robot'); assert.equal(field('Password or access token').value, 'open sesame');
+    assert.match(text(), /does not redeploy the app\. The login is used from the next deploy/); assert.doesNotMatch(text(), /Save and redeploy|Saving redeploys/); assert.ok(button(/^Save$/));
+    await type('Image', 'r.example.com/acme/web:2'); assert.match(text(), /Saving redeploys the app/); assert.ok(button(/^Save and redeploy$/));
+    await type('Image', image); await press(/^Save$/);
+  });
+  assert.deepEqual(sent, [{ source: { kind: 'image', image, username: 'robot', token: 'open sesame' } }]);
+  app = { ...app, source: { kind: 'image', image } };
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ settle, node, field }) => {
+    await settle(); assert.equal(node.querySelector('input[type="password"]'), null);
+    app = { ...app, source: { kind: 'image', image, username: 'robot', has_token: true } };
+    await act(async () => { const { document: page, Event } = (globalThis as any).window; page.dispatchEvent(new Event('visibilitychange')); }); await settle();
+    assert.equal(field('User name').value, 'robot');
+  });
+  await mount({ get: async () => [] }, <NewApp />, async ({ press, type, field }) => {
+    await press(/^Docker image$/); await press(/^Private image$/); await type('Password or access token', 'open'); await type('Image', image);
+    assert.equal(field('Password or access token').value, 'open');
+  });
+});
+
+test('saving a login does not bring back an image that the app had when the page was opened, and keeps what was typed', async () => {
+  const one = 'r.example.com/acme/web:1', two = 'r.example.com/acme/web:2', sent: any[] = [];
+  let app: App = { ...APP, source: { kind: 'image', image: one, username: 'robot', has_token: true } };
+  const patch = async (_: string, body: any) => { sent.push(body); return app; };
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ press, type, field, text }) => {
+    await type('Password or access token', 'open sesame'); await type('Display name', 'Shop');
+    app = { ...app, source: { kind: 'image', image: two, username: 'robot', has_token: true } };
+    await press(/^Save/);
+    assert.deepEqual(sent, []); assert.match(text(), /was given another image while this page was open/);
+    assert.deepEqual([field('Image').value, field('User name').value, field('Password or access token').value, field('Display name').value], [two, 'robot', 'open sesame', 'Shop']);
+    await press(/^Save/);
+  });
+  assert.deepEqual(sent, [{ source: { kind: 'image', image: two, username: 'robot', token: 'open sesame' }, name: 'Shop' }]);
+  // An image that was typed here is meant, and a repository by now takes no login of an image.
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ press, type, text }) => {
+    await type('Image', one); app = { ...app, source: { kind: 'image', image: 'nginx:1.27' } }; await press(/^Save/);
+    assert.deepEqual(sent.splice(0).slice(1), [{ source: { kind: 'image', image: one, username: 'robot' } }]);
+    assert.doesNotMatch(text(), /another image while/);
+  });
+  app = { ...app, source: { kind: 'image', image: one, username: 'robot', has_token: true } };
+  await mount({ get: reads(() => app), patch }, page('settings'), async ({ press, type, text }) => {
+    await type('Password or access token', 'open sesame'); app = { ...app, source: { kind: 'git', repo: 'https://github.com/acme/shop' } }; await press(/^Save/);
+    assert.deepEqual(sent, []); assert.match(text(), /another image while/);
+  });
+});
+
+test('a password without its user name is asked about, also when another change is saved with it', async () => {
+  const sent: any[] = [];
+  await mount({ get: reads(() => APP), patch: async (_: string, body: any) => { sent.push(body); return APP; } }, page('settings'), async ({ press, type, text }) => {
+    await press(/^Private image$/); await type('Password or access token', 'open sesame'); await type('Display name', 'Shop'); await press(/^Save/);
+    assert.deepEqual(sent, []); assert.match(text(), /Enter the user name/);
+    await type('Password or access token', ''); await press(/^Save/);
+  });
+  assert.deepEqual(sent, [{ name: 'Shop' }]);
+});
+
 for (const [label, field] of [['Release command', 'release_cmd'], ['Start command', 'start_cmd']]) test(`the ${label.toLowerCase()} is saved from Settings, and is not there with an API that has none`, async () => {
   let app: App = { ...APP, [field]: null }; const sent: any[] = [];
   const patch = async (_: string, body: any) => { sent.push(body); return (app = { ...app, ...body }); };
