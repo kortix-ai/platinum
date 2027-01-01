@@ -176,7 +176,7 @@ func TestWarmOrgWiringInTheCommandHandlers(t *testing.T) {
 		"WarmCapture *bool `json:\"warmCapture,omitempty\"`",
 		"startWarmCapture(p.SandboxID, p.SnapshotID, p.CopyRamMb, p.WarmCapture)",
 		"WarmRestore *bool `json:\"warmRestore,omitempty\"`",
-		"warmSnapshotClone(p.SandboxID, p.SourceSandboxID, p.SnapshotID, p.KernelPath, p.RamMb, p.Egress, p.WarmRestore)",
+		"warmSnapshotCloneWithSnapshotHeld(p.SandboxID, p.SourceSandboxID, p.SnapshotID, p.KernelPath, p.RamMb, p.Egress, p.WarmRestore)",
 		"SnapshotWarmCaptureAny *bool `json:\"snapshotWarmCaptureAny\"`",
 		"noteSnapshotWarmCapture(resp.SnapshotWarmCapture, resp.SnapshotWarmCaptureAny)",
 	} {

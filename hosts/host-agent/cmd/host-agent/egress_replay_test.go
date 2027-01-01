@@ -134,7 +134,7 @@ func TestTapCreatingPathsApplyThePolicyBeforeTheGuestCanReachTheNetwork(t *testi
 	for _, tc := range []struct{ file, decl, gate string }{
 		{"main.go", "func startVMAt(", "startCH("},
 		{"pause.go", "func loadAndResumeLocked(", "startCH("},
-		{"snapshot.go", "func restoreVM(", "startCH("},
+		{"snapshot.go", "func restoreVMWithSnapshotHeld(", "startCH("},
 		{"snapshot.go", "func restoreCloneFrom(", "attachTAPBridge("},
 	} {
 		fn := funcBody(t, srcOf(t, tc.file), tc.decl)

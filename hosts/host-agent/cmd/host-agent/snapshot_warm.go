@@ -422,6 +422,12 @@ func quiesceWarm(prefix string) (done func()) {
 				case <-time.After(10 * time.Minute):
 				}
 			}
+			rel, err := filepath.Rel(filepath.Join(dataRoot, "snapshots"), prefix)
+			if err == nil && rel != "." && !strings.HasPrefix(rel, "..") {
+				source := strings.Split(rel, string(filepath.Separator))[0]
+				release := lockSnapshotFiles(source)
+				defer release()
+			}
 			if err := os.RemoveAll(prefix); err != nil {
 				log.Printf("[snapshot-warm] %s: second removal after its capture ended: %v", prefix, err)
 			}
@@ -1000,6 +1006,12 @@ func guestSRSOAsked(id string) bool {
 // used=true with err: the warm restore failed and cleaned up after itself; the
 // caller cold-boots.
 func warmSnapshotClone(childID, sourceID, snapshotID, kernel string, wantRamMb int, egress *egresspolicy.Wire, want *bool) (ip string, used bool, why string, err error) {
+	release := holdSnapshotRead(sourceID)
+	defer release()
+	return warmSnapshotCloneWithSnapshotHeld(childID, sourceID, snapshotID, kernel, wantRamMb, egress, want)
+}
+
+func warmSnapshotCloneWithSnapshotHeld(childID, sourceID, snapshotID, kernel string, wantRamMb int, egress *egresspolicy.Wire, want *bool) (ip string, used bool, why string, err error) {
 	if !warmWanted(want) {
 		return "", false, "", nil
 	}

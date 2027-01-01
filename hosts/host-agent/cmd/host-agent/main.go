@@ -2320,7 +2320,8 @@ func heartbeatLoop(ctx context.Context) {
 			ChExitEvidence            bool     `json:"chExitEvidence"`
 			// flags.root_disk_direct (root_disk_direct.go). Absent from a CP
 			// that predates it: root disks keep the mode they have.
-			RootDiskDirect *bool `json:"rootDiskDirect"`
+			RootDiskDirect    *bool `json:"rootDiskDirect"`
+			SnapshotReadFence *bool `json:"snapshotReadFence"`
 			// flags.net_locks_create_first (netlocks_create_first.go). Absent
 			// from a CP that predates it: the order stays as it was.
 			NetLocksCreateFirst *bool `json:"netLocksCreateFirst"`
@@ -2450,6 +2451,7 @@ func heartbeatLoop(ctx context.Context) {
 		}
 		volNoteGrantKeys(resp.VolGrantKeys)
 		noteRootDiskDirect(resp.RootDiskDirect)
+		noteSnapshotReadFence(resp.SnapshotReadFence)
 		noteNetLocksCreateFirst(resp.NetLocksCreateFirst)
 		noteRestoreAttachFast(resp.RestoreAttachFast)
 		noteL2BindGroupCommit(resp.L2BindGroupCommit)
@@ -3749,7 +3751,9 @@ func handle(ctx context.Context, c hostCommand) {
 		// (snapshot_warm.go). restoreCloneFrom returns with the guest answering on
 		// its new address and the clone hygiene done. A miss, or a warm restore
 		// that failed (it cleans up after itself), cold-boots as before.
-		if wip, used, why, werr := warmSnapshotClone(p.SandboxID, p.SourceSandboxID, p.SnapshotID, p.KernelPath, p.RamMb, p.Egress, p.WarmRestore); used && werr == nil {
+		releaseSnapshot := holdSnapshotRead(p.SourceSandboxID)
+		defer releaseSnapshot()
+		if wip, used, why, werr := warmSnapshotCloneWithSnapshotHeld(p.SandboxID, p.SourceSandboxID, p.SnapshotID, p.KernelPath, p.RamMb, p.Egress, p.WarmRestore); used && werr == nil {
 			stateUpdate = map[string]any{"sandboxId": p.SandboxID, "state": "running", "internalIp": wip}
 			break
 		} else if werr != nil {
@@ -3760,7 +3764,7 @@ func handle(ctx context.Context, c hostCommand) {
 		// RamMb on a disk copy: the RAM it boots at (restoreVM diskRamMb), named only
 		// to an agent that advertises diskCloneRamV.
 		ip, ready, err := launchCloneAndWaitReady(p.SandboxID, func() (string, error) {
-			return restoreVM(p.SandboxID, p.SnapshotID, p.VsockCid, true, p.SourceSandboxID, p.KernelPath, p.RootfsPath, p.RamMb, p.Egress)
+			return restoreVMWithSnapshotHeld(p.SandboxID, p.SnapshotID, p.VsockCid, true, p.SourceSandboxID, p.KernelPath, p.RootfsPath, p.RamMb, p.Egress)
 		}, waitForGuestReady)
 		if err != nil {
 			errMsg = err.Error()
@@ -4974,6 +4978,8 @@ func handle(ctx context.Context, c hostCommand) {
 		} else if err := validateIdentifier("snapshotId", p.SnapshotID); err != nil {
 			errMsg = "invalid sandboxId/snapshotId: " + err.Error()
 		} else {
+			releaseSnapshot := lockSnapshotFiles(p.SandboxID)
+			defer releaseSnapshot()
 			snapPath := filepath.Join(dataRoot, "snapshots", p.SandboxID, p.SnapshotID)
 			// Its warm capture is cancelled and waited out first: a builder still
 			// writing warm.partial/ would leave the dir half-removed (snapshot_warm.go).

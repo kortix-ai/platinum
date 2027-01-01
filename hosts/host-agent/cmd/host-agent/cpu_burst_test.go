@@ -214,7 +214,7 @@ func TestBurstIsDecidedBeforeEveryLaunch(t *testing.T) {
 	if set < 0 || set > strings.Index(resume, "prelaunchCH(") {
 		t.Fatal("a resume must set the burst from its stop meta before its prelaunch")
 	}
-	rv := funcBody(t, snap, "func restoreVM(")
+	rv := funcBody(t, snap, "func restoreVMWithSnapshotHeld(")
 	if c := strings.Index(rv, "clearVMCPUMax(sandboxID)"); c < 0 || c > strings.Index(rv, "restoreVMLaunch.startCH(") {
 		t.Fatal("a user snapshot restore runs at its own vCPUs: it must clear any burst before its launch")
 	}

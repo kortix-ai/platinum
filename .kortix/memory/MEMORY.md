@@ -271,3 +271,13 @@ window remain unverified; this is the missing-evidence slice, not a capacity fix
   lazy query must return itself from every chainable method, and any single-flight
   permit needs an expiry. `src/db/breaker.test.ts` holds both (9 tests red without
   the fix). What broke the link the first time is unverified.
+
+- **A clone consumes its source's snapshot, not its destination's** (KRTX-6421):
+  destination busy tracking does not protect source files against source deletion.
+  The host regression `TestCloneSnapshotSurvivesConcurrentSourceCleanup` holds
+  disk-open and proves source cleanup otherwise removes the active clone disk.
+  `flags.snapshot_read_fence` fences clone/restore reads against source cleanup,
+  explicit snapshot deletion, orphan cleanup and delayed warm cleanup. Historical
+  missing-config causation and the post-deploy 24-hour recurrence check remain
+  unverified. Dev snapshot proof was refused by the org's existing snapshot limit;
+  never delete unrelated snapshots to make a test fit.

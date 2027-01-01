@@ -257,6 +257,16 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 //     recorded the guest's burst RAM, and a cold boot's kernel initialises all of
 //     it. A memory image's RAM is fixed in it, so it restores as it was.
 func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, sourceSandboxID, kernelPath, rootfsPath string, diskRamMb int, egress *egresspolicy.Wire) (string, error) {
+	source := sandboxID
+	if clone {
+		source = sourceSandboxID
+	}
+	release := holdSnapshotRead(source)
+	defer release()
+	return restoreVMWithSnapshotHeld(sandboxID, snapshotID, vsockCid, clone, sourceSandboxID, kernelPath, rootfsPath, diskRamMb, egress)
+}
+
+func restoreVMWithSnapshotHeld(sandboxID, snapshotID string, vsockCid uint32, clone bool, sourceSandboxID, kernelPath, rootfsPath string, diskRamMb int, egress *egresspolicy.Wire) (string, error) {
 	if err := endVMForRestart(sandboxID, false, "restore"); err != nil { // safe even if not running
 		return "", fmt.Errorf("restore: %w", err)
 	}

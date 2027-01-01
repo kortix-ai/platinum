@@ -69,7 +69,7 @@ func TestRegisterAdvertisesDiskCloneRam(t *testing.T) {
 	}
 	clone := main[strings.Index(main, `case "sandbox.clone":`):]
 	clone = clone[:strings.Index(clone, "\tcase \"sandbox.archive\"")]
-	if !strings.Contains(clone, "restoreVM(p.SandboxID, p.SnapshotID, p.VsockCid, true, p.SourceSandboxID, p.KernelPath, p.RootfsPath, p.RamMb, p.Egress)") {
+	if !strings.Contains(clone, "restoreVMWithSnapshotHeld(p.SandboxID, p.SnapshotID, p.VsockCid, true, p.SourceSandboxID, p.KernelPath, p.RootfsPath, p.RamMb, p.Egress)") {
 		t.Fatal("sandbox.clone must hand its ramMb to the disk copy's boot")
 	}
 }

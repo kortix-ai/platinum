@@ -917,7 +917,7 @@ func TestWarmWiringInTheCommandHandlers(t *testing.T) {
 		t.Fatal("sandbox.snapshot must start a warm capture for a user snapshot only, after it succeeded")
 	}
 	clone := section(`case "sandbox.clone":`, `case "sandbox.archive":`)
-	w, c := strings.Index(clone, "warmSnapshotClone("), strings.Index(clone, "restoreVM(p.SandboxID")
+	w, c := strings.Index(clone, "warmSnapshotCloneWithSnapshotHeld("), strings.Index(clone, "restoreVMWithSnapshotHeld(p.SandboxID")
 	if w < 0 || c < 0 || w > c || strings.Index(clone, "memoryCloneFromStopped(") > w {
 		t.Fatal("sandbox.clone must try the warm image of a disk copy before its cold boot")
 	}

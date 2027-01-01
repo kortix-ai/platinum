@@ -3987,6 +3987,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       serializeTemplateEviction: cfgBool(K.TEMPLATE_EVICTION_SERIALIZED),
       // flags.root_disk_direct: root disk files opened with direct I/O at each sandbox's next boot, restore or resume.
       rootDiskDirect: cfgBool(K.ROOT_DISK_DIRECT),
+      snapshotReadFence: cfgBool(K.SNAPSHOT_READ_FENCE),
       // flags.net_locks_create_first: VM starts go ahead of queued TAP teardowns on the host's network locks.
       netLocksCreateFirst: cfgBool(K.NET_LOCKS_CREATE_FIRST),
       // flags.restore_attach_fast: a restore's relay firewall check reads the ruleset once, and its bridge join is native rtnetlink.

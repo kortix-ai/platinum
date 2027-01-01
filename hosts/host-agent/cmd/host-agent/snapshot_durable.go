@@ -50,6 +50,8 @@ func snapshotIsDurable(snapDir string) bool {
 // removeSnapshotsKeepingDurable removes snapshots/<sandboxID>/ except the
 // durable snapshots in it. Without any, it is the RemoveAll it always was.
 func removeSnapshotsKeepingDurable(sandboxID string) {
+	releaseSnapshot := lockSnapshotFiles(sandboxID)
+	defer releaseSnapshot()
 	base := filepath.Join(dataRoot, "snapshots", sandboxID)
 	entries, err := os.ReadDir(base)
 	if err != nil {
