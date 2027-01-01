@@ -70,7 +70,7 @@ describe('app tools: projects', () => {
 
   it('a deploy that did the most for one call says where to go on, and goes on there', async () => {
     const asked: (string | null)[] = [];
-    const { client, close } = await connect([{ method: 'POST', path: `${P}/${ID}/deploy`, respond: (c) => { asked.push(c.query.get('after')); return { status: 202, json: { deployments: [], refused: [], ...(asked.length === 1 ? { not_asked: 7, next: 'web' } : {}) } }; } }]);
+    const { client, close } = await connect([{ method: 'POST', path: `${P}/${ID}/deploy`, respond: (c) => { asked.push(c.query.after ?? null); return { status: 202, json: { deployments: [], refused: [], ...(asked.length === 1 ? { not_asked: 7, next: 'web' } : {}) } }; } }]);
     const r = await callTool(client, 'app_project_deploy', { project_id: ID }), { next } = r.structuredContent as any;
     expect([next, r.text.includes('7 more apps were not asked yet, call it again with after: web')]).toEqual(['web', true]);
     await callTool(client, 'app_project_deploy', { project_id: ID, after: next });
