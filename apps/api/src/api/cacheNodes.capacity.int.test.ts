@@ -116,6 +116,8 @@ async function enrollNode(storageMode?: 'device' | 'directory'): Promise<{ nodeI
     body: JSON.stringify({
       agent_version: 'cache-agent/int', endpoint, capacity_bytes: ENROLLED_CAPACITY,
       storage_kind: 'nvme', filesystem: 'ext4',
+      // Hosts accept no network endpoint without a pin, so topology ships none.
+      spki_pin_sha256: 'cd'.repeat(32),
       ...(storageMode ? { storage_mode: storageMode } : {}),
     }),
   });
@@ -505,6 +507,17 @@ describe('cache-node capacity raise', () => {
     expect(await json(failing)).toMatchObject({
       serve_data: false, storage_guard_error: '/srv resolves to the same filesystem',
     });
+  });
+
+  dbTest('a beat turns metadata that became an array back into an object, pin included', async () => {
+    const { nodeId, nodeAuth, region, endpoint } = await enrollNode();
+    await pg!`UPDATE cache_nodes SET metadata = metadata || '"a beat stored as a string"'::jsonb WHERE id = ${nodeId}`;
+    const [broken] = await pg!`SELECT jsonb_typeof(metadata) AS type FROM cache_nodes WHERE id = ${nodeId}`;
+    expect(broken.type).toBe('array');
+    expect((await reportTelemetry(nodeId, nodeAuth, {})).status).toBe(200);
+    const [row] = await pg!`SELECT metadata FROM cache_nodes WHERE id = ${nodeId}`;
+    expect(row.metadata).toMatchObject({ spkiPin: 'cd'.repeat(32), storage_kind: 'nvme', consecutive_good_beats: 1 });
+    expect(await topologyEndpoints(region)).toContain(endpoint);
   });
 
   dbTest('three missing device guards depool a node and three armed beats repool it', async () => {

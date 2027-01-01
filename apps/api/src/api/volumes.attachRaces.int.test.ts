@@ -118,15 +118,20 @@ async function attachUnderLock(lock: string, sbx: string, body: Record<string, u
   await pg.begin(async (tx: any) => {
     await tx`SELECT pg_advisory_xact_lock(hashtext(${lock}))`;
     res = attach(sbx, body);
-    // The attach reads and prepares outside its transaction, then parks on the lock.
-    for (let i = 0; i < 100; i++) {
-      const [w] = await tx`SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`;
-      if (w.n > 0) break;
-      await Bun.sleep(20);
-    }
+    await parkedOn(lock);
     await under(tx);
   });
   return res;
+}
+
+/** Until something waits for `lock`: the attach reads and prepares outside its transaction, then parks on it. */
+async function parkedOn(lock: string): Promise<void> {
+  for (let i = 0; i < 100; i++) {
+    const [w] = await pg`SELECT count(*)::int AS n FROM pg_locks WHERE locktype = 'advisory' AND NOT granted
+      AND database = (SELECT oid FROM pg_database WHERE datname = current_database()) AND objid = (hashtext(${lock})::bigint & 4294967295)::oid`;
+    if (w!.n > 0) return;
+    await Bun.sleep(20);
+  }
 }
 
 const liveRows = (sbx: string) => pg`SELECT id, state FROM volume_mounts WHERE sandbox_id = ${sbx} AND unmounted_at IS NULL`;
@@ -198,6 +203,32 @@ dbTest('an exclusive mount that lands while the attach waits refuses it (409 vol
     expect(await commandsOf(sbx)).toHaveLength(0);
   }
 }, 30_000);
+
+dbTest('a sandbox created on the volume as its root disk while the attach waits stays its one writer: the attach is refused, unless it is pinned to a version', async () => {
+  const { prepareRootMount } = await import('../vol/rootVolume');
+  const { writeCreateMounts } = await import('../vol/createMounts');
+  const { db } = await import('../db/client');
+  for (const [name, body, status] of [
+    ['read-write', {}, 409], ['optional', { required: false }, 409], ['read-only', { read_only: true }, 409], ['pinned', { read_only: true, ref: '' }, 201],
+  ] as Array<[string, Record<string, unknown>, number]>) {
+    const vol = await blockVolume();
+    const [sbx, boots] = [await sandbox(), await sandbox()];
+    const root = await prepareRootMount(ORG, { volume: vol.name } as any, {} as any, 1, { kind: 'system', id: null } as any);
+    // The create's own transaction: its lock, its row and its checks. The attach prepares beside it and sees no root disk yet.
+    let res!: Promise<Response>;
+    await db.transaction(async (tx: any) => {
+      await writeCreateMounts(tx, boots, ORG, HOST, [root], TPL, [], false);
+      res = attach(sbx, { volume: vol.name, ...body, ...('ref' in body ? { ref: vol.head } : {}) });
+      await parkedOn(`rootvol:${vol.id}`);
+    });
+    const r = await res;
+    expect(r.status, `${name}: ${await r.clone().text()}`).toBe(status);
+    if (status === 409) expect(((await r.json()) as any).code, name).toBe('root_volume_in_use');
+    expect((await liveRows(boots)).length, name).toBe(1);
+    expect((await liveRows(sbx)).length, name).toBe(status === 409 ? 0 : 1);
+    expect((await commandsOf(sbx)).length, name).toBe(status === 409 ? 0 : 1);
+  }
+}, 60_000);
 
 dbTest('a writer that takes the last slot of a shared volume while the attach waits refuses it (409 sharedfs_writers_full), with no mount row', async () => {
   const prev = process.env.PT_SHAREDFS_WRITERS_PER_VOLUME;

@@ -625,6 +625,19 @@ for H in "${HOSTS[@]}"; do
     fi
     # -- END gpu-scrub --
 
+    # -- BEGIN build-vm --
+    # The root disk of the VMs the new agent builds templates in (infra/build-vm).
+    # A host that builds in VMs and cannot have it keeps the agent it runs, and
+    # that agent its own image. Nothing to do on any other host, or where this
+    # version is already there.
+    build_vm_rc=0
+    build_vm_out=\$(sudo nice -n 19 timeout 1800 bash /opt/platinum/infra/build-vm/build-image.sh --if-used 2>&1) || build_vm_rc=\$?
+    [ -z \"\$build_vm_out\" ] || printf '%s\\n' \"\$build_vm_out\" | tail -40 | sed 's/^/    /'
+    if [ \"\$build_vm_rc\" != 0 ]; then
+      echo \"    GATE FAIL: no builder image (see above); the host agent was not replaced\"; exit 42
+    fi
+    # -- END build-vm --
+
     # Repair incomplete running-kernel module packages before the first agent
     # restart. The restart installs audit-mode counters with the current binary.
     # Promotion reads those counters only after VM recovery passes below.

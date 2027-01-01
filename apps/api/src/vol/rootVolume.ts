@@ -516,14 +516,14 @@ function headMoved(name: string): VolConflict {
 
 /**
  * The attach of a mount to a running sandbox, inside its insert transaction,
- * under the lock a create takes: refused while the volume has an exclusive
- * mount (an exclusive mount is only ever made by a create), and the attach
- * takes the volume out of any earlier sandbox's ownership. A volume some
- * sandbox boots from keeps today's rules (prepareMounts; a pinned read-only
- * mount of it is allowed).
+ * under the lock a create takes: refused while the volume has one writer, a
+ * sandbox that mounts it exclusively or boots from it (either is only ever
+ * made by a create), and the attach takes the volume out of any earlier
+ * sandbox's ownership. A mount pinned to a version is allowed beside a root
+ * disk, as when it was prepared (prepareMounts).
  */
-export async function assertAttachBeside(tx: Tx, vol: { id: string; name: string; syncMode?: string; deleteWithSandbox?: boolean }): Promise<void> {
-  const c = attachBesideChecks(vol);
+export async function assertAttachBeside(tx: Tx, vol: { id: string; name: string; syncMode?: string; deleteWithSandbox?: boolean }, opts: { pinned?: boolean } = {}): Promise<void> {
+  const c = attachBesideChecks(vol, opts);
   c.check(await Promise.all(inOrder(tx, c.queries)));
   if (vol.deleteWithSandbox !== false) await releaseOwnership(tx, vol.id);
 }
@@ -535,9 +535,12 @@ export async function assertAttachBeside(tx: Tx, vol: { id: string; name: string
  * lock is taken before the reads run on the server, as when each was awaited.
  * The ownership release (releaseOwnership) is the caller's, after the check.
  */
-export function attachBesideChecks(vol: { id: string; name: string; syncMode?: string }, opts: { refuseInSql?: boolean } = {}): { queries: SQL[]; check(rows: unknown[][], failed?: unknown): void } {
+export function attachBesideChecks(vol: { id: string; name: string; syncMode?: string }, opts: { refuseInSql?: boolean; pinned?: boolean } = {}): { queries: SQL[]; check(rows: unknown[][], failed?: unknown): void } {
   const deleted = () => new VolConflict(404, 'volume_not_found', `volume ${vol.name} was deleted`, { volume: vol.name });
-  const exclusiveHeld = () => new VolConflict(409, 'volume_in_use', `volume ${vol.name} is mounted exclusively by a sandbox; it has one writer`);
+  const held = (mountPath: string | null) => (mountPath === ROOT_MOUNT_PATH
+    ? new VolConflict(409, 'root_volume_in_use', `volume ${vol.name} is the root disk of a sandbox; it cannot be mounted elsewhere`)
+    : new VolConflict(409, 'volume_in_use', `volume ${vol.name} is mounted exclusively by a sandbox; it has one writer`));
+  const oneWriter = opts.pinned ? sql`exclusive` : sql`(mount_path = '/' OR exclusive)`;
   return {
     queries: [
       // Shared: an attach is never exclusive (only a create makes one), so it
@@ -554,9 +557,8 @@ export function attachBesideChecks(vol: { id: string; name: string; syncMode?: s
                    sql`CASE WHEN v.id IS NULL OR v.deleted_at IS NOT NULL THEN 'deleted' ELSE 'mode' END`)} AS refused
                 FROM (SELECT 1) one LEFT JOIN volumes v ON v.id = ${vol.id}`
         : sql`SELECT deleted_at, sync_mode FROM volumes WHERE id = ${vol.id}`,
-      opts.refuseInSql
-        ? sql`SELECT ${refuseWhen(sql`true`, sql`id`)} AS refused FROM volume_mounts WHERE volume_id = ${vol.id} AND unmounted_at IS NULL AND exclusive LIMIT 1`
-        : sql`SELECT 1 FROM volume_mounts WHERE volume_id = ${vol.id} AND unmounted_at IS NULL AND exclusive LIMIT 1`,
+      sql`SELECT ${opts.refuseInSql ? refuseWhen(sql`true`, sql`mount_path`) : sql`mount_path`} AS held_at
+            FROM volume_mounts WHERE volume_id = ${vol.id} AND unmounted_at IS NULL AND ${oneWriter} LIMIT 1`,
     ],
     check(rows, failed) {
       if (rows.length < 3) {
@@ -564,10 +566,10 @@ export function attachBesideChecks(vol: { id: string; name: string; syncMode?: s
         // answer would have given. Any other failure is not judged.
         if (refusalDetail(failed) === null) return;
         if (rows.length === 1) throw refusalDetail(failed) === 'mode' ? syncModeChanged(vol.name) : deleted();
-        if (rows.length === 2) throw exclusiveHeld();
+        if (rows.length === 2) throw held(refusalDetail(failed));
         return;
       }
-      const [, live, exclusive] = rows;
+      const [, live, holder] = rows;
       // Under the volume's rootvol lock, which every delete takes first
       // (service.ts deleteVolumeRow): the volume prepareMounts read outside
       // this transaction may have been deleted since. Refused, so the create
@@ -576,7 +578,7 @@ export function attachBesideChecks(vol: { id: string; name: string; syncMode?: s
       const row = live?.[0] as { deleted_at: Date | null; sync_mode: string } | undefined;
       if (!row || row.deleted_at) throw deleted();
       if (vol.syncMode !== undefined && row.sync_mode !== vol.syncMode) throw syncModeChanged(vol.name);
-      if (exclusive?.length) throw exclusiveHeld();
+      if (holder?.length) throw held((holder[0] as { held_at: string }).held_at);
     },
   };
 }

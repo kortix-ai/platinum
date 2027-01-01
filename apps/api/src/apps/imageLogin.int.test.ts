@@ -1,4 +1,4 @@
-// An app whose image needs a login, over the real routes and a real Postgres. No route takes one yet, so it is written
+// An app whose image needs a login, over the real routes and a real Postgres. The login is written
 // into the app's row. Run: bun test src/apps/imageLogin.int.test.ts
 import { afterAll, beforeAll, expect, setDefaultTimeout } from 'bun:test';
 import { DB_READY, dbTest, intPg } from '../test/integration';
@@ -13,6 +13,7 @@ beforeAll(async () => {
   if (!DB_READY) return;
   await rig.up();
   Object.assign((await import('./worker')).TUNING, { pollMs: 60, drainMs: 300, healthMaxMs: 1500, leaseMs: 3000 });
+  await pg`UPDATE hosts SET metadata = metadata || '{"ownStoreV":1,"registryLoginV":1}'::jsonb WHERE id = ${rig.host}`;
   ({ encrypt: seal, decrypt: open } = await import('../secrets'));
 });
 afterAll(async () => { if (DB_READY) await rig.down(); await pg.end(); });

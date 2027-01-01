@@ -766,7 +766,10 @@ export function startHostVolSave(hostId: string, raw: unknown[], complete = fals
     .finally(() => { volSaveRunning.delete(hostId); });
 }
 
-const BlocksFlushedBody = z.object({ shas: z.array(sha).min(1).max(PENDING_BLOCKS_MAX), commitId: z.string().max(64).nullish() });
+const BlocksFlushedBody = z.object({ shas: z.array(sha).min(1).max(PENDING_BLOCKS_MAX), commitId: z.string().max(64).nullish(),
+  // What storing all of the commit's pending blocks uploaded (vold FlushedReport.StoredBytes). One that does not parse
+  // is dropped, never a reason to refuse the report.
+  storedBytes: z.number().int().nonnegative().optional().catch(undefined) });
 
 /** POST /vol/blocks/flushed: fast-acked blocks this host wrote are in S3 now. Only its own rows go. */
 export async function hostBlocksFlushed(hostId: string, raw: unknown, settle?: Set<string>): Promise<HostReply> {
@@ -774,7 +777,7 @@ export async function hostBlocksFlushed(hostId: string, raw: unknown, settle?: S
     const b = BlocksFlushedBody.parse(raw);
     // A report that names no commit does not say which org's copy it stored:
     // only the rows whose org's copy is in S3 go (blocksFlushedUnscoped).
-    return ok({ deleted: b.commitId ? await blocksFlushed(hostId, b.shas, b.commitId, null, undefined, settle) : await blocksFlushedUnscoped(hostId, b.shas, undefined, settle) });
+    return ok({ deleted: b.commitId ? await blocksFlushed(hostId, b.shas, b.commitId, null, undefined, settle, b.storedBytes) : await blocksFlushedUnscoped(hostId, b.shas, undefined, settle) });
   } catch (e) { return fail(e); }
 }
 

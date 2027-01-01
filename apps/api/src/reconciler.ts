@@ -56,6 +56,7 @@ import { guestKernelCompatible } from './guestKernel';
 import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
 import { reconcileQueuedBuilds, lineageAvoidHosts, hostNeeds } from './buildScheduler';
+import { failBuildsWithoutHost, waitsForAHost } from './buildVmHosts';
 import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
 import { gpuAccessRefusal, gpuBootAllowedSql } from './gpu';
 import { lockOrgGpus, orgGpuViolation } from './orgPool';
@@ -67,6 +68,7 @@ import { claimAndEnqueueSandboxArchive } from './sandboxArchiveAdmission';
 import {
   BUILD_PRODUCING_OPS_SQL,
   BUILD_SECRET_PAYLOAD_FIELDS,
+  ENDED_PAYLOAD_SQL,
   safeIntEnv,
   safeBoolEnv,
 } from './buildOps';
@@ -197,7 +199,7 @@ const ORPHAN_CMD_AGE_MS = 10 * 60 * 1000;
 // SAME threshold both host-loss reapers key off: §1.5 (sandbox failover, below)
 // and reconcileWedgedTemplateBuilds (§1.55, the template.build_* analogue) —
 // one named constant, one grace period, no drift between the two.
-const HOST_LOST_GRACE_MS = 10 * 60 * 1000;
+export const HOST_LOST_GRACE_MS = 10 * 60 * 1000;
 // How long without a heartbeat before a host is demoted to 'lost'. The SILENT_HOST
 // predicate below reads this; it is named so the listening floor can use it too.
 const HOST_SILENT_MS = 5 * 60 * 1000;
@@ -1443,7 +1445,10 @@ export function startReconciler(): void {
   // is a fenced UPDATE, so another CP running the same loop cannot double-move.
   (async () => {
     while (true) {
-      try { await reconcileQueuedBuilds(); }
+      try {
+        await reconcileQueuedBuilds();
+        if (heardSilenceFor(HOST_LOST_GRACE_MS)) await failBuildsWithoutHost();
+      }
       catch (e: any) { console.warn(`[reconciler] reconcileQueuedBuilds: ${e?.message ?? e}`); }
       await Bun.sleep(BUILD_QUEUE_LOOP_MS);
     }
@@ -5832,28 +5837,42 @@ export async function reconcileDriftedTombstones(): Promise<void> {
   // DESTROY(reconciler-drifted-tombstone): UNSAFE, tracked. It authors no
   // tombstone, but it is the step that turns ANY tombstone — however wrongly
   // minted upstream — into an irreversible on-disk purge.
-  const del = await db.execute(sql`
-    UPDATE ${sandboxes} s
-       SET state = 'deleted', stopped_at = COALESCE(s.stopped_at, NOW())
-     WHERE s.deleted_at IS NOT NULL
+  const drifted = sql`s.deleted_at IS NOT NULL
        AND s.state <> 'deleted'
        AND NOT EXISTS (
              SELECT 1 FROM ${hostCommands} hc
               WHERE hc.sandbox_id = s.id
                 AND hc.finished_at IS NULL)
        AND (s.host_id IS NULL OR EXISTS (
-             SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
-    RETURNING s.id, s.host_id
-  `) as any[];
-  for (const row of del) {
-    if (row.host_id) {
-      await enqueueHostCommand({
-        destroys: 'reconciler-drifted-tombstone',
-        hostId: row.host_id, sandboxId: row.id, op: 'sandbox.delete',
-        payload: { sandboxId: row.id },
-      }).catch(() => {});
+             SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))`;
+  const rows = await db.execute(sql`SELECT s.id FROM ${sandboxes} s WHERE ${drifted}`) as Array<{ id: string }>;
+  for (const { id } of rows) {
+    // Both or neither: no pass looks at a row that is 'deleted' already, so one
+    // whose command was lost would stay without. One transaction a row: one that
+    // fails holds back no other, and is tried again in the next cycle.
+    try {
+      const row = await db.transaction(async (tx) => {
+        const [r] = await tx.execute(sql`
+          UPDATE ${sandboxes} s
+             SET state = 'deleted', stopped_at = COALESCE(s.stopped_at, NOW())
+           WHERE s.id = ${id} AND ${drifted}
+          RETURNING s.host_id
+        `) as Array<{ host_id: string | null }>;
+        if (r?.host_id) {
+          await enqueueHostCommand({
+            destroys: 'reconciler-drifted-tombstone',
+            hostId: r.host_id, sandboxId: id, op: 'sandbox.delete',
+            payload: { sandboxId: id },
+          }, tx);
+        }
+        return r;
+      });
+      if (!row) continue;
+      if (row.host_id) wakeHost(row.host_id);
+      console.log(`[reconciler] drift: deleted_at set + live state → deleted (purge enqueued): ${id}`);
+    } catch (e: any) {
+      console.warn(`[reconciler] drift: ${id} is still to be set to deleted: ${e?.message ?? e}`);
     }
-    console.log(`[reconciler] drift: deleted_at set + live state → deleted (purge enqueued): ${row.id}`);
   }
   // A failed resume may have run and written its disk before readiness failed.
   // An old archive key does not make that local disk disposable. Keep failed-start
@@ -6415,6 +6434,7 @@ export async function reconcileWedgedTemplateBuilds(): Promise<void> {
        AND hc.status = 'pending'
        AND t.state = 'building'
        AND h.state = 'lost'
+       AND NOT ${waitsForAHost('h')} -- reconcileQueuedBuilds' and failBuildsWithoutHost's
        AND ${regionScope(sql`h.region`)}
        AND h.last_heartbeat < NOW() - (${HOST_LOST_GRACE_MS / 1000} || ' seconds')::INTERVAL
      LIMIT 50
@@ -6886,7 +6906,7 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
     // can win this UPDATE. A lost race just `continue`s (idempotent).
     const claimed = await db.execute(sql`
       UPDATE ${hostCommands}
-         SET status = 'failed', finished_at = NOW(),
+         SET status = 'failed', finished_at = NOW(), payload = ${ENDED_PAYLOAD_SQL},
              error_message = COALESCE(error_message || ' ', '') || ${row.never_started ? neverStartedNote : `[reconcile: build produced no output for > ${graceMin} min on a live host — stalled/wedged build]`}
        WHERE id = ${row.cmd_id} AND status IN ('pending', 'in_progress')
        RETURNING id

@@ -22,11 +22,12 @@ import { K, appsEnabled, cfgBool } from '../config';
 import { dbGlobal } from '../db/global';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
 import { GitHubError } from '../github/client';
-import { APP_ACCESS_CHANGED } from './access';
+import { APP_ACCESS_CHANGED, accessRule } from './access';
 import { accessChanged } from './accessChange';
 import { AppGone, act, cancelPending, newestRelease, sameAs, type Acting, type Tx } from './deploys';
 import { sameSealed } from './env';
 import { GitHubWait, callRepo, githubAppConfigured, mayNot } from './github';
+import { Places, type Place } from './places';
 import { writeComments } from './previewComment';
 import {
   addRows, admission, at, claimed, disconnected, dropPreview, erasePreviews, given, heard, noPreview, noRoom, onFor, previewRow, previewsHere, record, rowOf,
@@ -303,9 +304,10 @@ async function start(w: InLine, refused: string | null): Promise<string | null> 
 }
 
 /** Deploy what is in line, as far as there is room. */
-async function startInLine(): Promise<void> {
+async function startInLine(place: Place): Promise<void> {
   const waits = new Set<string>(), spends = new Map<string, Promise<string | null>>();
   for (const w of await inLine()) {
+    if (!place.keep()) return;
     const who = spender(w), groups = ['all', w.orgId, w.of, who, ...(w.preview ? [] : ['new', `new ${w.orgId}`, `new ${w.of}`])];
     if (!appsEnabled(w.orgId) || groups.some((g) => waits.has(g))) continue;
     try {
@@ -342,22 +344,24 @@ function allThere() {
 
 /** Who may open a preview is who may open its app. The proxy reads that with each request, so it need not wait for a deploy. */
 async function openAsItsApp(id: string): Promise<void> {
-  accessChanged(await act(id, async (x) => {
+  const now = await act(id, async (x) => {
     const [of] = await x.tx.select(accessOf(apps)).from(apps).where(eq(apps.id, x.app.previewOf!));
     return x.save(of!);
-  }, { preview: true }), APP_ACCESS_CHANGED);
+  }, { preview: true });
+  accessChanged(now, APP_ACCESS_CHANGED, accessRule({ mode: now.accessMode, secretEnc: now.accessSecretEnc ?? null }));
 }
 
-let cleaning = false;
+const sweeps = new Places();
 /**
  * Delete the previews that have a reason to go which is written here, and see that the rest are opened by whoever may
  * open their app. It asks neither GitHub nor for room. Of the deleted ones the rows go too, once nothing is left of them.
  */
 export async function cleanUp(): Promise<void> {
-  if (cleaning) return;
-  cleaning = true;
+  const [place] = sweeps.take();
+  if (!place) return;
   try {
     for (const { id, pr, of, last, disconnected, access, ofAccess, ...p } of await allThere()) {
+      if (!place.keep()) return;
       const k: Key = { repositoryId: p.repositoryId!, number: p.number!, orgId: p.orgId };
       try {
         // What GitHub said is for a look to act on: a message that came since can say otherwise.
@@ -376,24 +380,24 @@ export async function cleanUp(): Promise<void> {
       }
     }
     await erasePreviews();
-  } finally { cleaning = false; }
+  } finally { place.leave(); }
 }
 
 // ── the leader's loop ───────────────────────────────────────────────────────
 
-let looking = 0, starting = false;
+const looks = new Places(), starts = new Places();
 /** Look at what is due, and then start what is in line. One need not wait for the one before it to end: GitHub can keep it waiting. */
 export async function pass(): Promise<void> {
-  const free = Math.max(0, PASS.atOnce - looking);
+  const places = looks.take(PASS.atOnce);
   let rows: PullRequest[] = [];
-  looking += free;
-  try { if (free) rows = await take(free); } finally { looking -= free - rows.length; }
-  await Promise.all(rows.map(async (first) => {
-    try { for (let pr: PullRequest | undefined = first; pr; [pr] = await take(1)) await look(pr); } finally { looking--; }
+  try { if (places.length) rows = await take(places.length); } finally { for (const p of places.slice(rows.length)) p.leave(); }
+  await Promise.all(rows.map(async (first, i) => {
+    const place = places[i]!;
+    try { for (let pr: PullRequest | undefined = first; pr && place.keep(); [pr] = await take(1)) await look(pr); } finally { place.leave(); }
   }));
-  if (starting) return;
-  starting = true;
-  try { await startInLine(); } finally { starting = false; }
+  const [place] = starts.take();
+  if (!place) return;
+  try { await startInLine(place); } finally { place.leave(); }
 }
 
 let started = false;

@@ -41,7 +41,7 @@ const edge = Bun.serve<any>({
   port: 0, hostname: '127.0.0.1',
   async fetch(req, srv) {
     const data: any = { upstreamUrl: `ws://127.0.0.1:${guest.port}/`, upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0 };
-    data.prepared = await prepareWsProxy(data, { pendingBufferBytes: 4 * MiB, sandboxKey: 'wslarge' });
+    data.prepared = await prepareWsProxy(data, { sandboxKey: 'wslarge' });
     return srv.upgrade(req, { data }) ? undefined : new Response('no upgrade', { status: 500 });
   },
   websocket: { ...makeWsProxyHandlers({ pendingBufferBytes: 4 * MiB, log: () => {} }), ...PREVIEW_WS_SERVE_LIMITS } as any,

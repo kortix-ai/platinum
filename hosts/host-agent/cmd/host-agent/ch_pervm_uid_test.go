@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"reflect"
 	"regexp"
@@ -79,7 +80,7 @@ func newPerVMHarness(t *testing.T) *perVMHarness {
 		}
 		return out, true
 	}
-	chUIDKill = func(pid int) { h.killed = append(h.killed, pid) }
+	chUIDKill = func(pid int, _ func() bool) { h.killed = append(h.killed, pid) }
 	chUIDPidAlive = func(pid int) bool { return h.alive[pid] }
 	chUIDNow = func() time.Time { return h.now }
 	chPerVMGroups = func() []int { return []int{993, 988} }
@@ -527,7 +528,10 @@ func TestCHPerVMReleaseOnExitHandsJailBack(t *testing.T) {
 	// could run e2fsprogs over it as capability-less uid 0).
 	delete(h.procs, old.UID)
 	h.alive[100] = false
-	chUIDJailReleased("sbx_a")
+	track(t, "sbx_a", &vmEntry{jailDir: j})
+	if err := endVM("sbx_a", true, "test", nil); err != nil {
+		t.Fatal(err)
+	}
 	for _, p := range h.tree(j) {
 		if o := h.owner(p); o != [2]int{0, 0} {
 			t.Fatalf("after teardown %s still owned by %v", p, o)
@@ -560,6 +564,10 @@ func TestCHPerVMLeftoverProcessIsKilledBeforeRelease(t *testing.T) {
 	id, _ := chPerVMPrepareLaunch("sbx_a", bootArgs("sbx_a"))
 	chUIDs.bindPID(id.UID, 100)
 	h.now = h.now.Add(time.Hour)
+	h.procs[id.UID] = []chUIDProc{{PID: 555}, {PID: 556, Unread: true}}
+	if chUIDs.reconcile(); len(h.killed) != 0 {
+		t.Fatalf("killed %v, and one of them may be its CH", h.killed)
+	}
 	h.procs[id.UID] = []chUIDProc{{PID: 555}, {PID: 556}}
 	chUIDs.reconcile()
 	if !reflect.DeepEqual(h.killed, []int{555, 556}) {
@@ -573,6 +581,24 @@ func TestCHPerVMLeftoverProcessIsKilledBeforeRelease(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(chPerVMStateDir, strconv.Itoa(id.UID)+".json")); !os.IsNotExist(err) {
 		t.Fatal("not released once nothing ran as the uid")
 	}
+}
+
+// The number of such a process can be another's by the time it is killed.
+func TestCHPerVMKillsOnlyWhatStillRunsAsTheUID(t *testing.T) {
+	cmd := exec.Command("sleep", "60")
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _, _ = cmd.Process.Wait() })
+	pid, uid := cmd.Process.Pid, os.Getuid()
+	p := openedVMProc(t, pid)
+	chUIDKill(pid, func() bool { return chUIDRunsAs(pid, uid+1) })
+	if ended, err := p.waitEnd(100 * time.Millisecond); ended || err != nil {
+		t.Fatalf("ended=%v, %v: it runs as another uid", ended, err)
+	}
+	chUIDKill(pid, func() bool { return chUIDRunsAs(pid, uid) })
+	endsWithin(t, p, 10*time.Second)
+	chUIDKill(pid, func() bool { t.Error("asked who a process is that has ended"); return true })
 }
 
 // A launch in flight (no pid yet, or the launcher not yet CH) is not released;
@@ -914,7 +940,13 @@ func TestCHUIDProcScanAt(t *testing.T) {
 	mk(12, "bash", "S (sleeping)", [4]int{0, 0, 0, 0}, "bash")
 	mk(13, "cloud-hyperviso", "Z (zombie)", [4]int{n + 1, n + 1, n + 1, n + 1}, "")
 	mk(14, "evil", "S (sleeping)", [4]int{1000, n + 2, 1000, 1000}, "evil")
-	got, ok := chUIDProcScanAt(proc, func(pid string) ([]byte, error) { return os.ReadFile(filepath.Join(proc, pid, "cmdline")) })
+	mk(15, "cloud-hyperviso", "D (disk sleep)", [4]int{n + 3, n + 3, n + 3, n + 3}, "")
+	got, ok := chUIDProcScanAt(proc, func(pid string) ([]byte, error) {
+		if pid == "15" {
+			return nil, errProcWedged
+		}
+		return os.ReadFile(filepath.Join(proc, pid, "cmdline"))
+	})
 	if !ok {
 		t.Fatal("scan failed")
 	}
@@ -924,6 +956,7 @@ func TestCHUIDProcScanAt(t *testing.T) {
 	want := map[int][]chUIDProc{
 		n:     {{PID: 10, CH: true, Sandbox: "sbx_a"}, {PID: 11}},
 		n + 2: {{PID: 14}},
+		n + 3: {{PID: 15, Unread: true}},
 	}
 	if !reflect.DeepEqual(got, want) {
 		t.Fatalf("scan:\n got %+v\nwant %+v", got, want)

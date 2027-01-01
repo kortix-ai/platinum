@@ -39,7 +39,8 @@ console.log = () => {};
 console.info = () => {};
 
 const postgres = (await import('postgres')).default;
-await import('../src/db/client');
+// The serving process starts its floor (server.ts startPoolFloor); this harness stands in for it.
+(await import('../src/db/client')).startPoolFloor();
 const { loadConfig } = await import('../src/config');
 const { admitInflight, releaseInflight, admitBatchCounters } = await import('../src/spawnInflightGate');
 const { makeOrg, makeTemplate } = await import('../src/test/factories');

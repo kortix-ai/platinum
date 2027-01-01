@@ -40,12 +40,14 @@ export function UsageCharts({ app }: { app: App }) {
 export function UsagePlots({ limit, disk = false, ...shared }: Pick<ComponentProps<typeof Chart<Point>>, 'points' | 'step' | 'from' | 'to' | 'over' | 'at' | 'onAt' | 'marks' | 'picked' | 'onPick'> & { limit: number; disk?: boolean }) {
   const { points } = shared, top = Math.max(100, ...points.map((p) => p.cpu ?? 0));
   // An app can have had more memory then than now: each sample is read against its own limit, on an axis that fits them all.
-  const limitOf = (p: Point) => p.limit ?? limit;
-  const sampled = points.filter((p) => p.mem != null), most = disk ? Math.max(0, ...points.map((p) => p.diskLimit ?? 0)) : 0;
+  // What its programs hold, where the VMs say it. Never both in one line: the step between them would read as the app's.
+  const own = points.some((p) => p.own != null), memOf = (p: Point) => (own ? p.own ?? null : p.mem), limitOf = (p: Point) => (own ? p.ownLimit : p.limit) ?? limit;
+  const sampled = points.filter((p) => memOf(p) != null), most = disk ? Math.max(0, ...points.map((p) => p.diskLimit ?? 0)) : 0;
   return (
     <>
       <Chart {...shared} label="CPU" series={[{ value: (p) => p.cpu }]} max={Math.ceil(top / 50) * 50} fmt={(v) => `${v.toFixed(v < 10 ? 1 : 0)}%`} />
-      <Chart {...shared} label="Memory" series={[{ value: (p) => p.mem }]} max={Math.max(0, ...sampled.map(limitOf)) || limit || Math.max(1, ...sampled.map((p) => p.mem ?? 0))} fmt={(v) => fmtMem(v)} note={(p) => (limitOf(p) ? `of ${fmtMem(limitOf(p))}` : '')} />
+      <Chart {...shared} label={own ? 'Memory' : 'VM memory'} series={[{ value: memOf }]} max={Math.max(0, ...sampled.map(limitOf)) || limit || Math.max(1, ...sampled.map((p) => memOf(p) ?? 0))} fmt={(v) => fmtMem(v)}
+        note={(p) => [limitOf(p) && `of ${fmtMem(limitOf(p))}`, !own && 'with file cache'].filter(Boolean).join(', ')} />
       {/* It is measured apart from the rest, so the last sample can be without it: this one goes by its own last. */}
       {most > 0 && <Chart {...shared} points={points.filter((p) => p.disk != null)} label="Disk" series={[{ value: (p) => p.disk ?? null }]} max={most} fmt={(v) => fmtMem(v)} note={(p) => (p.diskLimit ? `of ${fmtMem(p.diskLimit)}` : '')} />}
     </>
