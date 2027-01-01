@@ -5,6 +5,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -125,6 +126,23 @@ func TestLockGrantWaitsForTheDrop(t *testing.T) {
 	l.reads(t, 'B')
 }
 
+// A drop that does not get out of the host is sent again. The question behind it
+// is answered all the same.
+func TestLockGrantAfterADropThatFails(t *testing.T) {
+	if ownNamespace(t) {
+		return
+	}
+	l := newSharedFile(t, Config{})
+	l.write(t, 'B')
+	testDropFails.Store(2)
+	defer testDropFails.Store(0)
+	granted(t, l.lock())
+	if left := testDropFails.Load(); left > 0 {
+		t.Errorf("%d of 2 drops were not tried again", left)
+	}
+	l.reads(t, 'B')
+}
+
 // A guest away while its lock is granted has the grant once it is back, and its
 // pages must be gone then too, though what was sent meanwhile is lost.
 func TestLockGrantedWhileTheGuestIsAway(t *testing.T) {
@@ -226,11 +244,11 @@ func TestAnAnswerCoversOnlyWhatWasSentBefore(t *testing.T) {
 		t.Fatal("no node")
 	}
 	by := time.Now().Add(20 * time.Second)
-	drop := s.note(func() {
+	drop := s.note(func() syscall.Errno {
 		if in, _ := s.settled(s.note(), by); !in { // another program's
 			t.Error("no answer")
 		}
-		n.NotifyContent(0, 0) // waits for the page that is being read
+		return n.NotifyContent(0, 0) // waits for the page that is being read
 	})
 	in := make(chan bool, 1)
 	go func() {

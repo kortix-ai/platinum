@@ -3,6 +3,7 @@ package nodefs
 import (
 	"strings"
 	"sync/atomic"
+	"syscall"
 
 	"github.com/hanwen/go-fuse/v2/fs"
 )
@@ -122,7 +123,7 @@ func (s *Session) notifier() {
 				if in.GetChild(ev.name) == nil {
 					continue
 				}
-				s.note(func() { in.NotifyEntry(ev.name) })
+				s.note(func() syscall.Errno { return in.NotifyEntry(ev.name) })
 			}
 		}
 	}

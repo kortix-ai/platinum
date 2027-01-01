@@ -3,6 +3,8 @@ package nodefs
 import (
 	"encoding/binary"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"github.com/hanwen/go-fuse/v2/fs"
@@ -146,14 +148,17 @@ func (c *notes) answered(q uint64) {
 }
 
 // note sends notifications that drop something the guest caches, one with each
-// of send, and only then counts them: a question covers what is counted.
-func (s *Session) note(send ...func()) sentNote {
+// of send, and only then counts them: a question covers what is counted. One that
+// does not get out is lost, as if there were no connection.
+func (s *Session) note(send ...func() syscall.Errno) sentNote {
 	c := &s.notes
 	c.mu.Lock()
 	n := sentNote{conn: s.ch.attachedGen.Load(), done: c.book.done}
 	c.mu.Unlock()
 	for _, f := range send {
-		f()
+		if f() != 0 {
+			n.conn = 0
+		}
 	}
 	c.mu.Lock()
 	c.book.sent += uint64(len(send))
@@ -162,24 +167,34 @@ func (s *Session) note(send ...func()) sentNote {
 	return n
 }
 
-// dropNote sends one that drops the guest's cached pages of n.
-func (s *Session) dropNote(n *fs.Inode) sentNote {
-	return s.note(func() { n.NotifyContent(0, 0) })
+// testDropFails: so many of the next page drops do not get out (tests).
+var testDropFails atomic.Int32
+
+func contentNote(n *fs.Inode) func() syscall.Errno {
+	return func() syscall.Errno {
+		if testDropFails.Load() > 0 && testDropFails.Add(-1) >= 0 {
+			return syscall.EIO
+		}
+		return n.NotifyContent(0, 0)
+	}
 }
+
+// dropNote sends one that drops the guest's cached pages of n.
+func (s *Session) dropNote(n *fs.Inode) sentNote { return s.note(contentNote(n)) }
 
 // dropPages drops the guest's cached pages of the files ns and returns once
 // they are gone, or false if the guest does not say so until by.
 func (s *Session) dropPages(by time.Time, ns ...*fs.Inode) bool {
-	drops := make([]func(), len(ns))
+	drops := make([]func() syscall.Errno, len(ns))
 	for i, n := range ns {
-		drops[i] = func() { n.NotifyContent(0, 0) }
+		drops[i] = contentNote(n)
 	}
 	for {
 		arrived, lost := s.settled(s.note(drops...), by)
 		if arrived || !lost {
 			return arrived
 		}
-		if !s.back(by) {
+		if !s.sleep(nil, time.Now().Add(10*time.Millisecond)) || !s.back(by) || !time.Now().Before(by) {
 			return false
 		}
 	}
