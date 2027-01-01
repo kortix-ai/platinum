@@ -39,6 +39,7 @@ const mergeWidth = 128
 type mergeKey struct {
 	i   int
 	cur string
+	inl string // what it is of, if the file's bytes are in the inode
 	ln  int64
 }
 
@@ -259,7 +260,7 @@ func (s *Server) mergePlan(c *txc, in *wire2.Inode, size int64, r *wire2.Req, ds
 	for i, d := range want {
 		j := &mergeJob{k: mergeKey{i: i, ln: min(cs, size-int64(i)*cs)}, rs: d.rs, data: d.data}
 		if inline && i == 0 {
-			j.curB = in.Inline
+			j.curB, j.k.inl = in.Inline, string(in.Inline)
 		} else if i < in.NChunks && i-lo < len(cur) {
 			j.k.cur = cur[i-lo]
 		}
