@@ -1,6 +1,8 @@
 package main
 
 import (
+	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -100,4 +102,121 @@ func freezeGuestForStopSnapshotWith(send func(map[string]any) error, sync func()
 
 func thawGuestFS(sandboxID string) error {
 	return guestFsFreezeOp(sandboxID, map[string]any{"op": "fs_thaw"}, 5*time.Second)
+}
+
+// ── PRE-FLUSH: A SLOW GUEST IS NOT A WEDGED ONE (2026-10-17) ─────────────────
+//
+// FIFREEZE returns only after the filesystem has flushed every dirty page, and the
+// freeze RPC above is bounded at stopFreezeRPCTimeout (10 s). So the verdict
+// "refused" — the disk-only stop that DISCARDS THE GUEST'S RAM — was handed to any
+// guest whose dirty data took more than ten seconds to reach the host disk, not
+// only to guests whose block I/O is dead. On prod, in the 7 days to 2026-10-17,
+// 227 stops across the five EU hosts lost their RAM this way, most of them with
+// "read unix @->…/vsock.sock: i/o timeout" (the 10 s read); 125 fell on 2026-10-13,
+// the disk-I/O incident day. At those stops the host's iowait ran about twice its
+// median while its CPU was mostly not saturated (sar, 10-min samples): a
+// flush-speed problem, not a wedge. On a quiet NVMe host the same kind of guest
+// freezes inside the budget: Dev, 1.5 GB dirty, stop 10.8 s, RAM kept.
+//
+// The fix keeps the gate and gives it the right input. Before the freeze, flush
+// with a plain `sync` while the guest is still running, and watch the guest's
+// Dirty+Writeback while it does: a sync that is making progress is a slow guest
+// and is waited for (bounded, stopPreflushMax); a sync that makes NO progress for
+// stopPreflushStall is the dead-I/O guest the gate exists for, and is abandoned
+// quickly so that guest still gets its disk-only stop without a long wait. The
+// freeze that follows then has only what was written since to flush, which fits
+// the 10 s RPC again. Nothing changes in the guest: this works on every template.
+//
+// Budget: the control plane holds a stop for the prefault budget plus
+// STOP_WORK_SLACK_S (120 s, hostCommandPolicy.ts); stopPreflushMax (60 s) fits
+// inside the slack with room for the freeze, pause and snapshot.
+const (
+	stopPreflushMax       = 60 * time.Second
+	stopPreflushStall     = 6 * time.Second
+	stopPreflushPoll      = 1 * time.Second
+	stopPreflushThreshold = int64(128 << 20) // below this much dirty+writeback the freeze flushes it in time
+	stopPreflushProgress  = int64(8 << 20)   // a drop of at least this much between polls is progress
+)
+
+type stopPreflush struct {
+	Outcome     string // "skipped" | "flushed" | "stalled" | "timeout" | "unreadable"
+	DirtyBefore int64
+	DirtyAfter  int64
+	Elapsed     time.Duration
+}
+
+// preflushGuestForStopWith is the testable core. dirty reports the guest's
+// Dirty+Writeback bytes; startSync begins a guest `sync` and returns a channel that
+// receives its result. It never fails the stop: the freeze below still decides.
+func preflushGuestForStopWith(dirty func() (int64, error), startSync func() <-chan error,
+	now func() time.Time, sleep func(time.Duration)) stopPreflush {
+	t0 := now()
+	before, err := dirty()
+	if err != nil {
+		return stopPreflush{Outcome: "unreadable", Elapsed: now().Sub(t0)}
+	}
+	if before < stopPreflushThreshold {
+		return stopPreflush{Outcome: "skipped", DirtyBefore: before, DirtyAfter: before, Elapsed: now().Sub(t0)}
+	}
+	done := startSync()
+	last, lastProgress, misses := before, now(), 0
+	for {
+		select {
+		case <-done:
+			after, _ := dirty()
+			return stopPreflush{Outcome: "flushed", DirtyBefore: before, DirtyAfter: after, Elapsed: now().Sub(t0)}
+		default:
+		}
+		if now().Sub(t0) >= stopPreflushMax {
+			return stopPreflush{Outcome: "timeout", DirtyBefore: before, DirtyAfter: last, Elapsed: now().Sub(t0)}
+		}
+		sleep(stopPreflushPoll)
+		cur, derr := dirty()
+		if derr != nil {
+			// One slow read is the CPU-saturated host this exists for: no verdict on it. Two in a
+			// row is an agent that stopped answering; the freeze decides that guest.
+			if misses++; misses >= 2 {
+				return stopPreflush{Outcome: "unreadable", DirtyBefore: before, DirtyAfter: last, Elapsed: now().Sub(t0)}
+			}
+			continue
+		}
+		misses = 0
+		if last-cur >= stopPreflushProgress {
+			lastProgress = now()
+		}
+		last = cur
+		if now().Sub(lastProgress) >= stopPreflushStall {
+			return stopPreflush{Outcome: "stalled", DirtyBefore: before, DirtyAfter: last, Elapsed: now().Sub(t0)}
+		}
+	}
+}
+
+// guestDirtyBytes reads Dirty+Writeback from the guest's /proc/meminfo.
+func guestDirtyBytes(sandboxID string) (int64, error) {
+	res, err := guestExec(sandboxID, []string{"sh", "-c", "awk '/^(Dirty|Writeback):/{s+=$2} END{print s+0}' /proc/meminfo"}, 5*time.Second)
+	if err != nil {
+		return 0, err
+	}
+	m, _ := res.(map[string]any)
+	out, _ := m["stdout"].(string)
+	kb, perr := strconv.ParseInt(strings.TrimSpace(out), 10, 64)
+	if perr != nil {
+		return 0, fmt.Errorf("parse guest dirty kB %q: %w", strings.TrimSpace(out), perr)
+	}
+	return kb * 1024, nil
+}
+
+func preflushGuestForStop(sandboxID string) stopPreflush {
+	return preflushGuestForStopWith(
+		func() (int64, error) { return guestDirtyBytes(sandboxID) },
+		func() <-chan error {
+			ch := make(chan error, 1)
+			go func() {
+				_, err := guestExec(sandboxID, []string{"sh", "-c", "sync"}, stopPreflushMax)
+				ch <- err
+			}()
+			return ch
+		},
+		time.Now, time.Sleep,
+	)
 }
