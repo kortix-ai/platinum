@@ -37,6 +37,12 @@ describe('pool request rules', () => {
     expect(poolPlacementOf(undefined)).toEqual({ pool: null, poolFallback: 'any' });
   });
 
+  test('a sandbox still in a warm pool is re-placed off GPU hosts; a claimed or ordinary one is not', () => {
+    expect(poolPlacementOf({ pool: null, metadata: { pool: true, pool_key: 'k' } })).toEqual({ pool: null, poolFallback: 'any', excludeGpuHosts: true });
+    expect(poolPlacementOf({ pool: null, metadata: { keep: 1 } })).toEqual({ pool: null, poolFallback: 'any' });
+    expect(poolPlacementOf({ pool: null, metadata: { pool: 'true' } })).toEqual({ pool: null, poolFallback: 'any' });
+  });
+
   test('every pool but general is dedicated', () => {
     expect(isDedicatedPool('general')).toBe(false);
     expect(isDedicatedPool(null)).toBe(false);
@@ -113,8 +119,9 @@ describe('source guards', () => {
   const REC = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8');
   const SCHED = readFileSync(join(import.meta.dir, 'scheduler.ts'), 'utf8');
 
-  test('the scheduler fences BOTH the candidate select and the allocating UPDATE', () => {
-    expect((SCHED.match(/AND \$\{hosts\.pool\} = \$\{pool\}/g) ?? []).length).toBe(2);
+  test('the scheduler fences the candidate select, the allocating UPDATE and the set-wise apply\'s host gates', () => {
+    // The third is reservationSetwise's `gate` (flags.create_reserve_setwise): the same WHERE terms as the UPDATE.
+    expect((SCHED.match(/AND \$\{hosts\.pool\} = \$\{pool\}/g) ?? []).length).toBe(3);
   });
 
   test('the replica-aware resume picker filters on the same pool tiers', () => {

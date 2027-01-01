@@ -7,11 +7,12 @@
 //
 // Run: cd apps/api && bun test ./src/completePipelinedFlag.test.ts
 import { afterEach, expect, test } from 'bun:test';
-import { __setConfigValueForTest, completePipelinedEnabled, completePipelinedOrgs, configValidationError, K, ORG_OVERRIDE_PATCH_FIELDS, REGISTRY } from './config';
-import { BOOT_ORG_MAX, BOOT_ORG_TTL_MS, noteBoot, noteBootCommand, takeBoot, __bootHintCount, __peekBoot, __resetBootOrgHints } from './bootOrgHint';
+import { __setConfigValueForTest, completePipelinedCloneEnabled, completePipelinedEnabled, completePipelinedOrgs, configValidationError, K, ORG_OVERRIDE_PATCH_FIELDS, REGISTRY } from './config';
+import { BOOT_ORG_MAX, BOOT_ORG_TTL_MS, noteBoot, noteBootCommand, takeBoot, takeBootHint, __bootHintCount, __peekBoot, __resetBootOrgHints } from './bootOrgHint';
 
 afterEach(() => {
   __setConfigValueForTest(K.COMPLETE_PIPELINED, undefined);
+  __setConfigValueForTest(K.COMPLETE_PIPELINED_CLONE, undefined);
   __setConfigValueForTest(K.ORG_OVERRIDES, undefined);
   __resetBootOrgHints();
 });
@@ -42,14 +43,52 @@ test('the override is patchable per org and must be a boolean', () => {
   expect(configValidationError(def, { org_a: { completePipelined: 1 } })).toContain('completePipelined must be a boolean');
 });
 
-test('a command notes its id only onto a boot a route noted, and only for the three boot ops', () => {
+test('a command notes its id only onto a boot a route noted, and only for the four boot ops', () => {
   noteBootCommand('sbx_a', 'sandbox.create', 'cmd_1');
   expect(__bootHintCount()).toBe(0);              // no route noted it: nothing kept
   noteBoot('sbx_a', 'org_a');
-  noteBootCommand('sbx_a', 'sandbox.clone', 'cmd_clone');
+  noteBootCommand('sbx_a', 'sandbox.resume', 'cmd_resume');
   expect(__peekBoot('sbx_a')?.commandId).toBe(null);
   noteBootCommand('sbx_a', 'sandbox.start', 'cmd_2');
   expect(__peekBoot('sbx_a')).toMatchObject({ orgId: 'org_a', commandId: 'cmd_2' });
+  // A clone or create from a snapshot (POST /:id/clone, POST /from-snapshot): a cold boot of the snapshot's disk.
+  noteBoot('sbx_b', 'org_a');
+  noteBootCommand('sbx_b', 'sandbox.clone', 'cmd_clone');
+  expect(__peekBoot('sbx_b')).toMatchObject({ orgId: 'org_a', commandId: 'cmd_clone', op: 'sandbox.clone' });
+  // The completion learns the op, so it can ask for the clone setting at that moment (api/hosts.ts oneTripWanted).
+  expect(takeBootHint('sbx_b', 'cmd_clone')).toEqual({ orgId: 'org_a', op: 'sandbox.clone' });
+  expect(takeBoot('sbx_b', 'cmd_clone')).toBeUndefined();
+});
+
+test('the clone report: off by default, and only for an org that has the one-trip report itself', () => {
+  expect(REGISTRY[K.COMPLETE_PIPELINED_CLONE]?.default).toBe(false);
+  expect(completePipelinedCloneEnabled('org_a')).toBe(false);
+  // The clone flag alone is not enough: the one-trip statement checks completePipelined on the row.
+  __setConfigValueForTest(K.COMPLETE_PIPELINED_CLONE, true);
+  expect(completePipelinedCloneEnabled('org_a')).toBe(false);
+  __setConfigValueForTest(K.COMPLETE_PIPELINED, true);
+  expect(completePipelinedCloneEnabled('org_a')).toBe(true);
+  expect(completePipelinedCloneEnabled(null)).toBe(false);
+  // Prod's state today: hosts.complete_pipelined on, the clone flag off. Clones stay on the ordinary report.
+  __setConfigValueForTest(K.COMPLETE_PIPELINED_CLONE, undefined);
+  expect(completePipelinedCloneEnabled('org_a')).toBe(false);
+});
+
+test('the clone report per org: the override wins over the flag either way, and is patchable', () => {
+  __setConfigValueForTest(K.COMPLETE_PIPELINED, true);
+  __setConfigValueForTest(K.ORG_OVERRIDES, { org_a: { completePipelinedClone: true }, org_b: { completePipelinedClone: false },
+    org_c: { completePipelinedClone: true, completePipelined: false } });
+  expect(completePipelinedCloneEnabled('org_a')).toBe(true);
+  expect(completePipelinedCloneEnabled('org_b')).toBe(false);
+  expect(completePipelinedCloneEnabled('org_c')).toBe(false);   // its one-trip report is off
+  expect(completePipelinedCloneEnabled('org_d')).toBe(false);
+  __setConfigValueForTest(K.COMPLETE_PIPELINED_CLONE, true);
+  expect(completePipelinedCloneEnabled('org_b')).toBe(false);
+  expect(completePipelinedCloneEnabled('org_d')).toBe(true);
+  expect(ORG_OVERRIDE_PATCH_FIELDS.has('completePipelinedClone')).toBe(true);
+  const def = REGISTRY[K.ORG_OVERRIDES];
+  expect(configValidationError(def, { org_a: { completePipelinedClone: true } })).toBeNull();
+  expect(configValidationError(def, { org_a: { completePipelinedClone: 'yes' } })).toContain('completePipelinedClone must be a boolean');
 });
 
 test('only the noted command\'s completion takes the entry, once', () => {

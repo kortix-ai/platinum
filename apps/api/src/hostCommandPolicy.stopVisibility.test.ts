@@ -610,7 +610,8 @@ describe('the host formula this test mirrors has not moved', () => {
     // (up to ROOT_DISK_SCHEMA_MAX_GB) leaves nothing on the host to clone.
     const src = readFileSync(join(import.meta.dir, 'api/sandboxes.ts'), 'utf8');
     expect(src).toMatch(new RegExp(`const NON_ROOT_DISK_MAX_GB = ${SANDBOX_MAX_DISK_GB};`));
-    expect(src).toMatch(/const diskMax = overDiskSchemaMax\(body\.disk_gb, !!raw\.root_volume\);/);
+    expect(src).toMatch(/overDiskSchemaMax\(spec\.disk_gb, root\);/);
+    expect(src).toMatch(/pastSchemaMax\(body, !!raw\.root_volume\);/);
     expect(src).toMatch(/const diskMax = overDiskSchemaMax\(body\.disk_gb, rootVol\);/);
   });
 

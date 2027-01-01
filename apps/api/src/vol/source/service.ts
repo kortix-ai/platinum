@@ -21,6 +21,7 @@ import { BucketClient, type Transport } from './bucket';
 import { openSourceKeys, sealSourceKeys } from './keys';
 import { SourceError, normalizeSourceInput, type SourceInput, type SourceSpec } from './providers';
 import { DEFAULT_CONCURRENCY, DEFAULT_SLICE_MS, clampConcurrency, runExport, runImport, runVerify, type BucketSide, type Checkpoint, type ObjectMetaSink, type PendingBatch, type Progress, type RecordStore, type RunEnd, type StoredRecord } from './mover';
+import { keyMapping } from './sync';
 import { recordImported } from '../s3Objects';
 import { creditGateBlockReason } from '../../billingGate';
 import { SecretCryptoError } from '../../orgSecrets/crypto';
@@ -513,9 +514,8 @@ let sidesOverride: RunSides | null = null;
 export function __setRunSidesForTests(f: RunSides | null): void { sidesOverride = f; }
 
 /** The volume's side of a run: commits and the file API (block), or the shared volume's file API (sharedfs). */
-async function volumeSideOf(s: SourceRow, concurrency: number): Promise<VolumeSide> {
-  const [v] = await db.select({ fsType: volumes.fsType }).from(volumes).where(eq(volumes.id, s.volumeId)).limit(1);
-  if (!isSharedfs(v)) return gatewayVolumeSide(s.volumeId, s.orgId, { kind: 'system', id: null });
+function volumeSideOf(s: SourceRow, concurrency: number, shared: boolean): VolumeSide {
+  if (!shared) return gatewayVolumeSide(s.volumeId, s.orgId, { kind: 'system', id: null });
   return sharedfsVolumeSide(s.volumeId, async () => {
     const [cur] = await db.select({ orgId: volumes.orgId, deletedAt: volumes.deletedAt }).from(volumes).where(eq(volumes.id, s.volumeId)).limit(1);
     if (!cur || cur.deletedAt || cur.orgId !== s.orgId) throw new SourceError(404, 'volume_not_found', 'the volume was deleted');
@@ -577,10 +577,11 @@ async function drive(run: RunRow): Promise<RunEnd | void> {
   const [s] = await db.select().from(volumeSources).where(eq(volumeSources.id, run.sourceId)).limit(1);
   if (!s || s.disconnectedAt) return fail('disconnected', 'the bucket was disconnected');
   const concurrency = await runConcurrency();
+  const [v] = await db.select({ fsType: volumes.fsType, s3Config: volumes.s3Config }).from(volumes).where(eq(volumes.id, s.volumeId)).limit(1);
   let sides: { volume: VolumeSide; bucket: BucketSide };
   try {
     sides = sidesOverride ? sidesOverride(s) : {
-      volume: await volumeSideOf(s, concurrency),
+      volume: volumeSideOf(s, concurrency, isSharedfs(v)),
       bucket: clientFor(s, openSourceKeys(s)),
     };
   } catch (e: any) {
@@ -593,6 +594,7 @@ async function drive(run: RunRow): Promise<RunEnd | void> {
   try {
     const deps = {
       ...sides, records: dbRecords(s.id, run.id), prefix: s.prefix, progress: (p: Progress) => report(run.id, p), live: liveCheck(run),
+      mapped: keyMapping(v?.s3Config?.mapped_keys),
       concurrency, checkpoint: (run.checkpoint ?? null) as Checkpoint | null, sliceMs, meta: objectMetaSink(s.volumeId),
     };
     let end: RunEnd = 'done';

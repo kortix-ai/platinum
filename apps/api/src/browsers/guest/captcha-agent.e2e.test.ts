@@ -97,6 +97,15 @@ const site = Bun.serve({
       return html(`<iframe id="f1" src="/inner?k=${k}"></iframe><script>setTimeout(() => { const f2 = document.createElement('iframe');
         f2.src = '/inner?k=${k}&n=2'; f2.onload = () => document.getElementById('f1').remove(); document.body.appendChild(f2); }, 1200);</script>`);
     }
+    if (u.pathname === '/rc-late') {
+      // Google's demo page in miniature: the widget's markup is in the page from the start, its script is loading, and the
+      // script draws the widget's response field 2.5 s after load, well after the solve (answered in 0.1 s, as the solver
+      // answers there in under 0.9 s at times).
+      return html(`<form><div class="g-recaptcha" data-sitekey="6LlateFIELDlateFIELDlateFIELD00000000000" data-callback="onTok"></div></form>
+        <script src="/recaptcha/api.js"></script><script>window.onTok = (t) => { window.__tok = t; };
+        setTimeout(() => { const f = document.createElement('textarea'); f.name = 'g-recaptcha-response'; f.id = 'g-recaptcha-response';
+          document.querySelector('.g-recaptcha').appendChild(f); }, 2500);</script>`);
+    }
     if (u.pathname === '/moves-on') {
       // A reCAPTCHA-shaped widget whose page goes elsewhere 3.5 s after load: after the agent's
       // wait (1.5 s) and while the (slow, 4 s) solve runs.
@@ -138,6 +147,10 @@ const plane = Bun.serve({
       if (slow) {
         await Bun.sleep(slow);
         return Response.json({ id: `cap_SLOWTS${cp.solves.length}`, status: 'solved', type: 'turnstile', solution: { token: `SLOW-TS-TOKEN-${cp.solves.length}-0123456789` }, price_usd: 0.0012 });
+      }
+      if (body.challenge.sitekey === '6LlateFIELDlateFIELDlateFIELD00000000000') {
+        await Bun.sleep(100);
+        return Response.json({ id: `cap_LATE${cp.solves.length}`, status: 'solved', type: 'recaptcha_v2', solution: { token: 'RC-LATE-TOKEN-0123456789' }, price_usd: 0.0008 });
       }
       if (body.challenge.sitekey === '6LstaleSTALEstaleSTALEstale0000000000000') {
         await Bun.sleep(4000);
@@ -311,6 +324,19 @@ suite('captcha auto mode in a real Chromium, with zero client calls', () => {
     const { sessionId } = await c.send('Target.attachToTarget', { targetId: (await c.send('Target.getTargets')).targetInfos.find((t: any) => t.url.includes('/none')).targetId, flatten: true });
     const leaked = await c.send('Runtime.evaluate', { expression: `document.documentElement.outerHTML.includes('SLOW-TOKEN')`, returnByValue: true }, sessionId);
     expect(leaked.result.value).toBe(false);
+    c.close();
+  }, 60_000);
+
+  test('the carry off (the default): a reCAPTCHA v2 solve that answers before its widget drew its field goes into that field once it is drawn', async () => {
+    Object.assign(cp, { solves: [], events: [], exits: [], moved: false, mode: 'ok' });
+    const c = await launch('auto', {});
+    const field = `(document.querySelector('textarea[name="g-recaptcha-response"]') || {}).value || null`;
+    const r = await visit(c, '/rc-late', field, 15_000);
+    expect(r.value).toBe('RC-LATE-TOKEN-0123456789');
+    // The field is drawn 2.5 s after load: the token went in once it was there (the solve answered 0.1 s after the ask).
+    expect(r.ms).toBeGreaterThan(2000);
+    expect(cp.solves.filter((x) => x.challenge.sitekey === '6LlateFIELDlateFIELDlateFIELD00000000000')).toHaveLength(1);
+    expect(cp.events.some((e) => e.code === 'page_navigated')).toBe(false);
     c.close();
   }, 60_000);
 

@@ -76,8 +76,8 @@ test('multipart: the one file part as a byte range, its filename, and what is re
 
 test('an upload over one transport write splits into parts no larger than one write, covering every byte once', async () => {
   const { partRanges, uploadFileMax, UPLOAD_FILE_MAX } = await import('./files');
-  const { maxWriteFilePayloadBytes } = await import('../invmAgent');
-  const one = maxWriteFilePayloadBytes();
+  // A transport write smaller than the upload cap, so uploads split (the default write is 128 MiB, over the cap).
+  const one = 16 * 2 ** 20 - 4096;
   expect(uploadFileMax()).toBe(UPLOAD_FILE_MAX);
   expect(UPLOAD_FILE_MAX).toBeGreaterThan(one);
   for (const size of [1, one - 1, one, one + 1, 2 * one, 50 * 2 ** 20, UPLOAD_FILE_MAX]) {

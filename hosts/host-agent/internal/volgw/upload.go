@@ -44,11 +44,12 @@ const (
 
 // UploadFile is one file of an upload plan.
 type UploadFile struct {
-	Path   string   `json:"path"`
-	Size   int64    `json:"size"`
-	Mode   uint32   `json:"mode"`
-	Mtime  int64    `json:"mtime"` // unix ms
-	Blocks []string `json:"blocks"`
+	ModeSet bool     `json:"modeSet,omitempty"`
+	Path    string   `json:"path"`
+	Size    int64    `json:"size"`
+	Mode    uint32   `json:"mode"`
+	Mtime   int64    `json:"mtime"` // unix ms
+	Blocks  []string `json:"blocks"`
 }
 
 // PlanReq is POST uploads.
@@ -460,7 +461,7 @@ func (g *Gateway) UploadPlan(ctx context.Context, r PlanReq) (*PlanResp, error) 
 			shas = append(shas, sha)
 		}
 		mode := f.Mode
-		if mode == 0 {
+		if mode == 0 && !f.ModeSet {
 			mode = 0o644
 		}
 		st.files = append(st.files, planFile{path: p, size: f.Size, mode: uploadMode(mode), mtime: f.Mtime, blocks: shas[first:len(shas):len(shas)]})

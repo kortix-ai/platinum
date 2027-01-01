@@ -16,7 +16,7 @@ import { Platinum } from "@platinum-dev/sdk";
 const client = new Platinum({ url: process.env.PT_API_URL!, token: process.env.PT_TOKEN! });
 
 const regions = await client.regions.list();
-// [{ region: "eu-west", label: "EU West", gpuAvailable: false }]
+// [{ region: "eu-west", label: "EU West", gpuAvailable: false, api_url: "https://…" }]
 const sbx = await client.sandboxes.create({ template: "pt-base", region: "eu-west" });
 ```
 ```python
@@ -44,7 +44,7 @@ pt regions
 ```
 ```curl
 curl -sS "$PT_API_URL/v1/regions" -H "Authorization: Bearer $PT_TOKEN"
-# [{"region":"eu-west","label":"EU West","gpuAvailable":false}]
+# [{"region":"eu-west","label":"EU West","gpuAvailable":false,"api_url":"https://…"}]
 ```
 
 | Field | Meaning |
@@ -52,12 +52,13 @@ curl -sS "$PT_API_URL/v1/regions" -H "Authorization: Bearer $PT_TOKEN"
 | `region` | The key to pass as `region` at create. |
 | `label` | The display name. |
 | `gpuAvailable` | Whether the region has GPU capacity. |
+| `api_url` | The API address that serves the region. The SDKs send calls for the region there. |
 
 A scoped [API key](api-keys.md) needs read on `sandboxes`, `templates`, `apps` or `browsers` to list regions.
 
 ## Pick a region at create
 
-Pick a region by passing `region` on [create](sandboxes.md#create-a-sandbox). Without it, the sandbox goes to its template's region, else to the region of the API that serves the call.
+Pick a region by passing `region` on [create](sandboxes.md#create-a-sandbox). Without it, the sandbox goes to the region of a volume it mounts, else its template's region, else the region of the API that serves the call.
 
 ```ts
 const sbx = await client.sandboxes.create({ template: "pt-base", region: "us-east" });
@@ -76,7 +77,7 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes" \
 
 The sandbox record names its `region`. A sandbox stays in its region for life: you cannot move it.
 
-A create that names a region also needs a template that is available there. See [Templates](templates.md). Platinum copies its own browser images into every region by itself, so a [browser](browsers.md) can start in any region.
+A template lives in the region where it was built. The first create in another region starts a copy and fails with `409 template_not_resident`. Send the same create again after `retry_after_s`. To copy ahead of time, see [Prepare a template in another region](templates.md#prepare-a-template-in-another-region). Platinum keeps its own browser templates in every region, so a [browser](browsers.md) can start in any region.
 
 ## Use one client for every region
 
@@ -89,5 +90,7 @@ An organization that uses both regions sees one combined sandbox list and one co
 | Status | Body | Fix |
 |---|---|---|
 | `400` | `unknown region 'mars'`, with `valid_regions` | Pass a key from the list. |
-| `403` | `code: "region_not_enabled"` | Use `eu-west`, or ask support to turn the region on for your organization. |
 | `400` | `code: "pagination_limit"` | `offset` plus `limit` passed 10,000. Filter the list instead. |
+| `403` | `code: "region_not_enabled"` | Use `eu-west`, or ask support to turn the region on for your organization. |
+| `403` | `code: "insufficient_scope"` | List regions with a key that can read `sandboxes`, `templates`, `apps` or `browsers`. |
+| `409` | `code: "template_not_resident"` | The template is being copied to the region. Retry after `retry_after_s`. |

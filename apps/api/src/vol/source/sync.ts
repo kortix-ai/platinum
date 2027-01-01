@@ -9,6 +9,7 @@
 //   - a delete is never copied (it is the one thing a bucket cannot undo):
 //     the key is reported as only in the volume or only in the bucket.
 
+import { isBackingPath, mappedName } from '../s3MappedKeys';
 import { isLostFound } from '../validate';
 
 /** The volume's limits on one path (vol/paths.ts normalizeVolPath). */
@@ -19,17 +20,30 @@ export const MAX_KEY_BYTES = 1024;
 
 const utf8Len = (s: string) => Buffer.byteLength(s, 'utf8');
 
-export type SkipReason = 'folder_marker' | 'unsafe_name' | 'too_long' | 'reserved';
+export type SkipReason = 'folder_marker' | 'unsafe_name' | 'too_long' | 'reserved' | 'mapped_backing';
+
+/** Paths on both sides are relative to the connected bucket prefix. */
+export type KeyMapping = { byKey: ReadonlyMap<string, string>; byPath: ReadonlyMap<string, string> };
+export function keyMapping(keys?: string[]): KeyMapping | undefined {
+  if (!keys?.length) return;
+  const byKey = new Map(keys.map(key => [key, mappedName(key)]));
+  return { byKey, byPath: new Map([...byKey].map(([key, path]) => [path, key])) };
+}
 
 /**
  * The volume path (relative, no leading '/') an object key maps to: the key
- * minus the prefix. Refused, never rewritten: keys ending in '/' (folder
- * markers), keys with empty, '.' or '..' segments, a leading '/', NUL or
+ * minus the prefix. Explicit S3 mappings take precedence. Otherwise refuse
+ * folder markers, empty, '.' or '..' segments, a leading '/', NUL or
  * other control bytes, paths over the volume's limits, and /lost+found.
  */
-export function keyToPath(key: string, prefix: string): { path: string } | { skip: SkipReason } {
+export function keyToPath(key: string, prefix: string, mapped?: KeyMapping): { path: string } | { skip: SkipReason } {
   if (!key.startsWith(prefix)) return { skip: 'unsafe_name' };
   const rel = key.slice(prefix.length);
+  if (isBackingPath(rel)) return { skip: 'mapped_backing' };
+  if (mapped) {
+    const path = mapped.byKey.get(rel);
+    if (path) return utf8Len(key) > MAX_KEY_BYTES ? { skip: 'too_long' } : { path };
+  }
   if (rel === '' || rel.endsWith('/')) return { skip: 'folder_marker' };
   if (/[\x00-\x1f\x7f]/.test(rel)) return { skip: 'unsafe_name' };
   const segs = rel.split('/');
@@ -43,8 +57,8 @@ export function keyToPath(key: string, prefix: string): { path: string } | { ski
 }
 
 /** The object key a volume path (relative) exports to, or null when S3 cannot hold it. */
-export function pathToKey(path: string, prefix: string): string | null {
-  const key = `${prefix}${path}`;
+export function pathToKey(path: string, prefix: string, mapped?: KeyMapping): string | null {
+  const key = prefix + (mapped?.byPath.get(path) ?? path);
   return utf8Len(key) > MAX_KEY_BYTES ? null : key;
 }
 

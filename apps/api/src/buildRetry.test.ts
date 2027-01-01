@@ -6,7 +6,7 @@
 // customer-visible build-failure rate returns; these assertions catch that.
 
 import { test, expect, describe } from 'bun:test';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion, TERMINAL_BUILD_PATTERNS, isTenantBuildFault, TENANT_RUN_STEP_FAILURE , isBenignCommandFailure, isDataDiskHeadroomDeferral, isTransientCasGcAbort, isDeterministicInputFailure } from './buildRetry';
+import { BUILD_MAX_ATTEMPTS, LOGIN_WANTED, isBuildOp, isTerminalBuildFailure, buildLogsForCompletion, TERMINAL_BUILD_PATTERNS, isTenantBuildFault, TENANT_RUN_STEP_FAILURE , isBenignCommandFailure, isDataDiskHeadroomDeferral, isTransientCasGcAbort, isDeterministicInputFailure, hostRefusal, NO_OWN_STORE_HOST, NO_RAILPACK_HOST, NO_ROOM_HOST, NO_VM_HOST } from './buildRetry';
 
 test('build retry budget is >1 (never silently reverts to no-retry)', () => {
   expect(BUILD_MAX_ATTEMPTS).toBeGreaterThan(1);
@@ -55,6 +55,7 @@ const TERMINAL: Array<[string, string, string]> = [
   ['boot-test failure (rootfs built but won\'t boot)',
     'template built but failed boot test: guest did not reach vsock-ready', `...\n\n[boot-test] FAILED: template failed boot test after 3 attempts`],
   ['disk full', 'template build failed', `write /rootfs.ext4: no space left on device\nexit status 1`],
+  ['an image behind a login', 'template build failed: exit status 125', 'Error: initializing source docker://r.example.com/acme/web:1: reading manifest 1 in r.example.com/acme/web: authentication required'],
   ['unauthorized base image', 'template build failed', `Error: initializing source: unauthorized: authentication required`],
 ];
 for (const [name, err, logs] of TERMINAL) {
@@ -95,6 +96,16 @@ describe('buildLogsForCompletion', () => {
     const out = buildLogsForCompletion(false, undefined, null);
     expect(out).toContain('no error message and no output');
     expect(out).toContain('host agent journal');
+  });
+
+  test('a log as long as the most a host sends is marked as cut, once; a shorter one, or one with its heading, never', () => {
+    const full = 'x'.repeat(32 * 1024);
+    for (const done of [true, false]) {
+      expect(buildLogsForCompletion(done, full, 'boom')).toStartWith('…(truncated)…\nxxx');
+      expect(buildLogsForCompletion(done, `…(truncated)…\n${full}`, 'boom')).toStartWith('…(truncated)…\nxxx');
+      expect(buildLogsForCompletion(done, full.slice(1), 'boom')).toStartWith('xxx');
+      expect(buildLogsForCompletion(done, `---- podman build ----\n${full}`, 'boom')).toStartWith('---- podman');
+    }
   });
 
   test('success passes the log through untouched, null when empty', () => {
@@ -602,6 +613,7 @@ describe("a tenant's unusable image or repo is their problem, not a page", () =>
     for (const log of [
       'Error: reading manifest v99 in docker.io/acme/app: manifest unknown',
       'Error: initializing source: unauthorized: authentication required',
+      'Error: initializing source docker://r.example.com/acme/web:1: reading manifest 1 in r.example.com/acme/web: authentication required',
       'Error: invalid reference format',
       "fatal: repository 'https://github.com/acme/private.git/' not found",
     ]) {
@@ -618,6 +630,35 @@ describe("a tenant's unusable image or repo is their problem, not a page", () =>
     'Error: creating build container: initializing source docker://ghcr.io/get-convex/convex-dashboard@sha256:f85cf0d0448b9c835ae3df5c7c1c6f0145dd4c8f0f92eb0245daf304efdd9f1a: Requesting bearer token: invalid status code from registry 403 (Forbidden)',
     '[build failed] podman build: exit status 125',
   ].join('\n');
+
+  // As podman writes a 401 and a 403 (host-agent registry_login_test.go): one list for the retry, the page and the hint.
+  const WANTS = [
+    'Requesting bearer token: invalid status code from registry 401 (Unauthorized)',
+    'Error: initializing source docker://r.io/a:1: unable to retrieve auth token: invalid username/password: unauthorized',
+    'Error: reading manifest 1 in r.io/a: unauthorized: access token has insufficient scopes',
+    'Error: reading manifest 1 in r.io/a: denied: Permission "x.get" denied on resource',
+    'Error: reading manifest 1 in r.io/a: errors:\ndenied: denied\nunauthorized: authentication required',
+    'Error: reading manifest 1 in r.io/a: received unexpected HTTP status: 403 Forbidden',
+    'Error: pinging container registry r.io:5000: StatusCode: 403, ""',
+  ];
+  test('a registry that wants a login is theirs, terminal and told as that, in each way podman writes it', () => {
+    for (const log of WANTS) {
+      expect([isTenantBuildFault('podman build: exit status 125', log), isTerminalBuildFailure('podman build: exit status 125', log), LOGIN_WANTED.test(log)], log).toEqual([true, true, true]);
+      for (const step of ['STEP 2/3:', '[1/2] STEP 2/3:']) {
+        const echoed = `${step} RUN echo '${log.replaceAll('\n', ' ')}'\nsome real output\n`;
+        expect([isTenantBuildFault('podman build: exit status 125', echoed), isTerminalBuildFailure('podman build: exit status 125', echoed)], echoed).toEqual([false, false]);
+      }
+    }
+  });
+  test('words like those that podman did not say of a registry decide nothing', () => {
+    for (const log of [
+      'denied: you may not', 'unauthorized: no', 'curl: (22) The requested URL returned error: 401', 'received unexpected HTTP status: 403 Forbidden', 'mkdir /x: permission denied: unknown',
+      'Error: reading manifest 1 in r.io/denied: exit status 1', 'Error: reading manifest 1 in r.io/a: received unexpected HTTP status: 503 Service Unavailable',
+      'Error: reading manifest 1 in r.io/a: toomanyrequests: slow down', 'Error: reading blob sha256:1: received unexpected HTTP status: 403 Forbidden',
+    ]) {
+      expect([isTenantBuildFault('podman build: exit status 125', log), isTerminalBuildFailure('podman build: exit status 125', log), LOGIN_WANTED.test(log)], log).toEqual([false, false, false]);
+    }
+  });
 
   test('a registry that refuses the pull token is theirs, and terminal', () => {
     expect(isTenantBuildFault('podman build: exit status 125', GHCR_DENIED)).toBe(true);
@@ -650,7 +691,8 @@ describe("a tenant's unusable image or repo is their problem, not a page", () =>
     // Strip comments: the block EXPLAINS why 'did not resolve to an alias' is
     // excluded, and a test that cannot tell code from prose would forbid saying so.
     const q = alert.slice(i, i + 2600).split('\n').filter((l: string) => !l.trim().startsWith('--')).join('\n');
-    expect(q).toContain('requested access to the resource is denied');
+    expect(q).toContain('!~* ${WANTS_LOGIN}');
+    expect(q).toContain('${ECHOED_STEP}');
     // The one that must still page.
     expect(q, 'a host missing unqualified-search-registries is OURS — it must not be filtered')
       .not.toContain('did not resolve to an alias');
@@ -758,4 +800,81 @@ test('only terminal failures a host can cause count against the host', () => {
   for (const p of TERMINAL_BUILD_PATTERNS) expect(isDeterministicInputFailure(null, p.sample), p.name).toBe(!p.host);
   // A RUN step exiting 1 is retried, and broken egress looks exactly like it.
   expect(isDeterministicInputFailure(null, 'Error: building at STEP "RUN apt-get update": while running runtime: exit status 1')).toBe(false);
+});
+
+// Prod 2026-12-14: uploads named .tar.gz that were not gzip, as the host words it now.
+test('an upload that is not gzip is the tenant\'s and is not retried; a broken stream is ours', () => {
+  const key = 'build-contexts/01M9SCTPXW4PGJNGATHBG7CXXZ-effdce053d37d360.tar.gz';
+  const patch = `template.patch: stage files[0] (${key}): gunzip ${key}: `;
+  for (const msg of [`${patch}gzip: invalid header`, 'extract build context: gunzip build context: gzip: invalid header: ']) {
+    expect(isTenantBuildFault(msg, null), msg).toBe(true);
+    expect(isTerminalBuildFailure(msg, null), msg).toBe(true);
+  }
+  expect(isTenantBuildFault(`${patch}unexpected EOF`, null)).toBe(false);
+  expect(isTenantBuildFault('template.patch: materialize source rootfs (template=tpl_1): gunzip chunk: gzip: invalid header', null)).toBe(false);
+});
+
+test('a Railpack step that fails is the tenant\'s and is not retried; BuildKit or podman failing is ours', () => {
+  for (const theirs of ['Railpack build failed: a step exited with status 1', 'Railpack build failed: No start command detected'])
+    expect([isTerminalBuildFailure(theirs, null), isTenantBuildFault(theirs, null)], theirs).toEqual([true, true]);
+  for (const ours of ['railpack build: exit status 125', 'railpack plan: a download failed: exit status 75', 'railpack: import the image: exit status 125'])
+    expect([isTerminalBuildFailure(ours, null), isTenantBuildFault(ours, null)], ours).toEqual([false, false]);
+  // The build's own output cannot say it.
+  expect(isTenantBuildFault('railpack build: exit status 125', '#9 Railpack build failed: x')).toBe(false);
+});
+
+// host-agent build_store.go: what its explain() puts before the cause.
+test('a build that needed more memory than a build may use is not retried, filed as theirs, and kept out of the build_failed page', () => {
+  const msg = 'the build needed more memory than the 32 GiB a build may use';
+  const alert = String.raw`\\[build failed\\] the build needed more memory than the [0-9]+ GiB a build may use\\n*$`;
+  expect(require('fs').readFileSync('scripts/alert-cron.ts', 'utf8')).toContain(`!~ '${alert}'`);
+  const pages = (said: string, logs = 'STEP 2/2: RUN make\n') => !new RegExp(alert.replaceAll('\\\\', '\\')).test(buildLogsForCompletion(false, logs, said)!);
+  expect([isTerminalBuildFailure(msg, null), isTenantBuildFault(msg, null), isDeterministicInputFailure(msg, null), pages(msg)]).toEqual([true, true, true, false]);
+  // Killed for any other reason, it is retried and pages. The build's own output cannot say it.
+  const killed = 'podman build: signal: killed';
+  expect([isTerminalBuildFailure(killed, null), isTenantBuildFault(killed, `#9 ${msg}`), pages(killed, `[build failed] ${msg}\n`)]).toEqual([false, false, true]);
+});
+
+describe('a build with a store of its own', () => {
+  const OUTGROWN = [
+    'podman build: writing blob: storing blob to file "/x": to file: io: read/write on closed pipe',
+    'rootfs build: exit status 1 — tar: x: Cannot write: No space left on device',
+    'rootfs build: exit status 3 — insufficient build-disk space',
+  ];
+  const full = (cause: string) => `the build ran out of disk space, of which it can use 64 GiB: ${cause}`;
+
+  test('that needs more disk than it has is not retried, filed as theirs, and kept out of the build_failed page', () => {
+    const alert = String.raw`\\[build failed\\] the build ran out of disk space, of which it can use [0-9]+ GiB: [^\\n]*$`;
+    expect(require('fs').readFileSync('scripts/alert-cron.ts', 'utf8')).toContain(`!~ '${alert}'`);
+    const pages = (msg: string, logs = 'STEP 2/2: RUN make\n') => !new RegExp(alert.replaceAll('\\\\', '\\')).test(buildLogsForCompletion(false, logs, msg)!);
+    for (const cause of OUTGROWN) {
+      const msg = full(cause);
+      expect([isTerminalBuildFailure(msg, null), isTenantBuildFault(msg, null), isDeterministicInputFailure(msg, null), pages(msg)], cause).toEqual([true, true, true, false]);
+      // Without a store of its own it is the host's disk that is full, or was for a moment.
+      expect([isTenantBuildFault(cause, null), isDeterministicInputFailure(cause, null), pages(cause)], cause).toEqual([false, false, true]);
+    }
+    // The build's own output cannot say it.
+    const ours = 'podman build: exit status 125';
+    expect([isTenantBuildFault(ours, `#9 ${full('x')}`), pages(ours, `[build failed] ${full('x')}\n`)]).toEqual([false, true]);
+  });
+
+  test('is refused by a host that has no room or no such stores, and only such a build is', () => {
+    const own = { store: 'own' }, app = { ...own, noDockerfile: true };
+    const room = 'no room on this host for a build with a store of its own: it and its template take up to 108 GiB, and of the 90 GiB free, 40 GiB are kept and up to 0 GiB are for the templates of other builds';
+    const none = 'this host cannot give a build a store of its own: it needs PT_BUILD_ROOTLESS=1, the build slice and /etc/pt-builder/own-store.conf';
+    // An older agent, of three paths: as it was sent, resolved from a subdir, and with Railpack's fence behind.
+    const escapes = ['../../this-host-agent-cannot-give-a-build-its-own-store/Dockerfile', '../../Dockerfile', '../../this-host-agent-cannot-build-every-app-with-railpack']
+      .map((path) => `dockerfile "${path}" escapes the build context`);
+    expect(hostRefusal(own, room)).toBe(NO_ROOM_HOST);
+    for (const said of [none, ...escapes]) expect([hostRefusal(own, said), hostRefusal(app, said)], said).toEqual([NO_OWN_STORE_HOST, NO_OWN_STORE_HOST]);
+    for (const said of [room, none, ...escapes]) expect(hostRefusal({}, said), said).toBeNull();
+    // What only an app without a Dockerfile is refused for stays that, and the rest is no refusal.
+    const lacks = 'Containerfile refused: there is no "Dockerfile" in the repository';
+    expect([hostRefusal(app, lacks), hostRefusal(own, lacks)]).toEqual([NO_RAILPACK_HOST, null]);
+    for (const said of [full(room), 'build store: mkfs.ext4: exit status 1', 'dockerfile "Dockerfile" resolves outside the build context (symlink)', null]) expect(hostRefusal(app, said), String(said)).toBeNull();
+    // Ours, wherever it is judged: retried where it can, never billed.
+    expect(hostRefusal({}, 'this host cannot build in a VM now: no builder image')).toBe(NO_VM_HOST);
+    expect(hostRefusal({}, 'no room on this host for a build: it and its template take up to 80 GiB')).toBe(NO_ROOM_HOST);
+    for (const ours of [NO_ROOM_HOST, NO_OWN_STORE_HOST, NO_RAILPACK_HOST, NO_VM_HOST]) expect([isTerminalBuildFailure(ours, ours), isTenantBuildFault(ours, ours)]).toEqual([false, false]);
+  });
 });

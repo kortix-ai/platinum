@@ -1,0 +1,138 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "stop-keeps-fork-memory",
+ "pr": 4476,
+ "commit": "e08713bd3157176c345ca4dc64bce3c7f833a3fd",
+ "claim": "With stopKeepsForkMemory, a stop of a sandbox restored from a stateful template keeps its memory: on Dev 0 of 10 -> 10 of 10 stops saved it, processes survived, start 1762 -> 344 ms.",
+ "metrics": [
+  {
+   "name": "warm-fork stops that saved memory (memory_saved true)",
+   "unit": "%",
+   "before": 0,
+   "after": 100,
+   "n_before": 10,
+   "n_after": 10,
+   "where": "dev",
+   "source": "before: python3 measure.py api 5 csdk-node22-bench: create from the Dev org's stateful node:22+docker template (8 GiB, 2 vCPU, via=restore), a counter via POST /processes, POST /stop through Dev's control plane (main 943d1143c), POST /start; after: python3 measure.py emulated 5: the same cycle, the stop issued as the claim statement this commit renders for an org with stopKeepsForkMemory, run on the Dev database; both also with START_DELAY=20"
+  },
+  {
+   "name": "a process started after the create still running under its PID after stop and start",
+   "unit": "%",
+   "before": 0,
+   "after": 100,
+   "n_before": 10,
+   "n_after": 10,
+   "where": "dev",
+   "source": "same runs: /dev/shm pid + kill -0, /proc/sys/kernel/random/boot_id and pgrep -xo dockerd before the stop and after the start"
+  },
+  {
+   "name": "POST /start?wait_for_state=running wall time, 20 s after the stop",
+   "unit": "ms",
+   "before": 1762,
+   "after": 344,
+   "n_before": 5,
+   "n_after": 5,
+   "where": "dev",
+   "source": "START_DELAY=20 python3 measure.py api 5 / emulated 5: client clock around the call; before = cold boot of the kept disk, after = memory resume"
+  },
+  {
+   "name": "host resume time, 20 s after the stop ([resume-timing] total_ms)",
+   "unit": "ms",
+   "before": 1585,
+   "after": 102,
+   "n_before": 5,
+   "n_after": 5,
+   "where": "dev",
+   "source": "the same runs, host agent journal"
+  },
+  {
+   "name": "POST /start wall time right after the stop (about 1 s later), on Dev's loop-backed XFS data disk",
+   "unit": "ms",
+   "before": 2238,
+   "after": 4631,
+   "n_before": 5,
+   "n_after": 5,
+   "where": "dev",
+   "source": "python3 measure.py api|emulated 5 (no delay); the after time is the resume's snapshot_config phase (durable marker writes behind the just-written image), 4350-6190 ms on 51.159.110.159; an ordinary 8 GiB sandbox (pt-base, cold-booted, keeps memory today) measured the same way spent 1921 and 3891 ms there"
+  },
+  {
+   "name": "host stop time ([stop-timing] total_ms), stops 3-25 s after the create",
+   "unit": "ms",
+   "before": 324,
+   "after": 842,
+   "n_before": 10,
+   "n_after": 10,
+   "where": "dev",
+   "source": "all runs above; the after arm includes the prefault gate, 34-6010 ms (6010 ms for a stop 4 s after the create, about 45 ms once the background prefault had finished)"
+  },
+  {
+   "name": "local disk written per stop for the memory image (stop-snap allocated; apparent size 8 GiB, sparse)",
+   "unit": "MiB",
+   "before": 0,
+   "after": 659,
+   "n_before": 10,
+   "n_after": 10,
+   "where": "dev",
+   "source": "du -sk of the sandbox's stop-snap dir under /var/platinum/data/vms on the host right after each stop (before: only stop-meta.json, 8 KiB)"
+  },
+  {
+   "name": "new bytes uploaded to object storage per stop for the memory image",
+   "unit": "MB",
+   "after": 24,
+   "n": 8,
+   "where": "dev",
+   "source": "host journal [cas] uploaded ... memory.manifest lines of the emulated stops: bytes_new 21.3-55.1 MB, 7680+ of 8192 chunks deduplicated against what is already stored, upload 9-27 s after the stop answered"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/api/sandboxes.stop-claim.int.test.ts: with stopKeepsForkMemory for its org any sandbox's stop carries keepForkMemory, never with discard, a hung guest or keepForkMemory false; browsers and other orgs unchanged; the flag turns it on for every org but one whose override is false",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:32791/platinum_test bun test ./src/api/sandboxes.stop-claim.int.test.ts (bun 1.4.2, migrated postgres:16): 9 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "sandboxStopAdmission.ts reverted to gh/main (config kept): both new tests fail at expect(byId[plain]).toMatchObject({ keepForkMemory: true }), the payload has only sandboxId and runtime; 7 pass, 2 fail"
+  },
+  {
+   "id": "apps/api/src/stopKeepsForkMemory.test.ts: off by default, per-org override both ways as statement data, patchable and validated as a boolean",
+   "kind": "unit",
+   "command": "cd apps/api && bun test ./src/stopKeepsForkMemory.test.ts: 3 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "main's config.ts has no stopKeepsForkMemoryOrgs export and no K.SANDBOX_FORK_STOP_KEEPS_MEMORY: the file fails to load"
+  },
+  {
+   "id": "verify/giga/checks_stateful_template.py::template.stateful_stop_keeps_memory",
+   "kind": "giga",
+   "command": "python3 -I run_patched.py (the check unchanged, its POST /stop swapped for this commit's rendered claim and its override PATCH skipped, against Dev): pass, 2 of 2 cycles kept memory, run 20261211T212509-patched on the check as in 817cb9a55 (and 20261211T210754-patched on e08713bd3's, also PASS); unpatched: python3 verify/giga/giga.py run --target dev --check template.stateful_stop_keeps_memory",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the same cycle through Dev's own POST /stop (main): memory_saved false on 5 of 5 stops, restore disk_only, the counter gone and a new boot_id, which the check turns into a Fail (on a host advertising forkKeepMemoryV)"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "e08713bd3157176c345ca4dc64bce3c7f833a3fd",
+   "result": "pass",
+   "detail": "Dev hosts 51.159.110.159 and 62.210.94.136 (forkKeepMemoryV 1): 10 stops issued by this commit's claim statement for an org with stopKeepsForkMemory all answered memory_saved true, every start answered restore memory with the counter, dockerd and boot_id unchanged; 10 stops through Dev's deployed claim (main) all stopped disk-only with every process gone",
+   "source": "measure.py api|emulated runs (n=10 before, n=10 after) and run_patched.py, this PR's scratch harness"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the pre-prod gate run on this head, and the unpatched giga check through a control plane running this code",
+   "why": "unmerged code does not run on Dev; the control-plane half was run as its rendered statement instead. The release gate runs template.stateful_stop_keeps_memory on staging's head with the operator key"
+  },
+  {
+   "what": "the effect on Production (the benchmark org's pause/resume suite)",
+   "why": "no Production reads or writes were made for this change beyond reading the benchmark org id; it needs the release and the owner's per-org grant"
+  }
+ ],
+ "rollback": "PATCH /internal/admin/org-overrides/ORG_ID {\"unset\": [\"stopKeepsForkMemory\"]} (or flags.sandbox_fork_stop_keeps_memory false): the next stop is disk-only again; or revert the commit",
+ "links": [
+  "apps/api/src/sandboxStopAdmission.ts",
+  "hosts/host-agent/cmd/host-agent/stop_discard_memory.go",
+  "https://github.com/kortix-ai/platinum/pull/3954"
+ ]
+}

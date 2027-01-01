@@ -1,0 +1,44 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "drive-disk-labels",
+  "pr": 4538,
+  "commit": "d436b1bb0d4d746bfebcb6c285eefbb7f29b8fb8",
+  "claim": "The dashboard creation dialog describes both live Drives and synced Disks.",
+  "metrics": [
+    {
+      "name": "web_volume_labels",
+      "unit": "labels",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "PYTHONPATH=verify/giga python3 ../run.py web (local Ctx calling checks_web_volume_labels.volume_labels with a local Next dashboard on port 3189)"
+    }
+  ],
+  "tests": [
+    {
+      "kind": "giga",
+      "id": "verify/giga/checks_web_volume_labels.py::web.volume_labels",
+      "command": "PYTHONPATH=verify/giga python3 ../run.py web (local Ctx calling checks_web_volume_labels.volume_labels with a local Next dashboard on port 3189)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The dashboard scripts on a00ac2b95 contained neither explanation."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "d436b1bb0d4d746bfebcb6c285eefbb7f29b8fb8",
+      "source": "PYTHONPATH=verify/giga python3 ../run.py web (local Ctx calling checks_web_volume_labels.volume_labels with a local Next dashboard on port 3189)",
+      "result": "pass",
+      "detail": "The dashboard creation dialog describes both live Drives and synced Disks."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Deployed behavior",
+      "why": "The check ran locally against a development build with synthetic data before merge."
+    }
+  ],
+  "rollback": "Revert the naming change on main. No stored data changes."
+}

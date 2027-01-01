@@ -567,7 +567,11 @@ func TestReadTokenFileRejectsUnsafeFiles(t *testing.T) {
 	dir := t.TempDir()
 	t.Run("world_readable", func(t *testing.T) {
 		path := filepath.Join(dir, "world-readable")
-		if err := os.WriteFile(path, []byte("token"), 0o644); err != nil {
+		if err := os.WriteFile(path, []byte("token"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// Chmod, not WriteFile's mode: a 077 umask would make the file private.
+		if err := os.Chmod(path, 0o644); err != nil {
 			t.Fatal(err)
 		}
 		if _, err := readTokenFile(path); err == nil {

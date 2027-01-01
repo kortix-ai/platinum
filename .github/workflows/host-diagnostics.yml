@@ -359,10 +359,13 @@ jobs:
           fi
           # Free text: whatever names no sandbox or mount (a retry loop, a
           # kernel message), from the agent's journal and the kernel's,
-          # interleaved by time. Read-only and capped.
+          # interleaved by time. Read-only and capped. Field matches joined by
+          # "+" (the agent's own lines, systemd's about its unit, the kernel's):
+          # journalctl refuses "+" after -u ("can only be used between terms"),
+          # and with its stderr dropped this printed nothing at all.
           if [ -n "${PT_GREP:-}" ]; then
             echo "grep_journal '$PT_GREP' ${recent[*]}:"
-            sudo timeout 90 journalctl "${recent[@]}" -o short-iso --no-pager -u platinum-host-agent + _TRANSPORT=kernel 2>/dev/null \
+            sudo timeout 90 journalctl "${recent[@]}" -o short-iso --no-pager _SYSTEMD_UNIT=platinum-host-agent.service + _PID=1 UNIT=platinum-host-agent.service + _TRANSPORT=kernel 2>/dev/null \
               | grep -F -- "$PT_GREP" | tail -n 400 | cut -c1-600 || true
           fi
           REMOTE

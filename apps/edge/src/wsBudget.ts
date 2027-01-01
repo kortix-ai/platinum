@@ -121,5 +121,45 @@ export function createWsBudget(limits: WsBudgetLimits, onRefused?: (r: WsBudgetR
   };
 }
 
+/** What waits for a slow socket. `queued`: how many bytes that is. */
+export type Queue = { queue: Uint8Array[]; queued: number };
+
+const PIECE_BYTES = 64 * 1024;
+/** In memory of its own. The slice() of a `Buffer` would be a view. */
+const copy = (bytes: Uint8Array, from = 0, to = bytes.byteLength): Uint8Array => Uint8Array.prototype.slice.call(bytes, from, to);
+/**
+ * What waits is charged, so no more than twice that may be held for it. It is
+ * kept in buffers of up to 64 KiB: a large message is cut up, small ones share
+ * one that has room for as much again. Queued as it came, an 8 MiB frame would be
+ * held whole until its last byte is written, with only that byte still charged,
+ * and a message of one byte costs a few hundred.
+ */
+export function enqueue(to: Queue, bytes: Uint8Array): void {
+  const { queue } = to, last = queue.at(-1), has = last?.byteLength ?? 0, all = has + bytes.byteLength;
+  to.queued += bytes.byteLength;
+  if (!last || all > PIECE_BYTES) {
+    for (let at = 0; at < bytes.byteLength; at += PIECE_BYTES) queue.push(copy(bytes, at, at + PIECE_BYTES));
+    return;
+  }
+  let { buffer, byteOffset: at } = last;
+  if (at + all > buffer.byteLength) { buffer = new ArrayBuffer(Math.min(PIECE_BYTES, 2 * all)); at = 0; new Uint8Array(buffer).set(last); }
+  new Uint8Array(buffer, at + has).set(bytes);
+  queue[queue.length - 1] = new Uint8Array(buffer, at, all);
+}
+
+/** Writes what waits until the socket takes no more. Returns how much it took. */
+export function dequeue(from: Queue, write: (bytes: Uint8Array) => number): number {
+  const before = from.queued;
+  while (from.queue.length) {
+    const head = from.queue[0]!, took = Math.max(write(head), 0);
+    from.queued -= took;
+    if (took === head.byteLength) { from.queue.shift(); continue; }
+    const rest = head.subarray(took);   // only now: a view of each buffer that was taken whole made a slow download cost a fifth more CPU
+    from.queue[0] = rest.byteLength < rest.buffer.byteLength / 2 ? copy(rest) : rest;
+    break;
+  }
+  return before - from.queued;
+}
+
 const processBudget = createWsBudget(wsBudgetLimitsFromEnv(process.env), rateLimitedBudgetLog());
 export const edgeWsBudget: WsBudget = processBudget;

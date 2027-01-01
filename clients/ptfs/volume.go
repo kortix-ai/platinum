@@ -85,17 +85,19 @@ type flight struct {
 // wbuf is a file's write-back: its whole content, in a local file, while
 // it is open for writing and until its upload.
 type wbuf struct {
-	f       *os.File
-	size    int64
-	dirty   bool
-	refs    int
-	last    time.Time // the last write
-	newFile bool      // never uploaded
-	excl    bool      // created with O_EXCL: the upload must not replace
-	mtimeMs int64     // an mtime set here, carried by the upload
-	retryAt time.Time
-	err     error  // the last upload's failure, reported once by flush
-	version string // the version its bytes started from or were uploaded as
+	saved      pendingWrite
+	conflicted bool // the open handle lost a conditional save
+	f          *os.File
+	size       int64
+	dirty      bool
+	refs       int
+	last       time.Time // the last write
+	newFile    bool      // never uploaded
+	excl       bool      // created with O_EXCL: the upload must not replace
+	mtimeMs    int64     // an mtime set here, carried by the upload
+	retryAt    time.Time
+	err        error  // the last upload's failure, reported once by flush
+	version    string // the version its bytes started from or were uploaded as
 }
 
 // Options configure a Volume.
@@ -380,15 +382,19 @@ func (v *Volume) Open(n *Node, write, trunc bool) (*Handle, error) {
 
 // writeBackLocked makes sure n has a write-back (n.wmu held).
 func (v *Volume) writeBackLocked(n *Node, a Attr, trunc bool) error {
+	if n.wb != nil && n.wb.conflicted {
+		return syscall.ESTALE
+	}
 	if n.wb == nil {
-		f, err := os.CreateTemp(v.stageDir, "wb-")
+		f, err := v.stage(n.localOnly)
 		if err != nil {
 			return err
 		}
-		os.Remove(f.Name()) // nothing outside this process needs its name
+
 		wb := &wbuf{f: f, version: a.Version}
 		if !trunc && a.Size > 0 {
 			if err := v.copyInto(f, a); err != nil {
+				os.Remove(f.Name())
 				f.Close()
 				return err
 			}
@@ -401,7 +407,7 @@ func (v *Volume) writeBackLocked(n *Node, a Attr, trunc bool) error {
 			return err
 		}
 		n.wb.size = 0
-		v.touched(n, n.wb)
+		return v.touched(n, n.wb)
 	}
 	return nil
 }
@@ -426,13 +432,18 @@ func (v *Volume) copyInto(f *os.File, a Attr) error {
 }
 
 // touched records a change to n's write-back (n.wmu held).
-func (v *Volume) touched(n *Node, wb *wbuf) {
+func (v *Volume) touched(n *Node, wb *wbuf) error {
 	wb.dirty, wb.last = true, time.Now()
 	size := wb.size
 	v.tree.Update(n, func(n *Node) { n.size, n.mtime, n.local = size, time.Now(), pendingStamp })
 	v.dmu.Lock()
 	v.dirty[n] = struct{}{}
 	v.dmu.Unlock()
+	a := v.tree.Attr(n)
+	if a.Gone || n.localOnly {
+		return nil
+	}
+	return wb.persist(a)
 }
 
 func (h *Handle) ReadAt(dest []byte, off int64) (int, error) { return h.v.ReadAt(h.n, dest, off) }
@@ -448,12 +459,17 @@ func (h *Handle) WriteAt(data []byte, off int64) (int, error) {
 	if wb == nil {
 		return 0, syscall.EBADF
 	}
+	if wb.conflicted {
+		return 0, syscall.ESTALE
+	}
 	k, err := wb.f.WriteAt(data, off)
 	if end := off + int64(k); end > wb.size {
 		wb.size = end
 	}
 	if k > 0 {
-		h.v.touched(n, wb)
+		if e := h.v.touched(n, wb); err == nil {
+			err = e
+		}
 	}
 	return k, err
 }
@@ -473,12 +489,14 @@ func (v *Volume) truncate(n *Node, size int64) error {
 	if wb == nil {
 		return syscall.EBADF
 	}
+	if wb.conflicted {
+		return syscall.ESTALE
+	}
 	if err := wb.f.Truncate(size); err != nil {
 		return err
 	}
 	wb.size = size
-	v.touched(n, wb)
-	return nil
+	return v.touched(n, wb)
 }
 
 // Flush uploads the file's changes (close and fsync on FUSE).
@@ -531,22 +549,12 @@ func (v *Volume) flushLocked(n *Node) error {
 	}
 	a := v.tree.Attr(n)
 	if a.Gone || n.localOnly {
+		wb.forget()
 		wb.dirty = false // removed here, or never the volume's: nothing to save
 		return nil
 	}
-	o := PutOpts{Mode: a.Mode, MtimeMs: wb.mtimeMs}
-	if wb.newFile && wb.excl {
-		o.Cond = "absent"
-	}
 	size := wb.size
-	var w *Written
-	err := errNoMultipart
-	if size > multipartMin && o.Cond == "" { // an exclusive create needs the PUT's condition
-		w, err = v.api.PutMultipart(v.ctx, a.Path, size, func(off, n int64) io.Reader { return io.NewSectionReader(wb.f, off, n) }, o)
-	}
-	if errors.Is(err, errNoMultipart) {
-		w, err = v.api.Put(v.ctx, a.Path, size, func() (io.Reader, error) { return io.NewSectionReader(wb.f, 0, size), nil }, o)
-	}
+	w, conflict, err := v.save(wb.f, size, wb.record(a), wb.excl)
 	if err != nil {
 		backoff := 2 * time.Second
 		if !wb.retryAt.IsZero() {
@@ -557,9 +565,18 @@ func (v *Volume) flushLocked(n *Node) error {
 		wb.err = err
 		return err
 	}
+	wb.forget()
 	v.Uploads.Add(1)
 	v.UploadedB.Add(size)
 	wb.dirty, wb.newFile, wb.excl, wb.mtimeMs, wb.retryAt, wb.err = false, false, false, 0, time.Time{}, nil
+	if conflict {
+		// Never label the losing bytes as the original file in the cache.
+		wb.conflicted = true
+		wb.version = ""
+		v.tree.Update(n, func(n *Node) { n.local = "" })
+		v.kick()
+		return syscall.ESTALE
+	}
 	wb.version = w.Version
 	v.tree.Update(n, func(n *Node) {
 		n.version, n.at, n.local = w.Version, w.Stamp, w.Stamp
@@ -590,6 +607,8 @@ func (v *Volume) dropLocked(n *Node) {
 			_ = writeAtomic(v.keyOf(a), b)
 		}
 	}
+	wb.forget()
+	os.Remove(wb.f.Name())
 	wb.f.Close()
 }
 
@@ -702,14 +721,17 @@ func (v *Volume) Create(parent *Node, name string, mode uint32, excl bool) (*Nod
 	})
 	n.wmu.Lock()
 	defer n.wmu.Unlock()
-	f, err := os.CreateTemp(v.stageDir, "wb-")
+	f, err := v.stage(n.localOnly)
 	if err != nil {
 		v.tree.Remove(n, "")
 		return nil, nil, err
 	}
-	os.Remove(f.Name())
 	n.wb = &wbuf{f: f, newFile: true, excl: excl, refs: 1}
-	v.touched(n, n.wb)
+	if err := v.touched(n, n.wb); err != nil {
+		v.tree.Remove(n, "")
+		v.dropLocked(n)
+		return nil, nil, err
+	}
 	return n, &Handle{v: v, n: n, write: true}, nil
 }
 
@@ -755,6 +777,7 @@ func (v *Volume) Symlink(parent *Node, name, target string) (*Node, error) {
 // handles keep working on the local copy, which is never uploaded.
 func discardLocked(n *Node) (neverSaved bool) {
 	if wb := n.wb; wb != nil {
+		wb.forget()
 		neverSaved = wb.newFile
 		wb.dirty = false
 	}
@@ -973,8 +996,12 @@ func (v *Volume) SetAttr(n *Node, mode *uint32, size *int64, mtime *time.Time) e
 				n.mtime = time.UnixMilli(ms)
 			}
 		})
+		var err error
+		if !n.localOnly {
+			err = wb.persist(v.tree.Attr(n))
+		}
 		n.wmu.Unlock()
-		return nil
+		return err
 	}
 	n.wmu.Unlock()
 	w, err := v.api.SetAttr(v.ctx, a.Path, m, ms)

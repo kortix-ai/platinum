@@ -21,6 +21,8 @@ type StartRestore = 'memory' | 'disk_only' | 'running';
 export interface StartRestoreInfo {
   restore: StartRestore;
   ramRestored: boolean;
+  /** The host resumed a hot-paused VM in place (hotPause.ts): nothing was restored. Only when true. */
+  hot?: true;
 }
 
 /** metadata key on the sandbox row holding the last start's restore. */
@@ -37,12 +39,12 @@ export function startRestoreFromResult(result: unknown): StartRestoreInfo | null
   const restore = r.alreadyRunning === true && r.restore === undefined ? 'running' : r.restore;
   if (typeof restore !== 'string' || !KNOWN.has(restore)) return null;
   const ramRestored = typeof r.ramRestored === 'boolean' ? r.ramRestored : restore !== 'disk_only';
-  return { restore: restore as StartRestore, ramRestored };
+  return { restore: restore as StartRestore, ramRestored, ...(r.hotPause === true && restore === 'memory' ? { hot: true as const } : {}) };
 }
 
 /** The value stored under metadata.last_start. */
 export function lastStartRecord(info: StartRestoreInfo, commandId: string, at = new Date()) {
-  return { restore: info.restore, ram_restored: info.ramRestored, command_id: commandId, at: at.toISOString() };
+  return { restore: info.restore, ram_restored: info.ramRestored, ...(info.hot ? { hot: true } : {}), command_id: commandId, at: at.toISOString() };
 }
 
 /**
@@ -50,13 +52,14 @@ export function lastStartRecord(info: StartRestoreInfo, commandId: string, at = 
  * belongs to this request's start: recorded at or after `since` (the request's
  * own start). An older record describes an earlier start and is not repeated.
  */
-export function restoreFieldsFromRecord(record: unknown, since: number): { restore?: StartRestore; ram_restored?: boolean } {
+export function restoreFieldsFromRecord(record: unknown, since: number): { restore?: StartRestore; ram_restored?: boolean; hot_resume?: true } {
   if (!record || typeof record !== 'object') return {};
   const r = record as Record<string, unknown>;
   if (typeof r.restore !== 'string' || !KNOWN.has(r.restore) || typeof r.ram_restored !== 'boolean') return {};
   const at = typeof r.at === 'string' ? Date.parse(r.at) : NaN;
   if (!Number.isFinite(at) || at < since) return {};
-  return { restore: r.restore as StartRestore, ram_restored: r.ram_restored };
+  // hot_resume: a hot-paused VM ran again in place (hotPause.ts); absent for every other start.
+  return { restore: r.restore as StartRestore, ram_restored: r.ram_restored, ...(r.hot === true ? { hot_resume: true as const } : {}) };
 }
 
 // What a STOP saved: the guest's memory, or only its disk.

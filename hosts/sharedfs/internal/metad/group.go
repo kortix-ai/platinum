@@ -368,6 +368,7 @@ func (v *Volume) groupTxn(rtx Tx, gs []*gbatch, excluded map[*gbatch]*wire2.Resp
 		lf  leaseFut
 		rqt Future // recallOverdue's read, with the others
 	}
+	fence := tx.Get(v.k.conversion()) // prefetch alongside operation records
 	ps := make([]pend, len(gs))
 	rqts := map[*gbatch]Future{}
 	for i, g := range gs {
@@ -376,6 +377,7 @@ func (v *Volume) groupTxn(rtx Tx, gs []*gbatch, excluded map[*gbatch]*wire2.Resp
 			rqts[g] = ps[i].rqt
 		}
 	}
+	must(fence) // cache for roCheck
 	var live []*gbatch
 	var opss [][]wire2.Req
 	var leases []uint64

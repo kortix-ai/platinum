@@ -123,7 +123,10 @@ func (l *lease) subKey() string { return fmt.Sprintf("%d.%d", l.dir, l.gen) }
 // sublease answers getxattr(ino, SubleaseXattr).
 func (c *Client) sublease(ino uint64) ([]byte, syscall.Errno) {
 	l := c.leaseFor(ino)
-	if l == nil && c.awaitCovering(ino) {
+	if l == nil {
+		// Again also when nothing is in flight any more: the lease may have
+		// come since the look above.
+		c.awaitCovering(ino)
 		l = c.leaseFor(ino)
 	}
 	if l == nil {
@@ -160,9 +163,8 @@ const subGrantWait = 200 * time.Millisecond
 // answer, at most subGrantWait. The server asks right after a guest's
 // MKDIR, before it answers it; the guest's first create in the new
 // directory would wait for the same grant here anyway (awaitGrant), and
-// with a term it is answered by the guest's relay. Reports whether it
-// waited.
-func (c *Client) awaitCovering(dir uint64) bool {
+// with a term it is answered by the guest's relay.
+func (c *Client) awaitCovering(dir uint64) {
 	d := c.dl
 	var ch chan struct{}
 	d.lmu.RLock()
@@ -174,7 +176,7 @@ func (c *Client) awaitCovering(dir uint64) bool {
 	}
 	d.lmu.RUnlock()
 	if ch == nil {
-		return false
+		return
 	}
 	t := time.NewTimer(subGrantWait)
 	defer t.Stop()
@@ -183,7 +185,6 @@ func (c *Client) awaitCovering(dir uint64) bool {
 	case <-t.C:
 	case <-c.stop:
 	}
-	return true
 }
 
 // subleaseRelease answers setxattr(ino, SubleaseXattr, "release <key>"):

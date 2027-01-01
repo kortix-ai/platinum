@@ -18,6 +18,7 @@ import (
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/dedupe"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/pagecache"
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/sfstls"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
@@ -51,6 +52,10 @@ type ChunkStore struct {
 	auth   func() string // the credential replica requests to the peer carry (Server.peerCred); nil = none
 	link   *peerLink     // the peer's state, shared by this node's stores (peerdown.go); nil: no peer
 	tmp    atomic.Uint64
+
+	// peerTLS: the pins an https:// peer is verified against (sfstls); org
+	// stores copy it from the base store
+	peerTLS *sfstls.Pins
 
 	s3         *S3
 	durability string // node | peer | s3
@@ -96,7 +101,7 @@ type ChunkStore struct {
 	pending, stuck                                                    atomic.Int64
 	packPuts, recipePuts, recipeGets, packGets, looseGets             atomic.Int64
 	dedupeChunks, newPieceBytes, claims, refreshes, restored          atomic.Int64
-	rewrites, unconfirmed, legacyReads, adopted                       atomic.Int64
+	rewrites, unconfirmed, legacyReads, adopted, adoptedByName        atomic.Int64
 
 	// arriving: durable (-durability s3) PUTs on their way to the upload
 	// queue (body arriving, local copy being stored): a filling batch
@@ -170,6 +175,12 @@ func (s *ChunkStore) verifiedRecently(sha string) bool {
 var ErrNotFound = errors.New("not found")
 
 func NewChunkStore(dir string, fsync bool, peer string) (*ChunkStore, error) {
+	return newChunkStore(dir, fsync, peer, nil)
+}
+
+// newChunkStore is NewChunkStore whose peer requests (replica copies, reads,
+// the down prober) are verified against peerTLS when the peer is https://.
+func newChunkStore(dir string, fsync bool, peer string, peerTLS *sfstls.Pins) (*ChunkStore, error) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return nil, err
 	}
@@ -193,10 +204,10 @@ func NewChunkStore(dir string, fsync bool, peer string) (*ChunkStore, error) {
 	}
 	s := &ChunkStore{dir: dir, fsync: fsync, peer: strings.TrimRight(peer, "/"), durability: d,
 		ents: map[string]*centry{}, queued: map[string]bool{}, ups: map[string]*upState{}, waiters: map[string][]chan error{},
-		client: &http.Client{Timeout: 30 * time.Second, Transport: &http.Transport{DialContext: peerDialer(),
-			MaxIdleConnsPerHost: 64, IdleConnTimeout: 90 * time.Second}}}
+		client:  &http.Client{Timeout: 30 * time.Second, Transport: peerTransport(64, 90*time.Second, peerTLS)},
+		peerTLS: peerTLS}
 	if s.peer != "" {
-		s.link = newPeerLink(s.peer)
+		s.link = newPeerLink(s.peer, peerTLS)
 	}
 	return s, nil
 }
@@ -928,7 +939,7 @@ func (s *ChunkStore) Stats() map[string]int64 {
 		"s3_get_bytes": s.s3GetBytes.Load(), "evictions": s.evicts.Load(),
 		"f2_pack_puts": s.packPuts.Load(), "f2_recipe_puts": s.recipePuts.Load(), "f2_rewrites": s.rewrites.Load(),
 		"f2_recipe_reads": s.recipeGets.Load(), "f2_pack_gets": s.packGets.Load(), "f2_loose_gets": s.looseGets.Load(),
-		"f2_dedupe_chunks": s.dedupeChunks.Load(), "f2_new_piece_bytes": s.newPieceBytes.Load(), "f2_claims": s.claims.Load(), "f2_refreshes": s.refreshes.Load(), "f2_legacy_reads": s.legacyReads.Load(), "f2_adopted_chunks": s.adopted.Load(),
+		"f2_dedupe_chunks": s.dedupeChunks.Load(), "f2_new_piece_bytes": s.newPieceBytes.Load(), "f2_claims": s.claims.Load(), "f2_refreshes": s.refreshes.Load(), "f2_legacy_reads": s.legacyReads.Load(), "f2_adopted_chunks": s.adopted.Load(), "f2_adopted_by_name": s.adoptedByName.Load(),
 		"f2_restored": s.restored.Load(), "f2_unconfirmed": s.unconfirmed.Load(),
 		"f2_whole_pack_gets": s.ra.wholeGets.Load(), "f2_extra_frames": s.ra.extraFrames.Load(), "f2_file_ahead_chunks": s.fa.fetched.Load(),
 		"f2_range_gets": s.ra.rangeGets.Load(), "f2_read_packs": s.ra.readPacks.Load(), "f2_fill_waits": s.fillWaits.Load(),

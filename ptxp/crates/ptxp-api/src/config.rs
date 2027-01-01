@@ -371,6 +371,52 @@ pub fn token_with_source(profile: &str) -> Option<(Secret, TokenSource)> {
     stored_token(profile).map(|t| (t, TokenSource::Stored))
 }
 
+/// Why this login cannot be read, when its files exist but this user may
+/// not read them: `credentials unreadable: <path> owned by root`. Something
+/// that writes them as another user (the volume files API writes as root)
+/// left the box's ptxp signed out, and every message blamed the computer
+/// instead (2026-12-29).
+pub fn login_problem() -> Option<String> {
+    login_problem_in(&paths::config_dir())
+}
+
+/// [`login_problem`] for the files in `dir`.
+pub fn login_problem_in(dir: &Path) -> Option<String> {
+    use std::os::unix::fs::MetadataExt;
+    for name in ["credentials", "config.toml"] {
+        let p = dir.join(name);
+        let Ok(m) = std::fs::metadata(&p) else { continue };
+        match std::fs::File::open(&p) {
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied => {
+                let what = if name == "credentials" { "credentials" } else { "config" };
+                return Some(format!("{what} unreadable: {} owned by {}", p.display(), user_name(m.uid())));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+/// The fix for [`login_problem`]: the files given back to this user.
+pub fn login_fix() -> String {
+    let dir = paths::config_dir();
+    format!("sudo chown $(id -u):$(id -g) {} {}", dir.join("credentials").display(), dir.join("config.toml").display())
+}
+
+/// `root`, a name from /etc/passwd, else `uid N`.
+pub fn user_name(uid: u32) -> String {
+    if uid == 0 {
+        return "root".into();
+    }
+    std::fs::read_to_string("/etc/passwd")
+        .ok()
+        .and_then(|t| t.lines().find_map(|l| {
+            let f: Vec<&str> = l.split(':').collect();
+            (f.len() > 2 && f[2] == uid.to_string()).then(|| f[0].to_string())
+        }))
+        .unwrap_or_else(|| format!("uid {uid}"))
+}
+
 /// The credentials file's token for `profile` (no environment).
 pub fn stored_token(profile: &str) -> Option<Secret> {
     stored_token_in(&paths::config_dir(), profile)
@@ -450,9 +496,23 @@ pub fn delete_token_in(dir: &Path, profile: &str) -> std::io::Result<bool> {
     Ok(true)
 }
 
+/// Who a file written as `euid` should belong to: as root, the user who
+/// owns the file it replaces, else the user who owns its directory. A
+/// user's login written by `sudo ptxp …` stays (or becomes again) theirs,
+/// never root's: root's, the user's own ptxp cannot read it and is signed
+/// out (2026-12-29). Root's own files stay root's.
+pub fn owner_to_keep(euid: u32, existing: Option<(u32, u32)>, dir: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    if euid != 0 {
+        return None;
+    }
+    let user = |o: Option<(u32, u32)>| o.filter(|(uid, _)| *uid != 0);
+    user(existing).or(user(dir))
+}
+
 /// Write `path` through a temp file in the same directory, renamed over it,
 /// created with `mode` (so a 0600 file is never readable, even briefly).
-/// The directory is made 0700 when missing.
+/// The directory is made 0700 when missing. As root, the file keeps its
+/// owner ([`owner_to_keep`]).
 pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> {
     use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
     let dir = path.parent().unwrap_or(Path::new("."));
@@ -466,6 +526,15 @@ pub fn write_atomic(path: &Path, data: &[u8], mode: u32) -> std::io::Result<()> 
         f.write_all(data)?;
         // The umask may have narrowed it; never widened.
         f.set_permissions(std::fs::Permissions::from_mode(mode))?;
+        {
+            use std::os::unix::fs::MetadataExt;
+            let owner = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.uid(), m.gid()));
+            // SAFETY: plain query.
+            if let Some((uid, gid)) = owner_to_keep(unsafe { libc::geteuid() }, owner(path), owner(dir)) {
+                // Best effort: a mount that refuses chown still gets the write.
+                let _ = std::os::unix::fs::fchown(&f, Some(uid), Some(gid));
+            }
+        }
         f.sync_all()?;
         std::fs::rename(&tmp, path)
     })();
@@ -485,6 +554,51 @@ mod tests {
     }
     fn cfg(s: &str) -> toml::Table {
         s.parse().unwrap()
+    }
+
+    #[test]
+    fn a_login_written_as_root_stays_the_users() {
+        let (dev, root) = (Some((1000, 1000)), Some((0, 0)));
+        assert_eq!(owner_to_keep(0, dev, dev), dev, "sudo ptxp keeps the user's file theirs");
+        assert_eq!(owner_to_keep(0, None, dev), dev, "a new file in the user's folder is theirs");
+        assert_eq!(owner_to_keep(0, root, dev), dev, "one root took is given back");
+        assert_eq!(owner_to_keep(0, root, root), None, "root's own login stays root's");
+        assert_eq!(owner_to_keep(1000, root, dev), None, "only root changes an owner");
+    }
+
+    /// As root for real (CI runs as a user: there it is the decision above).
+    #[test]
+    fn write_atomic_as_root_keeps_the_folders_owner() {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: plain query.
+        if unsafe { libc::geteuid() } != 0 {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        std::os::unix::fs::chown(d.path(), Some(65534), Some(65534)).unwrap();
+        let p = d.path().join("credentials");
+        write_atomic(&p, b"default = x\n", 0o600).unwrap();
+        let m = std::fs::metadata(&p).unwrap();
+        assert_eq!((m.uid(), m.gid(), m.mode() & 0o777), (65534, 65534, 0o600));
+    }
+
+    /// The login is there but not this user's to read: said, with whose it is.
+    #[test]
+    fn an_unreadable_login_says_whose_it_is() {
+        // SAFETY: plain query. Root reads anything: nothing to see there.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let d = tempfile::tempdir().unwrap();
+        assert_eq!(login_problem_in(d.path()), None, "no login: nothing unreadable");
+        let p = d.path().join("credentials");
+        std::fs::write(&p, "default = x\n").unwrap();
+        assert_eq!(login_problem_in(d.path()), None);
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // SAFETY: plain query.
+        let me = user_name(unsafe { libc::getuid() });
+        assert_eq!(login_problem_in(d.path()), Some(format!("credentials unreadable: {} owned by {me}", p.display())));
+        assert_eq!(user_name(0), "root");
     }
 
     #[test]

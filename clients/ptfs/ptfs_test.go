@@ -659,3 +659,78 @@ func TestFailedUnlinkKeepsPendingWrites(t *testing.T) {
 		t.Fatalf("the write was dropped: volume has %q", got)
 	}
 }
+
+// A second mount must neither replay a live writer nor overwrite a remote
+// edit when it eventually takes over the abandoned write.
+func TestRecoveryAfterWriterExit(t *testing.T) {
+	f := newFakeVol("sharedfs")
+	f.Set("/doc", "old")
+	v, _ := mountFake(t, f, live)
+	n := v.tree.Lookup("/doc")
+	h, err := v.Open(n, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = h.WriteAt([]byte("pending"), 0); err != nil {
+		t.Fatal(err)
+	}
+	other, _ := mountFake(t, f, live)
+	other.stageDir = v.stageDir
+	if err = other.recoverWrites(); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := f.Get("/doc"); got != "old" {
+		t.Fatalf("replayed active writer: %q", got)
+	}
+	f.Set("/doc", "remote")
+	// Closing just the backing fd models process exit without Release.
+	if err = n.wb.f.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err = other.recoverWrites(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, _ := f.Get("/doc"); got != "remote" {
+		t.Fatalf("overwrote competing save: %q", got)
+	}
+	children := other.tree.Children(other.tree.Root)
+	if len(children) != 2 {
+		t.Fatalf("expected one conflict copy, got %+v", children)
+	}
+	for _, a := range children {
+		if a.Path != "/doc" && (!strings.HasPrefix(a.Path, "/doc.ptfs-conflict-") || readAll(t, other, a.Path) != "pending") {
+			t.Fatalf("wrong conflict copy: %+v", a)
+		}
+	}
+}
+
+func TestNFSReplacementInvalidatesCachedPages(t *testing.T) {
+	f := newFakeVol("sharedfs")
+	f.Set("/doc", "old")
+	v, _ := mountFake(t, f, live)
+	stat := func() time.Time {
+		i, err := (billyFS{v}).Stat("/doc")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return i.ModTime()
+	}
+	before := stat()
+	f.Set("/doc", "new")
+	if err := v.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	after := stat()
+	if before.Equal(after) || before.UnixMilli() != after.UnixMilli() {
+		t.Fatalf("mtime %v -> %v", before, after)
+	}
+	f.Set("/unrelated", "change")
+	if err := v.Refresh(); err != nil {
+		t.Fatal(err)
+	}
+	if !after.Equal(stat()) {
+		t.Fatal("spurious mtime change")
+	}
+}

@@ -1,0 +1,106 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sharedfs-health-starved-client",
+  "pr": 4456,
+  "commit": "c6713c065b60eb1cbf588aab8b4ab7b5c224bd6c",
+  "claim": "A shared-volume client under CPU load stops dropping a live metad as silent: false verdicts per stressed upload test 2.35 to 0.71, test failures 2 of 23 to 0 of 24.",
+  "metrics": [
+    {
+      "name": "false 'metad silent' verdicts per TestUploadTimeoutPerChunk iteration, one process, -count=5, CPU-starved",
+      "unit": "count",
+      "before": 2.35,
+      "after": 0.71,
+      "n_before": 23,
+      "n_after": 24,
+      "where": "local",
+      "source": "~/.cache/sharedfs-flake/alt.sh 6 5 14-15 basev2 client2.base.test client2.v2.test (race binaries of gh/main effc832a8 and c6713c065, GOTOOLCHAIN=go1.26.0): base and fix processes alternating, each GOMAXPROCS=2 pinned to 2 cores with 2 busy loops on them, private TMPDIR; 54 and 17 'metad silent' log lines over 23 and 24 completed iterations (the memory guard stopped some processes early)"
+    },
+    {
+      "name": "TestUploadTimeoutPerChunk failures, one process, -count=5, CPU-starved",
+      "unit": "count",
+      "before": 2,
+      "after": 0,
+      "n_before": 23,
+      "n_after": 24,
+      "where": "local",
+      "source": "same alt.sh run; both base failures are the CI message: publish upload: chunk store unavailable: Put ...: context deadline exceeded (context deadline exceeded), client2_test.go:51: connection timed out (as in CI runs 48806955085 and 48799652391)"
+    },
+    {
+      "name": "false 'metad silent' verdicts per TestUploadTimeoutPerChunk run, one process per run, CPU-starved",
+      "unit": "count",
+      "before": 2.4,
+      "after": 0.97,
+      "n": 30,
+      "where": "local",
+      "source": "~/.cache/sharedfs-flake/repro.sh client2.base.test 30 2 14-15 and repro.sh client2.fix.test 30 2 12-13: GOMAXPROCS=2 pinned to 2 cores with 2 busy loops; base gh/main effc832a8 (72 verdicts, 30/30 pass) against the first commit e197db5fe (29 verdicts, 30/30 pass)"
+    },
+    {
+      "name": "TestUploadTimeoutPerChunk failures on 1 core, GOMAXPROCS=1, no busy loops",
+      "unit": "count",
+      "before": 4,
+      "after": 2,
+      "n": 4,
+      "where": "local",
+      "source": "taskset -c 8, one process per run, base and fix alternating; the fix's 2 failures are one PUT over its 12 s putMax with 0-2 verdicts (a review run with the verdict turned into a log only still failed 1 of 3 the same way): a CPU budget of 256 parallel 1 MiB PUTs under tsan on one core, not the flake"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/sharedfs/internal/client2/health_linux_test.go::TestUnreadReplyIsNotSilence",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && GOTOOLCHAIN=go1.26.0 go test -race -count=3 -run 'TestUnreadReplyIsNotSilence|TestLastDataRecvUnread' -v ./internal/client2/: PASS 3/3",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "health.go and conn.go from gh/main, the rest of c6713c065 kept: FAIL 3/3, metad silent for 1.247s (no reply to pings), health_linux_test.go:47: metad answered every ping, yet the client called it silent 1 times"
+    },
+    {
+      "id": "hosts/sharedfs/internal/client2/health_linux_test.go::TestLastDataRecvUnread",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && GOTOOLCHAIN=go1.26.0 go test -race -count=3 -run TestLastDataRecvUnread ./internal/client2/: PASS (bare TCP and through a *tls.Conn)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/sharedfs/internal/client2 (whole package)",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && GOTOOLCHAIN=go1.26.0 taskset -c 0-7 go test -race -count=1 -timeout 25m ./internal/client2/: ok 603.140s on c6713c065 (ok 603.500s on e197db5fe); the three exactly-once append tests -count=5: 15/15 PASS",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_sharedfs.py::volume.shared.chunked_files_round_trip",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py list registers it (correctness, volume, light); it writes chunked files through a shared volume's files API, whose writer is this client (fileapi/write.go client2.New), and runs on the lane for this head and at the pre-prod gate",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "load",
+      "commit": "c6713c065b60eb1cbf588aab8b4ab7b5c224bd6c",
+      "detail": "CPU-starved A/B of TestUploadTimeoutPerChunk against gh/main effc832a8: 0 of 24 iterations failed against 2 of 23, false metad verdicts 0.71 against 2.35 per iteration; whole client2 package passes under -race",
+      "source": "~/.cache/sharedfs-flake/alt.sh 6 5 14-15 basev2 client2.base.test client2.v2.test; go test -race ./internal/client2/",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Residual false verdicts in the stressed test (0.71 per iteration)",
+      "why": "Instrumented, each one is the in-process fake metad reading the ping 1.9-2.5 s after it was written, with no byte from it in the kernel buffer: the fake shares the starved test process, production metad does not. If the flake returns, run the fake's ops server in a child process"
+    },
+    {
+      "what": "Prod rate of false metad failovers (mount stats dead_conns)",
+      "why": "No Production access for this task; the counter is in the mount's stats and moves once a release rolls the sharedfs binaries"
+    },
+    {
+      "what": "Pre-prod gate run on this head",
+      "why": "Runs after merge with the release; its result goes on the release-gate comment. The lane runs the named giga check on this head before merge"
+    }
+  ],
+  "rollback": "Revert this PR: no flag, state, wire or schema change; the client goes back to judging metad by its own reader's last stamp.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/actions/runs/48806955085/job/150061464268",
+    "hosts/sharedfs/internal/client2/health.go"
+  ]
+}

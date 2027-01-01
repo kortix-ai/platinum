@@ -16,6 +16,7 @@ import { gatePreviewRequest } from './previewGate';
 import { closeRevokedGrants, makeWsProxyHandlers, prepareWsProxy, type PreparedWsProxy } from './wsProxy';
 import { PREVIEW_WS_SERVE_LIMITS } from './guestWebSocket';
 import { forwardWithWakeRetry, dialWithWakeRetry } from './wakeRetry';
+import { breakOff } from './endSocket';
 import { initObservability, captureException, flushSentry } from './observability';
 import { forwardViaRawSocket, suspendServerIdleTimeout, EDGE_RESPONSE_HEAD_TIMEOUT_MS, EDGE_RESPONSE_IDLE_MS, EDGE_DRAIN_IDLE_TIMEOUT_S } from './rawHttpForward';
 import { assertSupportedBunRuntime } from './bunRuntime';
@@ -31,6 +32,7 @@ import type { DirectSocketData } from './directSockets';
 import { hostBindingOf, parseHostCheckMode, resolveEdgeHostId } from './hostBinding';
 import { parseSandboxHost as parseHost } from './sandboxHost';
 import { dialUnlessStale, isGuestGoneVerdict, makeSharedRecheck, RECHECK_FIRST_MS_DEFAULT, type FreshRoute } from './staleRoute';
+import { startCpTlsListener } from './cpTls';
 
 // Error tracking. No-op until PT_SENTRY_DSN is set. Fire-and-forget: init now
 // dynamically imports @sentry/bun (gated on the DSN) so it must NOT block — or be
@@ -112,6 +114,8 @@ type Route = {
   deleted: boolean;
   exposures: Record<string, { public: boolean; has_token: boolean }>;
   autoResume?: boolean;
+  /** An app's public hostname (routeHint.ts HintPayload): only the CP's signed hint can name it. */
+  publicHost?: string;
   /** sandboxes.host_id: set on a route from this edge's own database only. */
   hostId?: string | null;
 };
@@ -157,6 +161,7 @@ async function routeFromHint(hintB64: string | null, sigB64u: string | null, exp
     deleted: !!j.deleted,
     exposures: j.exposures ?? {},
     autoResume: j.autoResume !== false,
+    publicHost: j.publicHost,
   };
 }
 
@@ -461,8 +466,10 @@ if (directTcp) {
 
 // Drain buffered error events on shutdown, then exit (edge has no other
 // graceful-shutdown path; default signal handling would exit immediately).
+// Connections go on meanwhile. What they have not delivered by then is lost,
+// and both sides must see that: the exit alone looks like a normal end.
 for (const sig of ['SIGTERM', 'SIGINT'] as const) {
-  process.on(sig, async () => { await flushSentry(); process.exit(0); });
+  process.on(sig, async () => { await flushSentry(); breakOff(); process.exit(0); });
 }
 
 // Auto-resume can wait up to AUTO_RESUME_MS (default 30 s) for a paused
@@ -495,8 +502,11 @@ const direct = makeDirectRouting({
   maxRequestBodyBytes: Number.parseInt(process.env.PT_EDGE_MAX_REQUEST_BODY_BYTES ?? String(128 * 1024 * 1024)),
 });
 
-const server = EDGE_ROLE === 'direct' ? null : Bun.serve<WSData>({
-  port: PORT,
+// The proxy's handlers, bound on :80 and, for the control plane's encrypted leg, on
+// EDGE_CP_TLS_PORT with this host's own key (cpTls.ts): the same gate, hints, claims and legs.
+const proxyServe = (port: number, tls?: { cert: string; key: string }) => Bun.serve<WSData>({
+  port,
+  ...(tls ? { tls } : {}),
   maxRequestBodySize: Number.parseInt(process.env.PT_EDGE_MAX_REQUEST_BODY_BYTES ?? String(128 * 1024 * 1024)),
   idleTimeout: EDGE_IDLE_TIMEOUT_S,
   async fetch(req, srv) {
@@ -621,7 +631,7 @@ const server = EDGE_ROLE === 'direct' ? null : Bun.serve<WSData>({
       const ok = srv.upgrade(req, {
         data: { upstreamUrl: `tcp://${target.hostname}:${target.port}`, upstreamHeaders: {}, pendingFromClient: [], pendingBytes: 0, prepared, release },
       });
-      if (!ok) { prepared.close(); release(); return new Response('upgrade failed', { status: 500 }); }
+      if (!ok) { prepared.close(1011, 'client upgrade failed'); release(); return new Response('upgrade failed', { status: 500 }); }
       console.log(`[edge-tcp] ${host} → ${target.hostname}:${target.port} open ${(performance.now() - start).toFixed(1)}ms claim=${tcpClaim?.ok ? 'ok' : tcpClaim?.reason}`);
       return undefined as any;
     }
@@ -639,6 +649,29 @@ const server = EDGE_ROLE === 'direct' ? null : Bun.serve<WSData>({
   // Client message size and send buffer: guestWebSocket.ts (PREVIEW_WS_SERVE_LIMITS).
   websocket: { ...makeWsProxyHandlers({ pendingBufferBytes: PENDING_BUFFER_BYTES }), ...PREVIEW_WS_SERVE_LIMITS },
 });
+/**
+ * The main listener. When another program has its port (a web server that came up first after a reboot, an edge
+ * somebody left running), wait here until it is free. Do not exit instead: systemd stops the unit for good after
+ * 10 quick starts (platinum-edge-proxy.service), and every restart of it cuts the direct connections, which work
+ * without this port.
+ */
+async function listenOnMainPort(): Promise<ReturnType<typeof proxyServe>> {
+  let waitingSince = 0;
+  for (;; await Bun.sleep(1_000)) {
+    try {
+      const listener = proxyServe(PORT);
+      if (waitingSince) console.log(`[edge-proxy] got :${PORT} after waiting ${Math.round((performance.now() - waitingSince) / 1_000)} s: the previews on this host are served`);
+      return listener;
+    } catch (e: any) {
+      if (e?.code !== 'EADDRINUSE') throw e;
+      if (waitingSince) continue;
+      waitingSince = performance.now();
+      captureException(e, { source: 'mainListener' });
+      console.error(`[edge-proxy] :${PORT} is taken by another program: no preview on this host is served until it is free (trying every second)`);
+    }
+  }
+}
+const server = EDGE_ROLE === 'direct' ? null : await listenOnMainPort();
 
 /** The WebSocket leg: dial the guest, then answer the client's upgrade (wsProxy.ts). */
 async function upgradeToGuest(req: Request, srv: import('bun').Server<WSData>, c: GuestCall): Promise<Response> {
@@ -648,7 +681,7 @@ async function upgradeToGuest(req: Request, srv: import('bun').Server<WSData>, c
   let upstreamUrl = `ws://${route.internalIp}:${parsed.port}${pathAndQs}`;
   // Contract lives in forwardHeaders.ts so it is testable and cannot drift
   // from the HTTP path below — they disagreed before.
-  const fwHeaders = buildForwardHeadersWs(c.incoming, host, c.clientIp);
+  const fwHeaders = buildForwardHeadersWs(c.incoming, route.publicHost ?? host, c.clientIp);
   const admitted = admitUpgrade(parsed.shortId);
   if (admitted instanceof Response) { c.direct?.release?.(); return admitted; }
   // A direct socket's per-address slot (directListener.ts) goes back with its edge slot, once.
@@ -656,7 +689,7 @@ async function upgradeToGuest(req: Request, srv: import('bun').Server<WSData>, c
   const release = c.direct?.release ? () => { if (released) return; released = true; admitted(); c.direct!.release!(); } : admitted;
   const prepareTo = (url: string, signal: AbortSignal) => prepareWsProxy({
     upstreamUrl: url, upstreamHeaders: fwHeaders, pendingFromClient: [], pendingBytes: 0,
-  }, { pendingBufferBytes: PENDING_BUFFER_BYTES, sandboxKey: parsed.shortId }, signal);
+  }, { sandboxKey: parsed.shortId }, signal);
   let prepared: Awaited<ReturnType<typeof prepareWsProxy>>;
   try {
     if (justWoke || !GUEST_RECHECK_MS) {
@@ -747,7 +780,7 @@ async function forwardToGuest(req: Request, srv: import('bun').Server<WSData>, c
   // inside forwardViaRawSocket.
   // Contract lives in forwardHeaders.ts — pinned by forwardHeaders.test.ts.
   const fwHeaders = buildForwardHeaders(
-    c.incoming, host, { port: parsed.port, shortId: parsed.shortId }, c.clientIp,
+    c.incoming, route.publicHost ?? host, { port: parsed.port, shortId: parsed.shortId }, c.clientIp,
   );
 
   try {
@@ -835,6 +868,14 @@ async function rejudgeStale(shortId: string, route: Route, fresh: NonNullable<Fr
 }
 
 if (server) console.log(`[edge-proxy] listening on :${server.port}`);
+// The control plane's encrypted leg (cpTls.ts): the proxy's own process, never the direct one.
+if (server) {
+  startCpTlsListener({
+    env: process.env, otherPorts: [PORT, Number(process.env.EDGE_DIRECT_PORT ?? 0) || 0],
+    serve: (port, tls) => proxyServe(port, tls),
+    cpBase: CP_BASE, cpToken: CP_TOKEN, cpConfigured: !!(process.env.CONTROL_PLANE_URL && process.env.ADMIN_TOKEN),
+  });
+}
 if (EDGE_ROLE === 'proxy') {
   if (process.env.EDGE_DIRECT_PORT) console.log('[edge-direct] the direct listener runs in its own process (platinum-edge-direct, EDGE_ROLE=direct); this one relays its close');
 } else {

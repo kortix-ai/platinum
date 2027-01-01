@@ -162,7 +162,7 @@ _SWITCH_USER = (
 )
 
 # Request-size limits of the filesystem API (docs/filesystem.md#limits).
-# One write's limit: 16 MiB less header room is the smallest cap deployed (the host's vsock proxy on Dev; prod allows
+# One write's limit: 16 MiB less header room is the smallest cap deployed (control planes before #4466; prod allows
 # 128 MiB less 4 KiB). A deployment with another cap answers 413 with its `max_bytes`, and parts shrink to it.
 _MAX_UPLOAD_PART_BYTES = 16 * 1024 * 1024 - 4096
 

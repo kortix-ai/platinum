@@ -1,4 +1,5 @@
 import { Hono } from 'hono';
+import { KEEP_ALIVE_HINT_S } from './limits';
 
 const AUTOMATION_POLICY = 'Automated clients MUST include an operator contact email in User-Agent.';
 const AUTOMATION_POLICY_HEADER = `${AUTOMATION_POLICY} See /automation.md.`;
@@ -29,7 +30,13 @@ export const automationRoute = new Hono()
   }))
   .post('/telemetry/user-agent', (c) => c.body(null, 204));
 
-/** Wrap the actual transport entry, including paths that bypass Hono/auth. */
+// How long a client may keep its idle connection to this Bun server (limits.ts). Set,
+// never kept from the handler: a proxied response can carry its upstream's own
+// Keep-Alive, which describes that upstream's connection, not this one.
+const KEEP_ALIVE = `timeout=${KEEP_ALIVE_HINT_S}`;
+
+/** Wrap the actual transport entry, including paths that bypass Hono/auth. Every
+ *  response leaves with the automation policy and the connection's Keep-Alive hint. */
 export function automationIngress<S>(
   observe: (raw: string | null) => void,
   handle: (request: Request, server: S) => Response | undefined | Promise<Response | undefined>,
@@ -41,12 +48,14 @@ export function automationIngress<S>(
     if (!response) return response;
     try {
       response.headers.set('X-Automation-Policy', AUTOMATION_POLICY_HEADER);
+      response.headers.set('Keep-Alive', KEEP_ALIVE);
       return response;
     } catch {
       // Fetch/proxy responses may have immutable headers. Preserve the stream,
       // status and headers without consuming or buffering the response body.
       const headers = new Headers(response.headers);
       headers.set('X-Automation-Policy', AUTOMATION_POLICY_HEADER);
+      headers.set('Keep-Alive', KEEP_ALIVE);
       return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
     }
   };

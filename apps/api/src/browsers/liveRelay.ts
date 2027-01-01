@@ -136,7 +136,7 @@ import { screenPathLike } from '../../../edge/src/directRouting';
 import { createWsBudget, rateLimitedBudgetLog } from '../../../edge/src/wsBudget';
 import { mintExposedPortUrl } from '../api/sandboxes';
 import { isCurrent, restrictedRecord } from './restrictedGate';
-import { browserDisplayStreamEnabled, browserFitWindowEnabled } from '../config';
+import { browserClipboardPasteEnabled, browserDisplayStreamEnabled, browserFitWindowEnabled } from '../config';
 import { forwardSandboxProxyMessage, signedPreviewGrant, type SandboxProxyWSData } from '../sandboxProxy';
 import { startRevocationRead, type EarlyRevocation } from '../previewRevocation';
 import { dropHeldBeat, heldActivity, sandboxesEndingOnIdle, touchHeld, writeHeldBeat } from '../compat/browsers/heldActivity';
@@ -1705,6 +1705,7 @@ function platinumMethod(ws: Ws, live: LiveState, m: any): boolean {
         handoff: handoffInfo(gate), own_handoff: !!link.h && gate?.id === link.h, screen: live.screen,
         // Whether Platinum.fitWindow may be asked here (it is still judged when asked: the handoff, the tab).
         fit_window: link.m !== 'view' && !live.headful && browserFitWindowEnabled(link.o),
+        clipboard_paste: link.m !== 'view' && browserClipboardPasteEnabled(link.o),
       },
     });
     return true;

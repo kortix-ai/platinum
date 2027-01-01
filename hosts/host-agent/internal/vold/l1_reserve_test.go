@@ -14,10 +14,7 @@ import (
 // still return the block: the reserve keeps space for guests, it must never
 // fail their reads. Concurrent readers that joined the one fetch get it too.
 func TestL1RefusedAdmitStillServesReads(t *testing.T) {
-	l, err := NewL1(t.TempDir(), 1<<30)
-	if err != nil {
-		t.Fatal(err)
-	}
+	l := openL1(t, t.TempDir(), 1<<30)
 	l.admit = func() bool { return false }
 	block := bytes.Repeat([]byte{0xab}, BlockSize)
 	release := make(chan struct{})
@@ -59,10 +56,7 @@ func TestL1RefusedAdmitStillServesReads(t *testing.T) {
 // Waiting counts a read only while it waits on its fetch: it is back to zero
 // after a fetch that failed and after one that panicked.
 func TestL1WaitingCountsAReadOnlyWhileItWaits(t *testing.T) {
-	l1, err := NewL1(t.TempDir(), 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	l1 := openScanned(t, t.TempDir())
 	p := make([]byte, 16)
 	release := make(chan struct{})
 	done := make(chan error, 1)

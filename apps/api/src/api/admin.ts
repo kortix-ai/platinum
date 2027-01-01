@@ -5,6 +5,7 @@
 // which now hits the .json variants directly. Removed ~110 LOC of duplicate
 // SQL + Tailwind <table> markup.
 
+import { readFileSync } from 'node:fs';
 import { Hono } from 'hono';
 import { writeHeapSnapshot, heapSnapshotDir } from '../memoryWatch';
 import { hostname } from 'node:os';
@@ -15,6 +16,7 @@ import { hostCommands, hosts, sandboxes, snapshots, templates } from '../db/sche
 import { bauthInvitation, bauthMember, bauthOrganization } from '../auth/schema';
 import { auditRaw, audit } from '../audit';
 import { sql, eq } from 'drizzle-orm';
+import { metadataWithPresence, templatePresenceOf } from '../hostTemplatePresence';
 // Subpath, not the 'drizzle-orm' root: the root only reaches getTableColumns via
 // `export * from './utils.js'`, and bun cannot resolve that star chain in a test
 // file that mock.module()s a sibling — admin.invites/purge-storage both died on
@@ -23,7 +25,7 @@ import { getTableColumns } from 'drizzle-orm/utils';
 import { ulid } from 'ulid';
 import { z } from 'zod';
 import type { AuthCtx } from '../auth';
-import { captureStatefulTemplate } from '../seedBaker';
+import { captureStatefulTemplate, snapshotDropNames } from '../seedBaker';
 import { cachedOpLatencySeries } from '../adminMetrics';
 import { isPublicRegion, listRegions, publicRegionForDatacenter, regionKeys, bucketForRegion } from '../regions';
 import { replicateTemplate } from '../templateResidency';
@@ -34,7 +36,7 @@ import { mergeRegionalCapacity, pickRegionalCapacity } from '../adminRegionCapac
 import { loadCapacityPlans } from '../capacitySampler';
 import { allocationHeadroom, rejectionSummary } from '../adminCapacity';
 import { hostHealthGate, ramAllocRatioFor, ramAllocRatioSql, cpuAllocRatio } from '../scheduler';
-import { cellRuntimeEnabled, effectiveConfig, isSecretKey, redactConfigValue, setConfig, resetConfig, patchOrgOverride, volLimitsDetail, orgGrantedRegions, orgGrantedPools, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K, REGISTRY, isOperatorKey, isBillingPolicyKey, setBillingMode } from '../config';
+import { cellRuntimeEnabled, effectiveConfig, isSecretKey, redactConfigValue, setConfig, resetConfig, patchOrgOverride, volLimitsDetail, orgGrantedRegions, orgGrantedPools, orgPoolLimits, cfgBool, cfgNumber, cfgJson, cfgString, meteringSource, K, REGISTRY, isOperatorKey, isBillingPolicyKey, setBillingMode } from '../config';
 import { meteringSourceStatus } from '../openmeter/meteringSource';
 import { WIRED_METERS } from '../openmeter/contract';
 import { usageExportDiagnostics } from '../openmeter/runtime';
@@ -60,11 +62,16 @@ import { ARCHIVE_MEM_RESTORE_MAX_AGE_DAYS, dropArchivedMemory, restoreDroppedArc
 import { REAPERS as LEAK_REAPERS, MODE_KEY as LEAK_MODE_KEY, reapMode, type LeakReaper } from '../storageLeakReap';
 import { proveBackupObject } from '../s3';
 import { GENERAL_POOL, POOL_NAME_MSG, POOL_NAME_RE } from '../hostPools';
+import { hostGpus } from '../gpuModels';
 import { adminUserAgentsRoute } from './adminUserAgents';
+import { adminDeletionDiagnosticsRoute } from './adminDeletionDiagnostics';
+import { dbWaitMetrics } from './adminDbWaitMetrics';
 import { adminGrowthRoute } from './adminGrowth';
 import { adminRunnersRoute } from './adminRunners';
 import { adminBrowsersRoute } from './adminBrowsers';
 import { sandboxEventRows } from '../sandboxTimeline';
+import { setOrgPlatformKey } from '../orgMetadata';
+import { telemetryStatus } from '../telemetry/store';
 
 // Billing is three operator knobs (billing.mode, flags.tier_auto_upgrade,
 // billing.trial_credit_usd) plus the egress, template build and snapshot
@@ -463,11 +470,14 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // ── JSON endpoints — what the React panel consumes ─────────────────────────
 
   .route('/', adminUserAgentsRoute)
+  .route('/', adminDeletionDiagnosticsRoute)
   .route('/', adminGrowthRoute)
   .route('/', adminRunnersRoute)
   .route('/', adminBrowsersRoute)
 
-  .get('/hosts.json', async (c) => c.json(await db.select().from(hosts).orderBy(hosts.region, hosts.zone)))
+  // metadata.templatePresence as before, wherever the host's last presence beat put it (hostTemplatePresence.ts).
+  .get('/hosts.json', async (c) => c.json((await db.select().from(hosts).orderBy(hosts.region, hosts.zone))
+    .map(({ templatePresence, ...h }) => ({ ...h, metadata: metadataWithPresence(h.metadata, templatePresence) }))))
 
   // POST /internal/admin/heap-snapshot — take one NOW, on this colour.
   //
@@ -526,7 +536,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // edge-proxy timeout makes a synchronous response unreliable, so fire in the
     // background and return 202 immediately. Observe completion via the build
     // host's metadata.snapshotTemplates (name `stateful-<id>`) or CP logs.
-    void captureStatefulTemplate(id, host).then(
+    // Once it lands, the template's burst captures on that host are dropped and
+    // baked again from the current code (seedBaker.ts dropBurstCapturesOn): each
+    // is its own image, which this capture does not refresh.
+    void captureStatefulTemplate(id, host, { dropBurstCaptures: true }).then(
       (ok) => console.log(`[stateful-capture] ${id}: ${ok ? 'snapshot built' : 'failed / not eligible'}`),
       (e: any) => console.warn(`[stateful-capture] ${id}: ${e?.message ?? e}`),
     );
@@ -642,6 +655,19 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
   })
 
+  // GET /internal/admin/runtime — this colour's Bun and the JavaScriptCore options its environment gave it (BUN_JSC_*,
+  // set by the systemd unit, infra/systemd/platinum-control-plane@.service): what a process actually runs with, which
+  // `systemctl show` does not say once a node.env override applies (verify/giga/checks_cp_runtime.py).
+  // `unit`: the systemd unit the process runs in (its cgroup), e.g. platinum-control-plane@blue.service, or null.
+  // `telemetry`: whether this process may read the telemetry store, and if not why (telemetry/store.ts).
+  .get('/runtime', (c) => c.json({
+    pid: process.pid,
+    bun: Bun.version,
+    unit: runtimeUnit(),
+    jsc: Object.fromEntries(Object.entries(process.env).filter(([k]) => k.startsWith('BUN_JSC_')).sort(([a], [b]) => a.localeCompare(b))),
+    telemetry: telemetryStatus(),
+  }))
+
   // GET /internal/admin/create-timing?org=&since=&limit= — the [create-timing]
   // lines of this colour's recent cold creates, newest first (createTimingLog.ts).
   .get('/create-timing', async (c) => {
@@ -649,6 +675,23 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const limit = parseInt(c.req.query('limit') ?? '500') || 500;
     const rows = recentCreateTimings({ orgId: c.req.query('org') || undefined, since: c.req.query('since') || undefined, limit });
     return c.json({ pid: process.pid, keep: CREATE_TIMING_KEEP, rows });
+  })
+
+  // GET /internal/admin/db-wake — this colour's cross-process wake listener and
+  // what it sent and heard (dbWake.ts), including the sandbox and command events
+  // of flags.sandbox_events_db_wake. Counters only: no key, no payload.
+  .get('/db-wake', async (c) => {
+    const { dbWakeSnapshot } = await import('../dbWake');
+    return c.json({ pid: process.pid, ...dbWakeSnapshot() });
+  })
+
+  // GET /internal/admin/snapshot-resolve — whether this colour holds the region
+  // lease, whether its follower loop resolves warm snapshots
+  // (flags.snapshot_resolve_followers, seedBaker.ts) and how many configs it holds.
+  // Counts only: a stateful config carries its template's capture env.
+  .get('/snapshot-resolve', async (c) => {
+    const [{ snapshotResolveStatus }, { regionLeader }] = await Promise.all([import('../seedBaker'), import('../leader')]);
+    return c.json({ pid: process.pid, ...snapshotResolveStatus(regionLeader.isLeader()) });
   })
 
   .get('/commands.json', async (c) => {
@@ -1476,7 +1519,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           else if (r.size_class === 'ram_mb') o.ram_gib_s += (q * 10) / 1024;
           else if (r.size_class === 'storage' && r.event_type === 'sandbox.uptime') o.storage_gib_s += q;
           if (r.size_class === 'requests') { o.requests += q; o.request_micros += Number(r.qp) || 0; }
-          if (METER.has(r.event_type)) o.meter_micros += Number(r.m) || 0;
+          // GPU time too is revenue at its frozen price: neither the competitor nor the target model has one for it.
+          if (METER.has(r.event_type) || r.size_class === 'gpu') o.meter_micros += Number(r.m) || 0;
         }
         return o;
       };
@@ -1673,7 +1717,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       db.execute(sql`
         SELECT h.id, h.region, h.zone, h.family, h.pool, h.state, h.public_ip, h.last_heartbeat, h.agent_version,
                h.cpu_total, h.cpu_allocated, h.ram_total_mb, h.ram_allocated_mb,
-                h.disk_total_gb, h.disk_allocated_gb,
+                h.disk_total_gb, h.disk_allocated_gb, h.gpu_total,
                 (h.state = 'ready' AND h.last_heartbeat > NOW() - INTERVAL '30 seconds'
                   AND (${hostHealthGate()})) AS placement_healthy,
                (h.metadata->>'cpu_used_pct')::float AS cpu_used_pct,
@@ -1738,7 +1782,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // group (e.g. intel-haswell-fr-par) now selected by the query above.
     const std_ram_mb = parseInt(process.env.PT_STD_SANDBOX_RAM_MB ?? '256');
     const std_cpu = parseInt(process.env.PT_STD_SANDBOX_CPU ?? '1');
-    const allowance = allocationHeadroom(hostRows as any[], (h: any) => ramAllocRatioFor(h.pool), cpuAllocRatio(), std_ram_mb, std_cpu, Math.max(0, Math.floor(cfgNumber(K.WARM_SPARE_HOSTS) || 0)));
+    const allowance = allocationHeadroom(hostRows as any[], (h: any) => ramAllocRatioFor(h.pool, Number(h.gpu_total ?? 0)), cpuAllocRatio(), std_ram_mb, std_cpu, Math.max(0, Math.floor(cfgNumber(K.WARM_SPARE_HOSTS) || 0)));
     const hosts = allowance.hosts.map((h: any) => ({ ...h, publicRegion: publicRegionForDatacenter(h.region) }));
     const cpu_total          = hosts.reduce((a, h) => a + (h.cpu_total ?? 0), 0);
     const cpu_allocated      = hosts.reduce((a, h) => a + (h.cpu_allocated ?? 0), 0);
@@ -1891,6 +1935,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   // Daily avg/p99 per host-command op, for the Metrics tab. See adminMetrics.ts.
   .get('/metrics.json', async (c) => {
+    if (c.req.query('dbWait') === '1') return dbWaitMetrics(c);
     const days = Math.min(Math.max(parseInt(c.req.query('days') ?? '30') || 30, 1), 90);
     return c.json({ days, ops: await cachedOpLatencySeries(days) });
   })
@@ -1996,8 +2041,11 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const stats: Record<string, number> = {};
     for (const r of statsRows as any[]) stats[r.state] = r.n;
     const overview = mergeRegionalOverview({
-      hosts:     camelizeAll(hostRows as any[]).map(h => ({
+      // metadata.templatePresence as before, wherever the host's last presence beat put it (hostTemplatePresence.ts).
+      hosts:     camelizeAll(hostRows as any[]).map(({ templatePresence, ...h }: any) => ({
         ...h,
+        metadata: metadataWithPresence(h.metadata, templatePresence),
+        gpus: hostGpus(h.metadata),
         publicRegion: publicRegionForDatacenter(h.region),
         controlPlaneSourceVersion: process.env.PT_SOURCE_VERSION ?? '',
         hostSourceVersions: (process.env.PT_HOST_SOURCE_VERSIONS ?? '').split(',').map(x => x.trim()).filter(Boolean),
@@ -2080,7 +2128,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         ORDER BY active DESC NULLS LAST, o.created_at DESC
         LIMIT 200
     `);
-    return c.json(camelizeAll(rows as any[]).map(o => ({ ...o, regionGrants: orgGrantedRegions(o.id), cellRuntime: cellRuntimeEnabled(o.id) })));
+    return c.json(camelizeAll(rows as any[]).map(o => ({ ...o, maxTotalGpus: orgPoolLimits(o.id).maxTotalGpus, regionGrants: orgGrantedRegions(o.id), cellRuntime: cellRuntimeEnabled(o.id) })));
   })
 
   // One org's volume limits: the tier's values, the org's own overrides, the
@@ -2099,8 +2147,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
   })
 
-  // GPU feature toggle. Stored in bauth_organization.metadata.gpuEnabled
-  // (jsonb merge so other future flags can coexist).
+  // EXPERIMENTAL GPU sandbox feature toggle (absent/false = off).
+  // Stored in bauth_organization.metadata.gpuEnabled
+  // beside the org's other keys (orgMetadata.ts).
   //   POST /internal/admin/orgs/:id/gpu-enabled  {"enabled": true|false}
   .post('/orgs/:id/gpu-enabled', async (c) => {
     const id = c.req.param('id');
@@ -2110,14 +2159,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (typeof body?.enabled !== 'boolean') {
       return c.json({ error: 'body must be {"enabled": true|false}' }, 400);
     }
-    const r = await db.execute(sql`
-      UPDATE bauth_organization
-         SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('gpuEnabled', ${body.enabled}::boolean)
-       WHERE id = ${id}
-   RETURNING id, name,
-             COALESCE((metadata->>'gpuEnabled')::boolean, false) AS gpu_enabled
-    `);
-    const row = (r as any[])[0];
+    const row = await setOrgPlatformKey(id, 'gpuEnabled', body.enabled);
     if (!row) return c.json({ error: 'org not found', org_id: id }, 404);
     // Audit so we can trace who flipped it and when.
     const auth = c.get('auth');
@@ -2127,7 +2169,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
       metadata: { enabled: body.enabled, actor_role: auth?.role ?? 'unknown' },
     }, { sync: true });
-    return c.json({ ok: true, org: camelize(row) });
+    return c.json({ ok: true, org: { ...row, gpuEnabled: body.enabled } });
   })
 
   // Mark an org's usage as INTERNAL spend (Kortix's own orgs, demos, etc.) — its
@@ -2143,14 +2185,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (typeof body?.enabled !== 'boolean') {
       return c.json({ error: 'body must be {"enabled": true|false}' }, 400);
     }
-    const r = await db.execute(sql`
-      UPDATE bauth_organization
-         SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('internal', ${body.enabled}::boolean)
-       WHERE id = ${id}
-   RETURNING id, name,
-             COALESCE((metadata->>'internal')::boolean, false) AS internal
-    `);
-    const row = (r as any[])[0];
+    const row = await setOrgPlatformKey(id, 'internal', body.enabled);
     if (!row) return c.json({ error: 'org not found', org_id: id }, 404);
     const auth = c.get('auth');
     await auditRaw({
@@ -2159,7 +2194,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
       metadata: { enabled: body.enabled, actor_role: auth?.role ?? 'unknown' },
     }, { sync: true });
-    return c.json({ ok: true, org: camelize(row) });
+    return c.json({ ok: true, org: { ...row, internal: body.enabled } });
   })
 
   // Mark an org POSTPAID: it is billed like any customer (every meter debits its
@@ -2178,14 +2213,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (typeof body?.enabled !== 'boolean') {
       return c.json({ error: 'body must be {"enabled": true|false}' }, 400);
     }
-    const r = await db.execute(sql`
-      UPDATE bauth_organization
-         SET metadata = COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('postpaid', ${body.enabled}::boolean)
-       WHERE id = ${id}
-   RETURNING id, name,
-             COALESCE((metadata->>'postpaid')::boolean, false) AS postpaid
-    `);
-    const row = (r as any[])[0];
+    const row = await setOrgPlatformKey(id, 'postpaid', body.enabled);
     if (!row) return c.json({ error: 'org not found', org_id: id }, 404);
     // The credit gate's admit cache reads postpaid too (creditGateCache.ts).
     forgetCreditGate(id);
@@ -2195,7 +2223,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
       metadata: { enabled: body.enabled, actor_role: auth?.role ?? 'unknown' },
     }, { sync: true });
-    return c.json({ ok: true, org: camelize(row) });
+    return c.json({ ok: true, org: { ...row, postpaid: body.enabled } });
   })
 
   // ── Org suspension ──────────────────────────────────────────────────────────
@@ -2428,7 +2456,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // their rootfs sits on whichever host last spawned them; we enqueue the evict
     // on every ready host so the dir is dropped wherever it landed.
     const readyHostRows = await db.execute(sql`
-      SELECT id FROM hosts WHERE state = 'ready'`) as any[];
+      SELECT id, COALESCE(metadata->'snapshotTemplates', '[]'::jsonb) AS snaps FROM hosts WHERE state = 'ready'`) as any[];
     const readyHostIds = readyHostRows.map((h: any) => h.id as string);
     const perHost: Record<string, { templates: number; sandboxes: number }> = {};
     const bump = (hid: string | null, k: 'templates' | 'sandboxes') => {
@@ -2496,10 +2524,13 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         commandsEnqueued++;
       }
       // Stateful captures also carry a warm snapshot dir on every host.
+      // With every burst capture of it the host reports (seedBaker.ts snapshotDropNames).
       if (t.capture === 'stateful') {
-        for (const hid of readyHostIds) {
-          await enqueueHostCommand({ hostId: hid, sandboxId: null, op: 'template.drop_snapshot', payload: { name: `stateful-${t.id}` } });
-          commandsEnqueued++;
+        for (const h of readyHostRows) {
+          for (const name of snapshotDropNames(`stateful-${t.id}`, h.snaps)) {
+            await enqueueHostCommand({ hostId: h.id, sandboxId: null, op: 'template.drop_snapshot', payload: { name } });
+            commandsEnqueued++;
+          }
         }
       }
     }
@@ -3093,6 +3124,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // rereads the current row, validates the entire final map, and reloads the
   // cache only after commit.
   .patch('/org-overrides/:orgId', async (c) => {
+    if (c.get('auth')?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
     const orgId = c.req.param('orgId');
     let body: any;
     try { body = await c.req.json(); }
@@ -3138,7 +3170,10 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         orgId, apiKeyId: auth?.apiKeyId ?? null,
         action: 'config.org_override_patch', resourceType: 'config', resourceId: `${K.ORG_OVERRIDES}:${orgId}`,
         actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
-        metadata: { set_fields: Object.keys(body.set ?? {}), unset_fields: body.unset ?? [], actor_role: auth?.role ?? 'unknown' },
+        metadata: { set_fields: Object.keys(body.set ?? {}), unset_fields: body.unset ?? [], actor_role: auth?.role ?? 'unknown',
+          ...(Object.hasOwn(body.set ?? {}, 'volStoredBudget') || (body.unset ?? []).includes('volStoredBudget')
+            ? { vol_stored_budget: { from: result.old.volStoredBudget ?? null, to: result.entry?.volStoredBudget ?? null } } : {}),
+        },
       }, { sync: true });
       return c.json({ ok: true, org_id: orgId, old: result.old, entry: result.entry });
     } catch (e: any) {
@@ -3189,7 +3224,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       SELECT id, region, zone, public_ip, internal_ip, state,
              cpu_total, cpu_allocated, ram_total_mb, ram_allocated_mb,
              disk_total_gb, disk_allocated_gb, gpu_total, gpu_allocated,
-             agent_version, last_heartbeat, metadata,
+             agent_version, last_heartbeat, metadata, template_presence,
              EXTRACT(EPOCH FROM (now() - last_heartbeat))::int AS hb_age_s,
              (SELECT count(*)::int FROM sandboxes
                 WHERE host_id = hosts.id
@@ -3218,7 +3253,8 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     `);
 
     return c.json({
-      hosts:     camelizeAll(hostRows as any[]).map((h) => ({ ...h, metadata: topologyHostMetadata(h.metadata) })),
+      // The presence wherever the host's last presence beat put it (hostTemplatePresence.ts), inside metadata as before.
+      hosts:     camelizeAll(hostRows as any[]).map(({ templatePresence, ...h }: any) => ({ ...h, metadata: topologyHostMetadata(metadataWithPresence(h.metadata, templatePresence)) })),
       templates: camelizeAll(tplRows  as any[]),
       activity:  camelizeAll(actRows  as any[]),
       // S3 storage-layer summary: chunk count and bytes are aggregated from
@@ -3319,12 +3355,12 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const dirName = (tpl.rootfsPath || '').split('/').slice(-2, -1)[0] || '';
       if (!dirName) return c.json({ error: 'could not derive template dir from rootfsPath' }, 400);
       const hostList = await db.execute(sql`
-        SELECT id, metadata FROM hosts
+        SELECT id, metadata, template_presence FROM hosts
          WHERE state = 'ready'
            AND last_heartbeat > now() - INTERVAL '60 seconds'
       `) as any[];
       for (const h of hostList) {
-        const presence = (h.metadata as any)?.templatePresence;
+        const presence = templatePresenceOf(h.metadata, h.template_presence) as any;
         const entries = (presence?.templates as any[]) ?? [];
         if (entries.some(e => e.name === dirName && e.hasRootfs)) {
           targetHostId = h.id;
@@ -3695,9 +3731,25 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
   })
 
+  // GET /internal/admin/org-erasure/:orgId
+  // Where the DPA erasure of one org stands in THIS region (orgErasure.ts): the
+  // switch, whether the org is eligible and why not, its grace and deadline,
+  // its org_erasures row and what is left of it, counted now. Read-only.
+  .get('/org-erasure/:orgId', async (c) => {
+    const auth = c.get('auth');
+    if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
+    const orgId = c.req.param('orgId');
+    if (!/^[A-Za-z0-9_-]{1,128}$/.test(orgId)) return c.json({ error: 'invalid org id' }, 400);
+    const [org] = await db.execute(sql`SELECT 1 FROM bauth_organization WHERE id = ${orgId} LIMIT 1`) as any[];
+    if (!org) return c.json({ error: `org ${orgId} not found`, org_id: orgId }, 404);
+    const { orgErasurePlan } = await import('../orgErasure');
+    return c.json(await orgErasurePlan(orgId));
+  })
+
   // POST /internal/admin/orphan-backups/reap  body: { dryRun?: true, limit?: 100 }
-  // dryRun defaults TRUE. Nothing else in the CP deletes these objects, and
-  // nothing automatic ever will — an operator has to ask, twice.
+  // dryRun defaults TRUE. Nothing else in the CP deletes these objects unless an
+  // operator turns storage.org_erasure on, which runs the same reap daily
+  // (orgErasure.ts orphanBackupSweep) — an operator has to ask either way.
   .post('/orphan-backups/reap', async (c) => {
     const auth = c.get('auth');
     if (auth?.role !== 'admin') return c.json({ error: 'admin only' }, 403);
@@ -3836,7 +3888,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       orgId: res.orgId, apiKeyId: auth?.apiKeyId ?? null,
       action: 'admin.orphan_backup_adopted', resourceType: 'sandbox', resourceId: sandboxId,
       actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
-      metadata: { s3_key: res.s3Key, template_id: body.templateId, cpu: res.cpu, ram_mb: res.ramMb, disk_gb: res.diskGb },
+      metadata: { s3_key: res.s3Key, template_id: body.templateId, cpu: res.cpu, ram_mb: res.ramMb, disk_gb: res.diskGb, gpus: res.gpus },
     }, { sync: true });
     return c.json({ ...res, next: `POST /v1/sandboxes/${sandboxId}/restore-from-backup` });
   });
@@ -3853,3 +3905,13 @@ setInterval(() => {
   const cutoff = Date.now() - RESEND_THROTTLE_MS;
   for (const [k, v] of resendThrottle) if (v < cutoff) resendThrottle.delete(k);
 }, RESEND_THROTTLE_MS).unref();
+
+/** The systemd unit this process runs in, from its cgroup (/proc/self/cgroup's last *.service segment), or null. */
+export function runtimeUnit(cgroup?: string): string | null {
+  let text = cgroup;
+  if (text === undefined) {
+    try { text = readFileSync('/proc/self/cgroup', 'utf8'); } catch { return null; }
+  }
+  const units = text.match(/[A-Za-z0-9@:._\\-]+\.service/g);
+  return units ? units[units.length - 1]! : null;
+}

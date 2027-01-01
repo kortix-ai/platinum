@@ -61,7 +61,7 @@ func growSandboxDisk(sandboxID string, diskGb int) (map[string]any, error) {
 		return growRootDisk(sandboxID, diskGb)
 	}
 	sock := filepath.Join(dataRoot, "vms", sandboxID, "api.sock")
-	if findCHPidForSock(sock) <= 0 {
+	if vmPid(sandboxID) <= 0 {
 		return nil, fmt.Errorf("sandbox %s not running on this host", sandboxID)
 	}
 	diskID, path, err := chRootDisk(sock)
@@ -116,7 +116,7 @@ func growSandboxDisk(sandboxID string, diskGb int) (map[string]any, error) {
 // growDiskLater: its next start builds the device at the new size.
 func growRootDisk(sandboxID string, diskGb int) (map[string]any, error) {
 	sock := filepath.Join(dataRoot, "vms", sandboxID, "api.sock")
-	if findCHPidForSock(sock) <= 0 {
+	if vmPid(sandboxID) <= 0 {
 		return nil, fmt.Errorf("sandbox %s not running on this host", sandboxID)
 	}
 	_, path, err := chRootDisk(sock)

@@ -7,6 +7,8 @@ const { dbTest, intPg, DB_READY } = await import('../../test/integration');
 const { cleanupOrg, makeOrg } = await import('../../test/factories');
 const { newVolumeId } = await import('../paths');
 const svc = await import('./service');
+const { cfgNumber, K } = await import('../../config');
+const { clampConcurrency } = await import('./mover');
 const { MemBucket, MemVolume } = await import('./testDoubles');
 
 const pg = intPg();
@@ -59,7 +61,8 @@ const until = async (what: string, ok: () => boolean | Promise<boolean>, ms = 20
 
 dbTest('a disconnect stops a running export: no new bucket writes, no tracking rows written back', async () => {
   const volume = new MemVolume();
-  for (let i = 0; i < 20; i++) volume.edit(`f${String(i).padStart(2, '0')}.txt`, `file ${i}`);
+  const slots = clampConcurrency(cfgNumber(K.VOL_SOURCE_CONCURRENCY));
+  for (let i = 0; i < slots * 2; i++) volume.edit(`f${String(i).padStart(2, '0')}.txt`, `file ${i}`);
   const bucket = new GatedBucket();
   svc.__setRunSidesForTests(() => ({ volume, bucket }));
   const sid = `vsrc_${crypto.randomUUID().replace(/-/g, '').slice(0, 26).toUpperCase()}`;
@@ -69,15 +72,18 @@ dbTest('a disconnect stops a running export: no new bucket writes, no tracking r
   const row = { id: s.id, orgId: s.org_id, volumeId: s.volume_id } as any;
   await svc.enqueueRun(row, 'export', null);
 
-  await until('the first bucket writes', () => bucket.inFlight > 0);
-  await Bun.sleep(50); // the pool fills its slots
-  const before = bucket.started;
-  await svc.disconnectSource(orgId, volId);
-  bucket.release();
+  // Hold a complete wave in the bucket, leaving another wave queued.
+  // A fixed delay can count only part of the first wave on a busy runner.
+  try {
+    await until('all export slots to fill', () => bucket.inFlight === slots);
+    await svc.disconnectSource(orgId, volId);
+  } finally {
+    bucket.release();
+  }
   await until('the writes in flight', () => bucket.inFlight === 0);
   await Bun.sleep(300); // a run that went on would start its next writes now
 
-  expect(bucket.started).toBe(before);
+  expect(bucket.started).toBe(slots);
   const [n] = await pg`SELECT count(*)::int AS n FROM volume_source_objects WHERE source_id = ${sid}`;
   expect(n.n).toBe(0);
   const [run] = await pg`SELECT state FROM volume_source_runs WHERE source_id = ${sid}`;

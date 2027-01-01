@@ -1,0 +1,59 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "public-s3-cors",
+  "pr": 4490,
+  "commit": "e8d3d041505eca7974c0d1541dd64f0c85da29f5",
+  "claim": "Anonymous GET and HEAD on public S3 objects return the configured CORS origin for both read methods.",
+  "metrics": [
+    {
+      "name": "Allowed GET responses returning the configured origin",
+      "unit": "responses",
+      "n": 1,
+      "before": 0,
+      "after": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/api/volumeS3.int.test.ts -t 'public-read volume'"
+    },
+    {
+      "name": "Allowed GET and HEAD responses exposing ETag",
+      "unit": "responses",
+      "n": 2,
+      "after": 2,
+      "where": "local",
+      "source": "cd apps/api && bun test src/api/volumeS3.int.test.ts -t 'public-read volume'"
+    }
+  ],
+  "tests": [
+    {
+      "id": "volumeS3.int.test.ts public-read volume",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/volumeS3.int.test.ts -t 'public-read volume'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On de822815b the unsigned GET returned 200 and the expected body, but Access-Control-Allow-Origin was null for https://app.example."
+    },
+    {
+      "id": "verify/giga/checks_volume_s3.py::volume.s3.public_read",
+      "kind": "giga",
+      "command": "Run checks_volume_s3.s3_public_read(ctx) against a local HTTP API with isolated Postgres and sharedfs metad.",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "e8d3d041505eca7974c0d1541dd64f0c85da29f5",
+      "result": "pass",
+      "source": "cd apps/api && bun test src/api/volumeS3.int.test.ts -t 'public-read volume'",
+      "detail": "Local Postgres 16 and sharedfs metad passed 43 assertions. A matching origin received the rule on GET and HEAD. Both a plain GET and an unmatched origin varied by Origin without an allow header. Turning public access off returned 403 with no-store."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Hosted CDN caching and preflight requests",
+      "why": "The integration fixture checks responses from the local API. This fix leaves preflight handling unchanged."
+    }
+  ],
+  "rollback": "Revert the response change and promote through the regular release lanes. No schema or stored data change."
+}

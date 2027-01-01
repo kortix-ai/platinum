@@ -1,0 +1,70 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "s3-mapped-keys",
+  "pr": 4489,
+  "commit": "6f7eeefa1479cc3479adae63edb66dcde6d35dcd",
+  "claim": "Opted-in volumes round-trip original overlong leaf names and byte-bearing slash keys. Mapped objects retain their S3 names in listings and bucket sync.",
+  "rollback": "Stop writers and export mapped objects under their original keys before reverting. Retain the mappings and the underlying files. Reverting code alone exposes backing names and breaks original S3 lookups.",
+  "metrics": [
+    {
+      "name": "Original exceptional keys accepted across three clients",
+      "unit": "objects",
+      "n": 9,
+      "before": 0,
+      "after": 9,
+      "where": "local",
+      "source": "Synthetic integration replay on the Mac and two Linux clients. Two 257-byte leaf uploads and one nonempty slash object per client on 004b3a710 and the mapped-key fixture."
+    },
+    {
+      "name": "Signed HTTP requests checked including expected refusals",
+      "unit": "requests",
+      "n": 465,
+      "after": 465,
+      "where": "local",
+      "source": "Three clients, 155 requests each. Isolated Bun HTTP routes, Postgres, sharedfs metad and MinIO test source."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/volumeS3.int.test.ts mapped S3 keys",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/volumeS3.int.test.ts -t 'mapped S3 keys'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On 004b3a710, configuring mapped_keys returned 400 unknown field, and the original long filename and nonempty slash uploads returned 400."
+    },
+    {
+      "id": "apps/api/src/vol/source/s3Meta.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/source/s3Meta.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_volume_s3.py::volume.s3.mapped_keys",
+      "kind": "giga",
+      "command": "Run checks_volume_s3._mapped_roundtrip with the fixture signer, real local HTTP S3 endpoint and isolated volume",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "6f7eeefa1479cc3479adae63edb66dcde6d35dcd",
+      "result": "pass",
+      "source": "verify/giga/checks_volume_s3.py::_mapped_roundtrip and apps/api/src/api/volumeS3.objectStore.int.test.ts with a temporary three-client harness",
+      "detail": "Local HTTP requests read back the slash and long objects, paged one item at a time and preserved the child on deletion. Additional concurrent creates, ranges, multipart and Unicode names were exercised by all three clients."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Pre-production gate and hosted deployment",
+      "why": "The local fixture runs the Giga roundtrip helper. The staging lane runs the full registered fleet check after promotion."
+    },
+    {
+      "what": "Throughput and latency at production scale",
+      "why": "Local correctness runs used synthetic inputs and isolated test volumes."
+    }
+  ]
+}

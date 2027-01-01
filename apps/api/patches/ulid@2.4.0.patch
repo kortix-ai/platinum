@@ -1,0 +1,71 @@
+Platinum patch revision 1. Bump this line's number with every change to this file: bun keys its install cache on a hash of the start of the patch.
+ulid's Node random source drew each of a ulid's 16 random characters with crypto.randomBytes(1): a Buffer and a call into the native random source per character, 11.6 us per ulid (bun 1.4.2), 2.9% of a create's control-plane main-thread CPU in a local 100-create burst (2026-12-16, scripts/cp-cpu-burst.ts). The same draw (one random byte / 0xff, so the same characters with the same odds) now comes from a 4096-byte pool that crypto.randomFillSync refills when it is used up: 0.74 us per ulid. src/ulidPrng.test.ts.
+diff --git a/dist/index.esm.js b/dist/index.esm.js
+index 1a788e4bd68875eccf277ddec186f554b9980a13..5f3e4455d1d8a1e6eb68cc36e28eb6bad36e0d7f 100644
+--- a/dist/index.esm.js
++++ b/dist/index.esm.js
+@@ -110,7 +110,17 @@ function detectPrng(allowInsecure = false, root) {
+     else {
+         try {
+             const nodeCrypto = require("crypto");
+-            return () => nodeCrypto.randomBytes(1).readUInt8() / 0xff;
++            // Platinum patch: the same draw (one random byte / 0xff), from a pool of random bytes that is refilled
++            // once every 4096 draws, not a randomBytes(1) Buffer per draw (16 per ulid).
++            const pool = new Uint8Array(4096);
++            let at = pool.length;
++            return () => {
++                if (at === pool.length) {
++                    nodeCrypto.randomFillSync(pool);
++                    at = 0;
++                }
++                return pool[at++] / 0xff;
++            };
+         }
+         catch (e) { }
+     }
+diff --git a/dist/index.js b/dist/index.js
+index 86ab99b0b3ca3e68f85daa67a806972bc7e2111e..7d342a10ed0176ec0560751c411f031742c9fdb9 100644
+--- a/dist/index.js
++++ b/dist/index.js
+@@ -110,7 +110,17 @@ export function detectPrng(allowInsecure = false, root) {
+     else {
+         try {
+             const nodeCrypto = require("crypto");
+-            return () => nodeCrypto.randomBytes(1).readUInt8() / 0xff;
++            // Platinum patch: the same draw (one random byte / 0xff), from a pool of random bytes that is refilled
++            // once every 4096 draws, not a randomBytes(1) Buffer per draw (16 per ulid).
++            const pool = new Uint8Array(4096);
++            let at = pool.length;
++            return () => {
++                if (at === pool.length) {
++                    nodeCrypto.randomFillSync(pool);
++                    at = 0;
++                }
++                return pool[at++] / 0xff;
++            };
+         }
+         catch (e) { }
+     }
+diff --git a/dist/index.umd.js b/dist/index.umd.js
+index 9363732ee33afb927982c2ffea512626058faf4f..ea525f7a1627c6b4a64f1dfec6ce377c7d65d900 100644
+--- a/dist/index.umd.js
++++ b/dist/index.umd.js
+@@ -116,7 +116,17 @@
+         else {
+             try {
+                 const nodeCrypto = require("crypto");
+-                return () => nodeCrypto.randomBytes(1).readUInt8() / 0xff;
++                // Platinum patch: the same draw (one random byte / 0xff), from a pool of random bytes that is refilled
++                // once every 4096 draws, not a randomBytes(1) Buffer per draw (16 per ulid).
++                const pool = new Uint8Array(4096);
++                let at = pool.length;
++                return () => {
++                    if (at === pool.length) {
++                        nodeCrypto.randomFillSync(pool);
++                        at = 0;
++                    }
++                    return pool[at++] / 0xff;
++                };
+             }
+             catch (e) { }
+         }

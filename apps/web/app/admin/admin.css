@@ -73,9 +73,8 @@ html.pt-admin-ui .dx-app :is(th, td) { padding-top: 8px; padding-bottom: 8px; }
 .ax-stat-sub { margin-top: 6px; font-size: 12px; line-height: 18px; color: var(--dx-muted); }
 
 /* ── rail extras ──────────────────────────────────────────────────────────── */
-.dx-rail-item .dx-rail-label::first-letter,
-.dx-rail-subitem > span::first-letter { text-transform: uppercase; }
-.dx-rail-item .dx-rail-label, .dx-rail-subitem > span { display: inline-block; }
+html.pt-admin-ui :is(.dx-rail-item .dx-rail-label, .dx-rail-subitem > span)::first-letter { text-transform: uppercase; }
+html.pt-admin-ui :is(.dx-rail-item .dx-rail-label, .dx-rail-subitem > span) { display: inline-block; }
 .ax-rail-tag {
   margin-left: 8px; padding: 1px 6px; font-size: 11px; line-height: 16px; color: var(--dx-muted);
   border: 1px solid var(--dx-line-strong);

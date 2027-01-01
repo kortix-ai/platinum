@@ -10,7 +10,8 @@
 // For read_file/write_file the body bytes follow the JSON header inline.
 
 import { connect, type Socket } from "node:net";
-import { vsockCaPath } from './vsockCa';
+import { VSOCK_PROXY_TOKEN_EXPORT as VSOCK_PROXY_TOKEN, vsockProxyTLSOpts } from './vsockTls';
+export { VSOCK_PROXY_PORT_EXPORT, VSOCK_PROXY_TOKEN_EXPORT, reloadVsockProxyTLS, vsockProxyTLSOpts } from './vsockTls';
 import { existsSync } from "node:fs";
 import { networkInterfaces } from "node:os";
 import { join } from "node:path";
@@ -285,10 +286,43 @@ export class CrossRegionDialError extends Error {
 const PROXY_PORT = parseInt(process.env.PT_VSOCK_PROXY_PORT ?? "18048");
 const _proxyCache = new Map<string, { url: string; hostHeartbeating: boolean; until: number }>();
 const PROXY_CACHE_TTL_MS = 5000;
+// One read per sandbox at a time: a caller that misses while a read is out
+// waits for that read instead of sending its own (prefetchProxyRoute starts one
+// as a files request arrives; the request's own dial then joins it).
+const _proxyInflight = new Map<string, Promise<string>>();
 async function vsockProxyURLFor(sandboxId: string): Promise<string> {
-  const now = Date.now();
   const cached = _proxyCache.get(sandboxId);
-  if (cached && cached.until > now) return cached.url;
+  if (cached && cached.until > Date.now()) return cached.url;
+  const pending = _proxyInflight.get(sandboxId);
+  if (pending) return pending;
+  const read = readProxyRoute(sandboxId).finally(() => {
+    if (_proxyInflight.get(sandboxId) === read) _proxyInflight.delete(sandboxId);
+  });
+  _proxyInflight.set(sandboxId, read);
+  return read;
+}
+
+/**
+ * Start the host address read for a request about to dial this sandbox's host
+ * (flags.files_fast_path, api/sandboxes.ts prefetchFilesRow), so it overlaps
+ * the request's other reads instead of following them. Nothing when the
+ * address is cached or the sandbox's socket is on this machine. Never throws.
+ */
+export function prefetchProxyRoute(sandboxId: string): void {
+  if ((_proxyCache.get(sandboxId)?.until ?? 0) > Date.now() || !viaProxy(sandboxId)) return;
+  vsockProxyURLFor(sandboxId).catch(() => {});
+}
+
+// forgetProxyRoute's stamp per sandbox (a global counter), so a read that was
+// already out when the host moved the sandbox answers its own callers but never
+// stores the address from before the move. Cleared whole past 10k entries: a
+// read out across that clear stores as every read did before the stamp.
+let _proxyEpoch = 0;
+const _proxyForgotten = new Map<string, number>();
+
+async function readProxyRoute(sandboxId: string): Promise<string> {
+  const now = Date.now();
+  const epoch = _proxyEpoch;
   // host_alive rides along on the lookup the dial already does — no extra query,
   // no extra round-trip — and is what lets a refused connection be told apart
   // from a dead box (see hostHeartbeating below). 60s matches the freshness
@@ -303,7 +337,7 @@ async function vsockProxyURLFor(sandboxId: string): Promise<string> {
      WHERE s.id = ${sandboxId}
      LIMIT 1
   `) as Array<ReadinessProxyRow>;
-  return cacheProxyRow(sandboxId, rows[0], now);
+  return cacheProxyRow(sandboxId, rows[0], now, (_proxyForgotten.get(sandboxId) ?? 0) <= epoch);
 }
 
 export type ReadinessProxyRow = {
@@ -324,6 +358,11 @@ export function primeReadinessProxy(sandboxId: string, row: ReadinessProxyRow | 
 /** Drop the cached host address of this sandbox: the host that reported it (api/hosts.ts) moved it off running. */
 export function forgetProxyRoute(sandboxId: string): void {
   _proxyCache.delete(sandboxId);
+  // A read already out may answer with the address from before the move: the
+  // next caller sends its own, and that read stores nothing (readProxyRoute).
+  _proxyInflight.delete(sandboxId);
+  if (_proxyForgotten.size >= 10_000) _proxyForgotten.clear();
+  _proxyForgotten.set(sandboxId, ++_proxyEpoch);
 }
 
 /** Is this sandbox's host address cached right now ([exec-timing]: did the dial read it)? */
@@ -331,7 +370,33 @@ export function proxyRouteCached(sandboxId: string): boolean {
   return VSOCK_PROXY_URL !== '' || (_proxyCache.get(sandboxId)?.until ?? 0) > Date.now();
 }
 
-function cacheProxyRow(sandboxId: string, row: ReadinessProxyRow | undefined, now: number): string {
+/**
+ * PT_VSOCK_DIAL_PUBLIC=1: this control-plane node is not on the hosts' private network, so it dials every host's
+ * public :18048 (TLS pinned to our CA, bearer-token gated, the address hosts admit per CP: setup-vsock-rpc.sh
+ * PT_CP_EXTRA_IPS). us-east 2026-12-22: the second CP node in Ashburn cannot reach us-node1's 172.16.8.10 on the
+ * Orangeburg VLAN; without this every exec relayed through it to that host waited 32 s for a 504. Unset = today.
+ */
+export function dialsPublic(): boolean { return process.env.PT_VSOCK_DIAL_PUBLIC === '1'; }
+
+/** Which address this CP dials a host's :18048 on: its private one unless this node dials public, the host's
+ *  probe moved RPC to public (proxy_via), or this process's probe found only the public path answering. */
+export function proxyDialAddress(
+  row: { public_ip: string; internal_ip: string | null; proxy_via?: string | null } | undefined,
+  dialPublic: boolean,
+  onPublicPath: (publicIp: string) => boolean,
+): { hostIp: string | undefined; viaPublic: boolean } {
+  const viaPublic = !!row?.internal_ip && !!row?.public_ip && row.internal_ip !== row.public_ip
+    && (dialPublic || row.proxy_via === 'public' || onPublicPath(row.public_ip));
+  return { hostIp: viaPublic ? row!.public_ip : (row?.internal_ip || row?.public_ip), viaPublic };
+}
+
+/** The address this process dials a host's :18048 on (proxyDialAddress with this node's setting and probe): for
+ *  callers that build their own URL from a hosts row, such as the volume gateway (vol/gateway.ts). */
+export function hostDialIp(row: { public_ip: string; internal_ip: string | null; proxy_via?: string | null } | undefined): string | undefined {
+  return proxyDialAddress(row, dialsPublic(), (ip) => publicPathHosts.has(ip)).hostIp;
+}
+
+function cacheProxyRow(sandboxId: string, row: ReadinessProxyRow | undefined, now: number, store = true): string {
   // A CP dials ONLY hosts in its own region. Refuse loudly rather than build a
   // URL we should never open.
   //
@@ -359,9 +424,7 @@ function cacheProxyRow(sandboxId: string, row: ReadinessProxyRow | undefined, no
   // when no private network is configured, so non-PN deployments are unchanged.
   // ...unless the private path is down and the public one answers (see
   // publicPathHosts below): then RPC follows the probe onto the public address.
-  const viaPublic = !!row?.internal_ip && !!row?.public_ip && row.internal_ip !== row.public_ip
-    && (row.proxy_via === 'public' || publicPathHosts.has(row.public_ip));
-  const hostIp = viaPublic ? row!.public_ip : (row?.internal_ip || row?.public_ip);
+  const { hostIp, viaPublic } = proxyDialAddress(row, dialsPublic(), (ip) => publicPathHosts.has(ip));
   if (!row || !hostIp) {
     // Fall back to the legacy single-host env. Useful before the sandbox row
     // exists (rare race) or in single-host dev setups.
@@ -372,7 +435,7 @@ function cacheProxyRow(sandboxId: string, row: ReadinessProxyRow | undefined, no
   // Fail OPEN: only a definite false disables the restart retry. An absent or
   // unexpected value means we did not learn anything about the host, and the
   // retry — which is safe on this error by construction — is the right default.
-  _proxyCache.set(sandboxId, { url, hostHeartbeating: row.host_alive !== false, until: now + PROXY_CACHE_TTL_MS });
+  if (store) _proxyCache.set(sandboxId, { url, hostHeartbeating: row.host_alive !== false, until: now + PROXY_CACHE_TTL_MS });
   return url;
 }
 
@@ -452,13 +515,31 @@ function beginExec(sandboxId: string): () => void {
   };
 }
 
+/**
+ * One command in the guest. Its whole reply is held to MAX_RPC_REPLY_BYTES
+ * twice: by the host, which refuses a larger frame, and by the guest itself,
+ * which keeps no more than that. Without a cap the guest holds all a command
+ * prints until it ends, more than 4x over: 64 MiB of output, twice, in a 512 MB
+ * VM restarted its agent and lost the reply. Past the cap the guest drops the
+ * output, lets the command finish and says how much there was, thrown here as
+ * the RpcReplyTooLarge the host's refusal is. A guest from before
+ * max_output_bytes ignores it, so there only the host's cap holds.
+ */
 export async function execInvm(sandboxId: string, cmd: string[], timeoutMs = 30000): Promise<ExecResult> {
   const end = beginExec(sandboxId);
   try {
-    return await rpcJSON<ExecResult>(sandboxId, { op: "exec", cmd, timeout_ms: timeoutMs }, timeoutMs + 2000);
+    const r = await rpcJSON<ExecResult>(sandboxId, { op: "exec", cmd, timeout_ms: timeoutMs, max_output_bytes: MAX_RPC_REPLY_BYTES }, timeoutMs + 2000);
+    if (r?.output_too_large === true) throw guestOutputTooLarge(r, MAX_RPC_REPLY_BYTES);
+    return r;
   } finally {
     end();
   }
+}
+
+/** The guest's answer in place of output over the cap it was given. */
+function guestOutputTooLarge(r: ExecResult, cap: number): RpcReplyTooLarge {
+  const n = Number.isSafeInteger(r.output_bytes) ? r.output_bytes! : null;
+  return new RpcReplyTooLarge(`guest: output ${n ?? '?'} bytes over the ${cap} byte cap`, n, cap);
 }
 
 /**
@@ -485,14 +566,24 @@ export async function execInvmLargeReply(
   try {
     const r = await rpcJSON<ExecResult | StreamedExecReply>(
       sandboxId, { op: "exec", cmd, timeout_ms: timeoutMs, max_output_bytes: cap }, timeoutMs + 2000, { maxBytes: cap, org });
-    if (!isStreamedExecReply(r) && r?.output_too_large === true) {
-      const n = Number.isSafeInteger(r.output_bytes) ? r.output_bytes! : null;
-      throw new RpcReplyTooLarge(`guest: output ${n ?? '?'} bytes over the ${cap} byte cap`, n, cap);
-    }
+    if (!isStreamedExecReply(r) && r?.output_too_large === true) throw guestOutputTooLarge(r, cap);
     return r;
   } finally {
     end();
   }
+}
+
+/**
+ * One guest operation for the platform's own upkeep, which nobody asked for: it says nothing about whether the sandbox
+ * is used, so it is no exec in flight to the reaper (hasInFlightExec) and never activity, however long it takes. Asked
+ * once, answered within `deadlineMs` of now or not at all: finding the host counts, and one whose agent restarts is not
+ * waited for. A caller that has just read the host's row gives it: then nothing is looked up, and nothing stored for others.
+ */
+export async function upkeepInvm<T extends { ok: boolean }>(sandboxId: string, body: { op: string; [k: string]: unknown }, deadlineMs: number, host?: ReadinessProxyRow): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const late = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error(`${body.op} ${sandboxId}: no answer in ${deadlineMs} ms`)), deadlineMs); });
+  try { return await Promise.race([rpcJSON<T>(sandboxId, body, deadlineMs, undefined, { until: Date.now() + deadlineMs, host }), late]); }
+  finally { clearTimeout(timer); }
 }
 
 // Tri-state ping. The reconciler must distinguish "guest is dead" from
@@ -1186,6 +1277,130 @@ function payloadStream(
   return { stream, fail };
 }
 
+// ── A read_file payload the host sent gzip-encoded ──
+//
+// readFileStream({ gzip: true }) asks the host for the payload as one gzip
+// member (host-agent vsockrpc_gzip.go: Huffman coding only, so text crosses the
+// host's and this process's NICs 0.64-0.75 of its size and random bytes pass
+// as stored blocks). Prod us-east 2026-12-26: a 179 MB read (128 MiB of
+// base64) took 1.6-1.9 s through hosts whose NIC is 1000 Mb/s, while the vsock
+// leg alone reads 1.7-2.8 GB/s. The host answers `x-pt-payload-encoding: gzip`
+// when it encoded; an older host ignores the ask and answers the plain wire,
+// so only that response header says which one arrived.
+//
+// The member is passed to the caller as it arrives, never decoded here (the
+// caller's client decodes it): this process holds the same few chunks as for a
+// plain read and spends no CPU on the bytes. What is checked on the way:
+// the member's magic, its length against a bound of the payload's size, and its
+// trailer's ISIZE against the payload length the ack stated, so a host that
+// sends a short or padded member errors the stream instead of ending it.
+/** Request and response header of an encoded read_file payload. */
+export const PAYLOAD_ENCODING_HEADER = 'x-pt-payload-encoding';
+/**
+ * The most bytes a gzip member of an `n`-byte payload may take: deflate's
+ * stored blocks cost 5 bytes per 64 KiB at worst and the member 18; this
+ * allows 1 per KiB plus 1 KiB.
+ */
+export function maxGzipMemberBytes(n: number): number {
+  return n + Math.ceil(n / 1024) + 1024;
+}
+const GZIP_MAGIC = [0x1f, 0x8b, 0x08] as const;
+const GZIP_MIN_MEMBER_BYTES = 18;
+
+/**
+ * An encoded payload (one gzip member of `decodedBytes` bytes) as a pull
+ * stream, passed through as it arrives. Ends with an error, never cleanly,
+ * when the member is not gzip, runs past maxGzipMemberBytes, or ends with a
+ * trailer whose ISIZE is not `decodedBytes` (mod 2^32). Timers, teardown and
+ * release behave as payloadStream's.
+ */
+function encodedPayloadStream(
+  read: () => Promise<Uint8Array | null>,
+  decodedBytes: number,
+  teardown: (aborted: boolean, reason?: unknown) => void,
+  release: (() => void) | undefined,
+  opts: PayloadStreamOpts = {},
+): { stream: ReadableStream<Uint8Array>; fail: (error: Error) => void } {
+  const idleMs = opts.idleMs ?? STREAM_IDLE_MS;
+  const consumerIdleMs = opts.consumerIdleMs ?? STREAM_CONSUMER_IDLE_MS;
+  const maxBytes = maxGzipMemberBytes(decodedBytes);
+  let got = 0;
+  // The member's first 3 and last 8 bytes, wherever the chunks split them.
+  const head: number[] = [];
+  let tail = new Uint8Array(0);
+  let finished = false;
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let ctrl!: ReadableStreamDefaultController<Uint8Array>;
+  const finish = (aborted: boolean, reason?: unknown) => {
+    if (finished) return;
+    finished = true;
+    if (timer) { clearTimeout(timer); timer = null; }
+    try { teardown(aborted, reason); } catch {}
+    try { release?.(); } catch {}
+  };
+  const fail = (error: Error) => {
+    if (finished) return;
+    try { ctrl.error(error); } catch {}
+    finish(true, error);
+  };
+  const arm = (ms: number, what: string) => {
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => fail(new Error(`file stream stalled: ${what} idle for ${ms} ms at ${got} encoded bytes`)), ms);
+  };
+  const stream = new ReadableStream<Uint8Array>({
+    start(c) { ctrl = c; arm(consumerIdleMs, 'client'); },
+    async pull(c) {
+      if (finished) return;
+      try {
+        let chunk: Uint8Array | null;
+        do {
+          arm(idleMs, 'upstream');
+          chunk = await read();
+          if (finished) return;
+        } while (chunk !== null && !chunk.length);
+        if (chunk === null) {
+          const isize = tail.length === 8 ? new DataView(tail.buffer, tail.byteOffset, 8).getUint32(4, true) : -1;
+          if (got < GZIP_MIN_MEMBER_BYTES || isize !== decodedBytes % 0x1_0000_0000) {
+            fail(new Error(`encoded rpc body ended at ${got} bytes without a gzip trailer for ${decodedBytes} bytes`));
+            return;
+          }
+          c.close();
+          finish(false);
+          return;
+        }
+        got += chunk.length;
+        if (got > maxBytes) { fail(new Error(`encoded rpc body over ${maxBytes} bytes for a ${decodedBytes}-byte payload`)); return; }
+        for (let i = 0; head.length < GZIP_MAGIC.length && i < chunk.length; i++) {
+          head.push(chunk[i]);
+          if (chunk[i] !== GZIP_MAGIC[head.length - 1]) { fail(new Error('encoded rpc body is not a gzip member')); return; }
+        }
+        const keep = new Uint8Array(Math.min(8, tail.length + chunk.length));
+        const fromChunk = Math.min(keep.length, chunk.length);
+        keep.set(tail.subarray(tail.length - (keep.length - fromChunk)), 0);
+        keep.set(chunk.subarray(chunk.length - fromChunk), keep.length - fromChunk);
+        tail = keep;
+        // Copy whenever this is a view, so an enqueued chunk never pins a larger upstream buffer.
+        const whole = chunk.byteOffset === 0 && chunk.byteLength === chunk.buffer.byteLength;
+        c.enqueue(whole ? chunk : chunk.slice());
+        arm(consumerIdleMs, 'client');
+      } catch (e) { fail(asError(e)); }
+    },
+    cancel(reason) { finish(true, reason); },
+  });
+  return { stream, fail };
+}
+
+/** A chunk source as a ReadableStream (for DecompressionStream); cancelling it runs `cancel`. */
+function chunkSourceStream(read: () => Promise<Uint8Array | null>, cancel: (reason?: unknown) => void): ReadableStream<Uint8Array> {
+  return new ReadableStream<Uint8Array>({
+    async pull(c) {
+      const chunk = await read();
+      if (chunk === null) c.close(); else c.enqueue(chunk);
+    },
+    cancel(reason) { cancel(reason); },
+  });
+}
+
 type ChunkReader = Pick<ReadableStreamDefaultReader<Uint8Array>, 'read' | 'cancel'>;
 type FramedAck<A> = { ack: A; reader: ChunkReader; leftover: Uint8Array };
 
@@ -1300,7 +1515,15 @@ export type ReadFileStreamResult = {
   eof: boolean;
   /** Present iff `admit` was given; idempotent and also called when `body` settles. */
   release?: () => void;
+  /**
+   * 'gzip': `body` is ONE gzip member of the payload, not the payload (asked for
+   * with `gzip: true` and encoded by the host); `returned` is still the decoded
+   * length. Absent: `body` is the payload itself.
+   */
+  encoding?: 'gzip';
 };
+/** readFileStream options. `gzip`: ask the host for the payload as one gzip member (the caller passes it to a client that decodes it). */
+export type ReadFileStreamOpts = { gzip?: boolean };
 type ReadFileAck = { ok: boolean; size?: number; mode?: number; returned?: number; eof?: boolean; error?: string };
 
 /**
@@ -1335,11 +1558,12 @@ function planRead(ack: ReadFileAck, range?: { offset: number; length: number }) 
  */
 export async function readFileStream(
   sandboxId: string, path: string, timeoutMs = 120000, admit?: AdmitBytes,
-  range?: { offset: number; length: number }, signal?: AbortSignal,
+  range?: { offset: number; length: number }, signal?: AbortSignal, opts: ReadFileStreamOpts = {},
 ): Promise<ReadFileStreamResult> {
   if (signal?.aborted) throw abortError('file read aborted');
   const req = jsonHeader({ op: 'read_file', path, ...(range ? { offset: range.offset, limit: range.length } : {}) });
-  if (viaProxy(sandboxId)) return readFileStreamViaProxy(sandboxId, req, timeoutMs, admit, range, signal);
+  // Only the host proxy encodes; a same-box session reads the guest directly.
+  if (viaProxy(sandboxId)) return readFileStreamViaProxy(sandboxId, req, timeoutMs, admit, range, signal, opts.gzip === true);
 
   const sess = await openSession(sandboxId, timeoutMs, signal);
   let release: (() => void) | undefined;
@@ -1369,7 +1593,7 @@ export async function readFileStream(
 
 async function readFileStreamViaProxy(
   sandboxId: string, req: Uint8Array, timeoutMs: number, admit: AdmitBytes | undefined,
-  range: { offset: number; length: number } | undefined, signal: AbortSignal | undefined,
+  range: { offset: number; length: number } | undefined, signal: AbortSignal | undefined, gzip = false,
 ): Promise<ReadFileStreamResult> {
   const ctl = new AbortController();
   let fail: ((error: Error) => void) | null = null;
@@ -1388,26 +1612,61 @@ async function readFileStreamViaProxy(
     if (signal?.aborted) throw abortError('file read aborted');
     const r = await fetch(`${proxyURL}/v1/vsock-rpc-stream/${encodeURIComponent(sandboxId)}`, {
       method: 'POST',
-      headers: { authorization: `Bearer ${VSOCK_PROXY_TOKEN}`, 'content-type': 'application/octet-stream' },
+      headers: {
+        authorization: `Bearer ${VSOCK_PROXY_TOKEN}`, 'content-type': 'application/octet-stream',
+        ...(gzip ? { [PAYLOAD_ENCODING_HEADER]: 'gzip' } : {}),
+      },
       body: req,
       signal: ctl.signal,
+      // The host's encoding is the payload's, under the framed ack: never decoded by fetch.
+      decompress: false,
       // @ts-ignore Bun pin
       tls: tlsOpts,
     });
     if (!r.ok) throw new Error(`vsock read_file proxy ${r.status}: ${await r.text().catch(() => '')}`);
+    // Only an ask makes an encoded answer acceptable: a host that encodes unasked is refused.
+    const encodedAnswer = (r.headers.get(PAYLOAD_ENCODING_HEADER) ?? '').trim().toLowerCase();
+    if (encodedAnswer && !(gzip && encodedAnswer === 'gzip')) {
+      throw new Error(`vsock read_file proxy: payload encoding ${encodedAnswer} not asked for`);
+    }
+    const encoded = encodedAnswer === 'gzip';
     const framed = await readFramedAck<ReadFileAck>(r);
     reader = framed.reader;
     const plan = planRead(framed.ack, range);
+    if (encoded && plan.sourceBytes === 0) throw new Error('vsock read_file proxy: an encoded answer for an empty payload');
     if (admit) release = onceFn(await admit(Math.min(plan.sourceBytes, STREAM_WINDOW_BYTES)));
     if (signal?.aborted || timedOut) throw abortError('file read aborted');
     clearTimeout(ackTimer);
-    const payload = payloadStream(proxyChunkReader(framed.reader, framed.leftover), plan.skip, plan.returned, (abort, reason) => {
+    const upstream = proxyChunkReader(framed.reader, framed.leftover);
+    const teardown = (abort: boolean, reason?: unknown) => {
       detach();
       framed.reader.cancel(reason).catch(() => {});
       if (abort) ctl.abort();
-    }, release);
+    };
+    const mode = framed.ack.mode ?? 0o644;
+    // Passed through only when the member is exactly the answer: a guest without
+    // native ranges sends the whole file even for offset 0 (skip 0, returned < size).
+    if (encoded && plan.skip === 0 && plan.returned === plan.sourceBytes) {
+      // Passed through as one gzip member; the caller's client decodes it.
+      const payload = encodedPayloadStream(upstream, plan.sourceBytes, teardown, release);
+      fail = payload.fail;
+      return { size: plan.size, mode, body: payload.stream, stream: payload.stream,
+        returned: plan.returned, eof: plan.eof, release, encoding: 'gzip' };
+    }
+    let read = upstream;
+    let end = teardown;
+    if (encoded) {
+      // A guest without native ranges sent the whole file: decode it here so
+      // the window can be cut out of it (DecompressionStream checks the trailer
+      // of a member read to its end; a window that ends early cancels the rest).
+      const decoded = chunkSourceStream(upstream, (reason) => { framed.reader.cancel(reason).catch(() => {}); })
+        .pipeThrough(new DecompressionStream('gzip') as unknown as TransformStream<Uint8Array, Uint8Array>).getReader();
+      read = async () => { const { value, done } = await decoded.read(); return done ? null : value; };
+      end = (abort, reason) => { decoded.cancel(reason).catch(() => {}); teardown(abort, reason); };
+    }
+    const payload = payloadStream(read, plan.skip, plan.returned, end, release);
     fail = payload.fail;
-    return { size: plan.size, mode: framed.ack.mode ?? 0o644, body: payload.stream, stream: payload.stream,
+    return { size: plan.size, mode, body: payload.stream, stream: payload.stream,
       returned: plan.returned, eof: plan.eof, release };
   } catch (e) {
     detach();
@@ -1558,17 +1817,22 @@ async function sendWriteFileSession(sess: Session, header: Uint8Array, body: Rea
   }
 }
 
-// The host proxy's single-reply request cap. Until host-agent commit
-// "vsock-rpc: request body exceeds …" is rolled, the fleet's proxy silently
-// TRUNCATES a body over 16 MiB (prod 2026-09-16: a 24 MiB PUT hung 97 s, 500,
-// and left 16,777,141 bytes on the guest). Refuse here, whole and at once,
-// with a 413 the client can act on. Raise via PT_VSOCK_RPC_PROXY_MAX_REQUEST_BYTES
-// once every host runs the higher limit (128 MiB + header room).
+// The host proxy's single-request cap. Before host-agent #1062 (2026-09-16)
+// the proxy silently TRUNCATED a body over 16 MiB (prod 2026-09-16: a 24 MiB
+// PUT hung 97 s, 500, and left 16,777,141 bytes on the guest), so this cap
+// defaulted to 16 MiB and Production raised it with
+// PT_VSOCK_RPC_PROXY_MAX_REQUEST_BYTES=128 MiB once its hosts ran #1062. Every
+// host has run it since (vsockrpc.go vsockRPCMaxRequestBytes = 128 MiB +
+// 64 KiB, maxWriteFileBytes = 128 MiB), so the default is Production's value:
+// Development and Staging, which never set it, refused every write over
+// 16 MiB - 4 KiB, and the SDKs' 64 MiB parts there went up whole, were thrown
+// away and went up again in 16 MiB parts (Dev 2026-12-11: a 128 MiB write
+// 7.9 s). A body over it is still refused here, whole, with a 413.
 function parseBytesEnv(raw: string | undefined, dflt: number): number {
   const v = Number(raw);
   return Number.isFinite(v) && v > 0 ? Math.floor(v) : dflt;
 }
-export const VSOCK_RPC_PROXY_MAX_REQUEST_BYTES = parseBytesEnv(process.env.PT_VSOCK_RPC_PROXY_MAX_REQUEST_BYTES, 16 * 1024 * 1024);
+export const VSOCK_RPC_PROXY_MAX_REQUEST_BYTES = parseBytesEnv(process.env.PT_VSOCK_RPC_PROXY_MAX_REQUEST_BYTES, 128 * 1024 * 1024);
 /** Header room reserved inside VSOCK_RPC_PROXY_MAX_REQUEST_BYTES for the JSON write_file frame. */
 export const WRITE_FILE_HEADER_ROOM_BYTES = 4096;
 export class WriteTooLargeForTransport extends Error {
@@ -2125,59 +2389,6 @@ export const _prefixedStreamForTests = prefixedStream;
 // Set on the CP box's systemd unit when CP and sandbox host live on
 // separate machines, with the matching cert pinned in PT_VSOCK_PROXY_CA.
 const VSOCK_PROXY_URL         = process.env.PT_VSOCK_PROXY_URL ?? '';
-export const VSOCK_PROXY_TOKEN_EXPORT = process.env.PT_VSOCK_PROXY_TOKEN ?? process.env.ADMIN_TOKEN ?? '';
-export const VSOCK_PROXY_PORT_EXPORT  = parseInt(process.env.PT_VSOCK_PROXY_PORT ?? '18048');
-const VSOCK_PROXY_TOKEN       = process.env.PT_VSOCK_PROXY_TOKEN ?? process.env.ADMIN_TOKEN ?? '';
-// The trust bundle path always resolves (vsockCa.ts): PT_VSOCK_PROXY_CA when
-// set, else /etc/platinum/vsock-ca.pem. An empty or absent bundle means "no
-// host trusted yet" and dials proceed without a pinned CA exactly as when the
-// variable was unset, rather than failing to read a file.
-const VSOCK_PROXY_CA          = vsockCaPath();
-// mTLS client cert/key — when the host-agent runs with PT_VSOCK_RPC_CLIENT_CA
-// set, the proxy refuses connections that don't present a cert signed by that
-// CA. Set the matching cert+key here so the CP can authenticate as itself.
-const VSOCK_PROXY_CLIENT_CERT = process.env.PT_VSOCK_PROXY_CLIENT_CERT ?? '';
-const VSOCK_PROXY_CLIENT_KEY  = process.env.PT_VSOCK_PROXY_CLIENT_KEY ?? '';
-
-type VsockProxyTLS = { ca?: Buffer; cert?: Buffer; key?: Buffer } | undefined;
-let _vsockProxyTLS: VsockProxyTLS;
-let _vsockProxyTLSLoaded = false;
-let _vsockProxyTLSGen = 0;
-export async function vsockProxyTLSOpts(): Promise<VsockProxyTLS> {
-  if (_vsockProxyTLSLoaded) return _vsockProxyTLS;
-  const gen = _vsockProxyTLSGen;
-  const fs = await import('node:fs/promises');
-  const opts: { ca?: Buffer; cert?: Buffer; key?: Buffer } = {};
-  if (VSOCK_PROXY_CA) {
-    // An empty or missing bundle is "no host trusted yet", not an error.
-    const ca = await fs.readFile(VSOCK_PROXY_CA).catch(() => Buffer.alloc(0));
-    if (ca.length > 0) opts.ca = ca;
-  }
-  if (VSOCK_PROXY_CLIENT_CERT) opts.cert = await fs.readFile(VSOCK_PROXY_CLIENT_CERT);
-  if (VSOCK_PROXY_CLIENT_KEY)  opts.key  = await fs.readFile(VSOCK_PROXY_CLIENT_KEY);
-  const val: VsockProxyTLS = Object.keys(opts).length ? opts : undefined;
-  // Lost-update guard: if reloadVsockProxyTLS() fired while we were reading (a
-  // /vsock-cert append landed mid-read), do NOT cache this possibly-stale snapshot
-  // — return it for this call but leave the cache invalid so the next dial re-reads
-  // the fresh bundle. Without this a probe load racing the append could re-cache the
-  // OLD CA and leave the new host permanently unschedulable until the next reload.
-  if (gen !== _vsockProxyTLSGen) return val;
-  _vsockProxyTLS = val;
-  _vsockProxyTLSLoaded = true;
-  return _vsockProxyTLS;
-}
-
-// Invalidate the cached vsock-proxy TLS material so the NEXT dial re-reads
-// PT_VSOCK_PROXY_CA (+ client cert/key) from disk. Called after a new host's
-// self-signed vsock cert is appended to the CA bundle (POST .../vsock-cert) so
-// the running CP trusts the host WITHOUT a restart — the 30s reachability probe
-// re-calls vsockProxyTLSOpts() next cycle and picks up the new trust anchor live.
-export function reloadVsockProxyTLS(): void {
-  _vsockProxyTLSGen++;
-  _vsockProxyTLSLoaded = false;
-  _vsockProxyTLS = undefined;
-}
-
 // ── Guest RPC replies and the body budget ───────────────────────────────────
 //
 // A framed RPC reply (exec, run-code, files find/grep/watch, proc logs, ...)
@@ -2350,10 +2561,14 @@ function parseRpcFrame<T>(raw: Uint8Array): T {
   return JSON.parse(new TextDecoder().decode(raw.subarray(4, 4 + n))) as T;
 }
 
-async function rpcJSONViaProxy<T>(sandboxId: string, body: any, timeoutMs: number, large?: LargeRpc): Promise<T> {
+/** upkeepInvm's: the call is made once, and not begun past `until`. */
+type Upkeep = { until: number; host?: ReadinessProxyRow };
+
+async function rpcJSONViaProxy<T>(sandboxId: string, body: any, timeoutMs: number, large?: LargeRpc, upkeep?: Upkeep): Promise<T> {
   const buf = jsonHeader(body);
   const tlsOpts = await vsockProxyTLSOpts();
-  const proxyURL = await vsockProxyURLFor(sandboxId);
+  const proxyURL = upkeep?.host ? cacheProxyRow(sandboxId, upkeep.host, Date.now(), false) : await vsockProxyURLFor(sandboxId);
+  if (upkeep && (timeoutMs = upkeep.until - Date.now()) <= 0) throw new Error(`no time left to ask ${sandboxId}`);
   // Resolved ONCE, outside the retry, on purpose: the loop must be able to prove
   // that the ConnectionRefused it matches came from dialling the host agent. If
   // the DB lookup were inside it, a refused Postgres connection would wear the
@@ -2412,7 +2627,7 @@ async function rpcJSONViaProxy<T>(sandboxId: string, body: any, timeoutMs: numbe
   // anything. Riding out the restart here would not improve either answer and
   // would cost the reconciler dearly: it pings in batches and AWAITS each batch,
   // so 12s per silent sandbox would stall the tick that keeps the fleet honest.
-  if (body?.op === 'ping') return await once();
+  if (body?.op === 'ping' || upkeep) return await once();
   return await retryWhileHostAgentRestarts(once, {
     what: `${body?.op ?? 'rpc'} ${sandboxId}`,
     hostHeartbeating: hostHeartbeating(sandboxId),
@@ -2473,7 +2688,7 @@ const publicPathHosts = new Set<string>();
 const PUBLIC_FALLBACK = process.env.PT_VSOCK_PUBLIC_FALLBACK !== '0';
 
 /** Test-only. */
-export function __resetPublicPathForTest(): void { publicPathHosts.clear(); _proxyCache.clear(); }
+export function __resetPublicPathForTest(): void { publicPathHosts.clear(); _proxyCache.clear(); _proxyInflight.clear(); _proxyForgotten.clear(); }
 /** Is RPC to this host (by public_ip) currently on the public fallback path? */
 export function usingPublicPath(publicIp: string): boolean { return publicPathHosts.has(publicIp); }
 
@@ -2544,6 +2759,12 @@ function notePath(publicIp: string, internalIp: string | null, viaPublic: boolea
   }
 }
 
+/** Whether a probe that answered on `via` says the host's private path is down: only from a node that tried it
+ *  (not one that dials public), for a host whose private address differs from its public one. */
+export function privatePathDown(dialPublic: boolean, via: string | null | undefined, publicIp: string, internalIp: string | null): boolean {
+  return !dialPublic && via === 'public' && !!internalIp && internalIp !== publicIp;
+}
+
 export async function probeHostProxy(publicIp: string, timeoutMs = 4000, internalIp?: string | null): Promise<boolean> {
   // With PT_VSOCK_PROXY_URL set (legacy forced-proxy mode) every RPC travels
   // the network even same-box, so the network path is always the one to probe.
@@ -2557,10 +2778,15 @@ export async function probeHostProxy(publicIp: string, timeoutMs = 4000, interna
   // private network is configured, the public IP may not even carry :18048. If
   // the private path is down, the public address is tried before the host is
   // called unreachable (publicPathHosts above).
-  const verdict = await probeProxyAddresses(publicIp || null, internalIp ?? null, (a) => dialProxyProbe(a, timeoutMs));
+  // A node that dials public (PT_VSOCK_DIAL_PUBLIC) probes the address its RPC uses, not a private one it cannot
+  // reach. It never tried the private path, so it says nothing about it: no publicPathHosts entry, no
+  // private_path_down warning, and (hostHealth.ts) no hosts.proxy_via write that would move the region's other
+  // nodes, which are on the private network, onto public addresses.
+  const pub = dialsPublic();
+  const verdict = await probeProxyAddresses(publicIp || null, pub ? null : (internalIp ?? null), (a) => dialProxyProbe(a, timeoutMs));
   if (verdict.ok) {
     lastHostProbeError.delete(publicIp);
-    notePath(publicIp, internalIp ?? null, verdict.via === 'public' && !!internalIp && internalIp !== publicIp, verdict.reason);
+    notePath(publicIp, internalIp ?? null, privatePathDown(pub, verdict.via, publicIp, internalIp ?? null), verdict.reason);
     return true;
   }
   const reason = verdict.reason ?? 'unreachable';
@@ -2569,8 +2795,8 @@ export async function probeHostProxy(publicIp: string, timeoutMs = 4000, interna
   return false;                                // timeout / ECONNREFUSED / TLS / network — unreachable
 }
 
-async function rpcJSON<T>(sandboxId: string, body: any, timeoutMs: number, large?: LargeRpc): Promise<T> {
-  if (viaProxy(sandboxId)) return rpcJSONViaProxy<T>(sandboxId, body, timeoutMs, large);
+async function rpcJSON<T>(sandboxId: string, body: any, timeoutMs: number, large?: LargeRpc, upkeep?: Upkeep): Promise<T> {
+  if (viaProxy(sandboxId)) return rpcJSONViaProxy<T>(sandboxId, body, timeoutMs, large, upkeep);
   let sess: Awaited<ReturnType<typeof openSession>>;
   try { sess = await openSession(sandboxId, timeoutMs); }
   catch (e) { throw markRpcError(e, REQUEST_NOT_SENT); }

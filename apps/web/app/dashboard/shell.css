@@ -841,6 +841,29 @@ html:is(.pt-dash-dark, .pt-boot-light) .dx-card input[readonly]:focus { box-shad
  * row hover, which is the raised tone too). The hairline frame alone separates the card. */
 .dx-bcard { padding: 20px; border: 1px solid var(--dx-line); background: var(--dx-page); }
 .dx-bcard .border-zinc-900 { border-color: var(--dx-line); }
+/* Billing > Usage: the GPU card, the figure on the left and its days on the right. */
+.dx-gpu-card { display: grid; grid-template-columns: minmax(0, 1fr); gap: 20px 40px; align-items: end; }
+.dx-gpu-figure { margin-top: 14px; font-size: 34px; line-height: 40px; letter-spacing: -0.01em; color: var(--dx-text); }
+.dx-gpu-note { margin-top: 6px; font-size: 12px; line-height: 16px; color: var(--dx-muted); }
+.dx-gpu-now { display: flex; align-items: center; gap: 12px; margin-top: 18px; font-size: 13px; line-height: 16px; color: var(--ui-body); }
+/* A phone's card is 72px narrower inside than the screen: a long figure is set smaller. */
+@media (max-width: 480px) { .dx-gpu-figure { font-size: min(34px, calc((100vw - 72px) / (var(--len) * .62))); } }
+/* As on the limit's own row: where there is no room, narrower blocks. */
+.dx-gpu-now .gpu-pips { flex: 0 1 auto; min-width: 0; }
+.dx-gpu-now .gpu-pips i { flex: 0 1 16px; min-width: 2px; }
+@media (min-width: 768px) { .dx-gpu-card { grid-template-columns: minmax(200px, auto) minmax(0, 1fr); } }
+/* With GPUs the totals grow by digits. The cost gets a row of its own until there is width for a wider tile beside the
+ * other four, and a figure longer than its tile (--len characters) is set smaller instead of cut off. */
+@media (min-width: 1024px) {
+  .dx-kpis-gpu { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+  .dx-kpis-gpu > :first-child { grid-column: 1 / -1; }
+}
+@media (min-width: 1280px) {
+  .dx-kpis-gpu { grid-template-columns: minmax(0, 1.4fr) repeat(4, minmax(0, 1fr)); }
+  .dx-kpis-gpu > :first-child { grid-column: auto; }
+}
+.dx-kpis-gpu > .dx-kpi { container-type: inline-size; }
+.dx-kpis-gpu .dx-kpi-value { font-size: min(28px, calc(100cqi / (var(--len) * .62))); }
 .dx-bcard-head { display: flex; flex-wrap: wrap; align-items: flex-start; gap: 8px 12px; margin-bottom: 16px; }
 /* Status pills in sentence case ("Paid", "Running") without touching each label. */
 html:is(.pt-dash-dark, .pt-boot-light) .badge::first-letter { text-transform: uppercase; }
@@ -1059,19 +1082,6 @@ html:is(.pt-dash-dark, .pt-boot-light) :is([role='tab'], [role='tablist'] > butt
 .dx-ref-terms summary::-webkit-details-marker { display: none; }
 .dx-ref-terms summary::before { content: '+'; display: inline-block; width: 10px; color: var(--ui-muted); }
 .dx-ref-terms[open] summary::before { content: '−'; }
-
-/* An app's log console (AppsTab): fills the drawer under its controls instead of a fixed share of the window. */
-.app-console { height: calc(100dvh - 300px); min-height: 240px; }
-
-/* New app: the source radio cards (AppsTab). Hairline at rest, a step darker on hover, the text colour's outline and a
- * faint tint when chosen. The mark takes the text colour; colours and borders ease, nothing moves. */
-.na-source { border-color: var(--dx-line); color: var(--dx-text); background: transparent;
-  transition: border-color 150ms ease, background-color 150ms ease, color 150ms ease; }
-.na-source .na-source-mark { color: var(--dx-muted); transition: color 150ms ease; }
-@media (hover: hover) and (pointer: fine) { .na-source:hover { border-color: var(--dx-line-strong); } }
-.na-source:is([aria-checked='true'], [aria-pressed='true']) { border-color: var(--ui-head); background: color-mix(in srgb, var(--ui-head) 4%, transparent); }
-.na-source:is([aria-checked='true'], [aria-pressed='true']) .na-source-mark { color: var(--ui-head); }
-.na-source:focus-visible { outline: 2px solid var(--ui-accent, #a78bfa); outline-offset: 2px; }
 
 /* ── organization page (OrganizationTab.tsx, PlanPanel.tsx) ─────────────────
  * Built on the settings groups above. A group head can carry an action; member rows lead with the avatar;

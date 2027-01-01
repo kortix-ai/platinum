@@ -159,7 +159,7 @@ dbTest('a healthy volume is ok: the gateway answers an idle lock, nothing is ope
   expect(status).toBe(200);
   expect(body).toMatchObject({
     volume_id: v.id, status: 'ok', reason: null, reasons: [],
-    head: { commit_id: v.head, seq: 3, durable_seq: 3, sync_mode: 'git' },
+    head: { commit_id: v.head, seq: 3, durable_seq: 3, sync_mode: 'drive' },
     gateway: { host_id: hostId, healthy: true, probe: 'ok', lock: { source: 'gateway', held: false, holder: null, waiters: 0 } },
     intents: { open: 0, items: [] },
     merge_queue: { depth: 0, pending: 0, running: 0, parked: 0, oldest: null },

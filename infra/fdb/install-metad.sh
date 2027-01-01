@@ -5,7 +5,7 @@
 #
 #   infra/fdb/install-metad.sh --binary ./pt-sharedfs-fdb --private-ip 10.0.0.1 \
 #       --from-env /root/sharedfs-metad.env [--cache-max 200G] [--cpus "12-15 28-31"] \
-#       [--peer 10.0.0.2] [--force-env] [--start]
+#       [--peer 10.0.0.2] [--force-env] [--start] [--fresh]
 #   ... --render DIR     # write the files under DIR, touch nothing
 #
 # --from-env is a copy of the env file of the metad that serves the store
@@ -22,7 +22,10 @@
 # --peer IP pairs this metad with the one on the other box (its private IPv4):
 # METAD_ARGS gets -peer http://IP:7601, and every chunk PUT here is also stored
 # there before it is answered; the pair uploads each chunk to S3 once. Without
-# --peer no -peer is written, as before. Both boxes of a pair name each other
+# --peer no -peer is written, as before. With -tls-pins among the kept flags or
+# an SFS_TLS_PINS line in the env (sharedfs TLS, docs/internal/sharedfs-deploy.md)
+# the peer is -peer https://IP:7601, verified against those pins: add the pins
+# only once both boxes of the pair run -tls prefer. Both boxes of a pair name each other
 # and run the same -durability. A paired metad answers chunk PUTs 503 while
 # its peer is down (runbook, "Pair the metads"). Re-pairing or unpairing a box
 # whose env exists: --from-env that env itself, --force-env (the box's own
@@ -40,13 +43,19 @@
 # until /etc/platinum/sharedfs-metad-fdb.copied exists, which the cutover
 # creates after the copy (runbook, Cutover). --start enables and starts it
 # once that file exists.
+#
+# --fresh is for a new installation, with no metad to copy from: write the env
+# file for --from-env from infra/fdb/metad.env.example. It initializes the empty
+# store in this box's cluster (metad-init) and creates that file itself. On the
+# next boxes of the same cluster it finds the store initialized and joins it.
+# Never use it on a cluster that waits for a copy.
 set -euo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 FDB_LOG_TAG=install-metad
 # shellcheck source=infra/fdb/lib.sh
 . "$HERE/lib.sh"
 
-BIN="" PRIVATE_IP="" FROM_ENV="" CACHE_MAX=200G CPUS="12-15 28-31" PEER="" FORCE_ENV=0 START=0 RENDER=""
+BIN="" PRIVATE_IP="" FROM_ENV="" CACHE_MAX=200G CPUS="12-15 28-31" PEER="" FORCE_ENV=0 START=0 FRESH=0 RENDER=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --binary) BIN=$2; shift 2 ;;
@@ -57,6 +66,7 @@ while [ $# -gt 0 ]; do
     --peer) PEER=$2; shift 2 ;;
     --force-env) FORCE_ENV=1; shift ;;
     --start) START=1; shift ;;
+    --fresh) FRESH=1; shift ;;
     --render) RENDER=$2; shift 2 ;;
     *) fdb_die "unknown argument $1 (see the header of $0)" ;;
   esac
@@ -76,6 +86,20 @@ ENV=/etc/platinum/sharedfs-metad-fdb.env
 MARKER=/etc/platinum/sharedfs-metad-fdb.copied
 
 # --- the env file -----------------------------------------------------------------
+# peer_scheme FLAGS...: https when the metads' TLS certificates are pinned
+# (-tls-pins in the flags, or PINS_ENV=1: an SFS_TLS_PINS line in the env):
+# the peer's chunk port is then reached over TLS, as metad requires of an
+# -tls require node; else http, as before.
+PINS_ENV=0
+peer_scheme() {
+  local tok
+  [ "$PINS_ENV" = 1 ] && { echo https; return; }
+  for tok in "$@"; do
+    case "$tok" in -tls-pins|-tls-pins=*) echo https; return ;; esac
+  done
+  echo http
+}
+
 # render_env SRC: the new env on stdout.
 render_env() {
   local src=$1 line args="" k v
@@ -86,6 +110,7 @@ render_env() {
     case "$k" in
       METAD_ARGS) args=$v ;;
       SFS_PG_*) ;;
+      SFS_TLS_PINS) [ -n "${v//\"/}" ] && PINS_ENV=1; printf '%s\n' "$line" ;;
       *) printf '%s\n' "$line" ;;
     esac
   done < "$src"
@@ -101,13 +126,13 @@ render_env() {
     esac
   done
   printf 'METAD_ARGS=-kv fdb -cluster /etc/foundationdb/fdb.cluster -listen %s:7600 -http %s:7601 -files %s:7602 -chunks %s/sharedfs/chunks -files-cache %s/sharedfs/files-cache -cache-max %s%s%s\n' \
-    "$PRIVATE_IP" "$PRIVATE_IP" "$PRIVATE_IP" "$DATA" "$DATA" "$CACHE_MAX" "${PEER:+ -peer http://$PEER:7601}" "${kept[*]:+ ${kept[*]}}"
+    "$PRIVATE_IP" "$PRIVATE_IP" "$PRIVATE_IP" "$DATA" "$DATA" "$CACHE_MAX" "${PEER:+ -peer $(peer_scheme "${kept[@]}")://$PEER:7601}" "${kept[*]:+ ${kept[*]}}"
 }
 
 new=$(mktemp); trap 'rm -f "$new"' EXIT
 render_env "$FROM_ENV" > "$new"
 grep -q '^SFS_FILES_TOKEN=.' "$new" || fdb_log "WARNING: no SFS_FILES_TOKEN in $FROM_ENV: the control plane's file API calls will be refused"
-[ -z "$PEER" ] || fdb_log "paired with the metad at $PEER (-peer http://$PEER:7601): that box must name this one ($PRIVATE_IP) and run the same -durability"
+[ -z "$PEER" ] || fdb_log "paired with the metad at $PEER ($(grep -o -- '-peer [^ ]*' "$new")): that box must name this one ($PRIVATE_IP) and run the same -durability"
 grep -q -- '-durability s3' "$new" || fdb_log "WARNING: METAD_ARGS has no '-durability s3': with node durability a chunk is on one metad's disk until uploaded (docs/internal/sharedfs-deploy.md)"
 mkdir -p "$(dirname "$ROOT$ENV")"
 if [ -f "$ROOT$ENV" ] && ! cmp -s "$new" "$ROOT$ENV"; then
@@ -149,6 +174,16 @@ for u in platinum-sharedfs-metad-fdb.service platinum-sharedfs-metad-fdb-alert.s
   install -m 0644 "$HERE/../systemd/$u" "/etc/systemd/system/$u"
 done
 systemctl daemon-reload
+if [ "$FRESH" = 1 ] && [ ! -f "$MARKER" ]; then
+  if out=$("$dest" metad-init -kv fdb -cluster /etc/foundationdb/fdb.cluster 2>&1); then fdb_log "initialized a new, empty store"
+  else
+    case "$out" in
+      *"is not a new store"*) fdb_log "this cluster's store is already initialized; joining it" ;;
+      *) fdb_die "cannot initialize the store: $out" ;;
+    esac
+  fi
+  touch "$MARKER"
+fi
 # Enabled only once the store is copied in: enabled before, it would fail its
 # start check at every boot, and fdb-watch would page metad_down.
 if [ -f "$MARKER" ]; then

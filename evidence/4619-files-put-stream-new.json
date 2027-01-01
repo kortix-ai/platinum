@@ -1,0 +1,115 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "files-put-stream-new",
+ "pr": 4619,
+ "commit": "9e9878469b42586c4c245ef24ef652cd8defd43d",
+ "claim": "With filesPutStreamNew on, a plain PUT of a new 22.4 MB file from a 110 MB/s client takes 210 ms p50 instead of 402 ms; off by default.",
+ "metrics": [
+  {
+   "name": "plain PUT of a new 22.4 MB file (16 MiB base64), client paced at 110 MB/s, request to answer",
+   "unit": "ms p50",
+   "before": 402,
+   "after": 210,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "Dev CP 151.115.144.133: this commit's config.ts, filePutStream.ts and api/sandboxes.ts over the deployed tree (3eb6441c4), run as systemd-run unit pt-fsnew-probe on :3099 with the CP env; devab2.sh: python http.client PUT pacing 110 MB/s to 127.0.0.1:3099/v1/sandboxes/sbx_01M9XFNDA939F42DVP51MC4EYK/files (dev bench org), rounds off/on/on/off via PATCH /internal/admin/org-overrides filesPutStreamNew, 10 per round; p90 415 -> 262 ms; time after the last byte p50 199 -> 7 ms; streamed 0/20 -> 20/20; all 200"
+  },
+  {
+   "name": "plain PUT of a new 67.1 MB file (64 MiB base64), same run",
+   "unit": "ms p50",
+   "before": 1193,
+   "after": 619,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "same run: p90 1210 -> 697 ms; time after the last byte p50 583 -> 9 ms; streamed 0/20 -> 20/20; all 200"
+  },
+  {
+   "name": "plain PUT of a new 1.4 MB file (1 MiB base64, below the 4 MiB minimum), same run",
+   "unit": "ms p50",
+   "before": 28,
+   "after": 28,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "same run: streamed 0/20 in both arms (no stat asked below PT_FILE_PUT_STREAM_NEW_MIN_BYTES)"
+  },
+  {
+   "name": "22.4 MB PUT, us-east client to a sandbox 7 ms from the CP: plain vs stream=true (this flag's path)",
+   "unit": "ms",
+   "before": 519,
+   "after": 274,
+   "n_before": 3,
+   "n_after": 3,
+   "where": "prod",
+   "source": "node probe.mjs in a bench-lab sandbox on us-node1 (SDK 0.13.7 + raw fetch to https://us-east.api.platinum.dev), target on the 7 ms host, 2026-12-15 17:5xZ: plain PUT 603/493/519 ms, stream=true 314/274/272 ms (medians shown); target on us-node1 (0.3 ms): plain 318/305/313, stream=true 234/219/222; read-only, all probe sandboxes deleted after"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/api/sandboxFiles.streamNew.test.ts (10 tests)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/api/sandboxFiles.streamNew.test.ts: 10 pass (bun 1.4.2; the real PUT route in process, stand-in guest stat and write_file)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "sandboxes.ts at main: 4 fail (new path: guestHadA Expected true Received false; global flag; stat timing; client gone). Stat asked on arrival: 'never stats the guest' fails. Write not waiting for the stat: 'the write waits for its answer' fails"
+  },
+  {
+   "id": "apps/api/src/filePutStream.test.ts (9 tests)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/filePutStream.test.ts: 9 pass (streamIf gating, min bytes knob, ENOENT matcher, flag and org override)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "filePutStream.ts and config.ts at main: the file fails to load (wantsNewFileStream, statSaysMissing, filePutStreamNewMinBytes, filesPutStreamNewEnabled not exported)"
+  },
+  {
+   "id": "apps/api/src/api/sandboxFiles.streamWrite.test.ts (6 tests)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/api/sandboxFiles.streamWrite.test.ts: 6 pass (stream=true unchanged)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_files_put_stream_new.py::files.put_stream_new",
+   "kind": "giga",
+   "command": "Benchmaxxer / dynamic on this PR's head (the load lane; required for merge), with the operator key setting filesPutStreamNew for org B. Not run on this box, which holds no lane operator key. python3 -c 'import giga; giga.load_checks()' registers it",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "9e9878469b42586c4c245ef24ef652cd8defd43d",
+   "result": "pass",
+   "detail": "this commit's three changed API files side-loaded on the Dev CP as a separate process (:3099, no public traffic): 120 PUTs across off/on/on/off all 200, every flag-on PUT of a new file of 4 MiB or more answered streamed: true, below 4 MiB none; process stopped and override unset after",
+   "source": "devab2.sh on the Dev CP, 2026-12-15 18:34-18:44Z"
+  },
+  {
+   "kind": "ci",
+   "commit": "9e9878469b42586c4c245ef24ef652cd8defd43d",
+   "result": "pass",
+   "detail": "67 related API unit test files one process each (*file*, *spool*, *stream*, config*, sandboxes.*): 622 pass, 0 fail; npx tsc --noEmit -p apps/api exit 0; two adversarial review rounds by an independent reviewer (round 1 FAIL: stale stat and path-based cleanup; both removed; round 2 findings fixed: giga body size, onSpooled guard)",
+   "source": "the commands in tests[], on the PTXP box (bun 1.4.2)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "Production effect for the benchmark org with the flag on",
+   "why": "needs this commit released to prod and the org override set; to be measured after release with the same probe"
+  },
+  {
+   "what": "the pre-prod gate on this head",
+   "why": "the release gate runs on staging's head"
+  }
+ ],
+ "rollback": "Unset filesPutStreamNew for the org (or set flags.files_put_stream_new false): the next PUT takes the plain order. Or revert this PR. No migration, no host roll, no guest change.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4619",
+  "apps/api/src/filePutStream.ts",
+  "apps/api/src/api/sandboxes.ts",
+  "apps/api/src/api/sandboxFiles.streamNew.test.ts",
+  "verify/giga/checks_files_put_stream_new.py"
+ ]
+}

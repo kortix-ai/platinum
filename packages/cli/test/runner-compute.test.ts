@@ -35,6 +35,10 @@ beforeAll(() => {
     async fetch(req) {
       const url = new URL(req.url);
       const path = url.pathname;
+      // The CLI only calls /v1/. A PTXP box's port forwarder probes every new
+      // localhost listener with HEAD and GET / (User-Agent ptxp-link-probe);
+      // logged, those landed in the --idempotency-key tests' request counts.
+      if (!path.startsWith('/v1/')) return new Response(null, { status: 404 });
       const raw = req.method === 'GET' || req.method === 'DELETE' ? '' : await req.text();
       seen.push([req.method, path, raw ? JSON.parse(raw) : undefined]);
       auths.push(req.headers.get('authorization') ?? '');

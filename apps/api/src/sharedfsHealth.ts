@@ -9,7 +9,8 @@
 //                answers a connect from the host.
 //   2. metad   : the /stats of each metad named in PT_ALERT_SHAREDFS_METAD_STATS
 //                (comma list of URLs, e.g. http://10.0.0.5:7601/stats; private
-//                network only). Unset: only the host side is checked.
+//                network only; https:// is TLS pinned to PT_SHAREDFS_TLS_PINS,
+//                vol/sharedfsTls.ts). Unset: only the host side is checked.
 //
 // Pages:
 //   sharedfs_metad_down:<addr>        a configured /stats did not answer (critical)
@@ -32,6 +33,7 @@
 // region_state ('alert.sharedfs_metad'), re-based once it is WINDOW_MS old,
 // so a slope covers 10-20 minutes, not one tick. Never throws.
 import type postgres from 'postgres';
+import { sfsUpgradeUrl, sharedfsTlsFor } from './vol/sharedfsTls';
 
 type Severity = 'critical' | 'warning';
 export interface SharedfsAlert { key: string; severity: Severity; message: string; count: number }
@@ -71,7 +73,8 @@ export const SHAREDFS_HEALTH_MAX_AGE_S = 300;
 const STATE_KEY = 'alert.sharedfs_metad';
 
 export function metadStatsUrls(env: Record<string, string | undefined> = process.env): string[] {
-  return (env.PT_ALERT_SHAREDFS_METAD_STATS ?? '').split(',').map((s) => s.trim()).filter((s) => /^https?:\/\//.test(s));
+  return (env.PT_ALERT_SHAREDFS_METAD_STATS ?? '').split(',').map((s) => s.trim()).filter((s) => /^https?:\/\//.test(s))
+    .map((s) => sfsUpgradeUrl(s, env)); // with pins configured, /stats is read over TLS too
 }
 
 /** host:port of a stats URL, for the alert key. */
@@ -183,7 +186,8 @@ export function nextBaseline(cur: MetadSample, base: MetadSample | undefined): M
 }
 
 async function fetchStats(url: string, timeoutMs: number): Promise<any> {
-  const r = await fetch(url, { signal: AbortSignal.timeout(timeoutMs) });
+  // an https:// /stats URL is TLS pinned to PT_SHAREDFS_TLS_PINS (throws without them: metad down, not read in clear)
+  const r = await fetch(url, { signal: AbortSignal.timeout(timeoutMs), ...sharedfsTlsFor(url) });
   if (!r.ok) throw new Error(`HTTP ${r.status}`);
   return r.json();
 }

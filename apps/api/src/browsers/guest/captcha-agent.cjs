@@ -87,6 +87,10 @@
 // recover_budget_ms (each ask names its rung and what is left of that time, and the page's result is reported
 // before the next ask); a rung that found no exit is followed by the next at once. A PerimeterX block on the
 // first request (its press-and-hold frame, on a 403 or on walmart.com's /blocked) is then a switch too.
+// With config.recover_px (the org's browserBlockPerimeterX grant), that PerimeterX block is one switch without the ladder
+// too: its press-and-hold challenge on a first page (a 403 on the page's own URL, Prod us-east 2026-12-16/17: left so for
+// 120 s on exits the site refused), known by its element with its own script, or (with the grant only) its first-party
+// page config (blockFacts px, pxConfig).
 // With config.recover_cf (the org's browserBlockCloudflare grant), Cloudflare's edge refusing the exit outright (its 403
 // with no challenge in it: no cf-mitigated, a bare line such as Glassdoor's 9-byte "Forbidden", or its own "you have been
 // blocked" page) is a switch too (cloudflare_block). The page after a switch may then be Cloudflare's challenge: that is
@@ -256,13 +260,25 @@ function blockFacts() {
   }
   if (document.body) out.text = (document.body.innerText || document.body.textContent || '').replace(/\s+/g, ' ').trim().slice(0, 300);
   // PerimeterX's block page: its press-and-hold element and its own script or frame together (an element id alone,
-  // a docs heading "PX Captcha", is never a block).
+  // a docs heading "PX Captcha", is never a block). `px`: a script or frame from its hosts or under /PX<app id>/.
+  // `pxConfig` (counted only where the org has browserBlockPerimeterX, recoverPage): where the site serves PerimeterX
+  // first-party, the page's own config in an inline script (the app id, PX and 4-16 letters or digits, beside where its
+  // client or captcha script comes from). That config is in the page as served, so it is there at the first look; the
+  // captcha script the page then adds from the site's host (/<app id>/captcha/) may load late or never, and the
+  // third-party client after it (Prod us-east, 2026-12-16: a 403 whose frame never drew in 120 s). A page without the
+  // element costs one lookup.
   out.px = false;
+  out.pxConfig = false;
   try {
-    const pxSrc = Array.from(document.querySelectorAll('script[src], iframe[src]')).some((e) => {
-      try { const u = new URL(e.getAttribute('src') || '', location.href); return /(^|\.)(px-cloud\.net|px-cdn\.net|perimeterx\.net|pxchk\.net)$/.test(u.hostname) || /^\/(px\/)?PX[A-Za-z0-9]+\//.test(u.pathname); } catch (e) { return false; }
-    });
-    out.px = !!document.querySelector('#px-captcha') && pxSrc;
+    if (document.querySelector('#px-captcha')) {
+      out.px = Array.from(document.querySelectorAll('script[src], iframe[src]')).some((e) => {
+        try { const u = new URL(e.getAttribute('src') || '', location.href); return /(^|\.)(px-cloud\.net|px-cdn\.net|perimeterx\.net|pxchk\.net)$/.test(u.hostname) || /^\/(px\/)?PX[A-Za-z0-9]+\//.test(u.pathname); } catch (e) { return false; }
+      });
+      out.pxConfig = Array.from(document.scripts).some((s) => {
+        const t = s.src ? '' : (s.textContent || '').slice(0, 20000);
+        return /\b_pxAppId\s*=\s*['"]PX[A-Za-z0-9]{4,16}['"]/.test(t) && /\b(_pxJsClientSrc|_pxHostUrl|pxCaptchaSrc)\s*=/.test(t);
+      });
+    }
   } catch (e) { /* a document without selectors: no PerimeterX page */ }
   return out;
 }
@@ -290,7 +306,7 @@ function retryAfterMs(v, now = Date.now()) {
  *     wrong (eBay's) ('switch').
  *   Cloudflare: cf-mitigated: challenge, on every challenge page Cloudflare serves ('solver').
  *   429: rate limited; Retry-After as ms ('retry').
- *   PerimeterX, only with `opts.px` (the exit ladder): its block page (facts.px) on a 403, or on /blocked whatever
+ *   PerimeterX, only with `opts.px` (the exit ladder, or browserBlockPerimeterX): its block page (facts.px) on a 403, or on /blocked whatever
  *     the status (walmart.com redirects the refused request there and answers 200) ('switch').
  *   Cloudflare's edge refusing the exit, only with `opts.cf` (browserBlockCloudflare): a 403 from Cloudflare (server
  *     cloudflare) with no cf-mitigated (every challenge page carries it), whose page is a bare line (no title, at most
@@ -976,13 +992,20 @@ const CARRY_MS = 8000;
 /** A reCAPTCHA v2 widget takes its token in the response field its script draws with it: a token put in before that
  *  field exists goes nowhere (a solve answered 260 ms after the detection on Google's demo page, Dev 2026-12-07, and a
  *  carried one the moment the next page's markup showed the widget). While the page loads reCAPTCHA's script and its
- *  field is not drawn yet, such a token is kept (CARRY_MS) until the field is there, looked for every READY_STEP_MS for
- *  READY_WAIT_MS at a time; a widget no script will draw takes it at once (its callback, as before). Turnstile's field is
- *  made when missing (injectTurnstile). */
+ *  field is not drawn yet, such a token waits until the field is there, looked for every READY_STEP_MS: with the carry it
+ *  is kept (CARRY_MS), looked for READY_WAIT_MS at a time; without it, it waits on its own document (READY_HOLD_MS). A
+ *  widget no script will draw takes it at once (its callback, as before). Turnstile's field is made when missing
+ *  (injectTurnstile). */
 const READY = { recaptcha_v2: `!!document.querySelector('textarea[name="g-recaptcha-response"], textarea[id^="g-recaptcha-response"]')
   || !document.querySelector('script[src*="/recaptcha/api.js"], script[src*="/recaptcha/enterprise.js"]')` };
 const READY_WAIT_MS = 2000;
 const READY_STEP_MS = 200;
+/** Without the carry, how long such a token waits for its field on the document it was asked for (fieldOrTimeout). Written
+ *  at once it went nowhere and the widget was done for that document: on Google's demo page (Prod us-east, 2026-12-10/11)
+ *  every solve answered in under 0.9 s (5 of 50) left the field empty to the client's 120 s deadline, every slower one
+ *  (1.4 to 80 s) filled it. The client, polling every 1.5 s, first saw the widget's frame 1.5 to 8.4 s after its navigation
+ *  began, so 20 s holds the slowest twice over; the token lives 2 minutes. */
+const READY_HOLD_MS = 20_000;
 /** How long the agent waits for one answer about a solve. The control plane answers a new solve within the solver's
  *  createTask (at most 15 s, captchaSolver.ts), its hold (25 s, captcha.ts HOLD_MS) and one ask that started inside the
  *  hold (at most 15 s): 55 s; a later look within the hold and the ask. At 40 s the agent could give up on a solve the
@@ -1182,10 +1205,12 @@ function ddCheckFrame(url, pageUrl) {
  */
 class Agent {
   constructor({ url, solve, moveExit, report, log, wait, WS, auto = true, onlyType, action, solving = true, egress = null, reportBlock, reportWorked, reportClean, readEgress, resetSockets,
-    recover = false, reportRecover, reportRecoverResult, recoverSwitches = 1, recoverBudgetMs = RECOVER_BUDGET_MS, recoverCf = false,
+    recover = false, reportRecover, reportRecoverResult, recoverSwitches = 1, recoverBudgetMs = RECOVER_BUDGET_MS, recoverCf = false, recoverPx = false,
     click = false, slide = false, carry = false, platformAuto = null, applyPlatform = null, reportPlatform = null, readFp = null, platformStateFile = null,
-    display = null, holdFile = HOLD_FILE, challengeFrame = CF_FRAME, wmConfig = WM_CONFIG, rnd = Math.random }) {
+    display = null, holdFile = HOLD_FILE, challengeFrame = CF_FRAME, wmConfig = WM_CONFIG, rnd = Math.random, readyHoldMs = READY_HOLD_MS }) {
     Object.assign(this, { url, solve, moveExit: moveExit || null, report: report || (() => {}), log: log || (() => {}), WS, auto, onlyType, action });
+    // Without the carry, how long a token that answered before its widget's field waits for it (fieldOrTimeout).
+    this.readyHoldMs = Math.max(0, Number(readyHoldMs) || 0);
     // First-page block recovery (never beside mode "auto"'s own egress ladder): reportRecover(body) →
     // the control plane's answer (an exit switched, or why not); reportRecoverResult(body) after the
     // page loaded again, so the control plane remembers the route that passed (or did not).
@@ -1197,6 +1222,8 @@ class Agent {
     this.recoverSwitches = Math.max(1, Math.min(10, Number(recoverSwitches) || 1));
     // Cloudflare's edge refusing the exit outright is a switch too (the org's browserBlockCloudflare).
     this.recoverCf = recoverCf === true;
+    // PerimeterX's challenge on a first page is a switch without the ladder too (the org's browserBlockPerimeterX): one a site.
+    this.recoverPx = recoverPx === true;
     this.recoverBudgetMs = Math.max(0, Number(recoverBudgetMs) || 0);
     this.switched = new Map(); // site → { n: exits asked for, spent: ms the switches took }
     this.retried = new Set(); // sites loaded again after a 429 (once per site)
@@ -1309,7 +1336,14 @@ class Agent {
       // Page events on this session only (a client's sessions do not see them), and this target's
       // own out-of-process frames. Nothing held, nothing run in the page. With recovery, the page's
       // responses too (Network on this session only, no body kept: buffers of 0).
-      Promise.all([q('Page.enable'), q('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }),
+      // Right behind Page.enable, a page's document now: a navigation that committed before the enable took effect sends
+      // no event (one seen meanwhile is newer and wins).
+      Promise.all([q('Page.enable'),
+        t.type === 'page' ? q('Page.getFrameTree').then((r) => {
+          const f = r && r.frameTree && r.frameTree.frame;
+          if (f && f.url && s.nav === 0) { s.url = f.url; s.loaderId = f.loaderId || null; }
+        }) : null,
+        q('Target.setAutoAttach', { autoAttach: true, waitForDebuggerOnStart: false, flatten: true }),
         this.recover && t.type === 'page' ? q('Network.enable', { maxTotalBufferSize: 0, maxResourceBufferSize: 0 }) : null])
         .then(async () => {
           // The slide rung reads a frame's URL from its own navigations; one that committed before Page.enable took
@@ -1500,7 +1534,10 @@ class Agent {
     if (!this.firstSite) this.firstSite = site;
     // The response the agent saw for this very document (a later navigation's may have come in).
     const doc = t.doc && t.doc.loaderId === t.loaderId ? t.doc : null;
-    const px = { px: this.recoverSwitches > 1, cf: this.recoverCf };
+    const px = { px: this.recoverSwitches > 1 || this.recoverPx, cf: this.recoverCf };
+    // PerimeterX's first-party page config counts as its own only where the org has browserBlockPerimeterX: the ladder
+    // alone reads the page as it did.
+    if (this.recoverPx && facts.pxConfig && !facts.px) facts.px = true;
     let c = classifyBlock(doc, facts, px);
     if (c && c.signal.startsWith('datadome_')) {
       const fr = await dataDomeFrame(this.c, t.targetId);
@@ -2355,8 +2392,8 @@ class Agent {
     try {
       ans = await this.solve(challenge).catch((e) => ({ error: e.message, code: 'solver_unavailable' }));
       gone = !!(ans && ans.solution) && ((!!ck && !!(this.targets.get(sessionId) || {}).leaving) || !await sameDocument(this.c, sessionId, cap));
-      // The same document, but its widget has not drawn the field the token goes in yet (READY).
-      early = !gone && !!ck && !!(ans && ans.solution) && !await takesToken(this.c, sessionId, cap);
+      // The same document, but its widget has not drawn the field the token goes in yet (READY), with the carry on or off.
+      early = !gone && !!(ans && ans.solution) && !await takesToken(this.c, sessionId, cap);
       if ((gone || early) && ck) this.keep(ck, cap, ans, view, t0);
     } finally {
       if (ck) { const n = (this.inflight.get(ck) || 1) - 1; if (n > 0) this.inflight.set(ck, n); else this.inflight.delete(ck); }
@@ -2377,6 +2414,16 @@ class Agent {
         if (m === 'advise') this.advise(view, t0);
       }
       return r;
+    }
+    // Without the carry, a token that answered before its widget drew its field waits for that field on this document
+    // (fieldOrTimeout); a document that went away meanwhile drops it, as below.
+    if (early && !ck) {
+      const w0 = Date.now();
+      const field = await this.fieldOrTimeout(sessionId, cap);
+      gone = !field;
+      early = false;
+      this.log(`captcha ${cap.type} on ${hostOf(cap.url)}: the token waited ${Date.now() - w0} ms for its widget's field (${field === 'drawn' ? 'drawn'
+        : field === 'held' ? 'not drawn within the hold: put in as before' : 'the page went on'})`);
     }
     // A solve takes seconds: the page may have moved on meanwhile. A token is put only into the
     // document it was asked for, or (CARRY_TYPES) into the same widget on the tab's next document of its host, once
@@ -2414,6 +2461,19 @@ class Agent {
       ...(opts.manual && cap.type === 'recaptcha_v3' ? { token: ans.solution.token } : {}) };
     this.report({ event: 'captcha.injected', ...r });
     return r;
+  }
+
+  /** Without the carry: a token that answered before its widget drew its response field (READY) waits for that field on
+   *  the document it was asked for, looked for every READY_STEP_MS, at most readyHoldMs. 'drawn' once the field is there,
+   *  'held' once the hold ran out on that document (the token then goes in as it did before: its callback, for a widget
+   *  no script draws); '' when the document went away meanwhile. */
+  async fieldOrTimeout(sessionId, cap) {
+    for (const end = Date.now() + this.readyHoldMs; ;) {
+      if (this.stopped || !await sameDocument(this.c, sessionId, cap)) return '';
+      if (await takesToken(this.c, sessionId, cap)) return 'drawn';
+      if (Date.now() >= end) return 'held';
+      await sleep(READY_STEP_MS);
+    }
   }
 
   /** Keeps a solve whose document went away (CARRY_TYPES) for the same widget on the tab's next document of its host,
@@ -2728,6 +2788,8 @@ async function main(argv) {
     recoverBudgetMs: Number.isInteger(cfg.recover_budget_ms) ? cfg.recover_budget_ms : RECOVER_BUDGET_MS,
     // Cloudflare's edge refusing the exit outright, where the control plane turned it on (browserBlockCloudflare).
     recoverCf: cfg.recover_cf === true,
+    // PerimeterX's press-and-hold challenge on a first page, one switch without the ladder (browserBlockPerimeterX).
+    recoverPx: cfg.recover_px === true,
     // The click rung where the control plane turned it on; a headful browser's display, when its socket is there.
     click: !once && cfg.click === true, display: fs.existsSync(X_SOCKET) ? X_DISPLAY : null,
     // The slide rung on DataDome's "slide right" CAPTCHA where the control plane turned it on.
@@ -2754,7 +2816,7 @@ async function main(argv) {
 }
 
 module.exports = { DETECT, VERDICT, BLOCK_FACTS, ANTI_BOT_COOKIE, CF_BARE_TEXT, classifyBlock, blockHeaders, retryAfterMs, retryUrl, startLine, IDLE_LINE, configAppears, nonceOf, Agent, controlPlane, connect, scanTarget, sameDocument, inject, inMainWorld, siteOf, DEFAULT_WAIT, WIDGET_CLICK_WAIT_MS, MOVE_AFTER, injectRecaptcha, injectTurnstile,
-  CARRY_TYPES, CARRY_MS, READY_WAIT_MS, SOLVE_CALL_MS, carryKey, frameNow,
+  CARRY_TYPES, CARRY_MS, READY_WAIT_MS, READY_HOLD_MS, SOLVE_CALL_MS, carryKey, frameNow,
   CF_FRAME, CAPTCHA_FRAME, TS_SITEKEY, CLICKS_PER_PAGE, CLICK_HOUR, CLICK_SITE_HOUR, checkboxOf, held, path, startPoint, offBox, xdoPath, TRACK, wmTakesPresses,
   SLIDE_PATH, DD_FRAME_PATH, SLIDE_HOUR, SLIDE_SITE_HOUR, slideFrameOf, sliderOf, dragPath,
   PLATFORM_SWITCHES, IDENTITY_FIELDS, platformSignal, refusedAgain, withIdentity, identityOf, currentFp, applyPlatformInGuest, readPlatformState, ddCheckFrame };

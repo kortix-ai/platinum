@@ -17,7 +17,9 @@ import (
 // change to the capability set has to change this test too.
 var wantPrivDrop = []string{"/usr/bin/setpriv", "--no-new-privs", "--inh-caps=-all", "--ambient-caps=-all", "--bounding-set=-all", "--"}
 
-var wantPrivDropVFIO = []string{"/usr/bin/setpriv", "--no-new-privs", "--inh-caps=-all", "--ambient-caps=-all", "--bounding-set=-all,+ipc_lock", "--"}
+// wantPinLimit goes in front of it for a 2048 MB launch with GPUs, instead of
+// CAP_IPC_LOCK: guest RAM + 64 MiB may be pinned, by this process alone.
+var wantPinLimit = []string{"/usr/bin/prlimit", "--memlock=2214592512"}
 
 // noPlatinumGroup pins chPrivDropGroup to "absent", so the setpriv argv the
 // tests spell out is the same on every machine (CI has no platinum group).
@@ -109,7 +111,7 @@ func TestLaunchCHPrivDropOnWrapsCHInSetpriv(t *testing.T) {
 	}{
 		{"boot", boot, wantPrivDrop},
 		{"restore", restore, wantPrivDrop},
-		{"vfio", gpu, wantPrivDropVFIO},
+		{"vfio", gpu, cat(wantPinLimit, wantPrivDrop)},
 	} {
 		cmd := launchCH("sbx1", 4, 2048, tc.chArgs)
 		if want := scopeLaunchArgv(t, cmd, 4, 2048, cat(tc.drop, []string{capFree}), tc.chArgs); !reflect.DeepEqual(cmd.Args, want) {
@@ -158,7 +160,7 @@ func TestEveryCHLaunchGoesThroughLaunchCH(t *testing.T) {
 			}
 		}
 	}
-	if src := readSrc(t, "cgroup.go"); strings.Count(src, "exe := chExecArgvAs(chArgs, id)") != 1 {
+	if src := readSrc(t, "cgroup.go"); strings.Count(src, "exe := withPinLimit(chExecArgvAs(id), chArgs, ramMb)") != 1 {
 		t.Fatal("launchCH must build both its scope and its direct launch from chExecArgvAs")
 	}
 }
@@ -441,7 +443,7 @@ func TestPrivDropAddsThePlatinumGroupWhenItExists(t *testing.T) {
 
 	chPrivDropGroup = func() (string, bool) { return "988", true }
 	want := []string{"/usr/bin/setpriv", "--groups=988", "--no-new-privs", "--inh-caps=-all", "--ambient-caps=-all", "--bounding-set=-all", "--"}
-	if got := chPrivDropPrefix(nil); !reflect.DeepEqual(got, want) {
+	if got := chPrivDropPrefix(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("with a platinum group:\n got %q\nwant %q", got, want)
 	}
 	if got := scopeTarget(cat([]string{"systemd-run", "--scope", "--"}, want, []string{"/x/cloud-hypervisor", "--api-socket", "a"})); got != "/x/cloud-hypervisor" {
@@ -449,7 +451,7 @@ func TestPrivDropAddsThePlatinumGroupWhenItExists(t *testing.T) {
 	}
 
 	chPrivDropGroup = func() (string, bool) { return "", false }
-	if got := chPrivDropPrefix(nil); !reflect.DeepEqual(got, wantPrivDrop) {
+	if got := chPrivDropPrefix(); !reflect.DeepEqual(got, wantPrivDrop) {
 		t.Fatalf("without one:\n got %q\nwant %q", got, wantPrivDrop)
 	}
 }

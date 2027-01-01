@@ -101,6 +101,7 @@ var notBytes = map[string]string{
 	"volimg/format.go:Entry.SameContent":                 "compares two entries",
 	"volimg/format.go:appendEntry":                       "index encoding",
 	"volimg/format.go:readEntry":                         "index decoding",
+	"volimg/pieces.go:fileRecipes":                       "the recipes (piece lists) of the image blocks a file's extents name; reads no file bytes, and its only caller LoadFilePieces calls the guard first",
 	"volimg/redact.go:RedactedUnits":                     "hashes the 4 KiB image units a redacted commit's changed files cover, to match and scrub them as raw units; never answered as a file (an image with inline_data is refused whole first)",
 	"volimg/redact.go:fileOwners":                        "block ownership accounting: which file covers a matched unit",
 	"volimg/redact.go:fileRanges":                        "block ownership accounting: the units an index's files cover",

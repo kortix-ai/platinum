@@ -235,9 +235,12 @@ func (c *chunkCache) fetch(sha, q string) ([]byte, int, error) {
 	f := &cfetch{done: make(chan struct{})}
 	c.flight[fk] = f
 	c.mu.Unlock()
-	resp, b, err := c.do("GET", "/chunk/"+sha+q, nil, nil)
-	f.err = err
-	if err == nil {
+	// The last flight may have ended after the caller looked in the cache.
+	if b := c.get(sha); b != nil {
+		f.data, f.code = b, 200
+	} else if resp, b, err := c.do("GET", "/chunk/"+sha+q, nil, nil); err != nil {
+		f.err = err
+	} else {
 		f.code = resp.StatusCode
 		if f.code == 200 {
 			// stored form (bare or codec envelope), named by the sha of the raw bytes

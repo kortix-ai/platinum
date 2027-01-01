@@ -361,6 +361,7 @@ func (v *Volume) sharedTxn(rtx Tx, os []*sgOp) (any, error) {
 	tx := newCacheTx(rtx)
 	now := time.Now().UnixNano()
 	outs := make(map[*sgOp]*sgOut, len(os))
+	fence := tx.Get(v.k.conversion()) // prefetch alongside operation records
 	recF := make([]Future, len(os))
 	for i, o := range os {
 		recF[i] = tx.Get(o.opKey)
@@ -377,6 +378,7 @@ func (v *Volume) sharedTxn(rtx Tx, os []*sgOp) (any, error) {
 	} else {
 		lead.prefetchOne(reqs[0])
 	}
+	must(fence) // cache for roCheck
 	var headF Future
 	head := func() string {
 		if headF == nil {

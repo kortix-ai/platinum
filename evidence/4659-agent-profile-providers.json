@@ -1,0 +1,68 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "agent-profile-providers",
+  "pr": 4659,
+  "commit": "e4a47649df11e5da3cdab040b54be5091e1e719f",
+  "claim": "Agent profiles hold keys for 7 more model providers, and a profile's region decides which host its key must reach: a key for the wrong region is refused with a 409.",
+  "metrics": [
+    {
+      "name": "model providers a profile can hold a key for",
+      "unit": "providers",
+      "before": 4,
+      "after": 11,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "local",
+      "source": "cd apps/api && bun -e 'const {PROVIDERS}=await import(\"./src/agentProfiles/catalog.ts\"); console.log(PROVIDERS.length)' at the parent commit and at this one"
+    },
+    {
+      "name": "key env names in the guest for a profile with 3 provider keys",
+      "unit": "env names",
+      "before": null,
+      "after": 5,
+      "n": 1,
+      "where": "local",
+      "source": "profiles.providers_env: `env` in the guest (AWS_BEARER_TOKEN_BEDROCK, OPENROUTER_API_KEY, ANTHROPIC_AUTH_TOKEN, GEMINI_API_KEY, GOOGLE_GENERATIVE_AI_API_KEY); private control plane and KVM host, both built from the top of the stack (dd0b8d8c56e6, which contains this commit), in a throwaway sandbox; run 20261221T011018-16d3a7"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/agentProfiles.providers.int.test.ts: the region picks the host the key must reach; Claude Code on an Anthropic-compatible endpoint",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/agentProfiles.providers.int.test.ts (fresh Postgres 16 with both migration lanes applied): 3 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the region setting and the per-agent endpoint removed from expand.ts: 1 pass, 2 fail. Creating the profile answers 409 secret_wrong_host where 201 is expected, and the guest gets ANTHROPIC_API_KEY where ANTHROPIC_AUTH_TOKEN is expected"
+    },
+    {
+      "id": "verify/giga/checks_agent_profiles.py::profiles.providers_env",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=/root/targets.json python3 giga.py run --target rig --cost light,heavy --match profiles.create_env,profiles.providers_env,profiles.key_order,profiles.chatgpt_login_file --parallel 1: PASS (the wrong-region refusal, then the guest env; 8.6 s, 1 sandbox)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "dd0b8d8c56e645e95745c9dc53488d59c0de0c95",
+      "result": "pass",
+      "detail": "profiles.providers_env passed on a real VM. A key for eu-west-1 was refused with 409 for the default region and taken for eu-west-1; the guest had AWS_REGION=eu-west-1, the OpenRouter base URL and no ANTHROPIC_API_KEY. Rig: private control plane and KVM host, both built from the top of the stack (dd0b8d8c56e6, which contains this commit), in a throwaway sandbox; run 20261221T011018-16d3a7.",
+      "source": "cd verify/giga && GIGA_TARGETS=/root/targets.json python3 giga.py run --target rig --cost light,heavy --match profiles.create_env,profiles.providers_env,profiles.key_order,profiles.chatgpt_login_file --parallel 1"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a model answer paid for by a real provider key at this commit",
+      "why": "the check uses made-up keys, so it proves what the guest holds and where a key may go, not a provider's reply"
+    },
+    {
+      "what": "the pre-prod gate",
+      "why": "it was not run for this stack; the feature is off by default and the release gate runs the same giga check before prod"
+    }
+  ],
+  "rollback": "flags.agent_profiles is off by default; or revert the PR. Migration 0265 only adds the provider_settings column, which older code never reads.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4659"
+  ]
+}

@@ -32,6 +32,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from datetime import datetime
 
 import gutil as g
 from core import Fail, Skip, check, clock
@@ -1240,6 +1241,79 @@ def expose_wake(ctx):
     code, row, _ = ctx.req("GET", f"/v1/sandboxes/{sid}")
     if not {8150, 8151} <= set((row or {}).get("exposedPorts") or []):
         raise Fail(f"exposures after stop/wake: {(row or {}).get('exposedPorts')}")
+
+
+def _last_start(ctx, sid):
+    """(the start's command, when the control plane recorded it running, what it restored): metadata.last_start."""
+    code, row, _ = ctx.req("GET", f"/v1/sandboxes/{sid}")
+    last = ((row or {}).get("metadata") or {}).get("last_start") or {}
+    if code != 200 or not last.get("at"):
+        raise Skip(f"GET of a woken sandbox -> {code} without metadata.last_start: its host agent does not report starts")
+    return last.get("command_id"), datetime.fromisoformat(last["at"].replace("Z", "+00:00")).timestamp(), last.get("restore")
+
+
+@check("network.visit_wake_noticed", "network", kind="correctness", cost="heavy")
+def visit_wake_noticed(ctx):
+    """A stopped sandbox answers the very first visit to its public port, each time, and 10 visits
+    at once are all answered. Reports how long after the sandbox ran the visitor had the answer
+    (visit_wake_notice_ms): from the time the control plane recorded, less what the answer to a
+    /start?wait_for_state=running takes, which is the network and the difference of the two clocks.
+    GIGA_VISIT_WAKES sets how many visits are timed (5)."""
+    code, body, _ = _create_raw(ctx, expose=[{"port": 8160, "public": True}])
+    if code not in (200, 201, 202) or not isinstance(body, dict) or not body.get("id"):
+        raise Fail(f"create with expose -> {code}: {str(body)[:200]}")
+    sid = body["id"]
+    ctx.wait_state(sid, {"running"}, timeout=180)
+    url = g.url_with_path(body["exposed"][0]["url"], "hello")
+    _need_edge(url)
+    _serve(ctx, sid, 8160, "woken")
+    _wait_edge(url, what="public port exposed at create")
+
+    def after_running(wake):
+        """Stop, wake, and the ms from running to `wake`'s answer on this clock; None when only the disk came back."""
+        g.stop(ctx, sid)
+        time.sleep(2)  # the routes that still say running
+        before = ((ctx.req("GET", f"/v1/sandboxes/{sid}")[1] or {}).get("metadata") or {}).get("last_start") or {}
+        wake()
+        answered = time.time()
+        command, at, restore = _last_start(ctx, sid)
+        if command == before.get("command_id"):
+            raise Fail(f"the wake recorded no start of its own: still {command}")
+        if restore == "disk_only":  # its server is gone with its memory: nothing to visit
+            ctx.note("a wake restored only the disk; not timed")
+            _serve(ctx, sid, 8160, "woken")
+            return None
+        return (answered - at) * 1000
+
+    def start():
+        code, b, _ = ctx.req("POST", f"/v1/sandboxes/{sid}/start?wait_for_state=running", {}, timeout=180)
+        if code != 200 or (b or {}).get("state") != "running":
+            raise Fail(f"start?wait_for_state=running -> {code}: {str(b)[:160]}")
+
+    def visit():
+        c, _, b = _edge(url, timeout=90)
+        # A cold boot has no server to answer; after_running tells the two apart.
+        if (c, b) != (200, b"woken") and _last_start(ctx, sid)[2] != "disk_only":
+            raise Fail(f"the first visit to a stopped sandbox -> {c} {b[:80]!r}, state {g.state_of(ctx, sid)!r}")
+
+    def crowd():
+        with cf.ThreadPoolExecutor(10) as pool:
+            for done in [pool.submit(visit) for _ in range(10)]:
+                done.result()
+
+    # The least of them: one that was answered late is no measure. Below 0 when this clock is behind.
+    starts = [ms for ms in (after_running(start) for _ in range(3)) if ms is not None]
+    if not starts:
+        raise Skip("every start restored only the disk: this host saves no memory")
+    baseline = min(starts)
+    visits = [ms - baseline for ms in (after_running(visit) for _ in range(int(os.environ.get("GIGA_VISIT_WAKES", "5")))) if ms is not None]
+    after_running(crowd)
+    for ms in visits:
+        ctx.time("visit_wake_notice", ms)
+    ctx.metric("visit_wake_notice_ms", [round(ms) for ms in visits])
+    ctx.metric("visit_wake_baseline_ms", round(baseline))
+    if visits:
+        ctx.metric("visit_wake_notice_mean_ms", round(sum(visits) / len(visits)))
 
 
 # ======================================================================= egress policy

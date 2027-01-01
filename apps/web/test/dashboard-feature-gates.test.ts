@@ -43,6 +43,7 @@ const GATED: Array<[string, string]> = [
   ['workers', 'cellRuntimeEnabled'],
   ['apps', 'appsEnabled'],
   ['runners', 'runnersEnabled'],
+  ['agents', 'agentProfilesEnabled'],
 ];
 
 describe('a flag-gated tab is conditional in the sidebar', () => {
@@ -73,6 +74,10 @@ describe('a flag-gated tab is conditional in the sidebar', () => {
       assert.ok(meGuard < flagGuard, `the !me guard must precede the ${feature} check`);
     });
   }
+});
+
+test('the Apps pages are mounted for one organization at a time (OfOrg, apps-pages.test.tsx)', () => {
+  assert.match(bodyArm('apps'), /h\(OfOrg, \{ org: me\.activeOrgId \}, body\)/);
 });
 
 describe('an ungated tab stays unconditional', () => {

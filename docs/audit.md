@@ -81,7 +81,7 @@ The log records management actions through the API and the dashboard. It also re
 | Prefix | Examples |
 |---|---|
 | `auth.` | `sign_up`, `sign_out`, `sign_in_failed`, `org_switched` |
-| `org.` | `create`, `member_invited`, `member_removed`, `member_role_updated` |
+| `org.` | `create`, `member_invited`, `member_removed`, `member_role_updated`, `renamed` |
 | `apikey.` | `created`, `revoked` |
 | `sandbox.` | `create`, `exec`, `run_code`, `start`, `stop`, `fork`, `snapshot`, `resize`, `expose`, `env_update`, `delete` |
 | `snapshot.` | `delete` |

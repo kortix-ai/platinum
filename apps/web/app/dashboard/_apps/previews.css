@@ -1,0 +1,75 @@
+/* The Previews tab (previews-page.tsx). Rows, facts and forms are those of apps.css. */
+
+/* the list, with the cost beside it */
+.ap-prs { display: grid; grid-auto-flow: dense; grid-template-columns: minmax(0, 1fr) 216px; align-items: start; gap: 28px 40px; }
+.ap-prs > .ui-alert { grid-column: 1 / -1; }
+.ap-prs-list { grid-column: 1; }
+.ap-prs-side { grid-column: 2; position: sticky; top: calc(var(--dx-top) + 24px); display: flex; flex-direction: column; gap: 24px; }
+.ap-prs-cost { display: flex; flex-direction: column; align-items: flex-start; gap: 4px; margin: 0; font-size: 13px; line-height: 20px; color: var(--dx-muted); }
+.ap-prs-cost strong { font-size: 28px; line-height: 36px; font-weight: 500; letter-spacing: -.01em; color: var(--dx-strong); }
+
+/* a pull request: what became of it, its number, its title and why, its state and age, and what can be done */
+.ap-prs .ap-pr { grid-template-columns: 18px var(--ap-pr-n) minmax(0, 1fr) 72px 60px auto; min-height: 52px; padding-block: 8px; }
+.ap-pr > * { grid-row: 1; }
+.ap-pr-meta { display: contents; }
+.ap-pr-n { grid-column: 2; }
+.ap-pr-main { grid-column: 3; display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 12px; min-width: 0; line-height: 20px; text-wrap: pretty; }
+.ap-pr-main .ap-danger { color: var(--dx-red); }
+.ap-pr-title { min-width: 0; font-size: 14px; color: var(--dx-text); overflow-wrap: anywhere; }
+.ap-pr-title:hover { text-decoration: underline; text-underline-offset: 4px; text-decoration-color: var(--dx-line-strong); }
+.ap-pr-title:focus-visible { outline: 2px solid var(--ui-accent); outline-offset: 2px; }
+.ap-pr .ap-row-state { grid-column: 4; }
+.ap-pr .ap-row-age { grid-column: 5; }
+.ap-pr-act { grid-column: 6; display: flex; justify-content: flex-end; align-items: center; gap: 4px; min-width: 124px; }
+.ap-pr-act .ui-btn:not([data-icon]) { min-width: 88px; }
+
+/* the setup */
+.ap-pr-back { margin: -4px 0 -12px -13px; }
+.ap-form > .ap-prs-price { gap: 4px; font-size: 13px; line-height: 20px; color: var(--dx-muted); }
+.ap-prs-price > p { margin: 0; }
+.ap-prs-price strong { font-weight: 500; color: var(--dx-text); }
+.ap-prs-sum { font-size: 15px; }
+.ap-prs-sum strong { margin-inline: 4px; font-size: 32px; line-height: 44px; letter-spacing: -.01em; color: var(--dx-strong); }
+.ap-prs-price > .ap-more { margin-top: 12px; border-bottom: 1px solid var(--dx-line); }
+.ap-form .ap-pr-facts { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.ap-more .ap-pr-facts { padding-top: 0; border-top: 0; }
+.ap-pr-facts dd { align-items: flex-start; gap: 6px; }
+.ap-pr-facts dd > :is(svg, span[aria-hidden]) { flex: none; margin-top: 2px; color: var(--dx-muted); }
+.ap-pr-facts dd > span:last-child { min-width: 0; overflow-wrap: anywhere; }
+.ap-pr-warn { display: flex; gap: 8px; margin: -4px 0 0; font-size: 13px; line-height: 20px; color: var(--dx-orange); text-wrap: pretty; }
+.ap-pr-warn svg { flex: none; margin-top: 2px; }
+.ap-pr-vars { display: flex; flex-direction: column; gap: 16px; }
+.ap-pr-own { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; font-size: 13px; color: var(--dx-muted); }
+.ap-pr-own span { margin-right: 4px; }
+.ap-pr-own code { font-family: var(--font-mono); font-size: 12px; }
+
+/* the tones are too light for text on white */
+html.pt-boot-light .ap-pr-main .ap-danger { color: #c01f1e; }
+html.pt-boot-light :is(.ap-pr-main .ap-warn, .ap-pr-warn) { color: #a14e00; }
+
+@media (max-width: 1179px) {
+  .ap-prs { grid-template-columns: minmax(0, 1fr); }
+  .ap-prs-list, .ap-prs-side { grid-column: 1; }
+  .ap-prs-side { position: static; flex-direction: row-reverse; align-items: center; justify-content: space-between; }
+  .ap-prs-cost { flex-flow: row wrap; align-items: baseline; gap: 0 12px; }
+}
+@media (max-width: 1023px) {
+  .ap-prs .ap-pr { grid-template-columns: 18px minmax(0, 1fr) auto; align-items: start; gap: 4px 12px; padding-block: 12px; }
+  .ap-pr > svg { margin-top: 1px; }
+  .ap-pr-main { grid-column: 2; }
+  .ap-pr-meta { grid-column: 2; grid-row: 2; display: flex; gap: 12px; }
+  .ap-pr-act { grid-column: 3; grid-row: 1 / span 2; }
+}
+@media (max-width: 767px) {
+  .ap-prs-side { gap: 12px; }
+  .ap-prs-cost { flex-direction: column; gap: 0; }
+  .ap-pr-act { min-width: 0; }
+  .ap-pr-act .ui-btn:not([data-icon]) { width: 32px; min-width: 0; padding: 0; }
+  .ap-pr-act .ui-btn:not([data-icon]) > span { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
+  .ap-form .ap-pr-facts { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  /* Two buttons beside the text would leave it no room. */
+  .ap-pr-note { grid-template-columns: 16px minmax(0, 1fr); }
+  .ap-pr-note > [data-slot='alert-action'] { grid-area: 3 / 2; justify-self: start; margin-top: 8px; }
+  /* The way to a preview's deployment is longer than a phone is wide. */
+  .ap-crumbs:has(> :nth-child(5)) { flex-wrap: wrap; }
+}

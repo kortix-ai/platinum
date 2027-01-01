@@ -1,0 +1,91 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-sdk-ts",
+  "pr": 4752,
+  "commit": "3964d8661a50024a0c1a5d554930d642c57e21ce",
+  "claim": "The TypeScript SDK covers all 27 Apps API calls a client makes, where it covered 0, and sends a change once where a plain request sent it 4 times.",
+  "metrics": [
+    {
+      "name": "Apps API calls a client makes that the SDK has a method for",
+      "unit": "calls",
+      "before": 0,
+      "after": 27,
+      "n": 27,
+      "where": "local",
+      "source": "the operations of the Apps reference (apps/openapi b972a20df, and its custom domains) without the GitHub webhook and callback, against the methods of AppsClient; on main 313c9cfb4 there is no client.apps"
+    },
+    {
+      "name": "times one deploy is sent when the API answers each try with 503 unavailable",
+      "unit": "requests",
+      "before": 4,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "a counting fetch: Platinum.request('POST', '/v1/apps/app_1/deploy') before, apps.deploy('app_1') after, both with the client's default retries"
+    },
+    {
+      "name": "create from an image until waitForLive answers",
+      "unit": "s",
+      "after": 21.1,
+      "n": 1,
+      "where": "local",
+      "source": "apps.create with nginx:1.27-alpine and waitForLive on a local stack with a host agent in a KVM VM"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps.py::apps.sdk_ts",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.sdk_ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the SDK of main 7f1d7cd0d the script stops at its first call, pt.apps.create: there is no pt.apps"
+    },
+    {
+      "id": "packages/sdk-ts/test/apps.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/apps.test.ts: 20 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "each undone alone fails a test: sending changes with the retrying request (a 503 resends them), following redirects (the second server gets the body on 307 and 308), exec without its own timeout, and an edit of only the access settings (refused as naming no field)"
+    },
+    {
+      "id": "packages/sdk-ts/test/apps-domains.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/apps-domains.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages/sdk-ts (whole suite) + build",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun run build && bun test, one process per file: 34 files, 576 pass, 2 skip, 0 fail",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "3964d8661a50024a0c1a5d554930d642c57e21ce",
+      "result": "pass",
+      "detail": "apps.sdk_ts passed on a local stack with a real host agent in a KVM VM. The built package in Node passed 31 of 31 steps there on another app: sleep and name without a release, exec with a timeout and a missing program, deploy again, a release that failed its health check and threw while the app kept answering, roll back, resume deploy on push, stop, start, restart, logs, a custom domain added, refused as unverified and removed.",
+      "source": "the command in tests[], and a script of 31 checks on the built dist/index.js"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge"
+    },
+    {
+      "what": "numbers from Development and production",
+      "why": "no organization there is granted Apps for this test, and Apps is off in production"
+    },
+    {
+      "what": "a custom domain verified with real DNS",
+      "why": "the local stack has no public DNS; the refusal without records was tested"
+    }
+  ],
+  "rollback": "Revert the commit. Nothing is stored and no server code changes; the package is published only by a release tag."
+}

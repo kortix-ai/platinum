@@ -174,6 +174,12 @@ func guestGuardInstall(lim vmRateLimits) string {
     gc=
     [ -n "$gp" ] && read -r gc 2>/dev/null < /proc/$gp/comm
     if [ "$have" != "$v" ] || [ "$gc" != pt-guard ]; then
+      # Into pt-control first, when it exists: the tmpfs pages written here
+      # (the guard, its sleep) are charged to it and never swapped; a current
+      # agent starts this exec in pt-work. The guard's sweep moves this shell
+      # back. A first install (no pt-control yet, the guard makes it) charges
+      # them where the exec runs, as before.
+      [ -d /sys/fs/cgroup/pt-control ] && echo $$ > /sys/fs/cgroup/pt-control/cgroup.procs 2>/dev/null
       cat > /run/pt/pt-guard.new <<'PTGUARD'
 %s
 PTGUARD

@@ -54,6 +54,60 @@ export function buildCsr(name: string, key: KeyObject, publicKey: KeyObject): Ui
   return seq(info, seq(oid(OID.ecdsaWithSha256)), tlv(0x03, cat(Uint8Array.from([0]), signature)));
 }
 
+// UTCTime (RFC 5280 4.1.2.5.1: YYMMDDHHMMSSZ) for 1950-2049; GeneralizedTime after.
+const time = (ms: number): Uint8Array => {
+  const iso = new Date(Math.floor(ms / 1000) * 1000).toISOString(); // 2026-12-11T10:00:00.000Z
+  const digits = iso.slice(0, 19).replace(/[-T:]/g, '');           // 20261211100000
+  const year = Number(digits.slice(0, 4));
+  return year < 2050 ? tlv(0x17, new TextEncoder().encode(digits.slice(2) + 'Z'))
+    : tlv(0x18, new TextEncoder().encode(digits + 'Z'));
+};
+const EXT = {
+  basicConstraints: [0x55, 0x1d, 0x13],
+  keyUsage: [0x55, 0x1d, 0x0f],
+};
+const critical = tlv(0x01, [0xff]);
+
+/**
+ * A self-signed X.509 v3 certificate (DER) for `name`, for `key` (EC P-256): the host edge's
+ * control-plane TLS listener (cpTls.ts). The control plane pins it as the only trust anchor for
+ * that host, so it is its own CA (basicConstraints CA:TRUE, critical: Bun's TLS client refuses a
+ * self-signed CA:FALSE anchor in fetch, setup-vsock-rpc.sh), with keyUsage digitalSignature and
+ * keyCertSign and one subjectAltName dNSName.
+ */
+export function buildSelfSignedCert(name: string, key: KeyObject, publicKey: KeyObject, opts: { notBefore: number; notAfter: number; serial: Uint8Array }): Uint8Array {
+  if (!isCsrName(name) || name.startsWith('*.')) throw new Error(`not a DNS name for a certificate: ${JSON.stringify(name)}`);
+  const ascii = new TextEncoder().encode(name);
+  const dn = seq(set(seq(oid(OID.commonName), tlv(0x0c, ascii))));
+  const spki = new Uint8Array(publicKey.export({ type: 'spki', format: 'der' }));
+  // A positive INTEGER: the top bit clear, and no leading zero byte.
+  const serial = Uint8Array.from(opts.serial.slice(0, 16));
+  serial[0] = (serial[0]! & 0x7f) || 0x01;
+  const alg = seq(oid(OID.ecdsaWithSha256));
+  const extensions = seq(
+    seq(oid(EXT.basicConstraints), critical, tlv(0x04, seq(tlv(0x01, [0xff])))),
+    // digitalSignature (bit 0) and keyCertSign (bit 5): 10000100, 2 unused bits.
+    seq(oid(EXT.keyUsage), critical, tlv(0x04, tlv(0x03, [0x02, 0x84]))),
+    seq(oid(OID.subjectAltName), tlv(0x04, seq(tlv(0x82, ascii)))),
+  );
+  const tbs = seq(
+    tlv(0xa0, tlv(0x02, [2])),            // version v3
+    tlv(0x02, serial),
+    alg,
+    dn,                                   // issuer: itself
+    seq(time(opts.notBefore), time(opts.notAfter)),
+    dn,
+    spki,
+    tlv(0xa3, extensions),
+  );
+  const signature = new Uint8Array(sign('sha256', tbs, { key, dsaEncoding: 'der' }));
+  return seq(tbs, alg, tlv(0x03, cat(Uint8Array.from([0]), signature)));
+}
+
+/** PEM of a DER certificate. */
+export const certPem = (der: Uint8Array): string =>
+  `-----BEGIN CERTIFICATE-----\n${Buffer.from(der).toString('base64').match(/.{1,64}/g)!.join('\n')}\n-----END CERTIFICATE-----\n`;
+
 export type HostKey = { privatePem: string; csrDer: Uint8Array; spkiSha256: string };
 
 /** A new P-256 key and its CSR for `name`. The private key comes back as PKCS#8 PEM, for a 0600 file. */

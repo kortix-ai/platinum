@@ -11,7 +11,7 @@ With the operator credential and host access: the flag is switched on for the ch
 fresh browser names its template in the host-agent journal ("<sbx> template-hot <template>"), and that template
 is recaptured on the same host (POST /internal/admin/templates/<id>/capture?host=<host>). The new capture must
 carry the page-cache-kept mark and the densify-wanted marker, its rootfs must become fully allocated in at most
-MAX_EXTENTS extents, and the host must not log the densify as skipped after the flag went on. A host read that
+at most one extent per MIN_MEAN_EXTENT bytes (extent_limit), and the host must not log the densify as skipped after the flag went on. A host read that
 answers nothing fails.
 """
 import re
@@ -25,7 +25,17 @@ from checks_browsers import _create_running, _operator_key, browsers_on, failure
 FLAG = "flags.browser_template_densify"
 CAPTURE_WAIT_S = 900   # boot, capture condition and snapshot of a browser builder
 DENSE_WAIT_S = 1800    # one 10 GiB O_DIRECT copy at idle I/O priority, behind any copy already queued
-MAX_EXTENTS = 64       # dense copies here are 1-13 extents; the sparse captures they replace ~2,300
+# A fork's reflink walks every extent (~50 us each). A dense copy is held to one extent per MIN_MEAN_EXTENT bytes on
+# average, never fewer than MIN_EXTENT_LIMIT allowed: what the data root's free space can give it (Dev XFS host 2026-12-11,
+# 1 GiB with a writer beside it: 21 extents preallocated, 71-84 without). The sparse captures it replaces: ~2,300.
+MIN_EXTENT_LIMIT = 64
+MIN_MEAN_EXTENT = 32 << 20
+
+
+def extent_limit(apparent):
+    """The most extents a dense copy of `apparent` bytes may have."""
+    return max(MIN_EXTENT_LIMIT, apparent // MIN_MEAN_EXTENT)
+
 # The host's id: HOST_ID_FILE's default, the id file prod hosts carry, or HOST_ID in host.env.
 HOST_ID = ("cat /var/lib/platinum/host-id 2>/dev/null || cat /etc/platinum/host-id 2>/dev/null || "
            "sed -n 's/^HOST_ID=//p' /etc/platinum/host.env 2>/dev/null | head -1")
@@ -45,24 +55,33 @@ def _flag(ctx, key, method, value=None):
     return b.get("old") if isinstance(b, dict) else None
 
 
-def _host(ctx, sid, cmd):
-    out = g.host_ssh(f"sudo -n sh -c {shlex.quote(cmd)}", timeout=60, ctx=ctx, sid=sid) or ""
-    if not out.strip():
-        raise Fail(f"the host answered nothing to {cmd[:60]!r} (ssh or sudo failed)")
-    return out.strip()
+def _on(hk, cmd):
+    """cmd as root on the host hk = (user@host, key): what it printed. Every command here exits 0 when it
+    worked (the greps end in `|| true`), so a non-zero exit is ssh or sudo failing, reported as that."""
+    r = g._ssh(hk[0], hk[1], f"sudo -n sh -c {shlex.quote(cmd)}", 60)
+    if r.returncode != 0:
+        raise Fail(f"{hk[0]}: {cmd[:60]!r} exited {r.returncode}: {(r.stderr or '').strip()[:200]}")
+    return (r.stdout or "").strip()
 
 
-def _template_of(ctx, sid):
+def _host(hk, cmd):
+    out = _on(hk, cmd)
+    if not out:
+        raise Fail(f"{hk[0]} answered nothing to {cmd[:60]!r} (ssh or sudo failed)")
+    return out
+
+
+def _template_of(hk, sid):
     def read():
-        out = g.host_ssh("sudo -n journalctl -u platinum-host-agent --since '-30min' --no-pager -o cat | "
-                         f"grep -F {shlex.quote(sid + ' template-hot ')} || true", timeout=60, ctx=ctx, sid=sid) or ""
+        out = _on(hk, "journalctl -u platinum-host-agent --since '-30min' --no-pager -o cat | "
+                      f"grep -F {shlex.quote(sid + ' template-hot ')} || true")
         m = re.search(rf"{re.escape(sid)} template-hot (\S+)", out)
         return m.group(1) if m else None
     return g.until(read, 30, 2, f"{sid}'s template-hot line (its template) in the host-agent journal")
 
 
-def _state(ctx, sid, name):
-    out = _host(ctx, sid, STATE.format(name=name)).split()
+def _state(hk, name):
+    out = _host(hk, STATE.format(name=name)).split()
     if out[0] == "missing":
         return None
     if len(out) != 6:
@@ -74,7 +93,7 @@ def _state(ctx, sid, name):
 @check("browsers.dense_template_clone", "browsers", kind="correctness", cost="heavy", serial=True)
 def browsers_dense_template_clone(ctx):
     """With flags.browser_template_densify on, a browser template recaptured on a host is densified there: fully
-    allocated, at most MAX_EXTENTS extents, never logged as skipped. Needs the operator credential and host access."""
+    allocated, at most one extent per MIN_MEAN_EXTENT bytes (extent_limit), never logged as skipped. Needs the operator credential and host access."""
     key = _operator_key(ctx)
     if not key:
         raise Skip(f"no operator credential (meta.admin_key_file) to switch {FLAG} on for the check")
@@ -84,8 +103,11 @@ def browsers_dense_template_clone(ctx):
         with browsers_on(ctx), failure_metric(ctx):
             bid, sid, _ = _create_running(ctx, {"console_events": True})
             try:
-                name = _template_of(ctx, sid)
-                host_id = _host(ctx, sid, HOST_ID).split()[0]
+                # The browser's host, found by its VM directory while it still has one: every later command
+                # runs there by address (a lookup by the deleted browser's id finds no host, 2026-12-11 gate).
+                hk = g.sandbox_host(ctx, sid)
+                name = _template_of(hk, sid)
+                host_id = _host(hk, HOST_ID).split()[0]
                 tpl = name[len("stateful-"):] if name.startswith("stateful-") else name
             finally:
                 ctx.req("DELETE", f"/v1/browsers/{bid}", timeout=120)
@@ -95,7 +117,7 @@ def browsers_dense_template_clone(ctx):
                 raise Fail(f"recapture of {tpl} on {host_id} -> {code}: {str(b)[:160]}")
 
             def captured():
-                st = _state(ctx, sid, name)
+                st = _state(hk, name)
                 return st if st and st["built"] >= flipped else None
             st = g.until(captured, CAPTURE_WAIT_S, 10, f"{name} recaptured on {host_id} after the flag went on")
             if not st["kept"]:
@@ -104,17 +126,20 @@ def browsers_dense_template_clone(ctx):
                 raise Fail(f"{name}: recaptured with {FLAG} on but without the densify-wanted marker (the payload did not ask)")
 
             def dense():
-                skipped = g.host_ssh(f"sudo -n journalctl -u platinum-host-agent --since @{flipped} --no-pager -o cat | "
-                                     f"grep -F {shlex.quote('densify ' + name + ' skipped')} || true", timeout=60, ctx=ctx, sid=sid) or ""
+                skipped = _on(hk, f"journalctl -u platinum-host-agent --since @{flipped} --no-pager -o cat | "
+                                  f"grep -F {shlex.quote('densify ' + name + ' skipped')} || true")
                 if skipped.strip():
                     raise Fail(f"the host skipped densifying {name}: {skipped.strip().splitlines()[-1][:200]}")
-                cur = _state(ctx, sid, name)
+                cur = _state(hk, name)
                 if cur:
                     ctx.note(f"{name}: {cur['allocated'] >> 20} of {cur['apparent'] >> 20} MiB allocated, {cur['extents']} extents")
                 return cur if cur and cur["allocated"] >= cur["apparent"] else None
             end = g.until(dense, DENSE_WAIT_S, 15, f"{name}'s rootfs dense on {host_id}")
-            if end["extents"] > MAX_EXTENTS:
-                raise Fail(f"{name}: dense but {end['extents']} extents (at most {MAX_EXTENTS}): a fork's reflink still walks them")
+            limit = extent_limit(end["apparent"])
+            if end["extents"] > limit:
+                raise Fail(f"{name}: dense but {end['extents']} extents in {end['apparent'] >> 20} MiB (at most {limit}, one per "
+                           f"{MIN_MEAN_EXTENT >> 20} MiB): a fork's reflink still walks them, unless the data root's free space is that "
+                           f"fragmented (xfs_db -r -c 'freesp -s' on the host tells)")
     except BaseException:
         try:
             _flag(ctx, key, "PUT", old) if old is not None else _flag(ctx, key, "DELETE")

@@ -698,6 +698,7 @@ def direct_io_parallel_reads_back(ctx):
         if not r.get("whole") or r.get("bad") or r.get("n") != 4000:
             raise Fail(f"direct I/O on a shared volume read back wrong bytes: {r}")
         ctx.metric("shared_direct_4k_16t_iops", float(r["iops"]))
+    _run(ctx, body)
 
 
 FSYNC_WRITE = """import hashlib, os, random, statistics, time
@@ -812,14 +813,117 @@ for name, sha in sorted(want.items()):
 print(json.dumps({"bad": bad, "n": len(want)}))"""
 
 
+# A file written in 4 KiB pieces (the guest joins them) and read back by its writer (from the guest's
+# own pages), then again after another host changed one byte of it at the same size.
+PIECES_WRITE = """import hashlib, json, os, sys, time
+p, mib = sys.argv[1], int(sys.argv[2])
+data = os.urandom(mib << 20)
+t = time.time()
+fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
+for i in range(0, len(data), 4096):
+    if os.write(fd, data[i:i + 4096]) != 4096:
+        raise SystemExit("short write")
+os.close(fd)
+w = time.time() - t
+t = time.time()
+got = open(p, "rb").read()
+r = time.time() - t
+print(json.dumps({"sha": hashlib.sha256(data).hexdigest(), "own": hashlib.sha256(got).hexdigest(),
+                  "write_mibps": round(mib / w, 1), "read_mibps": round(mib / r, 1)}))"""
+
+PIECES_FLIP = """import hashlib, json, os, sys
+p = sys.argv[1]
+fd = os.open(p, os.O_RDWR)
+before = hashlib.sha256(open(p, "rb").read()).hexdigest()
+b = os.pread(fd, 1, 5000000)
+os.pwrite(fd, bytes([b[0] ^ 255]), 5000000)
+os.close(fd)
+print(json.dumps({"before": before, "after": hashlib.sha256(open(p, "rb").read()).hexdigest()}))"""
+
+PIECES_SEE = """import hashlib, sys, time
+p, want, by = sys.argv[1], sys.argv[2], time.time() + 10
+while hashlib.sha256(open(p, "rb").read()).hexdigest() != want:
+    if time.time() > by:
+        raise SystemExit("stale")
+    time.sleep(0.05)
+print("fresh")"""
+
+
+def _pieces(ctx, w, r):
+    def run(sbx, name, code, args):
+        ctx.exec(sbx, f"cat > /tmp/{name}.py <<'PYEOF'\n{code}\nPYEOF")
+        out, _, _ = ctx.exec(sbx, f"python3 /tmp/{name}.py {MNT}/pieces {args} 2>&1", timeout_ms=600000)
+        return out.strip()
+
+    def parsed(out, who):
+        try:
+            return json.loads(out.splitlines()[-1])
+        except (ValueError, IndexError):
+            raise Fail(f"{who}: {out[:200]!r}")
+    res = parsed(run(w, "piecesw", PIECES_WRITE, "64"), "the writer of 4 KiB pieces")
+    if res["own"] != res["sha"]:
+        raise Fail("a file written in 4 KiB pieces reads back wrong in the sandbox that wrote it")
+    ctx.metric("shared_4k_pieces_write_mibps", res["write_mibps"])
+    ctx.metric("shared_own_file_read_mibps", res["read_mibps"])
+    out = run(r, "piecess", PIECES_SEE, res["sha"])
+    if out != "fresh":
+        raise Fail(f"the other host does not read the 4 KiB pieces after the close: {out[:200]!r}")
+    flip = parsed(run(r, "piecesf", PIECES_FLIP, ""), "the sandbox that changes one byte")
+    out = run(w, "piecess", PIECES_SEE, flip["after"])
+    if out != "fresh":
+        raise Fail(f"the writer still reads its own old bytes 10 s after another host changed the file: {out[:200]!r}")
+
+
+QUIET_OPENS = """import json, multiprocessing, os, sys, time
+d = sys.argv[1]
+def busy(i, until):
+    fd, b, off = os.open(f"{d}/busy{i}", os.O_WRONLY | os.O_CREAT, 0o644), bytes(4096), 0
+    while time.time() < until:
+        os.pwrite(fd, b, off)
+        off = (off + 4096) % (64 << 20)
+    os.close(fd)
+open(f"{d}/quiet", "w").write("quiet")
+until = time.time() + 8
+ps = [multiprocessing.Process(target=busy, args=(i, until)) for i in range(4)]
+[p.start() for p in ps]
+time.sleep(1)
+took, end = [], time.time() + 5
+while time.time() < end and len(took) < 500:
+    t = time.time()
+    os.close(os.open(f"{d}/quiet", os.O_RDONLY))
+    took.append(time.time() - t)
+[p.join() for p in ps]
+took.sort()
+print(json.dumps({"n": len(took), "p50_ms": round(took[len(took) // 2] * 1e3, 3),
+                  "failed": [p.exitcode for p in ps if p.exitcode]}))"""
+
+
+def _quiet(ctx, w):
+    """Programs that keep writing other files do not hold up the open of one."""
+    ctx.exec(w, f"cat > /tmp/quiet.py <<'PYEOF'\n{QUIET_OPENS}\nPYEOF")
+    out, _, _ = ctx.exec(w, f"python3 /tmp/quiet.py {MNT} 2>&1", timeout_ms=120000)
+    try:
+        res = json.loads(out.strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        raise Fail(f"opening a file while others are written: {out[:200]!r}")
+    if res["failed"]:
+        raise Fail(f"a writer failed while another file was opened: {res}")
+    ctx.metric("shared_open_beside_writers_p50_ms", res["p50_ms"])
+    if res["p50_ms"] > 250:
+        raise Fail(f"opening a file took {res['p50_ms']} ms at the median while 4 programs wrote other files")
+
+
 @check("volume.shared.bulk_writes_read_back", "volume", kind="correctness", cost="heavy", serial=True, needs=("fleet",))
 def bulk_writes_read_back(ctx):
     """A writer on one host writes a 512 MiB file (1 MiB writes of unique random bytes, one fsync)
     and 64 files of 4 MiB (each published at close); a sandbox on another host must read every
     byte back (sha256 per file). Each file is a run of whole chunks, PUT through the chunk path a
     metad pair streams to its peer and uploads once (hosts/sharedfs/internal/metad/pair.go).
-    Metrics: shared_bulk_512m_write_mibps (write to the end of the fsync) and
-    shared_bulk_4m_files_per_s."""
+    The writer then writes a file in 4 KiB pieces and reads it back, and reads it again after the
+    other host changed one byte of it (_pieces). Last, four programs write files in 4 KiB pieces and
+    the open of another file must not wait for them (_quiet).
+    Metrics: shared_bulk_512m_write_mibps (write to the end of the fsync), shared_bulk_4m_files_per_s,
+    shared_4k_pieces_write_mibps, shared_own_file_read_mibps and shared_open_beside_writers_p50_ms."""
     def body(vols):
         hosts = _need_hosts(ctx, 2)[:2]
         v = _volume(ctx, vols, "bulk")
@@ -843,6 +947,8 @@ def bulk_writes_read_back(ctx):
         if chk["bad"] or chk["n"] != 65:
             raise Fail(f"the sandbox on {hosts[1]} read wrong bytes in {chk['bad'][:5]} of the {chk['n']} files "
                        f"{hosts[0]} wrote")
+        _pieces(ctx, w, r)
+        _quiet(ctx, w)
     _run(ctx, body)
 
 
@@ -921,6 +1027,7 @@ def sqlite_two_hosts(ctx):
                 raise Fail(f"check on {h}: {out[:200]!r}")
             if chk["integrity"] != ["ok"] or chk["bad"]:
                 raise Fail(f"on {h}: integrity {chk['integrity']}, writers missing acked commits {chk['bad']} (expected {expect})")
+    _run(ctx, body)
 
 
 CRREAD = """import os,time

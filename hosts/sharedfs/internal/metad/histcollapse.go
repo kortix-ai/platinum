@@ -535,6 +535,12 @@ func setGCFloor(kv KV, k *keys, cutoff []byte) error {
 // checkHistFloor: every layer this point-in-time read uses must be read at
 // or above that layer's history floor, or at one of its pins.
 func (c *txc) checkHistFloor() error {
+	return c.checkFloor(false)
+}
+
+// Only reads can use the idle-head exception. Creating a pin below the
+// floor while GC is already running needs the original, stricter check.
+func (c *txc) checkFloor(read bool) error {
 	if c.at == nil {
 		return nil
 	}
@@ -550,7 +556,16 @@ func (c *txc) checkHistFloor() error {
 			continue
 		}
 		fl := must(fs[i])
-		if fl == nil || bytes.Compare(l.at, fl) >= 0 || c.isPin(l.k, l.at) {
+		if fl == nil || bytes.Compare(l.at, fl) >= 0 {
+			continue
+		}
+		// An idle volume's last write can predate the GC horizon. Its current
+		// state still exists. Check the exact head in this read transaction,
+		// on every request, and keep checking ancestor layers independently.
+		if read && i == 0 && bytes.Equal(l.at, must(c.tx.Get(l.k.head()))) {
+			continue
+		}
+		if c.isPin(l.k, l.at) {
 			continue
 		}
 		return fail(wire2.ESTALE, "history before %x was collected (read point %x)", fl, l.at)

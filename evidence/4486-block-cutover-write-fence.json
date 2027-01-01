@@ -1,0 +1,52 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "block-cutover-write-fence",
+  "pr": 4486,
+  "commit": "3836a38926ad2878ad005e58b7b04535fb197dee",
+  "claim": "Passing retention and cutover integration cases changed from 5 to 6.",
+  "metrics": [
+    {
+      "name": "Passing retention and cutover integration cases",
+      "unit": "tests",
+      "before": 5,
+      "after": 6,
+      "n_before": 6,
+      "n_after": 6,
+      "where": "local",
+      "source": "cd apps/api && bun test src/vol/driveToShared.retention.int.test.ts"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/driveToShared.retention.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/driveToShared.retention.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The API write prepared before cutover resolved when the test expected rejection."
+    },
+    {
+      "id": "verify/giga/checks_volume_convert.py::volume.convert.drive_to_shared",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 giga.py run --target bench --match volume.convert.drive_to_shared on the combined rig, run 20261212T015633-37b5be",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "3836a38926ad2878ad005e58b7b04535fb197dee",
+      "result": "pass",
+      "detail": "All six tests passed against PostgreSQL 16. On the combined local stack k6 verified 1024 writes across 12 moves with 32 writers.",
+      "source": "cd apps/api && bun test src/vol/driveToShared.retention.int.test.ts on Jang using the combined local volume branches"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Preproduction gate and live Development behavior",
+      "why": "Validation used isolated local services. Managed sandbox reattachment remains unverified."
+    }
+  ],
+  "rollback": "Pause conversions and drain active writes before reverting the change. Keep existing volume fences in force."
+}

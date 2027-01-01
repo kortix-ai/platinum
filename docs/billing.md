@@ -23,7 +23,7 @@ Every meter below draws from the organization balance. A month is 730 hours.
 | Egress | $0.04 per GiB | The data a sandbox sends to the internet |
 | Residential proxy | $8 per GiB | The traffic through the residential proxy, both directions |
 | Template builds | $0.0018 per build-minute | The run time of each template build, per second |
-| Inference | per model | The tokens of each request. See [Inference](inference.md). |
+| AI Gateway | per model | The tokens of each request. See [AI Gateway](inference.md). |
 | Scratch disks | $0.000036 per GiB-hour ($0.0263 per GiB-month) | The bytes a scratch disk holds on its host. Proposed rate: scratch disks are not generally available. |
 | Worker storage | $0.000082 per GiB-hour ($0.0599 per GiB-month) | The bytes in each Worker's storage folder. Recorded at $0 until Platinum announces the charge. |
 | Legacy volume snapshots | $0.000055 per GiB-hour ($0.0402 per GiB-month) | Snapshots of the retired volume engines. None bill today. |
@@ -71,7 +71,7 @@ A build bills the run time of its last attempt. Time in the queue does not bill.
 | Disk | The sandbox is deleted. Archive it to halve the rate. |
 | Snapshot | You delete the snapshot or its sandbox |
 | Volume | You delete the volume |
-| Egress, residential proxy, inference | Nothing is sent |
+| Egress, residential proxy, AI Gateway | Nothing is sent |
 
 ## Add credits
 
@@ -83,13 +83,17 @@ Only owners and admins can buy credits.
 2. Pick a credit pack of $10, $50, or $200, or enter a custom amount from $5 to $1,000.
 3. Complete the checkout.
 
-The balance updates when the payment clears, usually seconds after checkout.
+Or run `pt billing buy --pack starter` or `pt billing buy --amount 25`, and pay on the page it links to. Each run makes another link, and only the links that are paid are charged.
+
+The balance updates once the payment clears. A payment can be held for a check first.
+
+To see where a checkout stands, run `pt billing checkout <id>` with the id that `pt billing buy` prints. It exits 0 for every known state, also when nothing was paid. A script must look for `"state": "granted"` with `-o json`: only then was the credit added.
 
 Promotion credit lasts as long as its campaign says, counted from the claim. Usage spends it first. When it ends, Platinum removes what is left of it within 20 minutes. Credit you paid for is never removed.
 
 ### Turn on auto top-up
 
-Turn on auto top-up by setting a threshold and a target balance. When the balance drops below the threshold, Platinum charges the saved card enough to reach the target. Only owners and admins can turn it on.
+Turn on auto top-up by setting a threshold and a target balance. Platinum checks the balance regularly. When a check finds it below the threshold, it charges the card set for auto top-up enough to reach the target, within the limits below. That card can differ from your default card; `pt billing auto-topup` shows it. Only owners and admins can turn it on.
 
 ```ts
 await client.request("POST", "/v1/billing/auto-topup", {
@@ -102,7 +106,7 @@ await client.request("POST", "/v1/billing/auto-topup", {
 client.request("POST", "/v1/billing/auto-topup", json={"enabled": True, "threshold_usd": 10, "target_usd": 50})
 ```
 ```bash
-pt api POST /v1/billing/auto-topup -d '{"enabled": true, "threshold_usd": 10, "target_usd": 50}'
+pt billing auto-topup --threshold 10 --target 50   # asks first; --yes in a script
 ```
 ```curl
 curl -X POST "$PT_API_URL/v1/billing/auto-topup" -H "Authorization: Bearer $PT_TOKEN" \
@@ -114,10 +118,10 @@ curl -X POST "$PT_API_URL/v1/billing/auto-topup" -H "Authorization: Bearer $PT_T
 | Threshold | More than $0 |
 | Target | At least $10 above the threshold |
 | One charge | $5 to $2,000 |
-| Any 24 hours | At most 6 attempts and $2,000 charged |
+| Charges started in the last 24 hours | At most 6 attempts and $2,000, checked before a new one starts. A delayed charge can be taken later |
 | Between attempts | At least 15 minutes |
 
-Auto top-up needs a saved card under **Payment methods**. Send `{"enabled": false}` to turn auto top-up off.
+Auto top-up needs a saved card under **Payment methods**. Send `{"enabled": false}`, or run `pt billing auto-topup --off`, to turn auto top-up off.
 
 ## Zero balance
 

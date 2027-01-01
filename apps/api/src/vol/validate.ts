@@ -249,7 +249,7 @@ export const hasAttribution = (a: Attribution) => a.onBehalfOf !== null || a.mes
 /** A shared volume keeps no commit record to put them on: refused, never dropped. */
 export function assertNoSharedAttribution(a: Attribution): void {
   if (hasAttribution(a)) {
-    throw new VolConflict(422, 'sharedfs_unsupported', 'a shared volume does not record on_behalf_of or message: leave them out, or write to a block volume');
+    throw new VolConflict(422, 'sharedfs_unsupported', 'a Drive does not record on_behalf_of or message: leave them out, or write to a Disk');
   }
 }
 

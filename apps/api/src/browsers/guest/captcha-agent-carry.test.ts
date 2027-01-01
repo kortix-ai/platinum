@@ -17,7 +17,7 @@ type Frame = { id: string; loaderId: string; url: string };
  *  frames it holds now), a solver the test answers by hand, and every page write (Runtime.callFunctionOn) recorded with
  *  the frame its world was made in. A write that names a host (a carried token) is refused, as the page refuses it, when
  *  the page's host (`doc.pageHost`, else its frame's URL) is another. */
-function rig(o: { carry?: boolean; wait?: Record<string, number>; moveExit?: (at: unknown) => Promise<unknown> } = {}) {
+function rig(o: { carry?: boolean; wait?: Record<string, number>; moveExit?: (at: unknown) => Promise<unknown>; readyHoldMs?: number } = {}) {
   // `drawn`: whether a reCAPTCHA widget has drawn its response field; `script`: whether the page loads reCAPTCHA's script (READY).
   const doc = { frames: [{ id: 'T1', loaderId: 'L1', url: SHOP }, { id: 'C1', loaderId: 'LC1', url: SHOP }] as Frame[], caps: [] as any[],
     drawn: true, script: true, pageHost: null as string | null,
@@ -29,7 +29,7 @@ function rig(o: { carry?: boolean; wait?: Record<string, number>; moveExit?: (at
   const writes: string[] = [];
   const drawnAtWrite: boolean[] = [];
   let world = '';
-  const a = new Agent({ url: 'ws://unused', report: (e: any) => reports.push(e), carry: o.carry ?? true, wait: o.wait ?? {}, moveExit: o.moveExit,
+  const a = new Agent({ url: 'ws://unused', report: (e: any) => reports.push(e), carry: o.carry ?? true, wait: o.wait ?? {}, moveExit: o.moveExit, readyHoldMs: o.readyHoldMs,
     solve: (challenge: any) => new Promise((answer) => asked.push({ challenge, answer })) });
   a.c = { close: () => {}, send: async (method: string, params: any) => {
     if (method === 'Page.getFrameTree') {
@@ -85,6 +85,80 @@ describe('off (the default): a solve whose document went away is dropped, as bef
     expect(writes).toEqual(['C2']);
     expect(reports.filter((e) => e.code === 'page_navigated')).toHaveLength(1);
     a.stop();
+  });
+});
+
+// Off, a reCAPTCHA v2 token that answers before its widget drew its response field (READY) waits for that field on the
+// document it was asked for. Written at once it went nowhere and the widget was done for that document: Google's demo
+// page on Prod us-east (2026-12-10/11) kept an empty field to the client's 120 s deadline after every solve answered in
+// under 0.9 s (5 of 50 visits).
+describe('off (the default): a reCAPTCHA v2 token that answers before its widget drew its field waits for it on its document', () => {
+  const rcWidget = () => widget('C1', 'LC1', { type: 'recaptcha_v2', sitekey: RC });
+  test('the field is drawn after the answer: the token goes in once it is there, not into nothing, and the widget is done', async () => {
+    const { a, doc, asked, reports, writes, drawnAtWrite, until } = rig({ carry: false });
+    doc.caps = [rcWidget()];
+    doc.drawn = false;
+    const first = a.pass('P');
+    await until(() => asked.length === 1);
+    asked[0].answer({ id: 'cap_1', solution: { token: 'TOKEN-ONE-0123456789-0123456789' } });
+    setTimeout(() => { doc.drawn = true; }, 600);
+    const [r] = await first;
+    expect(r).toMatchObject({ outcome: 'solved', solve_id: 'cap_1' });
+    expect(r.carried).toBeUndefined();
+    expect(writes).toEqual(['C1']);
+    expect(drawnAtWrite).toEqual([true]);
+    expect(reports.some((e) => e.code === 'page_navigated')).toBe(false);
+    expect(await a.pass('P')).toEqual([]);
+    expect(asked).toHaveLength(1);
+    a.stop();
+  });
+
+  test('the page goes on while the token waits for its field: dropped (page_navigated), written into neither document', async () => {
+    const { a, doc, asked, reports, writes, navigate, until } = rig({ carry: false });
+    doc.caps = [rcWidget()];
+    doc.drawn = false;
+    const first = a.pass('P');
+    await until(() => asked.length === 1);
+    asked[0].answer({ id: 'cap_1', solution: { token: 'TOKEN-ONE-0123456789-0123456789' } });
+    await sleep(300);
+    navigate();
+    expect((await first)[0]).toMatchObject({ outcome: 'failed', code: 'page_navigated', solve_id: 'cap_1' });
+    expect(writes).toEqual([]);
+    expect(reports.filter((e) => e.code === 'page_navigated').map((e) => e.solve_id)).toEqual(['cap_1']);
+    a.stop();
+  });
+
+  test('a field that never comes: the token goes in once the hold ran out on its document, as before (its callback)', async () => {
+    const { a, doc, asked, writes, drawnAtWrite, until } = rig({ carry: false, readyHoldMs: 600 });
+    doc.caps = [rcWidget()];
+    doc.drawn = false;
+    const first = a.pass('P');
+    await until(() => asked.length === 1);
+    const t = Date.now();
+    asked[0].answer({ id: 'cap_1', solution: { token: 'TOKEN-ONE-0123456789-0123456789' } });
+    const [r] = await first;
+    expect(Date.now() - t).toBeGreaterThanOrEqual(550);
+    expect(r).toMatchObject({ outcome: 'solved', solve_id: 'cap_1' });
+    expect(writes).toEqual(['C1']);
+    expect(drawnAtWrite).toEqual([false]);
+    a.stop();
+  });
+
+  test('a widget no script will draw (no reCAPTCHA script on the page), and a Turnstile widget: the token goes in at once', async () => {
+    for (const cap of [{ ...rcWidget() }, widget('C1', 'LC1')]) {
+      const { a, doc, asked, writes, until } = rig({ carry: false });
+      doc.caps = [cap];
+      doc.drawn = false;
+      doc.script = cap.type !== 'recaptcha_v2';
+      const first = a.pass('P');
+      await until(() => asked.length === 1);
+      const t = Date.now();
+      asked[0].answer({ id: 'cap_1', solution: { token: 'TOKEN-ONE-0123456789-0123456789' } });
+      expect((await first)[0]).toMatchObject({ outcome: 'solved', solve_id: 'cap_1' });
+      expect(Date.now() - t).toBeLessThan(500);
+      expect(writes).toEqual(['C1']);
+      a.stop();
+    }
   });
 });
 

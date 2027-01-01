@@ -1,0 +1,86 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "giga-side-by-side",
+  "pr": 4528,
+  "commit": "f0d5e327431b7aa51908b3457a5c0b94d0e0b66a",
+  "claim": "A replay of six recorded release gates runs the heavy suite in 41.5 min instead of 62.8 (medians), with all 266 checks run once.",
+  "metrics": [
+    {
+      "name": "Heavy suite duration, simulated from recorded check times (median)",
+      "unit": "min",
+      "n": 6,
+      "before": 62.8,
+      "after": 41.5,
+      "where": "local",
+      "source": "Replay of giga-full.jsonl wall_ms of six gates (2026-12-13: 7995bb9b6, e6394da02, b204a68f9, 5c5983241, 64c32586f, 7d4b81a34) through giga.cmd_run with core.run_check replaced by a scaled sleep, --parallel 8 --serial-pool 3 --longest-first, on 7d4b81a34 and on this branch"
+    },
+    {
+      "name": "Checks run exactly once per replayed gate",
+      "unit": "checks",
+      "n": 6,
+      "before": 266,
+      "after": 266,
+      "where": "local",
+      "source": "Replay of giga-full.jsonl wall_ms of six gates (2026-12-13: 7995bb9b6, e6394da02, b204a68f9, 5c5983241, 64c32586f, 7d4b81a34) through giga.cmd_run with core.run_check replaced by a scaled sleep, --parallel 8 --serial-pool 3 --longest-first, on 7d4b81a34 and on this branch"
+    },
+    {
+      "name": "Heavy suite duration measured on the old order (median)",
+      "unit": "min",
+      "n": 6,
+      "before": 61.3,
+      "where": "bench",
+      "source": "giga-full.jsonl of the six gates: last check's end minus first check's start, destructive tier left out"
+    }
+  ],
+  "tests": [
+    {
+      "id": "test_serial_pool.py RunOrder and ChainLists",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_serial_pool",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On 7d4b81a34 the five RunOrder tests error: giga has no launch group, and no stage that runs a browser check beside a parallel one."
+    },
+    {
+      "id": "verify/giga/checks_browsers_bfcache.py::browsers.bfcache",
+      "kind": "giga",
+      "command": "giga.py run --target lane --only correctness --cost heavy --parallel 8 --serial-pool 3 (pre-prod gate 7d4b81a34, before this change: alone in the serial tail, 126.2 s)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers_prefer_hosts.py::browsers.warm_pool_fallback_floor",
+      "kind": "giga",
+      "command": "giga.py run --target lane --only correctness --cost heavy --parallel 8 --serial-pool 3 (pre-prod gate 7d4b81a34, before this change: alone in the serial tail, 26.5 s)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_stateful_template.py::template.stateful_stop_keeps_memory",
+      "kind": "giga",
+      "command": "giga.py run --target lane --only correctness --cost heavy --parallel 8 --serial-pool 3 (pre-prod gate 7d4b81a34, before this change: alone in the serial tail, 70.3 s)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "f0d5e327431b7aa51908b3457a5c0b94d0e0b66a",
+      "result": "pass",
+      "source": "Replay of giga-full.jsonl wall_ms of six gates (2026-12-13: 7995bb9b6, e6394da02, b204a68f9, 5c5983241, 64c32586f, 7d4b81a34) through giga.cmd_run with core.run_check replaced by a scaled sleep, --parallel 8 --serial-pool 3 --longest-first, on 7d4b81a34 and on this branch",
+      "detail": "Local replay, no target. The old order replayed at 61.6 to 64.4 min against 60.0 to 63.0 min measured, so the method is within 2 min. The new order replayed at 40.5 to 42.4 min. All 33 scheduler tests passed. Each of 6 wrong list entries tried (a launch check in the pool or a chain, an org-cap check, a region check, a default-pool check, a browser check turned parallel) made the guard tests fail."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test: the browser side beside the parallel pass on the lane, and the gate's heavy step time after",
+      "why": "Unmerged code does not run on the lane. The first release gate of this commit runs this giga.py from its own tree, and its giga-full.jsonl gives the new time. The giga tests above passed on the lane in the old order."
+    },
+    {
+      "what": "Check times under the added load",
+      "why": "The replay keeps each check's recorded time. Up to 3 browser checks now run beside 8 parallel ones."
+    }
+  ],
+  "rollback": "Revert the commit. The bench gate can also pass --serial-pool 1, which runs every serial check alone."
+}

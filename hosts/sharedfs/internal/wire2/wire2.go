@@ -188,18 +188,19 @@ type Dirent struct {
 
 // Request ops.
 const (
-	OLookup  = "lookup"  // Parent, Name → Inode
-	OGetattr = "getattr" // Ino → Inode
-	OReaddir = "readdir" // Ino, Cursor(name, exclusive), Limit → Dirents, Cursor ("" = done)
-	OCreate  = "create"  // Parent, Name, Mode, Excl, NewIno → Inode (Existed=true if !Excl and it existed)
-	OMkdir   = "mkdir"   // Parent, Name, Mode, NewIno → Inode
-	OSymlink = "symlink" // Parent, Name, Target, NewIno → Inode
-	OLink    = "link"    // Ino, Parent, Name → Inode
-	OUnlink  = "unlink"  // Parent, Name
-	ORmdir   = "rmdir"   // Parent, Name
-	ORename  = "rename"  // Parent, Name, Parent2, Name2, Flags (RENAME_NOREPLACE=1, RENAME_EXCHANGE=2)
-	OSetattr = "setattr" // Ino, Set mask + fields; size change = new version (chunks beyond size dropped)
-	OPublish = "publish" // Ino, BaseVer (0 = unconditional), Size, Mtime, Chunks (full list for the new version) or Data (inline) → Inode; ESTALE carries the current Inode (with its bytes when <= InlineMax)
+	OLookup   = "lookup"    // Parent, Name → Inode
+	OGetattr  = "getattr"   // Ino → Inode
+	OReaddir  = "readdir"   // Ino, Cursor(name, exclusive), Limit → Dirents, Cursor ("" = done)
+	OCreate   = "create"    // Parent, Name, Mode, Excl, NewIno → Inode (Existed=true if !Excl and it existed)
+	OMkdir    = "mkdir"     // Parent, Name, Mode, NewIno → Inode
+	OSymlink  = "symlink"   // Parent, Name, Target, NewIno → Inode
+	OLink     = "link"      // Ino, Parent, Name → Inode
+	OUnlinkIf = "unlink-if" // distinct so an older metad cannot silently ignore IfDest
+	OUnlink   = "unlink"    // Parent, Name
+	ORmdir    = "rmdir"     // Parent, Name
+	ORename   = "rename"    // Parent, Name, Parent2, Name2, Flags (RENAME_NOREPLACE=1, RENAME_EXCHANGE=2)
+	OSetattr  = "setattr"   // Ino, Set mask + fields; size change = new version (chunks beyond size dropped)
+	OPublish  = "publish"   // Ino, BaseVer (0 = unconditional), Size, Mtime, Chunks (full list for the new version) or Data (inline) → Inode; ESTALE carries the current Inode (with its bytes when <= InlineMax)
 	// OAppend: Ino, Data, Mtime → Inode, Off. metad appends Data at the end of the
 	// file as it is at commit (it assigns the offset; no base version, no
 	// conflict between writers) and answers the offset (Off) the bytes landed

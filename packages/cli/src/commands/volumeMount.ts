@@ -5,13 +5,14 @@
 // running it in the background; ptfs owns everything about the mount.
 //
 // The binary: $PT_PTFS_BIN, else `ptfs` on PATH, else the release build
-// cached under ~/.cache/platinum/ptfs/<version>/, downloaded from the
-// `ptfs-v<version>` GitHub release and checked against its SHA256SUMS.
+// cached under ~/.cache/platinum/ptfs/<version>/, bundled with the npm CLI
+// or fetched from a configured release mirror, verified before installation.
 // The API key reaches ptfs in its environment, never in its arguments.
 import { defineCommand } from 'citty';
 import { spawn, spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from 'node:fs';
+import { fileURLToPath } from 'node:url';
 import { homedir } from 'node:os';
 import { delimiter, join, resolve } from 'node:path';
 import { GLOBAL_ARGS, handler, note } from '../util';
@@ -73,9 +74,15 @@ export async function findPtfs(o: { version?: string; base?: string; fetchImpl?:
   if (existsSync(bin)) return bin;
   const asset = ptfsAsset();
   const base = `${(o.base ?? process.env.PT_PTFS_RELEASE_URL ?? RELEASES).replace(/\/+$/, '')}/ptfs-v${version}`;
+  // npm may strip execute bits. Install the selected binary through the same
+  // checksum and atomic cache path as a mirror download.
+  const bundled = fileURLToPath(new URL('../ptfs-bin/', import.meta.url));
+  const useBundle = !o.base && !process.env.PT_PTFS_RELEASE_URL && version === PTFS_VERSION
+    && existsSync(join(bundled, 'SHA256SUMS'));
   const f = o.fetchImpl ?? fetch;
   o.say?.(`installing ptfs ${version} (${asset})…`);
   const get = async (name: string) => {
+    if (useBundle) return readFileSync(join(bundled, name));
     const r = await f(`${base}/${name}`, { redirect: 'follow' });
     if (!r.ok) throw new CliError(`could not download ${name} from ${base} (HTTP ${r.status})`, 'install ptfs yourself and put it on PATH, or set PT_PTFS_BIN');
     return new Uint8Array(await r.arrayBuffer());
@@ -134,7 +141,7 @@ function tail(file: string, n = 12): string {
 const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
 
 const mount = defineCommand({
-  meta: { name: 'mount', description: 'Mount a volume as a folder on this machine: `pt vol mount NAME DIR`. Shared volumes are read-write and live; block volumes, --at and read-only keys mount read-only.' },
+  meta: { name: 'mount', description: 'Mount a volume as a folder on this machine: `pt vol mount NAME DIR`. Drives mount live with read-write access. Disks, --at and read-only keys mount read-only.' },
   args: {
     ...GLOBAL_ARGS,
     name: { type: 'positional', required: true, description: 'Volume name or id' },

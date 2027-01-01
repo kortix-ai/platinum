@@ -1,0 +1,79 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "me-image-create-region",
+ "pr": 4606,
+ "commit": "9b3069285ebd6d8b86a5125f1f6660ce05dc49ab",
+ "claim": "GET /v1/me names image_create_region only while an org's image creates follow placement, so a client sends them straight there: 258 ms vs 476 ms create plus first exec.",
+ "metrics": [
+  {
+   "name": "image create + first exec from US-East: via the default host's forward vs straight to the region's host",
+   "unit": "ms",
+   "before": 476.4,
+   "after": 258.3,
+   "n": 5,
+   "where": "prod",
+   "window": "2026-12-15",
+   "source": "#4600's measurement from the eval org's us-east runner sandbox (keep-alive HTTPS, create with wait_for_state=running then cat /etc/os-release at the answer's api_url, one sandbox at a time, 5 interleaved rounds): a create naming region us-east through https://api.platinum.dev (the forward the flag makes) p50 476.4 ms vs a create sent to https://us-east.api.platinum.dev p50 258.3 ms"
+  },
+  {
+   "name": "GET /v1/me fields naming the image create region, org whose image creates follow placement",
+   "unit": "count",
+   "before": 0,
+   "after": 1,
+   "n": 17,
+   "where": "local",
+   "source": "cd apps/api && bun test ./src/createRegion.test.ts (bun 1.4.2, real config overrides and the real imageCreateRegion decision with a stand-in template lookup): gh/main answers create_region only; this branch also answers image_create_region us-east, and leaves it out with the flag off, without its own default template, for a region it may not use, a scoped key, an in-process, forwarded or operator caller, a region-less deployment, and past the 500 ms budget"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/createRegion.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test ./src/createRegion.test.ts (bun 1.4.2): 19 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the line that sets image_create_region removed (then restored): 15 pass, 2 fail (the org override on ... us-east; the global flag on ... names it too)"
+  },
+  {
+   "id": "apps/api/src/imageCreateRegion.test.ts + apps/api/src/vol/defaultRegion.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test ./src/imageCreateRegion.test.ts ./src/vol/defaultRegion.test.ts (bun 1.4.2): 25 pass; NODE_OPTIONS=--max-old-space-size=4096 bun x tsc --noEmit: exit 0; bun scripts/emit-openapi.ts --check: up to date",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_image_placement.py::sandbox.placement.image_create_follows_org",
+   "kind": "giga",
+   "command": "cd verify/giga && python3 -m unittest test_image_placement test_sdk_create_region_every_host: OK (the check against a fake two-region API: image_create_region must name the landing region with the flag on and be absent with it off; the live run needs a two-region API with the flag on and the operator key)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "against a fake API whose GET /v1/me leaves image_create_region out (as gh/main does) while image creates follow placement, the check fails: GET /v1/me image_create_region is None, not 'us-east'"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "9b3069285ebd6d8b86a5125f1f6660ce05dc49ab",
+   "result": "pass",
+   "detail": "local CI-equivalent runs on this head: apps/api createRegion, imageCreateRegion and defaultRegion unit tests 44 pass, API tsc exit 0, OpenAPI codegen up to date with regenerated TS types and Python models, giga unit tests OK; an independent adversarial review passed with no blockers (its non-blockers fixed in this commit)",
+   "source": "bun 1.4.2 test runs and tsc in apps/api, verify/giga unittest, 2026-12-15T14:30Z"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the field on Production with the flag on for an org",
+   "why": "it reaches Production with the next release; the bench org's imageCreatesFollowPlacement override is the operator's step, after which the SDK 0.13.7 A/B on oci-tti measures it"
+  },
+  {
+   "what": "a dynamic run of the giga check on the lane or Development",
+   "why": "both are single-region: the check skips there before any image placement can differ, as for #4600"
+  }
+ ],
+ "rollback": "git revert of the squash commit removes the field; SDK 0.13.7 then learns image creates from an answer, as without the field. Turning imageCreatesFollowPlacement off for an org removes its field at once (clients that read it keep the region for up to their 10 min landing TTL)",
+ "links": [
+  "apps/api/src/createRegion.ts",
+  "apps/api/src/createRegion.test.ts",
+  "verify/giga/checks_image_placement.py",
+  "https://github.com/kortix-ai/platinum/pull/4600"
+ ]
+}

@@ -574,7 +574,7 @@ async function deleteObjectsBatch(cfg: S3Cfg, keys: string[]): Promise<{ deleted
 // flight by a wide margin. It is also what trash costs in steady state: at
 // ~1-2 TiB of new garbage a day (2026-09-29), each day of floor is that much
 // storage, so 14 days would have kept ~20 TiB in trash permanently.
-// OFF by default: flags.cas_trash_purge_enabled (or PT_CAS_TRASH_PURGE=1).
+// OFF by default: flags.cas_trash_purge_enabled (or PT_CAS_TRASH_PURGE=1), or storage.org_erasure on (trashPurgeOn below).
 export const TRASH_PURGE_MIN_AGE_DAYS = 7;
 /** The least storage.cas_trash_purge_min_age_days can say: past any upload or restore in flight. */
 export const TRASH_PURGE_MIN_AGE_FLOOR_DAYS = 2;
@@ -588,14 +588,22 @@ const TRASH_PURGE_REVALIDATE_MS = 60_000;
 // one DeleteObjects in flight, inside the per-bucket request budget.
 const TRASH_PURGE_CONCURRENCY = 16;
 
+/** Pure: does the trash purge run? Its own flag, or the org erasure on
+ *  (orgErasure.ts): an erased org's chunks are released to this trash, and
+ *  without a purge they would sit in it forever, past the DPA's 90 days.
+ *  PT_CAS_TRASH_PURGE=0 still stops it (checked before this is reached). */
+export function trashPurgeOn(flag: boolean, orgErasureMode: string): boolean {
+  return flag || orgErasureMode === 'on';
+}
+
 async function trashPurgeEnabled(): Promise<boolean> {
   if (process.env.PT_CAS_TRASH_PURGE === '1') return true;
   if (process.env.PT_CAS_TRASH_PURGE === '0') return false;
   try {
     // Lazy: casGC is imported by tests that mock the database module out from
     // under config.ts. An unreadable flag is OFF.
-    const { cfgBool } = await import('./config');
-    return cfgBool('flags.cas_trash_purge_enabled');
+    const { cfgBool, cfgString } = await import('./config');
+    return trashPurgeOn(cfgBool('flags.cas_trash_purge_enabled'), cfgString('storage.org_erasure'));
   } catch {
     return false;
   }

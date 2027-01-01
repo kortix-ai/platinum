@@ -630,6 +630,9 @@ func (r *Relay) flushBehind(msg []byte) bool {
 	}
 	node := binary.LittleEndian.Uint64(msg[16:])
 	unique := binary.LittleEndian.Uint64(msg[8:])
+	if r.writeFailed(unique) {
+		return false // the close reports a write that failed
+	}
 	now := time.Now()
 	r.lmu.Lock()
 	l := r.ls.kidOf[node]

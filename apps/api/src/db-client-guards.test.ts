@@ -123,7 +123,7 @@ test('db/client.ts keeps a reserved control-loop pool the request path cannot st
       'flood delays heartbeat processing until hosts are marked lost.',
   ).toBe(true);
   expect(
-    /application_name: `platinum-cp-ctl-\$\{process\.pid\}`/.test(SRC),
+    /CONTROL_POOL = `platinum-cp-ctl-vms-\$\{process\.pid\}`/.test(SRC),
     'the control pool must carry its own application_name so pg_stat_activity shows the split.',
   ).toBe(true);
 });

@@ -386,7 +386,7 @@ type Written struct {
 	Mtime   int64  `json:"mtime"`
 }
 
-// PutOpts: cond "" replaces whatever is there, "absent" only creates;
+// PutOpts: cond "" replaces, "absent" only creates, a version requires a match;
 // mode and mtimeMs (0 = leave to the server) are the file's.
 type PutOpts struct {
 	Cond    string
@@ -407,6 +407,9 @@ func (a *API) Put(ctx context.Context, path string, size int64, open func() (io.
 		q.Set("mtime_ms", strconv.FormatInt(o.MtimeMs, 10))
 	}
 	h := http.Header{"Content-Type": {"application/octet-stream"}}
+	if o.Cond != "" && o.Cond != "absent" {
+		h.Set("If-Match", `"`+o.Cond+`"`)
+	}
 	var w Written
 	_, err := a.call(ctx, "PUT", a.volPath("/files/content?"+q.Encode()), h, func() (io.Reader, int64, error) {
 		r, err := open()

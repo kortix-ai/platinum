@@ -167,7 +167,7 @@ dbTest('a statement in flight outside any transaction: the backend is ended too'
 });
 
 dbTest('the real pools report under the application_name they connect with', async () => {
-  for (const [pool, app] of [[requestPool, `platinum-cp-${process.pid}`], [sqlControl, `platinum-cp-ctl-${process.pid}`]] as const) {
+  for (const [pool, app] of [[requestPool, `platinum-cp-${process.pid}`], [sqlControl, `platinum-cp-ctl-vms-${process.pid}`]] as const) {
     const report = (pool as any).options?.onbackendlost;
     expect(typeof report).toBe('function');
     // A connection of ours named as the pool: the option must end it by that name.

@@ -652,23 +652,32 @@ func TestSetupTAPBindsBeforeBridgeJoin(t *testing.T) {
 	}
 	setup, join, prep := body("func setupTAP("), body("func joinTapBridge("), body("func prepareTapNetwork(")
 	bind, joined := strings.Index(setup, "stageTapBindings("), strings.Index(setup, "joinTapBridge(")
-	master := strings.Index(join, `"link set dev %s master %s"`)
-	up := strings.Index(join, `"link set dev %s up"`)
-	if bind < 0 || joined < 0 || master < 0 || up < 0 {
-		t.Fatalf("setupTAP shape changed (bind=%d join=%d master=%d up=%d)", bind, joined, master, up)
+	// joinTapBridge's two steps live in tapJoinUp (net_nospawn.go): the `ip -batch`
+	// lines, or with PT_NET_NOSPAWN=1 the same two as rtnetlink requests.
+	nsrc := srcOf(t, "net_nospawn.go")
+	tj := nsrc[strings.Index(nsrc, "func tapJoinUp("):]
+	tj = tj[:strings.Index(tj, "\n}\n")]
+	master := strings.Index(tj, `"link set dev %s master %s"`)
+	up := strings.Index(tj, `"link set dev %s up"`)
+	nmaster, nup := strings.Index(tj, "bridgeJoinNative("), strings.Index(tj, "linkUpNative(")
+	if bind < 0 || joined < 0 || !strings.Contains(join, "tapJoinUp(") || master < 0 || up < 0 || nmaster < 0 || nup < 0 {
+		t.Fatalf("setupTAP shape changed (bind=%d join=%d master=%d up=%d native master=%d up=%d)", bind, joined, master, up, nmaster, nup)
 	}
 	if bind > joined {
 		t.Fatal("setupTAP must register the TAP's addresses BEFORE it joins the bridge")
 	}
-	if master > up {
-		t.Fatal("joinTapBridge must keep the master-before-up order (EBUSY history on the burst spawn path)")
+	if master > up || nmaster > nup {
+		t.Fatal("joinTapBridge must keep the master-before-up order, both ways (EBUSY history on the burst spawn path)")
 	}
 	// The concurrent path keeps the same order (proven by timing in
 	// TestPrepareTapNetworkResumeKeepsEveryOrderingAndOverlapsTheRest).
 	if s, j := strings.Index(prep, "tapNet.stageBindings("), strings.Index(prep, "tapNet.joinBridge("); s < 0 || j < 0 || s > j {
 		t.Fatal("prepareTapNetwork must stage the TAP's bindings before it joins the bridge")
 	}
-	if !strings.Contains(src, "releaseTapBindings(tapName)") {
+	// Both orders of the teardown (netlocks_create_first.go) drop the registry
+	// entry and the nft bindings.
+	if td := body("func teardownTAPOrdered("); !strings.Contains(td, "releaseTapBindingsBehindStarts(tapName)") ||
+		!strings.Contains(td, "releaseTapBindings(tapName)") {
 		t.Fatal("teardownTAP must release the TAP registry entry and nft bindings")
 	}
 }
@@ -702,9 +711,11 @@ func TestClonePathBindsBakedAndNewAddress(t *testing.T) {
 	if i < 0 {
 		t.Fatal("clone attach must bind the new address")
 	}
-	tail := src[i : i+600]
-	if !strings.Contains(tail, "l2iso.MACToIP(img.bakedMac); ok && img.bindBaked") || !strings.Contains(tail, "attachTAPBridge(tapName, binds...)") {
-		t.Fatalf("clone attach must also bind the snapshot's baked address when the image has no live owner (bindBaked):\n%s", tail)
+	tail := src[i : i+900]
+	// A one-trip guest (restore_one_trip.go) has left the baked pair before the
+	// attach, so only it skips that binding.
+	if !strings.Contains(tail, "l2iso.MACToIP(img.bakedMac); ok && img.bindBaked && !moved {") || !strings.Contains(tail, "attachTAPBridge(tapName, binds...)") {
+		t.Fatalf("clone attach must also bind the snapshot's baked address when the image has no live owner (bindBaked) and the guest has not moved yet:\n%s", tail)
 	}
 	if !strings.Contains(src, "l2iso.MACToIP(oldMac)") {
 		t.Fatal("the fork path must bind the parent snapshot's baked address too")

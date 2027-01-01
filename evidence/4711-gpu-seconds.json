@@ -1,0 +1,99 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "gpu-seconds",
+  "pr": 4711,
+  "commit": "51a6d168a9b1392bf60b501a4895b35a9075f066",
+  "claim": "Usage reports GPU time: 10 sandboxes with 2 GPUs, run 600 s and deleted, show 12000 GPU-seconds where nothing was reported, with 0 extra billing rows; a CPU-only sandbox costs the same.",
+  "metrics": [
+    {
+      "name": "GPU-seconds reported for 10 deleted sandboxes, billing.write_mode events",
+      "unit": "GPU-seconds",
+      "before": 0,
+      "after": 12000,
+      "n": 10,
+      "where": "local",
+      "source": "Postgres 16, the base branch commit 4a95afd57fba and this one; 10 sandboxes with 2 GPUs, each run 600 s (watermark set 600 s back) and settled only by its DELETE /v1/sandboxes/:id, sum of gpu_seconds from getSandboxUsage (GET /v1/sandboxes/:id/usage); the base has no such field, counted as 0"
+    },
+    {
+      "name": "GPU-seconds reported for 10 deleted sandboxes, billing.write_mode accumulators",
+      "unit": "GPU-seconds",
+      "before": 0,
+      "after": 12000,
+      "n": 10,
+      "where": "local",
+      "source": "Postgres 16, the base branch commit 4a95afd57fba and this one; 10 sandboxes with 2 GPUs, each run 600 s (watermark set 600 s back) and settled only by its DELETE /v1/sandboxes/:id, sum of gpu_seconds from getSandboxUsage; the base has no such field, counted as 0"
+    },
+    {
+      "name": "Usage rows one settlement of a GPU sandbox writes, events mode",
+      "unit": "rows",
+      "before": 2,
+      "after": 2,
+      "n": 10,
+      "where": "local",
+      "source": "Postgres 16, the base branch commit 4a95afd57fba and this one; 10 sandboxes with 2 GPUs, each run 600 s (watermark set 600 s back) and settled only by its DELETE /v1/sandboxes/:id, SELECT count(*) FROM billing_events plus billing_usage_segments by sandbox_id, divided by 10 settlements"
+    },
+    {
+      "name": "Usage rows one settlement of a GPU sandbox writes, accumulators mode",
+      "unit": "rows",
+      "before": 1,
+      "after": 1,
+      "n": 10,
+      "where": "local",
+      "source": "Postgres 16, the base branch commit 4a95afd57fba and this one; 10 sandboxes with 2 GPUs, each run 600 s (watermark set 600 s back) and settled only by its DELETE /v1/sandboxes/:id, SELECT count(*) FROM billing_events plus billing_usage_segments by sandbox_id, divided by 10 settlements"
+    },
+    {
+      "name": "Change in cost per CPU-second of a CPU-only sandbox, against the base (GPU sandboxes are not in it)",
+      "unit": "percent",
+      "before": 0,
+      "after": 0,
+      "n": 10,
+      "where": "local",
+      "source": "Postgres 16, 10 CPU-only sandboxes per commit, run 600 s and deleted, in events and in accumulators mode: cost_usd / cpu_seconds from getSandboxUsage is equal on 4a95afd57fba and this commit"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/gpuMetering.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=(migrated Postgres) bun test ./src/gpuMetering.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With single parts reverted, 4 of its tests fail: a DELETE loses its last GPU interval in events and dual mode, a segment open across the upgrade is not ended, and a merge joins segments with 0 and 1 GPUs."
+    },
+    {
+      "id": "verify/giga/checks_gpu_usage.py::billing.gpu_seconds_in_usage",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=(targets) python3 giga.py run --target rig --check billing.gpu_seconds_in_usage",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against the base commit 4a95afd57fba it fails: a sandbox without a GPU reports gpu_seconds None, want 0."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "51a6d168a9b1392bf60b501a4895b35a9075f066",
+      "result": "pass",
+      "detail": "billing.gpu_seconds_in_usage against a live local API from this commit: 1 pass, 0 fail. No host agent and no GPU was involved: the sandbox was admitted and its usage read.",
+      "source": "a control plane from the commit (bun src/server.ts) on Postgres 16 with one host row and no host agent; cd verify/giga && GIGA_TARGETS=(that API) python3 giga.py run --target rig --check billing.gpu_seconds_in_usage"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "GPU-seconds of a sandbox on a real GPU host",
+      "why": "no GPU host was available to this change; the runs above set the GPU count and the run time in the database"
+    },
+    {
+      "what": "billing.gpu_seconds_in_usage on Dev or the load lane",
+      "why": "this change is not deployed there; the pre-prod gate runs the check on the lane with the release"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after merge"
+    }
+  ],
+  "rollback": "Revert the squash commit. Migration 0268 adds two columns the older code does not read; they can stay.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4711"
+  ]
+}

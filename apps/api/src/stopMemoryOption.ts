@@ -4,10 +4,12 @@
 // swap, or a wedged process. A memory resume brings that state straight back
 // (prod 2026-11-28: 40 runaway processes came back on every start of one box for
 // two days). "keep", the default, is the stop as before. null = not a value we know.
-export async function stopMemoryOption(c: { req: { json(): Promise<unknown>; query(name: string): string | undefined } }): Promise<'keep' | 'discard' | null> {
+// `unset`: what no word means; a sandbox with GPUs has no memory to keep.
+export async function stopMemoryOption(c: { req: { json(): Promise<unknown>; query(name: string): string | undefined } }, unset: 'keep' | 'discard' = 'keep'): Promise<'keep' | 'discard' | null> {
   const body = (await c.req.json().catch(() => ({}))) as { memory?: unknown } | null;
   const v = body?.memory ?? c.req.query('memory');
-  if (v === undefined || v === null || v === '' || v === 'keep') return 'keep';
+  if (v === undefined || v === null || v === '') return unset;
+  if (v === 'keep') return 'keep';
   if (v === 'discard') return 'discard';
   return null;
 }

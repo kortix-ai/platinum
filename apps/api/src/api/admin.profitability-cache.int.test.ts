@@ -65,3 +65,19 @@ dbTest('a failed aggregate is not remembered: the next load runs it again', asyn
     expect((await load()).status).toBe(200);
   } finally { admin.mockRestore(); }
 });
+
+dbTest('GPU time is revenue at the price it was charged at, in the P&L and in its series', async () => {
+  const read = async () => {
+    _resetAnalyticsCache();
+    const { pnl, series } = await (await load()).json() as any;
+    return [pnl.current.revenue_usd, pnl.target.revenue_usd, series.points.reduce((s: number, p: any) => s + p.revenue_usd, 0)];
+  };
+  const org = `org_gpu_pnl_${Date.now()}`;
+  const before = await read();
+  // 2 GPU-hours at $3.
+  await pg`INSERT INTO admin_usage_hourly (bucket, org_id, event_type, size_class, quantity, micros, qty_price)
+    VALUES (date_trunc('hour', now()), ${org}, 'sandbox.uptime', 'gpu', 7200, 6000000, 21600000000)`;
+  try {
+    for (const [i, v] of (await read()).entries()) expect(v - before[i]!).toBeCloseTo(6, 4);
+  } finally { await pg`DELETE FROM admin_usage_hourly WHERE org_id = ${org}`; }
+});

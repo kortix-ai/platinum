@@ -295,6 +295,14 @@ need a migrated database, and host tests need Linux capabilities.
     existing bare-admin predicate bypasses organization scope. Activity updates
     and request/transfer budgets stay unchanged. Owned PostgreSQL/HTTP guard
     measurements are not complete file-transfer latency or live fleet evidence.
+    One opt-in exception, `flags.files_fast_path` (per org `filesFastPath`, off
+    by default): the files routes, not the SSH key route, take a running row
+    from the 1 s exec row cache, which every lifecycle write in the same process
+    drops. A row that would refuse is always read again fresh, so only a stop or
+    delete made by another control plane process can go unseen, for at most that
+    second, and its guest call then fails at the host. Pinned by
+    `apps/api/src/api/sandboxes.filesFastPath.int.test.ts` and
+    `apps/api/src/api/filesRoundTrips.int.test.ts`.
 
 ## Running everything against a region
 

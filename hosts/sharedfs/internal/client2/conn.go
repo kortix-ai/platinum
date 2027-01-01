@@ -41,6 +41,7 @@ type conn struct {
 	stamp    atomic.Value // string: last applied versionstamp (resume point)
 	hello    wire2.HelloOK
 	lastRecv atomic.Int64 // unix ns of the last frame read (health.go)
+	pingOut  atomic.Int64 // unix ns the last ping was written to the socket (health.go)
 	// batchMark: the server marks lease-batch events (HelloOK.BatchMark)
 	batchMark atomic.Bool
 	// chunkWait: lease batches may name chunks still being PUT
@@ -96,7 +97,7 @@ func (k *conn) dial() error {
 	addrs := wire.Addrs(cfg.Metad) // comma list = failover set
 	idx := int(k.ai.Load() % int64(len(addrs)))
 	addr := addrs[idx]
-	nc, err := wire.DialTuned(addr, 5*time.Second)
+	nc, err := wire.Dial(addr, 5*time.Second, cfg.TLS)
 	if err != nil {
 		k.ai.Add(1)
 		return err
@@ -509,6 +510,9 @@ func (k *conn) doLD1(req wire2.ReqL, deadline time.Time) (*wire2.RespL, error) {
 			k.broken(gen, err)
 		} else {
 			k.wmu.Unlock()
+			if req.Op == wire2.OPing {
+				k.pingOut.Store(time.Now().UnixNano())
+			}
 		}
 	} else {
 		k.wmu.Unlock()

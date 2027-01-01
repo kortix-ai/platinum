@@ -1,0 +1,179 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "files-put-stream",
+ "pr": 4466,
+ "commit": "0fda4de61592839d10e85ad781c1cb7aaaa16478",
+ "claim": "A large files.write's parts reach the sandbox while they upload: on Dev a 179 MB write went from 4.1 s to 2.2 s (44 to 83 MB/s). A plain PUT is unchanged.",
+ "metrics": [
+  {
+   "name": "179 MB write as 3 parts (64 MiB, 4 in flight), PUT order of gh/main (plain) vs stream=true, the part uploads",
+   "unit": "ms",
+   "before": 4095,
+   "after": 2162,
+   "n": 6,
+   "where": "dev",
+   "source": "scratch harness.ts + ab.ts: this commit's spoolFileUpload/writeFileStream (plain) and spoolWhileWriting (stream) in one Bun process on the Dev CP (151.115.144.133), writing to sbx_01M9K7T3NDK29KDZYQ7A392CKG (2 vCPU / 2 GB, host 62.210.94.136, 1 Gb/s) through the real host agent; client in AMS straight to the CP; guest target a tmpfs; 6 rounds, arms alternated each round; medians; stream faster in 6 of 6 rounds"
+  },
+  {
+   "name": "179 MB write as 3 parts, throughput",
+   "unit": "MB/s",
+   "before": 43.7,
+   "after": 82.8,
+   "n": 6,
+   "where": "dev",
+   "source": "same runs as the 179 MB row: 178,956,972 bytes over the median time"
+  },
+  {
+   "name": "89.5 MB write as 2 parts (64 MiB + 21.3 MiB), plain vs stream=true",
+   "unit": "ms",
+   "before": 1708,
+   "after": 1039,
+   "n": 6,
+   "where": "dev",
+   "source": "same harness runs as the 179 MB row; stream faster in 6 of 6 rounds"
+  },
+  {
+   "name": "22.4 MB in one PUT, plain vs stream=true",
+   "unit": "ms",
+   "before": 417,
+   "after": 281,
+   "n": 6,
+   "where": "dev",
+   "source": "same harness runs as the 179 MB row; stream faster in 6 of 6 rounds. The SDK sends stream=true only for parts, so its single writes up to 64 MiB keep the plain time"
+  },
+  {
+   "name": "SDK files.write of 179 MB end to end (3 parts + join), 0.13.2 vs this branch, through this branch's route",
+   "unit": "ms",
+   "before": 3580,
+   "after": 2191,
+   "n": 6,
+   "where": "dev",
+   "source": "scratch miniapp.ts + sdkab.ts: this commit's sandboxesRoute PUT /v1/sandboxes/:id/files behind authenticateRequest, served beside the Dev CP on its box, every other call (create, exec join, reads) forwarded to the Dev CP on 127.0.0.1:3000; sbx_01M9K7T3NDK29KDZYQ7A392CKG, guest target a tmpfs; client in AMS; 6 rounds alternated; after faster in 6 of 6"
+  },
+  {
+   "name": "SDK files.write of 89.5 MB end to end (2 parts + join), 0.13.2 vs this branch, through this branch's route",
+   "unit": "ms",
+   "before": 1268,
+   "after": 948,
+   "n": 6,
+   "where": "dev",
+   "source": "same runs as the 179 MB SDK row; after faster in 6 of 6"
+  },
+  {
+   "name": "SDK 0.13.2 files.write of 179 MB through https://api-dev.platinum.dev (Cloudflare, Caddy, Dev CP on gh/main)",
+   "unit": "ms",
+   "before": 5419,
+   "n": 3,
+   "where": "dev",
+   "source": "scratch sdke2e.ts with the published @platinum-dev/sdk 0.13.2, sbx_01M9K7T3NDK29KDZYQ7A392CKG, client in AMS; Dev's 16 MiB - 4 KiB per-write default refused each 64 MiB part after its upload and the SDK re-sent 16 MiB parts"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/api/sandboxFiles.streamWrite.test.ts::stream=true: the guest has the first bytes before the body ends, and the file is whole",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/api/sandboxFiles.streamWrite.test.ts (bun 1.4.2): 6 pass, 0 fail",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with gh/main's sandboxes.ts: 4 pass, 2 fail; the guest held none of the first 64 KiB when the client sent the rest (it got the body only once the spool was whole), and the answer had no streamed"
+  },
+  {
+   "id": "apps/api/src/api/sandboxFiles.streamWrite.test.ts::stream=true and the client goes away mid-body: 499, the guest write is stopped, nothing is written again",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/api/sandboxFiles.streamWrite.test.ts: pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with gh/main's sandboxes.ts: the guest never saw a byte before the client left (guestHadA false)"
+  },
+  {
+   "id": "apps/api/src/api/sandboxFiles.streamWrite.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/api/sandboxFiles.streamWrite.test.ts: the plain order unchanged, a failed streamed write redone whole from the spool, PT_FILE_PUT_STREAM=0, chunked bodies and the atomic route keep the plain order: pass",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/filePutStream.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/filePutStream.test.ts: 5 pass, 0 fail (spoolTail hands on what the spool holds and never past held(), errors with the upload's error or a short end, close() stops a pending read; the stream=true switch)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with gh/main's fileUploadSpool.ts: SyntaxError, export spoolTail not found"
+  },
+  {
+   "id": "apps/api/src/filePutStream.test.ts::the guest write starts only once the spool holds the first byte: a body refused at admission writes nothing",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/filePutStream.test.ts: 5 pass, 0 fail",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the write started before admission (0fda4de61, found by the independent review): Expected 0 guest writes, Received 1 for a PUT the spool refused"
+  },
+  {
+   "id": "packages/sdk-ts/test/unit.test.ts::files.write in parts > each part asks the API to write it into the sandbox while it uploads (stream=true); a single write does not",
+   "kind": "unit",
+   "command": "cd packages/sdk-ts && bun test test/unit.test.ts (bun 1.3.14): 136 pass, 0 fail",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with gh/main's src/index.ts: Expected true, Received false (no part PUT carried stream=true)"
+  },
+  {
+   "id": "apps/api/src/api/sandboxFiles.stream.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test, one file per process: sandboxFiles.{atomic,head,misuse,mode,restartRetry,stat,stream,unreachable}.test.ts, fileUploadSpool.test.ts, browsers/files.test.ts, invmAgent.writeGuard.test.ts, invmAgent.writedeadline.proxy.test.ts, drainBody.test.ts, openapi/generate.test.ts: all pass; tsc --noEmit clean; emit-openapi --check up to date",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_files.py::files.stream_put_writes_while_uploading",
+   "kind": "giga",
+   "command": "giga.py run --target devbranch --sha 0fda4de61 (GIGA_TARGETS a scratch targets.json) against this commit's PUT route served beside the Dev CP, other calls forwarded to it (scratch miniapp.ts): PASS; with 11 more files checks (files.deep.* contracts, upload cap, concurrency, atomic, binary 10 MiB, missing/NUL paths) 12 of 12 PASS. Lane: giga.py run --check files.stream_put_writes_while_uploading",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "against Dev (gh/main): FAIL, PUT ?stream=true answered {'ok': True, 'size': 8388608, 'mode': '644'}, wanted streamed: true"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "0fda4de61592839d10e85ad781c1cb7aaaa16478",
+   "result": "pass",
+   "detail": "this commit's apps/api/src on the Dev CP box against the real Dev host agent and guest: write-order A/B 18 of 18 pairs faster streamed; SDK A/B through this commit's PUT route 12 of 12 large-write pairs faster; 12 files giga checks PASS. Per hop, same sandbox: guest page cache 837 MB/s; host to guest over vsock 260-340 write, 455-660 read; host agent on the host 200-256, 280-390; CP to host 110-117, 59-113 MB/s (the 1 Gb/s link)",
+   "source": "scratch fsbench/{harness.ts,ab.ts,miniapp.ts,sdkab.ts,vsock_direct.py,hostagent_py.py,cp_hop.ts}, Dev CP 151.115.144.133, host 62.210.94.136, sbx_01M9K7T3NDK29KDZYQ7A392CKG, 2026-12-11 19:20-19:50 UTC"
+  },
+  {
+   "kind": "live-dev",
+   "commit": "451e9e6b0968c8efd98cbd06cf433048bd4f8426",
+   "result": "pass",
+   "detail": "the reviewed head (the streamed write now starts only after admission) on the Dev CP box the same way: 12 files giga checks through its PUT route 12 of 12 PASS; SDK A/B through it, 4 rounds alternated, medians: 179 MB files.write 3301 -> 2244 ms (54 -> 80 MB/s), 89.5 MB 1270 -> 962 ms, 22.4 MB single PUT 325 vs 329 ms (unchanged, as designed)",
+   "source": "scratch fsbench/{miniapp.ts,sdkab.ts}, giga run 20261211T195656-f5d65b, Dev CP 151.115.144.133, sbx_01M9K7T3NDK29KDZYQ7A392CKG, 2026-12-11 19:56-20:05 UTC"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the pre-prod gate and files.stream_put_writes_while_uploading on this PR head's lane",
+   "why": "Not run by hand: the bench lane runs the head with its own verify/giga, which carries the new check, before merge."
+  },
+  {
+   "what": "Dev through https://api-dev.platinum.dev (Cloudflare and Caddy in front) after the change",
+   "why": "Dev runs main, so this commit ran beside the Dev CP with the client talking to it directly; the same SDK run (sdke2e.ts) through api-dev is the after measurement once Dev deploys the merge."
+  },
+  {
+   "what": "Production",
+   "why": "Production is read-only for this change. Its paths differ from Dev's (the EU CP reaches some hosts over the public network, us-east has its own CP), so the gain there is measured after a release reaches it."
+  },
+  {
+   "what": "the Python SDK's part writes",
+   "why": "Not changed here: its parts still take the plain order until it sends stream=true too."
+  },
+  {
+   "what": "reads",
+   "why": "Unchanged: a read already streams and runs at the slowest hop, the CP to host link (59-113 MB/s on Dev)."
+  }
+ ],
+ "rollback": "PT_FILE_PUT_STREAM=0 on the control plane makes every PUT take the plain order and the SDK's stream=true is ignored; PT_VSOCK_RPC_PROXY_MAX_REQUEST_BYTES=16777216 restores the old Development/Staging per-write cap; or revert the PR. No migration, no host or guest change.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4466",
+  "apps/api/src/filePutStream.ts",
+  "verify/giga/checks_files.py"
+ ]
+}

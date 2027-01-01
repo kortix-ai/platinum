@@ -1,0 +1,137 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "volume-convert-pieces",
+  "pr": 4399,
+  "commit": "c7a2267faf1b8ad5ea9c77e6bb6a0a503f95483c",
+  "claim": "Drive to Shared can reuse aligned whole blocks as well as pieces. A single-host 100 GB API conversion added 7,817,158 bytes to the bucket.",
+  "metrics": [
+    {
+      "name": "chunks of a 64 MiB file named by pieces when its drive moves to shared (blocks stored as pieces)",
+      "unit": "chunks",
+      "before": 0,
+      "after": 64,
+      "n_before": 3,
+      "n_after": 3,
+      "where": "dev",
+      "source": "Earlier pieces-only build 4d00b14f7. PAT=1 python3 measure.py LABEL 64 on the rig (a 64 MiB file and 20 4 KiB files PUT into a block drive, POST convert to shared, metad GET /stats chunk counters read before and after, the file read back and its sha256 compared): f2_adopted_chunks delta; before: CP built from feat/volume-convert-born-shared 995adfffa, after: CP from this commit; dev rig em-trusting-jang: CP on :3790 (own Postgres 16), host-agent and sharedfs metad (pg store, S3 chunk tier, -files, -vol-root) built from this tree"
+    },
+    {
+      "name": "bytes written to the shared store moving a 64 MiB file of unique content",
+      "unit": "bytes",
+      "before": 67210160,
+      "after": 67211616,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "dev",
+      "source": "Earlier pieces-only build 4d00b14f7. PAT=hex python3 measure.py LABEL 64 on the rig (a 64 MiB file and 20 4 KiB files PUT into a block drive, POST convert to shared, metad GET /stats chunk counters read before and after, the file read back and its sha256 compared): s3_put_bytes delta (f2_new_piece_bytes 67108864 both); the gateway answers 409 not_pieces for this file (its blocks are stored whole), so the bytes are copied either way"
+    },
+    {
+      "name": "server time of the move to shared of a 64 MiB file whose blocks are stored as pieces",
+      "unit": "ms",
+      "before": 92,
+      "after": 280,
+      "n_before": 3,
+      "n_after": 3,
+      "where": "dev",
+      "source": "Earlier pieces-only build 4d00b14f7. PAT=1 python3 measure.py LABEL 64 on the rig (a 64 MiB file and 20 4 KiB files PUT into a block drive, POST convert to shared, metad GET /stats chunk counters read before and after, the file read back and its sha256 compared): GET /convert finished_at minus started_at, median of 3 (before 91/92/100 ms, after 104/280/439 ms)"
+    },
+    {
+      "name": "writers' pause moving a mounted drive to shared (1 live mount)",
+      "unit": "ms",
+      "after": 69,
+      "n_after": 4,
+      "where": "dev",
+      "source": "Earlier pieces-only build 4d00b14f7. python3 live.py on dev rig em-trusting-jang (CP, host agent and metad from this tree's code; a debian:bookworm-slim template built there): a drive volume with 5 files mounted at /data by a running sandbox, POST convert to shared then to block; pause_ms and finished_at minus started_at from GET /convert. pause_ms 74, 66, 68, 70 (median 69); total 115, 114, 121, 129 ms; on the first run the guest read the files over the shared mount and wrote one"
+    },
+    {
+      "name": "writers' pause moving it back to block (1 live mount)",
+      "unit": "ms",
+      "after": 236,
+      "n_after": 4,
+      "where": "dev",
+      "source": "Earlier pieces-only build 4d00b14f7. python3 live.py on dev rig em-trusting-jang (CP, host agent and metad from this tree's code; a debian:bookworm-slim template built there): a drive volume with 5 files mounted at /data by a running sandbox, POST convert to shared then to block; pause_ms and finished_at minus started_at from GET /convert. pause_ms 84, 495, 388, 74 (median 236); total 210, 803, 492, 167 ms; on the first run the guest's file was on the ext4 mount after"
+    },
+    {
+      "name": "Bucket growth on first successful Drive to Shared conversion",
+      "unit": "bytes",
+      "after": 7817158,
+      "n_after": 1,
+      "where": "local",
+      "source": "Single host API rig with MinIO and FDB. Uploaded 100000000000 AES-CTR bytes across 1491 files and a separate 1 MiB sentinel. Summed object sizes before and after. No mounted guests. pre to post, aligned-block patch before tail optimization, 15.21 seconds. Baseline includes packs left by interrupted pre-fix run."
+    },
+    {
+      "name": "Bucket growth replacing a 1 MiB Shared file",
+      "unit": "bytes",
+      "after": 1051488,
+      "n_after": 1,
+      "where": "local",
+      "source": "Single host API rig with MinIO and FDB. Uploaded 100000000000 AES-CTR bytes across 1491 files and a separate 1 MiB sentinel. Summed object sizes before and after. No mounted guests. post to delta, one unique overwrite."
+    },
+    {
+      "name": "Bucket growth on return to Drive",
+      "unit": "bytes",
+      "after": 725176238,
+      "n_after": 1,
+      "where": "local",
+      "source": "Single host API rig with MinIO and FDB. Uploaded 100000000000 AES-CTR bytes across 1491 files and a separate 1 MiB sentinel. Summed object sizes before and after. No mounted guests. delta to reverse with tail handling, 29.27 seconds."
+    },
+    {
+      "name": "Bucket growth moving back to Shared after adding a 32 MiB plus 4321 byte file",
+      "unit": "bytes",
+      "after": 134630788,
+      "n_after": 1,
+      "where": "local",
+      "source": "Single host API rig with MinIO and FDB. Uploaded 100000000000 AES-CTR bytes across 1491 files and a separate 1 MiB sentinel. Summed object sizes before and after. No mounted guests. pre2 to post2, 16.66 seconds."
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_volume_convert.py::volume.convert.drive_to_shared",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target convrig --match volume.convert. --parallel 1 against the CP on em-trusting-jang :3790 built from this tree: run 20261211T090037-023387, 3 pass, 0 fail (metad f2_adopted_by_name rose to 346 over the rig's runs)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad/adopt_test.go::TestChunkFromABlockRecipeWithoutItsTrailingZeros",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test -count=1 -run 'TestAdopt|TestChunkFromABlockRecipeWithoutItsTrailingZeros' ./internal/metad/: ok",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the test alone against origin/main ab9119a7b's metad: FAIL, get chunk answered 500 Internal Server Error"
+    },
+    {
+      "id": "hosts/host-agent/internal/volimg/ext4guard_coverage_test.go::TestEveryContentReaderCallsTheExt4Guard",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./internal/volimg/ -run TestEveryContentReaderCallsTheExt4Guard (CI go-volimg on linux)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "4d00b14f7c0834aa50b0dfb493f14685148bc9b8",
+      "result": "pass",
+      "detail": "The convert checks passed with the pieces path in the CP, gateway and metad: 3 pass, 0 fail; a 64 MiB drive file whose blocks are pieces moved with 64 of 64 chunks adopted and read back byte for byte.",
+      "source": "giga run 20261211T090037-023387 and measure.py runs on dev rig em-trusting-jang: CP on :3790 (own Postgres 16), host-agent and sharedfs metad (pg store, S3 chunk tier, -files, -vol-root) built from this tree"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "bytes saved for a drive written by a guest (vold commits)",
+      "why": "The API rig used gateway uploads and had no mounted guest."
+    },
+    {
+      "what": "a pre-prod gate run on this head",
+      "why": "not deployed to the lane or Dev"
+    }
+  ],
+  "rollback": "Disable conversion first. Keep the Shared reader for already adopted Drive blocks until those references have been materialized or retired.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4399",
+    "apps/api/src/vol/driveToShared.ts",
+    "hosts/host-agent/internal/volgw/pieces.go",
+    "hosts/sharedfs/internal/metad/adopt.go"
+  ]
+}

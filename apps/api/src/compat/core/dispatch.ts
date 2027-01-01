@@ -180,7 +180,7 @@ export async function internalRequest<T = unknown>(
   body?: unknown,
   query?: Record<string, string | number | undefined>,
   service?: ServiceMetadata,
-  extra?: { deleteIfExpiresAt?: DeleteIfExpiresAt },
+  extra?: { deleteIfExpiresAt?: DeleteIfExpiresAt; headers?: Record<string, string> },
 ): Promise<InternalResponse<T>> {
   const qs = query
     ? '?' + Object.entries(query)
@@ -193,6 +193,7 @@ export async function internalRequest<T = unknown>(
     init.body = JSON.stringify(body);
     init.headers = { 'content-type': 'application/json' };
   }
+  if (extra?.headers) init.headers = { ...(init.headers as Record<string, string> ?? {}), ...extra.headers };
   const res = await dispatcher.request(path + qs, init, {
     __auth: auth,
     ...(service ? { __serviceMetadata: service } : {}),

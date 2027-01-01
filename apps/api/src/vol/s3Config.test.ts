@@ -51,3 +51,13 @@ test('Content-Type limits: exact, type/*, */*, parameters ignored; no type is re
   expect(contentTypeAllowed(['*/*'], 'text/html')).toBe(true);
   expect(contentTypeAllowed(['image/*'], null)).toBe(false);
 });
+
+test('mapped keys must be exceptional, bounded, unambiguous leaves', () => {
+  const wide = '界'.repeat(86);
+  const valid = { mapped_keys: ['a/', 'b/' + wide, 'x'.repeat(1024)] };
+  expect(parseS3Config(valid)).toEqual(valid);
+  for (const keys of [['a'], ['a/', 'a/'], ['../x/'], ['/'], ['//'], ['a//b/'], ['lost+found/'],
+    ['x'.repeat(1025)], [wide + '/a/'], ['a\0/'], ['\ud800/'], Array.from({ length: 17 }, (_, i) => i + '/')]) {
+    expect(() => parseS3Config({ mapped_keys: keys })).toThrow(S3ConfigError);
+  }
+});

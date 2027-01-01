@@ -1,0 +1,129 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "volume-branches",
+  "pr": 4507,
+  "commit": "6d046a9b3fe57e2bdf1a7ceb7aaa19fe677bc750",
+  "claim": "Branches of a shared volume are made in the dashboard, count exactly what they hold, and are billed 0 bytes for what they share.",
+  "metrics": [
+    {
+      "name": "billed_bytes_unchanged_branch_of_4000_bytes",
+      "unit": "bytes",
+      "before": 4000,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "cd hosts/sharedfs && go test ./internal/metad -run TestForkStoredCountsOnlyItsOwn"
+    },
+    {
+      "name": "bytes_counted_branch_of_a_4011_byte_version",
+      "unit": "bytes",
+      "before": 0,
+      "after": 4011,
+      "n": 1,
+      "where": "local",
+      "source": "cd hosts/sharedfs && go test ./internal/metad -run TestForkAtPointCountsThatPoint"
+    },
+    {
+      "name": "branch_from_saved_version_20000_files_p50",
+      "unit": "ms",
+      "after": 38.6,
+      "n": 20,
+      "where": "local",
+      "source": "a timing loop over the fork request, 20 forks, metadata in Postgres 16 on a laptop"
+    },
+    {
+      "name": "branch_from_latest_files_20000_files_p50",
+      "unit": "ms",
+      "after": 8.9,
+      "n": 20,
+      "where": "local",
+      "source": "a timing loop over the fork request, 20 forks, metadata in Postgres 16 on a laptop"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/sharedfs/internal/metad/forkusage_test.go::TestForkBelowForkPointSurvivesGC",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test ./internal/metad -run TestForkBelowForkPointSurvivesGC",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "After the original volume's history collection the branch's file was gone: lookup answered nil, and a snapshot there could not be opened (errno 116)."
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad/forkusage_test.go::TestForkFamilySurvivesGCAndDeletes",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test ./internal/metad -run TestForkFamilySurvivesGCAndDeletes (memory store with -race, and again with SFS_PG set and -tags pg)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad/forkusage_test.go::TestForkCountersMatchRecount",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test ./internal/metad -run TestForkCountersMatchRecount (memory store with -race, and again with SFS_PG set and -tags pg)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With inherited xattrs left on the counters, 8 of the branches across 12 random families counted 10 to 40 bytes more than a walk of their tree."
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad/forkusage_test.go::TestForkStoredFamilyCountsOnce",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test ./internal/metad -run TestForkStoredFamilyCountsOnce",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad/forkusage_test.go::TestForkCountsUnderConcurrentWrites",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test ./internal/metad -run TestForkCountsUnderConcurrentWrites",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/vol/sharedfsFork.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/sharedfsFork.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "All 5 tests failed on main: a new branch read 0 bytes and 0 files, a version older than the branch answered 201, and a creation whose answer was lost was listed (200) while it was being made."
+    },
+    {
+      "id": "verify/giga/checks_volume_branches.py::volume.branches",
+      "kind": "giga",
+      "command": "python3 local runner calling checks_volume_branches.branches against the volumes routes on 127.0.0.1, with a local metadata service and Postgres 16",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "branch brhead counts 0 bytes in 0 files, it holds 100000 in 2"
+    },
+    {
+      "id": "dashboard Branches tab at depth 1 and at the limit",
+      "kind": "visual",
+      "command": "headless Chrome on the dashboard dev server against the local API: each branch's own storage, New branch disabled at 7 levels",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "6d046a9b3fe57e2bdf1a7ceb7aaa19fe677bc750",
+      "detail": "Branch suites passed on the memory store and on Postgres 16, including a killed and restarted metadata service with 40 branches in flight.",
+      "source": "cd apps/api && bun test src/vol/sharedfsFork.int.test.ts",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Thousands of branches on the production metadata store",
+      "why": "That store is not available on the development machine; the branch suites ran on the memory store and Postgres."
+    },
+    {
+      "what": "Branches made while a sandbox holds buffered writes on a mount",
+      "why": "Mounts need a Linux host; a branch holds what the metadata service had accepted at that instant."
+    },
+    {
+      "what": "Deployed behavior",
+      "why": "Local runs before merge; volume.branches runs on the release gate."
+    }
+  ],
+  "rollback": "Revert the PR. There is no migration; the metadata service and the API can be rolled back in any order."
+}

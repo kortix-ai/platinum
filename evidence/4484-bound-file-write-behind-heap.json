@@ -1,0 +1,52 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "bound-file-write-behind-heap",
+  "pr": 4484,
+  "commit": "cb139b2e895dd1a3e75cebf4a9ac5b09e767766a",
+  "claim": "Peak heap in the 896 MiB copy changed from 968 to 275.",
+  "metrics": [
+    {
+      "name": "Peak heap in the 896 MiB copy",
+      "unit": "MiB",
+      "before": 968,
+      "after": 275,
+      "n_before": 1,
+      "n_after": 3,
+      "where": "local",
+      "source": "cd hosts/sharedfs && go test ./internal/fileapi -run TestBigCopyBoundedMemory -count=3 -v"
+    }
+  ],
+  "tests": [
+    {
+      "id": "TestBigCopyBoundedMemory",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test ./internal/fileapi -run TestBigCopyBoundedMemory -count=3 -v",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The baseline reached 968 MiB against a 512 MiB bound."
+    },
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.shared_chunk_write",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 giga.py run --target bench --match volume.deep.shared_chunk_write on the combined rig, run 20261212T015819-e0189a",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "cb139b2e895dd1a3e75cebf4a9ac5b09e767766a",
+      "result": "pass",
+      "detail": "Peak heap was 220, 247 and 275 MiB on Linux. The metric reports the maximum.",
+      "source": "cd hosts/sharedfs && go test ./internal/fileapi -run TestBigCopyBoundedMemory -count=3 -v on Jang using the combined local volume branches"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Preproduction gate and live Development behavior",
+      "why": "Validation used isolated local services. Managed sandbox reattachment remains unverified."
+    }
+  ],
+  "rollback": "Pause conversions and drain active writes before reverting the change. Keep existing volume fences in force."
+}

@@ -2,6 +2,8 @@ import { afterAll, beforeAll, expect, test } from 'bun:test';
 import postgres from 'postgres';
 import { drizzle } from 'drizzle-orm/postgres-js';
 import { reapZombieBackends } from './zombieBackends';
+import { REGISTRY } from '../config';
+import { initObservability, flushSentry } from '../observability';
 
 // db/zombieBackends.ts against the exact state of the 2026-10-31 incident: a
 // backend left mid-statement (Parse + Describe in, Bind never arrives), which
@@ -204,6 +206,49 @@ run('a backend idle inside an ABORTED transaction is terminated even with idle-i
   await tx;
   // The client is not wedged: its pool opens a fresh connection.
   expect((await c`select 3 as v`)[0].v).toBe(3);
+});
+
+run('the real Postgres adapter sends bounded backend state with the unchanged aggregate when evidence is enabled', async () => {
+  if (!url || !admin) throw new Error('test database was not initialized');
+  const events: Array<{ extra: Record<string, unknown> }> = [];
+  const ingest = Bun.serve({ port: 0, async fetch(req) {
+    const lines = (await req.text()).split('\n');
+    for (let i = 1; i + 1 < lines.length; i += 2) {
+      if (JSON.parse(lines[i] || '{}').type === 'event') events.push(JSON.parse(lines[i + 1]));
+    }
+    return new Response('ok');
+  } });
+  const def = REGISTRY['flags.db_zombie_evidence'];
+  const saved = def.default;
+  const app = `${APP}-evidence`;
+  const c = postgres(url, { max: 1, prepare: false, ssl: false, onnotice: () => {},
+    connection: { application_name: app } });
+  clients.push(c);
+  try {
+    process.env.PT_SENTRY_DSN = `http://deadbeef@127.0.0.1:${ingest.port}/1`;
+    initObservability({ release: 'zombie-postgres-evidence-test' });
+    def.default = true;
+    await c`select 1`;
+    await Bun.sleep(1200);
+    const rows = await reapZombieBackends(drizzle(admin), { appPrefix: app, idleS: 1, reapIdleInTx: false });
+    await flushSentry(5000);
+    expect(rows).toHaveLength(1);
+    const r = rows[0];
+    expect(events).toHaveLength(1);
+    expect(events[0].extra).toEqual({
+      kind: 'db_zombie_backend', pids: String(r.pid), reportOnly: '0', backendsOmitted: 0,
+      backends: [{ pid: r.pid, pool: 'other', state: 'idle', wait_event: 'ClientRead',
+        age_s: r.age_s, connection_s: r.connection_s, wrote: false, terminated: true }],
+    });
+    expect(r.age_s).toBeGreaterThanOrEqual(1);
+    expect(await until(async () => (await backends(app)).length === 0)).toBe(true);
+    expect((await c`select 5 as v`)[0].v).toBe(5);
+  } finally {
+    def.default = saved;
+    delete process.env.PT_SENTRY_DSN;
+    initObservability({ release: 'disabled' });
+    ingest.stop(true);
+  }
 });
 
 run('only backends under the prefix are considered', async () => {

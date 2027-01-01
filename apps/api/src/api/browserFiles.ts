@@ -18,8 +18,10 @@ import { scopeAllows } from '../scopes';
 import { drainBeforeRefusal } from '../drainBody';
 import { acquireBodyTransfer, BODY_BUDGET_WAIT_MS, BodyBudgetExhausted } from '../bodyBudget';
 import {
-  spoolFileUpload, FileUploadLengthMismatch, FileUploadReceiveTimeout, FileUploadSpoolExhausted, FileUploadTooLarge, type FileUploadSpool,
+  spoolFileUpload, spoolProgress, FileUploadLengthMismatch, FileUploadReceiveTimeout, FileUploadSpoolExhausted, FileUploadTooLarge, type FileUploadSpool,
 } from '../fileUploadSpool';
+// Moved to fileUploadSpool.ts (PUT /v1/sandboxes/:id/files?stream=true reads a spool as it grows too).
+export { spoolProgress };
 import { FileTooLargeToRead, WriteTooLargeForTransport } from '../invmAgent';
 import { releaseOnSettle, suspendServerIdleTimeout } from '../responseStream';
 import { BrowserError } from '../browsers/service';
@@ -61,36 +63,6 @@ const fileHeaders = (name: string, mime: string, size: number) => ({
   'content-type': mime, 'content-length': String(size), 'content-disposition': disposition(name),
   'x-content-type-options': 'nosniff', 'content-security-policy': "sandbox; default-src 'none'", 'cache-control': 'no-store',
 });
-
-/**
- * How far a spool has got, for readers that start before the body ends: `waitFor(n)` answers the spool file once
- * it holds `n` bytes, and rejects when the upload fails or ends short of `n`.
- */
-export function spoolProgress() {
-  let path = '';
-  let written = 0;
-  let failure: { error: unknown } | null = null;
-  let ended = false;
-  const waiters: Array<{ n: number; resolve: (path: string) => void; reject: (error: unknown) => void }> = [];
-  const settle = () => {
-    for (let i = waiters.length - 1; i >= 0; i--) {
-      const w = waiters[i]!;
-      if (failure) w.reject(failure.error);
-      else if (path && written >= w.n) w.resolve(path);
-      else if (ended) w.reject(new Error(`the upload ended at ${written} bytes, before byte ${w.n}`));
-      else continue;
-      waiters.splice(i, 1);
-    }
-  };
-  return {
-    progress(p: string, n: number) { path = p; written = n; settle(); },
-    end() { ended = true; settle(); },
-    fail(error: unknown) { failure ??= { error }; settle(); },
-    waitFor(n: number): Promise<string> {
-      return new Promise((resolve, reject) => { waiters.push({ n, resolve, reject }); settle(); });
-    },
-  };
-}
 
 async function sha256Of(stream: ReadableStream<Uint8Array>): Promise<string> {
   const h = new Bun.CryptoHasher('sha256');

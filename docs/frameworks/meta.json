@@ -7,8 +7,12 @@
     "adk",
     "browser-use",
     "deepagents",
+    "deepseek-harness",
+    "hermes-agent",
+    "inspect-ai",
     "mastra",
     "openai-agents",
-    "pydantic-ai"
+    "pydantic-ai",
+    "smolagents"
   ]
 }

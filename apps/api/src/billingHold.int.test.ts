@@ -30,6 +30,10 @@ beforeAll(async () => {
   await setConfig(K.BILLING_ENFORCED, false, ACTOR);
   await setConfig(K.BILL_STORAGE, true, ACTOR);
   __setPolicyForTest(K.MAX_ARREARS_SECS, 24 * 3600);
+  // Production has a compact-read boundary. Keep the real writer fence
+  // armed for hand-outs and forfeits, including dual-mode event assertions.
+  await pg`INSERT INTO app_config (key, value, updated_by)
+           VALUES (${K.COMPACT_READ_FROM}, ${pg.json('2026-01-01T00:00:00Z')}, ${ACTOR})`;
   await loadConfig();
   ORG = await makeOrg(pg);
   TPL = await makeTemplate(pg);
@@ -39,6 +43,7 @@ beforeAll(async () => {
 afterAll(async () => {
   if (!pg) return;
   for (const id of SBX) {
+    await pg`DELETE FROM billing_writer_fence_hits WHERE sandbox_id = ${id}`;
     await pg`DELETE FROM billing_events WHERE sandbox_id = ${id}`;
     await pg`DELETE FROM billing_usage_segments WHERE sandbox_id = ${id}`;
     await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${id}`;

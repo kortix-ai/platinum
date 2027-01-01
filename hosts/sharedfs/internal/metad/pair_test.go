@@ -485,7 +485,11 @@ func TestPairTakeOverClaimsPeerCopy(t *testing.T) {
 	if st, msg := pairPut(t, e.http[0], shaHex(raw), dedupe.Encode(raw), codec); st != 200 {
 		t.Fatalf("%d %s", st, msg)
 	}
-	waitFor(t, "the uploader stores it", func() bool { return f.countKind("recipes") == 1 })
+	// The uploader sends the pack and recipe concurrently. A visible recipe
+	// alone can leave the uploader's pack PUT racing the baseline below.
+	waitFor(t, "the uploader stores it", func() bool {
+		return f.countKind("recipes") == 1 && e.s[1].chunks.pending.Load() == 0
+	})
 	puts := f.puts.Load()
 	waitFor(t, "node 0 settles it", func() bool { return cs0.S3Status(0)["unconfirmed"].(int) == 0 })
 	if cs0.pairTaken.Load() != 1 || cs0.pairClaimed.Load() != 1 || f.puts.Load() != puts {

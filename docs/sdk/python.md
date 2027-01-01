@@ -22,6 +22,8 @@ Optional extras run other frameworks' agent tools in a sandbox:
 | LangChain Deep Agents | `pip install 'platinum-sdk[deepagents]'` | [LangChain Deep Agents](../frameworks/deepagents.md) |
 | Pydantic AI | `pip install 'platinum-sdk[pydantic-ai]'` | [Pydantic AI](../frameworks/pydantic-ai.md) |
 | Google ADK | `pip install 'platinum-sdk[adk]'` | [Google ADK](../frameworks/adk.md) |
+| Inspect AI | `pip install 'platinum-sdk[inspect-ai]'` | [Inspect AI](../frameworks/inspect-ai.md) |
+| smolagents | `pip install 'platinum-sdk[smolagents]'` | [smolagents](../frameworks/smolagents.md) |
 
 ## Create a client
 
@@ -254,15 +256,18 @@ print(vol.files.read_text("/result.txt"))   # 'done\n'
 
 | `client.volumes` | Returns |
 | --- | --- |
-| `open(name, sync_mode=None)` | `Volume`. Creates it when the name is free |
-| `create(name, sync_mode=None)` | `Volume`. Raises `VolumeExistsError` when the name is taken |
+| `open(name, type=None)` | `Volume`. Creates it when the name is free |
+| `create(name, type=None)` | `Volume`. Raises `VolumeExistsError` when the name is taken |
 | `get(name_or_id)` | `Volume` |
 | `list(limit=None, before=None, include_temporary=False)` | Iterate it for every volume, or call `.page()` for one page with `volumes` and `next_cursor` |
 | `rename(old_name, new_name)` | `Volume` |
-| `set_sync_mode(name_or_id, sync_mode)` | `Volume`. `sync_mode` is `drive` or `git` |
 | `delete(name_or_id, missing_ok=False)` | `None`. Refused while the volume is mounted |
 | `temp()` | A temporary `Volume`. `close()` or leaving `with` deletes it |
 | `limits()` | The volume limits and usage of your organization |
+| `s3_credentials(volume=None, prefix=None, access=None, ttl_seconds=None, max_object_bytes=None, content_types=None)` | [S3 credentials](../volumes-s3.md#get-credentials) for your API key, or for one volume |
+| `s3_config(name_or_id)` / `set_s3_config(name_or_id, config)` | The volume's [S3 settings](../volumes-s3.md#set-cors-lifecycle-and-upload-rules) |
+
+`type` is `"sharedfs"` for a [Drive](../volumes.md#pick-a-type) (the default) or `"block"` for a Disk.
 
 | `Volume` | Returns |
 | --- | --- |
@@ -275,8 +280,9 @@ print(vol.files.read_text("/result.txt"))   # 'done\n'
 | `history(limit=None, before=None)` | `{commits, next_cursor}`, newest first |
 | `get_commit(ref)` / `diff(from_=None, to=None, path=None)` | One commit / the changed files |
 | `tag(name, commit=None)` / `untag(name)` / `tags()` | Named commits |
-| `restore(ref)` / `fork(name, at=None)` | A new head commit / a new `Volume` |
+| `restore(ref)` / `fork(name, at=None)` | A new head commit / a new `Volume`, as a [branch](../volumes-branches.md) |
 | `subdir(path)` / `read_only()` / `optional()` | Mount specs for `volumes=` and `attach` |
+| `convert(to, dry_run=False)` / `conversion()` | Starts making the volume a Drive (`"shared"`) or a Disk (`"block"`) / the latest conversion |
 | `mounts()` / `health()` | The live mounts / why a volume is stuck |
 | `refresh()` / `rename(name)` / `delete()` | The volume, re-read or renamed / `None` |
 
@@ -314,7 +320,7 @@ client.browsers.delete(browser["id"])
 | `resume(browser_id)` | The browser with a fresh `cdp_url` |
 | `cdp_url(browser_id, ttl_seconds=None, rotate=None)` | `{cdp_url, expires_at}`. `rotate` stops every earlier URL and live link |
 | `live_url(browser_id, mode=None, ttl_seconds=None, allowed_origins=None, allow_subdomains=None)` / `revoke_live_url(browser_id, link_id)` | A [live link](../browsers-manage.md#share-a-live-view) `{id, url, cdp_url, expires_at}`, [limited to origins](../browsers-manage.md#limit-a-link-to-origins) with `allowed_origins` / `{id, revoked: True}` |
-| `handoff.start(browser_id, instructions=None, timeout_seconds=None, block=None)` / `handoff.get(browser_id)` / `handoff.complete(browser_id, result=None, note=None)` | A control link with its `handoff` / `{handoff}`. See [Hand off to a person](../browsers-manage.md#hand-off-to-a-person) |
+| `handoff.start(browser_id, instructions=None, timeout_seconds=None, block=None, mode=None)` / `handoff.get(browser_id)` / `handoff.complete(browser_id, result=None, note=None)` | A live link with its `handoff` / `{handoff}`. See [Hand off to a person](../browsers-manage.md#hand-off-to-a-person) |
 | `recordings.list(browser_id, limit=None, before=None)` / `recordings.get(browser_id, recording_id)` / `recordings.delete(browser_id, recording_id)` | `{rows, has_more}`, newest first / the recording with its MP4 `url` / `{id, deleted}`. See [Record sessions](../browsers-recordings.md) |
 | `delete(browser_id)` | `{id, status: "deleted"}`. The profile goes too |
 | `save_profile(browser_id, profile_id, require_origins=None, min_cookies=None)` | The saved profile. It holds the browser's cookies and localStorage. `require_origins` [guards the save](../browsers-profiles.md#guard-a-save): `ConflictError` `profile_save_refused` when the browser holds too few cookies for them |

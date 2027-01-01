@@ -1,49 +1,51 @@
 ---
 title: "Daytona alternative: run the Daytona SDK on Platinum microVMs"
 sidebarTitle: vs Daytona
-description: "A Daytona alternative that runs Daytona SDK code unchanged on KVM microVMs, at lower published rates."
+description: "Compare Daytona alternatives by SDK version, memory persistence, fork behavior and billing units before moving an AI code execution workload."
 ---
 
-Daytona alternatives for AI code execution include Platinum, E2B, Modal and Vercel Sandbox. Platinum runs your existing Daytona SDK code with no changes. Set two environment variables, and every sandbox becomes its own Cloud Hypervisor microVM on KVM.
+Daytona alternatives for AI code execution include Platinum (platinum.dev), E2B, Modal and Vercel Sandbox. Choose Platinum to keep supported **Daytona SDK 0.x** calls on hardware-isolated microVMs; its compatibility layer does not support SDK 2.x ([compatibility](/docs/sdk/daytona)).
 
-## Compare Platinum and Daytona
+For published base on-demand CPU and RAM rates, Platinum is cheaper: **2 vCPU and 4 GiB cost $0.108/hour**, versus roughly **$0.166/hour for one SMT-enabled Daytona v2 core and 4 GiB** ([Platinum billing](/docs/billing), [Daytona pricing](https://www.daytona.com/pricing), checked December 2026). This compares rates, not throughput or invoices: Daytona v2 bills the greater of guaranteed or used resources. Storage, region adjustments and credits change the bill ([v2 billing](https://www.daytona.com/docs/billing), checked December 2026).
 
-Daytona facts come from Daytona's own pages, checked November 2026. Platinum facts link the Platinum docs page that states them.
+Choose [E2B for code interpretation and rich results](https://docs.e2b.dev/code-interpreting/analyze-data-with-ai), [Modal for GPU Sandboxes on gVisor](https://modal.com/docs/guide/runtime-and-platform), or [Vercel Sandbox for workflows integrated with Vercel](https://vercel.com/docs/sandbox) (checked December 2026).
 
-| | Platinum | Daytona |
+## Compare Platinum and Daytona v2
+
+Daytona's [upgrade guide](https://www.daytona.io/docs/en/upgrade-to-v2/) calls v0 the current platform and v2 the next version. TypeScript SDK 2.x calls both through namespaces; Python needs the `v0-sdk` extra for v0, and Go 2.x calls only v2. Upgrading the package does not migrate sandboxes. Daytona v2 [Linux sandboxes](https://www.daytona.com/docs/linux-sandboxes) are VMs; [v0](https://www.daytona.io/docs/en/sandboxes.md) defaults to containers (checked December 2026).
+
+| Decision | Platinum | Daytona v2 |
 |---|---|---|
-| Default sandbox | A microVM with its own kernel, disk and network: one Cloud Hypervisor process per sandbox, on KVM ([Firecracker vs Cloud Hypervisor](/blog/firecracker-vs-cloud-hypervisor)) | A Linux container. Linux VM, Windows, macOS and GPU sandboxes are separate classes ([Daytona sandboxes](https://www.daytona.io/docs/en/sandboxes)) |
-| Daytona SDK | Runs unchanged through a compatibility layer ([Daytona SDK compatibility](/docs/sdk/daytona)) | Native |
-| Fork a running sandbox | Any sandbox. The fork gets the disk and cold-boots, and the parent keeps running ([Snapshots](/docs/snapshots)) | Linux VM and Windows sandboxes, with memory state. Not container sandboxes ([Daytona sandboxes](https://www.daytona.io/docs/en/sandboxes#fork-sandboxes)) |
-| Pause and resume | `stop` and `start` keep memory and processes where possible ([Snapshots](/docs/snapshots#pick-an-operation)) | Linux VM and Windows sandboxes. Not container sandboxes ([Daytona sandboxes](https://www.daytona.io/docs/en/sandboxes#sandbox-lifecycle)) |
-| vCPU | $0.0324 per vCPU-hour ([Billing](/docs/billing)) | $0.0504 per vCPU-hour ([Daytona pricing](https://www.daytona.io/pricing)) |
-| RAM | $0.0108 per GiB-hour ([Billing](/docs/billing)) | $0.0162 per GiB-hour ([Daytona pricing](https://www.daytona.io/pricing)) |
-| Disk | $0.000072 per GB-hour ([Billing](/docs/billing)) | $0.000108 per GiB-hour, after the first 5 GiB free ([Daytona pricing](https://www.daytona.io/pricing)) |
-| Metering | Per second. CPU and RAM while running, disk while running or stopped ([Billing](/docs/billing)) | Per second, pay as you go, with $200 of free compute included ([Daytona pricing](https://www.daytona.io/pricing)) |
+| Isolation | One [microVM per sandbox](/docs/sandboxes), using [Cloud Hypervisor on KVM](/blog/firecracker-vs-cloud-hypervisor) | Linux VM per sandbox, with its own kernel ([Linux sandboxes](https://www.daytona.com/docs/linux-sandboxes), checked December 2026) |
+| Keep existing SDK calls | Supported Daytona **0.x** calls through a compatibility endpoint; SDK 2.x unsupported ([matrix](/docs/sdk/daytona)) | Native SDK 2.x, with `.v0` and `.v2` namespaces in Python and TypeScript ([upgrade guide](https://www.daytona.io/docs/en/upgrade-to-v2/), checked December 2026) |
+| Keep memory between tasks | Stop/start can restore memory and processes. Check `restore: "memory"`; handle `"disk_only"` by restarting processes ([lifecycle](/docs/sandboxes-lifecycle#check-what-a-stop-kept)) | Create with `persistent: true`. Pause/resume keeps memory; stop/start boots from disk. Pause requires no attached volumes ([Linux settings](https://www.daytona.com/docs/linux-sandboxes), [lifecycle](https://www.daytona.com/docs/lifecycle), checked December 2026) |
+| Branch a running agent | Fork copies disk only; the child cold-boots. Detach volumes first ([snapshots](/docs/snapshots)) | Linux fork copies memory by default. Source must be persistent, with no volumes attached ([fork](https://www.daytona.com/docs/lifecycle#fork), checked December 2026) |
+
+Use a memory-preserving fork when a child must inherit a loaded interpreter or running server. Use a disk fork when each attempt should restart its processes from the same files.
 
 ## Compare other Daytona alternatives
 
-Each alternative isolates code differently. Each rival fact links the rival's own page, checked November 2026.
-
-| Alternative | Isolation | SDK |
+| Alternative | Isolation | Migration choice |
 |---|---|---|
-| Platinum | Cloud Hypervisor microVM per sandbox | Its own SDKs, plus the Daytona SDK unchanged |
-| E2B | Firecracker-based microVM per sandbox ([e2b.dev](https://e2b.dev)) | Its own SDK |
-| Modal | Containers isolated with gVisor or microVMs ([Modal security](https://modal.com/docs/guide/security)) | Its own SDK |
-| Vercel Sandbox | Firecracker microVM with its own filesystem and network ([Vercel Sandbox](https://vercel.com/docs/vercel-sandbox)) | Its own SDK |
+| E2B | Firecracker microVMs ([security](https://docs.e2b.dev/faq/security-and-compliance), checked December 2026) | Use E2B's native SDK, or check Platinum's separate [E2B compatibility matrix](/docs/sdk/e2b) and [stock-SDK example](/blog/e2b-compatible-sandbox). |
+| Modal | gVisor or a KVM microVM; the SDK chooses an appropriate runtime if unspecified. GPU Sandboxes require gVisor ([runtime guide](https://modal.com/docs/guide/runtime-and-platform), checked December 2026) | Use Modal's SDK; select the VM runtime explicitly when that boundary is required. |
+| Vercel Sandbox | Firecracker microVM with a dedicated kernel ([security](https://vercel.com/docs/sandbox/concepts/security), checked December 2026) | Use Vercel's Sandbox SDK ([overview](https://vercel.com/docs/sandbox), checked December 2026). |
 
-Pick by isolation first, then by the SDK you already run. Daytona SDK code moves to Platinum with two environment variables. Moving to the others means a port to their SDK.
+## Point Daytona SDK 0.x at Platinum
 
-## Point the Daytona SDK at Platinum
-
-Use an ordinary Platinum [API key](/docs/api-keys) and Platinum's Daytona endpoint.
+Create a Platinum [API key](/docs/api-keys), export it as `PT_TOKEN`, then install a documented tested release ([setup](/docs/sdk/daytona#setup)).
 
 ```sh
-export DAYTONA_API_KEY="$PT_TOKEN"   # a Platinum API key
+npm install @daytona/sdk@0.240.0
+export DAYTONA_API_KEY="$PT_TOKEN"
 export DAYTONA_API_URL=https://api.platinum.dev/api/daytona
 ```
 
-Keep your Daytona code as it is. Daytona's `snapshot` parameter selects a Platinum [template](/docs/templates), such as `pt-base`.
+Do not send a Platinum key through SDK 2.x. Platinum's [compatibility warning](/docs/sdk/daytona#setup), checked with 2.12.0, says that version ignores `DAYTONA_API_URL` and sends the key to Daytona Cloud.
+
+![Daytona SDK 0.x routes supported calls to Platinum; SDK 2.x is outside the compatibility boundary](/docs-media/daytona-alternative/sdk-boundary.svg)
+
+Run supported command and file calls; `snapshot` selects a Platinum template.
 
 ```ts
 import { Daytona } from '@daytona/sdk';
@@ -56,66 +58,51 @@ console.log(result.result, String(await sandbox.fs.downloadFile('/tmp/value.txt'
 await client.delete(sandbox);
 ```
 
-The native Platinum API stays available beside the layer, with the same key.
+## Audit the compatibility gaps
 
-## Know what the layer covers
+The [compatibility matrix](/docs/sdk/daytona#compatibility-matrix) distinguishes partial support from unavailable APIs.
 
-An unsupported call on the layer's routes returns a typed HTTP `501` error. The volume and snapshot-registry APIs are not routed and return `404`. The layer never returns a false success. The full matrix is on [Daytona SDK compatibility](/docs/sdk/daytona#compatibility-matrix).
+| Existing dependency | Plan before switching |
+|---|---|
+| Sessions | One shell per session keeps `cd` and `export`. Session command input (`sendSessionCommandInput`) returns `501`; use native [managed processes](/docs/processes) for interactive work. For a stateful interpreter instead, use [named Python contexts](/blog/code-interpreter-state). |
+| PTY | Unavailable through the layer. Use native managed processes or the [terminal](/docs/terminal). |
+| Inline image builds or snapshot registry | Inline `buildInfo` returns `501`. The layer does not host the snapshot registry. Build a native [template](/docs/templates), then select its name. |
+| Volumes | Volumes at create are unsupported through the layer. Use native [volumes](/docs/volumes); choose Drive for live shared files or Disk for private copies that share commits. |
+| Git, LSP or GUI automation | Unsupported through the layer. A workload depending on these SDK APIs is not an unchanged migration. |
+| Secrets | The compatibility layer does not map Daytona secrets. Attach Platinum org [secrets](/docs/secrets) through the native API; the host injects them into allowed outbound request headers, not as raw values inside the guest. |
 
-| Area | Supported | Not through the layer |
+Unsupported operations on hosted layer routes return a typed `501`; services the layer does not host return `404` ([error behavior](/docs/sdk/daytona#compatibility-matrix)).
+
+## Separate self-hosting from BYOC
+
+Platinum documents the hosted Daytona 0.x [compatibility endpoint](/docs/sdk/daytona) and, separately, [self-hosting](/docs/self-hosting) its control plane and KVM hosts. The public self-hosting guide does not establish that the Daytona endpoint is available on that install. Daytona Enterprise BYOC runs sandboxes on customer infrastructure; it is not the same as operating a self-hosted control plane ([Enterprise BYOC](https://www.daytona.com/pricing), checked December 2026).
+
+## Compare Daytona v2 billing units
+
+Daytona v0 [billing](https://www.daytona.io/docs/en/billing.md) describes reserved vCPU, RAM and disk. Do not apply the v2 table below to a v0 workload (checked December 2026).
+
+Daytona v2 figures below are its public **on-demand** rates for the AMD Zen 3 / Intel Ice Lake group, before regional adjustments. Its pricing page lists region selection at 1.15–2× base prices. Preemptible capacity has separate rates and can be reclaimed ([pricing](https://www.daytona.com/pricing), checked December 2026).
+
+| Meter | Platinum | Daytona v2 on-demand |
 |---|---|---|
-| Lifecycle | Create, get, list, delete, start, stop, pause, archive, resize, auto-stop | Setting labels after create |
-| Fork | Supported, disk only: the fork cold-boots | Memory in the fork |
-| Images | Daytona `snapshot` names a Platinum template | Inline builds (`buildInfo`) and the snapshot registry |
-| Commands | Foreground commands, code execution with `argv` and `envs`, and sessions with one shell each | Session input (`sendSessionCommandInput`) and PTY: use [managed processes](/docs/processes) |
-| Files | List, read, write, upload, bulk transfer, move, permissions, find, search, replace | Git, LSP and GUI automation |
-| Network | Preview URLs with a token, egress settings, `networkBlockAll` at create | — |
-| Storage | — | Volumes: use Platinum [volumes](/docs/volumes) through the native API |
-| Secrets | — | Secrets as environment variables. Platinum [secrets](/docs/secrets) never enter the guest |
+| CPU | $0.0324 per **vCPU-hour** ([billing](/docs/billing)) | Displayed as $0.101 per **core-hour**. One core equals two vCPUs where SMT is available and enabled ([pricing](https://www.daytona.com/pricing), checked December 2026). |
+| Memory | $0.0108 per GiB-hour ([billing](/docs/billing)) | $0.0162 per GiB-hour ([pricing](https://www.daytona.com/pricing), checked December 2026) |
+| Disk and paused storage | $0.000072 per provisioned GB-hour while running or stopped; archived rate $0.000036. A 10-GB disk adds $0.00072/hour while running or stopped ([billing](/docs/billing)). | Ephemeral SSD is free. Persistent data beyond the base image, plus saved memory while paused, bills at $0.000108 per GiB-hour ([pricing](https://www.daytona.com/pricing), [v2 billing](https://www.daytona.com/docs/billing), checked December 2026). |
+| Starting balance | Add prepaid credits before creating a sandbox ([billing](/docs/billing#add-credits)) | Personal organizations receive $100 for adding a card and $100 for verifying email ([pricing](https://www.daytona.com/pricing), checked December 2026). |
 
-Plan for the gaps before you switch. Code that sends input to a session command or opens a PTY needs managed processes or the [terminal](/docs/terminal). Code that calls the Daytona volume API needs the native volume calls.
-
-## Price a typical agent sandbox
-
-Take 2 vCPU, 4 GiB of RAM and a 10 GB disk, running for one hour. Both sides use their list rates.
-
-| | Platinum | Daytona |
-|---|---|---|
-| vCPU | 2 × $0.0324 = $0.0648 | 2 × $0.0504 = $0.1008 |
-| RAM | 4 × $0.0108 = $0.0432 | 4 × $0.0162 = $0.0648 |
-| Disk | 10 × $0.000072 = $0.0007 | 5 billable × $0.000108 = $0.0005 |
-| One running hour | about $0.109 | about $0.166 |
-
-Compute stops billing on Platinum when the sandbox stops. A stopped sandbox bills only its disk and its snapshots. Set `auto_stop_minutes` to cap idle cost ([Billing](/docs/billing)). Daytona's $200 of free compute covers early use, so a small trial can cost less there.
-
-## Fork a running sandbox
-
-Call `fork` on any running Platinum sandbox. It snapshots the disk and boots a new sandbox from it, while the parent keeps running untouched.
-
-```ts
-import { Platinum } from "@platinum-dev/sdk";
-const client = new Platinum({ url: process.env.PT_API_URL, token: process.env.PT_TOKEN });
-const sbx = await client.sandboxes.connect("sbx_01K…");
-const f = await sbx.fork();
-const child = await client.sandboxes.connect(f.id);
-await child.waitRunning();
-```
-
-The fork carries files, not memory or processes. Each fork reserves the parent's full CPU, RAM and disk. Use it to branch an agent at a decision point, or fan one prepared sandbox into parallel evaluation runs. See [Snapshots](/docs/snapshots#fork-a-sandbox) for clone, restore and backup.
+Do not treat one Daytona core as one Platinum vCPU or infer equal throughput from the unit conversion. Price the CPU type, region and storage your workload actually needs. Platinum snapshots, volumes and egress bill separately from sandbox compute and disk ([billing](/docs/billing)).
 
 ## When to pick Daytona
 
-- You need Windows or macOS sandboxes. Daytona offers both ([Daytona sandboxes](https://www.daytona.io/docs/en/sandboxes)), and Platinum documents neither.
-- You want GPU sandboxes from a published hourly list, from RTX 4090 to B300 ([Daytona pricing](https://www.daytona.io/pricing)).
-- Container isolation is enough for your workload, and you want the sub-90 ms starts Daytona lists for container sandboxes ([Daytona sandboxes](https://www.daytona.io/docs/en/sandboxes)).
-- Your code depends on Daytona sessions, PTY, git, LSP or computer use through the SDK.
-- You want a fork that copies memory state. Daytona's VM forks do, and Platinum's forks cold-boot from disk.
-- You want to start on $200 of free compute.
+- Keep Daytona when your application uses SDK 2.x; Platinum's endpoint is for supported 0.x calls, not a 2.x migration ([Platinum compatibility](/docs/sdk/daytona)).
+- Choose Daytona's Linux memory fork when a child must continue the parent's processes. Create the source as persistent and leave volumes detached ([fork](https://www.daytona.com/docs/lifecycle#fork), checked December 2026).
+- Use Daytona v0 for its [Windows and GPU environments](https://www.daytona.io/docs/en/sandboxes.md). V2's [Windows](https://www.daytona.com/docs/windows-sandboxes) and [GPU](https://www.daytona.com/docs/gpu-sandboxes) pages say full support is coming soon. V2 [macOS](https://www.daytona.com/docs/macos-sandboxes) requires a reserved Mac (checked December 2026).
+- Compare the personal-organization credits above before paying for a small trial.
 
 ## When to pick Platinum
 
-- Every sandbox must be hardware-isolated by default, because it runs untrusted code for many tenants.
-- You want to keep your Daytona SDK code and pay lower per-hour rates for CPU and RAM.
-- You want to fork any sandbox, or roll it back to a [snapshot](/docs/snapshots), without choosing a VM class first.
+- Keep a workload built around the supported Daytona 0.x command and file APIs, with a microVM for each agent. For parallel coding agents, measure [CLI installation separately from startup](/blog/coding-agent-start-times).
+- Branch disk state while restarting processes deliberately, rather than inheriting the parent's memory. For stop/start instead, check [what a stopped sandbox keeps](/blog/stop-keeps-memory).
+- Use [native volumes](/docs/volumes) when the application needs storage independent of a sandbox; the [shared-volume example](/blog/shared-volume-agent-sandboxes) explains live sharing versus private copies.
 
-Start with the [Quickstart](/docs/quickstart), then switch one Daytona workload with the two variables above.
+Start with the [Quickstart](/docs/quickstart), then test one workload against the compatibility matrix.

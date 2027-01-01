@@ -23,13 +23,18 @@ import (
 
 // Config configures a Gateway.
 type Config struct {
-	HostID         string
-	Store          volimg.BlockStore
-	Helper         string // pt-volfs; default volimg.DefaultHelper
-	ScratchDir     string // local scratch (mkfs, upload state)
-	Parallelism    int    // uploads in flight per commit; default 64
-	ScratchLimit   int64  // copied-up bytes per mutation; default 2 GiB
-	SubdirMaxBytes int64  // default 10 GiB
+	HostID     string
+	Store      volimg.BlockStore
+	Helper     string // pt-volfs; default volimg.DefaultHelper
+	ScratchDir string // local scratch (mkfs, upload state)
+	// ImageTool runs one e2fsprogs command that reads or writes image, and
+	// returns its output and its own exit status (*exec.ExitError). The host
+	// agent's runs it in the jail every image gets (cmd/host-agent
+	// guestfs_jail.go). Nil refuses to build a root volume's seed.
+	ImageTool      func(ctx context.Context, image string, argv ...string) ([]byte, error)
+	Parallelism    int   // uploads in flight per commit; default 64
+	ScratchLimit   int64 // copied-up bytes per mutation; default 2 GiB
+	SubdirMaxBytes int64 // default 10 GiB
 	CP             CPClient
 	// Catalog is the control plane's chunk catalog for one volume's writes
 	// (a conversion's); nil: chunks are deduplicated within the write only.

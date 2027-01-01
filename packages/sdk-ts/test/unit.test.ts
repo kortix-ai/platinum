@@ -1646,6 +1646,20 @@ describe('files.write in parts', () => {
     expect(join.slice(6)).toEqual(putPaths(calls));
   });
 
+  test('each part asks the API to write it into the sandbox while it uploads (stream=true); a single write does not', async () => {
+    const { dn, calls } = filesFake();
+    const sbx = new Sandbox(dn, 'sbx_1');
+    await sbx.files.write('/big.bin', new Uint8Array(FILE_WRITE_PART_BYTES + 5), { atomic: true });
+    const parts = calls.filter((c) => c.method === 'PUT');
+    expect(parts.length).toBe(2);
+    expect(parts.every((c) => c.url.pathname === '/v1/sandboxes/sbx_1/files' && c.url.searchParams.get('stream') === 'true')).toBe(true);
+    calls.length = 0;
+    await sbx.files.write('/small.txt', 'hi');
+    const single = calls.filter((c) => c.method === 'PUT');
+    expect(single.length).toBe(1);
+    expect(single[0].url.searchParams.has('stream')).toBe(false);
+  });
+
   test('a failed part removes the parts and throws; nothing is joined', async () => {
     const { dn, calls } = filesFake({ put: (c) => c.url.searchParams.get('path')!.endsWith('-1') ? json(500, { error: 'boom' }) : undefined });
     await expect(new Sandbox(dn, 'sbx_1').files.write('rel.bin', new Uint8Array(FILE_WRITE_PART_BYTES * 2 + 1))).rejects.toBeInstanceOf(PlatinumError);

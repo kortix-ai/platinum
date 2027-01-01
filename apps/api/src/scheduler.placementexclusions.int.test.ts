@@ -39,7 +39,7 @@ beforeAll(async () => {
 });
 
 describe('request-sized allocation exclusions', () => {
-  const req = { cpu: 2, ramMb: 4096, diskGb: 20, gpus: 0 };
+  const req = { cpu: 2, ramMb: 4096, diskGb: 20, gpus: 0, gpuType: null };
   const reason = async (id: string, request: PlacementExclusionRequest = req) =>
     (await placementExclusions(null, undefined, request)).find((r) => r.host_id === id)?.reason ?? null;
   const capacityHost = async () => {

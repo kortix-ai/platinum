@@ -52,6 +52,7 @@ const STREAMING = new Set([STREAMING_SIGNED, STREAMING_SIGNED_TRAILER, STREAMING
 const PRESIGN_MAX_S = 7 * 24 * 3600;
 
 export type SigV4Request = {
+  signedHeaders?: string[];
   accessKeyId: string;
   region: string;
   /** A hex sha256, UNSIGNED-PAYLOAD, or (with `streaming`) one of the STREAMING-* modes. */
@@ -140,7 +141,7 @@ export function parseSigV4(req: Request, opts: ParseOpts = {}): SigV4Request | n
   const canonical = [req.method, url.pathname || '/', canonicalQuery(q), headers, signedHeaders, payload].join('\n');
   const scope = `${scopeDate}/${region}/s3/aws4_request`;
   return {
-    accessKeyId, region, payload, presigned: false, scopeDate, amzDate, signature,
+    accessKeyId, region, payload, signedHeaders: signedHeaders.split(';'), presigned: false, scopeDate, amzDate, signature,
     stringToSign: `AWS4-HMAC-SHA256\n${amzDate}\n${scope}\n${sha256Hex(canonical)}`,
   };
 }

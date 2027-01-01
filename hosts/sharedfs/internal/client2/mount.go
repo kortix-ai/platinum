@@ -60,6 +60,8 @@ func Mount(cfg Config) error {
 		mopts = nil
 	}
 	opts := &fs.Options{
+		// Mode 000 is explicit. The bridge otherwise replaces it with 0644/0755.
+		NullPermissions: true,
 		EntryTimeout:    &et,
 		AttrTimeout:     &at,
 		NegativeTimeout: &nt,

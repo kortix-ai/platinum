@@ -302,16 +302,20 @@ func TestS3AckBatchFill(t *testing.T) {
 	packs := cs.packPuts.Load()
 	const burst = 32
 	errs := make(chan error, burst)
-	// as the PUT handler does: counted from the request's arrival, its
-	// body still on its way
-	arrived := make([]func(), burst)
-	for i := range arrived {
-		arrived[i] = cs.arrival()
-	}
+	// Prepare bodies before starting the burst. Generating random data
+	// serially between arrivals can span multiple fill windows under -race.
+	start := make(chan struct{})
 	for i := 0; i < burst; i++ {
 		b := randChunk(64 << 10)
-		go func() { defer arrived[i](); errs <- cs.putReplicatedA(shaHex(b), b, false, nil, arrived[i]) }()
+		sha := shaHex(b)
+		arrived := cs.arrival()
+		go func() {
+			defer arrived()
+			<-start
+			errs <- cs.putReplicatedA(sha, b, false, nil, arrived)
+		}()
 	}
+	close(start)
 	for i := 0; i < burst; i++ {
 		if err := <-errs; err != nil {
 			t.Fatal(err)

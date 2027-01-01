@@ -775,3 +775,49 @@ def test_open_type():
     assert asyncio.run(run()).type == "block"
     assert {(m, p) for m, p, _ in seen} == {("PUT", "/v1/volumes/data")}
     assert [b for _, _, b in seen] == [{}, {"type": "block"}, {"type": "sharedfs"}, {"type": "block", "sync_mode": "git"}, {"type": "block"}]
+
+
+def test_convert():
+    """convert sends to (shared or block) and dry_run only when asked; conversion reads the run and the type now; a refusal raises with its code."""
+    seen = []
+    run = {"id": "vcr_1", "volume_id": VOL["id"], "to": "shared", "state": "running", "result": None}
+
+    def h(req: httpx.Request) -> httpx.Response:
+        body = json.loads(req.content) if req.content else None
+        seen.append((req.method, req.url.path, body))
+        if req.url.path == "/v1/volumes/data":
+            return httpx.Response(200, json=VOL)
+        if req.method == "GET":
+            return httpx.Response(200, json={**run, "state": "done", "result": "converted", "type": "sharedfs"})
+        if body and body.get("dry_run"):
+            return httpx.Response(200, json={"dry_run": True, "volume_id": VOL["id"], "to": "shared", "eligible": True})
+        if body and body.get("to") == "shared" and len([s for s in seen if s[0] == "POST"]) > 2:
+            return httpx.Response(409, json={"code": "not_drive_mode", "error": "git"})
+        return httpx.Response(202, json={**run, "to": body["to"]})
+
+    dn = Platinum(token="t", api_url="http://t", transport=httpx.MockTransport(h))
+    vol = dn.volumes.get("data")
+    assert vol.convert("shared", dry_run=True)["eligible"] is True
+    assert vol.convert("shared")["state"] == "running"
+    done = vol.conversion()
+    assert (done["state"], done["result"], done["type"]) == ("done", "converted", "sharedfs")
+    with pytest.raises(ConflictError) as e:
+        vol.convert("shared")
+    assert e.value.code == "not_drive_mode"
+    assert vol.convert("block")["to"] == "block"
+
+    async def arun():
+        async with AsyncPlatinum(token="t", api_url="http://t", transport=httpx.MockTransport(h)) as an:
+            av = await an.volumes.get("data")
+            assert (await av.conversion())["result"] == "converted"
+    asyncio.run(arun())
+    calls = [s for s in seen if s[1] != "/v1/volumes/data"]
+    base = f"/v1/volumes/{VOL['id']}/convert"
+    assert calls == [
+        ("POST", base, {"to": "shared", "dry_run": True}),
+        ("POST", base, {"to": "shared"}),
+        ("GET", base, None),
+        ("POST", base, {"to": "shared"}),
+        ("POST", base, {"to": "block"}),
+        ("GET", base, None),
+    ]

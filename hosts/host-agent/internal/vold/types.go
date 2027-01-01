@@ -118,7 +118,9 @@ type Policy struct {
 	DenseRecipes  bool  `json:"denseRecipes,omitempty"`
 	BackgroundMs  int64 `json:"backgroundMs"`
 	MinIntervalMs int64 `json:"minIntervalMs"`
-	L2            bool  `json:"l2"`
+	// EarlyCleanCommit lets a guest-confirmed API no-op finish during the minimum interval.
+	EarlyCleanCommit bool `json:"earlyCleanCommit,omitempty"`
+	L2               bool `json:"l2"`
 	// DriveLog (a drive-mode read/write mount, behind the control plane's
 	// per-volume flag): after each durable commit the host appends the
 	// ordinary files the commit created, replaced or removed to the volume's
@@ -483,6 +485,11 @@ type CommitStats struct {
 	// between): a copy of the mount's image under a new id, whose entries
 	// keep the vids of the commits that wrote them.
 	ResubmitOf string `json:"resubmit_of,omitempty"`
+	// SettlesBehind: UploadedBytes counts every pending block whole, and this
+	// host may report what they really stored with the last of them
+	// (FlushedReport.StoredBytes, settle.go). A control plane that does not
+	// know it keeps the whole count.
+	SettlesBehind bool `json:"settles_behind,omitempty"`
 }
 
 // Holder is a guest process that keeps a mount busy.
@@ -736,6 +743,9 @@ type BlocksCP interface {
 type FlushedReport struct {
 	CommitID string
 	Shas     []string
+	// StoredBytes: what storing all of the commit's pending blocks uploaded
+	// (settle.go); nil when that is not known for certain.
+	StoredBytes *int64
 }
 
 // BlocksBatchCP reports the flushed blocks of several commits in one request

@@ -19,10 +19,12 @@
 // Date, transitions, noncurrent versions, tag filters) is refused, never
 // stored and ignored.
 
+import { mappable, MAX_MAPPED_KEYS } from './s3MappedKeys';
+
 export type CorsRule = { id?: string; allowed_origins: string[]; allowed_methods: string[]; allowed_headers?: string[]; expose_headers?: string[]; max_age_seconds?: number };
 export type LifecycleRule = { id?: string; enabled: boolean; prefix: string; expiration_days?: number; abort_incomplete_multipart_upload_days?: number };
 export type UploadLimits = { max_object_bytes?: number; content_types?: string[] };
-export type S3Config = { cors?: CorsRule[]; lifecycle?: LifecycleRule[]; upload?: UploadLimits; public_read?: true };
+export type S3Config = { mapped_keys?: string[]; cors?: CorsRule[]; lifecycle?: LifecycleRule[]; upload?: UploadLimits; public_read?: true };
 
 /** A configuration that cannot be stored, and why. */
 export class S3ConfigError extends Error {
@@ -122,9 +124,16 @@ function uploadLimits(u: unknown): UploadLimits {
 /** A stored configuration from a JSON body; null (or {}) for none. Throws S3ConfigError. */
 export function parseS3Config(v: unknown): S3Config | null {
   if (v === null || v === undefined) return null;
-  if (!isObj(v)) throw bad('the S3 configuration is an object: {cors, lifecycle, upload, public_read}');
-  only(v, ['cors', 'lifecycle', 'upload', 'public_read'], 's3 config');
+  if (!isObj(v)) throw bad('the S3 configuration is an object: {cors, lifecycle, upload, public_read, mapped_keys}');
+  only(v, ['cors', 'lifecycle', 'upload', 'public_read', 'mapped_keys'], 's3 config');
   const out: S3Config = {};
+  if (v.mapped_keys != null) {
+    const keys = strings(v.mapped_keys, 'mapped_keys', { max: MAX_MAPPED_KEYS });
+    if (new Set(keys).size !== keys.length || !keys.every(mappable)) {
+      throw bad('mapped_keys must be distinct keys up to 1024 bytes ending in "/" or a filename longer than 255 bytes, under safe directories');
+    }
+    if (keys.length) out.mapped_keys = keys;
+  }
   if (v.cors !== undefined && v.cors !== null) {
     if (!Array.isArray(v.cors) || v.cors.length > CORS_RULES_MAX) throw bad(`cors is a list of at most ${CORS_RULES_MAX} rules`);
     if (v.cors.length) out.cors = v.cors.map(corsRule);

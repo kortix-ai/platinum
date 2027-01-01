@@ -1,6 +1,7 @@
 package metad
 
 import (
+	"encoding/hex"
 	"strings"
 	"testing"
 
@@ -59,4 +60,51 @@ func TestVerifyChunksFindsADeletedChunk(t *testing.T) {
 	if st := verify(0); st.Missing != 2 {
 		t.Fatalf("packs gone: %+v", st)
 	}
+}
+
+func TestVerifyChunksUsesTheVolumeBlobNamespace(t *testing.T) {
+	e, _ := s3Env(t)
+	c := e.dial("vfy", "A", false, "")
+	if err := e.s.SetVolOrg("vfy", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	data := []byte(strings.Repeat("restored", 1024))
+	req := create(root, "small")
+	req.Data, req.Size = data, int64(len(data))
+	in := c.ok(req).Inode
+	if in.C1 != shaHex(data) {
+		t.Fatal("expected a small-file blob")
+	}
+	verify := func(wantMissing int64) {
+		t.Helper()
+		st, err := VerifyChunks(e.kv, e.prefix, nil, e.s.chunks.s3, "", 0)
+		if err != nil || st.Chunks != 1 || st.Missing != wantMissing {
+			t.Fatalf("want %d missing, got %+v, %v", wantMissing, st, err)
+		}
+	}
+	verify(0)
+	raw, _ := hex.DecodeString(in.C1)
+	move := func(from, to []byte) {
+		t.Helper()
+		if _, _, _, err := e.kv.Update(func(tx Tx) (any, error) {
+			tx.Set(to, must(tx.Get(from)))
+			tx.Clear(from)
+			return nil, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	own, other := e.s.orgBlobKey("owner", raw), e.s.orgBlobKey("other", raw)
+	move(own, other)
+	verify(1)
+	move(other, e.s.blobKey(raw))
+	verify(0)
+	// An unreadable org row shadows even a valid legacy copy.
+	if _, _, _, err := e.kv.Update(func(tx Tx) (any, error) {
+		tx.Set(own, []byte("corrupt"))
+		return nil, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	verify(1)
 }
