@@ -1,0 +1,87 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "stop-discard-memory",
+  "pr": 3893,
+  "commit": "95cc47ac3aa8a3c9d8e77d6d4793a351cc80abc9",
+  "claim": "A stop can drop memory: POST /stop {\"memory\":\"discard\"} takes no memory image, so the next start cold-boots; on prod 32 runaway processes survived 3 starts of one sandbox.",
+  "metrics": [
+    {
+      "name": "runaway processes of one tool command still alive in a prod sandbox after its third memory-restoring start",
+      "unit": "processes",
+      "before": 32,
+      "n": 1,
+      "where": "prod",
+      "window": "2026-11-30T21:08Z",
+      "source": "POST /v1/sandboxes/:id/exec on that sandbox with pgrep -c -P against the tool shell's pid, read just before the kill, with the Kortix operator key; its metadata.last_start read restore memory, ram_restored true"
+    },
+    {
+      "name": "guest run time of that sandbox's processes across its 3 running windows (one boot, resumed twice from memory)",
+      "unit": "s",
+      "before": 29180,
+      "n": 1,
+      "where": "prod",
+      "window": "2026-11-30T21:05Z",
+      "source": "POST /v1/sandboxes/:id/exec on that sandbox with ps -eo pid,etime,comm: etime 08:06:20 on all 32 processes, the sum of its running windows since 2026-11-28T15:35Z (4 h, 4 h, 6 min)"
+    },
+    {
+      "name": "sandbox.stop host commands that carry discardMemory, for a stop asked to discard memory",
+      "unit": "commands",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/api/sandboxes.stop-claim.int.test.ts (Postgres 16): before = sandboxStopAdmission.ts from origin/main, after = this commit; SELECT payload FROM host_commands WHERE op='sandbox.stop'"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_stop_discard_memory.py::lifecycle.stop_discard_memory_cold_boots",
+      "kind": "giga",
+      "command": "Benchmaxxer / live (label test-live) on this PR's head, isolated load lane",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.stop-claim.int.test.ts: a stop asked to discard memory tells the host so; a plain stop does not",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/sandboxes.stop-claim.int.test.ts (Postgres 16, bun run db:migrate, 216 migrations)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "sandboxStopAdmission.ts from origin/main: expected the discard stop's payload toMatchObject {discardMemory: true}; it had only sandboxId (3 pass, 1 fail)"
+    },
+    {
+      "id": "apps/api/src/stopMemoryOption.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/stopMemoryOption.test.ts (3/3)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/stop_discard_memory_test.go: TestStopDiscardMemoryHintIsForOneStop, with TestStopTakesHungPath and TestPtGuard*",
+      "kind": "unit",
+      "command": "docker run golang:1.26: cd hosts/host-agent && go test -count=1 -run 'TestStopDiscardMemoryHintIsForOneStop|TestStopTakesHungPath|TestPtGuard' ./cmd/host-agent/",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "95cc47ac3aa8a3c9d8e77d6d4793a351cc80abc9",
+      "result": "pass",
+      "detail": "integration 4/4 and unit 3/3 (apps/api), host-agent go test ok on linux, GOOS=linux go build ok, sdk-ts tsc clean, sdk-py py_compile ok",
+      "source": "the commands in tests[], run on this commit on a developer machine (macOS + golang:1.26 container)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate on this commit",
+      "why": "not run from this developer machine; the release's own giga run on the load lane covers the new check at promotion"
+    }
+  ],
+  "rollback": "git revert of this PR; no migration and no config. Callers that send memory=discard get a stop with memory again (the host ignores an unknown payload field) until they stop sending it.",
+  "links": [
+    "docs/sandboxes.md",
+    "verify/giga/checks_stop_discard_memory.py"
+  ]
+}

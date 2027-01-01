@@ -4,8 +4,10 @@ One check speaks JSON-RPC to the target's own MCP endpoint (POST /mcp, the contr
 packages/mcp with its default tool groups read, exec and write), so the runner needs nothing but
 Python and the target runs the code under test. It walks what an agent does: open a page, read it,
 click, take a screenshot, evaluate, pause it, and wake it by reading its tabs (connecting wakes a
-paused browser). browser_create and browser_delete are manage tools, which the endpoint does not
-grant: tools/list must lack them, and the browser is made and deleted over the REST API. Every tool
+paused browser). It asks for every toolset (?toolsets=all), so an org with the lean default
+(flags.mcp_hosted_lean_default, browser tools on request) still lists them. browser_create and
+browser_delete are manage tools, which the default grant leaves out: tools/list must lack them, and
+the browser is made and deleted over the REST API. Every tool
 result is searched for a CDP URL or token. Browsers are off by default: where the target gives an
 operator credential, browsers_on() switches them on for the check (so it is serial), and puts them
 back after.
@@ -41,7 +43,7 @@ class _Mcp:
         self.n += 1
         msg = {"jsonrpc": "2.0", "id": self.n, "method": method, "params": params}
         # No 503 retry: a tools/call is not idempotent in general.
-        code, b, _ = self.ctx.req("POST", "/mcp", msg, timeout=timeout, retry_503=False, headers=ACCEPT)
+        code, b, _ = self.ctx.req("POST", "/mcp?toolsets=all", msg, timeout=timeout, retry_503=False, headers=ACCEPT)
         if code != 200 or not isinstance(b, dict) or b.get("id") != self.n:
             raise Fail(f"POST /mcp {method} -> {code}: {str(b)[:300]}")
         if "error" in b:

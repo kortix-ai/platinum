@@ -7,12 +7,26 @@
 // (performance.timeOrigin), probed once on connect.
 
 export type TargetInfo = { targetId: string; type: string; title?: string; url?: string; attached?: boolean };
-export type Tab = { id: string; title: string; url: string; t: number; attached: boolean };
+/** `by: 'person'`: opened from the live view (its tab strip or address bar), never the agent's tab. */
+export type Tab = { id: string; title: string; url: string; t: number; attached: boolean; by?: 'person' };
 export type Kind = 'open' | 'nav' | 'title' | 'close';
 export type Entry = { kind: Kind; text: string; host: string; at: number | null };
 
+/** Chromium's New Tab page: a headful browser's first tab, and where Chrome's own "new tab" goes. The live
+ *  view lists it as a tab and shows it as an empty New Tab (it never shows Chromium's own pages: the API's
+ *  live scopes refuse a session on one), with the address bar ready (BrowserView.tsx NewTabSurface). */
+export const isNewTabPage = (u: string | null | undefined): boolean => /^chrome:\/\/(newtab|new-tab-page)\/?$/i.test(u || '');
+
+/** A tab with nothing on it, shown as an empty New Tab with the address bar ready: Chromium's New Tab page
+ *  (older browsers' first tab), or a blank page with no title (a new tab, and since #3968 a browser's first
+ *  page, start on a committed about:blank). A blank page with a title has content (Playwright's setContent
+ *  keeps the URL at about:blank): it is shown as the page it is. */
+export const isEmptyTab = (t: { url?: string; title?: string } | null | undefined): boolean =>
+  !!t && (isNewTabPage(t.url) || (t.url === 'about:blank' && (!t.title || t.title === 'about:blank')));
+
+/** A tab of the browser's: a page, but none of Chromium's own pages other than the New Tab page. */
 export const isPage = (t: TargetInfo | null | undefined): t is TargetInfo =>
-  !!t && t.type === 'page' && !/^(chrome|chrome-extension|devtools|chrome-untrusted):/.test(t.url || '');
+  !!t && t.type === 'page' && (isNewTabPage(t.url) || !/^(chrome|chrome-extension|devtools|chrome-untrusted):/.test(t.url || ''));
 
 const isWeb = (u: string) => /^https?:\/\//i.test(u);
 
@@ -35,11 +49,11 @@ export const urlLabel = (u: string): string => {
 
 const blank = (u: string) => !u || u === 'about:blank';
 
-/** What a tab is called: its title, else its host, else "New tab". */
+/** What a tab is called: its title, else its host, else "New tab" (a blank tab, or the New Tab page). */
 export const tabName = (t: { title?: string; url?: string }): string => {
   const url = t.url || '';
   if (t.title && t.title !== url && !(blank(url) && t.title === 'about:blank')) return t.title;
-  return blank(url) ? 'New tab' : hostOf(url);
+  return blank(url) || isNewTabPage(url) ? 'New tab' : hostOf(url);
 };
 
 const toTab = (t: TargetInfo, at: number): Tab =>
@@ -48,7 +62,7 @@ const toTab = (t: TargetInfo, at: number): Tab =>
 /** The tab the agent is on: the newest activity; on a tie, the latest listed. */
 export function agentOf(tabs: Iterable<Tab>): Tab | null {
   let best: Tab | null = null;
-  for (const t of tabs) if (!best || t.t >= best.t) best = t;
+  for (const t of tabs) if (t.by !== 'person' && (!best || t.t >= best.t)) best = t;
   return best;
 }
 
@@ -76,20 +90,23 @@ export function applyEvent(
       const t = params?.targetInfo as TargetInfo;
       if (!isPage(t) || tabs.has(t.targetId)) return null;
       tabs.set(t.targetId, toTab(t, now));
-      return { kind: 'open', text: 'opened ' + tabName(t), host: blank(t.url || '') ? '' : hostOf(t.url || ''), at: now };
+      return { kind: 'open', text: 'opened ' + tabName(t), host: blank(t.url || '') || isNewTabPage(t.url) ? '' : hostOf(t.url || ''), at: now };
     }
     case 'Target.targetInfoChanged': {
       const t = params?.targetInfo as TargetInfo;
       const id = t?.targetId, cur = id ? tabs.get(id) : undefined;
       if (!cur) return null;
       // A closing tab turns into type "other" just before targetDestroyed: keep it so the close is logged.
-      if (!isPage(t)) return null;
+      // A listed tab that moves to one of Chromium's own pages (chrome://newtab, an error page) stays,
+      // with that URL: the live view says why it shows nothing there (browser-view.ts hiddenTab).
+      if (t.type !== 'page') return null;
       const url = t.url || '', title = t.title || '';
       const moved = url !== cur.url && !blank(url);
       const titled = !moved && title !== cur.title && !!title && title !== url && title !== 'about:blank';
       const attachedNow = !!t.attached && !cur.attached && !own.has(t.targetId);
       const bumped = moved || titled || attachedNow;
-      tabs.set(t.targetId, { ...cur, title, url, attached: !!t.attached, t: bumped ? now : cur.t });
+      // Another client attaching to a tab the person opened makes it the agent's from then on.
+      tabs.set(t.targetId, { ...cur, title, url, attached: !!t.attached, t: bumped ? now : cur.t, ...(attachedNow ? { by: undefined } : {}) });
       if (moved) return { kind: 'nav', text: 'went to ' + urlLabel(url), host: '', at: now };
       if (titled) return { kind: 'title', text: 'loaded ' + title, host: hostOf(url), at: now };
       return null;

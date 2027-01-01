@@ -1,0 +1,48 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-logs-metrics",
+  "pr": 4680,
+  "commit": "0dcde0df0854a25b0a30e73fcec33e6490458749",
+  "claim": "A deploy's log can be read as it grows: it came in 6 pieces while the build ran, where before the route was a 404.",
+  "metrics": [
+    {
+      "name": "pieces of the log read while the deploy ran",
+      "unit": "pieces",
+      "before": 0,
+      "after": 6,
+      "where": "local",
+      "source": "apps_log_pieces of apps.deploy_log; on the parent commit the route answers 404, so none",
+      "n": 1
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps.py::apps.deploy_log",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.deploy_log",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the parent commit GET /v1/apps/:id/deployments/:d/logs?cursor=0 -> HTTP 404"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "0dcde0df0854a25b0a30e73fcec33e6490458749",
+      "result": "pass",
+      "detail": "apps.deploy_log passed on a local stack of this repository with a real host agent in a KVM VM: 6 pieces that put together are the stored log, and GET /metrics answers.",
+      "source": "the commands in tests[]"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit. The feature is behind flags.apps_enabled, off by default, and a per-organization grant."
+}

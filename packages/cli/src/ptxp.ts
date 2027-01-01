@@ -11,6 +11,12 @@ const first = argv[2];
 const SHARED = new Set(['local', 'login', 'logout', 'whoami', 'update', 'upgrade', 'completion', 'config']);
 if (first === undefined) process.env.PT_EXPERIENCE = '1';
 else if (first === '--version' || first === '-V') { /* main prints it */ }
-else if (!SHARED.has(first) && first !== 'box') argv.splice(2, 0, 'box');
+else {
+  // Flags in front stay in front, as in `pt --profile p box exec`: between box and its command they are refused.
+  let at = 2;
+  while (argv[at]?.startsWith('-') && argv[at] !== '--') at += ['--profile', '--api-url', '--output', '-o'].includes(argv[at]!) ? 2 : 1;
+  if (argv[at] === undefined) at = 2;   // flags and nothing else: `ptxp --help`
+  if (!SHARED.has(argv[at]!) && argv[at] !== 'box') argv.splice(at, 0, 'box');
+}
 process.env.PT_PROGRAM = 'ptxp';
 await import('./main');

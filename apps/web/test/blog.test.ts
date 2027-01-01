@@ -104,7 +104,9 @@ test('with no published post the index, the feed, every post URL and every card 
   assert.deepEqual(blogOgParams([]), []);
   assert.deepEqual(blogOgParams(posts).map((p) => p.slug.join('/')), ['', 'fork-a-sandbox-per-eval', 'stop-keeps-processes']);
   // ... and the routes use exactly that: the index requires a post, the others write no page without one.
-  assert.match(src('app/blog/page.tsx'), /const list = requirePosts\(posts\);/);
+  // (the index shows listed posts to people and names every post in its JSON-LD)
+  assert.match(src('app/blog/page.tsx'), /const list = requirePosts\(listedPosts\);/);
+  assert.match(src('app/blog/page.tsx'), /blogIndexJsonLd\(posts, SITE_ORIGIN\)/);
   const post = src('app/blog/[slug]/page.tsx');
   assert.match(post, /export const dynamicParams = false;/);
   assert.match(post, /return blogParams\(posts\);/);
@@ -252,9 +254,8 @@ test('the blog code card reads 4.5:1 for every Shiki token in both themes (the d
 });
 
 test('the site navigation links the blog only once a post is published', () => {
-  // The landing wears the shared site header (its Blog link follows the same flag) and has no blog section.
-  assert.match(src('app/page.tsx'), /<SiteHeader\b/);
-  assert.doesNotMatch(src('app/page.tsx'), /blog-source/);
+  // The classic landing (restored 2026-11-30) draws its own navigation: its Blog tab follows the same flag.
+  assert.match(src('app/page.tsx'), /<RightPane blog=\{hasPosts\}>/);
   // Every other Site page wears the shared header and footer (app/_site/site-chrome.tsx), whose links come from
   // lib/site-nav.ts: Blog is in the header and the footer only with a published post.
   const ids = (links: { id: string }[]) => links.map((l) => l.id);

@@ -1,6 +1,0 @@
-{
-  "title": "SDKs",
-  "icon": "Package",
-  "defaultOpen": false,
-  "pages": ["typescript", "python", "daytona", "openai-agents", "deepagents", "pydantic-ai", "adk", "mastra"]
-}

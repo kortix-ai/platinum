@@ -21,9 +21,11 @@
 // (db/lostBackends.ts). This pass is the backstop, and it covers what no client
 // saw: a process that died, a socket that stayed open with nothing on it.
 //
-// Only backends whose application_name starts with platinum-cp (every pool in
-// db/client.ts names itself so): never a migration, an operator's psql, or
-// another service.
+// Only backends whose application_name starts with platinum-cp: every pool in
+// db/client.ts names itself so and closes a connection after 30 s idle. A
+// connection that legitimately stays idle by design must not carry that prefix
+// (the db-wake LISTEN session in dbWake.ts is platinum-listen). Never a
+// migration, an operator's psql, or another service.
 //
 // Two live switches, read on every pass so neither needs a restart:
 //   db.zombie_reaper_enabled (default on): the whole reaper.
@@ -107,8 +109,21 @@ export async function reapZombieBackends(
   if (rows.length) {
     const { captureException } = await import('../observability');
     const ended = rows.filter((r) => r.terminated).length;
-    captureException(new Error(`${ended} of ${rows.length} stuck database backend(s) of the control plane terminated`),
-      { kind: 'db_zombie_backend', pids: rows.map((r) => r.pid).join(','), reportOnly: String(rows.length - ended) } as any);
+    captureException(new Error(`${ended} of ${rows.length} stuck database backend(s) of the control plane terminated`), {
+      kind: 'db_zombie_backend', pids: rows.map((r) => r.pid).join(','), reportOnly: String(rows.length - ended),
+      // Keep the diagnostic with the event: console breadcrumbs are disabled.
+      // Never ship query text or an arbitrary application_name (both can carry data).
+      ...(cfgBool(K.DB_ZOMBIE_EVIDENCE) ? {
+        backends: rows.slice(0, 20).map((r) => ({
+          pid: r.pid,
+          pool: /^platinum-cp-\d+$/.test(r.app) ? 'req'
+            : r.app.match(/^platinum-cp-(ctl|ctl-vms|bg|admin|billing|blockers|catalog|global|live|prewarm|requests|retention|spendguard|status|sweep|usage|vol-loops)-\d+$/)?.[1] ?? 'other',
+          state: r.state, wait_event: r.wait_event, age_s: r.age_s, connection_s: r.connection_s,
+          wrote: r.wrote, terminated: r.terminated,
+        })),
+        backendsOmitted: Math.max(0, rows.length - 20),
+      } : {}),
+    });
   }
   return rows;
 }

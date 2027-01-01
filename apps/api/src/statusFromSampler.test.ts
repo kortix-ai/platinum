@@ -20,7 +20,7 @@ mock.module('./db/client', () => ({
   db: { execute },
   makeClient: () => ({ db: { execute } }),
 }));
-mock.module('./scheduler', () => ({ hostHealthGate: () => sql`true`, ramAllocRatioSql: () => sql`1` }));
+mock.module('./scheduler', () => ({ hostHealthGate: () => sql`true`, ramAllocRatioSql: () => sql`1`, cpuAllocRatio: () => 1 }));
 
 const { getStatus, noteSampledComponents } = await import('./status');
 const T0 = new Date('2026-11-06T19:00:00Z').getTime();

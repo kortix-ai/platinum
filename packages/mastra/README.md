@@ -4,7 +4,7 @@ Platinum sandbox provider for [Mastra](https://mastra.ai) workspaces. Agent
 commands, background processes and file tools run in a Platinum sandbox: a
 hardware-isolated microVM with sub-second starts that keeps its memory and running
 processes across a stop where it can, and bills only its disk while stopped.
-Guide: [platinum.dev/docs/sdk/mastra](https://www.platinum.dev/docs/sdk/mastra).
+Guide: [platinum.dev/docs/frameworks/mastra](https://www.platinum.dev/docs/frameworks/mastra).
 
 ```bash
 npm install @platinum-dev/mastra @mastra/core

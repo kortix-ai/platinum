@@ -1,0 +1,176 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "net-locks-create-first",
+ "pr": 4542,
+ "commit": "0bc4612a9678cf7a258db1db65e0c189838abe10",
+ "claim": "With flags.net_locks_create_first a VM start no longer waits for its host's queued TAP teardowns: 50 starts beside 25 teardowns, p90 1,120 -> 95 ms.",
+ "metrics": [
+  {
+   "name": "Prod us-east c100 burst: restoreClone attach= of restores that attached while deletes were in flight on their host, p90",
+   "unit": "ms",
+   "before": 980,
+   "n_before": 38,
+   "where": "prod",
+   "source": "Prod us-east c100 burst 2026-12-14 06:33:01Z (bench-lab, node22-us, each deleted after its first exec), read only: both hosts' host-agent journal, each burst sandbox's restoreClone TOTAL attach= window joined with the same host's op=sandbox.delete receipts and 'stopped' lines (in flight = received, not yet stopped); p50 524, max 1,235 ms; restores with no delete in flight: p50 4 / p90 9 / max 15 ms (n=62)"
+  },
+  {
+   "name": "Prod us-east c100 burst: restoreClone TOTAL of restores that attached while deletes were in flight, p90",
+   "unit": "ms",
+   "before": 1652,
+   "n_before": 38,
+   "where": "prod",
+   "source": "Prod us-east c100 burst 2026-12-14 06:33:01Z (bench-lab, node22-us, each deleted after its first exec), read only: both hosts' host-agent journal, each burst sandbox's restoreClone TOTAL attach= window joined with the same host's op=sandbox.delete receipts and 'stopped' lines (in flight = received, not yet stopped); p50 943 ms; restores with no delete in flight: p50 284 / p90 506 ms (n=62); all 100: p50 383 / p90 1,519 ms"
+  },
+  {
+   "name": "50 VM starts beside 25 TAP teardowns on a prod-shaped ruleset: a start's two network critical sections, p90",
+   "unit": "ms",
+   "before": 1120,
+   "after": 95,
+   "n_before": 300,
+   "n_after": 300,
+   "where": "local",
+   "source": "PT_NETLOCKS_RULESET=n1.nft go test ./cmd/host-agent -run TestNetLocksBurstNetns -v; n1.nft = us-node1's `nft list ruleset` (2026-12-14 06:40Z, cgroupv2 rules stripped); real nft 1.1.6 in a user netns, 16 cores; 120 VMs bound, 50 starts over 400 ms beside 25 teardowns; 3 runs x 2 bursts per order; plain order p90 1,120-1,211 ms over the 6 bursts (the best is the number), create-first p90 73-95 ms (the worst is the number)"
+  },
+  {
+   "name": "50 VM starts beside 25 TAP teardowns on a prod-shaped ruleset: a start's two network critical sections, p50",
+   "unit": "ms",
+   "before": 973,
+   "after": 57,
+   "n_before": 300,
+   "n_after": 300,
+   "where": "local",
+   "source": "PT_NETLOCKS_RULESET=n1.nft go test ./cmd/host-agent -run TestNetLocksBurstNetns -v; n1.nft = us-node1's `nft list ruleset` (2026-12-14 06:40Z, cgroupv2 rules stripped); real nft 1.1.6 in a user netns, 16 cores; 120 VMs bound, 50 starts over 400 ms beside 25 teardowns; 3 runs x 2 bursts per order; plain order p50 973-1,064 ms (the best is the number), create-first p50 42-57 ms (the worst is the number); max 1,160-1,242 vs 82-122 ms"
+  },
+  {
+   "name": "The cost: 25 TAP teardowns beside 50 starts on a prod-shaped ruleset, teardown p50 (median of 6 bursts)",
+   "unit": "ms",
+   "before": 661,
+   "after": 764,
+   "n_before": 150,
+   "n_after": 150,
+   "where": "local",
+   "source": "PT_NETLOCKS_RULESET=n1.nft go test ./cmd/host-agent -run TestNetLocksBurstNetns -v; n1.nft = us-node1's `nft list ruleset` (2026-12-14 06:40Z, cgroupv2 rules stripped); real nft 1.1.6 in a user netns, 16 cores; 120 VMs bound, 50 starts over 400 ms beside 25 teardowns; 3 runs x 2 bursts per order; teardown p50 628-692 ms plain, 697-815 ms create-first; p90 1,078-1,168 vs 1,171-1,255 ms. teardownVM holds the guest IP until its TAP is gone, so release waits as long"
+  },
+  {
+   "name": "One TAP teardown's hold of each lock on a prod-shaped ruleset (meterReleaseTap / releaseTapBindings), p50",
+   "unit": "ms",
+   "before": 34,
+   "n_before": 10,
+   "where": "local",
+   "source": "same netns and ruleset, one teardown at a time (10 runs): meterReleaseTap p50 33.9-34 ms (nft -f of the element deletes, nft -j list counter, nft delete counter), releaseTapBindings p50 28.9-34 ms (nft -j list table bridge pt_l2_v1, nft -f); a start's meterBindTap + stageTapBindings alone: p50 1 ms"
+  },
+  {
+   "name": "Dev 30-create burst, each deleted after its exec (main's agent): restoreClone attach= with deletes in flight, p90",
+   "unit": "ms",
+   "before": 180,
+   "n_before": 19,
+   "where": "dev",
+   "source": "burst.py (PR body) on Dev, the Dev bench org, template csdk-node22-bench, 30 creates, delete=now, 2026-12-14 06:56:01Z (23 ran, 7 refused 429 pool_exceeded by the org quota, all on 51.159.110.159, 16 cores), then the same journal join as the prod metric on all 3 Dev hosts; p50 132 / max 187 ms; with no delete in flight p50 3 / p90 4 ms (n=4)"
+  },
+  {
+   "name": "Dev 30-create burst, each deleted after its exec: restoreClone attach= with deletes in flight, p50 (flag off -> on)",
+   "unit": "ms",
+   "before": 125,
+   "after": 106,
+   "n_before": 21,
+   "n_after": 21,
+   "where": "dev",
+   "source": "burst.py (#4542 body) on Dev after the merge (agent 79429ba0e on all 3 hosts), csdk-node22-bench, 30 creates, delete=now: 07:43:02Z with the flag off, 07:43:49Z with flags.net_locks_create_first on (hosts logged the flip at 07:43:35-39Z); 23 ran each time, all on 51.159.110.159; same journal join as the prod metric; p90 189 -> 167, max 216 -> 195; every flag-on restore logged netlocks=first"
+  },
+  {
+   "name": "Residual: a start's bridge join (ip link set master) beside 25 teardowns of bridge ports, with the flag on, p50",
+   "unit": "ms",
+   "after": 302,
+   "n_after": 100,
+   "where": "local",
+   "source": "the TestNetLocksBurstNetns setup plus real links (veth stand-ins for TAPs on a pt-br0 bridge; tun is root-only in a user netns), 2 bursts per order: plain order master= p50 38-50 / p90 348-431 ms, create-first p50 292-302 / p90 409-478 ms while meter p90 drops 329-374 -> 40 ms and l2 130-203 -> 52-55 ms; exec of /bin/true stays 1 ms, so the residual is RTNL held by the teardowns' port deletes (25 at once: 263 ms of RTNL, one group delete 196 ms)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "hosts/host-agent/cmd/host-agent/netlocks_create_first_test.go::TestNetLocksStartGoesAheadOfQueuedTeardowns",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test -race -count=3 -run TestNetLocks ./cmd/host-agent/",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With teardownTAP calling the plain meterReleaseTap and releaseTapBindings (the lock order before this PR) it failed: a start behind 12 queued teardowns waited 620.894763ms with the flag on: want at most 200ms (one teardown step per lock). With the change it waited 66 ms."
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/netlocks_create_first_test.go::TestNetLocksFlagOffKeepsTheQueueOrder",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test -race -count=3 -run TestNetLocks ./cmd/host-agent/",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/netlocks_create_first_test.go::TestNetLocksTeardownYieldIsBoundedAndExclusive",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test -race -count=3 -run TestNetLocks ./cmd/host-agent/",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/netlocks_create_first_test.go::TestNetLocksHeartbeatField",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test -race -count=3 -run TestNetLocks ./cmd/host-agent/",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/netlocks_burst_netns_test.go::TestNetLocksBurstNetns",
+   "kind": "integration",
+   "command": "PT_NETLOCKS_RULESET=n1.nft go test ./cmd/host-agent -run TestNetLocksBurstNetns -v; n1.nft = us-node1's `nft list ruleset` (2026-12-14 06:40Z, cgroupv2 rules stripped); real nft 1.1.6 in a user netns, 16 cores; 120 VMs bound, 50 starts over 400 ms beside 25 teardowns; 3 runs x 2 bursts per order",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/netlocks_create_first_test.go::TestNetLocksOnlyGoingAwayTeardownsYield",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && GOTOOLCHAIN=go1.26.10 go test -race -count=3 -run TestNetLocks ./cmd/host-agent/",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/test_net_locks.py",
+   "kind": "unit",
+   "command": "python3 -m unittest discover -s verify/giga -p 'test_net_locks.py'",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_net_locks.py::sandbox.create_beside_teardowns",
+   "kind": "giga",
+   "command": "giga-dev-one (giga.py run --target dev --check sandbox.create_beside_teardowns) on this branch: PASS 8.1 s on Dev (run 20261214T071309-8b225a, main's agent, no host key in this runner): 16 deleted while 6 created, all running, exec ok, distinct addresses",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "c6ebb2e4c631bc0f861e563fc1ec072397264245",
+   "result": "pass",
+   "detail": "Dev runs main's host agent (deployed 04:53Z from a00ac2b95; c6ebb2e4c has the same hosts/ tree): the 30-create burst with immediate deletes reproduced the queue (attach= p90 180 ms with deletes in flight, 4 ms without), and sandbox.create_beside_teardowns passed there.",
+   "source": "burst.py run 2026-12-14 06:56:01Z and its journal join (metrics above); giga runs 20261214T070028-347183 and 20261214T071309-8b225a"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "a Prod c100 burst on hosts running this code with the flag on",
+   "why": "Prod runs the release before this merge: it needs the release, a host roll and the flag. On Dev the gain is 19 ms at p50 because Dev's nft holds are short and the RTNL wait (residual metric) remains; us-node1's nft reads are about 5x slower (list counter 15 ms vs 3 ms)."
+  },
+  {
+   "what": "dynamic test sandbox.create_beside_teardowns with the flag on",
+   "why": "The flag is off everywhere until this is deployed; the check asserts the 400 ms bound on any start that logs netlocks=first and reports the plain order as the baseline."
+  },
+  {
+   "what": "the pre-prod gate run on this head",
+   "why": "The lane runs it after ready-for-test; with the flag off everywhere it exercises the plain lock order, which is unchanged."
+  }
+ ],
+ "rollback": "Set flags.net_locks_create_first to false (PUT /internal/admin/config/flags.net_locks_create_first {\"value\":false}): every host returns to the plain lock order on its next heartbeat (5 s), no restart. Otherwise revert; no schema, API, guest or CH change.",
+ "links": [
+  "hosts/host-agent/cmd/host-agent/netlocks_create_first.go",
+  "verify/giga/checks_net_locks.py"
+ ]
+}

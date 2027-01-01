@@ -27,23 +27,14 @@ trap 'rm -rf "$BUILD_OUT"' EXIT
 # existing default unless they explicitly select a network.
 network=()
 if [ -n "${PT_BUILD_DOCKER_NETWORK:-}" ]; then network=(--network "$PT_BUILD_DOCKER_NETWORK"); fi
-# Pull each image before running it, three tries. A cold runner pulls both, and
-# one transient registry error failed a whole staging deploy (deploy-cp
-# 43703880553, 2026-11-15: "docker: failed to copy: local error: tls: bad record
-# MAC" pulling golang). `docker run` does not retry its own pull.
-pull() {
-  local i
-  for i in 1 2 3; do
-    docker pull -q "$@" >/dev/null && return 0
-    echo "docker pull $* failed (try $i of 3)" >&2
-    [ "$i" = 3 ] || sleep $((i * 10))
-  done
-  return 1
-}
+# Pull each image before running it: `docker run` does not retry its own pull. A
+# cold runner pulls both, and one transient registry error failed a whole staging
+# deploy (deploy-cp 43703880553, 2026-11-15: "docker: failed to copy: local
+# error: tls: bad record MAC" pulling golang).
 GO_IMAGE=mirror.gcr.io/library/golang:1.26.10 # go.mod toolchains match it (infra/test/go-toolchain-pin.test.sh)
 VOLFS_IMAGE=mirror.gcr.io/library/debian:trixie-slim
-pull "$GO_IMAGE"
-pull --platform linux/amd64 "$VOLFS_IMAGE"
+bash infra/scripts/pull-public-image.sh "$GO_IMAGE"
+bash infra/scripts/pull-public-image.sh --platform linux/amd64 "$VOLFS_IMAGE"
 docker run --rm \
   "${network[@]}" \
   -v "$REPO_ROOT":/src -w /src \

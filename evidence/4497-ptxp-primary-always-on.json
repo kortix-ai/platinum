@@ -1,0 +1,118 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "ptxp-primary-always-on",
+  "pr": 4497,
+  "commit": "d024e0f261fa80ff8d81d488dd0f26b3389e2214",
+  "claim": "A user's primary PTXP machine is created with auto_stop_minutes 0 instead of 60, and PATCH /v1/sandboxes/:id sets an existing one to 0; extra machines keep 30.",
+  "metrics": [
+    {
+      "name": "auto_stop_minutes in the create body of a primary (Kind::Line) and a rescue (Kind::Replaces)",
+      "unit": "minutes",
+      "before": 60,
+      "after": 0,
+      "n": 2,
+      "where": "local",
+      "source": "cd ptxp && cargo test -p ptxp-api --lib -- the_create_body, run with boxes::auto_stop_minutes as on origin/main (left: Number(60)) and with this change (pass)"
+    },
+    {
+      "name": "auto_stop_minutes in the create body of an extra machine (Kind::Extra)",
+      "unit": "minutes",
+      "before": 30,
+      "after": 30,
+      "n": 1,
+      "where": "local",
+      "source": "cd ptxp && cargo test -p ptxp-api --lib -- the_create_body (extra auto_stop_minutes == 30 before and after)"
+    },
+    {
+      "name": "autoStopMinutes a PATCH {auto_stop_minutes: 0} returns for a sandbox at 60",
+      "unit": "minutes",
+      "before": 60,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/api/sandboxes.auto-stop.test.ts, with apps/api/src/api/sandboxes.ts from origin/main (Expected: 0, Received: 60) and with this change (pass)"
+    },
+    {
+      "name": "auto_stop_minutes of the Postgres row after PATCH {auto_stop_minutes: 0} by its org",
+      "unit": "minutes",
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/api/sandboxes.auto-stop.int.test.ts against a freshly migrated local Postgres 16 (bun run db:migrate), 4 pass"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/sandboxes.auto-stop.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/api/sandboxes.auto-stop.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With sandboxes.ts from origin/main: 2 pass, 6 fail; PATCH {auto_stop_minutes: 0} answered autoStopMinutes 60 and an out-of-range value answered 200 instead of 400 invalid_auto_stop."
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.auto-stop.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/sandboxes.auto-stop.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "ptxp/crates/ptxp-api/src/boxes.rs::tests::the_create_body",
+      "kind": "unit",
+      "command": "cd ptxp && cargo test -p ptxp-api --lib -- the_create_body",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the primary back at 60: assertion failed, left Number(60), right 0, 'the primary line never sleeps by itself (founder, 2026-12-12)'."
+    },
+    {
+      "id": "ptxp/crates/ptxp-api/src/wire_tests.rs::a_primary_is_kept_on_once_and_an_old_api_is_skipped",
+      "kind": "unit",
+      "command": "cd ptxp && cargo test -p ptxp-api --lib -- a_primary_is_kept_on",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "ptxp/crates/ptxp-api/src/boxes.rs::tests::only_a_primary_that_still_sleeps_is_kept_on",
+      "kind": "unit",
+      "command": "cd ptxp && cargo test -p ptxp-api --lib -- only_a_primary",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_sandbox_auto_stop.py::lifecycle.patch_auto_stop",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target dev --check lifecycle.patch_auto_stop",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "d024e0f261fa80ff8d81d488dd0f26b3389e2214",
+      "result": "pass",
+      "detail": "Local run of the CI commands on this commit: cargo test --workspace --locked (all suites ok), cargo clippy -D warnings (clean), apps/api tsc --noEmit (exit 0), the new API unit and integration tests (12 pass).",
+      "source": "cd ptxp && cargo test --workspace --locked && cargo clippy --workspace --all-targets --locked -- -D warnings; cd apps/api && bunx tsc --noEmit -p . && bun test src/api/sandboxes.auto-stop.test.ts src/api/sandboxes.auto-stop.int.test.ts"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test of lifecycle.patch_auto_stop on the lane or Dev",
+      "why": "Development deploys only on merge to main and development agents may not dispatch deploy workflows; the giga check runs with the next pre-prod gate on the lane."
+    },
+    {
+      "what": "pre-prod gate and live-dev eval of the PATCH field",
+      "why": "Not run before merge for the same reason; the change adds one validated optional field to an existing PATCH and touches no latency path."
+    },
+    {
+      "what": "the link turning a live 60-minute primary to 0",
+      "why": "Needs the API change deployed and a ptxp release; the founder's main2 was already set to 0 by hand, and no live sandbox was touched by this work."
+    }
+  ],
+  "rollback": "Revert the PR on main and promote the revert. Primaries already at 0 keep it until PATCH {\"auto_stop_minutes\": 60} is sent; the additive API field may stay.",
+  "links": [
+    "ptxp/CONTEXT.md",
+    "apps/api/src/reconciler.ts"
+  ]
+}

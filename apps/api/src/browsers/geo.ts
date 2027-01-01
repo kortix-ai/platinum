@@ -5,7 +5,12 @@
 //
 // Order: a timezone the exit-IP lookup names (it knows which of a country's zones
 // the exit is in), else the country's main zone below; languages from the country.
-// A country not in the table keeps the image's defaults (UTC, en-US).
+// A country not in the table takes the fingerprint table's main zone and first
+// language (fingerprint.ts countryPlace); one in neither keeps the image's defaults
+// (UTC, en-US).
+
+import { countryPlace, SUPPORTED_COUNTRIES } from './fingerprint';
+import { asnOfLookup } from '../residentialTargeting';
 
 export type Geo = {
   /** ISO 3166-1 alpha-2, upper case. */
@@ -42,8 +47,15 @@ const COUNTRIES: Record<string, [string, string]> = {
 
 export const DEFAULT_GEO: Geo = { country: null, timezone: null, locale: 'en-US', languages: ['en-US', 'en'] };
 
-/** Countries the table knows. */
-export const KNOWN_COUNTRIES: readonly string[] = Object.keys(COUNTRIES);
+/** Countries the table knows, then those only the fingerprint's table knows. */
+export const KNOWN_COUNTRIES: readonly string[] = [...new Set([...Object.keys(COUNTRIES), ...SUPPORTED_COUNTRIES])];
+
+/** The table's row, else the fingerprint table's main zone and locale. */
+function rowFor(cc: string): [string, string] | undefined {
+  if (Object.hasOwn(COUNTRIES, cc)) return COUNTRIES[cc];
+  const place = countryPlace(cc);
+  return place ? [place.timezone, place.locale] : undefined;
+}
 
 const validZone = (tz: string): boolean => {
   if (!/^[A-Za-z]+(?:\/[A-Za-z0-9_+-]+){1,2}$/.test(tz) && tz !== 'UTC') return false;
@@ -66,22 +78,45 @@ function languagesFor(locale: string): string[] {
 export function launchGeo(country?: string | null, lookup?: { country?: string | null; timezone?: string | null } | null): Geo {
   const fromLookup = lookup?.country?.toUpperCase() ?? null;
   const cc = (country?.toUpperCase() ?? fromLookup) || null;
-  const row = cc ? COUNTRIES[cc] : undefined;
+  const row = cc ? rowFor(cc) : undefined;
   if (!cc || !row) return { ...DEFAULT_GEO, country: cc };
   const lookedUpZone = fromLookup === cc && lookup?.timezone && validZone(lookup.timezone) ? lookup.timezone : null;
   const [zone, locale] = row;
   return { country: cc, timezone: lookedUpZone ?? zone, locale, languages: languagesFor(locale) };
 }
 
-/** What an exit-IP lookup answered, in the fields the common JSON lookups use. */
-export function parseLookup(body: unknown): { ip: string | null; country: string | null; timezone: string | null } {
+/** A place name a lookup gave, when it reads as one (at most 100 characters, no control characters). */
+const placeName = (s: string | null): string | null => (s && s.length <= 100 && !/[\u0000-\u001f\u007f]/.test(s) ? s : null);
+
+/** What an exit-IP lookup answered, in the fields the common JSON lookups use. The country is
+ *  the first of them that is a two-letter code: some lookups put the country's name in
+ *  `country` and its code in `country_code` (get.geojs.io). */
+export function parseLookup(body: unknown): { ip: string | null; country: string | null; timezone: string | null; city?: string; region?: string; asn?: number } {
   const b = (body && typeof body === 'object' ? body : {}) as Record<string, unknown>;
   const str = (...ks: string[]) => { for (const k of ks) if (typeof b[k] === 'string' && b[k]) return b[k] as string; return null; };
-  const country = str('country', 'country_code', 'countryCode');
+  const country = ['country', 'country_code', 'countryCode'].map((k) => b[k]).find((v): v is string => typeof v === 'string' && /^[A-Za-z]{2}$/.test(v));
   const ip = str('ip', 'query');
+  const city = placeName(str('city')), region = placeName(str('region', 'region_name', 'regionName'));
+  // The exit's AS number: ipinfo.io's `org` ("AS7922 Comcast Cable Communications, LLC"), or an
+  // `asn` field (get.geojs.io, ip-api's "as"). Enforced for a target with an ASN.
+  const asn = asnOfLookup(b.org ?? b.as, b.asn);
   return {
     ip: ip && /^[0-9a-fA-F:.]{2,45}$/.test(ip) ? ip : null,
-    country: country && /^[A-Za-z]{2}$/.test(country) ? country.toUpperCase() : null,
+    country: country ? country.toUpperCase() : null,
     timezone: str('timezone', 'time_zone'),
+    // Where in the country (ipinfo.io and get.geojs.io: city, region), when the lookup says:
+    // reported for a targeted proxy and compared with its state and city, best effort
+    // (residentialTargeting.ts exitInTarget).
+    ...(city ? { city } : {}),
+    ...(region ? { region } : {}),
+    ...(asn != null ? { asn } : {}),
   };
+}
+
+/** Cloudflare's trace (`key=value` lines) as an exit answer's IP and country; null without an IP. */
+export function parseTrace(text: string): { ip: string; country: string | null } | null {
+  const ip = /^ip=([0-9a-fA-F:.]{2,45})\s*$/m.exec(text)?.[1];
+  if (!ip) return null;
+  const loc = /^loc=([A-Za-z]{2})\s*$/m.exec(text)?.[1];
+  return { ip, country: loc && loc.toUpperCase() !== 'XX' ? loc.toUpperCase() : null };
 }

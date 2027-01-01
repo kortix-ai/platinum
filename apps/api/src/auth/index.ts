@@ -36,6 +36,7 @@ import {
 } from './ownerGuard';
 import { recordAuthInvalidations } from '../authInvalidation';
 import { routeGlobalWrites } from '../db/globalWrites';
+import { keepPlatformKeys } from '../orgMetadata';
 import { invalidateOrgTombstone, isOrgTombstoned } from '../orgTombstone';
 import { auditRaw } from '../audit';
 import { grantTrialCredits } from '../credits';
@@ -55,7 +56,7 @@ import { INVITE_EMAIL_UNVERIFIED, INVITE_TTL_MS, inviterEmailVerified, takeInvit
 import {
   OAUTH_SUPPORTED_SCOPES,
   oauthIssuer,
-  oauthResource,
+  oauthResourceAudiences,
 } from '../oauth';
 import * as schema from './schema';
 import { surfaceInfrastructureFailures } from './dbAdapterInfra';
@@ -300,6 +301,13 @@ async function softDeleteOrganization(
       deleted_by = EXCLUDED.deleted_by,
       reason     = EXCLUDED.reason
   `);
+  // Browser credentials (browsers/credentials.ts) are an org's sealed logins to other sites, not a
+  // record its archive keeps: they are erased with the org, here, after the tombstone (a failure
+  // fails the call, and a retry, whose upsert above is a no-op, erases them). The org's browsers
+  // in this region are detached from them; another region's keep dangling ids no login can use.
+  // Profiles, signing keys and org secrets are not touched: archived, like the org.
+  await dbGlobal.execute(sql`DELETE FROM browser_credentials WHERE org_id = ${organization.id}`);
+  await db.execute(sql`UPDATE browsers SET credential_ids = NULL WHERE org_id = ${organization.id} AND credential_ids IS NOT NULL`);
   // Drop the memo so the write-gate bites on the very next request rather than
   // up to one TTL later. Other processes converge on their own expiry.
   invalidateOrgTombstone(organization.id);
@@ -468,7 +476,7 @@ export const auth = betterAuth({
   // dashboard request was answered 401 on exactly that (us-east CP journal,
   // 2026-10-10 08:40:58, "permission denied for table bauth_session"). One
   // database: routeGlobalWrites returns `db` itself, so nothing changes.
-  database: surfaceInfrastructureFailures(drizzleAdapter(routeGlobalWrites(db, dbGlobal), {
+  database: surfaceInfrastructureFailures(drizzleAdapter(keepPlatformKeys(routeGlobalWrites(db, dbGlobal)), {
     provider: 'pg',
     schema: {
       user:         schema.bauthUser,
@@ -1249,7 +1257,9 @@ export const auth = betterAuth({
     } : { enabled: false },
     defaultCookieAttributes: {
       sameSite: 'lax',
-      secure:   isProd,
+      // A browser drops a Secure cookie it gets over plain HTTP, so on an
+      // http:// install (a private network) sign-in would answer 200 and not stick.
+      secure:   isProd && !BASE_URL.startsWith('http://'),
       httpOnly: true,
     },
   },
@@ -1275,10 +1285,10 @@ export const auth = betterAuth({
       loginPage: `${BASE_URL}/oauth/login`,
       consentPage: `${BASE_URL}/oauth/consent`,
       scopes: [...OAUTH_SUPPORTED_SCOPES],
-      // The two audiences a token may name. Seeded into bauth_oauth_resource
+      // The audiences a token may name (oauth.ts: oauthResourceAudiences). Seeded into bauth_oauth_resource
       // at boot (insert-only). Every client may request either, as before:
       // per-client resource links are not kept, so enforcement stays off.
-      resources: [oauthResource(), `${oauthResource()}/mcp`],
+      resources: oauthResourceAudiences(),
       enforcePerClientResources: false,
       grantTypes: ['authorization_code', 'refresh_token'],
       accessTokenExpiresIn: 15 * 60,

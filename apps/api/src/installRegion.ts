@@ -6,8 +6,8 @@
 // minted for. With none of them the installer refuses instead of guessing
 // (host-install.sh already refuses the same way).
 
-/** A region name safe to embed in a single-quoted shell string. */
-const REGION_SHAPE = /^[a-z0-9][a-z0-9-]{0,62}$/;
+/** A region (or zone) name safe to embed in a shell command: never an option like --gpu. */
+export const REGION_SHAPE = /^[a-z0-9][a-z0-9-]{0,62}$/;
 
 /** The exit status the installer refuses with when no region is known. */
 export const NO_REGION_EXIT = 5;

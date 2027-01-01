@@ -51,11 +51,11 @@ func TestQuotaGrantsAndApplied(t *testing.T) {
 		t.Fatalf("statfs %+v", st)
 	}
 	u, err := e.s.Usage("qv", true)
-	if err != nil || u.Bytes != 5*mib || u.Files != 1 || u.Max != 8*mib || !u.StoredExact || u.Stored != 1*mib {
+	if err != nil || u.Bytes != 5*mib || u.Files != 1 || u.Max == nil || *u.Max != 8*mib || !u.StoredExact || u.Stored != 1*mib {
 		t.Fatalf("usage %+v %v (5 identical MiB store one chunk)", u, err)
 	}
 	// no quota: grants answer none
-	SetQuota(e.kv, e.prefix, "qv", 0)
+	SetQuota(e.kv, e.prefix, "qv", -1)
 	if q := grant(a, 5*mib, mib); q.Max != 0 {
 		t.Fatalf("after clearing %+v", q)
 	}

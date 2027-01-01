@@ -84,7 +84,7 @@ func checkAtomic(t *testing.T, a, b *Client, dir, ino uint64, want []byte, seen 
 	present := false
 	var walk func(d uint64, path string)
 	walk = func(d uint64, path string) {
-		ents, _, errno := b.readdirPlus(d)
+		ents, _, _, errno := b.readdirPlus(d)
 		if errno != 0 {
 			t.Fatalf("readdir %s: %v", path, errno)
 		}
@@ -196,7 +196,7 @@ func runAtomCase(t *testing.T, tc atomCase) {
 	time.Sleep(2500 * time.Millisecond) // expired at metad
 	seen := map[uint64][]byte{}
 	if tc.byParent { // rm -r sub
-		ents, _, errno := b.readdirPlus(fdir)
+		ents, _, _, errno := b.readdirPlus(fdir)
 		if errno != 0 {
 			t.Fatal(errno)
 		}

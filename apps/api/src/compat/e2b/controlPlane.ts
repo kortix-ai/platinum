@@ -6,6 +6,7 @@
 // process/pty traffic goes to the envd host instead (see envd.ts, P2/P3).
 
 import { getOrgSuspension } from '../../orgSuspension';
+import { unfencedCompatCreateRefused } from '../../fencedNativeCreate';
 import { Hono } from 'hono';
 import { authenticateCompat } from '../core/auth';
 import { isOrgTombstoned } from '../../orgTombstone';
@@ -89,6 +90,9 @@ const createHandler = async (c: any) => {
   const auth = c.get('auth');
   let created: Awaited<ReturnType<typeof svc.createSandbox>> | undefined;
   try {
+    if (await unfencedCompatCreateRefused(auth, c.req.header('idempotency-key'))) {
+      throw new CompatError(409, 'keyed compatibility creates are unavailable during the regional create canary', 'regional_create_unsupported');
+    }
     const body = await c.req.json().catch(() => ({}));
     created = await svc.createSandbox(auth, toNeutralCreate(body));
     // e2b's Sandbox.create() hands back a sandbox the caller uses at once, and every

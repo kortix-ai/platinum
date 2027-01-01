@@ -130,6 +130,14 @@ type HelloOK struct {
 	// Store: the id of the store metad serves (its marker row); "" from a
 	// metad that predates it.
 	Store string `json:"store,omitempty"`
+	// ChunkWait: lease batches may carry ReqL.Needs (metad commits one only
+	// once the chunks it names are stored). Absent: a batch is sent only
+	// after its chunks' PUTs were answered.
+	ChunkWait bool `json:"cw,omitempty"`
+	// LockDeleg: a lease holder may serve the locks of a file it alone
+	// locks (ReqL.LockDeleg, client2 dlocks.go): another client's lock or
+	// lock test on that file recalls the lease first.
+	LockDeleg bool `json:"ld,omitempty"`
 }
 
 // Inode is the attribute record (FDB ("i", ino)). Inline holds file bytes when
@@ -180,18 +188,19 @@ type Dirent struct {
 
 // Request ops.
 const (
-	OLookup  = "lookup"  // Parent, Name → Inode
-	OGetattr = "getattr" // Ino → Inode
-	OReaddir = "readdir" // Ino, Cursor(name, exclusive), Limit → Dirents, Cursor ("" = done)
-	OCreate  = "create"  // Parent, Name, Mode, Excl, NewIno → Inode (Existed=true if !Excl and it existed)
-	OMkdir   = "mkdir"   // Parent, Name, Mode, NewIno → Inode
-	OSymlink = "symlink" // Parent, Name, Target, NewIno → Inode
-	OLink    = "link"    // Ino, Parent, Name → Inode
-	OUnlink  = "unlink"  // Parent, Name
-	ORmdir   = "rmdir"   // Parent, Name
-	ORename  = "rename"  // Parent, Name, Parent2, Name2, Flags (RENAME_NOREPLACE=1, RENAME_EXCHANGE=2)
-	OSetattr = "setattr" // Ino, Set mask + fields; size change = new version (chunks beyond size dropped)
-	OPublish = "publish" // Ino, BaseVer (0 = unconditional), Size, Mtime, Chunks (full list for the new version) or Data (inline) → Inode; ESTALE carries the current Inode (with its bytes when <= InlineMax)
+	OLookup   = "lookup"    // Parent, Name → Inode
+	OGetattr  = "getattr"   // Ino → Inode
+	OReaddir  = "readdir"   // Ino, Cursor(name, exclusive), Limit → Dirents, Cursor ("" = done)
+	OCreate   = "create"    // Parent, Name, Mode, Excl, NewIno → Inode (Existed=true if !Excl and it existed)
+	OMkdir    = "mkdir"     // Parent, Name, Mode, NewIno → Inode
+	OSymlink  = "symlink"   // Parent, Name, Target, NewIno → Inode
+	OLink     = "link"      // Ino, Parent, Name → Inode
+	OUnlinkIf = "unlink-if" // distinct so an older metad cannot silently ignore IfDest
+	OUnlink   = "unlink"    // Parent, Name
+	ORmdir    = "rmdir"     // Parent, Name
+	ORename   = "rename"    // Parent, Name, Parent2, Name2, Flags (RENAME_NOREPLACE=1, RENAME_EXCHANGE=2)
+	OSetattr  = "setattr"   // Ino, Set mask + fields; size change = new version (chunks beyond size dropped)
+	OPublish  = "publish"   // Ino, BaseVer (0 = unconditional), Size, Mtime, Chunks (full list for the new version) or Data (inline) → Inode; ESTALE carries the current Inode (with its bytes when <= InlineMax)
 	// OAppend: Ino, Data, Mtime → Inode, Off. metad appends Data at the end of the
 	// file as it is at commit (it assigns the offset; no base version, no
 	// conflict between writers) and answers the offset (Off) the bytes landed
@@ -259,7 +268,12 @@ type Req struct {
 	// this inode, else ESTALE and nothing done (a client's cleanup of a
 	// name it created under a lease it lost must not remove or move
 	// another client's file that now has the name)
-	IfIno  uint64   `json:"ifi,omitempty"`
+	IfIno uint64 `json:"ifi,omitempty"`
+	// IfDest (rename): what the target name must be, checked in the
+	// rename's own transaction: "*" = it exists, "<ino>.<ver>" = it names
+	// that inode at that version. Else ESTALE and nothing done (a
+	// conditional write's check and its rename are one step).
+	IfDest string   `json:"ifd,omitempty"`
 	Ver    uint64   `json:"v,omitempty"`
 	Chunks []string `json:"c,omitempty"`
 	// Patch publish (BaseRoot != ""): the new version's chunk list is the
@@ -386,14 +400,18 @@ type Statfs struct {
 	Max int64 `json:"max,omitempty"`
 }
 
-// Quota answers OQuota. Max == 0: the volume has no byte quota (the client
+// Quota answers OQuota. Max == 0 without NoRoom: the volume has no byte quota (the client
 // stops counting until it asks again). Otherwise the client may grow files
 // until its consumed counter reaches Grant, for TTLMs from the request.
 type Quota struct {
-	Max   int64 `json:"max,omitempty"`
-	Used  int64 `json:"used"`  // the volume's logical bytes
-	Grant int64 `json:"grant"` // the client's limit on its consumed counter
-	TTLMs int64 `json:"ttl,omitempty"`
+	Max int64 `json:"max,omitempty"`
+	// NoRoom: the quota is 0 (an org with no storage left): Max 0 refuses
+	// all growth, it is not "no quota" (an older metad never sends it: a
+	// client of one treats Max 0 as none, as before).
+	NoRoom bool  `json:"z,omitempty"`
+	Used   int64 `json:"used"`  // the volume's logical bytes
+	Grant  int64 `json:"grant"` // the client's limit on its consumed counter
+	TTLMs  int64 `json:"ttl,omitempty"`
 	// Held: the budget other clients hold and have not used yet. A grant
 	// short of what was asked while Held covers the shortfall is not a full
 	// volume: that budget comes back as its holders renew (0 from an older

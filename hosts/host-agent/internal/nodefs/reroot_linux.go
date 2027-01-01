@@ -271,6 +271,14 @@ func (h *Hub) Reroot(from, to string, wait time.Duration) (RerootStats, error) {
 		pre[s] = newRootRef(fd, dev)
 	}
 
+	// Guest directory leases rest on the old client's lease (lease_linux.go):
+	// end them before any op is served from the new one, and before the
+	// gate goes up (ending one lets the old client go, through a root).
+	lt := h.leasesOf(key)
+	lt.frozen.Add(1)
+	defer lt.frozen.Add(-1)
+	h.endLeases(key, nil)
+
 	// From here new sessions of the share open to (newSession checks again
 	// once it is registered), and every registered one is moved.
 	type swap struct {

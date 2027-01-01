@@ -574,3 +574,94 @@ func TestRpoTargetChangesLive(t *testing.T) {
 		t.Fatal("a target of -2 was accepted")
 	}
 }
+
+// heldCP holds each head CAS until release closes: a commit whose upload
+// runs long.
+type heldCP struct {
+	*fastCP
+	entered chan struct{}
+	release chan struct{}
+	once    sync.Once
+}
+
+func (c *heldCP) SubmitCommit(ctx context.Context, r CommitReq) (CommitResp, error) {
+	c.once.Do(func() { close(c.entered) })
+	select {
+	case <-c.release:
+	case <-ctx.Done():
+		return CommitResp{}, ctx.Err()
+	}
+	return c.fastCP.SubmitCommit(ctx, r)
+}
+
+// The brake keeps working while a commit is in flight. The loop checks the
+// RPO between commits; while it waited on one nothing else did, and a guest
+// wrote unbraked for the whole of a long upload (rig 2026-12-07: 4.3 GB
+// written in a 22 s commit before the brake first engaged).
+func TestRpoBrakeEngagesDuringALongCommit(t *testing.T) {
+	g := &fakeGuest{caps: []string{GuestCap}}
+	m, cp := rpoMount(t, g, GuestCap)
+	held := &heldCP{fastCP: cp, entered: make(chan struct{}), release: make(chan struct{})}
+	m.d.cfg.CP = held
+	rpoWrite(t, m, 2*unitsPerBlock, "first")
+	m.startLoop()
+	done := make(chan error, 1)
+	go func() {
+		_, err := m.Commit(context.Background(), g, CommitOpts{Reason: "api"})
+		done <- err
+	}()
+	select {
+	case <-held.entered:
+	case <-time.After(10 * time.Second):
+		t.Fatal("the commit never reached its head CAS")
+	}
+	if r := m.bpRate.Load(); r != 0 {
+		t.Fatalf("rate %d before the guest wrote again, want none", r)
+	}
+	// The guest writes during the upload, and that write is 50 s old.
+	rpoWrite(t, m, 3*unitsPerBlock, "during the upload")
+	age(m, 50*time.Second)
+	deadline := time.Now().Add(2 * time.Second)
+	for m.bpRate.Load() == 0 && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	r := m.bpRate.Load()
+	close(held.release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if r == 0 {
+		t.Fatal("no throttle while the commit was in flight with writes 50 s unsaved")
+	}
+}
+
+// A mount whose commits carry a fixed cost (a journal replay, an index) is
+// braked by it: the oldest write lands only after the next commit's fixed
+// part, whatever its bytes. Capped at half the target, the fixed part alone
+// never brings the brake to its hard end.
+func TestRpoProjectionCountsTheFixedCost(t *testing.T) {
+	g := &fakeGuest{caps: []string{GuestCap}}
+	m, _ := rpoMount(t, g, GuestCap)
+	rpoWrite(t, m, 2*unitsPerBlock, "x")
+	age(m, 20*time.Second)
+	m.rpoCheck(time.Now())
+	if r := m.bpRate.Load(); r != 0 {
+		t.Fatalf("20 s unsaved, no fixed cost: rate %d, want none", r)
+	}
+	m.noteFixed(25 * time.Second)
+	m.rpoCheck(time.Now())
+	r := m.bpRate.Load()
+	if r == 0 || r >= bpRateHi {
+		t.Fatalf("20 s unsaved behind a 25 s fixed cost: rate %d, want a brake", r)
+	}
+	m.noteFixed(10 * time.Minute)
+	m.noteFixed(10 * time.Minute)
+	if c := m.fixedCost(time.Minute); c != 30*time.Second {
+		t.Fatalf("fixed cost %s, want it capped at half the target", c)
+	}
+	age(m, time.Second)
+	m.rpoCheck(time.Now())
+	if r := m.bpRate.Load(); r <= rpoLo(0, bpUsable(0)) {
+		t.Fatalf("1 s unsaved, fixed cost at its cap: rate %d, want lighter than the target's %d", r, rpoLo(0, bpUsable(0)))
+	}
+}

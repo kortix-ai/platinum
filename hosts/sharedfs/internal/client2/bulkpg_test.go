@@ -107,7 +107,7 @@ func TestBulkCreatePg(t *testing.T) {
 	}
 	// every create committed at metad: the other mounts list them all
 	for {
-		all, _, errno := idle[0].readdirPlus(dir)
+		all, _, _, errno := idle[0].readdirPlus(dir)
 		if errno == 0 && len(all) >= int(done.Load()) {
 			break
 		}

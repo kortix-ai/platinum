@@ -18,8 +18,9 @@ import checks_web_cm as web
 from core import Fail, Skip, check
 
 # Every public page the redesign moved onto the grid, with the status it must answer.
+# The home page left the grid on 2026-11-30: it serves the classic landing again (app/_landing_classic).
 PAGES = (
-    ("/", 200), ("/pricing", 200), ("/blog", 200), ("/changelog", 200), ("/contact", 200),
+    ("/pricing", 200), ("/blog", 200), ("/changelog", 200), ("/contact", 200),
     ("/privacy", 200), ("/terms", 200), ("/design-system", 200), ("/no-such-page-giga", 404),
 )
 GRID_MUST = ('pl-root', 'pt-site-top', 'pt-wordmark')

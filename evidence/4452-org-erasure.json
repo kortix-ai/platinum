@@ -1,0 +1,91 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "org-erasure",
+  "pr": 4452,
+  "commit": "f2d0116d31f97982f0f9b352023af8efbd7f5d38",
+  "claim": "An org archived 30 or more days ago is erased to 0 rows and 0 objects (25 rows and 9 objects in the test org) when storage.org_erasure is on, so the DPA's 90-day deletion holds.",
+  "metrics": [
+    {
+      "name": "rows and objects of an org archived 31 days ago left after its passes (org A of orgErasure.int.test.ts)",
+      "unit": "rows+objects",
+      "before": 34,
+      "after": 0,
+      "n_before": 12,
+      "n_after": 4,
+      "where": "local",
+      "source": "bun test src/orgErasure.int.test.ts, the '[org-erasure.int] org_test_...: R rows + O objects before, R2 rows + O2 objects after N passes' line for the first org; before = the erasure steps reverted (25 rows + 9 objects after 12 passes), after = this commit (0 rows + 0 objects after 4 passes); n = passes"
+    },
+    {
+      "name": "billing and audit rows kept for the erased org (credit_ledger, billing_events, org_tombstones, audit_events)",
+      "unit": "tables with rows",
+      "after": 4,
+      "n": 1,
+      "where": "local",
+      "source": "bun test src/orgErasure.int.test.ts, test 'on erases a due org to nothing, keeps its money and audit records, ...' (count per table > 0 after erasure)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/orgErasure.int.test.ts: on erases a due org to nothing, keeps its money and audit records, and never touches a live or in-window org",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/orgErasure.int.test.ts (Postgres 16, bun 1.4.2, CI migration recipe, fresh database clone)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the erasure steps and the leak sweeps reverted the org kept 25 rows and 9 objects after 12 passes ('org ... not erased after 12 passes'); 9 of 13 tests failed"
+    },
+    {
+      "id": "apps/api/src/orgErasure.int.test.ts: files another template names are kept; a sandbox hard-deleted 30+ days ago loses its leftover objects (ledger sweep); a region's copy of a template whose row is gone is erased",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/orgErasure.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "keep filter removed: the shared manifest under the erased template's dir was deleted (1 of 12 failed at that point); sweeps reverted: objects of the 31-day-old hard-deleted sandbox and of the orphaned template copy were still there"
+    },
+    {
+      "id": "apps/api/src/orgErasure.test.ts: the CAS chunks-trash purge runs while the erasure is on, not in dry_run or off",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/orgErasure.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "trash gate reverted: expected true, received false (1 of 6 failed)"
+    },
+    {
+      "id": "verify/giga/checks_org_erasure.py::org_erasure.live_org_never_due",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=$SCRATCH/targets.json python3 verify/giga/giga.py run --target local --check org_erasure.live_org_never_due (API built from this branch, local Postgres)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/destructivePaths.guard.test.ts, db/ownership.test.ts, db/lint-migrations.test.ts, casGC.trashpurge.test.ts, storageLeakReap.test.ts, noDestructionWithoutProof.int.test.ts, purgeRestorable.int.test.ts, reconciler.tombstonecleanup.int.test.ts, auth.orgdelete.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && scripts/test-files.sh over 66 api-unit files and 36 api-int files touching these paths (one process per file, CI migration recipe and slot clones): 66 ok, 36 ok",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "f2d0116d31f97982f0f9b352023af8efbd7f5d38",
+      "result": "pass",
+      "detail": "org_erasure.live_org_never_due on a local API built from the branch: the caller's live org reads eligible=false reason=not_archived, no record, inventory counts its API key; anonymous read refused",
+      "source": "python3 verify/giga/giga.py run --target local --check org_erasure.live_org_never_due -> 'local run 20261211T150210-3e3293 (0 sandboxes): 1 pass, 0 fail, 0 error, 0 skip'"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate and live-dev eval of this commit",
+      "why": "the task allows no deploys or workflow dispatches; the gate runs the giga check on the lane once merged, and Dev gets the code on merge with the switch off"
+    },
+    {
+      "what": "erasure of a real archived org on Dev, Staging or Production",
+      "why": "the switch ships off; turning it on is an operator decision (dry_run first) and no environment was read or written for this PR"
+    }
+  ],
+  "rollback": "PUT /internal/admin/config/storage.org_erasure {\"value\": \"off\"} stops every pass at its next read; then git revert. Migration 0256 only adds the org_erasures table. Erased data is not recoverable.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4452",
+    "apps/api/src/orgErasure.ts"
+  ]
+}

@@ -1,0 +1,71 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-mcp-volumes",
+  "pr": 4771,
+  "commit": "462fdf675446c6fd2689507ca52714eb8c507582",
+  "claim": "app_deploy sends the 17 mounts an agent gives it, where it dropped all of them without a word, and app_get shows an app's volumes.",
+  "metrics": [
+    {
+      "name": "mounts in the request app_deploy sends for an app given 17",
+      "unit": "mounts",
+      "before": 0,
+      "after": 17,
+      "n": 1,
+      "where": "local",
+      "source": "packages/mcp/test/appVolumes.test.ts on main 49505de05, where the volumes are dropped and the call becomes a deploy of the app as it was, and on this commit"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_mcp.py::apps.mcp_volumes",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.mcp_volumes",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the app tools from before this change, app_deploy with a writable mount that must be refused created the app instead: the volume was dropped"
+    },
+    {
+      "id": "packages/mcp/test/appVolumes.test.ts",
+      "kind": "unit",
+      "command": "cd packages/mcp && bun test test/appVolumes.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on main 49505de05 a call with only volumes sends no PATCH but a deploy, and the tests of the limits and of the cut list fail too"
+    },
+    {
+      "id": "packages/mcp (whole suite), apps/api/src/mcpHttp*.test.ts and verify/giga unit tests",
+      "kind": "unit",
+      "command": "bun test, one process per file: 35 files, 349 pass, 32 skip; mcpHttp 4 files, 19 pass; unittest over verify/giga: 198 files, 1824 pass; 0 fail",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "8b018185c809c574542c9594c095a589720c4f77",
+      "result": "pass",
+      "detail": "apps.mcp_volumes passed through that commit's hosted handler on a local stack with a real host agent in a KVM VM: a writable mount of a volume that is not shared refused with what to do instead, the same volume mounted read-only, a write in the VM refused by the file system, app_get showing the mount.",
+      "source": "the giga command in tests[]"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the live check on this head",
+      "why": "it ran at 8b018185c; the API's limits, the warning about a cut list and the check's move to its own file came after it and are covered by the unit tests"
+    },
+    {
+      "what": "a writable shared volume in an app",
+      "why": "no host on the local stack serves shared volumes; apps.volumes drives one through the API where a host does"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "Apps is off there and no organization is granted it"
+    }
+  ],
+  "rollback": "Revert the commit. Nothing is stored; app_deploy then leaves an app's volumes as they are."
+}

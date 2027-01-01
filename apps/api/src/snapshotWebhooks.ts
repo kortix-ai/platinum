@@ -46,7 +46,7 @@
 // Every one fires after its write committed and never blocks the request:
 // fireWebhook is fire-and-forget, and so is everything here.
 
-import { asc, eq } from 'drizzle-orm';
+import { and, asc, eq } from 'drizzle-orm';
 import { db } from './db/client';
 import { sandboxes, snapshots } from './db/schema';
 import { fireWebhook, webhookSubscribed } from './webhookEmitter';
@@ -75,7 +75,7 @@ export function snapshotViaFromPayload(payload: unknown): SnapshotVia {
  * existed. Such a snapshot is gone as it is born, so its snapshot.removed
  * follows here, or a subscriber would hold a snapshot that never ends.
  */
-export function fireSnapshotCreated(s: { snapshotId: string; sandboxId: string; sizeBytes: number; via: SnapshotVia }): void {
+export function fireSnapshotCreated(s: { snapshotId: string; sandboxId: string; sizeBytes: number; via: SnapshotVia; durable?: boolean }): void {
   (async () => {
     const [sbx] = await db.select({ orgId: sandboxes.orgId, deletedAt: sandboxes.deletedAt })
       .from(sandboxes).where(eq(sandboxes.id, s.sandboxId)).limit(1);
@@ -83,7 +83,9 @@ export function fireSnapshotCreated(s: { snapshotId: string; sandboxId: string; 
     fireWebhook(sbx.orgId, 'snapshot.created', {
       snapshot_id: s.snapshotId, sandbox_id: s.sandboxId, size_bytes: s.sizeBytes, via: s.via,
     });
-    if (sbx.deletedAt) fireSnapshotRemoved(sbx.orgId, s.snapshotId, s.sandboxId, 'sandbox_deleted');
+    // A durable snapshot is not gone as it is born: the host kept it
+    // (snapshotsDurable.ts), and it announces its removal when it is deleted.
+    if (sbx.deletedAt && !s.durable) fireSnapshotRemoved(sbx.orgId, s.snapshotId, s.sandboxId, 'sandbox_deleted');
   })().catch(() => {});
 }
 
@@ -102,8 +104,10 @@ export function fireSnapshotRemoved(orgId: string, snapshotId: string, sandboxId
 export function fireSandboxSnapshotsRemoved(orgId: string, sandboxId: string): void {
   (async () => {
     if (!await webhookSubscribed(orgId, 'snapshot.removed')) return;
+    // A durable snapshot outlives its sandbox (snapshotsDurable.ts): it is not
+    // removed, and announces its removal when it is deleted itself.
     const rows = await db.select({ id: snapshots.id }).from(snapshots)
-      .where(eq(snapshots.sandboxId, sandboxId)).orderBy(asc(snapshots.createdAt));
+      .where(and(eq(snapshots.sandboxId, sandboxId), eq(snapshots.durable, false))).orderBy(asc(snapshots.createdAt));
     for (const r of rows) fireSnapshotRemoved(orgId, r.id, sandboxId, 'sandbox_deleted');
   })().catch(() => {});
 }

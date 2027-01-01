@@ -1,251 +1,336 @@
 ---
 icon: LockKeyhole
 title: Secrets
-description: Let a sandbox use an API key it can never read.
+description: "Let a sandbox spend an organization credential it never holds: the egress proxy adds it to requests for the hosts you allow."
 ---
 
-A secret is an organization credential that a sandbox can spend but never holds. You store the value once, and the egress proxy adds it to outbound HTTPS requests for the exact hosts you allow.
+A secret is an organization credential that a sandbox can spend but never holds. You store the value once, and the egress proxy adds it to the sandbox's HTTPS requests to the exact hosts you allow.
 
-Use one to give an agent an API key without putting the key where the agent can read it.
+Manage secrets in the **Secrets** tab of the [dashboard](https://www.platinum.dev/dashboard#secrets).
 
 ## Quickstart
+
+Store a secret, attach it to a new sandbox, check that it is armed, then delete both.
 
 ```ts
 import { Platinum } from "@platinum-dev/sdk";
 
 const client = new Platinum({ url: process.env.PT_API_URL, token: process.env.PT_TOKEN });
-await client.secrets.create({
-  name: "openai",
-  value: process.env.OPENAI_API_KEY!,   // the bare key, no "Bearer "
-  allow: ["api.openai.com"],
-  mode: "placeholder",
+const secret = await client.secrets.create({
+  name: "search-api",
+  value: `Bearer ${process.env.SEARCH_API_KEY!}`,
+  allow: ["api.example.com"],
+  headers: ["authorization"],
 });
+const sbx = await client.sandboxes.create({ template: "pt-base", secrets: ["search-api"] }, { waitForRunning: true });
+console.log((await sbx.secrets.list()).state);   // "armed"
 
-const sbx = await client.sandboxes.create(
-  { template: "pt-base", secrets: [{ secret: "openai", env: "OPENAI_API_KEY" }] },
-  { waitForRunning: true },
-);
-await sbx.exec('curl -sS https://api.openai.com/v1/models -H "Authorization: Bearer $OPENAI_API_KEY"');
+await sbx.delete();
+await client.secrets.delete(secret.id);   // { deleted: true, value_erased: true, … }
 ```
 ```python
 import os
 from platinum import Platinum
 
 client = Platinum(token=os.environ["PT_TOKEN"], api_url=os.environ["PT_API_URL"])
-client.secrets.create("openai", os.environ["OPENAI_API_KEY"],
-                      allow=["api.openai.com"], mode="placeholder")
+secret = client.secrets.create(
+    "search-api",
+    f"Bearer {os.environ['SEARCH_API_KEY']}",
+    allow=["api.example.com"],
+    headers=["authorization"],
+)
+sbx = client.sandboxes.create(template="pt-base", secrets=["search-api"], wait_for_running=True)
+print(sbx.secrets.list()["state"])   # "armed"
 
-sbx = client.sandboxes.create(template="pt-base", wait_for_running=True,
-                              secrets=[{"secret": "openai", "env": "OPENAI_API_KEY"}])
-sbx.exec('curl -sS https://api.openai.com/v1/models -H "Authorization: Bearer $OPENAI_API_KEY"')
+sbx.delete()
+client.secrets.delete(secret["id"])   # {"deleted": True, "value_erased": True, …}
+```
+
+The sandbox holds nothing. Each HTTPS request it sends to `api.example.com` leaves with `Authorization: Bearer …` set by the proxy.
+
+## Choose a mode
+
+A secret is in header mode unless you create it with `mode: "placeholder"`. The mode is fixed at create.
+
+| | Header mode (default) | Placeholder mode |
+|---|---|---|
+| What the sandbox holds | Nothing | A placeholder in one environment variable |
+| Client code | Sends any dummy key, such as `apiKey: "unused"` | Unchanged: it reads the variable |
+| Stored value | The full header value, such as `Bearer sk-…` | The bare credential, such as `sk-…` |
+| Which requests carry it | Every request to an allowed host | Requests whose headers hold the placeholder |
+| `headers` | Required. The proxy writes the value into one of them. | Optional. Default `authorization` and `x-api-key`. |
+
+Pick header mode when you control the client code. Pick placeholder mode for an SDK or CLI that reads its key from an environment variable.
+
+### Know what a secret can carry
+
+A secret carries one static header value, over HTTPS on port 443, to exact hostnames. It cannot sign a request, so AWS SigV4, HMAC body signing, and presigned URLs do not work. Check your credential against the [full table](secrets-reference.md#know-what-a-secret-can-carry) before you design around secrets.
+
+### Use placeholder mode
+
+Create the secret with `mode: "placeholder"`, then attach it with the variable name in `env`.
+
+```ts
+await client.secrets.create({
+  name: "openai",
+  value: process.env.OPENAI_API_KEY!,
+  allow: ["api.openai.com"],
+  mode: "placeholder",
+});
+const sbx = await client.sandboxes.create(
+  { template: "pt-base", secrets: [{ secret: "openai", env: "OPENAI_API_KEY" }] },
+  { waitForRunning: true },
+);
+```
+```python
+client.secrets.create(
+    "openai",
+    os.environ["OPENAI_API_KEY"],
+    allow=["api.openai.com"],
+    mode="placeholder",
+)
+sbx = client.sandboxes.create(
+    template="pt-base",
+    secrets=[{"secret": "openai", "env": "OPENAI_API_KEY"}],
+    wait_for_running=True,
+)
 ```
 ```bash
 printf '%s' "$OPENAI_API_KEY" | pt secret create openai --allow api.openai.com --mode placeholder
 pt sandbox create -t pt-base --secret openai=OPENAI_API_KEY
 ```
+```curl
+jq -n '{name: "openai", value: env.OPENAI_API_KEY, allow: ["api.openai.com"], mode: "placeholder"}' \
+  | curl -X POST "$PT_API_URL/v1/secrets" -H "Authorization: Bearer $PT_TOKEN" \
+      -H "Content-Type: application/json" --data-binary @-
+curl -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"template": "pt-base", "secrets": [{"secret": "openai", "env": "OPENAI_API_KEY"}]}'
+```
 
-Inside the sandbox, `$OPENAI_API_KEY` is a placeholder (`pt_secret_…`). The proxy swaps it for the real key on the way to `api.openai.com`. The key itself never enters the sandbox, and no endpoint ever returns it.
+Inside the sandbox, `OPENAI_API_KEY` holds `pt_secret_` and 26 characters. It works only for requests from that sandbox.
 
-## Know what a secret can carry
+- The proxy replaces the placeholder in the secret's `headers`, on requests to the `allow` hosts. It never looks in a URL, a query string, or a body.
+- `Authorization: Basic` works too, so `git clone https://x-access-token:$GITHUB_TOKEN@github.com/org/repo.git` works.
+- Store the bare credential, without `Bearer `, `Basic `, `token `, or `Bot ` in front.
+- A fork does not inherit attachments. Attach the secret to the fork before you start the processes that need it.
 
-A secret is one static header value, sent over HTTPS on port 443 to exact hostnames.
-
-- **Works:** an API key or bearer token in a request header, over HTTP/1.1 and TLS on port 443.
-- **Doesn't work:** anything signed with the secret (AWS SigV4, HMAC, presigned URLs, JWTs), a secret in a body or URL, database connections, SSH, HTTP/2, gRPC, certificate pinning, other ports.
-- **Plain HTTP** to an allowed host gets `426` and nothing is sent.
-
-The platform sets `NODE_EXTRA_CA_CERTS`, `REQUESTS_CA_BUNDLE`, `SSL_CERT_FILE` and `CURL_CA_BUNDLE` so common clients trust the proxy. Don't set them yourself (`409 secret_tls_env_conflict`).
-
-## Pick a mode
-
-The mode is fixed when you create the secret.
-
-| | **Header** (default) | **Placeholder** |
-|---|---|---|
-| What the sandbox sees | Nothing | A `pt_secret_…` placeholder in an env var |
-| Client code | Sends any dummy key (`apiKey: "unused"`). The proxy overwrites the header. | Unchanged. It reads the env var as usual. |
-| Store | The full header value: `Bearer sk-…` | The bare key: `sk-…` |
-| `headers` | Required. Where the proxy writes the value. | Optional. Defaults to `authorization`, `x-api-key`. |
-
-Pick **placeholder** for code you don't want to touch. Pick **header** when nothing in the sandbox should hold even a placeholder.
-
-## Use placeholder mode
-
-The proxy swaps the placeholder only in requests to an allowed host, over HTTPS, inside one of the secret's `headers`. It works anywhere in the header (`Bearer pt_secret_…`, `token pt_secret_…`) and inside `Authorization: Basic`, so `git clone https://x-access-token:$GITHUB_TOKEN@github.com/…` works.
-
-- It is never swapped in a URL, query string or body, and is useless outside this sandbox.
-- The env var defaults to the secret's name in upper snake case (`openai-key` → `OPENAI_KEY`). Reserved names like `PATH` or `PT_*` are refused.
-- Attached at create, every process sees it. Attached later, only new commands do.
-- A fork doesn't inherit secrets. Attach them again.
+The full rules are on [Secrets: rules and limits](secrets-reference.md#know-where-a-placeholder-is-replaced).
 
 ## Create a secret
 
+Create a secret by its name, its value, and the hosts it may go to. Keep the value out of command arguments: shell history, `ps`, and CI logs record them.
+
+In the dashboard:
+
+1. Open **Secrets**.
+2. Click **New secret**.
+3. Fill in **Name**, **Value**, **Sent to**, and **In header**.
+4. Click **Store secret**.
+
 ```ts
-await client.secrets.create({
+const secret = await client.secrets.create({
   name: "search-api",
   value: `Bearer ${process.env.SEARCH_API_KEY!}`,
   allow: ["api.example.com"],
   headers: ["authorization"],
 });
+// { id: "sec_01M8…", name: "search-api", mode: "header", allow: ["api.example.com"],
+//   headers: ["authorization"], on_echo: "block", current_gen: 1, last_used_at: null, … }
 ```
 ```python
-client.secrets.create("search-api", f"Bearer {os.environ['SEARCH_API_KEY']}",
-                      allow=["api.example.com"], headers=["authorization"])
+secret = client.secrets.create(
+    "search-api",
+    f"Bearer {os.environ['SEARCH_API_KEY']}",
+    allow=["api.example.com"],
+    headers=["authorization"],
+)
 ```
 ```bash
+# the value comes from stdin or a hidden prompt; there is no --value flag
 printf 'Bearer %s' "$SEARCH_API_KEY" | pt secret create search-api --allow api.example.com --header authorization
 ```
 ```curl
+# jq reads the key from the environment, so it never appears in an argument
 jq -n '{name: "search-api", value: ("Bearer " + env.SEARCH_API_KEY),
         allow: ["api.example.com"], headers: ["authorization"]}' \
-  | curl -X POST "$PT_API_URL/v1/secrets" -H "Authorization: Bearer $PT_TOKEN" \
-      -H "Content-Type: application/json" --data-binary @-
+  | curl -X POST "$PT_API_URL/v1/secrets" \
+      -H "Authorization: Bearer $PT_TOKEN" \
+      -H "Content-Type: application/json" \
+      --data-binary @-
 ```
 
-Keep the value out of command arguments: they land in shell history and `ps`. `pt secret create` reads it from stdin or a hidden prompt. The response is metadata, never the value.
+No endpoint returns the value, at any scope.
 
-| Field | Rules |
+| Field | Rule |
 |---|---|
-| `name` | Required. Lowercase, starts with a letter, up to 64 chars. Unique in the org. |
-| `value` | Required. Up to 4096 bytes of printable ASCII. |
-| `allow` | Required. 1 to 32 exact hostnames. |
-| `headers` | 1 to 16 header names. Required in header mode. |
-| `mode` | `header` (default) or `placeholder`. |
-| `on_echo` | `block` (default) or `redact`. See [Choose the allowed hosts](#choose-the-allowed-hosts). |
-| `description` | Up to 500 characters. |
+| `name` | Required. Matches `^[a-z][a-z0-9_-]{0,63}$`. Unique in the organization. |
+| `value` | Required. At most 4096 bytes of printable ASCII, space, and tab. |
+| `allow` | Required. 1 to 32 exact hostnames, no wildcards. |
+| `headers` | 1 to 16 request header names. Required in header mode. |
+| `mode` | `header` (default) or `placeholder` |
+| `on_echo` | `block` (default) or `redact`. See [Choose the allowed hosts](secrets-reference.md#choose-the-allowed-hosts). |
+| `description` | Optional, at most 500 characters |
+
+In header mode, store the finished header value with its scheme, such as `Bearer sk-…`. The proxy writes it as is, over any value the sandbox set in that header.
 
 ## Attach a secret to a sandbox
 
+Attach a secret by its name in the sandbox's `secrets` list. Attach at create when you can: the secret is armed before the sandbox boots.
+
 ```ts
-const sbx = await client.sandboxes.create({ template: "pt-base", secrets: ["search-api"] });
-await sbx.exec("curl -sS https://api.example.com/v1/search?q=hi");   // the proxy adds the header
+const sbx = await client.sandboxes.create({ template: "pt-base", secrets: ["search-api"] }, { waitForRunning: true });
 ```
 ```python
-sbx = client.sandboxes.create(template="pt-base", secrets=["search-api"])
-sbx.exec("curl -sS https://api.example.com/v1/search?q=hi")   # the proxy adds the header
+sbx = client.sandboxes.create(template="pt-base", secrets=["search-api"], wait_for_running=True)
 ```
 ```bash
 pt sandbox create -t pt-base --secret search-api
 ```
 ```curl
 curl -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
-  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" \
   -d '{"template": "pt-base", "secrets": ["search-api"]}'
 ```
 
-Each entry is a name, a `sec_…` id, or `{ secret, alias, header }`. A sandbox holds up to 16.
+Each entry is a secret name, a `sec_…` id, or an object:
 
-On a running sandbox, `set` replaces the list and `detach` drops one by alias. The change is live when the call returns.
+| Key | Meaning |
+|---|---|
+| `secret` | The secret's name or id. An unknown secret fails the create. |
+| `alias` | The key this attachment is addressed by. Default: the secret's name. In placeholder mode it is also the environment variable name. |
+| `env` | The same field as `alias`, for placeholder mode. Default: the name in upper snake case, so `openai-key` becomes `OPENAI_KEY`. In the CLI, write `--secret openai-key=OPENAI_KEY`. |
+| `header` | Header mode only. Which of the secret's `headers` to write. Default: the first one no other attachment uses on that host. |
+
+A sandbox holds at most 16 attachments.
+
+### Change the secrets on a running sandbox
+
+`set` makes the attached list exactly the list you send. An empty list detaches every secret.
 
 ```ts
 await sbx.secrets.set(["search-api"]);
-await sbx.secrets.detach("search-api");
+await sbx.secrets.detach("search-api");   // by alias
 ```
 ```python
 sbx.secrets.set(["search-api"])
-sbx.secrets.detach("search-api")
+sbx.secrets.detach("search-api")   # by alias
 ```
 ```bash
-pt api PUT /v1/sandboxes/$SBX/secrets -d '{"secrets": ["search-api"]}'
-pt api DELETE /v1/sandboxes/$SBX/secrets/search-api
+# no dedicated command; pt api sends the raw request
+pt api PUT "/v1/sandboxes/$SBX/secrets" -d '{"secrets": ["search-api"]}'
+pt api DELETE "/v1/sandboxes/$SBX/secrets/search-api"
 ```
 ```curl
-curl -X PUT "$PT_API_URL/v1/sandboxes/$SBX/secrets" -H "Authorization: Bearer $PT_TOKEN" \
-  -H "Content-Type: application/json" -d '{"secrets": ["search-api"]}'
-curl -X DELETE "$PT_API_URL/v1/sandboxes/$SBX/secrets/search-api" -H "Authorization: Bearer $PT_TOKEN"
+curl -X PUT "$PT_API_URL/v1/sandboxes/$SBX/secrets" \
+  -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"secrets": ["search-api"]}'
+curl -X DELETE -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/sandboxes/$SBX/secrets/search-api"
 ```
+
+On a running sandbox, the change applies before the call returns. If it cannot apply, nothing is attached.
+
+In placeholder mode, a running sandbox shows the variable to new commands and processes only. Processes that already run keep their old environment.
 
 ## Check what a sandbox carries
 
-```ts
-const { state } = await sbx.secrets.list();
-```
-```python
-state = sbx.secrets.list()["state"]
-```
-```bash
-pt sandbox secrets $SBX
-```
-
-| State | Meaning |
-|---|---|
-| `armed` | Ready. Send requests. |
-| `arming` | The sandbox is starting or the change is still landing. Retry. |
-| `unavailable` | It can't arm: the secret is gone, its header is taken, or the sandbox is stopped. Fix the config. |
-
-## Rotate, edit or delete
+Read the attachment state of a sandbox to know when its requests carry the credential. The answer never holds a value or a placeholder.
 
 ```ts
-await client.secrets.rotate(id, `Bearer ${process.env.NEW_KEY!}`);
-await client.secrets.update(id, { allow: ["api.example.com", "eu.api.example.com"] });
-await client.secrets.delete(id);
+const state = await sbx.secrets.list();
+// { state: "armed", secrets: [{ alias: "search-api", hosts: ["api.example.com"], header: "authorization", mode: "header", state: "armed", … }] }
 ```
 ```python
-client.secrets.rotate(secret_id, f"Bearer {os.environ['NEW_KEY']}")
-client.secrets.update(secret_id, allow=["api.example.com", "eu.api.example.com"])
-client.secrets.delete(secret_id)
+state = sbx.secrets.list()
+print(state["state"])   # "armed"
 ```
 ```bash
-printf 'Bearer %s' "$NEW_KEY" | pt secret rotate search-api
+pt sandbox secrets "$SBX"
+```
+```curl
+curl -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/sandboxes/$SBX/secrets"
+```
+
+The top-level `state` is the worst state of all attachments.
+
+| State | Meaning | What to do |
+|---|---|---|
+| `armed` | Requests from this sandbox carry the credential. | Send requests. |
+| `arming` | The sandbox is starting, or the host has not applied the last change yet. | Wait and read again. |
+| `unavailable` | The secret is gone, its header is taken, or the sandbox is stopped. | Change the configuration. Waiting does not help. |
+
+## Rotate a secret
+
+Rotate a secret by sending its new value. Every attachment stays, and attached sandboxes use the new value without a restart.
+
+```ts
+await client.secrets.rotate(secret.id, `Bearer ${process.env.NEW_SEARCH_API_KEY!}`);
+// { current_gen: 2, … }
+```
+```python
+client.secrets.rotate(secret["id"], f"Bearer {os.environ['NEW_SEARCH_API_KEY']}")
+```
+```bash
+printf 'Bearer %s' "$NEW_SEARCH_API_KEY" | pt secret rotate search-api
+```
+```curl
+jq -n '{value: ("Bearer " + env.NEW_SEARCH_API_KEY)}' \
+  | curl -X POST "$PT_API_URL/v1/secrets/$SECRET_ID/versions" \
+      -H "Authorization: Bearer $PT_TOKEN" \
+      -H "Content-Type: application/json" \
+      --data-binary @-
+```
+
+In placeholder mode the placeholder stays the same, so nothing in the sandbox changes.
+
+## Change where a secret goes
+
+Change the hosts or headers by sending the new list. Each list you send replaces the stored list.
+
+```ts
+await client.secrets.update(secret.id, { allow: ["api.example.com", "eu.api.example.com"] });
+```
+```python
+client.secrets.update(secret["id"], allow=["api.example.com", "eu.api.example.com"])
+```
+```bash
 pt secret update search-api --allow api.example.com,eu.api.example.com
+```
+```curl
+curl -X PATCH "$PT_API_URL/v1/secrets/$SECRET_ID" \
+  -H "Authorization: Bearer $PT_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"allow": ["api.example.com", "eu.api.example.com"]}'
+```
+
+> **Warning:** A new host on `allow` can read the value. A change to `allow`, `headers`, or `on_echo` needs `secrets:use` as well as `secrets:write`.
+
+If an attached sandbox cannot carry the new routing, the change is refused and nothing changes. A change to `name` or `description` only needs `secrets:write`.
+
+## Delete a secret
+
+Delete a secret by its id. Delete detaches it from every sandbox and erases the stored value. You cannot undo it.
+
+```ts
+await client.secrets.delete(secret.id);
+// { id: "sec_01M8…", name: "search-api", deleted: true, value_erased: true }
+```
+```python
+client.secrets.delete(secret["id"])
+```
+```bash
 pt secret rm search-api
 ```
-
-- **Rotate** (`POST /v1/secrets/:id/versions`) stores a new value. Attached sandboxes pick it up with no restart, and a placeholder stays the same.
-- **Update** (`PATCH /v1/secrets/:id`) changes `name`, `description`, `allow`, `headers` or `on_echo`. Each list replaces the old one. The mode can't change (`400 mode_immutable`).
-- **Delete** (`DELETE /v1/secrets/:id`) detaches the secret everywhere and erases the value. It can't be undone.
-
-## Choose the allowed hosts
-
-The allowlist is the security boundary. A sandbox with the secret can spend it against every allowed host, as often as it likes.
-
-- **Exact hostnames only.** Wildcards are refused.
-- **Only hosts that consume the credential.** A host that echoes requests, or storage the sandbox can write and read back, gives the value away.
-- **Editing `allow` equals reading the value.** Add a host you control and you can read it out. So it needs `secrets:use` on top of `secrets:write`.
-
-`on_echo` catches a host that echoes the value by accident. With `block` (default) the response fails with `502` or is cut off. With `redact` it arrives with the value replaced by `[pt-secret-redacted]`. It's a tripwire, not a guarantee: any encoding gets past it.
-
-A secret also opens its hosts through a restricted network policy. See [Networking](networking.md#combine-secrets-with-network-access).
-
-## Who can do what
-
-| Action | Scope | Role |
-|---|---|---|
-| List and read metadata | `secrets:read` | any member |
-| Create, rename, rotate, delete | `secrets:write` | owner or admin |
-| Edit `allow`, `headers`, `on_echo` | `secrets:write` + `secrets:use` | owner or admin |
-| Attach or detach | `secrets:use` (+ `sandboxes:write` on sandbox routes) | owner or admin |
-| Read what a sandbox carries | `sandboxes:read` | any member |
-
-A missing role answers `403 owner_admin_only`, a missing scope `403 insufficient_scope`. Secrets can't be granted over OAuth. Service keys need an operator's approval: see [Service integrations](api-keys.md#service-integrations).
-
-## Limits
-
-| Limit | Value |
-|---|---|
-| Value | 4096 bytes, printable ASCII |
-| Allowed hosts per secret | 32 |
-| Headers per secret | 16 |
-| Secrets per sandbox | 16 |
-| Secrets per org | 1,000 by default |
-| List page | 50 by default, up to 200 |
+```curl
+curl -X DELETE -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/secrets/$SECRET_ID"
+```
 
 ## Errors
 
-| Status | `code` | Cause |
-|---|---|---|
-| `400` | `wildcard_allow_forbidden` | An `allow` entry starts with `*`. |
-| `400` | `value_has_scheme` | A placeholder-mode value starts with a scheme. Store the bare key. |
-| `409` | `name_conflict` | The name is taken in your org. |
-| `409` | `env_name_conflict` | The sandbox already uses that alias or env var. |
-| `409` | `env_owned_by_secret` | You tried to change an env var a placeholder secret owns. Detach it first. |
-| `409` | `binding_limit` | The sandbox already holds 16 secrets. |
-| `409` | `secret_limit` | The org is at its secret limit. |
-| `503` | `policy_apply_failed` | The host couldn't apply the change. Nothing was attached. |
+Every error code, the scopes and roles, and the limits are on [Secrets: rules and limits](secrets-reference.md#errors).
 
-## See also
+## Billing
 
-- **[Networking](networking.md)**: egress policy, and how secrets fit into it.
-- **[API keys](api-keys.md#the-secrets-scopes)**: the `secrets` scopes.
-- **[CLI](cli.md#manage-secrets)**: every `pt secret` command.
-- **[TypeScript](sdk/typescript.md#spend-a-secret-without-holding-it)** and **[Python](sdk/python.md#spend-a-secret-without-holding-it)**: the `client.secrets` methods.
+Secrets are not billed. Spend through a secret is not rate-limited or metered: a loop in a sandbox becomes a bill at the service that the credential belongs to.

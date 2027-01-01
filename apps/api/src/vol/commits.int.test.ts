@@ -64,8 +64,8 @@ async function volume(): Promise<{ id: string; head: string }> {
   const head = newCommitId();
   vols.push(id);
   await pg`INSERT INTO volumes (id, org_id, name, type, driver, kind, state, size_gb, max_bytes, storage_config_fingerprint,
-             gateway_host_id, vol_format, commit_seq)
-           VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 1, 1)`;
+             gateway_host_id, vol_format, commit_seq, sync_mode)
+           VALUES (${id}, ${orgId}, ${id.toLowerCase()}, 'vol', 'vold', 'volume', 'available', 1, 1073741824, ${FP}, ${hostId}, 1, 1, 'git')`;
   await commit(id, { id: head, onHead: true, seq: 1 });
   await pg`UPDATE volumes SET head_commit_id = ${head} WHERE id = ${id}`;
   return { id, head };

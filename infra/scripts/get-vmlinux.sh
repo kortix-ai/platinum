@@ -13,8 +13,7 @@
 #       Downloads Ubuntu's linux-image-unsigned-<kver> .deb, extracts the
 #       compressed vmlinuz, runs scripts/extract-vmlinux to decompress to
 #       an ELF vmlinux that Cloud Hypervisor can boot directly. This kernel
-#       has CONFIG_MODULES=y so nvidia-535 et al can modprobe inside the guest.
-#       Used by `infra/scripts/template-cuda.sh` for the aec-cuda template.
+#       has CONFIG_MODULES=y.
 
 set -euo pipefail
 

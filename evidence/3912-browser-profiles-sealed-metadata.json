@@ -1,0 +1,118 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-profiles-sealed-metadata",
+  "pr": 3912,
+  "commit": "cea93aeebdd412d77f148b4e24f607e50f57927d",
+  "claim": "A sealed browser profile refuses its state to every key: 0 of 4 key kinds (admin, full, browsers:write, *) can download it, down from 4 of 4; metadata[k]=v filters both browser lists.",
+  "metrics": [
+    {
+      "name": "profile-download key kinds that receive a sealed profile's state (admin cross-org, full key, browsers:write, *)",
+      "unit": "key kinds",
+      "before": 4,
+      "after": 0,
+      "n": 4,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/platinum_test bun test src/api/browsers.tenancy.int.test.ts on a Postgres 18 cluster with migration 0218 applied. Before: the same test file copied into a detached d3ddbb63f (gh/main merge base) worktree, test 1 received [\"admin (cross-org)\", \"full key\", \"browsers:write\", \"*\"] where [] was expected. After: at cea93aeeb the test passes with 0 leaked and 4 of 4 answered 403 profile_sealed."
+    },
+    {
+      "name": "giga browsers.profile_tenancy passing against a local API",
+      "unit": "checks",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=<local targets.json> python3 -I giga.py run --target local --check browsers.profile_tenancy, the API started with bun src/server.ts on the same Postgres. Before: API at d3ddbb63f with only the check copied in, run 20261202T172929-9d80e7 FAIL. After: API at cea93aeeb, run 20261202T173919-ed1097 PASS (refused for the run's key and the operator credential)."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/browsers.tenancy.int.test.ts::a sealed profile refuses its state to every key, an admin key included, and the audit log says why",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/platinum_test bun test src/api/browsers.tenancy.int.test.ts: 7 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Run against the d3ddbb63f source with migration 0218 applied: expect(leaked).toEqual([]) received [\"admin (cross-org)\", \"full key\", \"browsers:write\", \"*\"]; every key kind downloaded the sealed profile's state."
+    },
+    {
+      "id": "apps/api/src/api/browsers.tenancy.int.test.ts (7 tests: sealed downloads, create sealed, load and save, one-way seal and trigger, metadata checks, browser and profile list filters with paging)",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/platinum_test bun test src/api/browsers.tenancy.int.test.ts: 7 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against the d3ddbb63f source: 0 pass, 7 fail. Test 1 as above; the other six fail at their first create, which answers 400 Unrecognized keys \"exportable\" or \"metadata\"."
+    },
+    {
+      "id": "verify/giga/checks_browsers_tenancy.py::browsers.profile_tenancy",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=<local targets.json> python3 -I giga.py run --target local --check browsers.profile_tenancy against bun src/server.ts at cea93aeeb: PASS, run 20261202T173919-ed1097",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The same run against an API at d3ddbb63f with only the check copied in (run 20261202T172929-9d80e7): FAIL, create a sealed profile -> 400 body: Unrecognized keys: \"exportable\", \"metadata\"."
+    },
+    {
+      "id": "apps/api/src/browsers/metadata.test.ts and apps/api/src/browsers/metadataFanout.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/metadata.test.ts src/browsers/metadataFanout.test.ts: 7 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/api/browsers.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/platinum_test bun test src/api/browsers.int.test.ts: 24 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages/sdk-ts/test/unit.test.ts, packages/sdk-py/tests/test_unit.py, packages/cli/test/browser-tenancy.test.ts",
+      "kind": "unit",
+      "command": "sdk-ts: bun test test/unit.test.ts test/sdk.test.ts 106 pass; sdk-py: python -m pytest -q tests/test_unit.py 155 pass; cli: bun test 299 pass; verify/sdk-parity.sh 133 of 133",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "cea93aeebdd412d77f148b4e24f607e50f57927d",
+      "result": "pass",
+      "detail": "browsers.profile_tenancy PASS on a local API at this commit (run 20261202T173919-ed1097): a sealed profile refused its state to the run's key and the operator credential, unseal answered 409, metadata[owner]=u1 listed 2 of 2 tagged profiles and paged them.",
+      "source": "verify/giga/giga.py run --target local --check browsers.profile_tenancy, API from bun src/server.ts on a throwaway Postgres 18 with every migration applied"
+    },
+    {
+      "kind": "ci",
+      "commit": "cea93aeebdd412d77f148b4e24f607e50f57927d",
+      "result": "pass",
+      "detail": "Local run at this commit: tsc --noEmit clean in apps/api, packages/sdk-ts and packages/cli; emit-openapi --check passes; sdk-ts and sdk-py regenerate with no drift; merge-tree of gh/main 552b38f6a with #3900 #3902 #3903 #3904 #3905 #3907 #3908 and this branch is clean in both orders, and on that tree the browser tests pass (tenancy 7, browsers.int 26, regions 7, regioncreate 4, crossRegionProxy.browsers 9, orphans 4).",
+      "source": "bun x tsc --noEmit -p .; bun scripts/emit-openapi.ts --check; bun run gen; packages/sdk-py/scripts/gen.sh; git merge-tree --write-tree chained through git commit-tree"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "giga browsers.tenancy (heavy) on the lane",
+      "why": "It starts a browser from a sealed profile and saves into it, which needs a browser host and template; no host runs locally. The bench lane runs it on the PR head once the ready-for-test label is on."
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "Not run from this session; the gate runs on bench/main when the lane takes the PR. The change adds one jsonb condition to two list queries and one row check to the profile download."
+    },
+    {
+      "what": "live-dev eval on api-dev.platinum.dev",
+      "why": "The PR is not merged, so Development still serves main."
+    },
+    {
+      "what": "filtered list latency on an org with many browsers",
+      "why": "No index on metadata: the containment runs inside the existing org-scoped scan (browsers_org_created_idx, browser_profiles_org_name_uniq). Not timed on production-sized data."
+    }
+  ],
+  "rollback": "Revert this PR's commits on main and promote the revert. Migration 0218 is expand-only and stays: the new columns are nullable or defaulted, an older build never reads them, and the trigger only refuses exportable true over false.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3912",
+    "apps/api/src/browsers/metadata.ts",
+    "apps/api/src/browsers/profiles.ts",
+    "apps/api/drizzle/migrations/0218_browser_tenancy.sql",
+    "apps/api/src/api/browsers.tenancy.int.test.ts",
+    "verify/giga/checks_browsers_tenancy.py",
+    "docs/browsers.md"
+  ]
+}

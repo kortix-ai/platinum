@@ -1,0 +1,72 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-sdk-ts-observe",
+  "pr": 5359,
+  "commit": "99bb0083cc87a5c85c2e3b9d6ec1318add1328ce",
+  "claim": "The TypeScript SDK reads an app's saved logs, visits, traces and what is kept of them, 8 of 8 live steps and 0 with main's SDK, and runs a command in the VM it is told to, in 2 of 2 VMs.",
+  "metrics": [
+    {
+      "name": "live steps with the TypeScript SDK: search, tail, summary, visits, traces, one trace, what is kept, a refusal",
+      "unit": "steps",
+      "before": 0,
+      "after": 8,
+      "n": 8,
+      "where": "local",
+      "source": "apps_sdk_ts_observe_steps of apps.sdk_ts_observe on a control plane of this commit on a build machine, with Postgres and a telemetry store; the check put the lines and spans into the store; before: the same check with main's apps.ts and index.ts (699567c22)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_observe_sdk.py::apps.sdk_ts_observe",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_observe",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's SDK the script stops at its first call: pt.apps.logsSearch is not a function, 0 of 8 steps"
+    },
+    {
+      "id": "verify/giga/checks_apps_observe_sdk.py::apps.sdk_ts_choose_vm",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_choose_vm",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "main's SDK leaves `vm` out of what it sends, so a command for one VM runs in the one the API chooses"
+    },
+    {
+      "id": "packages/sdk-ts/test/apps-observe.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/apps-observe.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "main's SDK has none of the six calls and no `vm`"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "99bb0083cc87a5c85c2e3b9d6ec1318add1328ce",
+      "result": "pass",
+      "detail": "Both passed. apps.sdk_ts_observe: two lines found page by page and counted alike, a live view that goes on, 60 points of visits, one trace found by route, failure and time, its 2 steps. apps.sdk_ts_choose_vm: a command and a log in each of 2 VMs, and vm_not_found for another.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_observe,apps.sdk_ts_choose_vm"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "lines, visits and spans that came from a real app",
+      "why": "the build machine has no VM host, so the check put the rows into the store; where there is one, the same check has an app print and send them"
+    },
+    {
+      "what": "a command in one of two real VMs",
+      "why": "the host was a stand-in that runs commands itself; on a real host the check reads a file that only the VM asked has"
+    },
+    {
+      "what": "the published npm package",
+      "why": "this is in the source; the next SDK release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. There is no setting and no migration."
+}

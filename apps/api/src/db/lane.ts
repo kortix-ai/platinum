@@ -23,8 +23,79 @@ export function runInLane<T>(client: object | null, fn: () => Promise<T>): Promi
 /** Whether a lane is active here (tests). */
 export const inLane = (): boolean => lane.getStore() !== undefined;
 
+// THE DEFAULT BACKGROUND LANE.
+//
+// A lane above is opt-in: only the volume reapers run in one. Every other timer,
+// sweeper and leader loop still sends its statements on the request pool, where
+// postgres.js queues a user's statement behind a busy connection once the pool
+// is full. Prod 2026-12-07: 36-40k statements per 10 min from outside any
+// request on the request pool, 75-149 of them over 1 s, up to 30 s
+// ([db.background] summaries). At 17:48:40 five of them took ~1 s at once, and
+// a create that began then waited 5,025 ms in its reserve phase (the 5 s hedge).
+//
+// With a background lane set (db/client.ts syncBackgroundPool, behind
+// db.background_pool), a statement or transaction sent from OUTSIDE any request
+// scope, and in no explicit lane, goes to that lane's client instead. Only what
+// sends a statement is routed (a tagged query, unsafe, begin, reserve, file):
+// end, listen, notify and the helpers stay on the request pool's client, so a
+// shutdown outside a request still ends the request pool. Work a request starts
+// and does not await keeps the request's scope and stays on the request pool,
+// as backgroundStatements.ts already assumes.
+let background: object | null = null;
+let requestHere: () => boolean = () => true;
+const BACKGROUND_ROUTED = new Set<PropertyKey>(['unsafe', 'begin', 'reserve', 'file']);
+
+/** Set (or clear, with null) the default background lane: `inRequest` tells a request's code from the rest. */
+export function setBackgroundLane(client: object | null, inRequest: () => boolean): void {
+  background = client;
+  requestHere = inRequest;
+}
+
+/** Whether a default background lane is set (tests, startup log). */
+export const backgroundLaneOn = (): boolean => background !== null;
+
+// THE REQUEST POOL, ON PURPOSE.
+//
+// One reader outside any request must stay on the request pool: the public
+// status page's liveness probe (status.ts computeComponents), whose job is to
+// measure what a user's statement waits for there. It runs in the status
+// sampler, a leader loop, so once db.background_pool came on in Production
+// (2026-12-09 13:04) its SELECT 1 went to the background lane's few
+// connections, where postgres.js queues it behind whatever leader-loop
+// statement holds the connection it lands on. Prod 2026-12-10 01:26 and 06:42
+// and 2026-12-14 11:40: the probe and its re-check both took over a second, and
+// each sample turned the public day yellow. In those seconds no host saw an
+// error, and user creates were written and claimed by their hosts in 0.1-0.3 s.
+const requestPoolHere = new AsyncLocalStorage<true>();
+
+/** Run `fn` with every statement it sends to the request pool kept there:
+ *  neither the default background lane nor an explicit lane takes it. Work it
+ *  starts and does not await stays on the request pool too. What `fn` returns
+ *  is awaited inside: a drizzle query is lazy and picks its pool only when
+ *  awaited, so `onRequestPool(() => db.execute(q))` would otherwise send it
+ *  from the caller's context. */
+export function onRequestPool<T>(fn: () => PromiseLike<T>): Promise<T> {
+  return lane.exit(() => requestPoolHere.run(true, async () => await fn()));
+}
+
+/**
+ * The pool floor's ping (PT_DB_POOL_MIN, db/client.ts): `n` statements at once on the REQUEST pool, so n of its
+ * connections stay open and warm. It runs on a timer, outside any request, and the lane router sends such
+ * statements to the background lane: from db.background_pool on (Production 2026-12-09) the floor warmed the
+ * background lane's 4 connections instead, and the request pool fell back to the few its traffic kept
+ * (us-east 2026-12-22: 4 open against a floor of 16). A create needing one more opened it on its own path: TCP,
+ * TLS and SCRAM to a database 11 ms away, ~130-150 ms of a lone create's org admission on prod.
+ */
+export function warmRequestPool(sql: (strings: TemplateStringsArray) => PromiseLike<unknown>, n: number): Promise<void> {
+  return onRequestPool(() => Promise.all(Array.from({ length: n }, () => sql`select 1`))).then(() => {}, () => {});
+}
+
+const backgroundHere = (): object | null =>
+  (background && !requestHere() && requestPoolHere.getStore() !== true ? background : null);
+
 /**
  * The request pool's client, routed: the lane's client when one is active,
+ * else the default background lane's for a statement sent outside any request,
  * `base` otherwise. Wraps the outermost client, so a routed statement goes
  * through everything the lane's client is built with (retries, prepare) and
  * nothing of the request pool's.
@@ -32,12 +103,17 @@ export const inLane = (): boolean => lane.getStore() !== undefined;
 export function laneRouted<T extends object>(base: T): T {
   return new Proxy(base, {
     apply(target, thisArg, args) {
-      const to = lane.getStore() ?? target;
+      const to = lane.getStore() ?? backgroundHere() ?? target;
       return Reflect.apply(to as any, thisArg, args);
     },
     get(target, prop) {
-      const to = lane.getStore() ?? target;
-      return Reflect.get(to, prop, to);
+      const explicit = lane.getStore();
+      if (explicit) return Reflect.get(explicit, prop, explicit);
+      if (BACKGROUND_ROUTED.has(prop)) {
+        const b = backgroundHere();
+        if (b) return Reflect.get(b, prop, b);
+      }
+      return Reflect.get(target, prop, target);
     },
   }) as T;
 }

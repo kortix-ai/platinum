@@ -166,7 +166,7 @@ dbTest('save makes a hidden, uncounted volume; restore forks it into the caller\
   expect(r.status).toBe(201);
   expect(r.body.hit).toBe('exact');
   expect(r.body.entry).toMatchObject({ key: 'ws-aaa', hits: 1 });
-  expect(r.body.volume).toMatchObject({ name, type: 'block', sync_mode: 'git', logical_bytes: 100 * MIB });
+  expect(r.body.volume).toMatchObject({ name, type: 'block', sync_mode: 'drive', logical_bytes: 100 * MIB });
   const [hidden] = await pg`SELECT volume_id FROM volume_cache_entries WHERE key = 'ws-aaa' AND org_id = ${ORG_A}`;
   expect(r.body.volume.forked_from.volume_id).toBe(hidden.volume_id);
   // The restored volume is an ordinary volume of the caller.
@@ -195,7 +195,7 @@ dbTest('keys are immutable; prefix restores take the newest match; a miss is an 
   const m = await call('POST', '/v1/caches/restore', { namespace: 'other', key: 'x', name: freshName(), sync_mode: 'git' });
   expect(m.status).toBe(201);
   expect(m.body).toMatchObject({ hit: 'miss', entry: null });
-  expect(m.body.volume).toMatchObject({ type: 'block', sync_mode: 'git', logical_bytes: 0 });
+  expect(m.body.volume).toMatchObject({ type: 'block', sync_mode: 'drive', logical_bytes: 0 });
   expect(m.body.volume.forked_from).toBeNull();
 });
 

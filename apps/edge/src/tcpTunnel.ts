@@ -6,19 +6,16 @@
 // It plugs into the WebSocket proxy as a PreparedWsProxy (wsProxy.ts): the guest
 // socket is connected BEFORE the edge answers 101, so a guest that is not
 // listening is an ordinary 502 rather than an accepted upgrade that dies.
+import type { Socket } from 'bun';
+import { endAfterDelivery, unfinished, write, type Ending } from './endSocket';
 import type { ClientSocket, PreparedWsProxy } from './wsProxy';
-import type { WsBudget } from './wsBudget';
+import { dequeue, enqueue, type Queue, type WsBudget } from './wsBudget';
 
-// Guest → client bytes the edge holds while the client leg is backed up, and
-// client → guest bytes it holds while the guest is not reading. The guest
-// socket is paused past HIGH_WATER; a WebSocket cannot be paused, so its
-// direction is dropped past MAX_QUEUED instead.
+// Client → guest bytes the edge holds while the guest is not reading. The guest
+// socket is paused while anything is queued for the client; a WebSocket cannot
+// be paused, so past MAX_QUEUED the tunnel ends. An end that loses bytes is an
+// error to both sides, never a normal close: that would pass for a complete stream.
 const MAX_QUEUED = 16 * 1024 * 1024;
-
-/** After the client leaves, how long the guest gets to read what is still
- *  queued for it and close; then its socket is cut and the charge released.
- *  The same window as guestWebSocket.ts GUEST_WS_CLOSE_LINGER_MS. */
-export const TCP_TUNNEL_CLOSE_LINGER_MS = 5_000;
 
 export type TcpTunnelTarget = { hostname: string; port: number };
 
@@ -131,7 +128,8 @@ export async function trustedProxyV1Line(
 // Host header to route one. Such a tunnel reaches only a tcp exposure, which
 // is public anyway, but it skips all the CP does per connection: the per-port
 // and per-address connection caps and the request meter. And everything the
-// CP sends on that leg is plain HTTP, so a v1 claim read off it could be
+// CP sends on that leg is plain HTTP (unless flags.edge_tls takes it to the
+// edge's pinned TLS port, cpTls.ts), so a v1 claim read off it could be
 // replayed for 5 minutes.
 //
 // So the CP signs each tunnel it opens, once:
@@ -218,15 +216,13 @@ export function isTcpExposure(exposures: Record<string, unknown>, port: number):
   return (exposures[String(port)] as { protocol?: string } | undefined)?.protocol === 'tcp';
 }
 
-type GuestState = { queue: Uint8Array[]; queued: number; ending?: boolean };
-
 export function prepareTcpTunnel(
   target: TcpTunnelTarget,
   opts: {
     log?: (line: string) => void; connect?: typeof Bun.connect; proxyLine?: string;
     /** Bytes queued for a guest that is not reading are charged here (wsBudget.ts), like a WebSocket's. */
     budget?: WsBudget; sandboxKey?: string;
-    /** TCP_TUNNEL_CLOSE_LINGER_MS (tests shorten it). */
+    /** END_STALL_MS (tests shorten it). */
     closeLingerMs?: number;
   } = {},
 ): Promise<PreparedWsProxy & { drain(): void }> {
@@ -240,57 +236,50 @@ export function prepareTcpTunnel(
   const uncharge = (n: number) => { const m = Math.min(n, charged); if (m > 0) { opts.budget?.give(sandboxKey, m); charged -= m; } };
   let client: ClientSocket & { send(d: Uint8Array): number } | undefined;
   let ended: { code: number; reason: string } | undefined;
-  const early: Uint8Array[] = [];
-  let earlyBytes = 0;
   let guestPaused = false;
-  let linger: ReturnType<typeof setTimeout> | undefined;
+  let guestEnd: Ending | undefined;   // set once the client has left
 
   const endClient = (code: number, reason: string) => {
     if (client) { try { client.close(code, reason); } catch {} }
-    else ended = { code, reason };
+    else ended ??= { code, reason };
   };
 
   return new Promise((resolve, reject) => {
     let settled = false;
-    connect<GuestState>({
+    connect<Queue & { reset?: boolean }>({
       hostname: target.hostname,
       port: target.port,
       data: { queue: [], queued: 0 },
       socket: {
         open(guest) {
           settled = true;
-          if (opts.proxyLine) guest.write(opts.proxyLine);
-          // The client finished: hand the guest what is still queued, then end.
-          // Only `drain` ends a guest with bytes queued, and the client's
-          // admission slot is already released (wsProxy close), so a guest that
-          // never reads would keep its socket and the charged bytes for good:
-          // past the linger it is cut, as guestWebSocket.ts cuts a guest that
-          // never answers the edge's close frame.
+          // Only what a client that finished has left with the kernel arrives without this process. Every other stream breaks off here.
+          // The client first: the reset is reported as the guest's close at once, and that would be a normal end for the client.
+          unfinished.set(guest, () => { if (!guestEnd || guest.data.queued) { endClient(1012, 'edge restarting'); guest.terminate(); } });
+          // Read nothing until the client is attached: the kernel keeps the guest's first bytes.
+          guest.pause();
+          if (opts.proxyLine) write(guest, opts.proxyLine);
+          // The client finished: the guest gets what is still queued, then the end. The client's admission slot is
+          // released by now (wsProxy close), so a guest that never reads must not keep its socket and the charged
+          // bytes for good: endSocket.ts bounds how long it may take.
           const endGuest = () => {
-            if (!linger) {
-              linger = setTimeout(() => {
-                guest.data.queue = []; guest.data.queued = 0; uncharge(charged);
-                try { guest.terminate(); } catch {}
-              }, opts.closeLingerMs ?? TCP_TUNNEL_CLOSE_LINGER_MS);
-            }
-            if (guest.data.queue.length === 0) guest.end(); else guest.data.ending = true;
+            guestEnd ??= endAfterDelivery(guest, sandboxKey, `guest ${target.hostname}:${target.port}`, { queued: () => guest.data.queued, stallMs: opts.closeLingerMs });
           };
           const writeToGuest = (bytes: Uint8Array) => {
             const st = guest.data;
             if (st.queue.length === 0) {
-              const n = guest.write(bytes);
+              const n = write(guest, bytes);
               if (n >= bytes.byteLength) return;
-              bytes = bytes.subarray(Math.max(n, 0));
+              bytes = bytes.subarray(n);
             }
             if (!charge(bytes.byteLength)) {
               log(`[edge-tcp] sandbox ${sandboxKey || '?'} is over its memory budget — closing`);
               // The client first: ending the guest can report its close at once.
-              endClient(1013, 'edge memory budget'); guest.end();
+              endClient(1013, 'edge memory budget'); guest.terminate();
               return;
             }
-            st.queue.push(bytes.slice());
-            st.queued += bytes.byteLength;
-            if (st.queued > MAX_QUEUED) { log('[edge-tcp] guest not reading — closing'); endClient(1011, 'guest not reading'); guest.end(); }
+            enqueue(st, bytes);
+            if (st.queued > MAX_QUEUED) { log('[edge-tcp] guest not reading — closing'); endClient(1011, 'guest not reading'); guest.terminate(); }
           };
           resolve({
             attach(ws) {
@@ -301,37 +290,35 @@ export function prepareTcpTunnel(
                 send: (m: string | Uint8Array | ArrayBuffer) => writeToGuest(typeof m === 'string' ? new TextEncoder().encode(m) : new Uint8Array(m as ArrayBuffer)),
                 close: endGuest,
               } as unknown as WebSocket;
-              for (const b of early) client!.send(b);
-              early.length = 0; earlyBytes = 0;
-              if (ended) endClient(ended.code, ended.reason);
+              if (ended) endClient(ended.code, ended.reason); else guest.resume();
             },
-            close() { try { endGuest(); } catch {} },
-            // The client leg drained: resume reading the guest.
-            drain() { if (guestPaused) { guestPaused = false; guest.resume(); } },
+            // Only 1000 says that the client finished. Any other code, or none: its leg broke or never opened.
+            close(code) { try { if (code === 1000) endGuest(); else guest.terminate(); } catch {} },
+            // Bun calls this on every flush, however small, and one read brings up to 512 KiB.
+            // So read the guest again only once nothing is queued for the client: the buffer
+            // otherwise grows to the limit (PREVIEW_WS_BACKPRESSURE_BYTES) at which send() drops.
+            drain() { if (guestPaused && !client?.getBufferedAmount?.()) { guestPaused = false; guest.resume(); } },
           });
         },
         data(guest, bytes) {
-          if (!client) {
-            if (earlyBytes + bytes.byteLength > MAX_QUEUED) { guest.end(); return; }
-            early.push(bytes.slice()); earlyBytes += bytes.byteLength;
-            return;
-          }
+          if (guestEnd) { guestEnd.drop(bytes); return; }
+          // Bun reads a socket that was reset to its end, also while it is paused: nobody is there to take these.
+          if (!client) { endClient(1011, 'guest reset'); return; }
+          const sent = client.send(bytes);
           // -1: queued under backpressure. Stop reading until the client drains.
-          if (client.send(bytes) === -1 && !guestPaused) { guestPaused = true; guest.pause(); }
+          if (sent === -1 && !guestPaused) { guestPaused = true; guest.pause(); }
+          // 0: dropped, and the stream has a hole.
+          if (sent === 0) { log('[edge-tcp] client not reading — closing'); endClient(1011, 'client not reading'); guest.terminate(); }
         },
         drain(guest) {
-          const st = guest.data;
-          while (st.queue.length) {
-            const head = st.queue[0]!;
-            const n = guest.write(head);
-            if (n < head.byteLength) { const w = Math.max(n, 0); st.queue[0] = head.subarray(w); st.queued -= w; uncharge(w); return; }
-            st.queue.shift(); st.queued -= head.byteLength; uncharge(head.byteLength);
-          }
-          if (st.ending) guest.end();
+          uncharge(dequeue(guest.data, (bytes) => write(guest, bytes)));
+          if (!guest.data.queued) guestEnd?.written();
         },
-        close(guest) {
-          if (linger) clearTimeout(linger);
-          guest.data.queue = []; guest.data.queued = 0; uncharge(charged); endClient(1000, 'guest closed');
+        close(guest, e) {
+          unfinished.delete(guest);
+          guestEnd?.closed();
+          guest.data.queue = []; guest.data.queued = 0; uncharge(charged);   // for good: Bun brings no message of a client that was closed
+          if (e || guest.data.reset) endClient(1011, 'guest reset'); else endClient(1000, 'guest closed');
         },
         error(_guest, e) { endClient(1011, `guest error: ${e?.message ?? e}`); },
         connectError(_guest, e) {

@@ -316,10 +316,13 @@ export function RunnersSubnav({ api, active, onOpen }) {
     const tabs = shownTabs(k, setup);
     return tabs.length ? row(k, label, curGroup === k, () => go(tabs[0][0])) : null;
   };
-  const running = setup?.running || 0, queued = setup?.queued || 0;
-  const connected = setup?.connected !== false;
+  // Nothing until the org's setup is known. Guessing "connected" drew every page for a moment, then cut the list
+  // to "Get started" for an org with no GitHub linked (owner report 12-07).
+  if (!setup) return null;
+  const running = setup.running || 0, queued = setup.queued || 0;
+  const connected = setup.connected;
   return h('ul', { className: 'dx-rail-sub', 'aria-label': 'Runners' },
-    setup && !setup.complete && row('start', 'Get started', s.section === 'start', () => go('start'), `${setup.done}/4`),
+    !setup.complete && row('start', 'Get started', s.section === 'start', () => go('start'), `${setup.done}/4`),
     connected && RAIL.flat().map(slot),
     connected && row('settings', 'Settings', curGroup === 'settings', () => go('repositories')),
     connected && row('migrate', 'Migrate a repository', s.section === 'migrate', () => go('migrate')),
@@ -1389,9 +1392,17 @@ function LivePage({ api, ui }) {
   const now = Date.now();
   const busy = live.filter((v) => v.state === 'busy').length;
   const recent = (fails.data?.failures || []).filter((f) => now - Date.parse(f.failed_at) < 86_400_000);
+  // A machine is named by the job it ran; its runner name is only an id.
+  const vmTitle = (v) => {
+    const j = v.job;
+    if (!j) return h('span', { className: 'p' }, v.state === 'busy' ? 'Running a job' : 'Waiting for a job');
+    const text = [j.workflow, j.name].filter(Boolean).join(' / ');
+    return j.url ? h('a', { className: 'p', href: j.url, target: '_blank', rel: 'noreferrer', title: v.runner_name }, text)
+      : h('span', { className: 'p', title: v.runner_name }, text);
+  };
   const vmCell = (v, extra) => h('div', { className: 'rn-cell' },
-    h('span', { className: 'p mono' }, v.runner_name),
-    h('span', { className: 's' }, [sizeOf(v.label) ? `${sizeOf(v.label)} vCPU` : v.label, short(v.repo), extra].filter(Boolean).join(' / ')));
+    vmTitle(v),
+    h('span', { className: 's' }, [short(v.repo), v.job?.branch, sizeOf(v.label) ? `${sizeOf(v.label)} vCPU` : v.label, extra].filter(Boolean).join(' / ')));
   return h('div', { className: 'rn-page' }, head,
     recent.length > 0 && h('div', { className: 'flex flex-col gap-2' },
       h(UiAlert, { variant: 'destructive',
@@ -1455,6 +1466,10 @@ function LabelsPage({ api, ui }) {
 
 // ── repositories ───────────────────────────────────────────────────────────
 
+/** What a sync says of the installations it left as they were: how many, and each reason once. */
+export const notSynced = (errors) =>
+  `${errors.length} ${errors.length === 1 ? 'installation' : 'installations'} not synced: ${[...new Set(errors.map((e) => e.error))].join('; ')}`;
+
 function ReposPage({ api, ui, canManage, linked }) {
   const [tick, setTick] = useState(0);
   const [q, setQ] = useState('');
@@ -1465,7 +1480,7 @@ function ReposPage({ api, ui, canManage, linked }) {
   if (repos.err) return h(Failed, { err: repos.err });
   const connect = () => { setBusy('connect'); api.post('/v1/runners/installations/start').then((r) => { window.location.href = r.url; }).catch(() => setBusy('')); };
   const sync = () => { setBusy('sync'); api.post('/v1/runners/repos/sync').then((r) => {
-    if (r.errors?.length) ui.toast.error(`GitHub did not answer for ${r.errors.length} installation(s)`);
+    if (r.errors?.length) ui.toast.error(notSynced(r.errors));
     setTick((x) => x + 1);
   }).catch(() => {}).finally(() => setBusy('')); };
   const patch = (r, body) => { setBusy(r.full_name); api.patch(`/v1/runners/repos/${r.full_name}`, body).then(() => setTick((x) => x + 1)).catch(() => {}).finally(() => setBusy('')); };

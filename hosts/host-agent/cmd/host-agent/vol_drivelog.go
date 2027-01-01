@@ -731,6 +731,11 @@ func volLogNeverFast(p string) bool {
 	if p == ".git" || strings.HasPrefix(p, ".git/") || strings.Contains(p, "/.git/") {
 		return true
 	}
+	return volSQLiteName(p)
+}
+
+// volSQLiteName reports a name that SQLite databases commonly have.
+func volSQLiteName(p string) bool {
 	b := strings.ToLower(volimg.BaseOf(p))
 	for _, ext := range []string{".db", ".sqlite", ".sqlite3", ".db3"} {
 		if strings.HasSuffix(b, ext) {

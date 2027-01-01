@@ -73,6 +73,7 @@ const REDACT_HEADERS = [
   'cookie',
   'x-api-key',
   'x-platinum-token',
+  'x-platinum-trace-token',
   'x-hmac-signature',
   'x-hmac-timestamp',
 ];
@@ -138,6 +139,25 @@ export function initObservability(opts: { release: string }): void {
     ignoreErrors: [...IGNORED_ERROR_MESSAGES],
 
     beforeSend(event) {
+      if (event.tags?.alertKey === 'vol_sharedfs_metadata_evidence') {
+        // Metadata diagnostics must not inherit request URLs, headers, tenant
+        // context or breadcrumbs, even when per-request tracing is enabled.
+        const extra: Record<string, unknown> = {};
+        for (const key of ['alertKey', 'operation', 'outcome', 'phase', 'cause', 'elapsedMs', 'timeoutMs', 'attempts', 'endpointIndex', 'upstreamStatus', 'upstreamCode', 'suppressed']) {
+          if (event.extra?.[key] !== undefined) extra[key] = event.extra[key];
+        }
+        event = { type: event.type, event_id: event.event_id, timestamp: event.timestamp, platform: event.platform,
+          level: event.level, message: event.message, release: event.release, environment: event.environment,
+          fingerprint: event.fingerprint, tags: { alertKey: 'vol_sharedfs_metadata_evidence', region: process.env.PT_REGION ?? 'home' }, extra };
+      }
+      if (event.tags?.alertKey === 'vol_handled_failure') {
+        // Handled upstream errors can contain private paths/provider text.
+        // Keep only fixed labels, never inherited request/scope data.
+        event = { type: event.type, event_id: event.event_id, timestamp: event.timestamp, platform: event.platform,
+          level: event.level, message: 'handled volume server failure', release: event.release, environment: event.environment,
+          fingerprint: event.fingerprint, tags: { alertKey: 'vol_handled_failure' },
+          extra: { alertKey: 'vol_handled_failure', source: event.extra?.source, suppressed: event.extra?.suppressed } };
+      }
       // Scrub request-borne secrets. Only relevant if request data is ever
       // attached (a future HTTP integration, or PT_SENTRY_TRACES_SAMPLE_RATE>0)
       // — but redact defensively so the scrubber can't advertise protection it
@@ -262,7 +282,13 @@ export function captureMessage(
   Sentry.withScope((scope) => {
     scope.setLevel(level);
     if (context) for (const [k, v] of Object.entries(context)) scope.setExtra(k, v);
-    if (context?.alertKey) scope.setTag('alertKey', String(context.alertKey));
+    if (context?.alertKey) {
+      scope.setTag('alertKey', String(context.alertKey));
+      // One issue per alert (and region), however its numbers change: the
+      // message carries the live counts, and grouping by it opened a new issue
+      // every time a number moved.
+      scope.setFingerprint(['alert-cron', String(context.alertKey), String(context.region ?? 'home')]);
+    }
     Sentry.captureMessage(message);
   });
 }

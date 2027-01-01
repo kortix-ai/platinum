@@ -155,7 +155,7 @@ dbTest('deleted children do not block and command takes vsockCid from the row', 
   expect(res.status, await res.clone().text()).toBe(200);
   const [r] = await pg`SELECT host_id, payload FROM host_commands WHERE sandbox_id = ${id}`;
   expect(r!.host_id).toBe(host);
-  expect(r!.payload).toEqual({ sandboxId: id, vsockCid: 987654 });
+  expect(r!.payload).toEqual({ sandboxId: id, vsockCid: 987654, capacityFreed: true });
   expect((await facts(id))!.bindings).toBe(0);
 });
 

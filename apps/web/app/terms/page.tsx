@@ -10,8 +10,9 @@ export const metadata: Metadata = {
 export default function TermsPage() {
   return (
     <LegalShell
+      path="/terms"
       title="Terms of Service"
-      effective="July 16, 2026"
+      effective="December 14, 2026"
       intro="These Terms of Service (the “Terms”) form a binding agreement between you (or the organization you represent) and Kortix AI Corp (“Kortix”, “we”, “us”) and govern your access to and use of the Platinum platform at platinum.dev, including our API, SDKs, command-line interface, dashboard, and related services (collectively, the “Service”). By creating an account, generating an API key, or otherwise using the Service, you agree to these Terms. If you do not agree, do not use the Service."
     >
       <h2>1. The Service</h2>
@@ -99,17 +100,32 @@ export default function TermsPage() {
         practices; fees already incurred remain payable.
       </p>
 
-      <h2>9. Intellectual Property & Open Source</h2>
+      <h2>9. Intellectual Property & Self-Hosting</h2>
       <p>
         As between you and us, we and our licensors own all rights in the Service, including its
         software, interfaces, and documentation. You grant us a limited, non-exclusive license to
         host, store, transmit, and process Your Content solely to operate, secure, and support the
-        Service. The Platinum software is also released as open source under the Apache License,
-        Version 2.0, and self-hosting the software is governed by that license — these Terms govern
-        the hosted Service we operate at platinum.dev, not your own self-hosted deployment.
+        Service. If you self-host the Platinum software, the license that comes with that software
+        governs that use. These Terms govern the hosted Service we operate at platinum.dev, not your
+        own self-hosted deployment.
       </p>
 
-      <h2>10. Third-Party Services & Content</h2>
+      <h2>10. Your Name & Logo</h2>
+      <p>
+        If you use the Service on behalf of a company or other organization, you grant us a
+        non-exclusive, royalty-free license to use its name and logo to identify it as a Platinum
+        customer: on our website, in customer lists, in sales and marketing materials, and when we
+        talk with prospective customers, partners, and investors. We will
+        follow any reasonable trademark guidelines you give us, and all goodwill from that use
+        belongs to you. We will not quote you, publish a case study about you, or say that you
+        endorse Platinum without your prior written approval. You can opt out at any time by
+        emailing <a href="mailto:legal@kortix.com">legal@kortix.com</a>. We will then stop new uses
+        and, within 30 days, remove your name and logo from our website and the other materials we
+        control. A separate written agreement with us that addresses publicity takes precedence over
+        this section.
+      </p>
+
+      <h2>11. Third-Party Services & Content</h2>
       <p>
         The Service lets you pull container images, clone repositories, reach external networks,
         and integrate with third-party providers. Your use of any third-party service, image, or
@@ -118,7 +134,7 @@ export default function TermsPage() {
         sandboxes.
       </p>
 
-      <h2>11. Disclaimers</h2>
+      <h2>12. Disclaimers</h2>
       <p>
         THE SERVICE IS PROVIDED “AS IS” AND “AS AVAILABLE” WITHOUT WARRANTIES OF ANY KIND, WHETHER
         EXPRESS, IMPLIED, OR STATUTORY, INCLUDING ANY IMPLIED WARRANTIES OF MERCHANTABILITY, FITNESS
@@ -127,7 +143,7 @@ export default function TermsPage() {
         for maintaining backups of Your Content.
       </p>
 
-      <h2>12. Limitation of Liability</h2>
+      <h2>13. Limitation of Liability</h2>
       <p>
         TO THE MAXIMUM EXTENT PERMITTED BY LAW, IN NO EVENT WILL KORTIX OR ITS AFFILIATES,
         OFFICERS, EMPLOYEES, OR SUPPLIERS BE LIABLE FOR ANY INDIRECT, INCIDENTAL, SPECIAL,
@@ -137,7 +153,7 @@ export default function TermsPage() {
         GIVING RISE TO THE CLAIM, OR ONE HUNDRED U.S. DOLLARS ($100).
       </p>
 
-      <h2>13. Indemnification</h2>
+      <h2>14. Indemnification</h2>
       <p>
         You will defend, indemnify, and hold harmless Kortix and its affiliates from and against
         any claims, damages, liabilities, and expenses (including reasonable legal fees) arising
@@ -145,7 +161,7 @@ export default function TermsPage() {
         applicable law.
       </p>
 
-      <h2>14. Export Controls & Sanctions</h2>
+      <h2>15. Export Controls & Sanctions</h2>
       <p>
         You represent that you are not located in, and will not use the Service from, a country or
         region subject to comprehensive U.S. embargoes, and that you are not a party restricted
@@ -153,7 +169,7 @@ export default function TermsPage() {
         your use of the Service.
       </p>
 
-      <h2>15. Dispute Resolution & Arbitration</h2>
+      <h2>16. Dispute Resolution & Arbitration</h2>
       <p>
         Please contact us first at <a href="mailto:legal@kortix.com">legal@kortix.com</a> so we can try to
         resolve any dispute informally; the parties will negotiate in good faith for at least 60
@@ -163,13 +179,13 @@ export default function TermsPage() {
         action</strong>. Either party may bring an individual claim in small-claims court where eligible.
       </p>
 
-      <h2>16. Governing Law</h2>
+      <h2>17. Governing Law</h2>
       <p>
         These Terms are governed by the laws of the State of Delaware, without regard to its
         conflict-of-laws rules, and by the Federal Arbitration Act with respect to arbitration.
       </p>
 
-      <h2>17. Changes to These Terms</h2>
+      <h2>18. Changes to These Terms</h2>
       <p>
         We may update these Terms from time to time. If we make material changes, we will update
         the “Effective” date above and, where appropriate, provide additional notice. Your
@@ -177,7 +193,7 @@ export default function TermsPage() {
         updated Terms.
       </p>
 
-      <h2>18. Contact</h2>
+      <h2>19. Contact</h2>
       <p>
         Kortix AI Corp, 701 Tillery Street, Unit 12-2521, Austin, Texas 78702, United States.
         General: <a href="mailto:info@kortix.com">info@kortix.com</a> · Legal:{' '}

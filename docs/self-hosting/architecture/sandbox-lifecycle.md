@@ -1,101 +1,80 @@
 ---
-icon: RefreshCw
+icon: Recycle
 title: Sandbox lifecycle
 description: The states a sandbox moves through, and what the control plane and host do at each step.
 ---
 
-A sandbox moves between states as the control plane queues commands and host agents report results. Stop keeps the disk and, when it can, the memory. Delete removes both.
+A sandbox changes state as the control plane queues commands and host agents report results. A stop keeps the disk and, when it can, the memory. A delete removes both.
 
 ## Read the states
 
-These are every state a sandbox row is written with (`apps/api/src/sandboxState.ts`).
+The control plane writes these states.
 
 | State | Meaning |
 |---|---|
-| `provisioning` | The row exists and a create command is queued. The host has not reported yet. |
-| `starting` | A start of a stopped sandbox is in flight. |
-| `running` | The in-VM agent answered on vsock. |
-| `stopping` | A stop or delete is in flight. The guest runs until the host confirms. |
-| `stopped` | No VM process. The disk, and usually the memory, are saved. |
+| `provisioning` | The sandbox is placed and its create command is queued. The host has not reported yet. |
+| `starting` | A start of a stopped sandbox is in progress. |
+| `running` | The in-VM agent answered. |
+| `stopping` | A stop or delete is in progress. |
+| `stopped` | No micro-VM runs. The disk, and usually the memory, are saved. |
 | `resuming` | A clone, fork or snapshot restore is booting. |
 | `restoring` | The sandbox is being rebuilt from a backup. |
 | `migrating` | The sandbox is moving to another host. |
 | `archiving` | A stopped sandbox is uploading to object storage. |
 | `archived` | The sandbox is stored only in object storage. |
-| `unarchiving` | An archived sandbox is coming back to a host before it starts. |
-| `failed-start` | A boot or restore failed. A sandbox that once ran can be started again. |
-| `deleted` | A tombstone. The row stays until it is purged. |
+| `unarchiving` | An archived sandbox is coming back to a host. |
+| `failed-start` | A boot or restore failed. Start it again to retry. |
+| `deleted` | The sandbox is deleted. |
 
-There is no `paused` state. `POST /v1/sandboxes/:id/pause` is an alias for stop, and the sandbox settles as `stopped`.
+The API's state list also has `pending`, `failed-provision` and `lost`. The control plane never writes them.
 
-The public API enum also lists `pending`, `failed-provision` and `lost`. The control plane never writes them. They stay for SDK compatibility.
+There is no `paused` state. `POST /v1/sandboxes/:id/pause` is an alias for stop.
 
 ## Create a sandbox
 
-1. **Request.** `POST /v1/sandboxes` validates the body, the template and the organization's quotas.
-2. **Placement.** One transaction picks a `ready` host with a recent heartbeat and enough headroom, reserves capacity, and inserts the sandbox row and its `sandbox.create` command.
-3. **Wake.** The control plane releases the host's open poll, so the host picks up the command at once.
-4. **Boot.** The host reflink-clones the template disk, creates the VM's TAP and launches `cloud-hypervisor`.
-5. **Ready.** The host pings the in-VM agent on vsock port `18047` and reports `running` with the sandbox's internal IP.
+1. `POST /v1/sandboxes` checks the request, the template and the organization's quotas.
+2. The control plane picks a `ready` host with enough free capacity. It reserves the capacity and queues the create command in one transaction.
+3. The host's open poll returns at once with the command.
+4. The host clones the template disk and starts `cloud-hypervisor`.
+5. The in-VM agent answers, and the host reports `running`.
 
-If the host never reports, the reconciler fails the command and the sandbox becomes `failed-start`. Its capacity is released.
+If the host never reports, the reconciler fails the create. The sandbox becomes `failed-start` and its capacity is released.
 
-## Stop a sandbox
+## Stop and start a sandbox
 
-`POST /v1/sandboxes/:id/stop` queues a `sandbox.stop` command. The host pauses the VM, writes a memory snapshot into the sandbox's `stop-snap/` directory, stops the process and keeps the disk.
+`POST /v1/sandboxes/:id/stop` saves the guest memory and keeps the disk. `POST /v1/sandboxes/:id/start` (or `/resume`) restores the memory, so processes continue where they stopped.
 
-When a memory snapshot is not possible, the host does a disk-only stop. The next start cold-boots the saved disk, and running processes are lost.
+When the memory cannot be restored, the start boots the saved disk. Files are kept and processes are lost.
 
-Auto-stop stops a `running` sandbox after `auto_stop_minutes` with no activity.
-
-## Start a sandbox
-
-`POST /v1/sandboxes/:id/start` (or `/resume`) restores the stop snapshot. Guest memory is loaded on demand as the guest touches it, and processes continue where they stopped.
-
-If the original host is gone or full, the sandbox can be placed on another host, and its snapshot is fetched from object storage. An archived sandbox is unarchived first.
-
-A preview URL request resumes a stopped sandbox unless it was created with `auto_resume: false`.
-
-## Delete a sandbox
-
-`DELETE /v1/sandboxes/:id` sets `deleted_at` and queues `sandbox.delete`. The host kills the VM and removes its TAP, firewall rules and files.
+With object storage, a stopped sandbox can start on another host when its first host is gone or full. An `archived` sandbox is unarchived first. A preview URL request resumes a stopped sandbox, unless it was created with `auto_resume: false`.
 
 ## Snapshot, clone and fork
 
 | Call | Result |
 |---|---|
-| `POST /v1/sandboxes/:id/snapshot` | A disk snapshot on the same host. The VM pauses briefly. |
+| `POST /v1/sandboxes/:id/snapshot` | A disk snapshot on the same host. The sandbox pauses briefly. |
 | `POST /v1/sandboxes/:id/restore` | The sandbox boots from one of its snapshots. |
-| `POST /v1/sandboxes/:id/clone` | A new sandbox booted from a snapshot. |
-| `POST /v1/sandboxes/:id/fork` | Snapshot plus clone in one call. |
-
-What each snapshot holds is in [Storage](storage.md#snapshots).
+| `POST /v1/sandboxes/:id/clone` | A new sandbox boots from a snapshot. |
+| `POST /v1/sandboxes/:id/fork` | A snapshot and a clone in one call. |
 
 ## Archive, back up and recover from host loss
 
-These need object storage.
+These need [object storage](../object-storage.md).
 
-- **Archive.** `POST /v1/sandboxes/:id/archive` uploads a stopped sandbox and frees its local disk. `auto_archive_days` does this automatically.
-- **Backup.** A running sandbox is backed up every `backup_interval_min` minutes. `POST /v1/sandboxes/:id/backup` takes one now.
-- **Restore from backup.** `POST /v1/sandboxes/:id/restore-from-backup` cold-boots the backed-up disk on a new placement. Memory is not restored.
-- **Host loss.** A host silent for 5 minutes becomes `lost`. After a further 10 minutes, each running sandbox on it that has a backup is restored on another host. The rest become `failed-start`.
+- **Archive.** `POST /v1/sandboxes/:id/archive` uploads a stopped sandbox and frees its local disk. `auto_archive_days` does this on a schedule.
+- **Backup.** `POST /v1/sandboxes/:id/backup` takes a backup now. `backup_interval_min` takes them on a schedule.
+- **Restore from a backup.** `POST /v1/sandboxes/:id/restore-from-backup` boots the backed-up disk on a new placement. Memory is not restored.
+- **Host loss.** A host with no heartbeat for 5 minutes becomes `lost`. After 10 minutes with no heartbeat, its running sandboxes with a recent backup are restored on another host. The rest become `failed-start`.
 
 ## Let the reconciler converge
 
-The leader runs the reconciler every 10 seconds (`apps/api/src/reconciler.ts`). Each pass is idempotent. It:
+The reconciler runs every 10 seconds on one control-plane process. Each pass marks silent hosts `lost`, and fails commands a host never answered. It fails over sandboxes on lost hosts, and applies auto-stop, auto-archive and auto-delete.
 
-- marks silent hosts `lost`,
-- fails commands whose host never answered,
-- marks a `running` sandbox `failed-start` when its guest stops answering,
-- fails over sandboxes on lost hosts,
-- applies auto-stop, auto-archive and auto-delete.
-
-When every in-service host goes silent at the same moment, the reconciler does nothing. That pattern points at the control plane's own database or network, not at the hosts.
+After a control-plane restart, the reconciler waits a full 5 minutes before it marks any host `lost`. A host is never judged silent while no control plane was there to hear it.
 
 ## Know the guarantees
 
-- Placement, the sandbox row and its command commit together or not at all.
-- A late completion from a host cannot bring a deleted sandbox back.
-- A memory restore keeps processes and open files. A disk-only stop or a backup restore does not.
+- The placement, the sandbox and its create command commit together or not at all.
+- A memory restore keeps processes and open files. A disk-only start or a backup restore does not.
 
 See also: [Storage](storage.md) · [Architecture overview](index.md)

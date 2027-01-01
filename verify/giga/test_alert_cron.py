@@ -117,5 +117,119 @@ class AlertCronCheck(unittest.TestCase):
             self.run_check("", code=255)
 
 
+class GuestEvidenceCheck(unittest.TestCase):
+    def test_registered_and_runs_the_deployed_adapter(self):
+        ctx = Ctx()
+        ctx.t.meta['lane'] = True
+        ctx.req = lambda *a: (200, {}, 1)
+        seen = []
+        def shell(ctx, script, timeout=300):
+            seen.append(script)
+            return 0, 'GUEST_EVIDENCE_PASS\n', ''
+        with patch.object(c, '_cp_shell', shell):
+            c.guest_unreachable_evidence(ctx)
+        self.assertEqual(ctx.metrics, {'evidence_probe_pass': 1})
+        self.assertIn('pg.begin', seen[0])
+        self.assertIn('throw rollback', seen[0])
+        self.assertIn('-u PT_SENTRY_DSN', seen[0])
+        self.assertIn("readConfig({ PT_ENV: 'production' })", c._GUEST_EVIDENCE_TS)
+        self.assertEqual(REGISTRY['ops.guest_unreachable_evidence'].kind, 'correctness')
+
+    def test_the_script_survives_systemd_run_variable_expansion(self):
+        # systemd-run turns ${x} in its arguments into the (unset) environment variable x; the script's own template
+        # literals must reach bun as written, so every `$` goes in as `$$` (systemd's literal dollar).
+        ctx = Ctx()
+        ctx.t.meta['lane'] = True
+        ctx.req = lambda *a: (200, {}, 1)
+        seen = []
+        def shell(ctx, script, timeout=300):
+            seen.append(script)
+            return 0, 'GUEST_EVIDENCE_PASS\n', ''
+        with patch.object(c, '_cp_shell', shell):
+            c.guest_unreachable_evidence(ctx)
+        ts = seen[0][seen[0].index(' -e ') + 4:]
+        self.assertIn('$${sandboxId}', ts)
+        self.assertIn('$${sql.json(value)}', ts)
+        self.assertNotRegex(ts.replace('$$', ''), r'\$\{')
+
+    def test_no_pass_marker_is_failure_and_shared_targets_are_refused(self):
+        ctx = Ctx()
+        ctx.t.meta['lane'] = True
+        ctx.req = lambda *a: (200, {}, 1)
+        with patch.object(c, '_cp_shell', return_value=(1, '', '')):
+            with self.assertRaises(Fail):
+                c.guest_unreachable_evidence(ctx)
+        for api in ('https://api-dev.platinum.dev', 'https://api.platinum.dev'):
+            ctx.t.api = api
+            with self.assertRaises(Skip):
+                c.guest_unreachable_evidence(ctx)
+
+
+class DenialEvidence(unittest.TestCase):
+    def test_denial_probe_is_registered_and_passes_only_on_marker(self):
+        ctx = Ctx()
+        ctx.t.meta['lane'] = True
+        ctx.req = lambda *a: (200, {}, 1)
+        seen = []
+        def shell(ctx, script, timeout=300):
+            seen.append(script)
+            return 0, 'DENIAL_EVIDENCE_PASS\n', ''
+        with patch.object(c, '_cp_shell', shell):
+            c.user_denied_evidence(ctx)
+        self.assertEqual(ctx.metrics, {'denial_evidence_probe_pass': 1})
+        self.assertEqual(REGISTRY['ops.user_denied_evidence'].kind, 'correctness')
+        self.assertIn('throw rollback', seen[0])
+        self.assertIn('-u PT_SENTRY_DSN', seen[0])
+        ts = seen[0][seen[0].index(' -e ') + 4:]
+        self.assertNotRegex(ts.replace('$$', ''), r'\$\{')
+        with patch.object(c, '_cp_shell', return_value=(0, '', '')):
+            with self.assertRaises(Fail):
+                c.user_denied_evidence(ctx)
+        for api in ('https://api-dev.platinum.dev', 'https://api.platinum.dev'):
+            ctx.t.api = api
+            with self.assertRaises(Skip):
+                c.user_denied_evidence(ctx)
+
+
 if __name__ == "__main__":
     unittest.main()
+
+
+class DbCapacity(unittest.TestCase):
+    def ctx(self):
+        ctx = Ctx()
+        ctx.t.meta['lane'] = True
+        ctx.req = lambda *a: (200, {}, 1)
+        return ctx
+
+    def test_registered_and_passes_on_the_marker_with_the_lane_database_counts(self):
+        ctx, seen = self.ctx(), []
+        def shell(ctx, script, timeout=300):
+            seen.append(script)
+            return 0, 'DB_CAPACITY_PASS used=12 usable=97\n', ''
+        with patch.object(c, '_cp_shell', shell):
+            c.db_capacity_alerts(ctx)
+        self.assertEqual(ctx.metrics, {'db_used_connections': 12, 'db_usable_connections': 97})
+        self.assertEqual(REGISTRY['ops.db_capacity_alerts'].kind, 'correctness')
+        self.assertIn('pg.begin', seen[0])
+        self.assertIn('throw rollback', seen[0])
+        self.assertIn('-u PT_ALERT_WEBHOOK_URL -u PT_SENTRY_DSN', seen[0])
+        # Every template literal of the probe reaches bun as written through systemd-run.
+        ts = seen[0][seen[0].index(' -e ') + 4:]
+        self.assertNotRegex(ts.replace('$$', ''), r'\$\{')
+
+    def test_a_failed_probe_fails_with_its_output_and_shared_targets_are_refused(self):
+        ctx = self.ctx()
+        with patch.object(c, '_cp_shell', return_value=(0, 'FAILED Error: connections alert undefined\n', '')):
+            with self.assertRaisesRegex(Fail, 'connections alert'):
+                c.db_capacity_alerts(ctx)
+        with patch.object(c, '_cp_shell', return_value=(1, '', '')):
+            with self.assertRaises(Fail):
+                c.db_capacity_alerts(ctx)
+        for api in ('https://api-dev.platinum.dev', 'https://api.platinum.dev'):
+            ctx.t.api = api
+            with self.assertRaises(Skip):
+                c.db_capacity_alerts(ctx)
+        off_lane = Ctx()
+        with self.assertRaises(Skip):
+            c.db_capacity_alerts(off_lane)

@@ -26,6 +26,8 @@ WorkingDirectory=/opt/platinum/apps/api
 #   ENABLE_ADMIN_PANEL=true
 #   ADMIN_PANEL_ALLOW=127.0.0.1,<your-VPN-CIDR>
 #   PT_PRODUCTION=1
+#   # The https URL clients reach this API at (install commands, OAuth, MCP).
+#   PT_PUBLIC_API_URL=https://<your-api-domain>
 #   # Optional. Pins the platform admin org (host keys, ADMIN_TOKEN-created
 #   # resources, the admin-token audit trail) to one bauth_organization id, so
 #   # the resolver in apps/api/src/auth.ts never falls back to a heuristic.

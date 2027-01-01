@@ -78,14 +78,10 @@ test('every lifecycle write invalidates the exec cache', () => {
   expect(missing).toEqual([]);
 });
 
-test('the delete route — the exact 2026-07-30 path — invalidates', () => {
-  // Its row write is raw SQL (`SET state = CASE … END, deleted_at = now()`),
-  // which a grep for db.update(sandboxes) misses entirely. That is how it was
-  // overlooked, so it is pinned by name.
-  const i = LINES.findIndex((l) => /SET state = CASE WHEN host_id IS NULL THEN 'deleted' ELSE 'stopping' END, deleted_at = now\(\)/.test(l));
-  expect(i).toBeGreaterThan(-1);
-  const { end } = statementAt(i);
-  expect(invalidatedWithin(end)).toBe(true);
+test('the delete route is one of the writes the scan holds to that', () => {
+  // What it does is tested where it can be seen (sandboxes.exec-cache.int.test.ts: exec right after a DELETE is 404,
+  // on a host and without one). Here only that the scan above did not lose sight of it: its row write is raw SQL.
+  expect(lifecycleWrites().some((w) => w.text.includes("current_setting('pt.delete_admitted'"))).toBe(true);
 });
 
 test('both start hand-offs invalidate on success, and the fallback invalidates on a lost claim', () => {

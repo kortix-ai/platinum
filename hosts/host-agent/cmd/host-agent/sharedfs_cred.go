@@ -25,6 +25,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"log"
 	"os"
 	"os/exec"
@@ -210,7 +211,7 @@ func sharedfsEnsureCred(volumeID string) {
 		return
 	}
 	applied := filepath.Join(sharedfsSlotDir(volumeID, sharedfsCurrent(volumeID)), "cache", "cred.applied")
-	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(100 * time.Millisecond) {
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(10 * time.Millisecond) {
 		if b, err := os.ReadFile(applied); err == nil && strings.TrimSpace(string(b)) == after.Nonce {
 			return
 		}
@@ -230,27 +231,44 @@ func sharedfsCredArgs(volumeID string) []string {
 	return []string{"-cred", sharedfsCredFile(volumeID)}
 }
 
+// sharedfsCredFlag caches the client binary's `mount -h` per mtime (the
+// flags it takes).
 var sharedfsCredFlag struct {
 	sync.Mutex
-	mt  time.Time
-	has bool
+	mt   time.Time
+	help string
 }
 
-func sharedfsBinTakesCred() bool {
+func sharedfsBinTakesCred() bool { return sharedfsBinTakes("-cred") }
+
+// sharedfsBinTakes: the client binary's mount command takes flag.
+func sharedfsBinTakes(flag string) bool {
 	st, err := os.Stat(sharedfsBin)
 	if err != nil {
 		return false
 	}
 	sharedfsCredFlag.Lock()
 	defer sharedfsCredFlag.Unlock()
-	if st.ModTime().Equal(sharedfsCredFlag.mt) {
-		return sharedfsCredFlag.has
+	if !st.ModTime().Equal(sharedfsCredFlag.mt) {
+		out, err := exec.Command(sharedfsBin, "mount", "-h").CombinedOutput()
+		var ee *exec.ExitError
+		if err != nil && !errors.As(err, &ee) {
+			return false // not run at all: try again next time
+		}
+		sharedfsCredFlag.mt, sharedfsCredFlag.help = st.ModTime(), string(out)
 	}
-	out, err := exec.Command(sharedfsBin, "mount", "-h").CombinedOutput()
-	var ee *exec.ExitError
-	if err != nil && !errors.As(err, &ee) {
-		return false // not run at all: try again next time
+	return strings.Contains(sharedfsCredFlag.help, "  "+flag+" ")
+}
+
+// sharedfsTLSArgs: the client's -tls-pins argument when the host sets
+// PT_SHAREDFS_TLS_PINS. A binary without the flag is not started at all
+// rather than started in plaintext: the host was told to encrypt.
+func sharedfsTLSArgs() ([]string, error) {
+	if sharedfsTLSPins == "" {
+		return nil, nil
 	}
-	sharedfsCredFlag.mt, sharedfsCredFlag.has = st.ModTime(), strings.Contains(string(out), "-cred")
-	return sharedfsCredFlag.has
+	if !sharedfsBinTakes("-tls-pins") {
+		return nil, fmt.Errorf("PT_SHAREDFS_TLS_PINS is set but %s takes no -tls-pins: not starting a client in plaintext", sharedfsBin)
+	}
+	return []string{"-tls-pins", sharedfsTLSPins}, nil
 }

@@ -260,6 +260,7 @@ const CONTROL_PLANE_ROUTES: Record<string, string> = {
   '/:id/keys/:keyId': 'revokes one of those keys',
   '/:id/logs': 'a platform-chosen file, read through the agent (sandboxLogs.ts)',
   '/:id/metrics': 'host counters',
+  '/:id/runner/finish': 'rows and a delete; its clean stop in the guest is an in-process POST /:id/exec (runners/apiRunner.ts runnerFinish) through this router, which gates it',
   '/:id/migrate': 'placement',
   '/:id/move': 'placement',
   '/:id/network': 'host-side network policy',

@@ -1,0 +1,424 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "browser-action-speed",
+ "pr": 4116,
+ "commit": "4db571efb7797f3f29bfe29b5dab7bc325857adb",
+ "claim": "Flag on: viewport PNG screenshots over CDP take 18-35% less time on Dev, full pages 30-39% (headful full CDP via Playwright: no stable change), same pixels; flag off: no cost measured.",
+ "metrics": [
+  {
+   "name": "headless-full: viewport screenshot, Playwright page.screenshot(), p50",
+   "unit": "ms",
+   "before": 276.5,
+   "after": 214.8,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "node verify/browser-speed/action.ts --api https://api-dev.platinum.dev --configs headless-full --samples 20 --rounds 2 --ab base=GUEST_1e7c18217:0,off=GUEST_4db571efb:0,on=GUEST_4db571efb:1 (GUEST_x = cdp-proxy.cjs, cdp-filter.cjs, stealth.cjs of x; one Dev browser, managed US proxy, rounds base,off,on then on,off,base; run ab1542); screenshot.viewport.playwright, base -> on"
+  },
+  {
+   "name": "headless-full: viewport screenshot, raw CDP Page.captureScreenshot, p50",
+   "unit": "ms",
+   "before": 183.6,
+   "after": 119.5,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "node verify/browser-speed/action.ts --api https://api-dev.platinum.dev --configs headless-full --samples 20 --rounds 2 --ab base=GUEST_1e7c18217:0,off=GUEST_4db571efb:0,on=GUEST_4db571efb:1 (GUEST_x = cdp-proxy.cjs, cdp-filter.cjs, stealth.cjs of x; one Dev browser, managed US proxy, rounds base,off,on then on,off,base; run ab1542); screenshot.viewport.raw, base -> on"
+  },
+  {
+   "name": "headless-full: full-page screenshot, Playwright fullPage, p50",
+   "unit": "ms",
+   "before": 1250.9,
+   "after": 758.4,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "node verify/browser-speed/action.ts --api https://api-dev.platinum.dev --configs headless-full --samples 20 --rounds 2 --ab base=GUEST_1e7c18217:0,off=GUEST_4db571efb:0,on=GUEST_4db571efb:1 (GUEST_x = cdp-proxy.cjs, cdp-filter.cjs, stealth.cjs of x; one Dev browser, managed US proxy, rounds base,off,on then on,off,base; run ab1542); screenshot.full.playwright, base -> on"
+  },
+  {
+   "name": "headless-restricted: viewport screenshot, Playwright page.screenshot(), p50",
+   "unit": "ms",
+   "before": 259.3,
+   "after": 200.3,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "node verify/browser-speed/action.ts --api https://api-dev.platinum.dev --configs headless-restricted --samples 20 --rounds 2 --ab base=GUEST_1e7c18217:0,off=GUEST_4db571efb:0,on=GUEST_4db571efb:1 (GUEST_x = cdp-proxy.cjs, cdp-filter.cjs, stealth.cjs of x; one Dev browser, managed US proxy, rounds base,off,on then on,off,base; run ab1542); screenshot.viewport.playwright, base -> on"
+  },
+  {
+   "name": "headless-restricted: viewport screenshot, raw CDP Page.captureScreenshot, p50",
+   "unit": "ms",
+   "before": 174.1,
+   "after": 131.8,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "node verify/browser-speed/action.ts --api https://api-dev.platinum.dev --configs headless-restricted --samples 20 --rounds 2 --ab base=GUEST_1e7c18217:0,off=GUEST_4db571efb:0,on=GUEST_4db571efb:1 (GUEST_x = cdp-proxy.cjs, cdp-filter.cjs, stealth.cjs of x; one Dev browser, managed US proxy, rounds base,off,on then on,off,base; run ab1542); screenshot.viewport.raw, base -> on"
+  },
+  {
+   "name": "headless-restricted: full-page screenshot, Playwright fullPage, p50",
+   "unit": "ms",
+   "before": 1282.9,
+   "after": 809.6,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "node verify/browser-speed/action.ts --api https://api-dev.platinum.dev --configs headless-restricted --samples 20 --rounds 2 --ab base=GUEST_1e7c18217:0,off=GUEST_4db571efb:0,on=GUEST_4db571efb:1 (GUEST_x = cdp-proxy.cjs, cdp-filter.cjs, stealth.cjs of x; one Dev browser, managed US proxy, rounds base,off,on then on,off,base; run ab1542); screenshot.full.playwright, base -> on"
+  },
+  {
+   "name": "headful-full: viewport screenshot, Playwright page.screenshot(), p50",
+   "unit": "ms",
+   "before": 257.2,
+   "after": 212.0,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "node verify/browser-speed/action.ts --api https://api-dev.platinum.dev --configs headful-full --samples 20 --rounds 2 --ab base=GUEST_1e7c18217:0,off=GUEST_4db571efb:0,on=GUEST_4db571efb:1 (GUEST_x = cdp-proxy.cjs, cdp-filter.cjs, stealth.cjs of x; one Dev browser, managed US proxy, rounds base,off,on then on,off,base; run ab1542); screenshot.viewport.playwright, base -> on"
+  },
+  {
+   "name": "headful-full: viewport screenshot, raw CDP Page.captureScreenshot, p50",
+   "unit": "ms",
+   "before": 154.8,
+   "after": 119.3,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "node verify/browser-speed/action.ts --api https://api-dev.platinum.dev --configs headful-full --samples 20 --rounds 2 --ab base=GUEST_1e7c18217:0,off=GUEST_4db571efb:0,on=GUEST_4db571efb:1 (GUEST_x = cdp-proxy.cjs, cdp-filter.cjs, stealth.cjs of x; one Dev browser, managed US proxy, rounds base,off,on then on,off,base; run ab1542); screenshot.viewport.raw, base -> on"
+  },
+  {
+   "name": "headful-full: full-page screenshot, Playwright fullPage, p50",
+   "unit": "ms",
+   "before": 1230.5,
+   "after": 1547.4,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "node verify/browser-speed/action.ts --api https://api-dev.platinum.dev --configs headful-full --samples 20 --rounds 2 --ab base=GUEST_1e7c18217:0,off=GUEST_4db571efb:0,on=GUEST_4db571efb:1 (GUEST_x = cdp-proxy.cjs, cdp-filter.cjs, stealth.cjs of x; one Dev browser, managed US proxy, rounds base,off,on then on,off,base; run ab1542); screenshot.full.playwright, base -> on"
+  },
+  {
+   "name": "headful-restricted: viewport screenshot, Playwright page.screenshot(), p50",
+   "unit": "ms",
+   "before": 298.4,
+   "after": 241.4,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "node verify/browser-speed/action.ts --api https://api-dev.platinum.dev --configs headful-restricted --samples 20 --rounds 2 --ab base=GUEST_1e7c18217:0,off=GUEST_4db571efb:0,on=GUEST_4db571efb:1 (GUEST_x = cdp-proxy.cjs, cdp-filter.cjs, stealth.cjs of x; one Dev browser, managed US proxy, rounds base,off,on then on,off,base; run ab1542); screenshot.viewport.playwright, base -> on"
+  },
+  {
+   "name": "headful-restricted: viewport screenshot, raw CDP Page.captureScreenshot, p50",
+   "unit": "ms",
+   "before": 163.0,
+   "after": 117.4,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "node verify/browser-speed/action.ts --api https://api-dev.platinum.dev --configs headful-restricted --samples 20 --rounds 2 --ab base=GUEST_1e7c18217:0,off=GUEST_4db571efb:0,on=GUEST_4db571efb:1 (GUEST_x = cdp-proxy.cjs, cdp-filter.cjs, stealth.cjs of x; one Dev browser, managed US proxy, rounds base,off,on then on,off,base; run ab1542); screenshot.viewport.raw, base -> on"
+  },
+  {
+   "name": "headful-restricted: full-page screenshot, Playwright fullPage, p50",
+   "unit": "ms",
+   "before": 1327.2,
+   "after": 841.4,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "node verify/browser-speed/action.ts --api https://api-dev.platinum.dev --configs headful-restricted --samples 20 --rounds 2 --ab base=GUEST_1e7c18217:0,off=GUEST_4db571efb:0,on=GUEST_4db571efb:1 (GUEST_x = cdp-proxy.cjs, cdp-filter.cjs, stealth.cjs of x; one Dev browser, managed US proxy, rounds base,off,on then on,off,base; run ab1542); screenshot.full.playwright, base -> on"
+  },
+  {
+   "name": "headless-full: full-page PNG size, p50",
+   "unit": "bytes",
+   "before": 1485452,
+   "after": 1894956,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "node verify/browser-speed/action.ts --api https://api-dev.platinum.dev --configs headless-full --samples 20 --rounds 2 --ab base=GUEST_1e7c18217:0,off=GUEST_4db571efb:0,on=GUEST_4db571efb:1 (GUEST_x = cdp-proxy.cjs, cdp-filter.cjs, stealth.cjs of x; one Dev browser, managed US proxy, rounds base,off,on then on,off,base; run ab1542); screenshot.full.png_bytes, base -> on"
+  },
+  {
+   "name": "headless-full: in-guest straight to Chromium, viewport capture, default vs fast, p50",
+   "unit": "ms",
+   "before": 259.2,
+   "after": 157.9,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "node verify/browser-speed/action.ts --api https://api-dev.platinum.dev --configs headless-full --samples 20 --rounds 2 --ab base=GUEST_1e7c18217:0,off=GUEST_4db571efb:0,on=GUEST_4db571efb:1 (GUEST_x = cdp-proxy.cjs, cdp-filter.cjs, stealth.cjs of x; one Dev browser, managed US proxy, rounds base,off,on then on,off,base; run ab1542); guest.cjs on 127.0.0.1:9222 (Chromium, no proxy), base arm: default (before) and optimizeForSpeed (after)"
+  },
+  {
+   "name": "headless-full: in-guest via proxy: CDP round trip, p50, flag off vs base",
+   "unit": "ms",
+   "before": 1.2,
+   "after": 1.2,
+   "n_before": 40,
+   "n_after": 40,
+   "where": "dev",
+   "source": "node verify/browser-speed/action.ts --api https://api-dev.platinum.dev --configs headless-full --samples 20 --rounds 2 --ab base=GUEST_1e7c18217:0,off=GUEST_4db571efb:0,on=GUEST_4db571efb:1 (GUEST_x = cdp-proxy.cjs, cdp-filter.cjs, stealth.cjs of x; one Dev browser, managed US proxy, rounds base,off,on then on,off,base; run ab1542); guest.proxy.cdp_rtt, base -> off"
+  },
+  {
+   "name": "headless-full: in-guest via proxy: CDP round trip, p50, on vs off",
+   "unit": "ms",
+   "before": 1.2,
+   "after": 1.3,
+   "n_before": 40,
+   "n_after": 40,
+   "where": "dev",
+   "source": "node verify/browser-speed/action.ts --api https://api-dev.platinum.dev --configs headless-full --samples 20 --rounds 2 --ab base=GUEST_1e7c18217:0,off=GUEST_4db571efb:0,on=GUEST_4db571efb:1 (GUEST_x = cdp-proxy.cjs, cdp-filter.cjs, stealth.cjs of x; one Dev browser, managed US proxy, rounds base,off,on then on,off,base; run ab1542); guest.proxy.cdp_rtt, off -> on"
+  },
+  {
+   "name": "headless-full: in-guest via proxy: click to paint, p50, flag off vs base",
+   "unit": "ms",
+   "before": 16.9,
+   "after": 17.0,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "node verify/browser-speed/action.ts --api https://api-dev.platinum.dev --configs headless-full --samples 20 --rounds 2 --ab base=GUEST_1e7c18217:0,off=GUEST_4db571efb:0,on=GUEST_4db571efb:1 (GUEST_x = cdp-proxy.cjs, cdp-filter.cjs, stealth.cjs of x; one Dev browser, managed US proxy, rounds base,off,on then on,off,base; run ab1542); guest.proxy.click_paint, base -> off"
+  },
+  {
+   "name": "headless-full: in-guest via proxy: click to paint, p50, on vs off",
+   "unit": "ms",
+   "before": 17.0,
+   "after": 16.9,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "node verify/browser-speed/action.ts --api https://api-dev.platinum.dev --configs headless-full --samples 20 --rounds 2 --ab base=GUEST_1e7c18217:0,off=GUEST_4db571efb:0,on=GUEST_4db571efb:1 (GUEST_x = cdp-proxy.cjs, cdp-filter.cjs, stealth.cjs of x; one Dev browser, managed US proxy, rounds base,off,on then on,off,base; run ab1542); guest.proxy.click_paint, off -> on"
+  },
+  {
+   "name": "headless-full: in-guest via proxy: a11y tree, p50, flag off vs base",
+   "unit": "ms",
+   "before": 1123.3,
+   "after": 1077.0,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "node verify/browser-speed/action.ts --api https://api-dev.platinum.dev --configs headless-full --samples 20 --rounds 2 --ab base=GUEST_1e7c18217:0,off=GUEST_4db571efb:0,on=GUEST_4db571efb:1 (GUEST_x = cdp-proxy.cjs, cdp-filter.cjs, stealth.cjs of x; one Dev browser, managed US proxy, rounds base,off,on then on,off,base; run ab1542); guest.proxy.a11y_full_tree, base -> off"
+  },
+  {
+   "name": "headless-full: in-guest via proxy: a11y tree, p50, on vs off",
+   "unit": "ms",
+   "before": 1077.0,
+   "after": 1071.2,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "node verify/browser-speed/action.ts --api https://api-dev.platinum.dev --configs headless-full --samples 20 --rounds 2 --ab base=GUEST_1e7c18217:0,off=GUEST_4db571efb:0,on=GUEST_4db571efb:1 (GUEST_x = cdp-proxy.cjs, cdp-filter.cjs, stealth.cjs of x; one Dev browser, managed US proxy, rounds base,off,on then on,off,base; run ab1542); guest.proxy.a11y_full_tree, off -> on"
+  },
+  {
+   "name": "headless-restricted: in-guest via proxy: CDP round trip, p50, flag off vs base",
+   "unit": "ms",
+   "before": 2.1,
+   "after": 1.2,
+   "n_before": 40,
+   "n_after": 40,
+   "where": "dev",
+   "source": "node verify/browser-speed/action.ts --api https://api-dev.platinum.dev --configs headless-restricted --samples 20 --rounds 2 --ab base=GUEST_1e7c18217:0,off=GUEST_4db571efb:0,on=GUEST_4db571efb:1 (GUEST_x = cdp-proxy.cjs, cdp-filter.cjs, stealth.cjs of x; one Dev browser, managed US proxy, rounds base,off,on then on,off,base; run ab1542); guest.proxy.cdp_rtt, base -> off"
+  },
+  {
+   "name": "headless-restricted: in-guest via proxy: CDP round trip, p50, on vs off",
+   "unit": "ms",
+   "before": 1.2,
+   "after": 1.3,
+   "n_before": 40,
+   "n_after": 40,
+   "where": "dev",
+   "source": "node verify/browser-speed/action.ts --api https://api-dev.platinum.dev --configs headless-restricted --samples 20 --rounds 2 --ab base=GUEST_1e7c18217:0,off=GUEST_4db571efb:0,on=GUEST_4db571efb:1 (GUEST_x = cdp-proxy.cjs, cdp-filter.cjs, stealth.cjs of x; one Dev browser, managed US proxy, rounds base,off,on then on,off,base; run ab1542); guest.proxy.cdp_rtt, off -> on"
+  },
+  {
+   "name": "headless-restricted: in-guest via proxy: click to paint, p50, flag off vs base",
+   "unit": "ms",
+   "before": 18.0,
+   "after": 16.7,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "node verify/browser-speed/action.ts --api https://api-dev.platinum.dev --configs headless-restricted --samples 20 --rounds 2 --ab base=GUEST_1e7c18217:0,off=GUEST_4db571efb:0,on=GUEST_4db571efb:1 (GUEST_x = cdp-proxy.cjs, cdp-filter.cjs, stealth.cjs of x; one Dev browser, managed US proxy, rounds base,off,on then on,off,base; run ab1542); guest.proxy.click_paint, base -> off"
+  },
+  {
+   "name": "headless-restricted: in-guest via proxy: click to paint, p50, on vs off",
+   "unit": "ms",
+   "before": 16.7,
+   "after": 17.1,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "node verify/browser-speed/action.ts --api https://api-dev.platinum.dev --configs headless-restricted --samples 20 --rounds 2 --ab base=GUEST_1e7c18217:0,off=GUEST_4db571efb:0,on=GUEST_4db571efb:1 (GUEST_x = cdp-proxy.cjs, cdp-filter.cjs, stealth.cjs of x; one Dev browser, managed US proxy, rounds base,off,on then on,off,base; run ab1542); guest.proxy.click_paint, off -> on"
+  },
+  {
+   "name": "headless-restricted: in-guest via proxy: a11y tree, p50, flag off vs base",
+   "unit": "ms",
+   "before": 1447.7,
+   "after": 1389.2,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "node verify/browser-speed/action.ts --api https://api-dev.platinum.dev --configs headless-restricted --samples 20 --rounds 2 --ab base=GUEST_1e7c18217:0,off=GUEST_4db571efb:0,on=GUEST_4db571efb:1 (GUEST_x = cdp-proxy.cjs, cdp-filter.cjs, stealth.cjs of x; one Dev browser, managed US proxy, rounds base,off,on then on,off,base; run ab1542); guest.proxy.a11y_full_tree, base -> off"
+  },
+  {
+   "name": "headless-restricted: in-guest via proxy: a11y tree, p50, on vs off",
+   "unit": "ms",
+   "before": 1389.2,
+   "after": 1425.0,
+   "n_before": 20,
+   "n_after": 20,
+   "where": "dev",
+   "source": "node verify/browser-speed/action.ts --api https://api-dev.platinum.dev --configs headless-restricted --samples 20 --rounds 2 --ab base=GUEST_1e7c18217:0,off=GUEST_4db571efb:0,on=GUEST_4db571efb:1 (GUEST_x = cdp-proxy.cjs, cdp-filter.cjs, stealth.cjs of x; one Dev browser, managed US proxy, rounds base,off,on then on,off,base; run ab1542); guest.proxy.a11y_full_tree, off -> on"
+  },
+  {
+   "name": "RGBA bytes differing, default vs fast full-page capture of one page, max",
+   "unit": "bytes",
+   "after": 0,
+   "n": 48,
+   "where": "dev",
+   "source": "the A/B runs above, guest.cjs png_diff_full_fast on 127.0.0.1:9222 (en.wikipedia.org/wiki/Tux_(mascot), clip of the whole page, captureBeyondViewport), both PNGs decoded by createImageBitmap in the page"
+  },
+  {
+   "name": "headful-full: full-page screenshot, Playwright fullPage, p50, focused run",
+   "unit": "ms",
+   "before": 1258.2,
+   "after": 1253.7,
+   "n_before": 30,
+   "n_after": 30,
+   "where": "dev",
+   "source": "node verify/browser-speed/action.ts --api https://api-dev.platinum.dev --configs headful-full --samples 30 --rounds 3 --steps screenshot --ab base=GUEST_1e7c18217:0,off=GUEST_4db571efb:0,on=GUEST_4db571efb:1 (GUEST_x = cdp-proxy.cjs, cdp-filter.cjs, stealth.cjs of x; one Dev browser, managed US proxy, rounds base,off,on then on,off,base; run ab1542); run hf1616; step screenshot.full.playwright"
+  },
+  {
+   "name": "headful-full: full-page screenshot, raw CDP (clip + captureBeyondViewport), p50, focused run",
+   "unit": "ms",
+   "before": 1059.2,
+   "after": 708.8,
+   "n_before": 30,
+   "n_after": 30,
+   "where": "dev",
+   "source": "node verify/browser-speed/action.ts --api https://api-dev.platinum.dev --configs headful-full --samples 30 --rounds 3 --steps screenshot --ab base=GUEST_1e7c18217:0,off=GUEST_4db571efb:0,on=GUEST_4db571efb:1 (GUEST_x = cdp-proxy.cjs, cdp-filter.cjs, stealth.cjs of x; one Dev browser, managed US proxy, rounds base,off,on then on,off,base; run ab1542); run hf1616; step screenshot.full.raw"
+  },
+  {
+   "name": "headful-restricted: full-page screenshot, Playwright fullPage, p50, focused run",
+   "unit": "ms",
+   "before": 1264.0,
+   "after": 890.6,
+   "n_before": 30,
+   "n_after": 30,
+   "where": "dev",
+   "source": "node verify/browser-speed/action.ts --api https://api-dev.platinum.dev --configs headful-restricted --samples 30 --rounds 3 --steps screenshot --ab base=GUEST_1e7c18217:0,off=GUEST_4db571efb:0,on=GUEST_4db571efb:1 (GUEST_x = cdp-proxy.cjs, cdp-filter.cjs, stealth.cjs of x; one Dev browser, managed US proxy, rounds base,off,on then on,off,base; run ab1542); run hf1616; step screenshot.full.playwright"
+  },
+  {
+   "name": "headful-restricted: full-page screenshot, raw CDP (clip + captureBeyondViewport), p50, focused run",
+   "unit": "ms",
+   "before": 1055.3,
+   "after": 658.1,
+   "n_before": 30,
+   "n_after": 30,
+   "where": "dev",
+   "source": "node verify/browser-speed/action.ts --api https://api-dev.platinum.dev --configs headful-restricted --samples 30 --rounds 3 --steps screenshot --ab base=GUEST_1e7c18217:0,off=GUEST_4db571efb:0,on=GUEST_4db571efb:1 (GUEST_x = cdp-proxy.cjs, cdp-filter.cjs, stealth.cjs of x; one Dev browser, managed US proxy, rounds base,off,on then on,off,base; run ab1542); run hf1616; step screenshot.full.raw"
+  },
+  {
+   "name": "filter relay: round trip, small answer, p50, off vs base",
+   "unit": "µs",
+   "before": 80.7,
+   "after": 79.3,
+   "n_before": 3200,
+   "n_after": 3200,
+   "where": "local",
+   "source": "bun verify/browser-speed/overhead.ts FOLD_FILTER BRANCH_FILTER 8 (cdp-filter.cjs of #3923 9e2394332 and of 4db571efb; in-process relay over loopback TCP, stand-in Chromium, arms interleaved in 8 rounds); small_rtt_us"
+  },
+  {
+   "name": "filter relay: one event, p50, off vs base",
+   "unit": "µs",
+   "before": 11.3,
+   "after": 10.9,
+   "n_before": 40,
+   "n_after": 40,
+   "where": "local",
+   "source": "bun verify/browser-speed/overhead.ts FOLD_FILTER BRANCH_FILTER 8 (cdp-filter.cjs of #3923 9e2394332 and of 4db571efb; in-process relay over loopback TCP, stand-in Chromium, arms interleaved in 8 rounds); event_us"
+  },
+  {
+   "name": "filter relay: round trip, 400 KB data-only answer, p50, base vs on",
+   "unit": "µs",
+   "before": 1041.4,
+   "after": 813.5,
+   "n_before": 320,
+   "n_after": 320,
+   "where": "local",
+   "source": "bun verify/browser-speed/overhead.ts FOLD_FILTER BRANCH_FILTER 8 (cdp-filter.cjs of #3923 9e2394332 and of 4db571efb; in-process relay over loopback TCP, stand-in Chromium, arms interleaved in 8 rounds); shot_rtt_us"
+  },
+  {
+   "name": "PNG size, fixed page 1920x993, plain capture: Dev proxy vs this commit with the flag",
+   "unit": "bytes",
+   "before": 306852,
+   "after": 427527,
+   "n": 1,
+   "where": "dev",
+   "source": "giga_on_dev.py (browsers.action_speed's shots()) on a full Dev browser before and after the swap; the same page's default and fast captures decode to the same RGBA (0 bytes differ)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_browsers_action_speed.py::browsers.action_speed",
+   "kind": "giga",
+   "command": "python3 -I giga_on_dev.py (scratch): the check's shots() and verdict() on a full and a restricted Dev browser after action.ts --swap put 4db571efb's proxy and filter in: PASS on both, plain = fast capture byte for byte (427527, 414114 bytes), 0 RGBA bytes differ from default. Lane: giga.py run --check browsers.action_speed",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the same browsers before the swap (the proxy as Dev ships it): verdict for action speed on FAILS on both, 'a plain PNG capture is not the fast one (306852 bytes; fast 427527, default 306852)' and (297559; fast 414114, default 297559)"
+  },
+  {
+   "id": "apps/api/src/browsers/guest/cdp-filter-action-speed.test.ts (passesUnread against event() with real state; a hidden session's data-only answer dropped through the relay; data-only shape; large answers byte for byte; cookie events still cut; history answers still read)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/guest/cdp-filter-action-speed.test.ts (bun 1.4.2): 6 pass, 0 fail",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with passesUnread calling answerPassesAsIs(payload) without st.hiddenSessions (the head before the review fix, 42627ad59): 4 pass, 2 fail; the relay delivered the hidden session's answer (ids [7, 8] instead of [8]) and passesUnread let a hidden-session screenshot answer through"
+  },
+  {
+   "id": "apps/api/src/browsers/guest/cdp-proxy-action-speed.test.ts (PNG capture gets optimizeForSpeed; named optimizeForSpeed, jpeg, webp and other commands as sent; off by default; a live image's proxy reads live-opts)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/guest/cdp-proxy-action-speed.test.ts (bun 1.4.2): 4 pass, 0 fail",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on 42627ad59's cdp-proxy.cjs (the flag read once from the proxy's own env): 3 pass, 1 fail; the live image's proxy sent the capture as {} instead of {optimizeForSpeed: true}"
+  },
+  {
+   "id": "apps/api/src/api/browsers.int.test.ts::browser action speed: PT_BROWSER_ACTION_SPEED only for an org granted it",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=(a fresh Postgres 18 database, bun run db:migrate) bun test src/api/browsers.int.test.ts (bun 1.4.2): 77 pass, 0 fail",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the create's env line removed from browsers/service.ts: 0 pass, 1 fail (-t 'action speed'): Expected \"1\", Received undefined"
+  },
+  {
+   "id": "apps/api/src/browsers/actionSpeedFlag.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/actionSpeedFlag.test.ts (bun 1.4.2): 4 pass, 0 fail",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "4db571efb7797f3f29bfe29b5dab7bc325857adb",
+   "result": "pass",
+   "detail": "four configs (headless and headful, full and restricted CDP), one Dev browser each, managed US proxy: base (#3923's guest files), off and on arms interleaved in two rounds, 20 samples each; every step ran, the numbers are the metrics above and the PR body's tables",
+   "source": "node verify/browser-speed/action.ts --ab, as each metric's source says (run ab1542); every sample is kept in the run's action-CONFIG-ARM.json files"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the pre-prod gate and browsers.action_speed on this PR head's lane",
+   "why": "Not run by hand: the bench lane runs the head with the release's verify/giga, which includes browsers.action_speed, before merge."
+  },
+  {
+   "what": "a deploy of this commit on Dev with the org override set",
+   "why": "Dev runs main's API; the A/B swapped this commit's guest files into Dev browsers and set the flag in the proxy file, so the create's env path is covered by the integration test, not by a Dev create."
+  }
+ ],
+ "rollback": "Unset limits.org_overrides[org].browserActionSpeed (PATCH /internal/admin/org-overrides/:org {\"unset\":[\"browserActionSpeed\"]}) or leave flags.browser_action_speed off (the default): new browsers are created without it, running ones keep it until deleted. Or revert the PR; no migration.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4116",
+  "verify/browser-speed/action.ts",
+  "verify/giga/checks_browsers_action_speed.py",
+  "apps/api/src/browsers/guest/cdp-proxy.cjs",
+  "apps/api/src/browsers/guest/cdp-filter.cjs"
+ ]
+}

@@ -25,7 +25,7 @@ Groq is not a vendor since 2026-11-11 (its key answered 401), and OpenRouter's
 account is gone (401 "User not found" since about 2026-10-28): both keys are
 blank in `.env.prod`, so their steps are skipped. `qwen3.8-27b` and
 `gpt-oss-20b`, the ids the Kortix voice asks for, are DeepSeek V4.1 Flash on
-Zen, then on Morph, at its price, reasoning pinned to `none`; the
+Morph (1214), then on Zen, at its price, reasoning pinned to `none`; the
 transcription ids are Inworld STT 1, then Google.
 
 - Auth: API key with `inference:write` (`inference:read` for `/models`).
@@ -43,12 +43,12 @@ never take a model down.
 
 | Model | Chain |
 |---|---|
-| `kimi-k3.1-pro` | Listed first (the preferred model, Kortix's platform default). Zen → Morph (`morph-kimik31`). Sold at $3 / $0.35 / $16, above both vendors (owner's call, 2026-11-26), not Moonshot's $2 / $0.20 / $10 list: Zen-served earns 33% / 43% / 38%, a Morph failover 17% / 17% / 13%. |
-| `deepseek-v4.1-flash` | Morph → Zen → OpenRouter |
+| `ergo-1.0` | Amazon Ergo. It replaced `kimi-k3.1-pro` on 2026-12-02 (owner's call). Listed after DeepSeek (Kortix up to v0.16.10 takes the first-listed model as its default). Morph (`morph-ergo`, $1 / $0.03 / $3) → Zen (`amazon-ergo-1.0`, $1.10 / $0.033 / $3.30, cache writes $1.375) **only for an org granted it** (see Ergo's second vendor); everyone else is on Morph alone (`singleVendor`) and down whenever Morph is. Sold at $1.50 / $0.04 / $3.75: 33% / 25% / 20% margin on Morph, 27% / 18% / 12% on Zen. Text only. Efforts `low`–`max`. Amazon Bedrock is wired direct (`bedrock` upstream, `PT_INFERENCE_BEDROCK_API_KEY` in every lane: a Bedrock API key of IAM user `platinum-inference-<lane>`, account 935064898258, policy `platinum-inference-bedrock` = Ergo only, US and Global profiles) but in no chain: Bedrock counts each request's `max_tokens` against the account's per-minute token limit, AWS publishes no Ergo quota, and 120 concurrent ~48k-token requests at 131,072 got 36 429s (2026-12-02). Re-adding it is one chain step; the router already strips what Bedrock answers 400 to and costs its cache writes. |
+| `deepseek-v4.1-flash` | Morph (`morph-dsv41flash-1214`) → Zen (`deepseek-v4.1-flash`) → OpenRouter (`deepseek/deepseek-v4.1-flash-1214`). The 1214 checkpoint since 2026-12-15 (was 1017); Zen lists `deepseek-v4.1-flash-1214` but answered "Model is unavailable" that day |
 | `glm-5.3-flash` | Zen → Morph → OpenRouter (benchmark 2026-10-22: Morph's GLM reasoned through the whole budget on short tasks and slowed to 27 tok/s at 32 concurrent; Zen held 154 tok/s) |
-| `qwen3.8-27b`, `gpt-oss-20b` (voice) | Zen (`deepseek-v4.1-flash`) → Morph (`morph-dsv41flash-1017`), effort `none` on both, `failoverAfterMs` 2,500 |
+| `qwen3.8-27b`, `gpt-oss-20b` (voice) | Morph (`morph-dsv41flash-1214`) → Zen (`deepseek-v4.1-flash`), effort `none` on both, `failoverAfterMs` 2,500. Morph first since 2026-12-16: voice-sized requests from the prod CP, n=50, Morph p50 386-406 ms, 0/50 over 2.5 s; Zen p50 1,143-1,171 ms, 1/50 over 2.5 s (it was Zen first on 2026-11-11's numbers, when Morph's 1017 had 6/20 over 2.5 s) |
 | `gemini-3.5-flash-lite` | Google → Zen (same model) → OpenRouter |
-| `kimi-k3.1-pro-abliterated`, `deepseek-v4.1-flash-abliterated` | Private. Morph only (`morph-kimik3-abliterated`, `morph-dsv41flash-abliterated`), `singleVendor`: down whenever Morph is. Morph serves them only to accounts it approved by hand; Platinum's prod key is approved (2026-11-27). Sold about 20% above Morph's $5 / $0.58 / $28 and $0.30 / $0.03 / $1.20: $6 / $0.70 / $34 and $0.36 / $0.036 / $1.44 (owner's call, 2026-11-27). `zdr: false`: Morph states no retention terms for them. |
+| `deepseek-v4.1-flash-abliterated` | Private. Morph only (`morph-dsv41flash-abliterated`), `singleVendor`: down whenever Morph is. (`kimi-k3.1-pro-abliterated` left with Kimi K3.1 Pro, 2026-12-03.) Morph serves them only to accounts it approved by hand; Platinum's prod key is approved (2026-11-27). Sold about 20% above Morph's $5 / $0.58 / $28 and $0.30 / $0.03 / $1.20: $6 / $0.70 / $34 and $0.36 / $0.036 / $1.44 (owner's call, 2026-11-27). `zdr: false`: Morph states no retention terms for them. |
 | transcription ids | Inworld STT 1 → Google `gemini-3.5-flash-lite` |
 | speech ids | Inworld TTS → Google `gemini-3.8-flash-lite-tts` (pcm 24000 Hz only) |
 
@@ -57,7 +57,9 @@ n=20 each): Zen p50 392 ms, 1/20 over 2.5 s; Morph p50 761 ms, 6/20 over 2.5 s
 (up to 13.7 s). The router moves to the next upstream on:
 
 - a network error;
-- HTTP 401, 402, 403, 404, 408, 409, 425, 429 or any 5xx;
+- HTTP 401, 402, 403, 404, 408, 409, 424, 425, 429 or any 5xx (424, a vendor's own
+  dependency failing, since KRTX-6358: before, it went to the caller as theirs,
+  tripped no breaker and paged nobody);
 - an error object as the first SSE `data:` frame (read for at most 10 s);
 - a streamed request with no response headers in 30 s
   (`PT_INFERENCE_STREAM_HEADER_TIMEOUT_MS`), on every step but the last;
@@ -73,6 +75,29 @@ Other 4xx (400 `context_length_exceeded`, 413, 422) return to the caller at
 once. When every upstream fails, the caller gets the last status with
 `{error:{message,type,code}}`. A step without its key is skipped; a model with
 no usable step answers `503 model_unavailable`.
+
+### Ergo's second vendor (`flags.inference_ergo_fallback`, off by default)
+
+With it on, an `ergo-1.0` request that Morph fails before answering is tried
+once on Zen, at the same price to the caller. Turn it on for one org:
+
+`PATCH /internal/admin/org-overrides/:orgId` with `{"set": {"inferenceErgoFallback": true}}`
+
+(`false` keeps one org on Morph while the flag is on). Zen's Ergo has not been
+called with a key yet: run the giga check `inference.ergo_fallback` first. It
+sends an operator's request to Zen alone with the header
+`x-platinum-upstream: zen` (operators only; ignored from an org).
+
+- **Limits.** Zen's Ergo takes 1,048,576 prompt plus output tokens and 131,072
+  output tokens. A request over either is not sent to Zen and never cut: Morph
+  is then its last upstream, and if Morph fails the 503 (or 429) names the limit.
+  The prompt is counted at one token a byte, more than any text needs, so a
+  request that does not fit never reaches Zen; English over about 230,000 tokens
+  also stays on Morph.
+- **Fields.** Zen's prices are Bedrock US's to the cent, so its Ergo gets only
+  the fields Bedrock takes (`bedrockFields`).
+- **Alerts.** Zen's probe asks for DeepSeek, so it shows a dead key or an empty
+  balance, not a missing Ergo.
 
 OpenRouter is confined to a zero-data-retention endpoint pool (`only`,
 `zdr: true`, `data_collection: 'deny'`, `max_price`). A pool member with `from`
@@ -179,7 +204,7 @@ upstream that served nothing in that time (`PT_INFERENCE_WARM_MS`, 0 = off).
   (`false` turns one org off while the flag is on).
 - Keys: `PT_INFERENCE_MORPH_API_KEY`, `PT_INFERENCE_ZEN_API_KEY`,
   `PT_INFERENCE_GOOGLE_API_KEY`, `PT_INFERENCE_INWORLD_API_KEY` in the lane's
-  dotenvx profile (`PT_INFERENCE_OPENROUTER_API_KEY` and
+  dotenvx profile (`PT_INFERENCE_BEDROCK_API_KEY` is set but no chain uses Bedrock yet) (`PT_INFERENCE_OPENROUTER_API_KEY` and
   `PT_INFERENCE_GROQ_API_KEY` are blank on prod: a blank key skips its steps).
   Remove a key by blanking it (`bun run env:set prod KEY ""`): deleting the
   line makes `infra/env.sh render` refuse every deploy ("keys exist on the box
@@ -191,9 +216,8 @@ upstream that served nothing in that time (`PT_INFERENCE_WARM_MS`, 0 = off).
   models), `PT_INFERENCE_INWORLD_API_KEY` (Inworld's Basic credential, as the
   Inworld portal shows it), `PT_INFERENCE_GOOGLE_API_KEY` (the screen reader and
   the audio fallback).
-- The abliterated models, for one org only and never by default: add
-  `kimi-k3.1-pro-abliterated` and `deepseek-v4.1-flash-abliterated` to that
-  org's `inferenceModels`. `set` replaces the whole list, so send the org's
+- The abliterated model, for one org only and never by default: add
+  `deepseek-v4.1-flash-abliterated` to that org's `inferenceModels`. `set` replaces the whole list, so send the org's
   current grants with them.
 
 ## Add or change a model

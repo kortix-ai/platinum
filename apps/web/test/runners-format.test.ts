@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
-  binRuns, canShell, change, convertWorkflow, dur, labelShort, lastPeriods, liveLine, niceCount, parseJobLog, tabShown,
+  binRuns, canShell, change, convertWorkflow, dur, labelShort, lastPeriods, liveLine, niceCount, notSynced, parseJobLog, tabShown,
 } from '../app/dashboard/RunnersTab';
 
 test('the run chart counts what started in each bucket by state, queued left out, and scales sampled successes back up', () => {
@@ -86,4 +86,11 @@ test('a workflow moves to Platinum one runs-on line at a time, and macOS stays',
   assert.equal(out[10], '    runs-on: macos-latest');
   assert.equal(out[12], '    runs-on: platinum-2vcpu-ubuntu-2404');
   assert.deepEqual([r.changes.length, r.skipped.map((s) => s.value)], [5, ['macos-latest']]);
+});
+
+test('a sync that left installations out says how many and why, each reason once', () => {
+  const saved = 'its repositories could not be saved (22021)';
+  assert.equal(notSynced([{ installation_id: 1, error: saved }]), `1 installation not synced: ${saved}`);
+  assert.equal(notSynced([{ installation_id: 1, error: saved }, { installation_id: 2, error: saved }, { installation_id: 3, error: 'GitHub could not be reached (TimeoutError)' }]),
+    `3 installations not synced: ${saved}; GitHub could not be reached (TimeoutError)`);
 });

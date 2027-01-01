@@ -18,7 +18,9 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 
 // allocVsockCid probe returns [] → "cid is free", so it returns on the first roll.
-mock.module('./db/client', () => ({ db: { execute: async () => [] } }));
+// Counted, so a test can say whether the probe ran.
+let probes = 0;
+mock.module('./db/client', () => ({ db: { execute: async () => { probes++; return []; } } }));
 
 const { isVsockCidCollision, writeWithVsockCid } = await import('./scheduler');
 
@@ -73,6 +75,30 @@ test('gives up after a bounded number of persistent collisions', async () => {
     writeWithVsockCid('host_1', async () => { calls++; throw vsockErr; }),
   ).rejects.toMatchObject({ code: '23505' });
   expect(calls).toBe(5); // bounded — does not spin forever on a saturated host
+});
+
+// ── firstUnprobed (org setting spawnFewerRoundTrips: clone and fork) ─────────
+
+test('firstUnprobed: the first cid goes out without the probe; a collision re-rolls WITH it', async () => {
+  probes = 0;
+  const tried: number[] = [];
+  let n = 0;
+  const cid = await writeWithVsockCid('host_1', async (c) => {
+    tried.push(c);
+    if (n++ === 0) throw vsockErr; // the unprobed cid was taken: the unique index said so
+  }, { firstUnprobed: true });
+  expect(tried.length).toBe(2);
+  expect(cid).toBe(tried[1]);
+  for (const c of tried) { expect(c).toBeGreaterThanOrEqual(100); expect(c).toBeLessThan(1_000_100); }
+  expect(probes).toBe(1); // the first attempt sent none, the re-roll one
+});
+
+test('firstUnprobed: one write, no probe, on the common path; without it, one probe first', async () => {
+  probes = 0;
+  await writeWithVsockCid('host_1', async () => {}, { firstUnprobed: true });
+  expect(probes).toBe(0);
+  await writeWithVsockCid('host_1', async () => {});
+  expect(probes).toBe(1);
 });
 
 // ── source guards: the four write sites are wired through the backstop ───────

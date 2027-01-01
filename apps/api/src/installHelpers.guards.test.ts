@@ -17,8 +17,8 @@ test('/install.sh gates a new host\'s edge to this lane\'s CP when EDGE_TRUSTED_
   expect(body).toContain('${edgeTrustedPeers ? `EDGE_TRUSTED_PEERS=${heredocLiteral(edgeTrustedPeers)}\\nEDGE_PEER_GATE=enforce\\n` : \'\'}');
 });
 
-test('the /install bundle carries pt-volfs and pt-ka when the CP has them', () => {
-  expect(SRC).toContain("for (const extra of ['pt-volfs', 'pt-ka'])");
+test('the /install bundle carries pt-volfs, pt-ka and pt-sharedfs when the CP has them', () => {
+  expect(SRC).toContain("for (const extra of ['pt-volfs', 'pt-ka', 'pt-sharedfs'])");
   const ship = readFileSync(join(REPO, 'infra', 'deploy-bundle.sh'), 'utf8');
   expect(ship).toContain('for b in pt-volfs pt-ka; do');
 });

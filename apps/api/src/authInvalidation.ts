@@ -85,9 +85,13 @@ const ALERT_AFTER_MS = 30_000;
  */
 export async function recordAuthInvalidations(tx: any, keys: Iterable<string>): Promise<void> {
   const unique = [...new Set(keys)].filter((k) => k.length > 0);
-  if (unique.length === 0) return;
-  await tx.insert(authInvalidations).values(unique.map((cacheKey) => ({ cacheKey })));
+  // In slices, so a revoke of tens of thousands of keys never passes the
+  // driver's limit on parameters per statement (postgres.js: 65534).
+  for (let i = 0; i < unique.length; i += INVALIDATION_INSERT_BATCH) {
+    await tx.insert(authInvalidations).values(unique.slice(i, i + INVALIDATION_INSERT_BATCH).map((cacheKey) => ({ cacheKey })));
+  }
 }
+const INVALIDATION_INSERT_BATCH = 1000;
 
 export type InvalidationRow = { id: string | number | bigint; cache_key: string; created_at: Date | string };
 

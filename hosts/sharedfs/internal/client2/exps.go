@@ -19,7 +19,8 @@ package client2
 //	nodefperm  no default_permissions: the daemon checks permissions
 //	cfr        copy_file_range done in the daemon (a chunk-list clone when
 //	           both files are shared)
-//	rmtree     rm -rf collapses into one trash rename per directory
+//	rmtree     (on by default) rm -rf collapses into one trash rename per
+//	           directory; metad reclaims the trash in the background
 //	mmapjournal lease journals are written by copying into a MAP_SHARED
 //	           mapping of the file (same crash guarantee, no write(2) per op)
 //	wbehind    (on by default) a 1 MiB chunk completed by a write is hashed and
@@ -33,14 +34,18 @@ package client2
 //	spin       the FUSE reader spins 20 µs on a non-blocking fd before
 //	           blocking (go-fuse patch SpinRead): no vCPU halt + IPI per request
 //	trackfast  per-op counters without a map lookup or allocation
+//	pubfault   fault injection for tests: while <cache>/pubfault exists,
+//	           every publish fails EIO before it sends anything
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 )
 
 // expOn: on unless the mount's -x removes them.
-var expOn = []string{"wbehind"}
+var expOn = []string{"wbehind", "rmtree"}
 
 var expAll = []string{"noflush", "killpriv", "symlinks", "leasettl", "memfile", "gc400", "cfr", "rmtree", "mmapjournal", "nodefperm", "noopendir"}
 
@@ -89,3 +94,12 @@ const (
 	capHandleKillprivV2 = 1 << 28
 	capNoOpendirSupport = 1 << 24
 )
+
+// pubFault: the pubfault experiment is on and its file exists.
+func (c *Client) pubFault() bool {
+	if !c.exp("pubfault") {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(c.cfg.Cache, "pubfault"))
+	return err == nil
+}

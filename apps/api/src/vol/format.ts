@@ -154,6 +154,7 @@ export type CommitRow = {
   id: string; volumeId: string; orgId: string; seq: number | null; onHead: boolean; kind: string;
   parentId: string | null; baseId: string | null; mergedFrom: string[];
   authorKind: string; authorId: string | null; sandboxId: string | null; mountId: string | null;
+  onBehalfOf?: { kind: string; id: string; label: string } | null; message?: string | null;
   imageSha: string; indexSha: string | null; sizeBytes: number; logicalBytes: number; fileCount: number;
   stats: unknown; overwrittenCount: number; createdAt: Date | string;
 };
@@ -176,6 +177,9 @@ export function commitJson(c: CommitRow): string {
     index: c.indexSha ? { key: `commits/${c.id}/index.bin`, sha: c.indexSha } : null,
     sizeBytes: c.sizeBytes, logicalBytes: c.logicalBytes, fileCount: c.fileCount, author,
     createdAt: rfc3339Micro(c.createdAt), stats: c.stats ?? {}, overwrittenCount: c.overwrittenCount ?? 0,
+    // Only when the writer named them: every other commit.json stays as it was.
+    ...(c.onBehalfOf ? { onBehalfOf: c.onBehalfOf } : {}),
+    ...(c.message != null ? { message: c.message } : {}),
   });
 }
 

@@ -10,12 +10,17 @@ config and the org's grants exactly as it found them. Needs the target's operato
 Where the runner has a shell on the control-plane box (a local CP, the bench, the load lane: meta.cp_ssh) the box
 runs there on 127.0.0.1 instead (see _box for why); every assertion is the same.
 
-  inference.kimi_k31_pro_served    with the run's key: /v1/inference/models lists kimi-k3.1-pro first
-                                   (1,048,576 context, image input, efforts low/high/max, $3 / $0.35 /
-                                   $16 per 1M), and one tiny completion answers 200 under the public id
-                                   with a positive usage.cost, whichever vendor served it (Zen first,
-                                   Morph behind it). One completion of at most 64 output tokens: under
-                                   $0.01 a run.
+  inference.kimi_k31_pro_served    Kimi K3.1 Pro is gone: not listed (nor its abliterated twin), and a
+                                   completion for it is not served under its id. The id is kept so a lane
+                                   running an older main's checks still finds it.
+  inference.ergo_served            with the run's key: /v1/inference/models lists ergo-1.0, not first,
+                                   (1,000,000 context, text input only, efforts low/medium/high/xhigh/max,
+                                   $1.50 / $0.04 / $3.75 per 1M) and no Kimi K3.1 Pro or its abliterated twin, and one tiny
+                                   completion answers 200 under the public id with a positive
+                                   usage.cost, served by Morph (morph-ergo). One completion of at most
+                                   256 output tokens: under $0.01 a run.
+  inference.ergo_fallback          Ergo's second vendor alone (the operator's x-platinum-upstream header) answers a plain and a
+                                   streamed completion under ergo-1.0. Skip where the target has no key for it.
 """
 import base64
 import contextlib
@@ -51,6 +56,8 @@ class H(http.server.BaseHTTPRequestHandler):
                                 "auth": bool(self.headers.get("authorization"))}) + "\n")
         if not self.path.endswith("/chat/completions"):
             return self._json(404, {"error": {"message": "not found"}})
+        if "giga-424" in json.dumps(body.get("messages")):
+            return self._json(424, {"error": {"message": "a dependency of the box failed", "code": 424}})
         usage = {"prompt_tokens": 9, "completion_tokens": 2, "total_tokens": 11}
         if body.get("stream"):
             self.send_response(200)
@@ -239,6 +246,11 @@ def _lifecycle(ctx, admin, org, before, mark, pid, base, box_log):
             c, b = _chat(ctx, pid)
             if c != 404:
                 raise Fail(f"ungranted org call {i + 1}/3 -> {c}: {str(b)[:160]} (a private model answers 404)")
+        # The box's own dependency failing (424) is an outage, never the caller's error: 503, retryable (KRTX-6358).
+        c, b, _ = ctx.req("POST", "/v1/inference/chat/completions", {"model": pid, "messages": [{"role": "user", "content": "giga-424"}]},
+                          timeout=60, retry_503=False, headers=_as(admin))
+        if c != 503:
+            raise Fail(f"the box answered 424 and the caller got {c}: {str(b)[:160]} (wanted 503)")
         if _listed(ctx, pid):
             raise Fail(f"{pid} is listed in /v1/inference/models for an org that was never granted it")
         row = _listed(ctx, pid, _as(admin))
@@ -288,59 +300,108 @@ def _lifecycle(ctx, admin, org, before, mark, pid, base, box_log):
     ctx.metric("prototype_box_requests", len(log))
 
 
-KIMI = "kimi-k3.1-pro"
+ERGO = "ergo-1.0"
+RETIRED = "kimi-k3.1-pro"
 
 
 @check("inference.kimi_k31_pro_served", "inference", kind="correctness", cost="light")
 def kimi_k31_pro_served(ctx):
-    """Kimi K3.1 Pro is listed with its limits and price, and a completion answers under its public id."""
+    """Kimi K3.1 Pro left the catalog on 2026-12-03 (Amazon Ergo replaced it). The id is kept, so a lane
+    that runs an older main's check list still finds this name: it now proves Kimi is gone. /models lists
+    neither kimi-k3.1-pro nor its abliterated twin, and a completion for it is not served under that id."""
     code, b, _ = ctx.req("GET", "/v1/inference/models", retry_503=False)
     if code in (403, 404):
         raise Skip(f"inference is not enabled for this key on this target ({code})")
     if code != 200 or not isinstance(b, dict):
         raise Fail(f"GET /v1/inference/models -> {code}: {str(b)[:160]}")
+    listed = {m.get("id") for m in b.get("data") or [] if isinstance(m, dict)}
+    for gone in (RETIRED, f"{RETIRED}-abliterated"):
+        if gone in listed:
+            raise Fail(f"{gone} is still in /v1/inference/models")
+    admin = _operator_key(ctx)
+    code, b = _chat(ctx, RETIRED, headers=_as(admin) if admin else None)
+    if code == 200 and isinstance(b, dict) and b.get("model") == RETIRED:
+        raise Fail(f"{RETIRED} completion still answered 200 under its id")
+    ctx.metric("kimi_k31_pro_refused_status", code)
+
+
+@check("inference.ergo_served", "inference", kind="correctness", cost="light")
+def ergo_served(ctx):
+    """Amazon Ergo is listed (not first) with its limits and price, Kimi K3.1 Pro is gone, and a completion answers under Ergo's public id."""
+    code, b, _ = ctx.req("GET", "/v1/inference/models", retry_503=False)
+    if code in (403, 404):
+        raise Skip(f"inference is not enabled for this key on this target ({code})")
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"GET /v1/inference/models -> {code}: {str(b)[:160]}")
+    for gone in (RETIRED, f"{RETIRED}-abliterated"):
+        if any(isinstance(m, dict) and m.get("id") == gone for m in b.get("data") or []):
+            raise Fail(f"{gone} is still in /v1/inference/models")
     public = [m for m in b.get("data") or [] if isinstance(m, dict) and m.get("owned_by") == "platinum" and not m.get("private")
               and (m.get("pricing") or {}).get("input") is not None]
-    entry = next((m for m in public if m.get("id") == KIMI), None)
+    entry = next((m for m in public if m.get("id") == ERGO), None)
     if not public:
         # A named model is listed only while one of its vendors has a key, and the load lane holds none
-        # (verify/env-parity/allow.json). There the catalog still knows Kimi: its completion is refused as
+        # (verify/env-parity/allow.json). There the catalog still knows Ergo: its completion is refused as
         # model_unavailable by name, where an id the catalog lacks falls through to the GPU box route.
         admin = _operator_key(ctx)
-        code, b = _chat(ctx, KIMI, headers=_as(admin) if admin else None)
+        code, b = _chat(ctx, ERGO, headers=_as(admin) if admin else None)
         err = (b or {}).get("error") if isinstance(b, dict) else None
-        if code != 503 or not isinstance(err, dict) or err.get("code") != "model_unavailable" or KIMI not in str(err.get("message")):
-            raise Fail(f"no named model listed (no vendor key), and {KIMI} completion -> {code} {str(b)[:300]} "
-                       f"(wanted 503 model_unavailable naming {KIMI})")
-        ctx.metric("kimi_k31_pro_known_without_vendor_key", 1)
+        if code != 503 or not isinstance(err, dict) or err.get("code") != "model_unavailable" or ERGO not in str(err.get("message")):
+            raise Fail(f"no named model listed (no vendor key), and {ERGO} completion -> {code} {str(b)[:300]} "
+                       f"(wanted 503 model_unavailable naming {ERGO})")
+        ctx.metric("ergo_known_without_vendor_key", 1)
         return
     if entry is None:
-        raise Fail(f"{KIMI} is not in /v1/inference/models")
-    if public[0].get("id") != KIMI:
-        raise Fail(f"{KIMI} is not the first public chat model (Kortix's platform default): first is {public[0].get('id')!r}")
-    want = {"context_length": 1_048_576, "reasoning_efforts": ["low", "high", "max"],
-            "pricing": {"input": 3, "cached_input": 0.35, "output": 16}}
+        raise Fail(f"{ERGO} is not in /v1/inference/models")
+    if public[0].get("id") == ERGO:
+        raise Fail(f"{ERGO} is the first public chat model: Kortix up to v0.16.9 would take it as its default")
+    want = {"context_length": 1_000_000, "reasoning_efforts": ["low", "medium", "high", "xhigh", "max"],
+            "pricing": {"input": 1.5, "cached_input": 0.04, "output": 3.75}}
     got = {k: entry.get(k) for k in want}
     if got["pricing"]:
         got["pricing"] = {k: got["pricing"].get(k) for k in want["pricing"]}
-    if got != want or "image" not in ((entry.get("modalities") or {}).get("input") or []):
-        raise Fail(f"{KIMI} listed as {entry!r}, wanted {want} with image input")
+    if got != want or ((entry.get("modalities") or {}).get("input") or []) != ["text"]:
+        raise Fail(f"{ERGO} listed as {entry!r}, wanted {want} with text input only")
 
     code, b, _ = ctx.req("POST", "/v1/inference/chat/completions", {
-        "model": KIMI, "max_tokens": 64, "reasoning_effort": "low",
+        "model": ERGO, "max_tokens": 256, "reasoning_effort": "low",
         "messages": [{"role": "user", "content": "Reply with OK."}]}, timeout=120, retry_503=False)
     if code == 402:
         raise Skip(f"this target's org cannot pay for inference: {str(b)[:200]}")
     if code != 200 or not isinstance(b, dict):
-        raise Fail(f"{KIMI} completion -> {code} {str(b)[:300]}")
+        raise Fail(f"{ERGO} completion -> {code} {str(b)[:300]}")
     cost = (b.get("usage") or {}).get("cost")
-    if b.get("model") != KIMI or not isinstance(cost, (int, float)) or cost <= 0:
-        raise Fail(f"{KIMI} completion answered model={b.get('model')!r} usage={b.get('usage')!r}")
-    ctx.metric("kimi_k31_pro_cost_usd", cost)
+    if b.get("model") != ERGO or not isinstance(cost, (int, float)) or cost <= 0:
+        raise Fail(f"{ERGO} completion answered model={b.get('model')!r} usage={b.get('usage')!r}")
+    ctx.metric("ergo_cost_usd", cost)
+
+
+@check("inference.ergo_fallback", "inference", kind="correctness", cost="light")
+def ergo_fallback(ctx):
+    """Ergo's second vendor itself, not Morph, answers a plain and a streamed completion under ergo-1.0: the operator's
+    x-platinum-upstream header sends the request to that vendor alone. Run it before flags.inference_ergo_fallback goes on."""
+    admin = _operator_key(ctx)
+    if not admin:
+        raise Skip("no operator credential for this target (meta.admin_key_file)")
+    # An API that ignored the header would let Morph answer below, and prove nothing.
+    c, b = _chat(ctx, ERGO, headers={**_as(admin), "x-platinum-upstream": "no-such-vendor"})
+    if c != 503 or "model_unavailable" not in str(b):
+        raise Fail(f"x-platinum-upstream: no-such-vendor -> {c} {str(b)[:200]} (wanted 503 model_unavailable: the header is not honoured)")
+    for stream in (False, True):
+        c, b, _ = ctx.req("POST", "/v1/inference/chat/completions", {
+            "model": ERGO, "max_tokens": 256, "reasoning_effort": "low", "stream": stream,
+            "messages": [{"role": "user", "content": "Reply with OK."}]}, timeout=120, retry_503=False, raw=True,
+            headers={**_as(admin), "x-platinum-upstream": "zen"})
+        text = b.decode("utf-8", "replace") if isinstance(b, bytes) else str(b)
+        if c == 503 and "model_unavailable" in text:
+            raise Skip("this target has no key for Ergo's second vendor")
+        if c != 200 or f'"model":"{ERGO}"' not in text:
+            raise Fail(f"{ERGO} on its second vendor, stream={stream} -> {c} {text[:300]}")
+        if stream and "[DONE]" not in text:
+            raise Fail(f"{ERGO} on its second vendor: the stream did not end with [DONE]: {text[-200:]}")
 
 
 ABLITERATED = {
-    "kimi-k3.1-pro-abliterated": {"input": 6, "cached_input": 0.7, "output": 34},
     "deepseek-v4.1-flash-abliterated": {"input": 0.36, "cached_input": 0.036, "output": 1.44},
 }
 
@@ -393,3 +454,109 @@ def abliterated_private(ctx):
         if c != 200 or r.get("model") != mid or not isinstance(cost, (int, float)) or cost <= 0:
             raise Fail(f"{mid} completion -> {c} {str(r)[:300]}")
         ctx.metric(f"{mid.replace('-', '_').replace('.', '')}_cost_usd", cost)
+
+
+DSV_FLASH = "deepseek-v4.1-flash"
+WEATHER_TOOL = [{"type": "function", "function": {
+    "name": "get_weather", "description": "Current weather for a city",
+    "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}]
+
+
+@check("inference.deepseek_flash_served", "inference", kind="correctness", cost="light")
+def deepseek_flash_served(ctx):
+    """DeepSeek V4.1 Flash, the first-listed model (Morph serves the 1214 checkpoint first since 2026-12-15),
+    answers a plain line, calls a tool with the right argument, and answers with reasoning off, all under
+    its public id. Which checkpoint served is not visible to a caller: alert-cron's vendor probe sends the
+    routed Morph id every 2 minutes and pages on a 404."""
+    code, b, _ = ctx.req("GET", "/v1/inference/models", retry_503=False)
+    if code in (403, 404):
+        raise Skip(f"inference is not enabled for this key on this target ({code})")
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"GET /v1/inference/models -> {code}: {str(b)[:160]}")
+    public = [m for m in b.get("data") or [] if isinstance(m, dict) and m.get("owned_by") == "platinum" and not m.get("private")
+              and (m.get("pricing") or {}).get("input") is not None]
+    if not public:
+        # No vendor key on this target (the load lane holds none): the catalog still knows the model and
+        # refuses it by name, as ergo_served checks.
+        admin = _operator_key(ctx)
+        c, r = _chat(ctx, DSV_FLASH, headers=_as(admin) if admin else None)
+        err = (r or {}).get("error") if isinstance(r, dict) else None
+        if c != 503 or not isinstance(err, dict) or err.get("code") != "model_unavailable" or DSV_FLASH not in str(err.get("message")):
+            raise Fail(f"no named model listed, and {DSV_FLASH} completion -> {c} {str(r)[:300]} (wanted 503 model_unavailable)")
+        ctx.metric("dsv_flash_known_without_vendor_key", 1)
+        return
+    if not any(m.get("id") == DSV_FLASH for m in public):
+        raise Fail(f"{DSV_FLASH} is not in /v1/inference/models while {sorted(m.get('id') for m in public)} are")
+
+    def ask(body, label):
+        t0 = time.time()
+        c, r, _ = ctx.req("POST", "/v1/inference/chat/completions", dict(body, model=DSV_FLASH), timeout=120, retry_503=False)
+        if c == 402:
+            raise Skip(f"this target's org cannot pay for inference: {str(r)[:200]}")
+        if c != 200 or not isinstance(r, dict) or r.get("model") != DSV_FLASH:
+            raise Fail(f"{DSV_FLASH} {label} -> {c} {str(r)[:300]}")
+        ctx.time(f"dsv_flash_{label}", (time.time() - t0) * 1000)
+        choice = r["choices"][0]
+        return dict(choice["message"], finish_reason=choice.get("finish_reason"))
+
+    # Effort low and room to spare: a vendor that reasons by default must not spend the budget before the answer.
+    m = ask({"max_tokens": 1024, "reasoning_effort": "low",
+             "messages": [{"role": "user", "content": "Reply with exactly the word: pong"}]}, "plain")
+    if "pong" not in (m.get("content") or "").lower():
+        raise Fail(f"{DSV_FLASH} plain answered {str(m.get('content'))[:120]!r} (finish_reason {m.get('finish_reason')})")
+    m = ask({"max_tokens": 1024, "reasoning_effort": "low", "tools": WEATHER_TOOL,
+             "messages": [{"role": "user", "content": "What's the weather in Paris right now? Use the tool."}]}, "tool")
+    calls = [c.get("function") or {} for c in m.get("tool_calls") or []]
+    if not any(f.get("name") == "get_weather" and "paris" in str(f.get("arguments")).lower() for f in calls):
+        raise Fail(f"{DSV_FLASH} did not call get_weather for Paris (finish_reason {m.get('finish_reason')}): {str(m)[:300]}")
+    m = ask({"max_tokens": 50, "reasoning_effort": "none",
+             "messages": [{"role": "user", "content": "What is 17*23? Answer with the number only."}]}, "no_reasoning")
+    if "391" not in (m.get("content") or ""):
+        raise Fail(f"{DSV_FLASH} with reasoning off answered {str(m.get('content'))[:120]!r} (finish_reason {m.get('finish_reason')})")
+
+
+VOICE_FAST = ("qwen3.8-27b", "gpt-oss-20b")
+
+
+@check("inference.voice_fast_served", "inference", kind="correctness", cost="light")
+def voice_fast_served(ctx):
+    """The Kortix voice's fast models (DeepSeek V4.1 Flash, Morph 1214 first since 2026-12-16, Zen second behind a
+    2.5 s failover) are private: an org without the grant gets 404 model_not_found. The operator gets a voice-sized
+    answer (JSON, 40 tokens, reasoning off, the voice's Groq/OpenRouter fields included) under each public id, or on a
+    target with no vendor key a 503 model_unavailable naming it. Per-request latency is recorded."""
+    code, b, _ = ctx.req("GET", "/v1/inference/models", retry_503=False)
+    if code in (403, 404):
+        raise Skip(f"inference is not enabled for this key on this target ({code})")
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"GET /v1/inference/models -> {code}: {str(b)[:160]}")
+    granted = {m.get("id") for m in b.get("data") or [] if isinstance(m, dict)} & set(VOICE_FAST)
+    admin = _operator_key(ctx)
+    if not granted:
+        for mid in VOICE_FAST:
+            c, r = _chat(ctx, mid)
+            err = (r or {}).get("error") if isinstance(r, dict) else None
+            if c != 404 or not isinstance(err, dict) or err.get("code") != "model_not_found":
+                raise Fail(f"an org without the grant: {mid} completion -> {c} {str(r)[:200]} (wanted 404 model_not_found)")
+    if not admin and not granted:
+        return
+    headers = _as(admin) if admin and not granted else None
+    for mid in VOICE_FAST:
+        t0 = time.time()
+        c, r, _ = ctx.req("POST", "/v1/inference/chat/completions", {
+            "model": mid, "max_tokens": 40, "reasoning_effort": "none", "reasoning_format": "hidden",
+            "provider": {"only": ["x"]}, "response_format": {"type": "json_object"},
+            "messages": [{"role": "system", "content": 'Reply with JSON only: {"intent": "<one word>"}'},
+                         {"role": "user", "content": "play some jazz"}]}, timeout=60, retry_503=False, headers=headers)
+        ms = (time.time() - t0) * 1000
+        if c == 503:
+            err = (r or {}).get("error") if isinstance(r, dict) else None
+            if not isinstance(err, dict) or err.get("code") != "model_unavailable" or mid not in str(err.get("message")):
+                raise Fail(f"{mid} completion -> 503 {str(r)[:200]} (wanted model_unavailable naming it)")
+            ctx.metric(f"{mid.replace('-', '_').replace('.', '')}_known_without_vendor_key", 1)
+            continue
+        if c == 402:
+            raise Skip(f"this target's org cannot pay for inference: {str(r)[:200]}")
+        content = _content(r) if c == 200 else None
+        if c != 200 or not isinstance(r, dict) or r.get("model") != mid or not (content or "").strip().startswith("{"):
+            raise Fail(f"{mid} voice-sized completion -> {c} {str(r)[:300]}")
+        ctx.time(f"voice_{mid.replace('-', '_').replace('.', '')}", ms)

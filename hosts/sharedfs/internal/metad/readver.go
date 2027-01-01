@@ -32,7 +32,17 @@ func readStatsOut() map[string]int64 {
 // arrived: it runs at a read version requested no earlier than that.
 func (v *Volume) clientRead(arrived time.Time) func(fn func(Tx) (any, error)) (any, error) {
 	return func(fn func(Tx) (any, error)) (any, error) {
-		res, _, err := v.srv.kv.ReadAt(arrived.UnixNano(), fn)
+		res, _, err := v.srv.kv.ReadAt(monoNs(arrived), fn)
 		return res, err
 	}
 }
+
+// monoEpoch: the origin of monoNs (this process's start).
+var monoEpoch = time.Now()
+
+// monoNs: t as ns since monoEpoch on the monotonic clock. Read versions are
+// timed by it, not by the wall clock (UnixNano drops the monotonic
+// reading): a wall clock stepped back would make a read version requested
+// before a read arrived look requested after it, and the read could miss a
+// commit already acknowledged.
+func monoNs(t time.Time) int64 { return int64(t.Sub(monoEpoch)) }

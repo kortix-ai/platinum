@@ -1,0 +1,221 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-recording",
+  "pr": 4031,
+  "commit": "edc600b7373be293d661a58a3ab45bb6ce2b6997",
+  "claim": "Browsers record the visible agent tab as H.264 MP4 with no screencast: a recorded animating page drew 54-60 fps against 37-39 before, and a hidden tab 0 frames against 188.",
+  "metrics": [
+    {
+      "name": "animation frames a hidden background tab ran while recorded (Dev guest, Chromium 155.0.8059.84)",
+      "unit": "frames",
+      "before": 188,
+      "after": 0,
+      "n": 1,
+      "where": "dev",
+      "source": "scratchpad 4031/guest-bgtab.cjs run as root in a Dev guest (managed US proxy) via /v1/sandboxes/:id/exec: a red tab calling history.replaceState every 300 ms behind a blue front tab for 6 s; before = 731511180's recorder.cjs (the head the review read), after = 9fc843210's (less its 40 ms end-frame guard, added after the run); 0 without any recorder"
+    },
+    {
+      "name": "frames of the background tab recorded after the front tab opened (Dev guest, Chromium 155)",
+      "unit": "frames",
+      "before": 2,
+      "after": 0,
+      "n": 1,
+      "where": "dev",
+      "source": "the same run as the row above: frames decoded and averaged to one pixel; before 2 red and 0 blue, after 0 red and 2 blue"
+    },
+    {
+      "name": "frames a second an animating page drew while recorded, worst 2-second window (Dev guest, Chromium 155.0.8059.84, 2 vCPU)",
+      "unit": "fps",
+      "before": 37,
+      "after": 54,
+      "n_before": 4,
+      "n_after": 15,
+      "where": "dev",
+      "source": "a node port of guest/recorder.e2e.test.ts observe() run as root in Dev browser guests through /v1/sandboxes/:id/exec, the agent on the guest's CDP proxy; before = this branch's WIP recorder.cjs (3c912c0ed, Page.startScreencast), its cast and released windows 37, 37, 39, 39 fps; after = edc600b73's recorder.cjs, 15 windows over 3 runs at 54-60 fps (58-60 without the recorder)"
+    },
+    {
+      "name": "extra guest CPU while frames are taken of a page that animates without pause",
+      "unit": "cores",
+      "before": 0.92,
+      "after": 0.26,
+      "n_before": 1,
+      "n_after": 2,
+      "where": "dev",
+      "source": "/proc/stat busy share x 2 CPUs inside a Dev guest (managed US proxy): before = Page.startScreencast at the recorder's ack rate alone, no encoder, 1.23 cores against 0.31 with nothing (3 s); after = edc600b73's whole recorder (captures, node, ffmpeg), 0.549 and 0.472 against 0.286 and 0.301 (12 s windows)"
+    },
+    {
+      "name": "extra guest CPU while recording a still page full of text",
+      "unit": "cores",
+      "after": 0.13,
+      "n": 2,
+      "where": "dev",
+      "source": "the same /proc/stat run as the row above, edc600b73's recorder on a 349 KB-JPEG text page: 0.178 and 0.190 cores against 0.059 and 0.055 without (12 s windows, 4 frames stored each)"
+    },
+    {
+      "name": "page events (visibility, focus, resize, visualViewport, media, lifecycle) while only the recorder acted",
+      "unit": "events",
+      "after": 0,
+      "n": 3,
+      "where": "dev",
+      "source": "the observe() runs of the first row with edc600b73's recorder: 0, 0, 0 events through attach, recording, a handoff hold, release and detach; across the agent's own tab switch visibilitychange hidden then visible in all 6 runs with and without it"
+    },
+    {
+      "name": "pages reading exactly the requested viewport in new tabs and contexts (4 viewports, 500x300 to 1920x1080)",
+      "unit": "pages",
+      "after": 8,
+      "n": 8,
+      "where": "local",
+      "source": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome (Chromium 159.0.8154.6) bun test src/browsers/guest/viewport.e2e.test.ts prints 'pages read [[1280,663],[1280,720],[1280,720]]' and the same for 1366x768, 1920x1080 and 500x300 (the first window is checked against Chromium 159's own 200 px frame)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/guest/recorder.e2e.test.ts (a private browser context of the browser's own is never recorded; a context a client made is)",
+      "kind": "e2e",
+      "command": "cd apps/api && PT_TEST_CHROME=<Chromium 159> bun test src/browsers/guest/recorder.e2e.test.ts -t 'private browser context' (bun 1.4.2)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the private check taken out of eligible(), the tab opened in a context named private (as saved logins' component names its login context) is recorded: 1 red frame where the test wants 0."
+    },
+    {
+      "id": "apps/api/src/browsers/recordingGuest.test.ts (a private browser context is one named in its directory, ever; an unreadable name counts)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/recordingGuest.test.ts (bun 1.4.2)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With an unreadable name treated as not private, or without the memory of contexts seen named, the test fails (11 pass 1 fail each)."
+    },
+    {
+      "id": "apps/api/src/browsers/recordings.int.test.ts (final review: slow or FIFO guest files, the cutoff before chunks)",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/browsers/recordings.int.test.ts on a clone of a migrated platinum_test_br4031 (13 pass 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Each part reverted alone fails its test (5 of 5): fixed batches of 4 kept five other browsers 6 s behind a slow one; 60 s reads made the pass 31 s; a FIFO meta.json left in place; a FIFO chunk threw; the cutoff in the loop left a recording with no next chunk open."
+    },
+    {
+      "id": "apps/api/src/browsers/recordingGuest.test.ts (the read: no link, no blocking, regular files only, a kill timer)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/recordingGuest.test.ts (11 pass 0 fail): a FIFO, a FIFO held open by a writer and /dev/zero refused (exit 3) in 34-35 ms",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With 8969c1024's recordingGuest.ts the read had no kill timer; its dd iflag=nofollow open of a FIFO blocked until an outer 3 s kill (exit 137 after 3003 ms)."
+    },
+    {
+      "id": "apps/api/src/browsers/recordings.int.test.ts (review round 3: tiny chunks, counts with deleted rows)",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/browsers/recordings.int.test.ts on a clone of a migrated platinum_test_br4031 (11 pass 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Each part reverted alone fails its test (5 of 5): 1-byte chunks taken, no per-recording or per-pass chunk cap, caps counting only undeleted rows, erased rows never removed."
+    },
+    {
+      "id": "apps/api/src/browsers/guest/recorder.e2e.test.ts (a chunk closes at CHUNK_MS only once it holds 16 KiB)",
+      "kind": "e2e",
+      "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome bun test src/browsers/guest/recorder.e2e.test.ts (16 pass 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With 1daff8808's recorder.cjs a still tab's recording closed a 2420-byte chunk before its 224-byte last one; the control plane would refuse it as malformed."
+    },
+    {
+      "id": "apps/api/src/browsers/guest/recorder.e2e.test.ts (review round 2: busy hidden tab, popup, still tab)",
+      "kind": "e2e",
+      "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome bun test src/browsers/guest/recorder.e2e.test.ts (15 pass 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With 19f46e99a's recorder.cjs: 1.8 frames a second of the visible tab behind a busy hidden one (want 3); 2 red popup frames and 0 of the agent's tab; a still tab's MP4 held 2 of its 3 frames, the last at 1.31 s of 6.47 s (ffmpeg -fflags nobuffer)."
+    },
+    {
+      "id": "apps/api/src/browsers/recordings.int.test.ts (guest-made recordings)",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/browsers/recordings.int.test.ts on a clone of a migrated platinum_test_br4031 (9 pass 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With 19f46e99a's collect(): 42 rows (each with a sealed key) for 42 directories without a chunk; the test wants 0."
+    },
+    {
+      "id": "apps/api/src/browsers/guest/recorder.e2e.test.ts (review: background tab, holds, deleted, restricted)",
+      "kind": "e2e",
+      "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome bun test src/browsers/guest/recorder.e2e.test.ts (12 pass 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With 731511180's recorder.cjs the 4 new tests fail: a hidden tab ran 212 animation frames and 2 red frames were recorded; a recording was made under a handoff's hold; the recorder exited when its directory was deleted; a restricted browser recorded a 127.0.0.1 tab."
+    },
+    {
+      "id": "apps/api/src/browsers/recordings.int.test.ts and recordingLifecycle.int.test.ts (review fixes)",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/browsers/recordings.int.test.ts src/browsers/recordingLifecycle.int.test.ts on clones of a migrated platinum_test_br4031 (8 pass 0 fail each)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Each fix reverted alone fails its test: 64 MiB chunk cap, no length cut, no pass budget, no org cap, config limits, billing per chunk, rows dropped on a failed delete, no handoff re-assert on resume, no 30 s margin (9 of 9)."
+    },
+    {
+      "id": "apps/api/src/browsers/recordingGuest.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/recordingGuest.test.ts (8 pass 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the WIP recorder.cjs from 3c912c0ed: 6 pass 2 fail; the recorder sends Page.startScreencast, Page.stopScreencast and Page.screencastFrameAck, and has no clock-step detection (stepOf is undefined)."
+    },
+    {
+      "id": "apps/api/src/browsers/guest/recorder.e2e.test.ts",
+      "kind": "e2e",
+      "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome (Chromium 159.0.8154.6) bun test src/browsers/guest/recorder.e2e.test.ts (8 pass 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the WIP recorder.cjs from 3c912c0ed: the rate test reads 2.5 frames a second of a changing tab (it wants 3.5 to 5.5), and the clock-step test finds end_reason null: one recording spans the hour the clock stepped."
+    },
+    {
+      "id": "apps/api/src/browsers/recordingLifecycle.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/brwrec_disc_final (a fresh clone of the migrated platinum_test_brwrec) bun test src/browsers/recordingLifecycle.int.test.ts (7 pass 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With resumeBrowser's releasePauseHold call and the route's viewport field removed: 5 pass 2 fail; a resume ran only 'resume' (no release-pause), and POST /v1/browsers with a viewport answered 400 instead of 201."
+    },
+    {
+      "id": "apps/api/src/browsers/guest/viewport.e2e.test.ts",
+      "kind": "e2e",
+      "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome (Chromium 159.0.8154.6) bun test src/browsers/guest/viewport.e2e.test.ts (1 pass 0 fail)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers_recording.py::browsers.recording_contract",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=$scratch/giga-targets.json python3 -I giga.py run --target local4031 --check browsers.recording_contract, against bun src/server.ts at 2006c75d0ad1 on Postgres (flags.browsers_enabled on): PASS, run 20261204T223241-543960",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The same run against the API at gh/main bc1a0cccad24 (run 20261204T223419-4d499d): FAIL, GET /v1/browsers/{id}/recordings?before=soon answered 404 (no such route) where the check wants 400."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "edc600b7373be293d661a58a3ab45bb6ce2b6997",
+      "result": "pass",
+      "detail": "edc600b73's recorder.cjs installed by hand in Dev browser guests (Chromium 155.0.8059.84, 2 vCPU, managed US proxy; Dev runs main): 6 recordings over 3 runs, each an H.264 1280x602 MP4 that ffmpeg decodes with 0 errors, ended handoff and stopped; the page's own probe (CDP detection hits 0, 984 globals, sizes, visibility, focus) identical with and without it.",
+      "source": "POST /v1/browsers and /v1/sandboxes/:id/exec on https://api-dev.platinum.dev, 2026-12-04 UTC; the probes (guest-probe.cjs, guest-cpu.cjs) ran from the session scratchpad and are not committed"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the heavy dynamic check browsers.recording_viewport (a real recorded browser) on the lane",
+      "why": "It needs a deployed build with hosts: it runs on this head's bench lane (Benchmaxxer / dynamic) and has not passed there yet. The light browsers.recording_contract passed against this head's API (tests)."
+    },
+    {
+      "what": "create to collect to serve through a region's bucket on a deployed build",
+      "why": "Dev runs main; the lane's browsers.recording_viewport covers it end to end, and Dev after merge."
+    },
+    {
+      "what": "the window frame of the pinned Chromium through this branch's viewport on a real guest",
+      "why": "Measured on Dev through main's fingerprint windows (1080 to 937, 1048 to 905, 868 to 725: 143 px in the first tab, a new tab and a new context); browsers.recording_viewport asserts 1280x720 exactly on the lane."
+    }
+  ],
+  "rollback": "Erase the recordings first (DELETE each, or set browsers.recording_retention_days to 1 and let the sweep run), then revert the PR on main. Migration 0229 is expand-only (new tables, nullable or defaulted columns, NOT VALID check supersets) and stays.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4031",
+    "docs/browsers.md",
+    "apps/api/src/browsers/guest/recorder.cjs"
+  ]
+}

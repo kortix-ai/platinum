@@ -3,7 +3,7 @@
 // state poll until it is running, and the request carries on. Everything the
 // edge needs from the outside world is injected, so the two failure modes that
 // bit dev on 2026-09-05 are CLAIMS (autoResume.test.ts), not comments:
-//   • a resume the control plane REFUSED (402/403/404/429) must not spend the
+//   • a resume the control plane REFUSED (402/403/404/429, 409 sandbox_deleting) must not spend the
 //     whole poll budget — ~60 GETs — on a box that will not come up;
 //   • a poll the control plane refuses must be SAID once per status change, not
 //     swallowed: a 403 (host key outside its allowlist) polled for 30 s and
@@ -48,6 +48,9 @@ export function parseResumeMs(raw: string | undefined): number {
 // 429 = the org's pool is full (pool_exceeded, apps/api/src/orgPool.ts): the
 // box will not come up until the org frees compute, so polling only waits.
 export const REFUSED = [402, 403, 404, 429] as const;
+/** 409 codes that end a wake at once too. Any other 409 (in_progress) is a start in flight: polled.
+ *  sandbox_deleting: the browsers expiry sweep is deleting the box (apps/api/src/browsers/lifetimeKey.ts). */
+export const REFUSED_409_CODES = ['sandbox_deleting'] as const;
 /** After a REFUSED /resume, requests for that sandbox fail fast this long without asking again. */
 export const REFUSED_COOLDOWN_MS = 10_000;
 const REFUSED_MEMO_MAX = 10_000;
@@ -68,7 +71,24 @@ export const isDeadState = (state: string) => state.startsWith('failed') || stat
 export const isNotServingState = (state: string) =>
   ASLEEP.includes(state) || COMING_UP.includes(state) || FALLING_ASLEEP.includes(state) || isDeadState(state);
 
-/** currentRoute's bound: it is asked while a request waits. */
+/**
+ * How long a /resume is asked to hold its answer until the sandbox runs. The
+ * control plane answers when the host reports it, so the wake is noticed then
+ * and not at the next poll. It covers a resume from memory and most cold boots;
+ * a wake that takes longer is polled for the rest of its time, as every wake was.
+ */
+export const RESUME_HOLD_MS = 10_000;
+/** How many may be held at once: each is a request the control plane has open, and it has room for 1,000. Further wakes are polled. */
+export const RESUME_HOLDS_MAX = 16;
+/**
+ * How long a /resume may take to answer, beyond what it is held: a control
+ * plane or a connection that goes silent must not keep the visitor, nor one of
+ * the places above. The wake is then polled for. A sandbox in the archive is not
+ * held, and has more: its /resume restores the files first, for up to 45 s.
+ */
+const RESUME_GRACE_MS = 3_000, RESUME_ANSWER_MS = 10_000, RESUME_ARCHIVED_ANSWER_MS = 60_000;
+
+/** The bound of one read of a sandbox: a request waits for it. */
 export const CURRENT_ROUTE_TIMEOUT_MS = 5_000;
 
 export function makeAutoResume(deps: AutoResumeDeps) {
@@ -84,6 +104,7 @@ export function makeAutoResume(deps: AutoResumeDeps) {
   // plane, which reads the sandbox, the org's credit and pool each time, and
   // two log lines here. The refusal now holds for REFUSED_COOLDOWN_MS.
   const refusedUntil = new Map<string, number>();
+  let holds = 0;
 
   // Post-wake state poll. Sandbox hosts are firewalled away from Postgres (only
   // the CP can reach it), so polling MUST go through the CP API — a direct-DB
@@ -142,33 +163,42 @@ export function makeAutoResume(deps: AutoResumeDeps) {
     const p = (async () => {
       const t0 = now();
       let resumed = false;
-      /** POST /resume once; false when the control plane refused it for good. */
-      const resume = async (state: string): Promise<boolean> => {
+      let heldMs = 0; // of resumeMs, how much the /resume itself waited
+      /** POST /resume once, held while it can be; false when the control plane refused it for good. */
+      const resume = async (state: string, leftMs: number): Promise<boolean> => {
         resumed = true;
+        const hold = state !== 'archived' && holds < RESUME_HOLDS_MAX ? Math.min(RESUME_HOLD_MS, leftMs) : 0;
+        const at = now();
+        if (hold > 0) holds++;
         try {
-          const r = await fetchImpl(`${deps.cpBase}/v1/sandboxes/${route.fullId}/resume`, {
+          const r = await fetchImpl(`${deps.cpBase}/v1/sandboxes/${route.fullId}/resume${hold > 0 ? `?wait_for_state=running&wait_timeout_ms=${hold}` : ''}`, {
             method: 'POST', headers: { 'Authorization': 'Bearer ' + deps.cpToken, 'Content-Type': 'application/json' },
+            signal: AbortSignal.timeout(hold > 0 ? hold + RESUME_GRACE_MS : state === 'archived' ? RESUME_ARCHIVED_ANSWER_MS : RESUME_ANSWER_MS),
           });
           log(`[auto-resume] ${route.fullId} state=${state} resume → ${r.status}`);
+          const code = r.status === 409 ? String(((await r.json().catch(() => null)) as { code?: unknown } | null)?.code ?? '') : '';
           // Definitive refusal — 402 = out of credits (the box will NOT come up
           // until they top up), 403/404 = not this edge's to wake, 429 = the
           // org's pool is full. Fail fast; a
           // repeat hit fails fast again until /resume starts succeeding.
-          if ((REFUSED as readonly number[]).includes(r.status)) {
-            log(`[auto-resume] ${route.fullId} refused (${r.status}) — skipping wake poll for ${REFUSED_COOLDOWN_MS / 1000}s`);
+          if ((REFUSED as readonly number[]).includes(r.status) || (REFUSED_409_CODES as readonly string[]).includes(code)) {
+            log(`[auto-resume] ${route.fullId} refused (${r.status}${code ? ` ${code}` : ''}) — skipping wake poll for ${REFUSED_COOLDOWN_MS / 1000}s`);
             if (refusedUntil.size >= REFUSED_MEMO_MAX) refusedUntil.clear();
             refusedUntil.set(shortId, now() + REFUSED_COOLDOWN_MS);
             return false;
           }
         } catch (e: any) {
           log(`[auto-resume] ${route.fullId} resume POST failed: ${e?.message ?? e}`);
+        } finally {
+          if (hold > 0) { holds--; heldMs = Math.min(hold, now() - at); }
         }
         return true;
       };
-      if (ASLEEP.includes(route.state) && !(await resume(route.state))) return null;
-      const deadline = now() + deps.resumeMs;
+      if (ASLEEP.includes(route.state) && !(await resume(route.state, deps.resumeMs))) return null;
+      // At least one look: the VM can have come up at the very end of the hold.
+      const deadline = now() + Math.max(deps.resumeMs - heldMs, pollMs);
       while (now() < deadline) {
-        const r = await routeViaCP(route.fullId);
+        const r = await routeViaCP(route.fullId, { signal: AbortSignal.timeout(CURRENT_ROUTE_TIMEOUT_MS) });
         if (r && r.state === 'running' && r.internalIp) {
           log(`[auto-resume] ${route.fullId} running after ${now() - t0}ms`);
           deps.onRunning?.(shortId);
@@ -181,7 +211,10 @@ export function makeAutoResume(deps: AutoResumeDeps) {
           return r;
         }
         // A stop or archive that settled: now it can be resumed.
-        if (r && !resumed && ASLEEP.includes(r.state) && r.autoResume !== false && !(await resume(r.state))) return null;
+        if (r && !resumed && ASLEEP.includes(r.state) && r.autoResume !== false) {
+          if (!(await resume(r.state, deadline - now()))) return null;
+          continue;
+        }
         await sleep(pollMs);
       }
       log(`[auto-resume] ${route.fullId} did not reach running within ${deps.resumeMs}ms`);

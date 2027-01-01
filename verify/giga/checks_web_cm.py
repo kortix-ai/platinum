@@ -12,17 +12,21 @@ from __future__ import annotations
 import contextlib
 import fcntl
 import hashlib
+import json
 import os
 import pathlib
+import random
 import re
 import shutil
 import socket
 import subprocess
+import tempfile
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 
+import gutil as g
 from core import Fail, Skip, check
 
 WEB = {
@@ -133,8 +137,8 @@ def _web_key(src: pathlib.Path) -> str:
 
 
 def _bun() -> str:
-    b = shutil.which("bun") or "/usr/local/bin/bun"
-    if not os.path.exists(b):
+    b = g.find_tool("bun")
+    if not b:
         raise Skip("no bun to serve the web app locally")
     return b
 
@@ -194,6 +198,11 @@ def _install_and_build(web: pathlib.Path, env: dict):
 # and spent ~200 s building inside the light tier, its floor. A build is ~1.4 GB (node_modules ~1.1 GB); the bench
 # disk was grown to 90 GB the same day.
 WEB_BUILDS_KEPT = 4
+# Written into a build's top dir only once install and build have both finished. A build's .next/BUILD_ID is not
+# proof: 2026-12-06 a gate stopped by SIGINT mid-build left BUILD_ID without .next/server/preview-props.json, and
+# the next gate (d41fa8081, same web inputs) reused it, so `next start` threw ENOENT on every request and all 14
+# web.* checks failed with "the local web app never answered".
+BUILT_MARK = ".giga-built"
 
 
 def _prune_builds(root: pathlib.Path, top: pathlib.Path):
@@ -204,15 +213,22 @@ def _prune_builds(root: pathlib.Path, top: pathlib.Path):
         shutil.rmtree(old, ignore_errors=True)
 
 
-def _built(repo: pathlib.Path, note=lambda msg: None) -> pathlib.Path:
+def _env_key(build_env: dict | None) -> str:
+    """The part of a build's cache key its extra environment adds: '' for none, so the default build keeps its key."""
+    if not build_env:
+        return ""
+    return "-" + hashlib.sha256(json.dumps(sorted(build_env.items())).encode()).hexdigest()[:8]
+
+
+def _built(repo: pathlib.Path, note=lambda msg: None, build_env: dict | None = None) -> pathlib.Path:
     """A built copy of apps/web in the cache, in the repo's layout (one kept); installs and builds on a miss.
     A failed build is tried once more from a fresh copy: 2026-11-14 (gate on 3d4bf8355) web.cm_qr_link's build
     died at module-not-found and the next check rebuilt the same tree and passed. The failure's whole output stays
     in BUILD_LOG; a retry that builds is reported through note(), a second failure fails with the error lines."""
     root = pathlib.Path(os.environ.get("XDG_CACHE_HOME") or pathlib.Path.home() / ".cache") / "giga-web"
-    top = root / _web_key(repo)
+    top = root / (_web_key(repo) + _env_key(build_env))
     web = top / "apps" / "web"
-    if (web / ".next" / "BUILD_ID").exists():
+    if (top / BUILT_MARK).exists():
         os.utime(top)                                # used now: the last to be dropped
         return web
     root.mkdir(parents=True, exist_ok=True)
@@ -222,7 +238,7 @@ def _built(repo: pathlib.Path, note=lambda msg: None) -> pathlib.Path:
     # "FileExistsError: ... giga-web/<key>/apps/web". The lock sits outside root, whose entries are pruned below.
     with open(root.parent / "giga-web.lock", "w") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX)
-        if (web / ".next" / "BUILD_ID").exists():   # built by the check that held the lock first
+        if (top / BUILT_MARK).exists():   # built by the check that held the lock first
             os.utime(top)
             return web
         first = None
@@ -235,7 +251,7 @@ def _built(repo: pathlib.Path, note=lambda msg: None) -> pathlib.Path:
                 elif s.exists():
                     shutil.copytree(s, top / d, ignore=shutil.ignore_patterns(*SKIP_DIRS))
             # The copy has no .git: the docs' last-modified dates (apps/web/scripts/docs-lastmod.mjs) come from the checkout's.
-            failed = _install_and_build(web, {**_node_env(top), "PT_LASTMOD_GIT_DIR": str(repo)})
+            failed = _install_and_build(web, {**_node_env(top), "PT_LASTMOD_GIT_DIR": str(repo), **(build_env or {})})
             if not failed:
                 break
             step, out = failed
@@ -248,31 +264,81 @@ def _built(repo: pathlib.Path, note=lambda msg: None) -> pathlib.Path:
         if first:
             note(f"local web build failed once, then built from a fresh copy: {first} (whole output: {log})")
         shutil.rmtree(web / ".next" / "cache", ignore_errors=True)   # build-only cache; next start does not read it
+        (top / BUILT_MARK).write_text(time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()) + "\n")
         return web
 
 
+# `next start` gets a port below Linux's ephemeral range (32768-60999). A port taken with bind(("127.0.0.1", 0))
+# is IN that range and free only at that instant: the gate runs light checks 6 wide next to 132 sandboxes, whose
+# outgoing connections take ephemeral ports, and 2026-12-06 (gate on d41fa8081) two of 14 web checks lost theirs
+# between the pick and next's listen. next exited "Failed to start server. Is port in use?" into /dev/null and
+# the check probed a dead port for 60 s. Same lesson as giga's guest test ports (#3934).
+LOW_PORTS = (20000, 32767)
+START_TRIES = 3
+
+
+def _free_low_port() -> int:
+    for _ in range(50):
+        port = random.randint(*LOW_PORTS)
+        with socket.socket() as s:
+            try:
+                s.bind(("127.0.0.1", port))
+            except OSError:
+                continue
+        return port
+    raise Fail(f"no free port in {LOW_PORTS[0]}-{LOW_PORTS[1]} after 50 tries")
+
+
+def _answers(proc, url: str, tries: int = 120) -> bool:
+    """True once url answers 200 or 404; False at once when the server exits, or after tries x 0.5 s."""
+    for _ in range(tries):
+        if proc.poll() is not None:
+            return False
+        try:
+            if _get(url, timeout=5)[0] in (200, 404):
+                return True
+        except OSError:
+            pass
+        time.sleep(0.5)
+    return False
+
+
+def _stop(proc, log) -> str:
+    """Stop a server that did not come up; the last 300 characters of what it printed."""
+    with contextlib.suppress(ProcessLookupError):
+        os.killpg(proc.pid, 15)
+    with contextlib.suppress(Exception):
+        proc.wait(timeout=10)
+    log.seek(0)
+    return log.read().decode(errors="replace").strip()[-300:]
+
+
 @contextlib.contextmanager
-def _local_origin(note=lambda msg: None):
-    """This checkout's web app on 127.0.0.1 (the lane has no public web). note: the check's ctx.note."""
+def _local_origin(note=lambda msg: None, build_env: dict | None = None):
+    """This checkout's web app on 127.0.0.1 (the lane has no public web). note: the check's ctx.note. build_env: extra
+    environment for its build and `next start` (a NEXT_PUBLIC_ switch a check needs on), built and cached apart."""
     if not (WEB_SRC / "package.json").exists():
         raise Skip(f"no apps/web in this checkout ({WEB_SRC})")
-    dst = _built(REPO, note)
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
-    proc = subprocess.Popen([_bun(), "--bun", "node_modules/.bin/next", "start", "-p", str(port), "-H", "127.0.0.1"],
-                            cwd=dst, env=_node_env(dst.parent.parent),
-                            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    origin = f"http://127.0.0.1:{port}"
+    dst = _built(REPO, note, build_env)
+    proc, origin, why = None, None, []
+    for attempt in range(1, START_TRIES + 1):
+        port = _free_low_port()
+        log = tempfile.TemporaryFile()
+        proc = subprocess.Popen([_bun(), "--bun", "node_modules/.bin/next", "start", "-p", str(port), "-H", "127.0.0.1"],
+                                cwd=dst, env={**_node_env(dst.parent.parent), **(build_env or {})},
+                                stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        origin = f"http://127.0.0.1:{port}"
+        if _answers(proc, f"{origin}/cm/{CARD_ID}"):
+            break
+        rc = proc.poll()   # before _stop: a server stopped here after 60 s of silence did not exit by itself
+        out = _stop(proc, log)
+        why.append(f"port {port}: {'exited ' + str(rc) if rc is not None else 'no answer in 60 s'}{': ' + out if out else ''}")
+        proc = None
+    if proc is None:
+        raise Fail("the local web app never answered on 127.0.0.1 (" + "; ".join(why) + ")")
+    if why:
+        note("local next start answered on try " + str(len(why) + 1) + " after: " + "; ".join(why))
     try:
-        for _ in range(120):
-            try:
-                if _get(f"{origin}/cm/{CARD_ID}", timeout=5)[0] in (200, 404):
-                    break
-            except OSError:
-                pass
-            time.sleep(0.5)
-        else:
-            raise Fail("the local web app never answered on 127.0.0.1")
         yield origin
     finally:
         with contextlib.suppress(ProcessLookupError):

@@ -1,77 +1,111 @@
 ---
 icon: ScrollText
 title: Audit log
-description: See who did what in your organization, and when.
+description: "The record of who did what in your organization, and when."
 ---
 
-The audit log records management actions in your organization: who acted, what they did, to what, and when. Read it in the dashboard [Audit tab](https://www.platinum.dev/dashboard#audit), with `pt audit`, or over the API.
+The audit log records the management actions in your organization: who acted, what they did, to which resource, and when. Use it to answer who created a key, changed a limit, or deleted a sandbox.
+
+Read the log in the **Audit log** tab of the [dashboard](https://www.platinum.dev/dashboard#audit). Only owners and admins can read it, and an API key needs the `*` scope.
+
+## Quickstart
+
+Read the last key events in your organization.
+
+```ts
+import { Platinum } from "@platinum-dev/sdk";
+
+const client = new Platinum({ url: process.env.PT_API_URL, token: process.env.PT_TOKEN });
+const page = await client.request<{ rows: any[] }>("GET", "/v1/audit?action=apikey.&limit=2");
+// { rows: [{ action: "apikey.revoked", actorType: "api_key", status: "ok", resourceType: "apikey", … }],
+//   total: 2, total_exact: true, offset: 0, limit: 2, has_more: false }
+```
+```python
+import os
+from platinum import Platinum
+
+client = Platinum(token=os.environ["PT_TOKEN"], api_url=os.environ["PT_API_URL"])
+page = client.request("GET", "/v1/audit", query={"action": "apikey.", "limit": 2})
+print(page["rows"][0]["action"])   # apikey.revoked
+```
 
 ## Query the log
 
+Query the log by action prefix, actor, status, or time. Rows come newest first.
+
 ```ts
-const page = await client.request("GET", "/v1/audit?action=sandbox.&status=denied&limit=100");
+const denied = await client.request("GET", "/v1/audit?action=sandbox.&status=denied&limit=100");
 ```
 ```python
-page = client.request("GET", "/v1/audit", query={"action": "sandbox.", "status": "denied", "limit": 100})
+denied = client.request("GET", "/v1/audit", query={"action": "sandbox.", "status": "denied", "limit": 100})
 ```
 ```bash
 pt audit list --action sandbox. --status denied --limit 100
 ```
 ```curl
-curl "$PT_API_URL/v1/audit?action=sandbox.&status=denied&limit=100" -H "Authorization: Bearer $PT_TOKEN"
+curl -H "Authorization: Bearer $PT_TOKEN" "$PT_API_URL/v1/audit?action=sandbox.&status=denied&limit=100"
 ```
 
-Only org owners and admins can read the log. Others get `403`, and so does a key with no user behind it. A key needs the `*` scope.
-
-| Filter | Meaning |
+| Parameter | Meaning |
 |---|---|
 | `action` | Action prefix, such as `sandbox.` or `org.member` |
-| `q` | Text in the action or resource id, up to 100 characters |
-| `actor` | A user id |
-| `status` | `ok`, `denied` or `error` |
-| `since` · `until` | ISO 8601 time bounds |
-| `limit` · `offset` | Page size 1 to 200, default 50 |
-
-The answer is `{ rows, total, offset, limit, has_more }`, newest first.
+| `actor` | Exact user id of the actor |
+| `status` | `ok`, `denied`, or `error` |
+| `q` | Text in the action or the resource id, at most 100 characters |
+| `since`, `until` | Time bounds, ISO 8601 |
+| `limit`, `offset` | Page size 1 to 200, default 50 |
 
 ## Read an event
 
+Each row describes one action.
+
 | Field | Meaning |
 |---|---|
-| `action` | What happened, such as `sandbox.create` |
-| `resourceType` · `resourceId` | What it happened to |
-| `actorUserId` · `actorEmail` · `actorName` | Who did it (`null` when it wasn't a user) |
-| `actorType` | `user`, `api_key`, `admin_token` or `system` |
-| `apiKeyId` | The key that made the call, if any |
-| `status` | `ok`, `denied` or `error` |
-| `source` | `web`, `sdk`, `cli` or `mcp`, when known |
-| `ip` | Client IP |
-| `metadata` | Details for that action |
+| `action` | Dotted event name, such as `sandbox.create` |
+| `resourceType`, `resourceId` | The target, such as `sandbox` and its id |
+| `actorUserId`, `actorEmail`, `actorName` | The user who acted, or `null` |
+| `actorType` | `user`, `api_key`, `admin_token`, or `system` |
+| `apiKeyId` | The API key that made the request, if any |
+| `status` | `ok`, `denied`, or `error` |
+| `source` | `web`, `sdk`, `cli`, `mcp`, or `null` |
+| `ip` | Client IP address |
+| `metadata` | Detail for the action, as JSON |
 | `createdAt` | When it happened |
 
-## What gets recorded
+Some system rows have `null` for `actorType`, `status`, or `source`. The filter `status=ok` matches a `null` status too.
+
+## Know what the log records
+
+The log records management actions through the API and the dashboard. It also records each command run with `exec` or `run_code`. It does not record file operations or network traffic inside a sandbox.
 
 | Prefix | Examples |
 |---|---|
-| `auth.` | `sign_in`, `sign_in_failed`, `sign_out` |
-| `org.` | `member_invited`, `member_removed`, `member_role_updated` |
+| `auth.` | `sign_up`, `sign_out`, `sign_in_failed`, `org_switched` |
+| `org.` | `create`, `member_invited`, `member_removed`, `member_role_updated`, `renamed` |
 | `apikey.` | `created`, `revoked` |
-| `secret.` | `create`, `rotate`, `update`, `delete`, `bind`, `unbind` |
-| `sandbox.` | `create`, `exec`, `run_code`, `stop`, `start`, `fork`, `expose`, `delete` |
-| `volume.` | `create`, `delete`, `restore`, `fork`, `file.write` |
-| `template.` | `create`, `build`, `delete` |
-| `app.` · `browser.` · `webhook.` · `billing.` | Lifecycle and settings changes |
-| `admin.` | Platform staff acting on your org |
+| `sandbox.` | `create`, `exec`, `run_code`, `start`, `stop`, `fork`, `snapshot`, `resize`, `expose`, `env_update`, `delete` |
+| `snapshot.` | `delete` |
+| `template.` | `create`, `build`, `build_cancelled`, `delete` |
+| `volume.` | `create`, `fork`, `restore`, `file.write`, `upload.commit`, `delete` |
+| `sandbox.volume.` | `attach`, `detach`, `commit`, `pull` |
+| `secret.` | `create`, `rotate`, `update`, `bind`, `unbind`, `delete` |
+| `webhook.` | `created`, `updated`, `tested`, `delivery_retried`, `deleted` |
+| `billing.` | `spend_limit_updated`, `member_cap_updated`, `auto_topup_changed`, `credits_exhausted_stop` |
+| `browser.` | `create`, `pause`, `resume`, `delete` |
+| `admin.` | Platform staff actions on your organization |
+| `unaudited_mutation` | Any other write, with its method, path, and status |
 
-Any other call that changes something lands as `unaudited_mutation`, with its method, path and status.
+A repeated `start`, `stop`, or `expose` that changes nothing is not recorded. An action by platform staff signed in as a member carries `metadata.impersonated_by`.
 
-File reads and writes inside a sandbox, process output and network traffic are not recorded. For those, use [exec](exec.md), the [filesystem](filesystem.md) watch API or [webhooks](webhooks.md).
+## Limits
 
-## Retention
+| Limit | Value |
+|---|---|
+| Rows kept per organization | The newest 10,000 |
+| Age of a row | At most 90 days |
+| Page size | 1 to 200, default 50 |
+| `q` length | 100 characters |
 
-By default each org keeps its most recent 10,000 events, for up to 90 days. Older and excess events are removed automatically.
+## Capture what runs inside a sandbox
 
-## See also
-
-- **[API keys](api-keys.md)**: what `apiKeyId` points to.
-- **[Webhooks](webhooks.md)**: get sandbox events pushed to you as they happen.
+The audit log does not stream process output. Capture `stdout` and `stderr` with [exec](exec.md). Watch file changes with the [filesystem](filesystem.md) watch API. Get lifecycle events with [webhooks](webhooks.md).

@@ -15,6 +15,7 @@
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { newLoadFence } from './loadFence';
+import { forgetCreditGate } from './creditGateCache';
 
 type OrgSuspension = {
   reason: string;
@@ -109,6 +110,8 @@ export async function suspendedResponse(c: any, orgId: string) {
 export function invalidateOrgSuspension(orgId: string): void {
   cache.delete(orgId);
   fence.invalidate(orgId);
+  // The credit gate's admit cache reads suspension too (creditGateCache.ts).
+  forgetCreditGate(orgId);
 }
 
 /** Test seam — drop everything. */

@@ -4,7 +4,11 @@ Description=Platinum FoundationDB box firewall (FDB and metad ports from the pri
 # It is its own table (inet platinum_fdb), so the distribution's
 # nftables.conf and any other ruleset on the box are left as they are. Loaded
 # after nftables.service (whose `flush ruleset` would drop it) and before
-# fdbserver or metad listen.
+# fdbserver or metad listen. foundationdb.service (its platinum.conf drop-in)
+# and platinum-sharedfs-metad-fdb.service Require= this unit, so neither
+# starts when the ruleset fails to load. To apply a changed ruleset, use
+# `systemctl reload`: a restart restarts them too. The file deletes and
+# recreates its table in one nft transaction, so a reload leaves no gap.
 After=nftables.service
 Before=foundationdb.service platinum-sharedfs-metad-fdb.service network-pre.target
 Wants=network-pre.target
@@ -14,6 +18,7 @@ DefaultDependencies=no
 Type=oneshot
 RemainAfterExit=yes
 ExecStart=/usr/sbin/nft -f /etc/platinum/fdb-firewall.nft
+ExecReload=/usr/sbin/nft -f /etc/platinum/fdb-firewall.nft
 
 [Install]
 WantedBy=multi-user.target

@@ -50,9 +50,18 @@ let override: string | null | undefined;
 /** Test seam: the shared secret (undefined = the environment). */
 export function __setSharedfsAccessSecretForTests(s: string | null | undefined): void { override = s; cached = null; }
 
+/**
+ * The active secret of PT_SHAREDFS_FILES_TOKEN: the first entry of a comma
+ * list (a rotation overlap: metad accepts every entry, this control plane
+ * signs and sends the first). Both the credential key and the bearer use it.
+ */
+export function activeSharedfsSecret(raw: string | null | undefined): string {
+  return (raw ?? '').split(',')[0]?.trim() ?? '';
+}
+
 function signingKey(): Key | null {
   const raw = override !== undefined ? override : process.env.PT_SHAREDFS_FILES_TOKEN;
-  const secret = (raw ?? '').split(',')[0]?.trim() ?? '';
+  const secret = activeSharedfsSecret(raw);
   if (!secret) return null;
   if (cached?.secret !== secret) cached = { secret, key: deriveKey(secret) };
   return cached.key;

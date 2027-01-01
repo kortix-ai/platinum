@@ -196,6 +196,8 @@ Either:
   calendar.
 
 The workflow uses the App when both App secrets are set, otherwise the PAT.
+With neither set, each tick logs that it is not configured and exits 0, unless
+`RUNNERS_FAILOVER_ENABLED=true`, where a missing token fails the run.
 Nothing is hard-coded; the token never leaves the job.
 
 ### 2. Variables and secrets in this repository

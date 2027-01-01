@@ -1,0 +1,85 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "direct-routing-urls",
+  "pr": 4313,
+  "commit": "41179d87245ef52bc80d08b379e5a1d96cbe371a",
+  "claim": "Granted orgs get cdp_url_direct and url_direct, the same token on the sandbox's own host: a Dev CDP round trip on that URL p50 14.91 ms vs 15.83 ms on cdp_url.",
+  "metrics": [
+    {
+      "name": "cdp_round_trip_p50",
+      "unit": "ms",
+      "before": 15.831,
+      "after": 14.907,
+      "n_before": 1200,
+      "n_after": 1200,
+      "where": "dev",
+      "source": "#4305's run (rttpool.ts 30 40, 2026-12-07T20:55Z): before on cdp_url (wss://3000-id.eu-west.sbx-dev.platinum.dev), after on the URL this PR mints for the same browser and token (wss://3000-id.20xp2s7p7j6e978gcbbe867wrj.h.sbx-dev.platinum.dev via 51.159.110.159)"
+    },
+    {
+      "name": "direct_url_fields_in_expose_answer_for_granted_org",
+      "unit": "fields",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "ci",
+      "source": "apps/api/src/directUrl.int.test.ts against Postgres 16: POST /v1/sandboxes/:id/expose for a granted org whose host serves its certificate answers url_direct; before this PR the answer has no such field"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/directUrl.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres 16, migrated, bun test src/directUrl.int.test.ts (Bun 1.4.2)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On #4309's head directUrl.ts does not exist. On 8733452a2 url_direct sat under platinum.dev; on 9bd25fe10 it was offered on a lost host; on f5fc63aaa it was offered while the host's record was deleted."
+    },
+    {
+      "id": "apps/api/src/expose.unchanged.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/expose.unchanged.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/browsers/restrictedCdp.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/browsers/restrictedCdp.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_direct_routing.py::network.direct_routing",
+      "kind": "giga",
+      "command": "GIGA_DEV_KEY_FILE=dev.key python3 pt-climb/bin/giga-dev-one . network.direct_routing out.json (run 20261207T205726-a9314d, mode off)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "e5734c494f1da7cb873e6d89c853b323cb64e936",
+      "result": "pass",
+      "detail": "The URL shape this PR mints (same path and token, host 3000-id.host-label.h.sbx-dev.platinum.dev) was served by #4305's listener on Dev host h3 to the same browser that cdp_url reaches (same_browser true, 1200 round trips each).",
+      "source": "#4305 evidence, scratchpad meas/rttpool.ts and setup.sh on 51.159.110.159"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the API answering cdp_url_direct on Dev",
+      "why": "Dev runs main: #4305 and #4309 are not deployed and no Dev host has a CP-issued certificate (no lane CP holds PT_CLOUDFLARE_DNS_TOKEN)."
+    },
+    {
+      "what": "the dynamic test in on mode",
+      "why": "network.direct_routing drives cdp_url_direct only on a target declaring direct_routing true; none is provisioned yet, so it ran in off mode on Dev."
+    }
+  ],
+  "rollback": "Remove the org grant (limits.org_overrides directRouting, or flags.direct_routing): the fields disappear and open direct sockets close at the next sync. Or git revert; no migration.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4313",
+    "https://github.com/kortix-ai/platinum/pull/4309",
+    "https://github.com/kortix-ai/platinum/pull/4305",
+    "apps/api/src/directUrl.ts"
+  ]
+}

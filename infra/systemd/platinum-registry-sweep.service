@@ -11,7 +11,17 @@ Type=oneshot
 Environment=REGISTRY_V2=/var/platinum/data/registry-mirror/docker/registry/v2
 Environment="REGISTRY_RESTART=/bin/systemctl restart platinum-registry-mirror"
 EnvironmentFile=-/etc/platinum/registry-mirror-sweep.env
+# The disk cap, between the daily runs of platinum-registry-cap.service (same
+# values and override file): any VM on the host can pull through the mirror, so
+# a day is too long to be over it. It does nothing while under the cap; stale
+# tags stay the daily job's, as removing them stops the registry.
+Environment=MIRROR_ROOT=/var/platinum/data/registry-mirror MIRROR_CAP_PCT=10
+Environment="MIRROR_GC=/bin/systemctl start platinum-registry-gc.service"
+EnvironmentFile=-/etc/platinum/registry-mirror-cap.env
 # Skip while a GC runs: GC deletes blobs before their links, and a restart
 # under it would bring the registry back as a concurrent writer.
 ExecCondition=/bin/sh -c '! systemctl is-active --quiet platinum-registry-gc.service'
 ExecStart=/bin/bash /opt/platinum/infra/registry-mirror/sweep-dangling-layers.sh
+# Uploads of pulls that were cut off a day ago or longer.
+ExecStart=-/bin/sh -c 'exec find "$REGISTRY_V2/repositories" -path "*/_uploads/*" -prune -type d -mmin +1440 -exec rm -rf {} +'
+ExecStart=/usr/bin/env MIRROR_TAG_MAX_AGE_HOURS=0 /bin/bash /opt/platinum/infra/registry-mirror/mirror-cap.sh

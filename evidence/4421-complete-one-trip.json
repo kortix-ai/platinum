@@ -1,0 +1,100 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "complete-one-trip",
+ "pr": 4421,
+ "commit": "972c442f717d67270962b287842d105cc2096408",
+ "claim": "With hosts.complete_pipelined on, a running report of a create, restore or start commits in 1 database round trip instead of 4-5, and a waited create answers 2 trips after it instead of 5.",
+ "metrics": [
+  {
+   "name": "sequential DB round trips: completion of sandbox.create (host report to commit)",
+   "unit": "round trips",
+   "before": 4,
+   "after": 1,
+   "n": 1,
+   "where": "local",
+   "source": "cd apps/api && bun test ./src/api/hosts.complete-one-trip.int.test.ts (each DB reply held 20-40 ms; replies waited in a row; flag off vs on)"
+  },
+  {
+   "name": "sequential DB round trips: completion of sandbox.restore_clone",
+   "unit": "round trips",
+   "before": 4,
+   "after": 1,
+   "n": 1,
+   "where": "local",
+   "source": "cd apps/api && bun test ./src/api/hosts.complete-one-trip.int.test.ts"
+  },
+  {
+   "name": "sequential DB round trips: completion of sandbox.start",
+   "unit": "round trips",
+   "before": 5,
+   "after": 1,
+   "n": 1,
+   "where": "local",
+   "source": "cd apps/api && bun test ./src/api/hosts.complete-one-trip.int.test.ts"
+  },
+  {
+   "name": "sequential DB round trips: host completion to a waited create's 201",
+   "unit": "round trips",
+   "before": 5,
+   "after": 2,
+   "n": 1,
+   "where": "local",
+   "source": "cd apps/api && bun test ./src/api/hosts.complete-one-trip.int.test.ts (1 with spawnFewerRoundTrips, was 4)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/api/hosts.complete-one-trip.int.test.ts: twin fixtures flag off/on leave identical rows and events; refusals fall back; same-instant duplicates apply once",
+   "kind": "integration",
+   "command": "cd apps/api && bun test ./src/api/hosts.complete-one-trip.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "one-trip path disabled: 24 of 27 tests fail; per-call marker reverted to the finished_at match: the same-instant test fails (stopping overwritten, 2 audit rows); command-id eligibility reverted: 3 of 6 fail"
+  },
+  {
+   "id": "apps/api/src/completePipelinedFlag.test.ts: flag and per-org resolver, the boot hint taken once",
+   "kind": "unit",
+   "command": "cd apps/api && bun test ./src/completePipelinedFlag.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "hint never removed after a completion: the take-once test fails"
+  },
+  {
+   "id": "verify/giga/checks_complete_one_trip.py::sandbox.complete_running_contract",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --target dev --check sandbox.complete_running_contract",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "972c442f717d67270962b287842d105cc2096408",
+   "result": "pass",
+   "detail": "sandbox.complete_running_contract on Development (main, flag off): a waited create runs a command, stop then waited start answers running with the file kept; run 20261210T222124-f8eeb2, 5.1 s",
+   "source": "python3 verify/giga/giga.py run --target dev --check sandbox.complete_running_contract"
+  },
+  {
+   "kind": "ci",
+   "commit": "972c442f717d67270962b287842d105cc2096408",
+   "result": "pass",
+   "detail": "local CI-equivalent runs on this commit: the new integration and unit files (37 tests), and rebased neighbours sandboxes.create-trip-cuts, scheduler.reserveBeforeTx, sandboxes.admission-reservation (41 tests) pass; 44 existing completion suites pass one file per process with the flag off and forced on",
+   "source": "cd apps/api && bash -c 'DATABASE_URL=postgres://postgres:postgres@localhost:54322/pt_dbcpu_3067978 bun test ./src/api/hosts.complete-one-trip.int.test.ts ./src/completePipelinedFlag.test.ts'"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "the release gate runs on staging's head with every merged change; this PR is admitted on CI and gated with the next release"
+  },
+  {
+   "what": "prod effect on a c100 burst",
+   "why": "the flag is off by default; measured after the release with completePipelined on for the bench org ([create-timing] and client create p50/p95)"
+  }
+ ],
+ "rollback": "set hosts.complete_pipelined / the org's completePipelined false (the ordinary path is unchanged), or git revert the PR; no migration",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4421"
+ ]
+}

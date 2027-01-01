@@ -6,6 +6,7 @@
 #   infra/fdb/fdb-restore.sh --dest-cluster-file /etc/foundationdb/fdb.cluster \
 #       [--timestamp 2026/11/29.10:00:00+0000 --target-unix 1795946400 | --version V] \
 #       [--max-canary-age 900] [--expect-min-inodes N] [--sharedfs-bin /usr/local/bin/pt-sharedfs]
+#       [--metad-env /etc/platinum/sharedfs-metad-fdb.env] [--verify-read 2000] [--metadata-only] [--catch-up-latest]
 #
 # Steps, each of which stops the restore when it fails:
 #   1. the destination answers, has backup agents (fdb-backup.sh setup on its
@@ -27,7 +28,17 @@
 #        the restore point (now for the latest; --target-unix for --timestamp);
 #      - `pt-sharedfs metad-reach -kv fdb -all -count` walks every volume's
 #        retained history in the restored store (every inode and chunk list
-#        decodes) and reports at least --expect-min-inodes inodes.
+#        decodes) and reports at least --expect-min-inodes inodes;
+#      - `pt-sharedfs metad-reach -all -verify` proves the chunks that history
+#        names can still be read from the bucket: every one's recipe and packs
+#        (or loose object, or small-file blob) are there, trash included, and
+#        --verify-read of them are read whole and hashed. The backup keeps
+#        restore points longer than the object sweep keeps an unreferenced
+#        chunk, so an old restore point can name chunks that are gone: only
+#        this step says the restore is readable. It reads the bucket settings
+#        (-s3-*, -vol-root, -prefix in METAD_ARGS) and S3_ACCESS_KEY /
+#        S3_SECRET_KEY from --metad-env, metad's env file. --metadata-only
+#        skips it, and the restore is then reported as metadata verified only.
 # metad is not started here: a restored store serves only after the operator
 # decides (runbook), with /etc/platinum/sharedfs-metad-fdb.copied.
 set -euo pipefail
@@ -42,6 +53,7 @@ ADVANCE=100000000
 MAX_AHEAD=600000000
 
 DEST="" TS="" TARGET_UNIX="" VER="" MAX_AGE=900 MIN_INODES=0 SFS=/usr/local/bin/pt-sharedfs
+METAD_ENV=/etc/platinum/sharedfs-metad-fdb.env VERIFY_READ=2000 METADATA_ONLY=0 CATCH_UP=0
 while [ $# -gt 0 ]; do
   case "$1" in
     --dest-cluster-file) DEST=$2; shift 2 ;;
@@ -51,13 +63,38 @@ while [ $# -gt 0 ]; do
     --max-canary-age) MAX_AGE=$2; shift 2 ;;
     --expect-min-inodes) MIN_INODES=$2; shift 2 ;;
     --sharedfs-bin) SFS=$2; shift 2 ;;
+    --metad-env) METAD_ENV=$2; shift 2 ;;
+    --verify-read) VERIFY_READ=$2; shift 2 ;;
+    --catch-up-latest) CATCH_UP=1; shift ;;
+    --metadata-only) METADATA_ONLY=1; shift ;;
     *) fdb_die "unknown argument $1 (see the header of $0)" ;;
   esac
 done
+if [ "$CATCH_UP" = 1 ] && [ -n "$TS$VER$TARGET_UNIX" ]; then
+  fdb_die "--catch-up-latest requires an unpinned restore"
+fi
 [ -f "$DEST" ] || fdb_die "--dest-cluster-file must name the destination cluster's file"
 [ -z "$TS" ] || [ -z "$VER" ] || fdb_die "--timestamp or --version, not both"
 [ -z "$VER" ] || [[ "$VER" =~ ^[0-9]+$ ]] || fdb_die "--version must be a number"
 [ -f "$CREDS" ] || fdb_die "$CREDS is missing: run fdb-backup.sh setup on this box"
+[[ "$VERIFY_READ" =~ ^[0-9]+$ ]] || fdb_die "--verify-read must be a number"
+# The bucket settings of the chunk check, before anything is restored.
+VERIFY_ARGS=()
+if [ "$METADATA_ONLY" = 0 ]; then
+  [ -f "$METAD_ENV" ] || fdb_die "--metad-env $METAD_ENV is missing: the chunk check needs metad's bucket settings (or --metadata-only, which does not prove the restore readable)"
+  margs=$(sed -n 's/^METAD_ARGS=//p' "$METAD_ENV" | tail -1); margs=${margs#\"}; margs=${margs%\"}
+  want=""
+  for tok in $margs; do
+    if [ -n "$want" ]; then VERIFY_ARGS+=("$want" "$tok"); want=""; continue; fi
+    case "$tok" in
+      -s3-endpoint=*|-s3-region=*|-s3-bucket=*|-s3-prefix=*|-vol-root=*|-prefix=*) VERIFY_ARGS+=("${tok%%=*}" "${tok#*=}") ;;
+      -s3-endpoint|-s3-region|-s3-bucket|-s3-prefix|-vol-root|-prefix) want=$tok ;;
+    esac
+  done
+  # Not a pipe: grep -q stops at the match, and printf's broken pipe then failed the check.
+  grep -qx -- -s3-bucket <<< "$(printf '%s\n' ${VERIFY_ARGS[@]+"${VERIFY_ARGS[@]}"})" || fdb_die "$METAD_ENV names no -s3-bucket in METAD_ARGS: the chunk check has no bucket to read"
+  if ! grep -q '^S3_ACCESS_KEY=.' "$METAD_ENV" || ! grep -q '^S3_SECRET_KEY=.' "$METAD_ENV"; then fdb_die "$METAD_ENV has no S3_ACCESS_KEY / S3_SECRET_KEY"; fi
+fi
 fdb_s3_tls
 URL=$(bash "$HERE/fdb-backup.sh" url) || fdb_die "could not read the backup URL (fdb-backup.sh url)"
 
@@ -71,10 +108,14 @@ agents=$(printf '%s' "$st" | jq -r '.cluster.layers.backup.instances_running // 
 [ "$agents" -ge 1 ] || fdb_die "no backup_agent runs against the destination: run fdb-backup.sh setup on its boxes (the agents perform the restore)"
 # Every key but the destination's own canary (its fdb-watch writes one; stop
 # platinum-fdb-watch.timer on the destination boxes for the restore).
-if cli 'getrangekeys "" "\x01platinum/backup-canary" 1' 2>/dev/null | grep -q '^`' \
-  || cli 'getrangekeys "\x01platinum/backup-canary\x00" "\xff" 1' 2>/dev/null | grep -q '^`'; then
-  fdb_die "the destination holds keys: restore only into an empty database (fdb-reset.sh)"
-fi
+# A failed read is not proof of an empty range. Check the exit status separately.
+for query in 'getrangekeys "" "\x01platinum/backup-canary" 1' \
+             'getrangekeys "\x01platinum/backup-canary\x00" "\xff" 1'; do
+  keys=$(cli "$query" 2>/dev/null) || fdb_die "could not check whether the destination holds keys"
+  if grep -q '^`' <<< "$keys"; then
+    fdb_die "the destination holds keys: restore only into an empty database (fdb-reset.sh)"
+  fi
+done
 cli 'writemode on; clear "\x01platinum/backup-canary"' >/dev/null || fdb_die "could not clear the destination's canary"
 
 # 2. the version to restore to
@@ -85,14 +126,39 @@ V=$(printf '%s\n' "$out" | sed -n 's/.*can be used to restore to version \([0-9]
 [ -n "$V" ] || fdb_die "the dry run did not name a version: $out"
 fdb_log "restoring to version $V"
 
+# The latest restore point is fixed now. Time spent replaying the backup
+# must not count as lag or hide a canary that was in the future.
+target=${TARGET_UNIX:-${PT_FDB_RESTORE_NOW:-$(date +%s)}}
+
 # 3. the destination is behind it
 D=$(read_version); [ -n "$D" ] || fdb_die "could not read the destination's version"
 [ "$D" -lt "$V" ] || fdb_die "the destination reads at $D, not below $V: it is not fresh. Wipe and configure it again (fdb-reset.sh), then restore"
 
 # 4. restore
+if [ "$CATCH_UP" = 1 ]; then
+  dest_id=$(fdb_sha256 "$DEST")
+fi
 "$FDBRESTORE" start -r "$URL" --dest-cluster-file "$DEST" --blob-credentials "$CREDS" -v "$V" -w \
   || fdb_die "fdbrestore failed (fdbrestore status --dest-cluster-file $DEST)"
 fdb_log "restore done"
+
+# A slow replay can outlast the version window. On an offline destination
+# only, optionally follow the same continuous backup once. Never start an
+# incremental restore on an existing database supplied by the operator.
+if [ "$CATCH_UP" = 1 ]; then
+  out=$("$FDBRESTORE" start "${dry[@]}" 2>&1) || fdb_die "could not resolve the next restore point"
+  next=$(printf '%s\n' "$out" | sed -n 's/.*can be used to restore to version \([0-9][0-9]*\).*/\1/p' | tail -1)
+  if [ -z "$next" ] || ! [ "$next" -gt "$V" ]; then
+    fdb_die "the backup did not advance beyond $V"
+  fi
+  target=${PT_FDB_RESTORE_NOW:-$(date +%s)}
+  [ "$(fdb_sha256 "$DEST")" = "$dest_id" ] || fdb_die "destination cluster file changed during restore"
+  # FDB applies mutations strictly newer than the per-key begin version.
+  fdb_log "catching up from $V to $next"
+  "$FDBRESTORE" start -r "$URL" --dest-cluster-file "$DEST" --blob-credentials "$CREDS" \
+    --incremental --begin-version "$V" -v "$next" -w || fdb_die "incremental restore failed"
+  V=$next
+fi
 
 # 5. version clock
 cli "advanceversion $((V + ADVANCE))" >/dev/null || fdb_die "advanceversion failed"
@@ -115,9 +181,9 @@ elif [ -n "$VER" ] && [ -z "$TARGET_UNIX" ]; then
 elif [ -z "$canary" ]; then
   fdb_log "FAIL no backup canary in the restored database (fdb-watch.sh writes it every minute)"; fail=1
 else
-  target=${TARGET_UNIX:-${PT_FDB_RESTORE_NOW:-$(date +%s)}}
   age=$((target - canary))
-  if [ "$age" -le "$MAX_AGE" ]; then fdb_log "OK   the canary is $age s older than the restore point (limit $MAX_AGE)"
+  if [ "$age" -lt 0 ]; then fdb_log "FAIL the canary is $((-age)) s newer than the restore point"; fail=1
+  elif [ "$age" -le "$MAX_AGE" ]; then fdb_log "OK   the canary is $age s older than the restore point (limit $MAX_AGE)"
   else fdb_log "FAIL the canary is $age s older than the restore point (limit $MAX_AGE): the backup was behind"; fail=1; fi
 fi
 
@@ -129,5 +195,17 @@ else
   fdb_log "FAIL metad-reach could not walk the restored store: $(printf '%s\n' "$reach" | tail -3 | tr '\n' ' ')"; fail=1
 fi
 
+if [ "$METADATA_ONLY" = 1 ]; then
+  fdb_log "SKIP chunks: --metadata-only; the metadata verified, its chunks were not checked (the restore is not proven readable)"
+elif out=$(
+    # the keys go to the check's environment only, never its arguments
+    S3_ACCESS_KEY=$(sed -n 's/^S3_ACCESS_KEY=//p' "$METAD_ENV" | tail -1) S3_SECRET_KEY=$(sed -n 's/^S3_SECRET_KEY=//p' "$METAD_ENV" | tail -1) \
+      "$SFS" metad-reach -kv fdb -cluster "$DEST" -all -verify -verify-read "$VERIFY_READ" "${VERIFY_ARGS[@]}" 2>&1); then
+  fdb_log "OK   every chunk the restored history names can be read: $(printf '%s\n' "$out" | grep 'reach verify:' | tail -1)"
+else
+  fdb_log "FAIL chunks the restored history names cannot be read (the sweep removed them after this restore point, or the bucket did not answer): $(printf '%s\n' "$out" | tail -4 | tr '\n' ' ')"; fail=1
+fi
+
 [ "$fail" = 0 ] || fdb_die "the restore did not verify"
-fdb_log "restored to version $V and verified"
+if [ "$METADATA_ONLY" = 1 ]; then fdb_log "restored to version $V; metadata verified only (chunks not checked)"
+else fdb_log "restored to version $V and verified"; fi

@@ -1,0 +1,153 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "drive-log-read-bytes",
+  "pr": 5342,
+  "commit": "b63bda2c5e9a53f759e6ca369031c73b5aceb8a8",
+  "claim": "A read of a drive's change log with 2,000 rows of 64 KiB waiting takes 34 ms, and took 481 ms: it fetches the 4 MiB it serves, not the 125 MiB that wait.",
+  "metrics": [
+    {
+      "name": "one read, 2,000 rows of 64 KiB waiting",
+      "unit": "ms",
+      "before": 480.6,
+      "after": 33.7,
+      "n_before": 27,
+      "n_after": 27,
+      "where": "bench",
+      "source": "hostReadDriveLog() in one process, 3 rounds of 9 reads that alternate between main (699567c22) and b6abde2a9 (its apps/api is that of this commit), Postgres 16 on the same machine; median of the 3 rounds' p50; both answers hash the same"
+    },
+    {
+      "name": "one read, 500 rows of 64 KiB waiting",
+      "unit": "ms",
+      "before": 125.8,
+      "after": 22.7,
+      "n_before": 27,
+      "n_after": 27,
+      "where": "bench",
+      "source": "hostReadDriveLog() in one process, 3 rounds of 9 reads that alternate between main (699567c22) and b6abde2a9 (its apps/api is that of this commit), Postgres 16 on the same machine; median of the 3 rounds' p50; both answers hash the same"
+    },
+    {
+      "name": "one read, 500 rows of 16 KiB waiting, 90 % of them the reader's own",
+      "unit": "ms",
+      "before": 36.9,
+      "after": 9.4,
+      "n_before": 27,
+      "n_after": 27,
+      "where": "bench",
+      "source": "hostReadDriveLog() in one process, 3 rounds of 9 reads that alternate between main (699567c22) and b6abde2a9 (its apps/api is that of this commit), Postgres 16 on the same machine; median of the 3 rounds' p50; both answers hash the same"
+    },
+    {
+      "name": "one read, 100 rows of 4 KiB waiting",
+      "unit": "ms",
+      "before": 4.3,
+      "after": 5.0,
+      "n_before": 27,
+      "n_after": 27,
+      "where": "bench",
+      "source": "hostReadDriveLog() in one process, 3 rounds of 9 reads that alternate between main (699567c22) and b6abde2a9 (its apps/api is that of this commit), Postgres 16 on the same machine; median of the 3 rounds' p50; both answers hash the same"
+    },
+    {
+      "name": "one read, 1 row of 4 KiB waiting",
+      "unit": "ms",
+      "before": 1.2,
+      "after": 1.3,
+      "n_before": 27,
+      "n_after": 27,
+      "where": "bench",
+      "source": "hostReadDriveLog() in one process, 3 rounds of 9 reads that alternate between main (699567c22) and b6abde2a9 (its apps/api is that of this commit), Postgres 16 on the same machine; median of the 3 rounds' p50; both answers hash the same"
+    },
+    {
+      "name": "one read, 2,000 rows of 64 KiB waiting, database 5 ms away",
+      "unit": "ms",
+      "before": 508.6,
+      "after": 48.8,
+      "n_before": 27,
+      "n_after": 27,
+      "where": "bench",
+      "source": "hostReadDriveLog() in one process, 3 rounds of 9 reads that alternate between main (699567c22) and b6abde2a9 (its apps/api is that of this commit), Postgres 16 behind a proxy that adds 5 ms a round trip; median of the 3 rounds' p50; both answers hash the same"
+    },
+    {
+      "name": "one read, 100 rows of 4 KiB waiting, database 5 ms away",
+      "unit": "ms",
+      "before": 20.7,
+      "after": 23.3,
+      "n_before": 27,
+      "n_after": 27,
+      "where": "bench",
+      "source": "hostReadDriveLog() in one process, 3 rounds of 9 reads that alternate between main (699567c22) and b6abde2a9 (its apps/api is that of this commit), Postgres 16 behind a proxy that adds 5 ms a round trip; median of the 3 rounds' p50; both answers hash the same"
+    },
+    {
+      "name": "one read, 1 row of 4 KiB waiting, database 5 ms away",
+      "unit": "ms",
+      "before": 18.2,
+      "after": 18.4,
+      "n_before": 27,
+      "n_after": 27,
+      "where": "bench",
+      "source": "hostReadDriveLog() in one process, 3 rounds of 9 reads that alternate between main (699567c22) and b6abde2a9 (its apps/api is that of this commit), Postgres 16 behind a proxy that adds 5 ms a round trip; median of the 3 rounds' p50; both answers hash the same"
+    },
+    {
+      "name": "inline bytes fetched for a page of 4 MiB with 8 MiB waiting",
+      "unit": "bytes",
+      "before": 8388612,
+      "after": 4194304,
+      "n": 1,
+      "where": "bench",
+      "source": "cd apps/api && bun test src/vol/driveLog.int.test.ts, which counts the bytes the database driver hands back; before: the same test with main's driveLog.ts"
+    },
+    {
+      "name": "sent by the database for the log reads, per MB of drive log, two sandboxes on one drive writing at once",
+      "unit": "MB",
+      "before": 3.89,
+      "after": 2.04,
+      "n_before": 2,
+      "n_after": 2,
+      "where": "local",
+      "source": "volume.drive_log_pages on a single-server install in a VM, real host agent, this branch and main by turns, 2 runs each: db.egress of the log's selects over the log's bytes in volume_drive_log. Branch 29.7 MB for 14.6 MB and 21.4 for 10.5; main 42.9 for 11.3 and 51.8 for 13.1. The wire carries bytes as hex, so 2.0 is each byte once"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/driveLog.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/driveLog.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's driveLog.ts the new test fails: expected 4194304 bytes fetched, received 8388612; the other 7 pass"
+    },
+    {
+      "id": "verify/giga/checks_volume_drive_log.py::volume.drive_log_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match volume.drive_log_pages",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "it passes on main too, 2 of 2 runs: the change is in what is fetched, not in what a user sees. It holds that both mounts still get every file"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "result": "pass",
+      "detail": "5 shapes of log, database near and 5 ms away, 3 alternating rounds of 9 reads each: both versions answer with the same entries in all 10; large pages take 34 ms where they took 481 ms, small ones cost up to 3 ms more when the database is 5 ms away.",
+      "source": "hostReadDriveLog() in one process, 3 rounds of 9 reads that alternate between main (699567c22) and b6abde2a9 (its apps/api is that of this commit), Postgres 16 on the same machine; median of the 3 rounds' p50; both answers hash the same",
+      "commit": "b63bda2c5e9a53f759e6ca369031c73b5aceb8a8"
+    },
+    {
+      "kind": "giga",
+      "result": "pass",
+      "detail": "volume.drive_log_pages passed in all 4 runs, 27.9 and 28.3 s with this branch, 28.0 and 28.3 s with main: 288 files of 48 KiB each way between two sandboxes, byte for byte. Server at 697240fd3, whose apps/api is that of this commit.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match volume.drive_log_pages",
+      "commit": "b63bda2c5e9a53f759e6ca369031c73b5aceb8a8"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "how often a read in production has more waiting than it serves",
+      "why": "no production data was read for this change"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge"
+    }
+  ],
+  "rollback": "Revert the commit. There is no setting and no migration."
+}

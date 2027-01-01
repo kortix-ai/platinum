@@ -1,0 +1,64 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-github-app-push",
+  "pr": 4982,
+  "commit": "086d295c7c9aceb7e1805094a9fe8c25a54b2da0",
+  "claim": "One push to a repository connected through the GitHub App makes 1 deployment of each app on its branch, with 0 webhooks added to the repository.",
+  "metrics": [
+    {
+      "name": "deployments made by one push signed for the GitHub App",
+      "unit": "deployments",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/apps/githubFlow.int.test.ts; before: the same test on the parent commit, where the route does not exist"
+    },
+    {
+      "name": "further deployments when that push is delivered 2 more times, by the App and by a repository webhook",
+      "unit": "deployments",
+      "after": 0,
+      "n": 2,
+      "where": "local",
+      "source": "cd apps/api && bun test src/apps/githubFlow.int.test.ts, count of app_deployments"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_github.py::apps.github_push",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_push",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the parent commit: the push answered 401 and the app has only its first deployment"
+    },
+    {
+      "id": "apps/api/src/apps/githubFlow.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/apps/githubFlow.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the parent commit the install and the first deploy pass, and the push gets a 404 that is not JSON: 0 pass, 2 fail"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "086d295c7c9aceb7e1805094a9fe8c25a54b2da0",
+      "result": "pass",
+      "detail": "apps.github_push passed in 48.7 s against a local control plane on Postgres with no hosts: a signed push queued its commit for the one app of that repository; another repository, another installation and a wrong signature queued nothing.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.github_push, run 20261225T202308-43bfc1"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the flow against github.com itself",
+      "why": "no GitHub App is set up for Apps on any lane; verify/apps_github_live.py is the check to run once one is"
+    },
+    {
+      "what": "a real build and boot of the pushed commit",
+      "why": "the test's host is a stand-in; it records the commit the build was sent and serves the VM the release made"
+    }
+  ],
+  "rollback": "Clear github.webhook_secret, which turns the route into a 503, or revert the commit. There is no migration."
+}

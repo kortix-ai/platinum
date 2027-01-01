@@ -39,6 +39,7 @@ import { db } from './db/client';
 import { orphanBackups } from './db/schema';
 import { sql } from 'drizzle-orm';
 import { s3Cfg, makeClient } from './s3';
+import { CPU_MAX_WITHOUT_GPU, RAM_MAX_MB_WITHOUT_GPU } from './gpu';
 
 type BackupObject = { key: string; sizeBytes: number; modifiedAt: Date | null };
 
@@ -169,6 +170,47 @@ export function backupPrefixesFor(cfg: { prefix: string }, reportedKeys: Iterabl
   return [...out];
 }
 
+/** One text[] bind parameter, every element quoted and escaped: the encoding of scheduler.ts pgTextArray, kept
+ *  local so this module does not import the scheduler. A JS array spliced straight into drizzle's sql`` becomes
+ *  one parameter per element in parentheses, `($1, $2)`: with two or more ids a row ("cannot cast type record to
+ *  text[]"), with one a bare string ("malformed array literal"). Every scan that found an orphan failed. */
+const textArrayLiteral = (xs: string[]) => `{${xs.map((x) => `"${x.replace(/["\\]/g, '\\$&')}"`).join(',')}}`;
+
+/** The one org each sandbox id was billed to, or null when it was billed to several (never guessed). Ids with
+ *  no billing row are absent from the map. */
+export async function billedOrgOf(ids: string[]): Promise<Map<string, string | null>> {
+  const orgOf = new Map<string, string | null>();
+  if (!ids.length) return orgOf;
+  const owners = await db.execute(sql`
+    SELECT sandbox_id, array_agg(DISTINCT org_id) AS orgs
+      FROM billing_events WHERE sandbox_id = ANY(${textArrayLiteral(ids)}::text[]) GROUP BY sandbox_id`) as any[];
+  for (const r of owners) {
+    const orgs = (r.orgs ?? []) as string[];
+    orgOf.set(r.sandbox_id as string, orgs.length === 1 ? orgs[0] : null);
+  }
+  return orgOf;
+}
+
+/** Record one orphaned backup object, or move its last_seen_at. True when this call is the first sighting.
+ *  The object's LastModified is bound as an ISO string: drizzle's postgres-js driver replaces the client's
+ *  timestamp serializers with a pass-through (drizzle-orm postgres-js/driver.js), so a JS Date reaches the wire
+ *  unencoded and postgres.js refuses it ("The \"string\" argument must be of type string ... Received an instance
+ *  of Date"), with or without a ::timestamptz cast. That failed every scan that found an orphan (Dev, 2026-12-11). */
+export async function recordOrphanBackup(
+  o: { key: string; sandboxId: string; sizeBytes: number; modifiedAt: Date | null },
+  bucket: string | null, orgId: string | null,
+): Promise<boolean> {
+  const res = await db.execute(sql`
+    INSERT INTO ${orphanBackups} (s3_key, sandbox_id, bucket, size_bytes, org_id, object_modified_at)
+    VALUES (${o.key}, ${o.sandboxId}, ${bucket}, ${o.sizeBytes},
+            ${orgId}, ${o.modifiedAt ? o.modifiedAt.toISOString() : null}::timestamptz)
+    ON CONFLICT (s3_key) DO UPDATE
+       SET last_seen_at = NOW(), size_bytes = EXCLUDED.size_bytes,
+           org_id = COALESCE(${orphanBackups}.org_id, EXCLUDED.org_id)
+    RETURNING (xmax = 0) AS inserted`) as any[];
+  return !!res[0]?.inserted;
+}
+
 /**
  * List the bucket, diff against the DB, and record what has no row. Idempotent:
  * re-seeing an orphan only moves last_seen_at, so the retention clock is set by
@@ -193,27 +235,11 @@ export async function scanOrphanBackups(): Promise<{ scanned: number; orphans: n
   // deletion ledger on both ids where both exist, and no sandbox_id anywhere in
   // the table is billed to more than one org. An id that IS ambiguous stays
   // NULL here and is refused by adopt rather than guessed.
-  const ids = orphans.map(o => o.sandboxId);
-  const owners = await db.execute(sql`
-    SELECT sandbox_id, array_agg(DISTINCT org_id) AS orgs
-      FROM billing_events WHERE sandbox_id = ANY(${ids}::text[]) GROUP BY sandbox_id`) as any[];
-  const orgOf = new Map<string, string | null>();
-  for (const r of owners) {
-    const orgs = (r.orgs ?? []) as string[];
-    orgOf.set(r.sandbox_id as string, orgs.length === 1 ? orgs[0] : null);
-  }
+  const orgOf = await billedOrgOf(orphans.map(o => o.sandboxId));
 
   let firstSeen = 0;
   for (const o of orphans) {
-    const res = await db.execute(sql`
-      INSERT INTO ${orphanBackups} (s3_key, sandbox_id, bucket, size_bytes, org_id, object_modified_at)
-      VALUES (${o.key}, ${o.sandboxId}, ${cfg.bucket}, ${o.sizeBytes},
-              ${orgOf.get(o.sandboxId) ?? null}, ${o.modifiedAt ?? null})
-      ON CONFLICT (s3_key) DO UPDATE
-         SET last_seen_at = NOW(), size_bytes = EXCLUDED.size_bytes,
-             org_id = COALESCE(${orphanBackups}.org_id, EXCLUDED.org_id)
-      RETURNING (xmax = 0) AS inserted`) as any[];
-    if (res[0]?.inserted) firstSeen++;
+    if (await recordOrphanBackup(o, cfg.bucket, orgOf.get(o.sandboxId) ?? null)) firstSeen++;
   }
   const bytes = orphans.reduce((a, o) => a + o.sizeBytes, 0);
   console.log(`[orphan-backups] scan: ${objects.length} objects, ${orphans.length} with no sandboxes row (${bytes} bytes), ${firstSeen} newly recorded`);
@@ -261,7 +287,10 @@ async function claimForAdopt(tx: { execute: (q: any) => Promise<any> }, s3Key: s
  * NOT wired into the reconciler, and deliberately so: "the system cannot
  * silently destroy them" is the requirement, and a background loop deleting
  * customer backups is the definition of silent. An operator invokes this, sees
- * the plan, and runs it again with dryRun:false.
+ * the plan, and runs it again with dryRun:false. The one schedule is the
+ * operator's own decision: storage.org_erasure = on runs the scan and this reap
+ * daily (orgErasure.ts orphanBackupSweep, audited as system.orphan_backups_swept),
+ * because a backup no row owns has no other expiry and the DPA promises one.
  *
  * Each key is re-checked against the DB in the same breath as its delete. The
  * manifest can be minutes stale, and in that window an adopt (or a restore that
@@ -316,8 +345,27 @@ export async function reapOrphanBackups(opts: { dryRun: boolean; limit?: number 
   return { deleted, bytes, skipped, failed, candidates: candidates.length };
 }
 
+/**
+ * How many GPUs the billing records prove a sandbox had, or null when it had
+ * some and they do not say how many. A compute segment holds the count. A
+ * minute row holds only GPU-seconds, and a size no sandbox without a GPU can
+ * have (gpu.ts) says no more than that there was one.
+ */
+async function provenGpus(sandboxId: string, sizeClasses: (string | null)[]): Promise<number | null> {
+  const [r] = await db.execute(sql`
+    SELECT (SELECT array_agg(DISTINCT gpus) FROM billing_usage_segments WHERE sandbox_id = ${sandboxId} AND gpus > 0) AS counts,
+           EXISTS (SELECT 1 FROM billing_events WHERE sandbox_id = ${sandboxId} AND gpu_secs > 0) AS used`) as any[];
+  const counts = (r?.counts ?? []) as number[];
+  if (counts.length === 1) return Number(counts[0]);
+  const big = sizeClasses.some((c) => {
+    const s = specFromSizeClasses([c]);
+    return !!s && (s.cpu > CPU_MAX_WITHOUT_GPU || s.ramMb > RAM_MAX_MB_WITHOUT_GPU);
+  });
+  return counts.length || r?.used || big ? null : 0;
+}
+
 type AdoptResult =
-  | { ok: true; sandboxId: string; orgId: string; cpu: number; ramMb: number; diskGb: number; s3Key: string }
+  | { ok: true; sandboxId: string; orgId: string; cpu: number; ramMb: number; diskGb: number; gpus: number; s3Key: string }
   | { ok: false; status: number; code: string; error: string };
 
 /**
@@ -368,10 +416,22 @@ export async function adoptOrphanBackup(args: {
 
   const classRows = await db.execute(sql`
     SELECT DISTINCT size_class FROM billing_events WHERE sandbox_id = ${sandboxId}`) as any[];
-  const spec = specFromSizeClasses(classRows.map(r => r.size_class as string | null));
+  const classes = classRows.map(r => r.size_class as string | null);
+  const spec = specFromSizeClasses(classes);
   if (!spec) {
     return { ok: false, status: 409, code: 'spec_unprovable',
       error: `no billing row proves cpu/ram/disk for ${sandboxId} — rebuild the row by hand` };
+  }
+  // Without its GPUs in the row, the restore would boot it on a host that has none.
+  const gpus = await provenGpus(sandboxId, classes);
+  if (gpus === null) {
+    return { ok: false, status: 409, code: 'gpus_unprovable',
+      error: `${sandboxId} (${spec.cpu} vCPU, ${spec.ramMb} MB) had a GPU, and no billing record proves how many — rebuild the row by hand` };
+  }
+  // Its gpu_type went with its row, and no record tells a sandbox that had none: untyped, it could boot on another model.
+  if (gpus > 0) {
+    return { ok: false, status: 409, code: 'gpu_type_unprovable',
+      error: `${sandboxId} had ${gpus} GPU(s), and no record proves which gpu_type it asked for, if any — rebuild the row by hand` };
   }
 
   // The template gate is the cross-org guard on the one operator-supplied
@@ -403,10 +463,10 @@ export async function adoptOrphanBackup(args: {
   const adopted = await db.transaction(async (tx) => {
     if (!await claimForAdopt(tx, row.s3_key)) return false;
     await tx.execute(sql`
-      INSERT INTO sandboxes (id, org_id, template_id, state, cpu, ram_mb, disk_gb,
+      INSERT INTO sandboxes (id, org_id, template_id, state, cpu, ram_mb, disk_gb, gpus,
                              backup_state, backup_s3_bucket, backup_s3_key, backup_size_bytes,
                              deleted_at, error_message)
-      VALUES (${sandboxId}, ${orgId}, ${templateId}, 'stopped', ${spec.cpu}, ${spec.ramMb}, ${spec.diskGb},
+      VALUES (${sandboxId}, ${orgId}, ${templateId}, 'stopped', ${spec.cpu}, ${spec.ramMb}, ${spec.diskGb}, ${gpus},
               'completed', ${row.bucket ?? null}, ${row.s3_key}, ${Number(row.size_bytes)},
               NOW(), 'adopted orphan backup: row was hard-deleted by the failed-start purge')`);
     return true;
@@ -416,5 +476,5 @@ export async function adoptOrphanBackup(args: {
       error: `${row.s3_key} was reaped or adopted while this adopt ran — scan again before retrying` };
   }
   console.log(`[orphan-backups] adopted ${sandboxId} for ${orgId} from ${row.s3_key}`);
-  return { ok: true, sandboxId, orgId, cpu: spec.cpu, ramMb: spec.ramMb, diskGb: spec.diskGb, s3Key: row.s3_key };
+  return { ok: true, sandboxId, orgId, cpu: spec.cpu, ramMb: spec.ramMb, diskGb: spec.diskGb, gpus, s3Key: row.s3_key };
 }

@@ -2,10 +2,12 @@
 e2e-30 12-13; incident-reliability processes)."""
 from __future__ import annotations
 
+import json
+import os
 import time
 
 import gutil as g
-from core import Fail, check
+from core import Fail, Skip, check, request_pause
 
 
 def _exec_raw(ctx, sid, body, timeout=90):
@@ -25,6 +27,100 @@ def exit_code_streams(ctx):
     code, r, _ = _exec_raw(ctx, sid, {"cmd": ["sh", "-c", "echo OUT; echo ERR >&2"], "timeout_ms": 5000})
     if not str(r.get("stdout", "")).startswith("OUT") or not str(r.get("stderr", "")).startswith("ERR"):
         raise Fail(f"streams mixed or lost: stdout={str(r.get('stdout'))[:40]!r} stderr={str(r.get('stderr'))[:40]!r}")
+
+
+# Long commands over one /exec are an org setting, off by default (flags.exec_long_stream; one org:
+# limits.org_overrides[org].execLongStream). The check turns it on for its own org.
+LONG_FIELD = "execLongStream"
+CONFIG_SETTLE_S = 45  # app_config refreshes every 20 s on every control-plane node (config.ts REFRESH_MS)
+RESTORE_SETTLE_S = 25  # after the restore, so the serial checks that follow do not run under the setting
+
+
+def _operator_key(ctx):
+    """The target's operator credential (meta.admin_key_file), read, never printed; None without one."""
+    p = ctx.t.meta.get("admin_key_file")
+    if not p or not os.path.exists(os.path.expanduser(p)):
+        return None
+    return open(os.path.expanduser(p)).read().strip() or None
+
+
+def _org_override(ctx, admin, org, body):
+    code, b = g.raw(ctx, "PATCH", f"/internal/admin/org-overrides/{org}", data=json.dumps(body).encode(),
+                    headers={"Authorization": f"Bearer {admin}", "Content-Type": "application/json"},
+                    auth=False, retry_429=False, timeout=30)
+    b = g.jbody(b)
+    if code != 200 or not isinstance(b, dict):
+        raise Fail(f"PATCH /internal/admin/org-overrides/{org} {body} -> {code}: {str(b)[:200]}")
+    return b
+
+
+@check("exec.long_command_streams", "exec", cost="heavy", needs=("fleet",))
+def long_command_streams(ctx):
+    """With long commands on for the org, a command past the edge's ~90 s header cut runs to its end
+    over one /exec: `sleep 100; echo done` at timeout_ms 150000 answers 200, x-pt-exec-streamed: 1,
+    keepalive whitespace, then stdout `done` and exit 0. Off (the default) it is clamped to 85 s and
+    times out. The operator key turns the org's execLongStream on and puts it back after; Skip without
+    it. Heavy tier, in parallel: its sleep needs no host to itself, and a check of the same org that runs while
+    the setting is on sees what it would without it: only an exec asking for more than 85 s is streamed, it
+    still answers 200 with the same JSON after keepalive whitespace (gutil.jbody parses through it), and no
+    check asserts the 85 s clamp. Serial in the light tier it added ~3 min to every PR's lane run."""
+    admin = _operator_key(ctx)
+    if not admin:
+        raise Skip("needs the operator key (meta.admin_key_file) to turn on long commands "
+                   f"({LONG_FIELD}) for this org")
+    code, me, _ = ctx.req("GET", "/v1/me")
+    org = me.get("orgId") if code == 200 and isinstance(me, dict) else None
+    if not org:
+        raise Fail(f"GET /v1/me -> {code}: {str(me)[:160]}")
+    old = _org_override(ctx, admin, org, {"set": {LONG_FIELD: True}}).get("old") or {}
+    ctx.note(f"{LONG_FIELD} set for {org} (was {old.get(LONG_FIELD, 'unset')!r})")
+    failed = False
+    try:
+        settle_until = time.monotonic() + CONFIG_SETTLE_S
+        sid, _ = ctx.create()
+        request_pause(ctx, max(0.0, settle_until - time.monotonic()))
+        hdrs = {}
+        t0 = time.time()
+        code, body = g.raw(ctx, "POST", f"/v1/sandboxes/{sid}/exec",
+                           data=json.dumps({"cmd": "sleep 100; echo done", "timeout_ms": 150000}).encode(),
+                           headers={"Content-Type": "application/json"}, timeout=200, response_headers=hdrs)
+        el = time.time() - t0
+        ctx.time("long_exec_wall", el * 1000)
+        if code != 200:
+            raise Fail(f"sleep 100 at timeout_ms=150000 -> HTTP {code} after {el:.1f}s: {body[:200]!r}")
+        if hdrs.get("x-pt-exec-streamed") != "1":
+            raise Fail(f"no x-pt-exec-streamed: 1 header (got {hdrs.get('x-pt-exec-streamed')!r}) after {el:.1f}s: "
+                       f"{body[:200]!r}")
+        if not body[:1].isspace():
+            raise Fail(f"a streamed answer must open with keepalive whitespace: {body[:40]!r}")
+        b = g.jbody(body)
+        if not isinstance(b, dict):
+            raise Fail(f"the streamed body is not one JSON value: {body[:200]!r}")
+        r = b.get("result") or {}
+        if r.get("exit_code") != 0 or str(r.get("stdout", "")).strip() != "done":
+            raise Fail(f"after {el:.1f}s: exit_code={r.get('exit_code')!r} stdout={str(r.get('stdout'))[:60]!r} "
+                       f"error={b.get('error')!r} code={b.get('code')!r} timeout_ms={b.get('timeout_ms')!r}")
+        if b.get("timeout_ms_clamped"):
+            raise Fail(f"timeout_ms 150000 was clamped to {b.get('timeout_ms')}")
+        if el < 99:
+            raise Fail(f"answered in {el:.1f}s, before `sleep 100` could have finished")
+        ctx.metric("keepalive_bytes", len(body) - len(body.lstrip()))
+    except BaseException:
+        failed = True
+        raise
+    finally:
+        # A failed restore must not replace the check's own failure: it is recorded and the original
+        # propagates. With nothing else wrong, a setting left on is the failure.
+        try:
+            _org_override(ctx, admin, org, {"set": {LONG_FIELD: old[LONG_FIELD]}} if LONG_FIELD in old
+                          else {"unset": [LONG_FIELD]})
+        except Exception as e:  # noqa: BLE001
+            ctx.metric("restore_failed", str(e)[:300])
+            ctx.note(f"restoring {LONG_FIELD} for {org} failed: {e}")
+            if not failed:
+                raise
+        else:
+            request_pause(ctx, RESTORE_SETTLE_S)
 
 
 @check("exec.timeout_honoured", "exec")

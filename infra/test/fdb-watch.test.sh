@@ -36,10 +36,12 @@ cat > "$T/bin/df" <<EOF
 echo "Filesystem 1024-blocks Used Available Capacity Mounted"
 echo "/dev/md1 1048576000 0 \$(cat "$T/dfree") 0% /var/platinum/data"
 EOF
-printf '#!/bin/sh\nprintf "%%s | %%s\\n" "$1" "$2" >> "%s/alerts"\n' "$T" > "$T/bin/alert"
+# The alert stand-in records what it delivered; while $T/alert_down exists every
+# destination refuses (exit 1) and nothing is delivered.
+printf '#!/bin/sh\n[ -f "%s/alert_down" ] && { echo x >> "%s/alert_tries"; exit 1; }\nprintf "%%s | %%s\\n" "$1" "$2" >> "%s/alerts"\n' "$T" "$T" "$T" > "$T/bin/alert"
 chmod +x "$T/bin/"*
 
-reset() { rm -rf "$T/state" "$T/alerts" "$T/fdbcli.calls" "$T/status_rc" "$T"/active.* "$T"/enabled.*; cp "$BASE" "$T/status"; echo 838860800 > "$T/dfree"; }
+reset() { rm -rf "$T/state" "$T/alerts" "$T/alert_down" "$T/alert_tries" "$T/fdbcli.calls" "$T/status_rc" "$T"/active.* "$T"/enabled.*; cp "$BASE" "$T/status"; echo 838860800 > "$T/dfree"; }
 mutate() { jq "$1" "$BASE" > "$T/status"; }
 run() { env -u INVOCATION_ID PT_FDB_WATCH_STATE="$T/state" PT_FDB_WATCH_FDBCLI="$T/bin/fdbcli" PT_FDB_WATCH_SYSTEMCTL="$T/bin/systemctl" \
           PT_FDB_WATCH_DF="$T/bin/df" PT_FDB_WATCH_ALERT="$T/bin/alert" PT_FDB_WATCH_NOW="${2:-$NOW}" PT_FDB_PRIVATE_IP="${1:-10.0.0.1}" \
@@ -111,6 +113,15 @@ run 10.0.0.1 $((NOW + 1900)) >/dev/null
 [ "$(alerts)" = 2 ] && pass "it is resent after 30 min" || fail "resend: $(alerts)"
 cp "$BASE" "$T/status"; OUT=$(run 10.0.0.1 $((NOW + 1960)))
 [ ! -e "$T/state/alerts/commit_latency" ] && echo "$OUT" | grep -q 'cleared: commit_latency' && pass "a cleared alert is logged and forgotten" || fail "clear: $OUT"
+
+# 9. A failed delivery is not a sent alert: it is retried after 5 min, not 30.
+reset; mutate '.cluster.latency_probe.commit_seconds = 0.9'; touch "$T/alert_down"
+OUT=$(run); [ "$(alerts)" = 0 ] && echo "$OUT" | grep -q 'alert delivery failed for commit_latency' \
+  && pass "a delivery no destination accepted is logged, not recorded as sent" || fail "failed delivery: $OUT"
+run 10.0.0.1 $((NOW + 60)) >/dev/null; [ "$(wc -l < "$T/alert_tries" | tr -d ' ')" = 1 ] && pass "it is not retried every minute" || fail "retry storm: $(wc -l < "$T/alert_tries")"
+rm -f "$T/alert_down"; run 10.0.0.1 $((NOW + 300)) >/dev/null
+[ "$(alerts)" = 1 ] && pass "once a destination is back, the outstanding alert goes out after 5 min, before the 30 min repeat" || fail "retry: $(alerts)"
+run 10.0.0.1 $((NOW + 400)) >/dev/null; [ "$(alerts)" = 1 ] && pass "a delivered alert then waits the full 30 min" || fail "after retry: $(alerts)"
 
 # 7. A real cluster's status json is bigger than one exec argument may be (Linux: 128 KiB).
 # 27 processes, each carrying ~8 KB of fields the watch does not read, like a 7.3 cluster's.

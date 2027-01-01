@@ -1,0 +1,141 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "org-spawn-limits",
+ "pr": 4066,
+ "commit": "ec7d7184d07f09a074a636677e2a6accf2cf69ae",
+ "claim": "An org with its own limits gets bursts of creates (40 from one IP, 100 through the spawn slots) and of writes (100 at once) admitted whole; off unless set.",
+ "metrics": [
+  {
+   "name": "creates refused by the spawn rate buckets, of 40 sent at once from one IP by an org with spawnIpBurst 50",
+   "unit": "requests",
+   "before": 20,
+   "after": 0,
+   "n_before": 1,
+   "n_after": 1,
+   "where": "local",
+   "source": "cd apps/api && W=$(git rev-parse --show-toplevel) bun test ~/dev/sbx-bench/measure/spawn_measure.test.ts (drives orgSpawnLimits + spawnAdmit as spawnThrottled does, and withSpawnSlot with 50 ms bodies, PT_SPAWN_TX_MAX 22 clamped to the test pool's 6 slots; org override spawnIpBurst 50 / spawnIpRatePerS 1, burst room as spawnBurstQueue passes it): main df4edce6d refused 20 (the override is ignored), this branch ec7d7184d refused 0; an org with no override is refused 20 on both"
+  },
+  {
+   "name": "creates shed with 503 spawn_busy at the spawn slots, of 100 sent at once, for an org with spawnBurstQueue",
+   "unit": "requests",
+   "before": 30,
+   "after": 0,
+   "n_before": 3,
+   "n_after": 3,
+   "where": "local",
+   "source": "cd apps/api && W=$(git rev-parse --show-toplevel) bun test ~/dev/sbx-bench/measure/spawn_measure.test.ts (drives orgSpawnLimits + spawnAdmit as spawnThrottled does, and withSpawnSlot with 50 ms bodies, PT_SPAWN_TX_MAX 22 clamped to the test pool's 6 slots; org override spawnIpBurst 50 / spawnIpRatePerS 1, burst room as spawnBurstQueue passes it): main df4edce6d shed 30, 30, 30; this branch shed 0, 0, 0 with burst room and 30, 30, 30 without it (the default is unchanged)"
+  },
+  {
+   "name": "writes refused by the org write bucket, of 100 sent at once, org with mutBurst 200 / mutRatePerS 100",
+   "unit": "requests",
+   "before": 40,
+   "after": 0,
+   "n_before": 1,
+   "n_after": 1,
+   "where": "local",
+   "source": "cd apps/api && bun test src/orgMutLimits.test.ts, test 'the bucket the request path checks' (100 orgMutationCheck calls at one instant, the platform's 20/s burst 60): this branch refuses 40 for an org with no entry and 0 for the granted org; with main df4edce6d's orgMutationLimit.ts the granted org is refused 40 (Expected 0, Received 40)"
+  },
+  {
+   "name": "creates refused (429) of 40 sent at once from one IP, body failing validation",
+   "unit": "requests",
+   "before": 20,
+   "n_before": 3,
+   "where": "dev",
+   "source": "PT_KEY=(~/.config/pt-climb/dev.key) python3 -I burst_invalid.py https://api-dev.platinum.dev 40 (scratch: 40 threads POST /v1/sandboxes {\"cpu\": \"not-a-number\"}), main deployed on Dev 2026-12-04 21:12-21:14Z: refused 19, 20, 20; every 429 bucket ip, burst 20, limit_per_s 5; every admitted one 400 bad_request"
+  },
+  {
+   "name": "TTI of a 40-sandbox node:22 burst on Dev with the platform limits, p95",
+   "unit": "ms",
+   "before": 5476,
+   "n_before": 40,
+   "where": "dev",
+   "source": "an external TTI benchmark harness (tti.bench.ts, image node:22) --iterations 40 --concurrency 40 --no-ingest, 2026-12-04 ~20:52Z: p50 3537, p95 5476, max 8413; CP journal 20:53:50-20:54:12 for the split-probe burst: POST /v1/sandboxes 40x201 and 22x429"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/orgSpawnLimits.test.ts (8 tests)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/orgSpawnLimits.test.ts: 8 pass at c5f8f5177ae3 (bun 1.3.14)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main the module has no orgSpawnLimits export and the override validator ignores the fields: the import fails and no case runs"
+  },
+  {
+   "id": "apps/api/src/rateLimit.spawn.test.ts (12 tests, 2 new)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/rateLimit.spawn.test.ts: 12 pass at c5f8f5177ae3",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with main's rateLimit.ts: 11 pass, 1 fail, (fail) spawnAdmit > a denial names the bucket key that refused it"
+  },
+  {
+   "id": "verify/giga/checks_spawn_limits.py::limits.spawn_ip_burst_per_org",
+   "kind": "giga",
+   "command": "Benchmaxxer / dynamic on this PR's head (the load lane; required for merge). Not run when this file was committed: it needs this code on a control plane. python3 -c 'import giga; giga.load_checks()' registers it",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "main's ORG_OVERRIDE_PATCH_FIELDS lacks the fields, so the grant PATCH is refused and the check fails before the burst"
+  },
+  {
+   "id": "apps/api/src/spawnAdmission.test.ts (16 tests)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/spawnAdmission.test.ts: 16 pass (bun 1.3.14)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main df4edce6d, 'with burst room (spawnBurstQueue) the same burst is admitted whole' fails: 30 of 100 shed"
+  },
+  {
+   "id": "apps/api/src/orgSpawnBurstQueue.test.ts (2 tests)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/orgSpawnBurstQueue.test.ts: 2 pass",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main the resolver does not exist (import fails)"
+  },
+  {
+   "id": "apps/api/src/orgMutLimits.test.ts (4 tests)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/orgMutLimits.test.ts: 4 pass (bun 1.3.14)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with main's orgMutationLimit.ts: 'the bucket the request path checks' fails, Expected 0, Received 40"
+  },
+  {
+   "id": "verify/giga/checks_spawn_limits.py::limits.org_write_burst_per_org",
+   "kind": "giga",
+   "command": "Benchmaxxer / dynamic on this PR's head (the load lane; required for merge): org B with mutBurst 200, 100 POST /exec at once to a missing sandbox (404 past the bucket, nothing created). Not run when this file was committed: it needs this code on a control plane",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main the platform bucket (burst 60) refuses about 40 of the 100"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "c5f8f5177ae3ae64257552773807bc5555c15c4f",
+   "result": "pass",
+   "detail": "bun test of orgSpawnLimits, rateLimit.spawn, rateLimit.spawnEscapeHatch, rateLimit, spawnLockSkip: 64 pass; config.validate, configWriters.lint, browsers/limits, spawnAdmission, spawnInflightGate: 52 pass; tsc --noEmit -p apps/api clean",
+   "source": "the commands in tests[], run on this commit on the PTXP box (Linux, bun 1.3.14)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the pre-prod gate on this head",
+   "why": "the release gate runs on staging's head; this PR is not on staging yet"
+  },
+  {
+   "what": "TTI of a 100-sandbox burst from one IP with the client org's override",
+   "why": "needs the change deployed and the override set; Dev's org pool (96 GB, 50 in flight) caps a burst at 40"
+  }
+ ],
+ "rollback": "Revert this PR, or unset the org's spawnIpBurst / spawnIpRatePerS / spawnRatePerS / spawnBurst / spawnBurstQueue / mutRatePerS / mutBurst: an org with none of them (every org today) is limited exactly as on main, and flags.spawn_burst_queue defaults off.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4066",
+  "apps/api/src/config.ts",
+  "apps/api/src/rateLimit.ts",
+  "apps/api/src/api/sandboxes.ts",
+  "verify/giga/checks_spawn_limits.py",
+  "apps/api/src/spawnAdmission.ts"
+ ]
+}

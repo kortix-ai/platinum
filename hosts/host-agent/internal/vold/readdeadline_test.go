@@ -123,10 +123,7 @@ func TestGuestReadOfAStalledBlockFailsWithinItsDeadline(t *testing.T) {
 // A fetch's first waiter that gives up returns at once; the fetch goes on
 // and a panic in it is an error for every waiter, not a crash.
 func TestL1EnsureWaiterReturnsOnItsDeadline(t *testing.T) {
-	l1, err := NewL1(filepath.Join(t.TempDir(), "l1"), 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	l1 := openScanned(t, filepath.Join(t.TempDir(), "l1"))
 	raw := bytes.Repeat([]byte{1}, BlockSize)
 	sha := sum(raw).String()
 	release := make(chan struct{})

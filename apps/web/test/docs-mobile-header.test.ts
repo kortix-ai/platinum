@@ -29,14 +29,11 @@ function placement(cls: string) {
   return { top: rule(top), phone: rule(media) };
 }
 
-test('the layout puts no element of its own in the grid; the automation note lives in the sidebar foot', () => {
-  // The note was a strip in the grid's header cell above every page until 2026-11-30 (owner call): it now sits in
-  // the sidebar's footer, which Fumadocs renders on desktop and in the phone's menu drawer, so nothing of ours
-  // competes with fumadocs' header for a grid cell any more.
+test('the layout puts no element of its own in the grid, and the sidebar foot has no automation note', () => {
+  // The automation policy stays machine-facing (/automation.md, response headers); the docs page shows nothing of it.
   assert.deepEqual(gridChildren(LAYOUT).map((k) => k.tag), []);
   const footer = LAYOUT.slice(LAYOUT.indexOf('footer: ('), LAYOUT.indexOf('</DocsLayout>'));
-  assert.match(footer, /aria-label="Automation guidance"/);
-  assert.match(footer, /\{AUTOMATION_POLICY\}/);
+  assert.doesNotMatch(footer, /AUTOMATION_POLICY|Automation guidance/);
 });
 
 test('every element the layout puts in the grid has a cell from docs.css, on desktop and below md', () => {

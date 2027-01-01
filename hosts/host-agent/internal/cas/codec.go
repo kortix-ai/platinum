@@ -105,6 +105,18 @@ var (
 	zstdDec     *zstd.Decoder
 )
 
+// zstdEncodeMax bounds the chunks this process compresses at once, as
+// zstdDecodeMax does for decompression.
+const zstdEncodeMax = 16
+
+// zstdEncodeConcurrency is the encoder's slot count. It was 1, so every
+// upload worker queued for one core. Half the cores, not all of them: the
+// host also runs sandboxes, and an upload on every core doubles how long
+// their slowest 1% of short bursts take.
+func zstdEncodeConcurrency() int {
+	return min(zstdEncodeMax, max(1, runtime.GOMAXPROCS(0)/2))
+}
+
 func getZstdEnc() *zstd.Encoder {
 	zstdEncOnce.Do(func() {
 		// SpeedDefault (level 3) on a 1 MiB chunk: ~250 MiB/s/core
@@ -117,7 +129,7 @@ func getZstdEnc() *zstd.Encoder {
 		// call is self-contained and the larger window would just sit idle.
 		e, err := zstd.NewWriter(nil,
 			zstd.WithEncoderLevel(zstd.SpeedDefault),
-			zstd.WithEncoderConcurrency(1),
+			zstd.WithEncoderConcurrency(zstdEncodeConcurrency()),
 			zstd.WithLowerEncoderMem(true),
 		)
 		if err != nil {

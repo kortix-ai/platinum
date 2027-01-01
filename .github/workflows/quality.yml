@@ -77,7 +77,7 @@ jobs:
         # over it: "Ineffective mark-compacts near heap limit".
         env:
           NODE_OPTIONS: --max-old-space-size=4096
-        run: bun install && bunx tsc --noEmit
+        run: bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh" && bunx tsc --noEmit
 
   edge-typecheck:
     needs: changes
@@ -89,7 +89,7 @@ jobs:
         with: { bun-version: 1.4.2 }
       - name: tsc --noEmit (apps/edge)
         working-directory: apps/edge
-        run: bun install && bunx tsc --noEmit
+        run: bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh" && bunx tsc --noEmit
 
   sdk-py-typecheck:
     needs: changes
@@ -108,8 +108,15 @@ jobs:
         working-directory: packages/sdk-py
         run: |
           python -m pip install --upgrade pip
-          pip install -e '.[test,openai-agents,deepagents,pydantic-ai,adk]' mypy
-          python -m mypy platinum/__init__.py platinum/aio.py platinum/openai_agents.py platinum/deepagents.py platinum/pydantic_ai.py platinum/adk.py
+          pip install -e '.[test,openai-agents,deepagents,pydantic-ai,adk,inspect-ai,smolagents]' mypy
+          python -m mypy platinum/__init__.py platinum/aio.py platinum/openai_agents.py platinum/deepagents.py platinum/pydantic_ai.py platinum/adk.py platinum/inspect_ai.py platinum/smolagents.py
+      - name: mypy --strict (packages/sdk-py platinum/browser_use.py)
+        working-directory: packages/sdk-py
+        run: |
+          # Its own venv: browser-use pins pydantic-ai-slim==2.66.0, which the pydantic-ai extra above cannot share.
+          python -m venv "$RUNNER_TEMP/sdk-py-browser-use"
+          "$RUNNER_TEMP/sdk-py-browser-use/bin/python" -m pip install -e '.[browser-use]' mypy
+          "$RUNNER_TEMP/sdk-py-browser-use/bin/python" -m mypy platinum/browser_use.py
 
   web:
     needs: changes
@@ -122,7 +129,7 @@ jobs:
       - name: lint + typecheck (apps/web)
         working-directory: apps/web
         run: |
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh"
           bun run lint
           bun run typecheck
 
@@ -131,12 +138,12 @@ jobs:
     # warns, and the job is continue-on-error. On a push it gated nothing yet
     # cost the main pipeline ~460-490 s of its database lane (2026-10-02:
     # 493 s of a 662 s quality run), re-running every apps/api test file just
-    # for this report. It runs where the report is read: on ready pull
-    # requests (the sticky comment), nightly on main (the lcov artifact) and
-    # on demand.
-    # Admission is `changes`'s (skipped unless admitted, and so is this job).
+    # for this report. It runs nightly on main (the lcov artifact) and on
+    # demand. On a pull request the sticky comment comes from tests.yml's
+    # api-coverage, which merges the lcov api-unit and api-int write as they
+    # run: this job re-ran those same files (~1100 s of a 4-vCPU runner).
     needs: changes
-    if: github.event_name != 'push' && needs.changes.outputs.api == 'true'
+    if: (github.event_name == 'schedule' || github.event_name == 'workflow_dispatch') && needs.changes.outputs.api == 'true'
     runs-on: ${{ vars.CI_RUNNER_M || 'ubuntu-latest' }}
     continue-on-error: true # informational; ratchet via MIN_COVERAGE below
     permissions:
@@ -151,8 +158,10 @@ jobs:
           POSTGRES_DB: platinum_test
         ports: ['5432:5432']
         options: >-
-          --health-cmd pg_isready
+          --health-cmd "pg_isready -h 127.0.0.1"
           --health-interval 5s
+          --health-start-period 30s
+          --health-start-interval 1s
           --health-timeout 5s
           --health-retries 10
           --tmpfs /var/lib/postgresql/data
@@ -170,7 +179,7 @@ jobs:
         # under-report coverage.
         run: |
           set -euo pipefail
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh"
           bun run db:migrate
           for f in migrations/*.sql; do
             [ "$f" = "migrations/bauth_cutover.sql" ] && continue
@@ -273,8 +282,10 @@ jobs:
           POSTGRES_DB: platinum_test
         ports: ['5432:5432']
         options: >-
-          --health-cmd pg_isready
+          --health-cmd "pg_isready -h 127.0.0.1"
           --health-interval 5s
+          --health-start-period 30s
+          --health-start-interval 1s
           --health-timeout 5s
           --health-retries 10
           --tmpfs /var/lib/postgresql/data
@@ -293,7 +304,7 @@ jobs:
         continue-on-error: true
         run: |
           set -euo pipefail
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh"
           bun run db:migrate
           # The CP refuses to start without a real ADMIN_TOKEN.
           ADMIN_TOKEN="$(openssl rand -hex 32)" PORT=3112 bun src/server.ts > "$RUNNER_TEMP/route-cov-boot.log" 2>&1 &
@@ -401,4 +412,12 @@ jobs:
           PATH="$stub:$PATH" PT_VSOCK_RPC_TOKEN=t PT_CP_IP=100.64.0.1 PT_VSOCK_TLS_DIR="$stub/tls" \
             PT_NFTABLES_CONF=/tmp/nftables.conf PUBLIC_IP=203.0.113.5 bash infra/scripts/setup-vsock-rpc.sh
           grep -q '^# BEGIN pt-vsock-rpc' /tmp/nftables.conf
+          sudo nft --check -f /tmp/nftables.conf
+          # A second control-plane node (PT_CP_EXTRA_IPS): admitted beside PT_CP_IP, a duplicate once, junk skipped.
+          cp infra/scripts/nftables-base.nft /tmp/nftables.conf
+          PATH="$stub:$PATH" PT_VSOCK_RPC_TOKEN=t PT_CP_IP=100.64.0.1 PT_CP_EXTRA_IPS="198.51.100.7,100.64.0.1 not-an-ip 999.1.1.1" \
+            PT_VSOCK_TLS_DIR="$stub/tls" PT_NFTABLES_CONF=/tmp/nftables.conf PUBLIC_IP=203.0.113.5 bash infra/scripts/setup-vsock-rpc.sh
+          grep -qE '^ +ip saddr 198\.51\.100\.7 accept$' /tmp/nftables.conf
+          [ "$(grep -cE '^ +ip saddr 100\.64\.0\.1 accept$' /tmp/nftables.conf)" = 1 ]
+          if grep -qE 'not-an-ip|999\.1\.1\.1' /tmp/nftables.conf; then echo "junk admitted"; exit 1; fi
           sudo nft --check -f /tmp/nftables.conf

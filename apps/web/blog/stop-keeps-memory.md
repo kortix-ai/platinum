@@ -36,7 +36,7 @@ await sbx.stop({ waitForStopped: true });
 await sbx.start({ waitForRunning: true });
 ```
 
-Over HTTP, the stop response carries the field directly. This is the example from the [docs](/docs/sandboxes#stop-and-start), and it is the disk-only case:
+Over HTTP, the stop response carries the field directly. This is the example from the [docs](/docs/sandboxes-lifecycle#stop-a-sandbox), and it is the disk-only case:
 
 ```bash
 curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/stop?wait_for_state=stopped" -H "Authorization: Bearer $PT_TOKEN"
@@ -49,7 +49,7 @@ A request to a sandbox's [preview URL](/docs/networking#use-preview-urls) can au
 
 ## When a stop saves disk only
 
-Memory is skipped when the guest is unresponsive or cannot freeze its filesystem, the host is low on disk, the sandbox is still loading memory from its last resume, or it boots from a `root_volume`. A saved image can also fail to load on the next host, so check `restore` even after `memory_saved: true`. The full list is in [what a stop saved](/docs/sandboxes#what-a-stop-saved).
+Memory is skipped when the guest is unresponsive or cannot freeze its filesystem, the host is low on disk, the sandbox is still loading memory from its last resume, or it boots from a `root_volume`. A saved image can also fail to load on the next host, so check `restore` even after `memory_saved: true`. The full list is in [what a stop saved](/docs/sandboxes-lifecycle#check-what-a-stop-kept).
 
 ## Stop is not fork
 
@@ -59,10 +59,10 @@ Memory is skipped when the guest is unresponsive or cannot freeze its filesystem
 | `snapshot` → `restore` | The disk as it was. No processes. |
 | `fork` | A new sandbox that cold-boots from a copy of the disk. The parent keeps running. |
 
-To branch an agent's work, write its state to disk first. A variable that only lived in RAM is not in the fork. See [snapshots and forks](/docs/snapshots#compare-what-survives-what).
+To branch an agent's work, write its state to disk first. A variable that only lived in RAM is not in the fork. See [snapshots and forks](/docs/snapshots#pick-an-operation).
 
 ## What a stopped sandbox costs
 
 Disk only: the configured `disk_gb`, no CPU or RAM ([billing](/docs/billing#sandboxes)). Retained snapshots bill separately.
 
-A stop is not a backup. It returns before its snapshot finishes copying off the host. If that host is lost first, start reports `relocation_snapshot_unavailable`, and [backups](/docs/snapshots#know-what-a-backup-protects) restore disk, not memory.
+A stop is not a backup. It returns before its snapshot finishes copying off the host. If that host is lost first, start reports `relocation_snapshot_unavailable`, and [backups](/docs/snapshots#back-up-a-sandbox) restore disk, not memory.

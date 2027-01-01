@@ -1,0 +1,97 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "hosted-agent-sessions",
+  "pr": 5223,
+  "commit": "8d066d2fdce5869af1c0d83318ce4b9f8155b222",
+  "claim": "A hosted agent session can be forked with its transcript, files and history, carries its own variables and model, and gives its first token in 2.85 s p50 from create, from 4.65 s.",
+  "metrics": [
+    {
+      "name": "create to first token, p50",
+      "unit": "ms",
+      "before": 4648,
+      "after": 2848,
+      "n": 5,
+      "where": "dev",
+      "source": "python3 bench.py 5: five sessions one after another through the branch's control plane run locally, sandboxes on Platinum Dev, scripted test model; the same script against unchanged main fcfdb96ca"
+    },
+    {
+      "name": "stopped 20 s, message to first token, p50",
+      "unit": "ms",
+      "before": 705,
+      "after": 732,
+      "n": 3,
+      "where": "dev",
+      "source": "python3 wake.py on the same setup: three sessions stopped for 20 s; before is unchanged main"
+    },
+    {
+      "name": "fork call on a running session with a few files, p50",
+      "unit": "ms",
+      "after": 785,
+      "n": 3,
+      "where": "dev",
+      "source": "python3 wake.py: POST /v1/sessions/:id/fork, 603 to 991 ms"
+    },
+    {
+      "name": "new agent version taken by a running session",
+      "unit": "ms",
+      "after": 328,
+      "n": 1,
+      "where": "dev",
+      "source": "python3 p3.py: POST /v1/sessions/:id with agent.version latest, same image"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/agents/agents.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=... bun test src/agents/agents.int.test.ts src/agents/provisioner.volumes.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on unchanged main 7 of the API tests failed: no fork, start, env, overrides or client_id; on this branch before its fix commit 8 of 37 failed, among them: changed env never reached a woken session, and a fork held its source's later messages"
+    },
+    {
+      "id": "packages/pi-worker/test/worker.test.ts",
+      "kind": "unit",
+      "command": "cd packages/pi-worker && bun test",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on unchanged main 5 failed; on this branch before its fix commit 5 of 40 failed"
+    },
+    {
+      "id": "verify/giga/checks_agents.py::agents.session_fork",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target rig --match agents.session_",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "unchanged main has no POST /v1/sessions/:id/fork"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "8d066d2fdce5869af1c0d83318ce4b9f8155b222",
+      "result": "pass",
+      "detail": "The branch's control plane run locally against Platinum Dev for sandboxes and volumes: 16 of 16 live checks (fork of a running and of a stopped session, a 300 MB file intact, env, client_id, interrupt), 8 of 8 on changes across stop, restart and version, and both agents.session_ giga checks, run 20261227T192527-92808c.",
+      "source": "live.py, p3.py, and python3 verify/giga/giga.py run --target rig --match agents.session_"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the pre-prod gate on this commit",
+      "why": "it runs on the release, not on this branch"
+    },
+    {
+      "what": "exclusive mounts live",
+      "why": "the Dev organization has no exclusiveMounts grant; unit tests cover the calls"
+    },
+    {
+      "what": "sessions served by Dev's own control plane, and production use",
+      "why": "both need the merge and a per-organization grant"
+    },
+    {
+      "what": "a fork while large new files are still being saved, beyond two runs",
+      "why": "with 300 MB just written the call took 3.3 s in one run and 14.4 s in another"
+    }
+  ],
+  "rollback": "PATCH /internal/admin/org-overrides/:org_id {\"set\":{\"agents\":false}} turns an organization off at once; revert the squash commit for the code. Migration 0294 only adds columns and an index and stays."
+}

@@ -346,10 +346,7 @@ func (f *coldFixture) mount(t *testing.T) (*Mount, *volimg.S3Store) {
 		t.Cleanup(func() { _ = os.RemoveAll(l1dir) })
 		var l1max int64 // PT_COLDREAD_L1_MAX bounds the cache's disk (default: unbounded)
 		fmt.Sscan(os.Getenv("PT_COLDREAD_L1_MAX"), &l1max)
-		l1, err := NewL1(l1dir, l1max)
-		if err != nil {
-			t.Fatal(err)
-		}
+		l1 := openL1(t, l1dir, l1max)
 		d.l1 = l1
 	}
 	m.st.OrgID = f.org

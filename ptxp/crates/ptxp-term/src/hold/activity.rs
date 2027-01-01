@@ -29,11 +29,13 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-/// Activity this recent keeps the box awake. With the idle timer (60 min
-/// for the primary, 30 for another box) a box with nothing going on sleeps
-/// at most WINDOW + timer + one 4-minute tick after the last real activity.
+/// Activity this recent keeps the box awake. With the idle timer (30 min
+/// for an extra box; the primary has none and runs until `ptxp stop`) a box
+/// with nothing going on sleeps at most WINDOW + timer + one 4-minute tick
+/// after the last real activity.
 pub const WINDOW_SECS: u64 = 25 * 60;
-/// No input in any session for this long: the box may stop, busy or not.
+/// No input in any session for this long: a box with an idle timer (an
+/// extra; the primary has none) may stop, busy or not.
 pub const BACKSTOP_SECS: u64 = 8 * 3600;
 /// Output bytes within one minute that count as activity.
 pub const OUT_FLOOR: usize = 1024;
@@ -244,7 +246,7 @@ pub fn assess(d: &Path, proc_: &Path, now: u64, hz: u64) -> Verdict {
         return Verdict { busy: false, why: "no sessions".into() };
     }
     if now.saturating_sub(newest_input) > BACKSTOP_SECS {
-        return Verdict { busy: false, why: format!("no input in any session for {} h: the box may sleep", now.saturating_sub(newest_input) / 3600) };
+        return Verdict { busy: false, why: format!("no input in any session for {} h: a box with an idle timer may sleep", now.saturating_sub(newest_input) / 3600) };
     }
     match best {
         Some((_, why)) => Verdict { busy: true, why },

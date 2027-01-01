@@ -167,7 +167,8 @@ pub async fn render(ctx: Option<&Ctx>) -> String {
 }
 
 /// How often the box tells Platinum it is in use while it is (the idle
-/// timer is 30 min for an extra box, 60 for main; one call well inside it).
+/// timer is 30 min for an extra box; one call well inside it). The primary
+/// has none (it runs until `ptxp stop`), so for it the call changes nothing.
 const AWAKE_EVERY: Duration = Duration::from_secs(4 * 60);
 /// A box running this long says so on the user's computer (and again each
 /// time this much more has passed).
@@ -175,14 +176,19 @@ pub const LONG_RUN: Duration = Duration::from_secs(12 * 3600);
 /// The last verdict, for `ptxp doctor` and the E2E: `<unix> busy|idle <why>`.
 pub const AWAKE_FILE: &str = "awake.last";
 
-/// The notification a box that has run [`LONG_RUN`] sends the user's computer.
-pub fn long_run_message(name: &str, up_secs: u64, today_usd: Option<f64>) -> String {
+/// The notification a box that has run [`LONG_RUN`] sends the user's
+/// computer. What it says about sleep is the box's own idle timer
+/// (`auto_stop_minutes` as the API reports it): the primary has none and
+/// runs until `ptxp stop` (CONTEXT.md "Idle"); an extra sleeps when idle.
+pub fn long_run_message(name: &str, up_secs: u64, today_usd: Option<f64>, auto_stop_minutes: Option<u32>) -> String {
     let cost = today_usd.map(|u| format!(" · {} today", crate::usage::usd(u))).unwrap_or_default();
-    format!(
-        "{name} has been running for {} h{cost}. It sleeps by itself after an hour with nothing going on; `{}` stops it now.",
-        up_secs / 3600,
-        ptxp_api::primary::cmd("stop", name)
-    )
+    let stop = ptxp_api::primary::cmd("stop", name);
+    let tail = match auto_stop_minutes {
+        Some(0) => format!("It stays on until `{stop}`."),
+        Some(m) => format!("It sleeps by itself after {m} min with nothing going on; `{stop}` stops it now."),
+        None => format!("`{stop}` stops it."),
+    };
+    format!("{name} has been running for {} h{cost}. {tail}", up_secs / 3600)
 }
 
 /// Seconds since this box booted (`/proc/uptime`): how long it has run.
@@ -196,8 +202,9 @@ fn uptime_secs() -> Option<u64> {
 /// or an agent at work. Platinum's idle timer only sees API calls (a
 /// terminal's open WebSocket is not one); `GET /metrics` is the cheap call
 /// that counts. An open window, or `claude`, `vim` or a dev server idle at
-/// its prompt, is not activity: such a box sleeps an idle timer after the
-/// activity window, and no input at all for 8 h lets it sleep whatever runs.
+/// its prompt, is not activity: such a box with an idle timer (an extra
+/// machine; the primary has none) sleeps that timer after the activity
+/// window, and no input at all for 8 h lets it sleep whatever runs.
 /// A box that has run [`LONG_RUN`] tells the user's computer, with what it
 /// cost today.
 pub async fn keep_awake() {
@@ -238,7 +245,9 @@ pub async fn keep_awake() {
         if notice {
             let now = ptxp_metrics::time::now_ms();
             let usd = ptxp_api::billing::box_cost_since(c, b, ptxp_api::billing::midnight_ms(now)).await;
-            let msg = long_run_message(&b.name, up, usd);
+            // Its timer as it is now (the link may have turned it off since `me` was read).
+            let stop = boxes::get(c, &b.id).await.ok().and_then(|nb| nb.auto_stop_minutes).or(b.auto_stop_minutes);
+            let msg = long_run_message(&b.name, up, usd, stop);
             // Said once per LONG_RUN; a computer not linked right now hears it on the next tick.
             if ptxp_link::local::notify(&msg, None).await.is_ok() {
                 told_at = up;
@@ -289,10 +298,13 @@ mod tests {
 
     #[test]
     fn a_long_running_box_says_how_long_and_what_it_cost_today() {
-        let m = super::long_run_message("main2", 12 * 3600 + 300, Some(14.52));
+        let m = super::long_run_message("main2", 12 * 3600 + 300, Some(14.52), Some(0));
         assert!(m.starts_with("main2 has been running for 12 h · $14.52 today."), "{m}");
-        assert!(m.contains("stop"), "{m}");
-        assert!(super::long_run_message("x", 13 * 3600, None).starts_with("x has been running for 13 h. It sleeps"));
+        assert!(m.contains("It stays on until") && m.contains("stop"), "the primary never sleeps by itself (2026-12-12): {m}");
+        assert!(!m.contains("sleeps"), "{m}");
+        assert!(super::long_run_message("x-1", 13 * 3600, None, Some(30)).starts_with("x-1 has been running for 13 h. It sleeps by itself after 30 min"));
+        let unknown = super::long_run_message("x", 13 * 3600, None, None);
+        assert!(!unknown.contains("sleeps") && unknown.contains("stop"), "an unknown timer promises nothing: {unknown}");
     }
 
     #[test]

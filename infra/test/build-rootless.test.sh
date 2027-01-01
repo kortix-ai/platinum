@@ -35,12 +35,21 @@ for f in scripts/host-install.sh 01-bootstrap.sh deploy-hosts.sh; do
 done
 # 01-bootstrap chowns /var/platinum to platinum; the store must come after, and
 # the chown must leave the store alone (a re-run used to hand it to platinum).
-chown_ln=$(grep -n '^find /var/platinum -path /var/platinum/data/pt-builder -prune -o -exec chown -h platinum:platinum {} +$' 01-bootstrap.sh | cut -d: -f1)
+# The prune also skips data/os (/tmp, /var/tmp and the journal of an encrypted host, setup-data-crypt.sh).
+chown_ln=$(grep -n '^find /var/platinum \\( -path /var/platinum/data/pt-builder -o -path /var/platinum/data/os \\) -prune -o .*-exec chown -h platinum:platinum {} +$' 01-bootstrap.sh | cut -d: -f1)
 if grep -qE '^[^#]*chown -R[^|]*/var/platinum([[:space:]]|$)' 01-bootstrap.sh; then bad "01-bootstrap chowns /var/platinum recursively, pt-builder's store included"
 else pass "01-bootstrap's chown of /var/platinum skips pt-builder's store"; fi
 ens_ln=$(grep -n '^[^#]*scripts/ensure-build-rootless\.sh' 01-bootstrap.sh | cut -d: -f1)
 if [ -n "$chown_ln" ] && [ -n "$ens_ln" ] && [ "$ens_ln" -gt "$chown_ln" ]; then pass "01-bootstrap provisions the store after its chown of /var/platinum"
 else bad "01-bootstrap: ensure-build-rootless.sh (line ${ens_ln:-?}) must follow the chown of /var/platinum (line ${chown_ln:-?})"; fi
+# The same chown, listing instead of chowning: a Drive mounted below the data dir
+# keeps its owners, its root included (a re-install used to change users' files).
+vp="$T/vp"; mkdir -p "$vp/data/vms" "$vp/data/pt-builder/x" "$vp/data/sharedfs/vol_1/mnt" "$vp/data/sharedfs/vol_1/cache"; : > "$vp/data/sharedfs/vol_1/mnt/users-file"
+owned=$( { echo "findmnt() { printf '%s\\n' / $vp/data $vp/data/sharedfs/vol_1/mnt; }"; echo 'set -u'
+  sed -n '/^mounts=()/,/^find /p' 01-bootstrap.sh | sed -e "s#/var/platinum#$vp#g" -e "s#chown -h platinum:platinum#printf '%s\\\\n'#"; } | bash 2>&1)
+if printf '%s\n' "$owned" | grep -qx "$vp/data/vms" && printf '%s\n' "$owned" | grep -qx "$vp/data/sharedfs/vol_1/cache" \
+   && ! printf '%s\n' "$owned" | grep -qE '/mnt|pt-builder'; then pass "01-bootstrap's chown stops at a mounted Drive"
+else bad "01-bootstrap's chown reaches into a mounted Drive or misses the rest: $owned"; fi
 if grep -E '^HOST_CARRY=\$\(carry_keys ' scripts/host-install.sh | grep -qw PT_BUILD_ROOTLESS; then pass "a reinstall carries PT_BUILD_ROOTLESS"
 else bad "PT_BUILD_ROOTLESS missing from host-install.sh HOST_CARRY"; fi
 
@@ -64,6 +73,8 @@ if [ -n "${1:-}" ] && [ $((first + count)) -le "$1" ] && [ "$first" -ge $((10000
   pass "pt-builder's ids [$first, $((first + count))) overlap neither ubuntu's nor root's build range"
 else bad "range $line overlaps another (root starts at ${1:-?})"; fi
 sc="$T/etc/pt-builder/storage.conf"; cc="$T/etc/pt-builder/containers.conf"
+grep -qx 'lock_type = "file"' "$T/etc/pt-builder/own-store.conf" \
+  && pass "own-store.conf: a build's own store keeps its locks in it" || bad "own-store.conf: $(cat "$T/etc/pt-builder/own-store.conf" 2>/dev/null)"
 unit="$T/systemd/var-lib-pt\\x2dbuilder.mount"
 grep -qx 'rootless_storage_path = "/var/lib/pt-builder/storage"' "$sc" && grep -qx 'driver = "overlay"' "$sc" \
   && pass "storage.conf: overlay, rootless_storage_path on the bind-mounted store" || bad "storage.conf: $(cat "$sc" 2>/dev/null)"
@@ -266,6 +277,9 @@ on=$(PATH="$S:$PATH" bash -c "$fn"'
 _PT_SCRIPTS='"$T/w"' ROOTLESS=1 _podman create img:1')
 [ "$off" = "podman create img:1" ] && [ "$on" = "launcher create img:1" ] \
   && pass "_podman is plain podman off and pt-builder-podman.sh with --rootless" || bad "_podman: off='$off' on='$on'"
+own=$(PATH="$S:$PATH" bash -c "$fn"'
+_PT_SCRIPTS='"$T/w"' ROOTLESS=1 STORE=r-1-2 _podman create img:1')
+[ "$own" = "launcher --store r-1-2 create img:1" ] && pass "_podman takes the build's own store with it" || bad "_podman --store: '$own'"
 
 [ "$fail" = 0 ] && echo "  build rootless: all passed"
 exit "$fail"

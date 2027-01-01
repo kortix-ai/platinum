@@ -4,85 +4,175 @@ title: Filesystem
 description: Read, write, search and watch files in a running sandbox over HTTP.
 ---
 
-Move code and data in and out of a running sandbox, search it and watch it for changes. No SSH or network setup. Paths are absolute paths inside the sandbox.
+The filesystem API reads, writes, searches and watches files in a sandbox. Use it to move code and data in and out without a shell or network setup.
+
+Every call needs a `running` sandbox, and every path is absolute. Browse the same files in the **Files** tab of a sandbox in the [dashboard](https://www.platinum.dev/dashboard#sandboxes).
+
+## Quickstart
+
+```ts
+import { Platinum } from "@platinum-dev/sdk";
+
+const client = new Platinum({ url: process.env.PT_API_URL, token: process.env.PT_TOKEN });
+const sbx = await client.sandboxes.create({ cpu: 1 }, { waitForRunning: true });
+
+await sbx.files.write("/workspace/app.py", "print('hello')\n");
+const text = new TextDecoder().decode(await sbx.files.read("/workspace/app.py"));
+const entries = await sbx.files.list("/workspace");
+// [{ name: "app.py", size: 15, mode: 420, is_dir: false }]
+
+await sbx.delete();
+```
+```python
+import os
+from platinum import Platinum
+
+client = Platinum(token=os.environ["PT_TOKEN"], api_url=os.environ["PT_API_URL"])
+sbx = client.sandboxes.create(cpu=1, wait_for_running=True)
+
+sbx.files.write("/workspace/app.py", b"print('hello')\n")
+text = sbx.files.read("/workspace/app.py").decode()
+entries = sbx.files.list("/workspace")
+# [{"name": "app.py", "size": 15, "mode": 420, "is_dir": False}]
+
+sbx.delete()
+```
+
+The write creates `/workspace` if it is missing, and the read returns the bytes.
 
 ## Read and write
 
+Write a file by sending its bytes to a path. Read it back by path.
+
+1. In the [dashboard](https://www.platinum.dev/dashboard#sandboxes), open **Sandboxes** and select a running sandbox.
+2. Open the **Files** tab.
+3. Click **↑ upload** to send files, or **New folder** to make a directory.
+
 ```ts
 await sbx.files.write("/workspace/app.py", "print('hello')");
-const bytes = await sbx.files.read("/workspace/app.py");
+const buf = await sbx.files.read("/workspace/app.py"); // Uint8Array
 ```
 ```python
-sbx.files.write("/workspace/app.py", "print('hello')")
-data = sbx.files.read("/workspace/app.py")
+sbx.files.write("/workspace/app.py", b"print('hello')")
+data = sbx.files.read("/workspace/app.py")  # bytes
 ```
 ```bash
-pt sandbox cp ./app.py $SBX:/workspace/app.py
-pt sandbox cp $SBX:/workspace/app.py ./app.py
+pt sandbox cp ./app.py $ID:/workspace/app.py
+pt sandbox cp $ID:/workspace/app.py ./app.py
+pt sandbox fs write $ID /workspace/note.txt 'some text'
+pt sandbox fs read $ID /workspace/note.txt
 ```
 ```curl
-curl -X PUT "$PT_API_URL/v1/sandboxes/$SBX/files?path=/workspace/app.py" \
+curl -X PUT "$PT_API_URL/v1/sandboxes/$ID/files?path=/workspace/app.py&mode=0755" \
   -H "Authorization: Bearer $PT_TOKEN" --data-binary @app.py
-curl "$PT_API_URL/v1/sandboxes/$SBX/files?path=/workspace/app.py" \
+# {"ok":true,"size":12,"mode":"755"}
+curl "$PT_API_URL/v1/sandboxes/$ID/files?path=/workspace/app.py" \
   -H "Authorization: Bearer $PT_TOKEN" -o app.py
 ```
 
-- A write creates missing parent directories and replaces the whole file. There is no append.
-- A new file gets mode `0644`. An existing file keeps its mode. Over HTTP, `?mode=0755` sets it.
-- `atomic: true` (Python `atomic=True`) writes to a temp file and renames it into place, so readers never see a half-written file.
-- One file per call.
+A write creates missing parent directories and replaces the whole file. There is no append. A new file gets mode `0644`, and an existing file keeps its mode. Over REST, `mode` sets octal bits on any write.
 
-For a file over the read limit, read it in pieces with `readRange` (TS) or `?offset=&limit=` (HTTP).
+The SDKs send a body over 64 MiB in parts and join them in the sandbox. Over REST, `stream=true` writes the file while it uploads. Use it only for a file you delete when the upload fails: a failed upload leaves it partly written. A plain write leaves the file alone until the whole body has arrived.
+
+Move files over 256 MiB through a [volume](volumes.md), or download them from inside the sandbox with [exec](exec.md).
+
+### Read part of a file
+
+Read a byte range by passing an offset and a length of up to 50 MiB. The response says the file's full size and whether the range reached the end.
+
+```ts
+const part = await sbx.files.readRange("/workspace/app.py", { offset: 0, length: 5 });
+// { data: Uint8Array(5), totalBytes: 26, eof: false }
+```
+```python
+# published SDK: no ranged read. Call GET /v1/sandboxes/:id/files with offset and limit.
+```
+```bash
+# no CLI flag: call the API through the CLI
+pt api /v1/sandboxes/$ID/files --query "path=/workspace/app.py&offset=0&limit=5"
+```
+```curl
+curl "$PT_API_URL/v1/sandboxes/$ID/files?path=/workspace/app.py&offset=0&limit=5" \
+  -H "Authorization: Bearer $PT_TOKEN" -D -
+# HTTP/2 206 · x-total-bytes: 12 · x-pt-eof: false
+```
+
+### Replace a file atomically
+
+Replace a file in one step by passing `atomic`. A reader then sees the whole old file or the whole new one.
+
+```ts
+await sbx.files.write("/workspace/config.json", "{}", { atomic: true });
+```
+```python
+sbx.files.write("/workspace/config.json", b"{}", atomic=True)
+```
+```bash
+# no CLI flag: call the API through the CLI
+pt api PUT /v1/sandboxes/$ID/files/atomic --query "path=/workspace/config.json" -d '{}'
+```
+```curl
+curl -X PUT "$PT_API_URL/v1/sandboxes/$ID/files/atomic?path=/workspace/config.json" \
+  -H "Authorization: Bearer $PT_TOKEN" --data-binary '{}'
+```
+
+The new file does not inherit the old file's owner or mode, and a symlink at the path becomes a regular file.
 
 ## List, stat, mkdir
+
+List a directory, stat a path, or make a directory by passing its path.
 
 ```ts
 const entries = await sbx.files.list("/workspace");
 const st = await sbx.files.stat("/workspace/app.py");
-const there = await sbx.files.exists("/workspace/app.py");
-await sbx.files.mkdir("/workspace/data");
+// { ok: true, size: 26, mode: 420, mtime: 1796321452163, is_dir: false }
+const there = await sbx.files.exists("/workspace/app.py"); // true
+await sbx.files.mkdir("/workspace/data/sub");
 ```
 ```python
 entries = sbx.files.list("/workspace")
 st = sbx.files.stat("/workspace/app.py")
-there = sbx.files.exists("/workspace/app.py")
-sbx.files.mkdir("/workspace/data")
+there = sbx.files.exists("/workspace/app.py")  # True
+sbx.files.mkdir("/workspace/data/sub")
 ```
 ```bash
-pt sandbox fs ls $SBX /workspace
-pt sandbox fs stat $SBX /workspace/app.py
-pt sandbox fs mkdir $SBX /workspace/data
+pt sandbox fs ls $ID /workspace
+pt sandbox fs stat $ID /workspace/app.py
+pt sandbox fs mkdir $ID /workspace/data/sub
 ```
 ```curl
-curl "$PT_API_URL/v1/sandboxes/$SBX/files/list?path=/workspace" -H "Authorization: Bearer $PT_TOKEN"
-curl "$PT_API_URL/v1/sandboxes/$SBX/files/stat?path=/workspace/app.py" -H "Authorization: Bearer $PT_TOKEN"
-curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/files/mkdir?path=/workspace/data" -H "Authorization: Bearer $PT_TOKEN"
+curl "$PT_API_URL/v1/sandboxes/$ID/files/list?path=/workspace" -H "Authorization: Bearer $PT_TOKEN"
+curl "$PT_API_URL/v1/sandboxes/$ID/files/stat?path=/workspace/app.py" -H "Authorization: Bearer $PT_TOKEN"
+curl -X POST "$PT_API_URL/v1/sandboxes/$ID/files/mkdir?path=/workspace/data/sub" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-`exists` returns `false` instead of throwing. Over HTTP, `stat` answers `404` for a missing path.
+`mode` is decimal permission bits: `420` is `0644`. `mkdir` creates missing parents.
 
-## Delete
+## Delete files
+
+Delete a path by passing it. Add `recurse` for a directory that is not empty.
 
 ```ts
-await sbx.files.delete("/tmp/junkdir", { recurse: true });
+await sbx.files.delete("/workspace/data", { recurse: true });
 ```
 ```python
-sbx.files.delete("/tmp/junkdir", recurse=True)
+sbx.files.delete("/workspace/data", recurse=True)
 ```
 ```bash
-pt sandbox fs rm $SBX /tmp/junkdir -r
+pt sandbox fs rm $ID /workspace/data -r
 ```
 ```curl
-curl -X DELETE "$PT_API_URL/v1/sandboxes/$SBX/files?path=/tmp/junkdir&recurse=true" -H "Authorization: Bearer $PT_TOKEN"
+curl -X DELETE "$PT_API_URL/v1/sandboxes/$ID/files?path=/workspace/data&recurse=true" \
+  -H "Authorization: Bearer $PT_TOKEN"
 ```
-
-A non-empty directory needs `recurse`. Deleting `/` is refused.
 
 ## Search and replace
 
+Find files by name glob, search their content, or replace text in them, by passing a root path and a pattern.
+
 ```ts
-const files = await sbx.files.find("/workspace", "*.py");
-const hits = await sbx.files.grep("/workspace", "TODO");
+const files = await sbx.files.find("/workspace", "*.py");     // ["/workspace/app.py"]
+const hits = await sbx.files.grep("/workspace", "TODO");      // ["/workspace/app.py:2:# TODO fix"]
 await sbx.files.replace("/workspace", "TODO", "DONE", { glob: "*.py" });
 ```
 ```python
@@ -91,62 +181,84 @@ hits = sbx.files.grep("/workspace", "TODO")
 sbx.files.replace("/workspace", "TODO", "DONE", glob="*.py")
 ```
 ```bash
-pt sandbox fs find $SBX '*.py' --path /workspace
-pt sandbox fs grep $SBX TODO --path /workspace
-pt sandbox fs replace $SBX TODO DONE --path /workspace --glob '*.py'
+pt sandbox fs find $ID '*.py' --path /workspace
+pt sandbox fs grep $ID TODO --path /workspace
+pt sandbox fs replace $ID TODO DONE --path /workspace --glob '*.py'
+```
+```curl
+curl "$PT_API_URL/v1/sandboxes/$ID/files/find?path=/workspace&pattern=*.py&max=500" -H "Authorization: Bearer $PT_TOKEN"
+curl "$PT_API_URL/v1/sandboxes/$ID/files/grep?path=/workspace&pattern=TODO&max=500" -H "Authorization: Bearer $PT_TOKEN"
+curl -X POST "$PT_API_URL/v1/sandboxes/$ID/files/replace" -H "Authorization: Bearer $PT_TOKEN" \
+  -d '{"path": "/workspace", "find": "TODO", "replace": "DONE", "glob": "*.py"}'
 ```
 
-- `find` matches file names against a glob.
-- `grep` takes an extended regex and returns one `file:line:content` per match.
-- `replace` takes an extended regex too. Escape special characters to match them literally.
-- `find` and `grep` return 500 results by default. Pass `max` for up to 5,000.
+| Call | Pattern | Returns |
+| --- | --- | --- |
+| `find` | A name glob, as `find -name` takes | Matching paths |
+| `grep` | An extended regular expression | One `file:line:content` line per match |
+| `replace` | An extended regular expression, run by `sed -E` on each file that matches `glob` (default `*`) | `{ ok, stdout, stderr }`, with no count of changes |
+
+A `replace` that `sed` rejects leaves the files as they were. The CLI searches `/workspace` when you omit `--path`.
 
 ## Watch for changes
 
+Watch a directory by passing its path. Changes arrive as Server-Sent Events.
+
 ```ts
 for await (const ev of sbx.files.watch("/workspace", { maxSeconds: 300 })) {
-  if (ev.event === "change") console.log(ev.data.path);
+  if (ev.event === "change") console.log(ev.data.type, ev.data.path); // file /workspace/new.txt
 }
 ```
 ```python
 for ev in sbx.files.watch("/workspace", max_seconds=300):
     if ev["event"] == "change":
-        print(ev["data"]["path"])
+        print(ev["data"]["type"], ev["data"]["path"])
 ```
 ```bash
-pt sandbox fs watch $SBX /workspace --max-seconds 300
+pt sandbox fs watch $ID /workspace --max-seconds 300
+```
+```curl
+curl -N "$PT_API_URL/v1/sandboxes/$ID/files/watch?path=/workspace&interval_ms=1000&max_seconds=300" \
+  -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-The stream sends `ready` once, then a `change` event for each file created or modified. It polls, so it doesn't report deletions and can miss a quick second change. It ends after `max_seconds`, 300 by default and up to 3,600. Reconnect to keep watching.
+`ready` comes first, once the watch is armed. Only changes after it are reported. Each `change` carries `ts` (Unix seconds), `type` (`file`, `dir`, `link` or `other`) and `path`. `heartbeat` follows every poll.
 
-Read it from your server: a browser `EventSource` can't send the auth header.
+The watch polls for new modification times. It does not report a deleted file, although the directory that held it shows as changed. The stream ends after `max_seconds`, so reconnect to keep watching. A browser `EventSource` cannot send the `Authorization` header, so read the stream from a server.
 
 ## Limits
 
-| | |
-|---|---|
-| Read | 256 MiB per call. A range read takes up to 50 MiB. |
-| Write | 128 MiB at most per call. The `413` says the exact limit in `max_bytes`. |
+| Limit | Value |
+| --- | --- |
+| One download | 256 MiB |
+| One ranged read | 50 MiB (`limit`) |
+| One upload | Named in `max_bytes` when an upload passes it |
 | `list`, `stat`, `find`, `grep` reply | 16 MiB |
+| `find`, `grep` results | Default 500, at most 5000 (`max`) |
+| Search time | `find` 15 s, `grep` 30 s, `replace` 60 s |
+| `watch` | `interval_ms` 500 to 10000 (default 1000), `max_seconds` 5 to 3600 (default 300), path default `/workspace` |
+| Read calls per sandbox | 50 per second, bursts of 100 |
+| Open watches | Count toward 32 long-held calls per sandbox and 256 per organization |
 
-For bigger files, download them from inside the sandbox with `curl` via [`exec`](exec.md), or put them on a [volume](volumes.md).
+File calls count as activity, so they reset the sandbox's idle timer.
 
-## Errors
+### When a file call fails
 
-| Code | Status | Meaning |
-|---|---|---|
-| `sandbox_not_running` | 409 | Start the sandbox, or add [`resume`](sandboxes.md#resume-on-call). |
-| `file_too_large` | 413 | Over 256 MiB. Read it in ranges. |
-| `payload_too_large` | 413 | The upload is over the write limit. Nothing was written. |
-| `list_too_large` | 413 | The listing is over 16 MiB. List a subdirectory. |
-| `directory_not_empty` | 409 | Add `recurse` to delete it. |
-| `not_a_directory` · `not_a_file` | 409 | A file is where a directory should be, or the other way round. |
-| `root_delete_refused` | 400 | You can't delete `/`. |
-| `disk_full` | 507 | The sandbox's disk is full. Free space or [grow it](sandboxes.md#resize). |
-| `replace_failed` | 422 | `sed` rejected the expression or couldn't write a file. |
-
-## See also
-
-- **[Processes & code execution](exec.md)**: run commands and code
-- **[Volumes](volumes.md)**: storage that outlives a sandbox
-- **[API reference](/docs/api)**: full request and response shapes
+| Error | Cause |
+| --- | --- |
+| `400` | The path has a `..` segment or a NUL byte |
+| `400 invalid_mode` | `mode` is not valid octal bits |
+| `400 root_delete_refused` | A delete of `/` |
+| `404 path_not_found`, `404 not_found` | Nothing at that path. `exists` returns `false` instead |
+| `403 permission_denied` | The guest refused the operation |
+| `409 not_a_directory` | A part of the path is a file |
+| `409 not_a_file` | The path is a directory where a file is needed |
+| `409 directory_not_empty` | Delete a directory with files in it with `recurse` |
+| `409 atomic_write_unsupported` | The template is too old for `atomic` |
+| `409 sandbox_not_running` | The sandbox is not `running` |
+| `413 file_too_large` | The file is over 256 MiB. `size` and `max_bytes` say by how much |
+| `413 payload_too_large` | The upload is over the limit in `max_bytes`. Nothing is written |
+| `413 list_too_large`, `413 reply_too_large` | The reply is over 16 MiB |
+| `422 replace_failed` | `sed` rejected the expression. The message says why |
+| `429 rate_limited` | Over 50 read calls per second |
+| `507 disk_full` | The sandbox disk is full. Free space or [resize](sandboxes.md) the disk |

@@ -72,3 +72,15 @@ test('row failure has precedence even when credit also fails', async () => {
   const r = request(); store.prefetch(r, org); await Bun.sleep(0);
   await expect(store.consume(r, org, id)).rejects.toThrow('row first');
 });
+test('POST /:id/resume opens the same wave only for an org whose resume /start serves (flags.resume_via_start)', async () => {
+  let n = 0; const on = new Set(['org_on']);
+  const s = createStore(async () => { n++; return row; }, undefined, undefined, async () => null, (o) => on.has(o));
+  const off = request(`/v1/sandboxes/${id}/resume`); s.prefetch(off, 'org_off'); expect(n).toBe(0);
+  const r = request(`/v1/sandboxes/${id}/resume`); s.prefetch(r, 'org_on'); expect(n).toBe(1);
+  expect((await s.consume(r, 'org_on', id))?.row).toEqual(row);
+  for (const path of [`/v1/sandboxes/${id}/resume/`, `/v1/sandboxes/${id}/resumex`, `/compat/sandboxes/${id}/resume`]) s.prefetch(request(path), 'org_on');
+  s.prefetch(request(`/v1/sandboxes/${id}/resume`, 'GET'), 'org_on'); expect(n).toBe(1);
+  // /start never asks the resume setting.
+  const st = createStore(async () => { n++; return row; }, undefined, undefined, async () => null, () => { throw new Error('asked'); });
+  st.prefetch(request(), 'org_off'); expect(n).toBe(2);
+});

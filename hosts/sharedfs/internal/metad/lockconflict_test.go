@@ -257,7 +257,7 @@ func lockKeys(t *testing.T, e *tenv, v *Volume) map[string]int {
 	out := map[string]int{}
 	for _, kv := range r.([]KVPair) {
 		switch tag := keyTag(kv.Key); tag {
-		case "lk", "lkby", "lkl", "lkn":
+		case "lk", "lkby", "lkl", "lkn", "lkd":
 			out[tag]++
 		}
 	}

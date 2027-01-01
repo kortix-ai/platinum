@@ -202,7 +202,7 @@ func TestUploadTreeSurvivesAStartOnTheSameSandbox(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(jail, "rootfs.ext4"), []byte("GUEST WROTE THIS AFTER RESTART"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := rewriteSnapConfigForRestore(filepath.Join(jail, "stop-snap", "config.json")); err != nil {
+	if err := rewriteSnapConfigForRestore(filepath.Join(jail, "stop-snap", "config.json"), vmRateLimitsFromEnv()); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.Rename(filepath.Join(jail, "rootfs.ext4"), filepath.Join(jail, "rootfs-resume-src.ext4")); err != nil {

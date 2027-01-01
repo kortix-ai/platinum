@@ -34,10 +34,10 @@ const BUDGET: Record<Kind, Record<string, number>> = {
   templatesFullRow: {
     'api/admin.ts': 2,
     'api/hosts.ts': 1,
-    'api/sandboxes.ts': 6,
+    'api/sandboxes.ts': 5,
     'api/templates.ts': 14,
     'reconciler.ts': 6,
-    'seedBaker.ts': 4,
+    'seedBaker.ts': 3,
   },
   sandboxesFullRow: {
     'api/cluster.ts': 1,

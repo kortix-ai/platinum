@@ -1,0 +1,94 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "warm-pool-claim-viewport",
+  "pr": 4213,
+  "commit": "c450b200d3ae",
+  "claim": "A headless create with a viewport is now served from the warm pool, sized at the claim in p50 54 ms (local, real Chromium), where Dev made it cold every time (0 of 6, p50 4,423 ms).",
+  "rollback": "Revert the PR: viewport creates take the regular path again. Or unset limits.org_overrides[org].browserWarmPool (or browsers.warm_pool_size 0) to stop every claim.",
+  "metrics": [
+    {
+      "name": "a browser at viewport 1024x640 given a ready pooled one, p50: a cold create (before) vs the claim's sizing (after)",
+      "unit": "ms",
+      "before": 4423,
+      "after": 54,
+      "n_before": 6,
+      "n_after": 12,
+      "where_before": "dev",
+      "where_after": "local",
+      "source": "before: ~/.cache/browser-warm-pool/claimset2.mjs with BODIES {viewport:{viewport:{width:1024,height:640}}, plain:{}} against https://api-dev.platinum.dev (Dev main 6d1d6c37e, our org, pool on), 2026-12-06 23:14-23:17 UTC, 6 rounds one at a time, served = san. after: the claimViewportCmd run, ~/.cache/browser-warm-pool/local-refit.ts (bun) with this branch's apps/api: CfT 159 --headless=new started with a pooled browser's fingerprint --window-size and --screen-info, cdp-proxy.cjs in front,"
+    },
+    {
+      "name": "headless viewport 1024x640: creates served from the warm pool",
+      "unit": "count",
+      "before": 0,
+      "after": null,
+      "n_before": 6,
+      "where": "dev",
+      "source": "0 of 6 served (p50 4,423 ms, 1,360-7,193), the plain body 6 of 6 in the same run (p50 64 ms). ~/.cache/browser-warm-pool/claimset2.mjs with BODIES {viewport:{viewport:{width:1024,height:640}}, plain:{}} against https://api-dev.platinum.dev (Dev main 6d1d6c37e, our org, pool on), 2026-12-06 23:14-23:17 UTC, 6 rounds one at a time, served = sandbox made before the browser, all deleted; data-viewport-before.jsonl"
+    },
+    {
+      "name": "pages reading the viewport (innerWidth x innerHeight) after the claim's sizing, the open page and a new tab",
+      "unit": "pages",
+      "before": null,
+      "after": 24,
+      "n_after": 12,
+      "where": "local",
+      "source": "12 runs x 2 pages, 24 of 24 read the viewport; sizing command 51-57 ms. ~/.cache/browser-warm-pool/local-refit.ts (bun) with this branch's apps/api: CfT 159 --headless=new started with a pooled browser's fingerprint --window-size and --screen-info, cdp-proxy.cjs in front, claimViewportCmd run in sh (guest paths in a temp dir), then innerWidth/innerHeight read through the proxy on the open page and a new tab; viewports 1024x640, 1280x720, 800x600; local-refit-n12.out"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/guest/cdp-proxy-refit.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/guest/cdp-proxy-refit.test.ts (4 pass, 0 fail): the real proxy against a scripted Chromium, the real claimViewportCmd in sh",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With main's cdp-proxy.cjs 3 of 4 fail: no proxy answers the signal (Node's default SIGUSR2 ends it), so the command exits 8 and no window is sized."
+    },
+    {
+      "id": "apps/api/src/browsers/restrictedCdp.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/wp_warmpool6_292150_1796575575 mise exec bun@1.4.2 -- bun test src/browsers/restrictedCdp.int.test.ts (26 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With a593a1963's warmPool.ts and service.ts the viewport claim test and the failed-sizing test fail: the viewport create takes the regular path."
+    },
+    {
+      "id": "apps/api/src/browsers/fingerprint.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/fingerprint.test.ts (20 pass, 0 fail): viewportFitsScreen true exactly when withViewport keeps the drawn screen, 4,500 cases",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers_warm_pool.py::browsers.warm_pool_switch",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=~/.cache/browser-warm-pool/giga/targets.json python3 -I giga.py run --target local --check browsers.warm_pool_switch against this branch's admin route on a local port (real Postgres, stand-in auth): PASS, run 20261206T231714-c17f20",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "6d1d6c37eee3",
+      "result": "pass",
+      "detail": "Dev main, our org with the pool on: 12 creates (6 with viewport 1024x640, 6 plain), one at a time; viewport 0 of 6 served, plain 6 of 6. Every browser was deleted.",
+      "source": "~/.cache/browser-warm-pool/claimset2.mjs, data-viewport-before.jsonl, 2026-12-06 23:14-23:17 UTC"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test browsers.warm_pool (heavy) with the viewport claim, its pages read over CDP on a real guest, on the load lane",
+      "why": "It needs browser hosts and a deployed build, and Dev runs main. It runs on this PR's lane pass (timing warm_pool_claim_create_viewport)."
+    },
+    {
+      "what": "a viewport claim's create time on a deployed build",
+      "why": "Dev deploys main only. Once this is on Dev the claimset2.mjs run is repeated and posted on the PR."
+    }
+  ],
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4213",
+    "evidence/4209-warm-pool-claim-settings.json"
+  ]
+}

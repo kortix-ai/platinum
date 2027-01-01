@@ -42,6 +42,7 @@ import * as credits from './credits';
 import * as stripe from './stripe';
 import { auditRaw } from './audit';
 import { sendEmail, appBaseUrl, type SendArgs, type SendResult } from './email/client';
+import { renderReferralPayoutEmail } from './email/templates/referralPayout';
 import { publicAppOrigin } from './publicUrl';
 
 // ── codes ─────────────────────────────────────────────────────────────────
@@ -879,20 +880,20 @@ export async function notifyPayoutRequested(payoutId: string): Promise<{ team: S
       category: 'referral_payout',
     });
     if (p.user_email) {
-      const userLines = [
-        `We received your referral payout request for ${usd(amount)} by ${method}.`,
-        p.method === 'paypal'
-          ? `We will send it to the PayPal account ${p.payout_email}.`
-          : `We will email ${p.payout_email} to arrange the bank transfer.`,
-        'Requests are usually handled within a few business days. You can follow it on the Referrals page of your dashboard.',
-        '',
-        `Request: ${p.id}`,
-      ];
+      const m = renderReferralPayoutEmail({
+        amount: usd(amount),
+        method: p.method === 'paypal' ? 'paypal' : 'bank',
+        methodLabel: method,
+        payoutEmail: p.payout_email ?? null,
+        requestId: p.id,
+        dashboardUrl: `${appBaseUrl()}/dashboard#referrals`,
+        recipientEmail: p.user_email,
+      });
       out.user = await referralHooks.sendEmail({
         to: p.user_email,
-        subject: `Your Platinum referral payout request (${usd(amount)})`,
-        text: userLines.join('\n'),
-        html: userLines.map((l) => (l ? `<p>${esc(l)}</p>` : '')).join(''),
+        subject: m.subject,
+        text: m.text,
+        html: m.html,
         category: 'referral_payout',
       });
     }

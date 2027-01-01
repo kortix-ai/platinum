@@ -1,0 +1,64 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "ptfs-mount-file-routes",
+  "pr": 4318,
+  "commit": "b37abf3189420e4098c6b19dcc2ed92149066c8c",
+  "claim": "Shared volumes gain POST files/symlink, PATCH files (mode, mtime) and a version on every listed file: the mount-ops integration test goes from 0 of 2 to 2 of 2 passing.",
+  "rollback": "Revert this PR: the symlink and PATCH routes and the listing version field go away (additive, no migration).",
+  "metrics": [
+    {
+      "name": "mount-ops integration tests passing (apps/api/src/vol/sharedfsMountOps.int.test.ts, real sharedfs metad and Postgres)",
+      "unit": "count",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55611/ptfs_split bun test src/vol/sharedfsMountOps.int.test.ts on commit b37abf318 (after: 2 pass) and with apps/api/src/api/volumes.ts, apps/api/src/vol/sharedfsFiles.ts, hosts/sharedfs/internal/fileapi/api.go and write.go checked out from origin/main (before: 0 pass, 2 fail)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_volume_mount.py::volume.mount_ops",
+      "kind": "giga",
+      "command": "clients/ptfs/e2e/start.sh from #4132 run against this branch's apps/api (scratch Postgres), then GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target local --check volume.mount_ops: PASS 3 of 3 runs",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With volumes.ts, sharedfsFiles.ts and the fileapi api.go and write.go from origin/main and the stack restarted: FAIL the listing names /bin/run.sh's version None, the write installed '1025.2'"
+    },
+    {
+      "id": "apps/api/src/vol/sharedfsMountOps.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55611/ptfs_split bun test src/vol/sharedfsMountOps.int.test.ts (2 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the server diff reverted: 0 pass, 2 fail (listing version undefined where 1025.2 was expected; the block volume's symlink route answered 404 instead of 422)"
+    },
+    {
+      "id": "hosts/sharedfs/internal/fileapi/fileapi_test.go",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test -count=1 -skip TestBigCopyBoundedMemory ./internal/fileapi (ok; TestBigCopyBoundedMemory fails identically on origin/main on this machine)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "b37abf3189420e4098c6b19dcc2ed92149066c8c",
+      "detail": "volume.mount_ops PASS 3 of 3 on the local e2e stack built from this commit's apps/api over a real sharedfs metad",
+      "source": "python3 verify/giga/giga.py run --target local --check volume.mount_ops",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate on this head",
+      "why": "not run for this split; the giga check volume.mount_ops runs on the lane with the release"
+    },
+    {
+      "what": "live-dev eval",
+      "why": "Development does not serve these routes until this merges"
+    }
+  ],
+  "links": ["verify/giga/checks_volume_mount.py", "apps/api/src/vol/sharedfsMountOps.int.test.ts"]
+}

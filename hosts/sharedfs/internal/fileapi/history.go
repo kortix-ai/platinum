@@ -151,7 +151,8 @@ func (a *API) hFork(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	defer s.close()
-	resp, err := s.do(wire2.ReqL{Req: wire2.Req{Op: wire2.OFork, Name2: child}, AtStamp: at})
+	// counting what an earlier point held can take longer than a plain op
+	resp, err := s.doT(wire2.ReqL{Req: wire2.Req{Op: wire2.OFork, Name2: child}, AtStamp: at}, 50*time.Second)
 	if err != nil {
 		switch errnoOf(err) {
 		case wire2.EEXIST:
@@ -163,7 +164,11 @@ func (a *API) hFork(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	writeJSON(w, 201, map[string]any{"stamp": resp.Stamp})
+	out := map[string]any{"stamp": resp.Stamp}
+	if st := resp.Statfs; st != nil {
+		out["files"], out["bytes"] = st.Files, st.Bytes
+	}
+	writeJSON(w, 201, out)
 }
 
 func (a *API) hRestore(w http.ResponseWriter, r *http.Request) {

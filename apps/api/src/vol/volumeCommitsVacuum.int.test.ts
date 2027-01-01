@@ -38,16 +38,26 @@ dbTest('the migrated volume_commit_uploads wakes autovacuum every 5,000 inserted
   expect(Number(opts.get('autovacuum_vacuum_scale_factor'))).toBeLessThanOrEqual(0.02);
 });
 
-// volume_chunks is vacuumed in small, frequent passes
-// (migrations/2026-11-22-volume-chunks-autovacuum.sql). PROD 2026-11-22: at the
-// default 20% scale factor it waited for 37.8M dead tuples on a 170M-row,
-// 89 GB table; that autovacuum started at 10:00:52 UTC and the request pool
-// stalled for six minutes. The guard: the migrated table wakes autovacuum at
-// 1% dead or inserted rows.
-dbTest('the migrated volume_chunks wakes autovacuum at 1% dead or inserted rows', async () => {
-  const [row] = await pg!`SELECT reloptions FROM pg_class WHERE oid = 'volume_chunks'::regclass` as any[];
-  const opts = new Map<string, string>((row?.reloptions ?? []).map((o: string) => o.split('=') as [string, string]));
-  expect(Number(opts.get('autovacuum_vacuum_scale_factor'))).toBeLessThanOrEqual(0.01);
-  expect(Number(opts.get('autovacuum_vacuum_insert_scale_factor'))).toBeLessThanOrEqual(0.01);
-  expect(Number(opts.get('autovacuum_vacuum_threshold'))).toBeLessThanOrEqual(100000);
+// volume_commit_meta holds the held commit bodies in its TOAST relation
+// (~27 GB). Its autovacuum after each held-metadata prune went to the WAL at
+// ~21 MB/s and stalled the global database through synchronous replication
+// (prod 2026-12-31 03:27: 1.26 GB in ~60 s, 258 EU requests over 5 s).
+// migrations/2026-12-31-volume-commit-meta-vacuum-pace.sql paces it, heap and
+// TOAST, to at most ~1,000 dirtied pages a second.
+dbTest('the migrated volume_commit_meta paces its autovacuum, heap and TOAST', async () => {
+  const rows = await pg!`
+    SELECT 'heap' AS rel, c.reloptions FROM pg_class c WHERE c.oid = 'volume_commit_meta'::regclass
+    UNION ALL
+    SELECT 'toast', t.reloptions FROM pg_class c JOIN pg_class t ON t.oid = c.reltoastrelid
+     WHERE c.oid = 'volume_commit_meta'::regclass` as any[];
+  expect(rows.map((r) => r.rel).sort()).toEqual(['heap', 'toast']);
+  for (const row of rows) {
+    const opts = new Map<string, string>((row.reloptions ?? []).map((o: string) => o.split('=') as [string, string]));
+    // cost_limit / cost_delay / vacuum_cost_page_dirty (20) = dirtied pages per ms.
+    const delay = Number(opts.get('autovacuum_vacuum_cost_delay'));
+    const limit = Number(opts.get('autovacuum_vacuum_cost_limit'));
+    expect(delay).toBeGreaterThanOrEqual(10);
+    expect(limit).toBeGreaterThanOrEqual(100);
+    expect(limit / delay / 20).toBeLessThanOrEqual(1);
+  }
 });

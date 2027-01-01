@@ -16,6 +16,7 @@
 import { rewrapAll, countStale } from '../src/orgSecrets/rewrap';
 import { keyringAbsent } from '../src/orgSecrets/crypto';
 import { rewrapSourceKeys } from '../src/vol/source/keys';
+import { rewrapLogins } from '../src/agentProfiles/chatgpt/service';
 
 const args = new Set(process.argv.slice(2));
 const dryRun = args.has('--dry-run');
@@ -38,9 +39,12 @@ console.log(`stale (would break if their key is removed): ${before.stale}`);
 // Connected buckets' key pairs (volume_sources.keys_enc) are sealed with the same keyring.
 const srcBefore = await rewrapSourceKeys({ dryRun: true });
 console.log(`connected-bucket key pairs on a non-active kid: ${srcBefore.stale}`);
+// ChatGPT refresh tokens (chatgpt_logins.refresh_enc), likewise.
+const loginsBefore = await rewrapLogins({ dryRun: true });
+console.log(`ChatGPT sign-ins on a non-active kid: ${loginsBefore.stale}`);
 
-if (statusOnly) process.exit(before.stale === 0 && srcBefore.stale === 0 ? 0 : 2);
-if (before.stale === 0 && srcBefore.stale === 0) { console.log('\nnothing to do.'); process.exit(0); }
+if (statusOnly) process.exit(before.stale === 0 && srcBefore.stale === 0 && loginsBefore.stale === 0 ? 0 : 2);
+if (before.stale === 0 && srcBefore.stale === 0 && loginsBefore.stale === 0) { console.log('\nnothing to do.'); process.exit(0); }
 
 console.log(`\n${dryRun ? 'DRY RUN — writing nothing' : 'rewrapping'} (batch ${batchSize})…`);
 const r = await rewrapAll({
@@ -70,4 +74,8 @@ const src = srcBefore.stale ? await rewrapSourceKeys({ dryRun }) : srcBefore;
 if (srcBefore.stale) {
   console.log(`connected-bucket key pairs: rewrapped=${src.rewrapped} conflicts=${src.conflicts} failed=${src.failed}`);
 }
-process.exit(r.failed > 0 || src.failed > 0 ? 1 : 0);
+const logins = loginsBefore.stale ? await rewrapLogins({ dryRun }) : loginsBefore;
+if (loginsBefore.stale) {
+  console.log(`ChatGPT sign-ins: rewrapped=${logins.rewrapped} conflicts=${logins.conflicts} failed=${logins.failed}`);
+}
+process.exit(r.failed > 0 || src.failed > 0 || logins.failed > 0 ? 1 : 0);

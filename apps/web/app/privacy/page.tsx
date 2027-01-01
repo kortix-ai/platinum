@@ -11,6 +11,7 @@ export const metadata: Metadata = {
 export default function PrivacyPage() {
   return (
     <LegalShell
+      path="/privacy"
       title="Privacy Policy"
       effective="November 9, 2026"
       intro="This Privacy Policy explains how Kortix AI Corp (“Kortix”, “we”, “us”) collects, uses, shares, and protects information in connection with the Platinum platform at platinum.dev (the “Service”). It applies to our website, API, SDKs, CLI, and dashboard. By using the Service you agree to this Policy."

@@ -7,7 +7,8 @@
   "type": "module",
   "main": "./src/index.ts",
   "exports": {
-    ".": "./src/index.ts"
+    ".": "./src/index.ts",
+    "./cdp": "./src/cdp.ts"
   },
   "scripts": {
     "test": "bun test",
@@ -15,6 +16,11 @@
   },
   "peerDependencies": {
     "playwright-core": ">=1.40"
+  },
+  "peerDependenciesMeta": {
+    "playwright-core": {
+      "optional": true
+    }
   },
   "devDependencies": {
     "@types/bun": "latest",

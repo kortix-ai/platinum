@@ -372,8 +372,24 @@ describe('every shipped event is mirrored to the journal, and only those', () =>
     expect(lines.length).toBe(2);
     for (const l of lines) expect(l.trimEnd()).not.toContain('\n');
     expect(lines.some((l) => /^\[observability\] sent error: Error: mirror-marker-exc second line\n$/.test(l))).toBe(true);
-    expect(lines.some((l) => /^\[observability\] sent warning alertKey=k_mirror: mirror-marker-alert\n$/.test(l))).toBe(true);
+    // An alert carries its stable fingerprint (captureMessage), and the line names it.
+    expect(lines.some((l) => /^\[observability\] sent warning fp=alert-cron\/k_mirror\/home alertKey=k_mirror: mirror-marker-alert\n$/.test(l))).toBe(true);
     expect(parseItems().events).toHaveLength(2);           // and they were really sent
+  });
+
+  test('an alert groups by its key and region, not its message, whose numbers move', async () => {
+    reset();
+    await capture(() => {
+      obs.captureMessage('runner jobs wait 449s for a runner at p90', 'warning', { alertKey: 'runner_queue_p90', region: 'eu-west' });
+      obs.captureMessage('runner jobs wait 461s for a runner at p90', 'warning', { alertKey: 'runner_queue_p90', region: 'eu-west' });
+      obs.captureMessage('runner jobs wait 452s for a runner at p90', 'warning', { alertKey: 'runner_queue_p90' });
+    });
+    const fps = parseItems().events.map((e) => e.raw.fingerprint);
+    expect(fps).toEqual([
+      ['alert-cron', 'runner_queue_p90', 'eu-west'],
+      ['alert-cron', 'runner_queue_p90', 'eu-west'],
+      ['alert-cron', 'runner_queue_p90', 'home'],
+    ]);
   });
 
   test('an ignored network error prints nothing (the mirror sees only what is sent)', async () => {

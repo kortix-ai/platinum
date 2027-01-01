@@ -1,0 +1,1 @@
+ALTER TABLE "hosts" ADD COLUMN "template_presence" jsonb;

@@ -1,5 +1,5 @@
 import { createHmac } from 'node:crypto';
-import { cfgJson, cfgString } from './config';
+import { cfgJson, cfgString, inferenceErgoFallbackEnabled } from './config';
 
 // The models /v1/inference serves by name, and the upstream chain behind each.
 //
@@ -22,10 +22,14 @@ import { cfgJson, cfgString } from './config';
 // customer data (`from`, the end of the 30-day subprocessor notice plus 7 days
 // to ship). A host with no notice is not in the pool at all.
 
-/** µ$ per 1M tokens. `cachedInput` applies to prompt tokens the upstream served from its cache. */
-type TokenPrice = { input: number; cachedInput: number; output: number };
+/**
+ * µ$ per 1M tokens. `cachedInput` applies to prompt tokens the upstream served
+ * from its cache; `cacheWrite`, when set, to prompt tokens it wrote to its
+ * cache (Bedrock bills them above `input`).
+ */
+type TokenPrice = { input: number; cachedInput: number; output: number; cacheWrite?: number };
 
-export type UpstreamName = 'morph' | 'zen' | 'openrouter' | 'groq' | 'inworld' | 'google';
+export type UpstreamName = 'morph' | 'zen' | 'openrouter' | 'groq' | 'inworld' | 'google' | 'bedrock';
 
 /**
  * Our own inference (a GPU box serving an OpenAI-compatible API), configured,
@@ -49,11 +53,22 @@ type ChainStep =
   /** Google's Gemini API through its OpenAI-compatible endpoint. `cost` is Google's list price. */
   | { upstream: 'google'; model: string; cost: TokenPrice }
   /**
+   * Amazon Bedrock through its OpenAI-compatible endpoint, authenticated with a
+   * Bedrock API key. `model` is an inference profile id. `cost` is AWS's price.
+   */
+  | { upstream: 'bedrock'; model: string; cost: TokenPrice }
+  /**
    * OpenCode Zen. Serves the public id unchanged, or `model` when set (a
    * private id Zen does not know, served by a model Zen does). Reports no cost.
    * `reasoningEffort` pins the effort sent upstream, as on Morph.
+   * `bedrockFields`: the model gets only the fields Bedrock takes (toBedrockChat).
+   * `limits`: a request over them is not sent to this step (api/inference.ts overLimit).
+   * `optIn`: used only for an org with inferenceErgoFallbackEnabled (config.ts).
    */
-  | { upstream: 'zen'; cost: TokenPrice; model?: string; reasoningEffort?: string }
+  | {
+    upstream: 'zen'; cost: TokenPrice; model?: string; reasoningEffort?: string;
+    bedrockFields?: true; limits?: { context: number; output: number }; optIn?: true;
+  }
   /** OpenRouter, confined to `pool`. Reports its own `usage.cost`. */
   | {
     upstream: 'openrouter';
@@ -86,9 +101,9 @@ export type InferenceModel = {
    */
   zdr?: false;
   /**
-   * Why one vendor is all there is: an exception to MIN_VENDORS_PER_MODEL,
-   * for private models only, so it goes down with that vendor
-   * (inferenceVendorHealth.test.ts).
+   * Why one vendor is all there is: an exception to MIN_VENDORS_PER_MODEL, so
+   * the model goes down with that vendor (inferenceVendorHealth.test.ts lists
+   * every one). Each is the owner's call.
    */
   singleVendor?: string;
   /**
@@ -110,8 +125,8 @@ export type InferenceModel = {
 export const MIN_VENDORS_PER_MODEL = 2;
 
 const USD = (perMillion: number) => Math.round(perMillion * 1_000_000);
-const price = (input: number, cachedInput: number, output: number): TokenPrice =>
-  ({ input: USD(input), cachedInput: USD(cachedInput), output: USD(output) });
+const price = (input: number, cachedInput: number, output: number, cacheWrite?: number): TokenPrice =>
+  ({ input: USD(input), cachedInput: USD(cachedInput), output: USD(output), ...(cacheWrite === undefined ? {} : { cacheWrite: USD(cacheWrite) }) });
 
 // Subprocessor notice for the hosts added 2026-10-18 (Deep Infra, Together,
 // Parasail, Modal): 2026-10-18 + 30 + 7 days.
@@ -120,37 +135,14 @@ const NOTICE_2026_10_18 = '2026-11-24';
 // The voice's two fast ids (qwen3.8-27b, gpt-oss-20b): DeepSeek V4.1 Flash on
 // two vendors, reasoning pinned off on both. See the note above those models.
 const VOICE_FAST_CHAIN: readonly ChainStep[] = [
+  { upstream: 'morph', model: 'morph-dsv41flash-1214', cost: price(0.15, 0.003, 0.6), reasoningEffort: 'none' },
   // Zen's public price for DeepSeek V4.1 Flash (opencode.ai/docs/zen, 2026-10-21).
   { upstream: 'zen', model: 'deepseek-v4.1-flash', cost: price(0.3, 0.006, 1.2), reasoningEffort: 'none' },
-  { upstream: 'morph', model: 'morph-dsv41flash-1017', cost: price(0.15, 0.003, 0.6), reasoningEffort: 'none' },
 ];
 const VOICE_FAILOVER_MS = 2_500;
 
 // Listed in order of preference: a caller with no default takes the first.
 export const INFERENCE_MODELS: readonly InferenceModel[] = [
-  // Kimi K3.1 Pro (Moonshot, API 2026-10-23, open weights 2026-11-02), first:
-  // the preferred model (owner's call, 2026-11-26), so Kortix's platform
-  // default takes it. Sold at $3 / $0.35 / $16, above both vendors (owner's
-  // call, 2026-11-26: the one model not at its maker's list, Moonshot's $2 /
-  // $0.20 / $10), so every request earns margin whichever vendor serves it.
-  // Zen first, at that list (usage.cost on dev, 2026-11-26: 8,504 prompt tokens
-  // $0.017008, 7,680 of them cached $0.001536): 33% / 43% / 38%. Morph second as
-  // morph-kimik31 at Morph's $2.50 / $0.29 / $14 (morphllm.com, 2026-11-26):
-  // 17% / 17% / 13%. Thinking is always on (no `none`); Moonshot's default
-  // output cap is 131,072.
-  {
-    id: 'kimi-k3.1-pro',
-    name: 'Kimi K3.1 Pro',
-    contextLength: 1_048_576,
-    maxOutputTokens: 131_072,
-    vision: true,
-    reasoningEfforts: ['low', 'high', 'max'],
-    price: price(3, 0.35, 16),
-    chain: [
-      { upstream: 'zen', cost: price(2, 0.2, 10) },
-      { upstream: 'morph', model: 'morph-kimik31', cost: price(2.5, 0.29, 14) },
-    ],
-  },
   {
     id: 'deepseek-v4.1-flash',
     name: 'DeepSeek V4.1 Flash',
@@ -160,12 +152,16 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
     reasoningEfforts: ['none', 'low', 'high', 'max'],
     price: price(0.3, 0.006, 1.2),
     chain: [
-      { upstream: 'morph', model: 'morph-dsv41flash-1017', cost: price(0.15, 0.003, 0.6) },
+      // The 2026-12-14 checkpoint (1214) since 2026-12-15, on Morph and OpenRouter; checked live on
+      // Morph that day: chat, reasoning none/high, tool call and image input. Morph publishes no
+      // separate 1214 price, so `cost` stays its 1017 contract price. Zen lists
+      // deepseek-v4.1-flash-1214 but answered "Model is unavailable", so Zen keeps its default id.
+      { upstream: 'morph', model: 'morph-dsv41flash-1214', cost: price(0.15, 0.003, 0.6) },
       // Zen's public price (opencode.ai/docs/zen, 2026-10-21).
       { upstream: 'zen', cost: price(0.3, 0.006, 1.2) },
       {
         upstream: 'openrouter',
-        model: 'deepseek/deepseek-v4.1-flash-1017',
+        model: 'deepseek/deepseek-v4.1-flash-1214',
         pool: [
           { tag: 'deepinfra/fp8', from: NOTICE_2026_10_18 },
           { tag: 'deepinfra/fp8/priority', from: NOTICE_2026_10_18 },
@@ -173,6 +169,40 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
         maxPrice: { prompt: 0.3, completion: 1.2 },
       },
     ],
+  },
+  // Amazon Ergo 1.0 (Amazon, Bedrock and open weights 2026-12-01). It
+  // replaced Kimi K3.1 Pro on 2026-12-02 (owner's call). Listed after DeepSeek:
+  // Kortix up to v0.16.10 takes Platinum's first-listed model as its platform
+  // default, and the default stays the cheap model.
+  // Morph serves it, as morph-ergo at $1 / $0.03 / $3 (Morph, 2026-12-02), sold
+  // above that. Zen takes over when Morph fails, for the orgs granted it
+  // (flags.inference_ergo_fallback, off by default). Zen lists it at $1.10 /
+  // $0.033 / $3.30, cache writes $1.375, zero retention (opencode.ai/docs/zen,
+  // 2026-12-30), with a 1,048,576 context and 131,072 output (models.dev). Those
+  // are Bedrock US's prices to the cent, so Zen is taken to serve it from Bedrock
+  // and gets Bedrock's fields. Not yet called with a key: run the
+  // giga check inference.ergo_fallback before granting an org.
+  // Amazon Bedrock direct (`bedrock` upstream, keys in
+  // every lane) is wired but out of the chain until AWS raises the account's
+  // Ergo token limit: Bedrock counts each request's max_tokens against it, and
+  // 120 concurrent ~48k-token requests at max_tokens 131,072 got 36 429s
+  // (2026-12-02). Text only: Morph answers an image with 400.
+  {
+    id: 'ergo-1.0',
+    name: 'Amazon Ergo',
+    contextLength: 1_000_000,
+    maxOutputTokens: 131_072,
+    vision: false,
+    reasoningEfforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    price: price(1.5, 0.04, 3.75),
+    chain: [
+      { upstream: 'morph', model: 'morph-ergo', cost: price(1, 0.03, 3) },
+      {
+        upstream: 'zen', model: 'amazon-ergo-1.0', cost: price(1.1, 0.033, 3.3, 1.375),
+        bedrockFields: true, limits: { context: 1_048_576, output: 131_072 }, optIn: true,
+      },
+    ],
+    singleVendor: 'Morph alone wherever flags.inference_ergo_fallback is off, the default (KRTX-6358)',
   },
   {
     id: 'glm-5.3-flash',
@@ -214,12 +244,17 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
   // Flash's price, with reasoning pinned off: a voice step asks for 4-60
   // tokens, and `low` spent all 4 of them reasoning (content null,
   // reasoning_tokens 4). Two vendors, so one dead key or empty balance never
-  // silences a call again: Zen first, Morph second. Voice-sized requests
-  // (JSON, 40 tokens, effort none), n=20 each, 2026-11-11: Zen p50 392 ms,
-  // 1/20 over 2.5 s (5.4 s); Morph p50 761 ms, 6/20 over 2.5 s (up to 13.7 s).
+  // silences a call again: Morph first, Zen second. Voice-sized requests
+  // (JSON, 40 tokens, effort none) from the prod control plane, interleaved:
+  //   2026-11-11, n=20: Zen p50 392 ms, 1/20 over 2.5 s; Morph (1017) p50
+  //   761 ms, 6/20 over 2.5 s (up to 13.7 s), so Zen went first.
+  //   2026-12-16, n=50 in two runs: Morph (1214) p50 386-406 ms, p90 555-620 ms,
+  //   max 1,075 ms, 0/50 over 2.5 s; Zen p50 1,143-1,171 ms, max 2,748 ms,
+  //   1/50 over 2.5 s. Morph went first. Morph takes the voice's Groq and
+  //   OpenRouter fields (reasoning_format, provider) as it ignores them.
   // A vendor that has not answered in 2.5 s is abandoned for the other. Zen
   // bills DeepSeek at its list price, which is ours: margin-neutral, like GLM
-  // on Zen. The ids stay so the Kortix voice keeps working without a release;
+  // on Zen; Morph bills half of it. The ids stay so the Kortix voice keeps working without a release;
   // the efforts it sends stay accepted.
   {
     id: 'qwen3.8-27b',
@@ -271,25 +306,13 @@ export const INFERENCE_MODELS: readonly InferenceModel[] = [
   // Abliterated: the same weights with their refusal directions removed
   // (morphllm.com/models, 2026-11-27). Private, granted per org by a Platinum
   // admin and never listed to anyone else (owner's call, 2026-11-27). Morph
-  // serves them only to accounts it approved by hand; Platinum's prod key is
-  // approved (200 on both, 2026-11-27). Morph is the only vendor, so they go
-  // down with it (`singleVendor`). Morph states no zero retention for them,
-  // so /models claims none. Sold about 20% above Morph's list (owner's call,
-  // 2026-11-27). Both read images and take the base model's efforts (prod
-  // key, 2026-11-27: "Red" for a red square; every listed effort 200).
-  {
-    id: 'kimi-k3.1-pro-abliterated',
-    name: 'Kimi K3.1 Pro Abliterated',
-    contextLength: 1_048_576,
-    maxOutputTokens: 131_072,
-    vision: true,
-    reasoningEfforts: ['low', 'high', 'max'],
-    price: price(6, 0.7, 34),
-    chain: [{ upstream: 'morph', model: 'morph-kimik3-abliterated', cost: price(5, 0.58, 28) }],
-    private: true,
-    zdr: false,
-    singleVendor: 'Morph alone serves the abliterated weights',
-  },
+  // serves it only to accounts it approved by hand; Platinum's prod key is
+  // approved (200, 2026-11-27). Morph is the only vendor, so it goes down with
+  // it (`singleVendor`). Morph states no zero retention for it, so /models
+  // claims none. Sold about 20% above Morph's list (owner's call, 2026-11-27).
+  // It reads images and takes the base model's efforts (prod key, 2026-11-27:
+  // "Red" for a red square; every listed effort 200). Kimi K3.1 Pro
+  // Abliterated left with Kimi K3.1 Pro on 2026-12-03 (owner's call).
   {
     id: 'deepseek-v4.1-flash-abliterated',
     name: 'DeepSeek V4.1 Flash Abliterated',
@@ -431,6 +454,8 @@ const UPSTREAM_DEFAULT_URL: Record<UpstreamName, string> = {
   // Inworld's key is its Basic credential (inferenceAudio speech), not a bearer token.
   inworld: 'https://api.inworld.ai',
   google: 'https://generativelanguage.googleapis.com/v1beta/openai',
+  // A US source Region of the US geo profiles; AWS routes us.* profiles to us-east-2.
+  bedrock: 'https://bedrock-runtime.us-east-2.amazonaws.com/openai/v1',
 };
 
 /** The Authorization header an upstream takes: Inworld's key is its Basic credential, every other a bearer token. */
@@ -452,6 +477,8 @@ export function upstreamAccess(name: UpstreamName): { url: string; key: string }
 // got 400 from Zen once Zen served the voice ids (#3266); Morph ignores it.
 const NON_OPENAI_BODY_FIELDS = ['reasoning', 'usage', 'provider', 'transforms', 'verbosity', 'modalities', 'safety_identifier', 'reasoning_format'];
 
+const BEDROCK_REFUSED_FIELDS = ['top_k', 'min_p', 'top_a', 'repetition_penalty', 'frequency_penalty', 'presence_penalty'];
+
 /** A request body Zen accepts: OpenAI fields only, prior reasoning as `reasoning_content`. */
 function toStrictChat(body: Record<string, any>): Record<string, unknown> {
   const out = { ...body };
@@ -468,6 +495,21 @@ function toStrictChat(body: Record<string, any>): Record<string, unknown> {
     if (Array.isArray(message.content)) message.content = message.content.map((part: any) => (typeof part === 'object' && part !== null ? (({ cache_control, ...rest }) => rest)(part) : part));
     return message;
   });
+  return out;
+}
+
+/**
+ * A request body Bedrock accepts: OpenAI fields only, prior reasoning as
+ * `reasoning_content`, no `cache_control`. Bedrock answers 400 (and the router
+ * does not fail over on 400) to fields other vendors accept: an effort it lacks,
+ * top_k and the other non-OpenAI samplers, any nonzero frequency or presence
+ * penalty, and parallel_tool_calls without tools (2026-12-02).
+ */
+function toBedrockChat(body: Record<string, any>): Record<string, unknown> {
+  const out = toStrictChat(body);
+  if (out.reasoning_effort === 'none' || out.reasoning_effort === 'minimal') delete out.reasoning_effort;
+  for (const field of BEDROCK_REFUSED_FIELDS) delete out[field];
+  if (!Array.isArray(out.tools) || !out.tools.length) delete out.parallel_tool_calls;
   return out;
 }
 
@@ -594,6 +636,10 @@ function affinity(session: string, name: string): number {
   return h >>> 0;
 }
 
+/** The model's vendor steps this org may use: an `optIn` step only with the grant ('' = no org: the flag alone). */
+export const vendorSteps = (model: InferenceModel, orgId: string): ChainStep[] =>
+  model.chain.filter((s) => s.upstream !== 'zen' || !s.optIn || inferenceErgoFallbackEnabled(orgId));
+
 /**
  * The order a request tries its upstreams in. "Fill first": our own GPUs with
  * a free slot on this node come first — so they run full whenever there is
@@ -601,13 +647,13 @@ function affinity(session: string, name: string): number {
  * landing on the same box, which keeps its prompt cache warm). A full box is
  * skipped and the request starts at the vendor chain. Every request keeps the
  * whole vendor chain behind it as fallback. With no own GPU configured the
- * order is exactly the model's chain.
+ * order is exactly the model's chain, less the steps `orgId` is not granted.
  */
-export function routeOrder(model: InferenceModel, session: string): ChainStep[] {
+export function routeOrder(model: InferenceModel, session: string, orgId = ''): ChainStep[] {
   const free = selfSteps(model.id)
     .filter((s) => load(stepLabel(s)).inFlight < s.capacity)
     .sort((a, b) => affinity(session, b.name) - affinity(session, a.name));
-  return [...free, ...model.chain];
+  return [...free, ...vendorSteps(model, orgId)];
 }
 
 /**
@@ -647,8 +693,10 @@ export function upstreamRequest(
       for (const field of NON_OPENAI_BODY_FIELDS) delete out[field];
       return { upstream: 'google', step, url, headers, body: out };
     }
+    case 'bedrock':
+      return { upstream: 'bedrock', step, url, headers, body: toBedrockChat({ ...body, model: step.model }) };
     case 'zen': {
-      const out = toStrictChat(step.model ? { ...body, model: step.model } : body);
+      const out = (step.bedrockFields ? toBedrockChat : toStrictChat)(step.model ? { ...body, model: step.model } : body);
       if (step.reasoningEffort) out.reasoning_effort = step.reasoningEffort;
       return {
         upstream: 'zen', step, url,
@@ -673,7 +721,11 @@ export function upstreamRequest(
 }
 
 /** What one request's usage costs at `p`, in µ$ (fractional; the meter rounds per row). */
-export type TokenCounts = { input: number; cachedInput: number; output: number };
+export type TokenCounts = {
+  input: number; cachedInput: number; output: number;
+  /** Of `input`, the tokens the upstream wrote to its prompt cache (Bedrock reports them). */
+  cacheWrite?: number;
+};
 
 export function tokenCounts(usage: unknown): TokenCounts | null {
   const u = usage as Record<string, any> | null | undefined;
@@ -684,9 +736,12 @@ export function tokenCounts(usage: unknown): TokenCounts | null {
   // OpenAI style first, then DeepSeek's own field.
   const cached = Math.min(prompt, n(u.prompt_tokens_details?.cached_tokens ?? u.prompt_cache_hit_tokens));
   if (!prompt && !output) return null;
-  return { input: prompt - cached, cachedInput: cached, output };
+  const written = Math.min(prompt - cached, n(u.prompt_tokens_details?.cache_write_tokens));
+  return { input: prompt - cached, cachedInput: cached, output, ...(written ? { cacheWrite: written } : {}) };
 }
 
 export function costMicros(t: TokenCounts, p: TokenPrice): number {
-  return (t.input * p.input + t.cachedInput * p.cachedInput + t.output * p.output) / 1_000_000;
+  const written = t.cacheWrite ?? 0;
+  return ((t.input - written) * p.input + written * (p.cacheWrite ?? p.input)
+    + t.cachedInput * p.cachedInput + t.output * p.output) / 1_000_000;
 }

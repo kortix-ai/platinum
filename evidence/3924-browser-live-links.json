@@ -1,0 +1,284 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-live-links",
+  "pr": 3924,
+  "commit": "52dd783a36c39864f6d25b539bd79cab3892c0dc",
+  "claim": "A live link reaches 11 (view) or 21 (control) of 677 CDP methods, a moved tab is refused 4 of 4 even when discovery is turned off with an escape, and a handoff refuses 5 of 5 agent actions.",
+  "metrics": [
+    {
+      "name": "CDP methods the credential handed to a viewer can send (Chromium 1255 protocol)",
+      "unit": "methods",
+      "before": 677,
+      "after": 11,
+      "n": 677,
+      "where": "local",
+      "source": "cd apps/api && bun test src/browsers/live.e2e.test.ts (bun 1.4.2, Chromium 1255) prints 'CDP methods (domains) reachable: full 677 (59), restricted 313 (23), control 21 (5), view 11 (4)' at 52dd783a3; Target.setDiscoverTargets left both scopes in round 3 (the relay answers it); before = the full CDP URL, the dashboard viewer's credential before this PR; after = a view link"
+    },
+    {
+      "name": "CDP methods a control live link can send (Chromium 1255 protocol)",
+      "unit": "methods",
+      "before": 677,
+      "after": 21,
+      "n": 677,
+      "where": "local",
+      "source": "the same e2e run and line as the row above: 'control 21 (5)'; Page.navigateToHistoryEntry left the scope in review round 1 and Target.setDiscoverTargets in round 3 (answered by the relay)"
+    },
+    {
+      "name": "acting or reading attempts (input, script, cookies, network, navigation) accepted through a viewer's credential",
+      "unit": "attempts",
+      "before": 8,
+      "after": 0,
+      "n": 8,
+      "where": "local",
+      "source": "bun test src/browsers/live.e2e.test.ts at 9faeed721 prints 'view link: 3 screencast frames, 8/8 acting or reading attempts refused; through the full CDP URL 8/8 accepted', the same in 3 runs (real Chromium behind guest/cdp-proxy.cjs, through the control plane's relay functions)"
+    },
+    {
+      "name": "agent acting commands (Input.dispatchMouseEvent, Page.navigate) accepted on the browser's full CDP URL",
+      "unit": "commands",
+      "before": 2,
+      "after": 0,
+      "n": 2,
+      "where_before": "local",
+      "where_after": "local",
+      "source": "bun test src/browsers/live.e2e.test.ts at 9faeed721 prints 'agent acting commands accepted: no handoff 2/2, during a handoff 0/2', the same in 3 runs; before = no handoff (the only state before this change), after = during a handoff with block input"
+    },
+    {
+      "name": "agent texts from the review's gateprobe.ts that Chromium executed during a block-input handoff",
+      "unit": "texts",
+      "before": 2,
+      "after": 0,
+      "n": 3,
+      "where": "local",
+      "source": "bun test src/browsers/live.e2e.test.ts at 9faeed721 prints 'gate probe during a handoff: 3/3 refused; page after: the test site's /form | input=' (3 runs); with the gate's parse-and-refuse lines reverted to c59b4bb7's forward-unread it prints '1/3 refused; page after: data:text/html,navigated-during-handoff': the two \\v texts ran"
+    },
+    {
+      "name": "control link attempts that put a web tab back on chrome://newtab (history entry, mouse back press and release)",
+      "unit": "attempts",
+      "before": 3,
+      "after": 0,
+      "n": 3,
+      "where": "local",
+      "source": "bun test src/browsers/live.e2e.test.ts at 9faeed721 prints 'control link history: 3/3 refused; tab after: the test site's /' (3 runs); with Page.navigateToHistoryEntry back in the control scope and the mouse-button check removed: '0/3 refused; tab after: chrome://newtab/'"
+    },
+    {
+      "name": "handoffs in which the agent's Network events carried the code the person submitted",
+      "unit": "handoffs",
+      "before": 1,
+      "after": 0,
+      "n_before": 1,
+      "n_after": 2,
+      "where": "local",
+      "source": "bun test src/browsers/live.e2e.test.ts at 9faeed721 prints 'handoff input: ... the POST with its body blanked; secret in them: false' and the same for block all (3 runs); with the agent's client unwrapped (no gateEvent) it prints 'handoff input: agent saw 14 events, the POST with its body; secret in them: true' and stops there"
+    },
+    {
+      "name": "control link commands accepted on a tab its page moved to chrome://newtab, client not discovering",
+      "unit": "commands",
+      "before": 4,
+      "after": 0,
+      "n": 4,
+      "where": "local",
+      "source": "bun test src/browsers/live.e2e.test.ts at 9faeed721 prints 'liveprobe, no client discovery: tab moved to chrome://newtab/; 4/4 link commands refused after the move; tab after: chrome://newtab/' (3 runs); with the relay's own discovery removed: '0/4 refused ... tab after: file:///etc/hostname' (screenshot, click, typed URL and Enter all went through)"
+    },
+    {
+      "name": "frames an agent's own screencast received during 1.5 s of a block-all handoff while the person typed",
+      "unit": "frames",
+      "before": 18,
+      "after": 0,
+      "n_before": 1,
+      "n_after": 3,
+      "where": "local",
+      "source": "bun test src/browsers/live.e2e.test.ts at 9faeed721 prints 'block all, agent's own screencast: frames before 12, during 0, after 18; console messages during 0' (3 runs, 12-13 before and 18-19 after); with block all's event rules reverted to c59b4bb7's pass-through: 'during 18 ... console messages during 1'"
+    },
+    {
+      "name": "live link and agent upgrades to a restricted browser whose policy is not proven that got a connection",
+      "unit": "upgrades",
+      "before": null,
+      "after": 0,
+      "n": 4,
+      "where": "local",
+      "source": "bun test src/browsers/live.e2e.test.ts at 9faeed721 prints 'restricted browser, policy not proven: view 503, control 503, agent 503; a WebSocket client opened: false' (the harness prepares the edge leg with the real prepareGuestWebSocket before the 101); with the policy written and proven, the first live link connected in 121-123 ms and its screencast and clicks went through (2 runs in a private mount namespace)"
+    },
+    {
+      "name": "link commands accepted on a moved tab after an escaped Target.setDiscoverTargets off (liveprobe4)",
+      "unit": "commands",
+      "before": 4,
+      "after": 0,
+      "n": 4,
+      "where": "local",
+      "source": "bun test src/browsers/live.e2e.test.ts at 52dd783a3 prints 'liveprobe4, escaped setDiscoverTargets off: tab moved to chrome://newtab/; 4/4 refused after' (3 runs); with the method back in the view scope and the relay recognising it by text search, as at c0009f7f0: the escaped off reaches Chromium, 0 of 4 are refused and the tab ends on file:///etc/os-release"
+    },
+    {
+      "name": "answers to a pre-handoff Runtime.evaluate that carried the code typed during a block-all handoff",
+      "unit": "answers",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "bun test src/browsers/live.e2e.test.ts at 52dd783a3 prints 'block all: the agent's earlier evaluate answered an error (the answer is withheld...); code in its events: false' (3 runs); with answers passing under block all, the evaluate resolved with the code"
+    },
+    {
+      "name": "URL-valued headers carrying a code in the agent's Fetch events during a block-all handoff",
+      "unit": "headers",
+      "before": 2,
+      "after": 0,
+      "n": 2,
+      "where": "local",
+      "source": "bun test src/browsers/live.e2e.test.ts at 52dd783a3 prints 'block all, agent's Fetch: 6 paused; POST Referer .../otp; 302 Location /landing; codes in them: false'; with header cutting removed: 'POST Referer .../otp?otp=123456; 302 Location /landing?code=OAUTH-CODE-77; codes in them: true'"
+    },
+    {
+      "name": "headless browser template entrypoint length (cap TEMPLATE_CMD_MAX 16384); the change adds nothing to the guest",
+      "unit": "chars",
+      "before": 15800,
+      "after": 15800,
+      "n": 1,
+      "where": "local",
+      "source": "bun -e 'import { BROWSER_TEMPLATE_BUILD } from apps/api/src/browsers/image; console.log(BROWSER_TEMPLATE_BUILD.entrypoint.length)' at 52dd783a3 prints 15800; image.ts is byte-identical to #3914's head 6cf8eb2a5 (git diff --stat empty)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/live.e2e.test.ts (15 tests: links, agent gate, protocol reach, gate probe, history, Network hidden, liveprobe and liveprobe4, block-all eyes, withheld answers, a reused id, cut Fetch headers, restricted browser proven and unproven)",
+      "kind": "e2e",
+      "command": "cd apps/api && bun test src/browsers/live.e2e.test.ts (bun 1.4.2, Chromium 1255): 15 pass, 0 fail, 3 runs at 52dd783a3; the restricted tests also with the real policy proof (private mount namespace, -t 'restricted browser')",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "each fix reverted alone fails its tests; after round 3: the relay at d4b495547 fails the reused-id test (Chromium 1255 itself refuses the in-flight duplicate id), and without header cutting the Referer and Location carry the codes"
+    },
+    {
+      "id": "apps/api/src/browsers/liveScope.test.ts (16 tests: scopes, sessions, history, handoff gates, Chromium-only texts, releases, agent events, block-all events and stripped URLs, every escaped spelling judged as the plain one, token, viewer methods, page rule, URL headers cut)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/liveScope.test.ts: 16 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "reverted alone each fix fails a test; after round 3, without header cutting the URL-header test fails; earlier rounds as before"
+    },
+    {
+      "id": "apps/api/src/browsers/liveRelay.test.ts (20 tests: relay filtering, agent gate, discovery and liveprobe4's escaped off, escaped Platinum calls and own answers, block-all frames, events, withheld and stripped answers, a reused id, and the rest)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/liveRelay.test.ts: 20 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with liveRelay.ts as at d4b495547 (answers matched by session and id) the reused-id test lets the earlier answer through and the withheld-answer test fails; round 3 and earlier reverts as before"
+    },
+    {
+      "id": "apps/api/src/browsers/live.revoke.test.ts (1 test: a revoke on a regional control plane writes token_revocations through dbGlobal and closes this process's sockets)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/live.revoke.test.ts: 1 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the insert back on db (c59b4bb7), the regional handle throws 'permission denied for table token_revocations', as the replica does: 0 pass 1 fail"
+    },
+    {
+      "id": "apps/api/src/browsers/guest/cdp-filter.test.ts::relay: Chromium messages are judged parsed (#3914's guest relay, swept in round 3)",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/guest/cdp-filter.test.ts: 39 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the relay's text prefilters back (NEEDLES search and the \"entries\" search), an escaped cookie event passes uncut, an escaped move to file:// is missed and an escaped history answer is not read"
+    },
+    {
+      "id": "apps/api/src/api/browserLive.int.test.ts (7 tests: TTL and bounds, org scoping, the upgrade's token checks, revoke by id and by rotate, the handoff's life, timeout and audit, cross-process propagation by the poll)",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=<throwaway Postgres 18, both migration lanes> bun test src/api/browserLive.int.test.ts: 7 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with every source file reverted to #3914 (test kept): Cannot find module './browserLive', 0 pass 1 fail"
+    },
+    {
+      "id": "apps/web/test/live-session.test.ts and apps/web/test/live-embed.test.ts (node:test: the shared viewer session, input mapping, fragment allowlist, /live framing rule, one viewer for the dashboard and the page)",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/live-session.test.ts test/live-embed.test.ts: 9 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the web sources reverted to #3914: Cannot find module '../app/dashboard/live-session', 0 pass 2 fail"
+    },
+    {
+      "id": "packages/sdk-ts/test/browser-live.test.ts, packages/sdk-py/tests/test_browser_live.py, packages/cli/test/browser-live.test.ts",
+      "kind": "unit",
+      "command": "bun test (sdk-ts 1 pass; cli 2 pass) and python -m pytest tests/test_browser_live.py (2 passed); verify/sdk-parity.sh clean",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the SDK and CLI sources reverted to #3914: sdk-ts 0 pass 1 fail, cli 0 pass 2 fail"
+    },
+    {
+      "id": "verify/giga/checks_browsers_live.py::browsers.live_links_contract",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=<local targets.json> python3 -I giga.py run --target local --check browsers.live_links_contract against bun src/server.ts at d542a46606c7: PASS, run 20261202T203025-e53162",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the same run against an API at #3914's head with only the check copied in (run 20261202T203304-976269): FAIL, live-url mode -> 404 no such route"
+    },
+    {
+      "id": "regressions at 52dd783a3 (after merging #3914 at 6cf8eb2a5): apps/api src/browsers, src/browsers/guest (#3914's cdp-filter, restricted e2e, restricted-policy e2e), src/api/browser* int, sandboxProxy*, db/ownership and openapi tests; apps/web docs and live tests",
+      "kind": "unit",
+      "command": "bun test per file in apps/api, bun 1.4.2, throwaway Postgres 18 (48 files, 0 fail; restricted.e2e with playwright-core 1.65.1); restricted-policy.e2e 7, restricted.e2e 12 and live.e2e -t 'restricted browser' 2 also in a private mount namespace with PT_TEST_POLICY_DIR; 4 apps/web files (13 pass)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "52dd783a36c39864f6d25b539bd79cab3892c0dc",
+      "result": "pass",
+      "detail": "Local run at this commit (#3914 at 6cf8eb2a5 merged): apps/api tsc clean; emit-openapi --check up to date; 48 affected API files 0 fail; #3914's policy suites with the real proof in a private mount namespace; 18 reverts of the review fixes of rounds 1 to 3, each alone, all fail their tests.",
+      "source": "bun x tsc --noEmit -p tsconfig.json in apps/api and packages/sdk-ts; bun scripts/emit-openapi.ts --check; bun run gen; packages/sdk-py/scripts/gen.sh; a script that reverts one fix at a time, runs its test files and restores the file"
+    },
+    {
+      "kind": "giga",
+      "commit": "d542a46606c78a2b2f2dfc8e49ca8dd464b32141",
+      "result": "pass",
+      "detail": "browsers.live_links_contract PASS on a local API at this commit (run 20261202T203025-e53162): bad mode, ttl, block and timeout answer 400, an unknown browser 404 on mint and complete, a malformed link id 400 on revoke.",
+      "source": "verify/giga/giga.py run --target local --check browsers.live_links_contract, API from bun src/server.ts (NODE_ENV=development) on a throwaway Postgres 18 with both migration lanes applied"
+    },
+    {
+      "kind": "ci",
+      "commit": "d542a46606c78a2b2f2dfc8e49ca8dd464b32141",
+      "result": "pass",
+      "detail": "Local run at this commit: apps/api, cli and sdk-ts tsc clean, apps/web tsc only the 9 known blog/docs errors; emit-openapi --check up to date; sdk-ts and sdk-py regenerated with no drift. merge-tree against the 12 open browser branches adds no conflict pairwise; gh/main plus every branch that applies plus this one merges clean, and on that tree 36 web tests (browser-create included) and every browser API test pass.",
+      "source": "bun x tsc --noEmit -p .; bun scripts/emit-openapi.ts --check; bun run gen; packages/sdk-py/scripts/gen.sh; git merge-tree --write-tree pairwise and chained through git commit-tree; bun test on the merged tree"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a CDP connection sent straight to a host's port 80, past the control plane, during a handoff",
+      "why": "The lock lives in the control plane; a host's edge serves port 80 to any peer unless EDGE_PEER_GATE=enforce. Production rolls refuse a host without it; the Dev and Staging profiles set no EDGE_TRUSTED_PEERS. Host config was not changed here."
+    },
+    {
+      "what": "what an agent still sees during a handoff",
+      "why": "Under block input every page event and answer (script may read the page). Under block all: frame and target events, with every URL, in fields and URL headers, cut to origin and path, and titles blank. docs/browsers.md says so."
+    },
+    {
+      "what": "dynamic test giga browsers.live_links (heavy) on the lane",
+      "why": "It creates a real browser and drives a view link, a control link, a handoff, a revoke and a rotate over the public preview host; no browser host runs locally. The bench lane runs it on the PR head once ready-for-test is on."
+    },
+    {
+      "what": "how long a handoff takes to reach a second control-plane process in prod",
+      "why": "The poll runs each second (POLL_MS 1000); the integration test drives it on one process with its memory cleared, not across two nodes behind the load balancer."
+    },
+    {
+      "what": "the /live page and the dashboard's viewer rendered against a real browser",
+      "why": "No browser host and no deployed preview from this session; the shared session is covered by node:test on a scripted CDP socket and by the e2e on real Chromium."
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "Not run from this session; the gate runs on bench/main when the lane takes the PR. Browsers that never use a live link or a handoff change only by one region_state read on a CDP upgrade while no handoff poll is fresh."
+    },
+    {
+      "what": "live-dev eval on api-dev.platinum.dev",
+      "why": "The PR is stacked on #3914 and not merged, so Development still serves main."
+    }
+  ],
+  "rollback": "Revert this PR on main and promote the revert. Live links stop opening (the edge refuses lv1 tokens), handoffs stop gating, and the dashboard viewer goes back to the CDP URL. Leftover browser.handoff.* and live:* rows are inert. No migration or flag.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3924",
+    "https://github.com/kortix-ai/platinum/pull/3914",
+    "apps/api/src/browsers/liveRelay.ts",
+    "apps/api/src/browsers/liveScope.ts",
+    "apps/api/src/browsers/live.e2e.test.ts",
+    "apps/web/app/dashboard/live-session.ts",
+    "verify/giga/checks_browsers_live.py",
+    "docs/browsers.md",
+    "apps/api/src/browsers/live.revoke.test.ts"
+  ]
+}

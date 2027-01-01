@@ -1,58 +1,156 @@
 ---
-title: "E2B alternatives for persistent agent sandboxes"
-sidebarTitle: "E2B alternatives"
-description: "Compare E2B alternatives for AI agent code execution: Platinum for persistent microVMs and shared volumes, or Modal for sandboxes alongside Modal workloads."
+title: "E2B alternatives (2026): 7 sandboxes compared"
+sidebarTitle: vs E2B
+description: "Compare seven E2B alternatives by isolation, pause, persistence, price unit, and migration limits to choose a sandbox for your AI agents."
 ---
 
-Platinum and Modal are E2B alternatives for running AI agent code: choose Platinum for persistent microVM workspaces with versioned volumes, or Modal when your application already uses Modal Images and Volumes.
+E2B alternatives include Platinum (platinum.dev), Daytona, Modal, Vercel Sandbox, Cloudflare Sandbox, Northflank, and Fly.io Sprites. Choose by what survives between turns: processes, saved files, or shared files.
 
-Stay on E2B for a stateful code interpreter or forks that preserve loaded variables. Choose by the state your agent needs between turns, not by the word “persistent” alone.
+**Short verdict:** E2B starts and resumes faster; choose Platinum for lower hourly cost, persistent microVMs, and live shared files. Stay on E2B for its [memory-preserving fork workflow](https://docs.e2b.dev/sandbox/fork.md) (checked December 2026).
+
+## Compare benchmark times: Platinum vs E2B
+
+Platinum's run, published December 23, 2026, used [AIMultiple's AI agent sandbox method](https://aimultiple.com/ai-agent-sandbox) at 2 vCPU and 4 GiB: 20 runs per test, one US client, Platinum in eu-west. E2B's numbers are AIMultiple's published results, updated December 16, 2026. The [harness](https://github.com/kortix-ai/agent-sandbox-benchmark-harness) is public; [Agent Runtimes Guide's methodology](https://agentruntimesguide.com/methodology/) records two differences: the snapshot source stayed paused, and the build job is Platinum's reading of AIMultiple's description.
+
+E2B wins the start and resume tests: 0.45 s against Platinum's 0.67 s to start, and 0.21 s against 0.82 s to resume after a 1-hour pause. Platinum costs less per hour; its build job finished 4.4 s sooner, a gap small enough to call a tie.
+
+| Test (median, 2 vCPU / 4 GiB) | Platinum | E2B | Faster |
+|---|---|---|---|
+| Single start | 0.67 s | 0.45 s | E2B |
+| Start in a burst of 10 | 0.99 s | 0.41 s | E2B |
+| Resume after a 1-hour pause | 0.82 s | 0.21 s | E2B |
+| Resume with 2 GiB held in memory | 1.18 s | 0.23 s | E2B |
+| Snapshot restore after 1 hour | 0.93 s | 0.55 s | E2B |
+| Build job | 91.3 s | 95.7 s | Tie |
+| List price per hour | [$0.108](/docs/billing) | [$0.166](https://aimultiple.com/ai-agent-sandbox) | Platinum |
+
+Platinum's pause is a stop that keeps memory and processes; a stopped sandbox bills only its disk. Platinum snapshots hold disk only and restore without running processes; E2B [snapshots](https://docs.e2b.dev/sandbox/snapshots.md) and [forks](https://docs.e2b.dev/sandbox/fork.md) keep memory ([Snapshots](/docs/snapshots)). Platinum runs Cloud Hypervisor microVMs on KVM; E2B runs Firecracker ([E2B security FAQ](https://docs.e2b.dev/faq/security-and-compliance), checked December 2026).
+
+For memory between sessions, Platinum [stop/start can restore processes](/docs/sandboxes-lifecycle): confirm `restore: "memory"`. Daytona [VM pause/resume](https://www.daytona.io/docs/en/persistence.md) and eligible [Sprites 2 suspension](https://docs.fly.io/sprites/concepts/lifecycle.md) preserve memory. Modal's alpha [memory snapshots](https://modal.com/docs/guide/sandbox-snapshots#memory-snapshots) restore a new sandbox. [Modal Persistent Sandboxes](https://modal.com/docs/guide/sandbox-persistence) and [Vercel](https://vercel.com/docs/sandbox/concepts/snapshots) keep files; [Cloudflare](https://developers.cloudflare.com/sandbox/concepts/lifetime/) restores local files only from snapshots your application saves and supplies on restart. [Northflank](https://northflank.com/docs/v1/application/sandboxes/configure-and-manage-sandboxes.md) keeps attached-volume data (checked December 2026).
+
+Numbers identify options, not rank. Sources checked December 2026.
+
+## 1. Platinum: persistent microVMs with shared files
+
+| Decision | Platinum |
+|---|---|
+| Best for | Agents that need persistent workspaces and [live files shared across sandboxes](/docs/volumes). |
+| Isolation | One isolated [microVM per sandbox](/docs/sandboxes). |
+| Pause and persistence | Check [`restore: "memory"`](/docs/sandboxes-lifecycle#check-what-a-stop-kept) after start. On `restore: "disk_only"`, restart processes even if stop reported `memory_saved: true`. Configure [cleanup](/docs/sandboxes-auto-stop). |
+| Price unit | [Per-second compute](/docs/billing#what-is-billed): $0.0324/vCPU-hour plus $0.0108/GiB-hour RAM. One vCPU and 1 GiB cost **$0.0432 per running hour**, before disk and egress. |
+| Limitation | [Forks copy disk, not memory or running processes](/docs/snapshots). Clone/fork fails with `volume_busy` while volumes are mounted; detach first. |
+
+Request `type: "sharedfs"` for live shared files. Without a type, creation can fall back to a Disk. Disks give mounts private copies, synchronizing commits in the background; explicit `commit()`/`pull()` control handoffs ([types](/docs/volumes#pick-a-type)).
+
+## 2. Daytona: choose container or VM sandboxes
+
+| Decision | Daytona |
+|---|---|
+| Best for | Container and VM workloads ([isolation](https://www.daytona.io/docs/en/isolation.md), checked December 2026). |
+| Isolation | Containers use namespaces and resource limits; VM classes have their own kernel and hardware virtualization boundary ([classes](https://www.daytona.io/docs/en/isolation.md), checked December 2026). |
+| Pause and persistence | Non-ephemeral container stop/start keeps files but clears memory. VM pause/resume preserves memory; stop clears it ([persistence](https://www.daytona.io/docs/en/persistence.md), checked December 2026). |
+| Price unit | Linux: $0.0504/vCPU-hour plus $0.0162/GiB-hour RAM; storage $0.000108/GiB-hour after 5 free GiB. Windows CPU: $0.0858/vCPU-hour ([pricing](https://www.daytona.io/pricing), checked December 2026). |
+| Limitation | VM creation requires an existing VM snapshot; declarative dynamic builds are container-only ([VM limits](https://www.daytona.io/docs/en/sandboxes#vm-sandboxes), checked December 2026). |
+
+## 3. Modal: reuse Images and Volumes
+
+| Decision | Modal Sandboxes |
+|---|---|
+| Best for | Reusing Images and Volumes from Modal Functions ([guide](https://modal.com/docs/guide/sandbox), checked December 2026). |
+| Isolation | gVisor or a KVM microVM, subject to workload requirements; GPU Sandboxes require gVisor ([runtimes](https://modal.com/docs/guide/runtime-and-platform), checked December 2026). |
+| Pause and persistence | Private-alpha Persistent Sandboxes keep identity, configuration, and files. Resume reruns the entrypoint; other processes must be restarted explicitly and memory is lost ([persistence](https://modal.com/docs/guide/sandbox-persistence), checked December 2026). |
+| Price unit | CPU physical-core-seconds and GiB-seconds, billed on the greater of requested or actual resources ([Sandbox pricing](https://modal.com/pricing), checked December 2026). |
+| Limitation | Persistent Sandboxes do not support memory snapshots. Separate memory snapshots are alpha, using experimental SDK methods ([persistence](https://modal.com/docs/guide/sandbox-persistence), [snapshots](https://modal.com/docs/guide/sandbox-snapshots#memory-snapshots), checked December 2026). |
+
+## 4. Vercel Sandbox: keep execution next to a Vercel app
+
+| Decision | Vercel Sandbox |
+|---|---|
+| Best for | Vercel-integrated apps ([overview](https://vercel.com/docs/sandbox), checked December 2026). |
+| Isolation | A Firecracker microVM with a dedicated kernel ([security](https://vercel.com/docs/sandbox/concepts/security), checked December 2026). |
+| Pause and persistence | Default persistence automatically saves files on stop; resume starts a new session, not old processes ([snapshots](https://vercel.com/docs/sandbox/concepts/snapshots), checked December 2026). |
+| Price unit | Active CPU-hours and provisioned GB-hours; CPU, memory, transfer, and Drive rates vary regionally. Creation and snapshot storage have separate rates ([pricing](https://vercel.com/docs/sandbox/pricing), checked December 2026). |
+| Limitation | Session duration is capped at 45 minutes on Hobby or 24 hours on Pro/Enterprise; persistence does not keep a process running through that boundary ([quotas](https://vercel.com/docs/sandbox/pricing), [lifecycle](https://vercel.com/docs/sandbox/concepts/snapshots), checked December 2026). |
+
+## 5. Cloudflare Sandbox: coordinate Linux work from Workers
+
+| Decision | Cloudflare Sandbox on Containers |
+|---|---|
+| Best for | Workers-coordinated Linux execution ([overview](https://developers.cloudflare.com/sandbox/), checked December 2026). |
+| Isolation | MicroVM per instance, with its own kernel/network ([environments](https://developers.cloudflare.com/sandbox/), checked December 2026). |
+| Pause and persistence | Stopping ends processes and local files. Public-beta snapshots save the writable root filesystem; your application saves and restores them explicitly. R2 buckets outlive instances ([lifetime](https://developers.cloudflare.com/sandbox/concepts/lifetime/), checked December 2026). |
+| Price unit | $5/month Workers Paid prerequisite includes Container usage. Overages meter active vCPU-seconds and provisioned RAM/disk time every 10 ms; Workers, Durable Objects, and egress add charges ([pricing](https://developers.cloudflare.com/containers/pricing/), checked December 2026). |
+| Limitation | Snapshots exclude memory and processes. A restored instance reruns its entrypoint ([snapshot scope](https://developers.cloudflare.com/sandbox/concepts/lifetime/), checked December 2026). |
+
+## 6. Northflank: manage sandboxes with deployment infrastructure
+
+| Decision | Northflank |
+|---|---|
+| Best for | Managed or own-cloud infrastructure ([deployment choices](https://northflank.com/docs/v1/application/sandboxes/quickstart.md), checked December 2026). |
+| Isolation | On Northflank Cloud, CPU sandboxes use microVMs and GPU sandboxes use gVisor automatically ([cloud runtimes](https://northflank.com/docs/v1/application/sandboxes/sandboxes-on-northflank-cloud.md), checked December 2026). |
+| Pause and persistence | Pause stops compute billing and processes; attached-volume data survives. Ephemeral storage is lost ([management](https://northflank.com/docs/v1/application/sandboxes/configure-and-manage-sandboxes.md), checked December 2026). |
+| Price unit | Selected resource-plan compute per runtime second; volumes per GB-month even while paused ([billing](https://northflank.com/docs/v1/application/sandboxes/sandboxes-on-northflank-cloud#billing), checked December 2026). |
+| Limitation | A Cloud project's region cannot change after creation; moving requires a new project and redeployment ([regions](https://northflank.com/docs/v1/application/sandboxes/sandboxes-on-northflank-cloud.md), checked December 2026). |
+
+## 7. Fly.io Sprites: automatic sleep with a durable disk
+
+| Decision | Fly.io Sprites 2 |
+|---|---|
+| Best for | Linux environments waking on requests, commands, or schedules ([overview](https://docs.fly.io/sprites/index.md), checked December 2026). |
+| Isolation | A dedicated, hardware-isolated microVM ([isolation](https://docs.fly.io/sprites/index.md), checked December 2026). |
+| Pause and persistence | Default idle suspension preserves processes and memory. Warm/cold stops discard processes; durable files survive. The host can move warm-stopped Sprites to cold automatically ([lifecycle](https://docs.fly.io/sprites/concepts/lifecycle.md), checked December 2026). |
+| Price unit | Per-second usage expressed in CPU-hours, GB-hours memory, and GiB-hours hot/cold storage; cold storage includes saved suspend images ([rates](https://docs.fly.io/sprites/sprites-2/overview#pricing), checked December 2026). |
+| Limitation | Ephemeral disks, more than 16 GiB RAM, or network policies on some hosts prevent suspension; those Sprites warm-stop instead ([eligibility](https://docs.fly.io/sprites/concepts/lifecycle.md), checked December 2026). |
+
+Existing Sprites organizations create Sprites 1 until an admin opts into [Sprites 2](https://docs.fly.io/sprites/sprites-2/overview.md). In Sprites 1, warm pauses preserve processes, cold pauses discard them, and the transition is automatic ([Sprites 1 lifecycle](https://docs.fly.io/sprites/sprites-1/concepts/lifecycle.md), checked December 2026).
+
+## Compare running and stopped costs
+
+| Cost for this configuration | Platinum | E2B Hobby or Pro |
+|---|---|---|
+| 1 vCPU + 1 GiB RAM, one running hour | $0.0432 in compute | $0.0666 in compute: ($0.000014 + $0.0000045) × 3,600 ([pricing](https://e2b.dev/pricing), checked December 2026) |
+| Sandbox disk | $0.000072 per provisioned GB-hour; a 10-GB disk adds $0.00072/hour | Default free disk: 10 GiB on Hobby; 20 GiB on Pro. Higher free-disk limits are documented ([billing](https://docs.e2b.dev/billing.md), checked December 2026) |
+| Paused compute | No vCPU or RAM charge; disk still bills | No vCPU or RAM charge ([billing explanation](https://docs.e2b.dev/faq/calculate-sandbox-price.md), checked December 2026) |
+| Starting credit | Add prepaid credits before creating a sandbox | Hobby includes $100 one-time usage credit ([pricing](https://e2b.dev/pricing), checked December 2026) |
+| Plan charge | Prepaid metered usage | Hobby has no monthly plan fee; Pro adds $150/month before usage ([pricing](https://e2b.dev/pricing), checked December 2026) |
+
+A Platinum 10-GB disk costs $0.00072/hour stopped or $0.00036/hour archived, normally after 7 days. Waiting while running still bills compute; [snapshots, volumes, and egress](/docs/billing#what-is-billed) bill separately. Configure [cleanup](/docs/sandboxes-auto-stop).
+
+
+![Running bills vCPU, RAM and disk; stopped and archived bill disk at different rates; snapshots and volumes bill separately](/docs-media/e2b-alternative/billing-states.svg)
 
 ## Compare the execution and state model
 
 | Requirement | Platinum | E2B | Modal Sandboxes |
 |---|---|---|---|
-| Isolate agent code | An isolated [microVM](/docs/sandboxes) per sandbox | A Linux VM per sandbox ([docs](https://e2b.dev/docs), checked November 2026) | Choose a gVisor or VM runtime ([docs](https://modal.com/docs/guide/sandbox), checked November 2026) |
-| Keep a workspace between turns | Persistent by default; stop/start returns to the same sandbox, subject to [retention timers](/docs/sandboxes#retention) | Pause preserves filesystem and memory; paused sandboxes remain until killed ([docs](https://e2b.dev/docs), checked November 2026) | Default lifetime is 5 minutes; configurable up to 24 hours per sandbox ([docs](https://modal.com/docs/guide/sandbox), checked November 2026) |
-| Share durable files | [Versioned volumes](/docs/volumes) mount into many sandboxes; each ordinary mount commits changes and pulls others' commits | Volumes outlive sandboxes; currently private beta ([docs](https://docs.e2b.dev/volumes.md), checked November 2026) | Sandboxes accept the named Images and Volumes used by Modal Functions ([docs](https://modal.com/docs/guide/sandbox), checked November 2026) |
-| Keep interpreter variables | [Code execution is stateless](/docs/migrate-from-e2b); save results to files | Code Interpreter keeps variables between calls and returns rich results such as charts ([docs](https://e2b.dev/docs), checked November 2026) | Interpreter-variable persistence is not established by the cited [Sandboxes guide](https://modal.com/docs/guide/sandbox) (checked November 2026) |
-
-## Pick Platinum for persistent workspaces
-
-Platinum is an E2B alternative when an agent needs its own persistent microVM and files shared across several sandboxes. A [volume](/docs/volumes) outlives the sandbox that used it. Ordinary mounts are private working copies, not a live shared POSIX filesystem: commit changes to publish them, and pull to receive other sandboxes' commits.
-
-Separate returning to the same agent from branching its workspace:
-
-| Operation | Platinum behavior |
-|---|---|
-| Stop, then start | Keeps memory where supported. Inspect `memory_saved` and `restore` to distinguish memory restoration from a disk-only start. |
-| Clone | Creates a new sandbox from an existing disk snapshot. |
-| Fork | Takes a disk snapshot and clones it in one call. The parent keeps running. |
-| Clone or fork with volumes mounted | Fails with `volume_busy`; detach volumes first, then attach them to the child. |
-
-A Platinum fork cold-boots from disk. It does not copy running processes or memory. See [snapshots](/docs/snapshots) and [what a stop saved](/docs/sandboxes#check-what-came-back). Do not treat a disk fork as a copy of an in-memory interpreter session.
+| Isolate agent code | A [microVM](/docs/sandboxes) per sandbox | A Linux VM per sandbox ([docs](https://e2b.dev/docs), checked December 2026) | gVisor or VM runtime, subject to workload requirements; GPU Sandboxes require gVisor ([runtime guide](https://modal.com/docs/guide/runtime-and-platform), checked December 2026) |
+| Keep a workspace between turns | Persistent by default; stop/start returns to the same sandbox, subject to [retention timers](/docs/sandboxes-auto-stop) | Pause normally saves files and memory; filesystem-only mode exists. A refused pause stays running. An unresponsive-guest pause can complete but require disk-only reboot. Retention is optional ([persistence](https://docs.e2b.dev/sandbox/persistence.md), checked December 2026) | Standard ephemeral timeout: 5 minutes by default, up to 24 hours. Private-alpha Persistent Sandboxes keep identity and files across sessions ([timeouts](https://modal.com/docs/guide/sandbox-lifecycle#timeouts), [persistence](https://modal.com/docs/guide/sandbox-persistence), checked December 2026) |
+| Share durable files | [Volumes](/docs/volumes) mount into many sandboxes. Drive: live shared files; Disk: private copies sharing commits | E2B Volumes outlive sandboxes; E2B lists them as private beta ([docs](https://docs.e2b.dev/volumes.md), checked December 2026) | Sandboxes accept the named Images and Volumes used by Modal Functions ([docs](https://modal.com/docs/guide/sandbox), checked December 2026) |
 
 ## Plan the E2B migration
 
-Platinum is not a drop-in replacement for the E2B SDK. Use the [E2B migration guide](/docs/migrate-from-e2b) to map calls and behavior before changing a production agent. Test reconnects, process output, and file handoffs with a representative agent session before switching providers.
+For supported E2B SDK calls, set `E2B_API_KEY` to a Platinum key and `E2B_DOMAIN` to `e2b.sbx.platinum.dev`. The [matrix](/docs/sdk/e2b#compatibility-matrix) maps timeout to idle-stop minutes, not a wall-clock deadline. Reconnect replays retained buffered output, not a cursor; close stdin explicitly. Template builds, snapshots, volumes, and directory watching are unsupported. Native [`ttl_seconds`](/docs/sandboxes-auto-stop) deletes at the deadline; use idle-stop to retain the workspace.
+
+For native SDK calls, follow the [migration guide](/docs/migrate-from-e2b). Test reconnects, output, and files.
 
 | Existing assumption | Change for Platinum |
 |---|---|
 | Connecting resumes the workspace | `connect()` returns a handle. Call `start()` or `resume()` explicitly. |
-| Code calls share Python variables | Store state in files or manage a long-running process; `runCode()` is stateless and returns text output. |
+| Code calls share Python variables | Pass a `context` name to `runCode()` (`run_code()` in Python). Without one, each call starts fresh. See [code interpreter](/docs/exec#keep-state-between-calls). |
 | Command callbacks stream output | Use [managed processes](/docs/processes) for streaming instead of buffered `exec`. |
-| Fork includes attached data | Treat sandbox disk snapshots and volume history separately. |
+| E2B forks inherit volume mounts ([fork docs](https://docs.e2b.dev/sandbox/fork.md), checked December 2026) | Detach volumes before a Platinum disk fork, then mount the intended volume on the child. Volume data is separate from the sandbox disk snapshot. |
 
-## When to pick E2B
+## When to pick E2B instead
 
-Keep E2B when preserving your existing Code Interpreter behavior matters more than changing the workspace model. Its [Code Interpreter SDK](https://e2b.dev/docs) keeps variables between calls and returns rich results such as charts (checked November 2026). That avoids rebuilding those behaviors around Platinum's stateless text-only code execution.
+Pick E2B when start and resume latency matter most; it leads those rows in the benchmark above.
 
-Keep E2B when you need to branch loaded variables and running processes. Its [fork operation](https://docs.e2b.dev/sandbox/fork.md) captures filesystem and memory, unlike Platinum’s disk-only fork (checked November 2026). The original pauses during capture and active connections drop, so reconnect clients afterward. This distinction matters for an agent comparing several continuations of an already-loaded interpreter session.
+Keep E2B for its existing memory-fork workflow: its [fork](https://docs.e2b.dev/sandbox/fork.md) captures filesystem and memory. The original pauses during capture and active connections drop (checked December 2026). Platinum [forks disk only](/docs/snapshots). Daytona [VM forks](https://www.daytona.io/docs/en/persistence.md) also preserve memory; Modal offers separate alpha [memory snapshots](https://modal.com/docs/guide/sandbox-snapshots#memory-snapshots) (checked December 2026).
 
-E2B also documents [pause with both memory and filesystem preserved](https://e2b.dev/docs) (checked November 2026). Do not switch solely to obtain persistence: compare the particular pause, fork, and shared-file semantics your agent needs.
+E2B [Code Interpreter](https://e2b.dev/docs) retains variables and rich results (checked December 2026). Compare result types before switching.
 
-## When to pick Modal
+## Related reading
 
-Pick Modal as an E2B alternative when reusing Modal Images and Volumes is the deciding requirement. Its [Sandboxes guide](https://modal.com/docs/guide/sandbox) shows those resources shared with Modal Functions and offers both gVisor and VM runtimes (checked November 2026).
-
-Plan around Modal's [24-hour maximum sandbox lifetime](https://modal.com/docs/guide/sandbox) (checked November 2026). Modal recommends filesystem snapshots and a subsequent sandbox for work that must continue beyond that limit. A bounded execution job and a persistent agent identity need different lifecycle handling.
+- [Shared volume sandboxes](/blog/shared-volume-agent-sandboxes)
+- [What a stopped sandbox keeps](/blog/stop-keeps-memory)
+- [Cloudflare Sandbox alternatives](/blog/cloudflare-sandbox-alternatives)
+- [Runloop alternatives](/blog/runloop-alternatives)

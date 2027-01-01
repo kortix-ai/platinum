@@ -10,9 +10,9 @@ Wants=network-online.target
 OnFailure=platinum-edge-proxy-alert.service
 # Crash-loop tripwire: >10 starts within 300s → unit enters 'failed' (which fires
 # OnFailure above) instead of restarting endlessly. A genuinely broken edge-proxy
-# (bad env, missing module, port conflict) now surfaces as a failed unit + alert
-# rather than an invisible restart storm. A healthy restart-on-deploy is well
-# under this budget.
+# (bad env, missing module) now surfaces as a failed unit + alert rather than an
+# invisible restart storm. A healthy restart-on-deploy is well under this budget.
+# An edge whose port is taken does not exit: it waits for it (server.ts listenOnMainPort).
 StartLimitIntervalSec=300
 StartLimitBurst=10
 
@@ -41,6 +41,11 @@ WorkingDirectory=/opt/platinum/apps/edge
 EnvironmentFile=-/etc/platinum/edge-proxy.env
 
 ExecStart=/usr/local/bin/bun run src/server.ts
+# The key and self-signed certificate of the control plane's TLS listener (EDGE_CP_TLS_PORT,
+# apps/edge/src/cpTls.ts) live in /var/lib/platinum-edge/cp-tls: owned by the edge's user, closed
+# to everyone else, kept across restarts. The direct listener's unit shares the directory.
+StateDirectory=platinum-edge
+StateDirectoryMode=0700
 Restart=always
 RestartSec=2
 # When the host runs out of memory the kernel kills the process with the highest
