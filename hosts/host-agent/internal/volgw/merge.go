@@ -250,7 +250,7 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (_ *MergeComplete, err 
 		}
 	}
 	// A drive mount's consecutive jobs apply once, folded (fold.go).
-	units := g.foldJobs(ctx, r.Jobs, subs, ins)
+	units := g.foldJobs(ctx, s.baseIdx, r.Jobs, subs, ins)
 	s.steps.mark("load")
 	given := map[string]*givenCommit{}
 	results := make([]JobResult, len(r.Jobs))

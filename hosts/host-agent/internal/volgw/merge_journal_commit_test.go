@@ -192,19 +192,18 @@ func TestMergeOfAJournalsRemoval(t *testing.T) {
 			// An emptied journal has the time of the commit, a removed one has none.
 			{name: "another writer in between", first: "1", saves: []string{"2 written", "2"}, other: "9", at: 1,
 				want: map[string]string{"delete": "9", "truncate": "2"}[mode], copy: map[string]string{"delete": "2", "truncate": "9"}[mode], ways: drive},
-			// Folded, it has no journal at either end and counts as a write.
-			{name: "another writer, undone", first: "1", saves: []string{"2 written", "2 undone"}, other: "9", want: "9", ways: []way{{true, false}, {false, false}}},
+			{name: "another writer, undone", first: "1", saves: []string{"2 written", "2 undone"}, other: "9", want: "9", ways: all},
 			{name: "two databases in one transaction", first: "both 1", saves: []string{"both written", "both 2"}, want: "both 2", ways: all},
 			{name: "two databases, a save after the commit", first: "both 1", saves: []string{"both written", "both committed", "both 2"}, want: "both 2", ways: all},
 			{name: "two databases, only a save after the commit", first: "both 1", saves: []string{"both committed", "both 2"}, want: "both 2", ways: all},
 
 			{name: "a transaction larger than the cache", first: "large 1", saves: []string{"large written", "large 2"}, want: "large 2", ways: all},
-			// In one batch the volume gets the file as it is, as for any write.
-			{name: "a journal removed by hand", first: "large 1", saves: []string{"large cut", "large cut, gone"}, want: "large 1", ways: []way{{true, false}, {false, false}}},
-			{name: "another journal mode", first: "1", saves: []string{"mode written", "mode set"}, other: "9", want: "9", ways: []way{{true, false}, {false, false}}},
+			{name: "a journal removed by hand", first: "large 1", saves: []string{"large cut", "large cut, gone"}, want: "large 1", ways: all},
+			{name: "another journal mode", first: "1", saves: []string{"mode written", "mode set"}, other: "9", want: "9", ways: all},
 			{name: "a journal that was ended", first: "ended", saves: []string{"ended, gone"}, other: "ended, 9", want: "ended, 9", ways: all},
 			{name: "a journal that was ended, too large to compare", first: "ended", saves: []string{"ended, gone"}, other: "ended, 9", want: "ended, 9", ways: all, limit: 1},
 			{name: "too large to tell", first: "1", saves: []string{"2 written", "2"}, want: "2 written", ways: []way{{true, false}, {false, false}}, limit: 1},
+			{name: "too large to tell, saves merged at once", first: "1", saves: []string{"2 written", "2"}, want: "2", ways: []way{{true, true}}, limit: 1},
 			{name: "rows in a -wal that goes with it", first: "wal", saves: []string{"wal, both gone"}, want: "wal", ways: all},
 			{name: "rows in a -wal that is emptied with it", first: "wal", saves: []string{"wal, both empty"}, want: "wal", ways: all},
 			{name: "rows in a -wal, another writer", first: "wal", saves: []string{"wal, journal gone"}, other: "wal, 9", want: "wal, 9", ways: all},
