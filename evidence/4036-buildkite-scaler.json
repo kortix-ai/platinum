@@ -1,0 +1,107 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "buildkite-scaler",
+  "pr": 4036,
+  "commit": "dc425fd762ee49d818972d53b88366ec7b095a1c",
+  "claim": "The Buildkite scaler now refuses at startup every cache path the live API refuses (11 of 11 accepted before, 0 after) and starts 1 VM per job, not 18.",
+  "metrics": [
+    {
+      "name": "cache paths the live API refuses as a guest mount that the scaler still starts with",
+      "unit": "paths",
+      "before": 11,
+      "after": 0,
+      "n": 11,
+      "where": "bench",
+      "source": "cd verify/giga && python3 giga.py run --target rig --check ci_buildkite.cache_paths_match_api against the rig control plane (dev org key, bun 1.4.5): before with packages/ci-buildkite/src and examples from 610cf29f8, rig run 20261204T235531-bfb302 (FAIL, 11 paths listed); after at dc425fd76, rig run 20261204T235520-a2ac87 (PASS, metric ci_buildkite_paths_refused_by_api 11)"
+    },
+    {
+      "name": "cache paths in the shipped examples/scaler.env.example that the live API refuses",
+      "unit": "paths",
+      "before": 2,
+      "after": 0,
+      "n": 2,
+      "where": "bench",
+      "source": "same two rig runs: before, /var/cache/deps and /var/lib/buildkite-git-mirrors from 610cf29f8's example were refused by the API (mount_path targets protected guest directory /var); after, /cache/deps and /cache/git-mirrors were accepted by both"
+    },
+    {
+      "name": "runner VMs finished for one job that stays listed as scheduled, 100 ms run loop at a 5 ms poll",
+      "unit": "VMs",
+      "before": 18,
+      "after": 1,
+      "n": 5,
+      "where": "local",
+      "source": "cd packages/ci-buildkite && bun test test/scaler.test.ts -t 'slow to stop', 5 runs each: before with src/ checked out from 610cf29f8 (distinct sbx ids in the failure diff: 19, 18, 19, 18, 18; median 18), after at dc425fd76 (1 pass each run, which asserts 1 create and 1 finish)"
+    },
+    {
+      "name": "packages/ci-buildkite tests that fail",
+      "unit": "tests",
+      "before": 17,
+      "after": 0,
+      "n": 55,
+      "where": "local",
+      "source": "cd packages/ci-buildkite && bun test (bun 1.4.5): the test files of dc425fd76 run against src/ checked out from 610cf29f8 (17 fail, 38 pass), then against dc425fd76's own src/ (55 pass)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_ci_buildkite.py::ci_buildkite.cache_paths_match_api",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 giga.py run --target rig --check ci_buildkite.cache_paths_match_api (rig control plane, dev org key, bun 1.4.5 on PATH; without bun or packages/ci-buildkite on the giga box (lane, 70d89d925) it holds only the live API to the 11-refused/4-accepted table over HTTP, metric ci_buildkite_scaler_half_ran 0: that half does not fail without this change)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With src/ and examples from 610cf29f8 the scaler started with all 11 paths the API refused (/var, /root, /usr, /etc, /run, traversal, empty segment, trailing slash) and the example's 2 /var paths; FAIL, rig run 20261204T235531-bfb302"
+    },
+    {
+      "id": "packages/ci-buildkite/test/scaler.test.ts",
+      "kind": "unit",
+      "command": "cd packages/ci-buildkite && bun test",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against 610cf29f8's src/: 17 of 55 fail, including every cache promotion test (unprotected and triggered builds promoted), both served-once tests (18 or 19 VMs for one job) and the listing fields test."
+    },
+    {
+      "id": "packages/ci-buildkite/test/config.test.ts",
+      "kind": "unit",
+      "command": "cd packages/ci-buildkite && bun test test/config.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against 610cf29f8's src/: 5 fail; /var/cache/deps is accepted, tags the API refuses pass startup, more than 8 caches pass, and no promote policy flags exist."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "dc425fd762ee49d818972d53b88366ec7b095a1c",
+      "detail": "Tests run on this head: every test job passed (ci-buildkite, ci-gitlab, sdk, cli, mcp, api-unit, api-int, edge, test-guards and the rest); the gate job failed only for the missing evidence file and the lane run.",
+      "source": "https://github.com/kortix-ai/platinum/actions/runs/47338605151",
+      "result": "pass"
+    },
+    {
+      "kind": "giga",
+      "commit": "dc425fd762ee49d818972d53b88366ec7b095a1c",
+      "detail": "ci_buildkite.cache_paths_match_api against the rig control plane: 16 paths checked, 11 refused by the API and by the scaler, the example's 2 paths accepted by both, 0 sandboxes made; rig run 20261204T235520-a2ac87, 1 pass.",
+      "source": "cd verify/giga && python3 giga.py run --target rig --check ci_buildkite.cache_paths_match_api",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a Buildkite job end to end (scaler, runner VM, buildkite-agent, runner/finish with caches)",
+      "why": "no Buildkite organization or agent token is available, and the rig control plane runs main, which has no runner API (runner create, runner/finish); the giga check covers the startup cache rule against the live mount rule"
+    },
+    {
+      "what": "the Buildkite REST field shapes the promote decision reads (pull_request, source, pipeline.default_branch)",
+      "why": "taken from Buildkite's API documentation and tested against a mock, not checked against a live organization; a missing field means no promotion"
+    },
+    {
+      "what": "pre-prod gate",
+      "why": "this PR's own commits change only packages/ci-buildkite, tests.yml and infra/ci/test_lanes.py: no apps/api, hosts or edge runtime code"
+    }
+  ],
+  "rollback": "Revert the PR: packages/ci-buildkite is a standalone package with no API, schema or migration change. Promotion on every passed job without a revert: run the scaler with --cache-promote always.",
+  "links": [
+    "packages/ci-buildkite/README.md",
+    "verify/giga/checks_ci_buildkite.py",
+    "https://github.com/kortix-ai/platinum/pull/4024"
+  ]
+}

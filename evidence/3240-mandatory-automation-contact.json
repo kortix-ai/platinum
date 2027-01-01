@@ -1,0 +1,115 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "mandatory-automation-contact",
+  "pr": 3240,
+  "commit": "12f2cdda40ea1a9b4d25d381a2ff46e4c4bea029",
+  "claim": "API and web state 1 unconditional operator-email requirement; all 7 probed responses have the mandatory header, and auth.md also states the full User-Agent requirement in its body.",
+  "metrics": [
+    {
+      "name": "authentication Markdown states the full mandatory User-Agent rule",
+      "unit": "fraction",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "node /tmp/platinum-mandatory-auth-body-smoke.mjs against the actual optimized Next app. The previous compiled candidate returned the mandatory header but failed because auth.md's body only linked to the required policy, without stating its User-Agent rule. The same HTTP probe passed after 12f2cdda40ea1a9b4d25d381a2ff46e4c4bea029: status 200, mandatory header, mandatory body and guide pointer. The 7-response release probe also passed, including all 6 expected policy-bearing bodies and the unchanged served skill digest."
+    },
+    {
+      "name": "unconditional operator-email HTTP contract satisfied",
+      "unit": "fraction",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "/tmp/platinum-mandatory-bun/bun-darwin-aarch64/bun --no-env-file /tmp/platinum-mandatory-policy-http-smoke.ts; before editing, the actual HTTP response failed with unconditional requirement missing and the operator contact is optional header. After editing, the same probe returned the unconditional MUST sentence plus /automation.md, public Markdown without opt-in clauses, and preserved all 11029 raw User-Agent bytes. No control plane or database worker was booted."
+    },
+    {
+      "name": "actual web responses carrying the mandatory header",
+      "unit": "responses",
+      "after": 7,
+      "n": 7,
+      "where": "local",
+      "source": "Managed Chromium against the actual optimized Next.js 16.4.1 app on 127.0.0.1:3431 fetched / as HTML and Markdown, /automation.md, /docs, /privacy, /llms.txt and /auth.md. All returned 200 with the unconditional requirement and guide pointer; relevant policy text contained no optional/omit/decline clauses. The human homepage HTML is not claimed to contain a notice; the header and agent Markdown carry its rule."
+    },
+    {
+      "name": "visible mandatory-policy notices",
+      "unit": "surfaces",
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "Actual managed Chromium rendered and screenshotted the /docs aside[aria-label=Automation guidance] and /privacy li containing the /automation.md link. Both visibly contained Automated clients MUST include an operator contact email in User-Agent."
+    },
+    {
+      "name": "canonical published skill digest matches",
+      "unit": "matches",
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "Actual HTTP /.well-known/agent-skills/index.json plus served SKILL.md, hashed with browser crypto.subtle SHA-256: manifest and artifact both 15285ebc4b0ca185ab49bd07b73bf271c6075ddfc63817de21da31744fac5b86. The HTTP-identification section stated the mandatory email rule with no opt-in qualifier."
+    },
+    {
+      "name": "registered protocol check accepted opaque user agent bytes",
+      "unit": "bytes",
+      "after": 4174,
+      "n": 1,
+      "where": "local",
+      "source": "PYTHONPATH=verify/giga python3 -c 'import core,checks_meta; c=core.Ctx(core.Target(name=\"local\",api=\"http://127.0.0.1:3431\",key=\"\"),\"mandatory-contact-3240\"); checks_meta.automation_policy(c); print(c.calls,c.metrics)'; actual responses 200/401/200/204, accepted_user_agent_bytes=4174. Local web API routing explicitly targeted Development."
+    }
+  ],
+  "tests": [
+    {
+      "id": "actual-auth-md-mandatory-user-agent-body",
+      "kind": "e2e",
+      "command": "node /tmp/platinum-mandatory-auth-body-smoke.mjs",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The actual previous compiled candidate failed with auth.md does not state the unconditional User-Agent email requirement in its body. The same request passed after the discovery bullet reused the complete shared requirement, which is readable even when a client hides response headers."
+    },
+    {
+      "id": "actual-http-unconditional-operator-email-policy",
+      "kind": "e2e",
+      "command": "/tmp/platinum-mandatory-bun/bun-darwin-aarch64/bun --no-env-file /tmp/platinum-mandatory-policy-http-smoke.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The same actual HTTP probe failed before editing: unconditional requirement missing: Automated clients: identify your software in User-Agent. A public operator contact is optional; never send private account details. See /automation.md. It passed after the requirement and public Markdown were made unconditional."
+    },
+    {
+      "id": "verify/giga/checks_meta.py::meta.automation_policy",
+      "kind": "giga",
+      "command": "PYTHONPATH=verify/giga python3 -c 'import core,checks_meta; c=core.Ctx(core.Target(name=\"local\",api=\"http://127.0.0.1:3431\",key=\"\"),\"mandatory-contact-3240\"); checks_meta.automation_policy(c); print(c.calls,c.metrics)'",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "actual-browser-mandatory-policy-surfaces",
+      "kind": "visual",
+      "command": "Managed Chromium MandatoryOperatorPolicyDocs against the actual optimized Next app: visible docs/privacy notices, 7 HTTP responses, and served canonical skill integrity",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "12f2cdda40ea1a9b4d25d381a2ff46e4c4bea029",
+      "result": "pass",
+      "detail": "The auth.md HTTP probe failed before and passed after the complete mandatory rule was added to its body. The actual optimized app passed 7 response-header checks, all 6 expected policy-bearing bodies and the served skill digest. The original Giga check passed 200/401/200/204, accepting 4174 opaque bytes. All 6 discovery tests, the web TypeScript check and a 475-page optimized build passed. No request-path collector or database work was added.",
+      "source": "node /tmp/platinum-mandatory-auth-body-smoke.mjs; node /tmp/platinum-mandatory-release-smoke.mjs with local origin and commit 12f2cdda40ea1a9b4d25d381a2ff46e4c4bea029 via stdin; verify/giga/checks_meta.py::meta.automation_policy, actual local target label mandatory-contact-3240-auth-body. API routing explicitly targeted Development."
+    },
+    {
+      "kind": "giga",
+      "commit": "30115578e281cf4bded6608be2262ca5cbc390a2",
+      "result": "pass",
+      "detail": "The original protocol check passed 4 actual HTTP calls. The API probe preserved 11029 raw bytes and the unconditional requirement. Chromium verified 7 mandatory-header responses, 2 visible notices and the skill digest. Collector/ingress tests passed 10; discovery passed 6; both TypeScript checks passed; flow contract validated 34 journeys. Optimized builds passed: 419 pages normally and 475 with explicit Development API routing.",
+      "source": "Actual Node Next.js production server on 127.0.0.1:3431, NEXT_PUBLIC_API_ORIGIN=https://api-dev.platinum.dev; meta.automation_policy label mandatory-contact-3240; /tmp/platinum-mandatory-policy-http-smoke.ts; managed Chromium MandatoryOperatorPolicyDocs; supported Bun 1.4.2."
+    }
+  ],
+  "not_measured": [
+    {"what": "live deployment of this wording commit", "why": "Pre-release HTTPS: Dev 3e1ee8219f5f, Staging 263e30c19876, Prod bf5d91884d50 were healthy, but all 3 API headers and web guides remained optional. The candidate is measured locally; exact-head native and canonical release gates must pass before a live claim."},
+    {"what": "fresh default-Claude compliance on this wording", "why": "The live probe uses only a plain homepage-loading prompt after release, without a supplied email, compliance instruction, User-Agent override, changed model/system/settings or disabled hooks. No client-compliance result is claimed here."},
+    {"what": "Development QA recorder video", "why": "The dedicated PT_QA_API_KEY and PT_QA_VERCEL_BYPASS were absent from the local environment. No recorder or personal-tenant fallback was started; actual local Chromium surfaces were exercised instead."},
+    {"what": "zero overhead or lossless observation guarantee", "why": "Collector, schema, parsing, account lookup, database query and request-blocking behavior are unchanged. Existing capture remains bounded and best-effort. No request-only production latency measurement is claimed."}
+  ],
+  "rollback": "Revert PR #3240 through main and promote the revert through staging and prod. No migration or deletion of stored User-Agent observations is required.",
+  "links": ["https://github.com/kortix-ai/platinum/pull/3240", "docs/agents.md", "tests/test.ts"]
+}

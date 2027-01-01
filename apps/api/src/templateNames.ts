@@ -10,7 +10,7 @@ import { db } from './db/client';
 import { templates } from './db/schema';
 import { eq } from 'drizzle-orm';
 
-export const TEMPLATE_NAME_TTL_MS = 5_000;
+const TEMPLATE_NAME_TTL_MS = 5_000;
 const cache = new Map<string, { name: string | null; expires: number }>();
 
 export async function templateNameById(id: string): Promise<string | null> {

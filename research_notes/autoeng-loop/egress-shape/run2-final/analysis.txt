@@ -1,0 +1,29 @@
+('open', '4') PUT [(120.5, 2.95, 'bg-put'), (120.5, 3.61, 'bg-put')] gets outside upload window: 4
+    c1s64 n=2 GET-socket retr 115/5373 = 2.14% p99 [260, 288] p50 [31, 62]
+('open', '6') PUT [(118.4, 3.55, 'bg-put'), (118.8, 3.2, 'bg-put-mix'), (118.8, 3.35, 'bg-put'), (119.0, 3.31, 'bg-put-mix')] gets outside upload window: 4
+    c1s64 n=2 GET-socket retr 62/2505 = 2.48% p99 [330, 282] p50 [72, 59]
+('open', 'priv') [('priv-alone', 18086), ('priv-under-upload', 17423), ('priv-alone', 18323), ('priv-under-upload', 17148)]
+('prio', '4') PUT [(113.2, 0.02, 'bg-put'), (113.2, 0.02, 'bg-put')] gets outside upload window: 2
+    c1s64 n=2 GET-socket retr 0/2366 = 0.00% p99 [206, 143] p50 [63, 37]
+    c1s8 n=2 GET-socket retr 0/551 = 0.00% p99 [171, 71] p50 [25, 16]
+('prio', '6') PUT [(80.3, 0.03, 'bg-put'), (111.8, 0.03, 'bg-put-mix'), (111.6, 0.03, 'bg-put'), (111.8, 0.04, 'bg-put-mix')] gets outside upload window: 3
+    c1s64 n=2 GET-socket retr 0/2429 = 0.00% p99 [170, 234] p50 [30, 63]
+    c1s8 n=1 GET-socket retr 0/272 = 0.00% p99 [78] p50 [17]
+('prio', 'priv') [('priv-alone', 16064), ('priv-under-upload', 12472), ('priv-alone', 16164), ('priv-under-upload', 12571)]
+
+sample-open-r1-mix.txt busy_s=36 public(e51)_med=0 public_max=0 | private-flood_s=16 vlan_med=17632 private(e52)_med=0 public_during_flood_med=0 public_during_flood_min=0 | cake_drops=0 host_retr_med=3.24%
+sample-open-r1-priv.txt busy_s=16 public(e51)_med=0 public_max=0 | private-flood_s=15 vlan_med=18379 private(e52)_med=0 public_during_flood_med=0 public_during_flood_min=0 | cake_drops=0 host_retr_med=0.00%
+sample-open-r1-s3v4.txt busy_s=35 public(e51)_med=0 public_max=0 | private-flood_s=0 vlan_med=-1 private(e52)_med=-1 public_during_flood_med=-1 public_during_flood_min=-1 | cake_drops=0 host_retr_med=2.79%
+sample-open-r1-s3v6.txt busy_s=36 public(e51)_med=0 public_max=0 | private-flood_s=0 vlan_med=-1 private(e52)_med=-1 public_during_flood_med=-1 public_during_flood_min=-1 | cake_drops=0 host_retr_med=3.49%
+sample-open-r2-mix.txt busy_s=35 public(e51)_med=0 public_max=0 | private-flood_s=16 vlan_med=17318 private(e52)_med=0 public_during_flood_med=0 public_during_flood_min=0 | cake_drops=0 host_retr_med=3.22%
+sample-open-r2-priv.txt busy_s=16 public(e51)_med=0 public_max=0 | private-flood_s=15 vlan_med=18561 private(e52)_med=0 public_during_flood_med=0 public_during_flood_min=0 | cake_drops=0 host_retr_med=0.00%
+sample-open-r2-s3v4.txt busy_s=35 public(e51)_med=0 public_max=0 | private-flood_s=0 vlan_med=-1 private(e52)_med=-1 public_during_flood_med=-1 public_during_flood_min=-1 | cake_drops=0 host_retr_med=3.44%
+sample-open-r2-s3v6.txt busy_s=36 public(e51)_med=0 public_max=0 | private-flood_s=0 vlan_med=-1 private(e52)_med=-1 public_during_flood_med=-1 public_during_flood_min=-1 | cake_drops=0 host_retr_med=3.22%
+sample-prio-r1-mix.txt busy_s=39 public(e51)_med=966 public_max=970 | private-flood_s=16 vlan_med=12508 private(e52)_med=12862 public_during_flood_med=967 public_during_flood_min=962 | cake_drops=1020 host_retr_med=0.04%
+sample-prio-r1-priv.txt busy_s=16 public(e51)_med=0 public_max=0 | private-flood_s=15 vlan_med=16162 private(e52)_med=16634 public_during_flood_med=0 public_during_flood_min=0 | cake_drops=0 host_retr_med=0.00%
+sample-prio-r1-s3v4.txt busy_s=39 public(e51)_med=965 public_max=968 | private-flood_s=0 vlan_med=-1 private(e52)_med=-1 public_during_flood_med=-1 public_during_flood_min=-1 | cake_drops=466 host_retr_med=0.02%
+sample-prio-r1-s3v6.txt busy_s=27 public(e51)_med=966 public_max=967 | private-flood_s=0 vlan_med=-1 private(e52)_med=-1 public_during_flood_med=-1 public_during_flood_min=-1 | cake_drops=673 host_retr_med=0.03%
+sample-prio-r2-mix.txt busy_s=39 public(e51)_med=966 public_max=971 | private-flood_s=16 vlan_med=12724 private(e52)_med=13086 public_during_flood_med=968 public_during_flood_min=963 | cake_drops=1060 host_retr_med=0.04%
+sample-prio-r2-priv.txt busy_s=16 public(e51)_med=0 public_max=0 | private-flood_s=15 vlan_med=16288 private(e52)_med=16765 public_during_flood_med=0 public_during_flood_min=0 | cake_drops=0 host_retr_med=0.00%
+sample-prio-r2-s3v4.txt busy_s=38 public(e51)_med=965 public_max=967 | private-flood_s=0 vlan_med=-1 private(e52)_med=-1 public_during_flood_med=-1 public_during_flood_min=-1 | cake_drops=461 host_retr_med=0.02%
+sample-prio-r2-s3v6.txt busy_s=39 public(e51)_med=965 public_max=969 | private-flood_s=0 vlan_med=-1 private(e52)_med=-1 public_during_flood_med=-1 public_during_flood_min=-1 | cake_drops=1005 host_retr_med=0.03%

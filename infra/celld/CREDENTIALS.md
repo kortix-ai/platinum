@@ -129,16 +129,40 @@ never reaches S3. Only LTX segment upload does.
 Every request the gateway forwards must have its key rewritten and then checked:
 
 ```
-guest asks for   <anything>
-gateway forwards orgs/<org_id>/<anything>          after normalising . and ..
-gateway refuses  any key that escapes that prefix after normalisation
+guest asks for   workers/<worker>/<anything>       (CELLD_BUCKET = s3://<bucket>/workers/<worker>)
+gateway forwards orgs/<org_id>/workers/<worker>/<anything>   after normalising . and ..
+gateway refuses  any key outside workers/<worker>/ after normalisation —
+                 the org root, a sibling Worker's folder, and any escape
 ```
+
+**The fence is the FLEET, not the org** (since 2026-11-13). It used to be
+`orgs/<org_id>/`, with the Worker folder only a convention the guest was told
+through `CELLD_BUCKET` — so every cell held the credential to every other
+Worker in its org. celld's own security model names exactly what that is
+(`docs/security.md` at v0.6.2): "One fleet runs one application", and "the
+fleet bucket is the root of authority. It stores the deployments, the cell
+state, the ownership and node leases, and the shared peer-authentication
+secret. A holder of the bucket credentials controls the fleet. Give each
+credential access to one fleet bucket only." Concretely, a cell of Worker A
+could read Worker B's Durable Objects, overwrite B's `deploy/current.json`
+(code execution in B's fleet on its next boot), and read B's
+`fleet/peer-auth.json`.
+
+A LIST prefix may stop mid-segment, and that is how a prefix fence leaks:
+`workers/pi` matches `workers/pi-agent/` as well as `workers/pi/`. A prefix
+that is an ancestor of the folder is answered from the folder; one that
+diverges from it is refused. Embedded keys (an error's `<Resource>`, a
+`Location` header) are unscoped by replacing the whole fence, never the org
+root alone, so a sibling's key still carries `orgs/` and trips the backstop.
+
+A cell with no Worker gets no identity: the only prefix left would be the org
+root, which contains every Worker's folder.
 
 `ListObjectsV2` needs the same treatment in both directions: prefix in, prefix
 stripped out, so a cell cannot enumerate its neighbours and cannot see that a
 neighbour exists.
 
-The org id comes from the sandbox row, not from the guest. This is the same
+The org id and the Worker come from the sandbox row, not from the guest. This is the same
 split the peer allowlist uses (`src/peerGroups.ts`): the control plane decides
 identity, the host enforces it, the guest is never asked.
 
@@ -267,10 +291,22 @@ guest                     host gateway                     provider
   which reach a different thing: who may read an object in a bucket the
   platform shares between orgs.
 
-  Refused rather than scoped, for the same reason batch `DeleteObjects` is:
-  scoping it means parsing a bucket-and-key out of a header with its own
-  encoding rules, which is a second fence in a second dialect, and celld emits
-  none of these — its client does GET, PUT, DELETE and ListObjectsV2.
+  Refused rather than scoped: scoping it means parsing a bucket-and-key out of a
+  header with its own encoding rules, which is a second fence in a second
+  dialect, and celld emits none of these (at 0.3.0 or 0.6.2).
+
+  Batch `DeleteObjects` used to be refused for the same reason — its keys are
+  in the BODY — until celld 0.6 made it unavoidable: R2 `delete()` (one key or
+  many), KV blob sweeps, facet deletes and LTX/node-log GC all send it, and
+  every native R2 delete threw "removed 0 of N keys" (dev, 2026-10-19). It is
+  now forwarded through `scopeCellS3DeleteBody`: every `<Delete><Object><Key>`
+  is fenced by `cellS3ScopeKey`, the same function as the path, so a key that a
+  DELETE in the path would refuse is refused in the body too; an element
+  outside the DeleteObjects vocabulary, a second root, a DOCTYPE or an empty
+  key aborts the request whole; `Content-MD5` is recomputed over the rewritten
+  body and the guest's checksums are dropped (they describe a body that no
+  longer exists). The `<DeleteResult>` comes back through the same response
+  rewriter as a listing.
 
   This one is worth dwelling on because of HOW it was found. The path fence had
   tests for `..`, for absolute keys, for encoded separators, for the query
@@ -360,3 +396,49 @@ A started node writes `fleet/peer-auth.json` under its prefix — celld's peers
 authenticate to each other through a bucket-stored secret. Per-org prefixes
 therefore also scope who can join whose ensemble, which is a second reason the
 prefix is the right boundary.
+
+## The same fence, for deploys: /v1/worker-storage
+
+A Worker's deployment lands in the same folder its cells read
+(`orgs/<org>/workers/<name>/`), written by stock `celld deploy` through an S3
+endpoint on the control plane (`apps/api/src/workerStorage.ts`). It is a port
+of this gateway rule for rule — the key normalisation in particular, because
+the two write keys the other reads: if they disagreed about `a//b`, a deploy
+would land where no node looks. Its credential is minted per WORKER, not per
+sandbox (`POST /v1/workers/:name/storage-credentials`): stateless, short-lived,
+naming its org, worker and expiry, and it dies with the API key that minted it.
+
+Revocation is checked against PostgreSQL with a 30-second key-status cache;
+credential expiry is checked on every signed request. Bucket names cannot select
+another Worker, and a different organization's credential sees only its own
+Worker root, even when the Worker name is identical.
+
+Protocol XML (LIST, DeleteObjects and S3 errors) is decoded before namespace
+translation, with the 8 MiB cap applied to decoded bytes. Unsupported or corrupt
+compression fails closed. Translated XML carries a new Content-Length and no
+Content-Encoding; ordinary stored objects still retain their exact encoded bytes
+and metadata off the Cloudflare path.
+
+The isolated `apps/api/src/workerStorage.load.int.test.ts` regression exercises
+real bearer-authenticated credential minting and signed HTTP against owned
+PostgreSQL/S3 fixtures. It overlaps 16 independent 256 KiB writes for two rounds,
+checks exact HEAD/GET/range/LIST contracts, requires exactly one of eight
+conditional creates to win, then verifies expiry, DB revocation and scoped
+deletion without deleting an unrelated sentinel. Separate HTTP fault-injection
+cases force identity/gzip XML, malformed/unsupported encodings, and a compressed
+response exceeding the decoded 8 MiB limit, on direct and Cloudflare-marked
+paths. These cases do not substitute for the real MinIO storage oracle. Run the
+suite in its own Bun process (other storage suites intentionally replace the
+key-status lookup):
+
+```sh
+cd apps/api
+# DATABASE_URL and PT_INT_S3_* must name owned disposable fixtures with a
+# pre-created authenticated bucket; apply both migration lanes first.
+bun --no-env-file test src/workerStorage.load.int.test.ts
+```
+
+This is API/storage correctness coverage, not a latency comparison, live
+`celld deploy`, guest execution or fleet qualification. Those require the
+separate Development QA credentials and real guest/fleet fixtures.
+

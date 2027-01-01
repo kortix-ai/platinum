@@ -1,0 +1,100 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "parked-segments-scan",
+  "pr": 3359,
+  "commit": "63c2280347368cc48b9631c7149c09d80c60c10f",
+  "claim": "The reconciler's parked-segment pass reads the parked boxes first and probes billing segments for them only: 3,664 ms and 11,511 page reads per pass on prod become 34 ms and 16 page reads.",
+  "metrics": [
+    {
+      "name": "prod: parked-segment pass time",
+      "unit": "ms",
+      "before": 3664,
+      "after": 34,
+      "n": 1,
+      "where": "prod",
+      "window": "2026-11-14T09:55Z/2026-11-14T10:20Z",
+      "source": "read-only EXPLAIN (ANALYZE, BUFFERS) on pt-cp psql in a READ ONLY transaction; before = the SELECT inside closeParkedSegments' UPDATE on main; after = the parked-ids SELECT (22 ms warm, 252 ms on its first cold run) + the id-scoped probe (12 ms)"
+    },
+    {
+      "name": "prod: page reads per pass",
+      "unit": "pages",
+      "before": 11511,
+      "after": 16,
+      "n": 1,
+      "where": "prod",
+      "window": "2026-11-14T09:55Z/2026-11-14T10:20Z",
+      "source": "same EXPLAIN (BUFFERS) runs, shared read; after = the scoped probe (the parked-ids read adds 1,124 when cold)"
+    },
+    {
+      "name": "prod: [db.silent] lines from this pass",
+      "unit": "lines",
+      "before": 42,
+      "n": 42,
+      "where": "prod",
+      "window": "2026-11-14T04:50Z/2026-11-14T09:50Z",
+      "source": "journalctl -u 'platinum-control-plane@*' --since -5h | grep db.silent | grep 'UPDATE sandbox_billing_watermark SET open_ver'"
+    },
+    {
+      "name": "lane: disk GiB-hours a stopped box billed across one parked-segment pass",
+      "unit": "GiB-h",
+      "after": 1.6889,
+      "n": 1,
+      "where": "lane",
+      "source": "billing.stopped_box_disk_keeps_billing in #3424's lane run (pr-3424-e079b38c6c59-20261115T132729Z): expected 1.83334 for 20 GiB over 330 s"
+    }
+  ],
+  "tests": [
+    {
+      "id": "billingArchivedStorage.int.test.ts::with no parked box in scope, the parked-segment pass reads no segment and opens no transaction",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/billingArchivedStorage.int.test.ts (bun 1.4.2, Postgres 18, migrated as in CI)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "error: no parked box: nothing to lock or close / Expected: 0 / Received: 1"
+    },
+    {
+      "id": "billingArchivedStorage.int.test.ts::only a box parked past the close age loses its open segment: billed states and a fresh park keep theirs",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/billingArchivedStorage.int.test.ts (bun 1.4.2, Postgres 18, migrated as in CI)",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "passes on main too: it pins the close semantics the rewrite keeps"
+    },
+    {
+      "id": "verify/giga/checks_deep_account.py::billing.stopped_box_disk_keeps_billing",
+      "kind": "giga",
+      "command": "lane run of #3424 on the bench worker (pr-3424-e079b38c6c59-20261115T132729Z): billing.stopped_box_disk_keeps_billing as an edited named check",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "not discriminating for the query shape: the pass's row set is unchanged by #3359; the check guards the boundary #3359 must keep (a stopped box is never closed as parked)"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "e079b38c6c59af9172cf762f36beff15b0ce2961",
+      "result": "pass",
+      "detail": "#3424's lane run: billing.stopped_box_disk_keeps_billing PASS (disk_gb_hours_growth 1.6889 vs expected 1.83334), light 178/178, heavy+destructive 108/108.",
+      "source": "/var/lib/pr-dynamic/results/e079b38c6c59af9172cf762f36beff15b0ce2961.json on the bench"
+    },
+    {
+      "kind": "ci",
+      "commit": "cab8acc487bfc8ae524a2c65a9c3601a7d94f397",
+      "result": "pass",
+      "detail": "#3359's PR head: Tests workflow green and its Benchmaxxer dynamic run passed (light suite + lifecycle) before merge.",
+      "source": "gh pr checks 3359"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "production effect after deploy",
+      "why": "Not on prod yet; after release, count the [db.silent] 'UPDATE sandbox_billing_watermark SET open_ver' lines on pt-cp (42 in the 5 h before)."
+    }
+  ],
+  "rollback": "Revert #3359; no schema or config change.",
+  "links": [
+    "apps/api/src/reconciler.ts",
+    "apps/api/src/billingArchivedStorage.int.test.ts",
+    "verify/giga/checks_deep_account.py"
+  ]
+}

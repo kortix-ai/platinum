@@ -1,0 +1,280 @@
+From: Platinum <platinum@kortix.ai>
+Subject: [PATCH] vmm: unregister UFFD ranges before the handler closes its fd
+
+The hole-aware prefault (0004) ends the UFFD handler, and with it the
+descriptor, while every snapshot hole is still a missing page in a
+registered range. On kernels without fe4cdc2c4e24 ("mm/userfaultfd: fix
+release hang over concurrent GUP", Linux 6.15, Ubuntu 6.8.0-98) closing
+then races KVM's async page fault worker: userfaultfd_release() sets
+ctx->released and waits for mmap_write_lock, while async_pf_execute()'s
+GUP of a hole gets VM_FAULT_NOPAGE and retries in __get_user_pages()
+holding mmap_read_lock. A kworker never sees a fatal signal, so it spins
+forever: the guest's vCPUs block on the page, and the VMM can never
+finish exiting (every thread in exit_mm).
+
+Prod 2026-10-16 on Ubuntu 6.8.0-88: 8 wedged VMMs across 4 hosts, each
+with one kworker spinning since seconds after its "prefault done" line.
+
+UFFDIO_UNREGISTER takes the same write lock but never sets `released`:
+a fault waiting in handle_userfault() has dropped the lock, so the
+unregister proceeds and wakes it, and the retry is an ordinary fault (a
+zero page for a hole, what closing the fd intended). Do it from a dup of
+the descriptor held outside the handler, on every exit path, panics
+included.
+
+The uffd-handler thread is spawned by the vmm thread, so it runs under the
+vmm seccomp filter, whose ioctl allow-list had UFFDIO_API/COPY/REGISTER/WAKE
+but not UFFDIO_UNREGISTER: the unregister trapped and seccomp killed the VMM
+right after every on-demand restore's prefault (twin, 2026-10-16: every
+restored VM SIGSYS-killed 2-4 s after resume). The filter now allows
+UFFDIO_UNREGISTER on that ioctl rule list. The descriptor dup (try_clone,
+fcntl F_DUPFD_CLOEXEC) was already allowed: the vmm rules allow fcntl.
+---
+diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
+index 66bc1da..5851fb8 100644
+--- a/vmm/src/memory_manager.rs
++++ b/vmm/src/memory_manager.rs
+@@ -1082,6 +1082,18 @@ impl MemoryManager {
+         let handle = thread::Builder::new()
+             .name("uffd-handler".to_string())
+             .spawn(move || {
++                // A second descriptor for the same userfaultfd, held outside
++                // the handler (which closes its own on every exit path,
++                // panics included) so the ranges can be unregistered BEFORE
++                // the last descriptor closes. See unregister_uffd_ranges.
++                let unregister_fd = uffd_fd
++                    .try_clone()
++                    .map_err(|e| warn!("UFFD handler: dup for unregister failed: {e}"))
++                    .ok();
++                let registered: Vec<(u64, u64)> = handler_ranges
++                    .iter()
++                    .map(|r| (r.host_addr, r.length))
++                    .collect();
+                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                     let max_page_size = handler_ranges
+                         .iter()
+@@ -1108,6 +1120,9 @@ impl MemoryManager {
+                     thread_exit_evt.write(1).ok();
+                 })
+                 .ok();
++                if let Some(fd) = unregister_fd {
++                    Self::unregister_uffd_ranges(fd.as_fd(), &registered);
++                }
+             })
+             .map_err(UffdError::SpawnThread)?;
+ 
+@@ -1143,6 +1158,37 @@ impl MemoryManager {
+         features
+     }
+ 
++    /// Unregister every UFFD range before the handler's last descriptor closes.
++    ///
++    /// Closing a userfaultfd that still has ranges registered races any GUP in
++    /// flight on them. userfaultfd_release() sets ctx->released, THEN takes
++    /// mmap_write_lock to unregister; a GUP that reaches handle_userfault() in
++    /// between gets VM_FAULT_NOPAGE and retries inside __get_user_pages()
++    /// without ever dropping mmap_read_lock. A user thread leaves that loop on
++    /// its next fatal signal. KVM's async page fault worker (async_pf_execute,
++    /// a kworker) gets no signals, so it spins on a CPU forever holding the
++    /// lock: the release never gets the write lock, the guest's vCPUs block on
++    /// the page, and the VMM can never finish exiting (every thread waits in
++    /// exit_mm, and readers of its /proc/<pid>/cmdline such as ps hang too).
++    /// Fixed in Linux by fe4cdc2c4e24 ("mm/userfaultfd: fix release hang over
++    /// concurrent GUP", 6.15; Ubuntu 6.8.0-98). Older kernels hit it whenever
++    /// the handler exits with pages still missing, which the hole-aware
++    /// prefault does by design: it leaves every snapshot hole missing (prod
++    /// 2026-10-16, Linux 6.8.0-88: 8 wedged VMMs, each with one kworker
++    /// spinning since a few seconds after its "prefault done").
++    ///
++    /// UFFDIO_UNREGISTER takes the same write lock but never sets `released`.
++    /// A fault waiting in handle_userfault() has already dropped the lock, so
++    /// the unregister proceeds and wakes it, and its retry is an ordinary
++    /// fault: a zero page for a hole, which is what closing the fd intended.
++    fn unregister_uffd_ranges(uffd_fd: BorrowedFd<'_>, ranges: &[(u64, u64)]) {
++        for &(addr, len) in ranges {
++            if let Err(e) = uffd::unregister(uffd_fd, addr, len) {
++                warn!("UFFD handler: unregister {addr:#x}+{len:#x} failed: {e}");
++            }
++        }
++    }
++
+     fn stop_uffd_handler(&mut self) {
+         if let Some(uffd_handler) = self.uffd_handler.take() {
+             uffd_handler.stop_event.write(1).ok();
+diff --git a/vmm/src/seccomp_filters.rs b/vmm/src/seccomp_filters.rs
+index fb5aaed..06897f0 100644
+--- a/vmm/src/seccomp_filters.rs
++++ b/vmm/src/seccomp_filters.rs
+@@ -26,7 +26,8 @@ use vhost::vhost_kern::vhost_binding::{
+ };
+ 
+ use crate::userfaultfd::{
+-    UFFDIO_API, UFFDIO_COPY, UFFDIO_REGISTER, UFFDIO_WAKE, USERFAULTFD_IOC_NEW,
++    UFFDIO_API, UFFDIO_COPY, UFFDIO_REGISTER, UFFDIO_UNREGISTER, UFFDIO_WAKE,
++    USERFAULTFD_IOC_NEW,
+ };
+ 
+ #[derive(Copy, Clone)]
+@@ -423,6 +424,12 @@ fn create_vmm_ioctl_seccomp_rule_common(
+         and![Cond::new(1, ArgLen::Dword, Eq, UFFDIO_COPY)?],
+         and![Cond::new(1, ArgLen::Dword, Eq, UFFDIO_REGISTER)?],
+         and![Cond::new(1, ArgLen::Dword, Eq, UFFDIO_WAKE)?],
++        // The uffd-handler thread (spawned by the vmm thread, so under this
++        // filter) unregisters its ranges before the descriptor closes; see
++        // MemoryManager::unregister_uffd_ranges. Without this rule that ioctl
++        // traps and seccomp kills the VMM right after every on-demand restore's
++        // prefault (Platinum twin 2026-10-16).
++        and![Cond::new(1, ArgLen::Dword, Eq, UFFDIO_UNREGISTER)?],
+         and![Cond::new(1, ArgLen::Dword, Eq, USERFAULTFD_IOC_NEW)?],
+     ];
+ 
+diff --git a/vmm/src/uffd.rs b/vmm/src/uffd.rs
+index 8b4a4e9..888104e 100644
+--- a/vmm/src/uffd.rs
++++ b/vmm/src/uffd.rs
+@@ -199,3 +199,118 @@ pub(crate) fn wake(fd: BorrowedFd<'_>, addr: u64, len: u64) -> Result<(), Error>
+     }
+     Ok(())
+ }
++
++/// Unregister a range previously registered with [`register`].
++///
++/// Must run before the descriptor is closed while any range is still
++/// registered with pages missing: see `MemoryManager::unregister_uffd_ranges`.
++pub(crate) fn unregister(fd: BorrowedFd<'_>, addr: u64, len: u64) -> Result<(), Error> {
++    let mut range = UffdioRange { start: addr, len };
++    // SAFETY: `range` is a valid, correctly-sized struct for this ioctl.
++    let ret = unsafe {
++        libc::ioctl(
++            fd.as_raw_fd(),
++            userfaultfd::UFFDIO_UNREGISTER as libc::Ioctl,
++            &mut range,
++        )
++    };
++    if ret < 0 {
++        return Err(Error::last_os_error());
++    }
++    Ok(())
++}
++
++#[cfg(test)]
++mod tests {
++    use std::os::fd::AsFd;
++
++    use super::*;
++
++    /// An anonymous private mapping of `pages` pages, unmapped on drop.
++    struct Map {
++        addr: *mut libc::c_void,
++        len: usize,
++    }
++
++    impl Map {
++        fn new(pages: usize) -> Self {
++            // SAFETY: plain sysconf query.
++            let len = pages * unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as usize;
++            // SAFETY: anonymous private mapping, checked below.
++            let addr = unsafe {
++                libc::mmap(
++                    std::ptr::null_mut(),
++                    len,
++                    libc::PROT_READ | libc::PROT_WRITE,
++                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
++                    -1,
++                    0,
++                )
++            };
++            assert_ne!(addr, libc::MAP_FAILED, "mmap: {}", Error::last_os_error());
++            Map { addr, len }
++        }
++    }
++
++    impl Drop for Map {
++        fn drop(&mut self) {
++            // SAFETY: unmapping exactly what new() mapped.
++            unsafe { libc::munmap(self.addr, self.len) };
++        }
++    }
++
++    /// A userfaultfd, or None where this process may not create one (CI
++    /// without CAP_SYS_PTRACE, vm.unprivileged_userfaultfd=0, no access to
++    /// /dev/userfaultfd): the test then has nothing to say and passes.
++    fn uffd_or_skip() -> Option<OwnedFd> {
++        match create(0) {
++            Ok(fd) => Some(fd),
++            Err(e) => {
++                eprintln!("userfaultfd unavailable ({e}); skipping");
++                None
++            }
++        }
++    }
++
++    #[test]
++    fn unregister_releases_a_registered_range() {
++        let Some(fd) = uffd_or_skip() else { return };
++        let map = Map::new(4);
++        let (addr, len) = (map.addr as u64, map.len as u64);
++        register(fd.as_fd(), addr, len).expect("register");
++
++        // While registered, UFFDIO_COPY into a missing page is accepted.
++        let page = vec![7u8; 4096];
++        copy(fd.as_fd(), addr, page.as_ptr(), 4096).expect("copy into a registered range");
++
++        unregister(fd.as_fd(), addr, len).expect("unregister");
++
++        // Once unregistered the range belongs to no userfaultfd: the kernel
++        // refuses UFFDIO_COPY (ENOENT on 6.x, EINVAL on older kernels) ...
++        let err = copy(fd.as_fd(), addr + 4096, page.as_ptr(), 4096)
++            .expect_err("copy into an unregistered range must fail");
++        assert!(
++            matches!(err.raw_os_error(), Some(libc::ENOENT) | Some(libc::EINVAL)),
++            "unexpected errno: {err}"
++        );
++        // ... and a first touch of a still-missing page is an ordinary fault
++        // that reads zeros, with no handler thread and the fd still open.
++        // SAFETY: inside the mapping; the page was never populated.
++        let v = unsafe { std::ptr::read_volatile((addr + 2 * 4096) as *const u8) };
++        assert_eq!(v, 0);
++        // The page copied in while registered kept its bytes.
++        // SAFETY: inside the mapping; populated by the copy above.
++        let v = unsafe { std::ptr::read_volatile(addr as *const u8) };
++        assert_eq!(v, 7);
++    }
++
++    #[test]
++    fn unregister_of_an_unregistered_range_is_an_error_not_a_hang() {
++        let Some(fd) = uffd_or_skip() else { return };
++        let map = Map::new(1);
++        // Never registered: the ioctl must return promptly (with or without an
++        // error, depending on the kernel), so a teardown that unregisters a
++        // range twice cannot wedge the handler thread.
++        let _ = unregister(fd.as_fd(), map.addr as u64, map.len as u64);
++    }
++}
+diff --git a/vmm/src/userfaultfd.rs b/vmm/src/userfaultfd.rs
+index e3b766d..df2ae63 100644
+--- a/vmm/src/userfaultfd.rs
++++ b/vmm/src/userfaultfd.rs
+@@ -7,6 +7,7 @@ pub const UFFDIO_API: u64 = 0xc018_aa3f; // _IOWR(0xAA, 0x3F, struct uffdio_api)
+ pub const UFFDIO_REGISTER: u64 = 0xc020_aa00; // _IOWR(0xAA, 0x00, struct uffdio_register)
+ pub const UFFDIO_COPY: u64 = 0xc028_aa03; // _IOWR(0xAA, 0x03, struct uffdio_copy)
+ pub const UFFDIO_WAKE: u64 = 0x8010_aa02; // _IOR(0xAA, 0x02, struct uffdio_range)
++pub const UFFDIO_UNREGISTER: u64 = 0x8010_aa01; // _IOR(0xAA, 0x01, struct uffdio_range)
+ 
+ // Validate ioctl encoding against the _IO{R,W,WR}(type, nr, size) formula so
+ // transposed direction bits or sizes are caught at compile time.
+@@ -19,12 +20,14 @@ const _: () = assert!(UFFDIO_API == ioctl_ioc(IOC_READWRITE, 0xAA, 0x3F, 24));
+ const _: () = assert!(UFFDIO_REGISTER == ioctl_ioc(IOC_READWRITE, 0xAA, 0x00, 32));
+ const _: () = assert!(UFFDIO_COPY == ioctl_ioc(IOC_READWRITE, 0xAA, 0x03, 40));
+ const _: () = assert!(UFFDIO_WAKE == ioctl_ioc(IOC_READ, 0xAA, 0x02, 16));
++const _: () = assert!(UFFDIO_UNREGISTER == ioctl_ioc(IOC_READ, 0xAA, 0x01, 16));
+ 
+ // Seccomp compares these as Dword (u32); ensure they fit.
+ const _: () = assert!(UFFDIO_API <= u32::MAX as u64);
+ const _: () = assert!(UFFDIO_REGISTER <= u32::MAX as u64);
+ const _: () = assert!(UFFDIO_COPY <= u32::MAX as u64);
+ const _: () = assert!(UFFDIO_WAKE <= u32::MAX as u64);
++const _: () = assert!(UFFDIO_UNREGISTER <= u32::MAX as u64);
+ 
+ // /dev/userfaultfd ioctl: _IO(0xAA, 0x00)
+ pub const USERFAULTFD_IOC_NEW: u64 = 0x0000_AA00;

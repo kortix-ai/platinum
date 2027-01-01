@@ -1,0 +1,70 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "boot-image-opening",
+  "pr": 3168,
+  "commit": "4c294fea6ef60e6dd8bfa59f70151b8e941c4522",
+  "claim": "START reads required folder mount identities in its sandbox opening: start_db_rt 5 to 4 and start_mounts_db_rt 6 to 5 round trips, with image readiness unchanged.",
+  "metrics": [
+    {
+      "name": "start_db_rt",
+      "unit": "round trips",
+      "before": 5,
+      "after": 4,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "bench",
+      "source": "/workspace/bin/rt default full13: base 20261109T121427-5f2e00b45607-2859 (5f2e00b45607) and candidate 20261109T120002-4c294fea6ef6-18006 (4c294fea6ef6). The counter is deterministic; one run per commit decides."
+    },
+    {
+      "name": "start_mounts_db_rt",
+      "unit": "round trips",
+      "before": 6,
+      "after": 5,
+      "n_before": 1,
+      "n_after": 1,
+      "where": "bench",
+      "source": "/workspace/bin/rt default full13: base 20261109T121427-5f2e00b45607-2859 and candidate 20261109T120002-4c294fea6ef6-18006. All 11 other scenario totals unchanged in the same runs."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/bootImageOpening.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/bootImageOpening.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the two call-site files restored to origin/main and the new module kept, the suite runs 7 pass and 6 fail: projection parity, route carry, stopping re-read, expired opening, detach non-resurrection and attach race all fail. Log /tmp/pr3168-without2.log. Merged head 7b113795 passes 13 of 13."
+    },
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.persists_stop_start_delete_subdir",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 giga.py run --target dev --check volume.deep.persists_stop_start_delete_subdir --parallel 1",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "4c294fea6ef60e6dd8bfa59f70151b8e941c4522",
+      "result": "pass",
+      "detail": "Independent gate ACCEPT: start 5 to 4 round trips, start_mounts 6 to 5, pre-enqueue counts also 5 to 4 and 6 to 5. All 13 scenarios counted, other 11 unchanged, host and guest trees identical to base. Round-trip evidence, not end-to-end latency.",
+      "source": "bench ship of climb/start-boot-image-ship 4c294fea6ef6; base full13 20261109T121427-5f2e00b45607-2859; candidate full13 20261109T120002-4c294fea6ef6-18006"
+    },
+    {
+      "kind": "live-dev",
+      "commit": "4c294fea6ef60e6dd8bfa59f70151b8e941c4522",
+      "result": "pass",
+      "detail": "Operator ran volume.deep.persists_stop_start_delete_subdir on Development: PASS in 32.6 s. Dev ran main ebe054fdb without this PR, so this proves the live stop/start-with-sub_path test, not this candidate's effect.",
+      "source": "Operator bench note 2026-11-09 14:06 UTC; giga run 20261109T140529-b281c2"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Production end-to-end START latency and preprod release gate",
+      "why": "No production access or promotion. The bench counter isolates the removed dependency; the release controller owns the live lane and preprod gate."
+    }
+  ],
+  "rollback": "Revert PR #3168. No database schema, host-agent or guest change.",
+  "links": ["https://github.com/kortix-ai/platinum/pull/3168"]
+}

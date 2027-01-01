@@ -6,19 +6,13 @@ import (
 )
 
 // A worker is a folder under the org prefix, and the guest learns it through
-// CELLD_BUCKET alone. Without a worker the bucket is the org root, which is
-// what every cell created before workers existed gets.
+// CELLD_BUCKET alone. There is no worker-less form any more: the org root holds
+// every Worker's folder, so it is not a bucket a cell may be handed.
 func TestCellWorkerIsAFolderUnderTheOrgRoot(t *testing.T) {
-	id := &cellS3Identity{SandboxID: "sbx_1", OrgID: "org_1", AccessKey: "PTCELLx", SecretKey: "s"}
+	id := &cellS3Identity{SandboxID: "sbx_1", OrgID: "org_1", Worker: "pi-agent", AccessKey: "PTCELLx", SecretKey: "s"}
 	cfg := cellS3Config{Bucket: "bkt", Region: "fr-par"}
-	if got := cellS3GuestEnvFor(id, cfg, "pi-agent")["CELLD_BUCKET"]; got != "s3://bkt/workers/pi-agent" {
+	if got := cellS3GuestEnv(id, cfg)["CELLD_BUCKET"]; got != "s3://bkt/workers/pi-agent" {
 		t.Fatalf("worker folder: got %q", got)
-	}
-	if got := cellS3GuestEnvFor(id, cfg, "")["CELLD_BUCKET"]; got != "s3://bkt" {
-		t.Fatalf("no worker must keep the org root: got %q", got)
-	}
-	if got := cellS3GuestEnv(id, cfg)["CELLD_BUCKET"]; got != "s3://bkt" {
-		t.Fatalf("the two-argument form is the org root: got %q", got)
 	}
 }
 
@@ -35,7 +29,7 @@ func TestCellWorkerNameIsOnePlainSegment(t *testing.T) {
 			t.Errorf("%q must be refused", bad)
 		}
 	}
-	if _, err := prepareCellStorageFor("sbx_1", "org_1", "../escape"); err == nil || !strings.Contains(err.Error(), "worker") {
+	if _, err := prepareCellStorage("sbx_1", "org_1", "../escape"); err == nil || !strings.Contains(err.Error(), "worker") {
 		t.Fatalf("prepareCellStorage must refuse a bad worker name by name, got %v", err)
 	}
 }

@@ -32,6 +32,7 @@ The harness reads `../.rig.env` (CP port, API key, admin token, org, S3) and `..
 | c14 | 15.14 | commit.json for every commit, and the S3 head rule equals the API head |
 | rw-* | design Test plan | model store, checkpoint+resume across hosts, shared dataset, 4-agent swarm, SQLite |
 | rt-* | red-team findings | poisoned merge job in a batch, S3 blip during merges, restore/fork/tag of swept commits, crafted dirents, pause with a failed freeze, clean reboot with an unflushed mount (`GV_CHAOS_REBOOT=1`), stale and gone generations, a template without volume support. Some read or simulate rows in the rig database (`GV_DB_URL`) |
+| tt01 | drive-mode torture | 6-10 sandboxes on both hosts share one drive volume (RW, RO, subdir) under file churn, hot files, SQLite writers and readers, git repos, a 20k-file tree and a large file, then deliberate conflicts; audits convergence, each writer's folder against its own model, conflict copies, SQLite integrity, git fsck and sync latency (`GV_TT_SANDBOXES`, `GV_TT_SECS`, `GV_TT_CHAOS`, `GV_TT_GIT`; see `scenarios/torture.ts`) |
 
 Concurrency bars (API mix 50 to 500 VUs, commit storm, mount storm) are in `../k6`.
 
@@ -42,7 +43,7 @@ Concurrency bars (API mix 50 to 500 VUs, commit storm, mount storm) are in `../k
 ## Host faults, and what still needs a hand
 
 - `lib/hostctl.ts` runs each fault over ssh with sudo on the dev hosts (`GV_SSH_KEY`, default `~/.ssh/id_ed25519`): SIGKILL of the agent (it returns once the CP would place on the host again), a 60-90 s drop of all outbound HTTPS (the S3 endpoint rotates over more v4 and v6 prefixes than lookups find), SIGKILL of the volume daemon, and journal matching by time. A hard reset is a real `sysrq b` and runs only with `GV_CHAOS_REBOOT=1`.
-- c11f posts to `/internal/admin/vol/gc/run` (`{org_id?, retention?, dry_run?, now_ms?}`), which runs retention and the block sweep on demand.
+- c11f posts to `/internal/admin/vol/gc/run` (`{org_id?, retention?, dry_run?, now_ms?, wait?}`), which runs retention and the block sweep on demand. It answers 202 with a `run_id` at once; poll `GET /internal/admin/vol/gc/run/:id` until `state` is `done`, or pass `wait: true` to hold the request for the result (the scenarios do).
 - The destructive half of c14 (drop PG rows in a scratch DB, rebuild, compare) needs a rebuild tool. Set `GV_REBUILD_CMD` once one exists.
 - Cross-host portable RAM resume (c08) needs a way to force the resume host.
 - Big uploads go through the driver's uplink: keep `GV_BIG_GIB` small from a laptop, or run from the load box.

@@ -1,0 +1,19 @@
+{
+  "name": "@platinum/runner-cache",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "start": "bun src/main.ts",
+    "test": "bun test --timeout 300000",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "jose": "6.2.12"
+  },
+  "devDependencies": {
+    "@actions/cache": "6.3.0",
+    "@types/bun": "latest",
+    "typescript": "^5.7.2"
+  }
+}

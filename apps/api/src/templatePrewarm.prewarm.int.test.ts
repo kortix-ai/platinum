@@ -139,6 +139,24 @@ dbTest('enqueues a materialize command for a host missing a hot template', async
   expect(cmds[0].payload.rootfsPath).toBe(ROOTFS_PATH);
 });
 
+// A host whose data disk is at or above PREWARM_DISK_MAX_PCT (80%) is left alone: prod us-east 2026-12-22, this pass
+// filled the 1.7 TB host past the 90% placement cordon with one org's template generations. Below the line it still warms.
+const diskAt = (usedPct: number) => ({ fsTotalBytes: 1_000_000_000_000, fsAvailBytes: (100 - usedPct) * 10_000_000_000 });
+dbTest('skips a host whose data disk is 85% used', async () => {
+  await pg!`UPDATE hosts SET metadata = ${pg!.json({ ...presence([]), diskUsage: diskAt(85) })} WHERE id = ${HOST_ID}`;
+  await prewarmTemplates();
+  expect(await commandsForHost()).toHaveLength(0);
+});
+dbTest('still warms a host at 79% used, and one with no disk report', async () => {
+  await pg!`UPDATE hosts SET metadata = ${pg!.json({ ...presence([]), diskUsage: diskAt(79) })} WHERE id = ${HOST_ID}`;
+  await prewarmTemplates();
+  expect(await commandsForHost()).toHaveLength(1);
+  await pg!`DELETE FROM host_commands WHERE host_id = ${HOST_ID}`;
+  await pg!`UPDATE hosts SET metadata = ${pg!.json(presence([]))} WHERE id = ${HOST_ID}`;
+  await prewarmTemplates();
+  expect(await commandsForHost()).toHaveLength(1);
+});
+
 // The cast must not change what the containment check MEANS. A false negative
 // here re-enqueues every cycle and fights the host's template reaper (the
 // 2026-08-06 incident), which is worse than warming nothing.
@@ -173,4 +191,70 @@ dbTest('containment still matches when the presence entry carries extra keys', a
   await prewarmTemplates();
 
   expect(await commandsForHost()).toHaveLength(0);
+});
+
+// PROD 2026-10-14: two templates referencing a chunk S3 could no longer serve
+// were re-enqueued every pass on every host, 399 failures a day. A failure here
+// holds this host off the template for 30 minutes.
+dbTest('a host where the template just failed to materialize is not retried at once', async () => {
+  await pg!`
+    INSERT INTO host_commands (id, host_id, op, payload, status, error_message, created_at, finished_at)
+    VALUES (${`cmd_prewarm_failed_${SUFFIX}`}, ${HOST_ID}, 'template.materialize',
+            ${pg!.json({ templateId: TEMPLATE_ID, rootfsPath: ROOTFS_PATH })}, 'failed',
+            'template.materialize: chunk 4442 (c6a0): chunk fetch after retry: unexpected EOF', now(), now())`;
+
+  await prewarmTemplates();
+
+  const here = await pg!`
+    SELECT status FROM host_commands
+     WHERE host_id = ${HOST_ID} AND op = 'template.materialize'
+       AND payload->>'templateId' = ${TEMPLATE_ID}`;
+  expect(here.map((r: any) => r.status)).toEqual(['failed']);
+});
+
+// …and once it has failed 3 times in an hour across the fleet, on no host.
+dbTest('a template that keeps failing everywhere is not prewarmed anywhere', async () => {
+  for (let i = 0; i < 3; i++) {
+    await pg!`
+      INSERT INTO host_commands (id, host_id, op, payload, status, error_message, created_at, finished_at)
+      VALUES (${`cmd_prewarm_failed_${SUFFIX}_${i}`}, ${HOST_ID}, 'template.materialize',
+              ${pg!.json({ templateId: TEMPLATE_ID, rootfsPath: ROOTFS_PATH })}, 'failed',
+              'unexpected EOF', now() - interval '40 minutes', now() - interval '40 minutes')`;
+  }
+
+  await prewarmTemplates();
+
+  const open = await pg!`
+    SELECT 1 FROM host_commands
+     WHERE op = 'template.materialize' AND status <> 'failed'
+       AND payload->>'templateId' = ${TEMPLATE_ID}`;
+  expect(open).toHaveLength(0);
+});
+
+// CPU-FIRST (templatePrewarm.ts cpuFirstSql): creates without a GPU go to hosts
+// without one, so a GPU host is not warmed while one of those runs the
+// template's kernel, even when that host already has the rootfs (it is then no
+// candidate, but it still serves every create). With none left, the GPU host is.
+dbTest('a GPU host is not warmed while a host without one runs the kernel; it is once none does', async () => {
+  const K = `k-cpufirst-${SUFFIX}`;
+  const CPU_HOST = `host_prewarm_cpu_${SUFFIX}`;
+  await pg!`UPDATE templates SET guest_kernel = ${K} WHERE id = ${TEMPLATE_ID}`;
+  await pg!`UPDATE hosts SET gpu_total = 1, guest_kernel = ${K} WHERE id = ${HOST_ID}`;
+  await pg!`
+    INSERT INTO hosts (id, region, zone, public_ip, state, cpu_total, ram_total_mb, disk_total_gb,
+                       cpu_allocated, ram_allocated_mb, disk_allocated_gb, last_heartbeat, metadata, guest_kernel)
+    VALUES (${CPU_HOST}, ${REGION}, 'test-zone', '203.0.113.95', 'ready', 64, 16384, 1000, 0, 0, 0, now(),
+            ${pg!.json(presence([{ name: TEMPLATE_NAME, hasRootfs: true }]))}, ${K})`;
+  try {
+    await prewarmTemplates();
+    expect(await commandsForHost()).toHaveLength(0);
+    await pg!`UPDATE hosts SET state = 'draining' WHERE id = ${CPU_HOST}`;
+    await prewarmTemplates();
+    expect(await commandsForHost()).toHaveLength(1);
+  } finally {
+    await pg!`DELETE FROM host_commands WHERE host_id = ${CPU_HOST}`;
+    await pg!`DELETE FROM hosts WHERE id = ${CPU_HOST}`;
+    await pg!`UPDATE hosts SET gpu_total = 0, guest_kernel = NULL WHERE id = ${HOST_ID}`;
+    await pg!`UPDATE templates SET guest_kernel = NULL WHERE id = ${TEMPLATE_ID}`;
+  }
 });

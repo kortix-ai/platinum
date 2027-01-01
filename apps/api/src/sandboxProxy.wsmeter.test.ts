@@ -82,7 +82,8 @@ test('…and a client that leaves while the upstream is still connecting leaves 
   closeSandboxProxyUpstream(ws, 1001, 'gone before open');   // no settle: the upstream is CONNECTING
   await settle();
   expect(edgeSockets.open - before.open).toBe(edgeSockets.closed - before.closed);   // whatever opened, closed
-  expect([WebSocket.CLOSING, WebSocket.CLOSED]).toContain(ws.data.upstream?.readyState);
+  // The edge leg that finished its handshake after the client left was closed, never attached.
+  expect(ws.data.upstream).toBeUndefined();
   expect(pendingRequests().get('sbx_WSLEAK_EARLY')).toBeUndefined();
 });
 

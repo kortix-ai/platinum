@@ -1,0 +1,78 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-previews-tab",
+  "pr": 5201,
+  "commit": "4a5a34c8d6034ef2720eccdf16aaadf340887b4b",
+  "claim": "An app's Previews tab shows a pull request in 14 of 14 states as the API has them, and names 5 of 5 reasons why there are no previews. Before, there was no such tab.",
+  "metrics": [
+    {
+      "name": "states of a pull request that the Previews tab shows as the API has them",
+      "unit": "states",
+      "before": 0,
+      "after": 14,
+      "n": 14,
+      "where": "local",
+      "source": "headless Chromium on a production build of this commit and a running control plane of main (03233913b), with rows written into its database by a script and a stand-in for GitHub's answers: 14 pull requests, one in each state, and each row compared with the answer of GET /v1/apps/:id/previews; before: the parent has no Previews tab"
+    },
+    {
+      "name": "reasons why an app has no previews that its page names",
+      "unit": "reasons",
+      "before": 0,
+      "after": 5,
+      "n": 5,
+      "where": "local",
+      "source": "headless Chromium on a production build of this commit and a running control plane of main (03233913b), with rows written into its database by a script and a stand-in for GitHub's answers: 5 apps, one for each reason, and the notice on each one's page; before: the parent has no Previews tab"
+    },
+    {
+      "name": "actions on a pull request that the page sent and the API carried out",
+      "unit": "actions",
+      "before": 0,
+      "after": 4,
+      "n": 4,
+      "where": "local",
+      "source": "headless Chromium on a production build of this commit and a running control plane of main (03233913b), with rows written into its database by a script and a stand-in for GitHub's answers: deploy by number, deploy from a row, cancel, delete, each read back from the API; before: the parent has no Previews tab"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target web --match web.apps_pages",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the parent's pages: the dashboard lacks ['An open pull request gets one with its next push.']"
+    },
+    {
+      "id": "apps/web/test/app-previews.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/app-previews.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the parent has no lib/appPreviews.ts and no Previews tab"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "4a5a34c8d6034ef2720eccdf16aaadf340887b4b",
+      "result": "pass",
+      "detail": "web.apps_pages passed in 41.7 s (run 20261227T164250-445040) on a production build of this commit's pages.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target web --match web.apps_pages"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "previews that a real host runs, and github.com itself",
+      "why": "nothing turns previews on yet; a run on a real host comes before the switch"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Revert the commit. There is no setting and no migration."
+}

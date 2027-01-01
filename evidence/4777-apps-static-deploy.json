@@ -1,0 +1,111 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-static-deploy",
+  "pr": 4777,
+  "commit": "b9ef6def2d5fb08debf288fc7a06f699ba4f7cdc",
+  "claim": "A folder of files is online with no build and no VM, and 0 of 54,313 visits failed while an app went from a VM to static and back.",
+  "metrics": [
+    {
+      "name": "releases of a folder without a Dockerfile that went live in apps.static_site",
+      "unit": "releases",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "apps_static_releases; before is main 90353d463, where the upload has no route"
+    },
+    {
+      "name": "static deploy, from its start to live, median",
+      "unit": "ms",
+      "after": 196,
+      "n": 5,
+      "where": "local",
+      "source": "duration_ms of 5 deploys of a 24 MiB folder on a control plane of 5a37941b988f, the last commit of the stack, with its own Postgres 17 and an S3-compatible store on the same machine, 2026-12-21"
+    },
+    {
+      "name": "visits that failed while an app went from a VM to static, back by a rollback, to static and to a VM",
+      "unit": "visits",
+      "after": 0,
+      "n": 54313,
+      "where": "local",
+      "source": "four visitors asking all the time, by script on a local stack of 5a37941b9 with real VMs and a real browser, 2026-12-21 10:41 to 10:49 UTC; apps.static_site there: 0 of 80"
+    },
+    {
+      "name": "rollback to a static release, until it is live",
+      "unit": "ms",
+      "after": 11,
+      "n": 1,
+      "where": "local",
+      "source": "duration_ms of that release in the same script"
+    },
+    {
+      "name": "stored files of an app's 2 sites after the app was deleted",
+      "unit": "files",
+      "before": 18,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "the store's folder 5 s after the delete, on the same stack; its 2 sites and 18 rows were gone too"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_static.py::apps.static_site",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.static_site",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on main 90353d463: POST /v1/apps/static/presign answers HTTP 404, no such route"
+    },
+    {
+      "id": "apps/api/src/apps/staticSite.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:5432/platinum_test bun test src/apps/staticSite.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the commit before this one: 0 pass, 1 fail: Cannot find module './siteUpload'"
+    },
+    {
+      "id": "apps/api/src/apps/siteUpload.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/apps/siteUpload.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/apps/retention.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:5432/platinum_test bun test src/apps/retention.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "b9ef6def2d5fb08debf288fc7a06f699ba4f7cdc",
+      "result": "pass",
+      "detail": "apps.static_site, apps.deploys and apps.volumes passed on a local stack of 5a37941b9 with real VMs and a real browser, 2026-12-21 10:41 to 10:49 UTC, one run each. In the browser one ordinary reload after a deploy, and after a rollback, showed page, style and script of the same release. 5a37941b9 is this commit and one more, which changes the CLI and adds a live check.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.static_site"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a control plane from before this change beside one with it, live",
+      "why": "an older one that takes up a static release fails it; the release is deployed again"
+    },
+    {
+      "what": "more than one control plane process, and HTTPS",
+      "why": "the local stack has one, without TLS"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge"
+    },
+    {
+      "what": "numbers from production",
+      "why": "flags.apps_enabled is off there and no organization is granted Apps"
+    }
+  ],
+  "rollback": "Give static apps another source, or delete them, then revert the commit: an older worker cannot deploy them."
+}

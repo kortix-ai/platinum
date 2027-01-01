@@ -1,0 +1,85 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "alert-stale-backup-root-volume",
+ "pr": 2797,
+ "commit": "4fa20da2d557963ab9307a55d6f8e07c6eda63ae",
+ "claim": "backup_stale stops paging for root-volume sandboxes the scheduler never backs up; its detail query drops from 3,869 ms and 18,573 pages read to 2.95 ms on prod.",
+ "metrics": [
+  {
+   "name": "prod: staleBackupDetail execution time (EXPLAIN ANALYZE, read-only)",
+   "unit": "ms",
+   "before": 3869,
+   "after": 2.95,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-05T06:50Z/2026-11-05T07:00Z",
+   "source": "EXPLAIN (ANALYZE, BUFFERS) on the EU prod DB: main's query 3,869 ms (12,687 ms on a busier run); predicate + OFFSET 0 fence 2.95 ms"
+  },
+  {
+   "name": "prod: staleBackupDetail pages read from disk per run",
+   "unit": "count",
+   "before": 18573,
+   "after": 0,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-05T06:50Z/2026-11-05T07:00Z",
+   "source": "EXPLAIN BUFFERS: read=18,573 (host_commands via host_commands_sbx_idx, 27,569 rows removed by filter) -> hit=408 read=0, lateral never executed"
+  },
+  {
+   "name": "prod: running sandboxes counted as stale backups",
+   "unit": "count",
+   "before": 1,
+   "after": 0,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-05T06:50Z/2026-11-05T07:00Z",
+   "source": "the only one, sbx_01M5YXAZ98X6T6CCH1PQ1D4N5Q (org ...9SXKPT), has a live root volume mount; backup_stale re-paged at 04:08, 05:09, 06:09"
+  }
+ ],
+ "tests": [
+  {
+   "id": "alert-cron-queries.int.test.ts::a sandbox whose root disk is a live volume is not counted as unprotected",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/alert-cron-queries.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the live root-volume box is counted: Expected 0, Received 1"
+  },
+  {
+   "id": "alert-cron.test.ts::the detail query filters BEFORE its per-sandbox lateral (OFFSET 0 fence)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test scripts/alert-cron.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "main's detail query has no fenced subquery before LEFT JOIN LATERAL"
+  },
+  {
+   "id": "alert-cron.test.ts::the detail query and the count share ONE predicate",
+   "kind": "unit",
+   "command": "cd apps/api && bun test scripts/alert-cron.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the pinned predicate now includes the root-volume clause; main has 0 copies of it"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "4fa20da2d557963ab9307a55d6f8e07c6eda63ae",
+   "result": "pass",
+   "detail": "alert-cron-queries.int 49/49; 9 other int files importing alert-cron 59/59; alert-cron.test.ts 156/156; tsc --noEmit clean",
+   "source": "local bun 1.4.2 against a throwaway postgres:16 with both migration lanes"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test: none is possible on the lane",
+   "why": "alert-cron is a systemd cron on the CP host that reads the DB directly; no API exposes its metrics, so a giga check cannot observe it. Live proof is post-deploy: backup_stale stops re-paging hourly and the detail query's prod EXPLAIN reads 0 pages."
+  },
+  {
+   "what": "alert-cron run duration and DB disk-read share after deploy",
+   "why": "measured once live on prod (alert-cron runs 14-22 s per 2-minute tick today)"
+  }
+ ],
+ "rollback": "Revert the PR: root-volume sandboxes page as stale again and the detail lateral walks their commands every run."
+}

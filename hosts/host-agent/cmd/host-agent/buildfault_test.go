@@ -27,6 +27,7 @@ package main
 
 import (
 	"os"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -40,6 +41,21 @@ func res(logs string) any { return map[string]any{"buildLogs": logs} }
 func TestTheKortixTagThatPagedUsElevenTimes(t *testing.T) {
 	if !isTenantBuildInputFault("template.build_from_context", "podman build: exit status 125", res(denied)) {
 		t.Fatal("the unpublished-tag failure still pages on-call — this is the 2026-08-11 noise")
+	}
+}
+
+// PROD 2026-10-19/20, seven pages: ghcr.io refused the anonymous pull token for
+// a tenant's private or deleted base image. podman prints only the token
+// endpoint's status, never the "requested access" body.
+func TestARegistryRefusingThePullTokenIsTheTenants(t *testing.T) {
+	logs := `STEP 1/9: FROM ghcr.io/get-convex/convex-backend@sha256:d715e9ec088784407ca4ba2d3db592702cd328d02c76cdca3852c0018f2a76b4
+Error: creating build container: initializing source docker://ghcr.io/get-convex/convex-backend@sha256:d715e9ec088784407ca4ba2d3db592702cd328d02c76cdca3852c0018f2a76b4: Requesting bearer token: invalid status code from registry 403 (Forbidden)`
+	if !isTenantBuildInputFault("template.build_from_context", "podman build: exit status 125", res(logs)) {
+		t.Fatal("a 403 from the registry's token endpoint still pages")
+	}
+	if isTenantBuildInputFault("template.build_from_context", "podman build: exit status 125",
+		res(strings.Replace(logs, "403 (Forbidden)", "503 (Service Unavailable)", 1))) {
+		t.Fatal("a token endpoint that is down is not the tenant's input")
 	}
 }
 
@@ -69,6 +85,33 @@ func TestSilenceIsNotEvidenceOfInnocence(t *testing.T) {
 	}
 	if isTenantBuildInputFault("template.build_from_context", "podman build: exit status 125", "not-a-map") {
 		t.Fatal("a non-map result was suppressed")
+	}
+}
+
+// Prod 2026-12-14: one org's uploads were named .tar.gz and were not gzip. Six
+// pages for something only the uploader can fix.
+func TestAnUploadThatIsNotGzipIsTheTenants(t *testing.T) {
+	const key = "build-contexts/01M9SCTPXW4PGJNGATHBG7CXXZ-effdce053d37d360.tar.gz"
+	patch := "template.patch: stage files[0] (" + key + "): gunzip " + key + ": "
+	build := "extract build context: gunzip build context: "
+	for op, msg := range map[string]string{
+		"template.patch":              patch + "gzip: invalid header",
+		"template.build_from_context": build + "gzip: invalid header: ",
+	} {
+		if !isTenantBuildInputFault(op, msg, nil) {
+			t.Fatalf("%s still pages for an upload that is not gzip: %s", op, msg)
+		}
+	}
+	for _, c := range []struct{ op, msg string }{
+		{"template.patch", patch + "unexpected EOF"},
+		{"template.patch", patch + "gzip: invalid checksum"},
+		{"template.build_from_context", build + "unexpected EOF: "},
+		{"template.patch", "template.patch: materialize source rootfs (template=tpl_1): gunzip chunk: gzip: invalid header"},
+		{"sandbox.create", patch + "gzip: invalid header"},
+	} {
+		if isTenantBuildInputFault(c.op, c.msg, nil) {
+			t.Fatalf("%s no longer pages: %s", c.op, c.msg)
+		}
 	}
 }
 
@@ -140,6 +183,9 @@ func TestTheDeleteGuardWorkingIsNotAnIncident(t *testing.T) {
 	if !isDeferredNotFailed("sandbox.delete", msg) {
 		t.Fatal("the #604 guard still pages when it succeeds")
 	}
+	if !isDeferredNotFailed("sandbox.delete", "sandbox.delete deferred: its VM has not ended: sandbox sbx_x: ...") {
+		t.Fatal("a delete that waits for its VM to end pages at every try")
+	}
 }
 
 func TestARealDeleteFailureStillPages(t *testing.T) {
@@ -184,5 +230,98 @@ func TestSourceGuardBothSuppressionsAreWired(t *testing.T) {
 	}
 	if !strings.Contains(code.String(), "!isTenantBuildInputFault(c.Op, errMsg, result)") {
 		t.Fatal("the tenant-build suppression was lost")
+	}
+}
+
+// A tenant's RUN step that fails on its own logic is theirs, not an incident.
+//
+// PROD 2026-10-07, node-1, three pages for one build (each retry paged):
+// the Dockerfile downloaded a release zip to /tmp/tool.zip, then checked it
+// with `sha256sum -c` against the checksum file's name for it, which was never
+// written. Every download succeeded. The control plane filed it warn
+// (buildRetry.ts TENANT_RUN_STEP_FAILURE); the host paged.
+func runStepLog(output string, exit int) string {
+	run := `RUN set -eux; ver="$(curl -fsSL https://api.example.com/latest)"; curl -fsSL -o /tmp/tool.zip "https://dl.example.com/tool_${ver}.zip"; (cd /tmp && grep " tool_${ver}.zip$" sums.txt | sha256sum -c -)`
+	return "STEP 5/46: " + run + "\n" +
+		"+ curl -fsSL https://api.example.com/latest\n+ ver=3.11.1\n" + output + "\n" +
+		`Error: building at STEP "` + run + `": while running runtime: exit status ` + strconv.Itoa(exit)
+}
+
+func TestATenantsFailingRunStepDoesNotPage(t *testing.T) {
+	logs := runStepLog("sha256sum: tool_3.11.1.zip: No such file or directory\ntool_3.11.1.zip: FAILED open or read", 1)
+	if !isTenantBuildInputFault("template.build_from_context", "podman build: exit status 1 — Error: building at STEP \"RUN set -eux; ver=…", res(logs)) {
+		t.Fatal("a tenant's own failing RUN step still pages — the 2026-10-07 noise")
+	}
+}
+
+func TestARunStepTheHostBrokePages(t *testing.T) {
+	// The tenant cannot fix our DNS, our route or our disk, and a killed step
+	// (137) may be our build limits: those stay loud.
+	for name, c := range map[string]struct {
+		out  string
+		exit int
+	}{
+		"dns":     {"curl: (6) Could not resolve host: api.example.com", 6},
+		"apt dns": {"Temporary failure resolving 'archive.ubuntu.com'", 100},
+		"route":   {"curl: (7) Failed to connect to dl.example.com port 443: Network is unreachable", 7},
+		"timeout": {"curl: (28) Connection timed out after 30001 milliseconds", 28},
+		"pip":     {"Failed to establish a new connection: [Errno -3] Temporary failure in name resolution", 1},
+		"npm":     {"npm error code EAI_AGAIN", 1},
+		"go":      {"dial tcp: lookup proxy.golang.org: i/o timeout", 1},
+		"disk":    {"write /usr/lib/x: no space left on device", 1},
+		"killed":  {"", 137},
+	} {
+		if isTenantBuildInputFault("template.build_from_context", "podman build: exit status 1", res(runStepLog(c.out, c.exit))) {
+			t.Fatalf("%s: a RUN step that failed under the host was suppressed — that must page", name)
+		}
+	}
+}
+
+func TestADockerfileThatMentionsANetworkErrorDoesNotSilenceItself(t *testing.T) {
+	// The STEP header, the set -x trace and the builder's closing line all
+	// quote the tenant's own source; only real output counts.
+	// The guard never ran: the download worked and the tenant's build script failed.
+	run := `RUN set -x; curl -fsS -o /tmp/a https://x.example || { echo "could not resolve host" >&2; exit 9; }; ./build.sh`
+	logs := "STEP 2/9: " + run + "\n+ curl -fsS -o /tmp/a https://x.example\n+ ./build.sh\nbuild.sh: missing config.yml\n" +
+		`Error: building at STEP "` + run + `": while running runtime: exit status 2`
+	if !isTenantBuildInputFault("template.build_from_context", "podman build: exit status 1", res(logs)) {
+		t.Fatal("text echoed from the tenant's Dockerfile was read as the host's network failing")
+	}
+}
+
+func TestAnEarlierStepsNetworkChatterDoesNotMakeATenantFailurePage(t *testing.T) {
+	// Step 3 retried a mirror and went on; step 5 failed on the tenant's logic.
+	logs := "STEP 3/46: RUN pip install x\nWARNING: Retrying after connection broken by 'NewConnectionError(Temporary failure in name resolution)'\nSuccessfully installed x\n" +
+		runStepLog("sha256sum: tool_3.11.1.zip: No such file or directory", 1)
+	if !isTenantBuildInputFault("template.build_from_context", "podman build: exit status 1", res(logs)) {
+		t.Fatal("a network warning from a step that succeeded made the tenant's own failure page")
+	}
+}
+
+// prod 2026-10-09 21:36: a caller mounted a volume at a path another volume
+// already occupied; the guest's mount_path_in_use refusal paged.
+func TestVolumeMountPathRefusalIsTheCallersFault(t *testing.T) {
+	// prod 2026-11-01: a folder too large for its sub_path mount paged as a
+	// host-command failure on every derivation the control plane asked for.
+	if !isVolumeCallerRefusal("volume.gateway.subimage", map[string]any{"code": "sub_path_too_large"}) {
+		t.Error("sub_path_too_large on volume.gateway.subimage should not page")
+	}
+	for _, code := range []string{"mount_path_in_use", "mount_path_not_directory", "mount_path_invalid"} {
+		if !isVolumeCallerRefusal("volume.mount", map[string]any{"code": code}) {
+			t.Errorf("%s on volume.mount should not page", code)
+		}
+	}
+	for _, c := range []struct {
+		op     string
+		result any
+	}{
+		{"volume.mount", map[string]any{"code": "commit_failed"}},
+		{"volume.mount", map[string]any{"code": "unavailable"}},
+		{"volume.mount", nil},
+		{"sandbox.create", map[string]any{"code": "mount_path_in_use"}},
+	} {
+		if isVolumeCallerRefusal(c.op, c.result) {
+			t.Errorf("%s %v must still page", c.op, c.result)
+		}
 	}
 }

@@ -1,0 +1,123 @@
+name: CP Restart
+
+# Break-glass: a fresh control-plane process for the SHA that is ALREADY live,
+# in about two minutes instead of a full deploy's ~25. No build, no migrations,
+# no blocking suite: nothing new ships, so there is nothing new to test. The
+# swap itself is the one every deploy ends with (infra/cp-swap.sh, through
+# infra/cp-handover.sh, the same wrapper the memory self-heal uses): the
+# inactive colour starts on the code already in /opt/platinum, is health-gated
+# on its private port, and only then is the old colour drained. A failed gate
+# leaves the old process serving.
+#
+# For a process that is up but degraded and will not recover by itself: GC-bound
+# at 100% CPU, a starved DB pool, a wedged event loop (prod 2026-10-30
+# 20:10-20:25: create p50 4.5-6.6 s until a deploy happened to replace the
+# process). It is not a fix for bad code; roll back with a revert for that.
+#
+# Each GitHub Environment allows only its own branch (Production: prod), so a
+# Production run is dispatched from prod, like promote-prod.yml.
+
+on:
+  workflow_dispatch:
+    inputs:
+      environment:
+        description: Control-plane environment
+        type: choice
+        options: [Development, Staging, Production]
+        default: Development
+        required: true
+      reason:
+        description: Why the process is being replaced (logged on the CP)
+        required: true
+        type: string
+      cp_alias:
+        description: Optional single alias from this environment's CP_HOSTS; blank = every CP node
+        required: false
+        type: string
+      allow_sweep_interrupt:
+        description: 'Production only: knowingly interrupt an active CAS sweep (cp-swap.sh refuses otherwise)'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  # deploy-cp's per-branch group: a restart never races a deploy's swap.
+  group: deploy-cp-${{ github.ref_name }}
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  restart:
+    runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'ubuntu-latest' }}
+    environment: ${{ inputs.environment }}
+    timeout-minutes: 15
+    steps:
+      - name: Configure control-plane access
+        id: target
+        env:
+          CONTROL_PLANE_HOSTS: ${{ vars.CP_HOSTS }}
+          CONTROL_PLANE_KNOWN_HOSTS: ${{ vars.CP_KNOWN_HOSTS }}
+          DEPLOY_KEY: ${{ secrets.CP_DEPLOY_SSH_KEY }}
+          CP_ALIAS: ${{ inputs.cp_alias }}
+        run: |
+          set -euo pipefail
+          [ -n "$(printf %s "$CONTROL_PLANE_HOSTS" | tr -d ' ')" ] || { echo "::error::CP_HOSTS is empty"; exit 1; }
+          [ -n "$(printf %s "$CONTROL_PLANE_KNOWN_HOSTS" | tr -d '[:space:]')" ] || { echo "::error::CP_KNOWN_HOSTS is empty"; exit 1; }
+          [ -n "$(printf %s "$DEPLOY_KEY" | tr -d '[:space:]')" ] || { echo "::error::CP_DEPLOY_SSH_KEY is empty"; exit 1; }
+          [ -z "$CP_ALIAS" ] || [[ "$CP_ALIAS" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::cp_alias must be a plain alias"; exit 1; }
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/deploy
+          printf '%s\n' "$CONTROL_PLANE_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          chmod 600 ~/.ssh/deploy ~/.ssh/known_hosts
+          : > ~/.ssh/config
+          aliases=""
+          for pair in $CONTROL_PLANE_HOSTS; do
+            alias="${pair%%=*}"; address="${pair#*=}"; user=ubuntu
+            case "$address" in *@*) user="${address%%@*}"; address="${address#*@}" ;; esac
+            [ -z "$CP_ALIAS" ] || [ "$alias" = "$CP_ALIAS" ] || continue
+            printf 'Host %s\n  HostName %s\n  User %s\n  IdentityFile ~/.ssh/deploy\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n' \
+              "$alias" "$address" "$user" >> ~/.ssh/config
+            aliases="$aliases $alias"
+          done
+          chmod 600 ~/.ssh/config
+          [ -n "$aliases" ] || { echo "::error::no CP_HOSTS entry matches '$CP_ALIAS'"; exit 1; }
+          echo "aliases=$aliases" >> "$GITHUB_OUTPUT"
+
+      - name: Replace the process (same SHA, health-gated swap)
+        env:
+          ALIASES: ${{ steps.target.outputs.aliases }}
+          REASON: ${{ inputs.reason }}
+          # The sweep interlock is overridable only on an explicit Production
+          # dispatch, exactly as in deploy-cp.yml.
+          SWEEP: ${{ inputs.environment == 'Production' && inputs.allow_sweep_interrupt && '1' || '0' }}
+          RUN: ${{ github.run_id }}
+        run: |
+          set -uo pipefail
+          # Free text never reaches a remote shell unfiltered.
+          why=$(printf %s "$REASON" | tr -cd 'A-Za-z0-9 ._:/-' | cut -c1-120)
+          [ -n "$why" ] || { echo "::error::reason is required"; exit 1; }
+          # Expanded on the CP, not here (SC2016 is the point).
+          # shellcheck disable=SC2016
+          state='c=$(cat /etc/platinum/cp-active 2>/dev/null); [ "$c" = blue ] && hp=3001 || hp=3002; v=$(curl -s -m3 "http://127.0.0.1:$hp/" | grep -oE "git:[0-9a-f]+" | head -1); p=$(systemctl show -p MainPID --value "platinum-control-plane@$c"); echo "$c $v $p"'
+          rc=0
+          for alias in $ALIASES; do
+            read -r c0 v0 p0 <<<"$(ssh -o BatchMode=yes -o ConnectTimeout=15 "$alias" "$state")"
+            echo "::group::$alias: replacing $c0 pid $p0 serving $v0"
+            # A sibling transient unit, like the self-heal: the swap's last step
+            # stops the current colour's unit, and the swap must outlive both it
+            # and this SSH session.
+            if ! ssh -o BatchMode=yes -o ConnectTimeout=15 "$alias" \
+                "sudo -n systemd-run --unit=platinum-cp-restart-$RUN --wait --pipe --collect --setenv=PT_ALLOW_SWEEP_INTERRUPT=$SWEEP /opt/platinum/infra/cp-handover.sh 'operator restart (run $RUN): $why'"; then
+              echo "::error::$alias: the swap refused or failed; the previous colour is still serving"; rc=1
+            fi
+            echo "::endgroup::"
+            read -r c1 v1 p1 <<<"$(ssh -o BatchMode=yes -o ConnectTimeout=15 "$alias" "$state")"
+            if [ -n "$v0" ] && [ "$v1" = "$v0" ] && [ "$p1" != "$p0" ] && [ "$p1" != 0 ]; then
+              echo "::notice title=$alias restarted::$c0 pid $p0 -> $c1 pid $p1, still serving $v1"
+            else
+              echo "::error::$alias: expected a new process serving $v0, found $c1 pid $p1 serving '$v1'"; rc=1
+            fi
+          done
+          exit $rc

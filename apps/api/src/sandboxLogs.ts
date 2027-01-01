@@ -20,10 +20,13 @@
 // else. runtimeGate.test.ts pins /:id/logs as ungated for every runtime.
 import { DEFAULT_RUNTIME } from './runtimes';
 
-export interface LogSource {
+interface LogSource {
   path: string;
   description: string;
 }
+
+/** What an app's process prints, in its VM. */
+export const APP_LOG = '/var/log/pt-app.log';
 
 export const LOG_SOURCES: Record<string, Record<string, LogSource>> = {
   cell: {
@@ -37,8 +40,11 @@ export const LOG_SOURCES: Record<string, Record<string, LogSource>> = {
       description: 'celld node 0 — the runtime hosting the Worker: isolate lifecycle, node lease, websockets, evictions',
     },
     // The boot supervisor: `exec >>"$LOG" 2>&1` at the top of celld-boot.sh.
-    // Appended, never truncated, so it is also the history of every node
-    // restart with its rc and backoff — the file that explained the 95 minutes.
+    // Appended, so it is also the history of every node restart with its rc
+    // and backoff — the file that explained the 95 minutes. Like celld-0.log it
+    // is capped (CELLD_LOG_MAX_MB, 64 MiB): past it the last 64 MiB move to
+    // <name>.1 and the file starts again, because a Worker's console.log
+    // reaches celld-0.log and could otherwise fill the cell's disk.
     boot: {
       path: '/var/log/celld-boot.log',
       description: 'celld-boot supervisor — eth0 bring-up, node starts, EXITED/restart lines',
@@ -51,7 +57,7 @@ export const LOG_SOURCES: Record<string, Record<string, LogSource>> = {
     // no such process, and the route answers exists:false rather than
     // inventing one.
     app: {
-      path: '/var/log/pt-app.log',
+      path: APP_LOG,
       description: 'the app process started by pt-app (App deploys)',
     },
   },
@@ -66,7 +72,7 @@ export function logSourcesFor(runtime: string | null | undefined): string[] {
   return Object.keys(LOG_SOURCES[runtime || DEFAULT_RUNTIME] ?? {});
 }
 
-export type ResolvedLogSource =
+type ResolvedLogSource =
   | { ok: true; runtime: string; source: string; path: string; sources: string[] }
   | { ok: false; runtime: string; reason: 'unsupported_runtime' | 'unknown_source'; sources: string[] };
 
@@ -115,4 +121,58 @@ export function parseLogTail(text: string, n: number): { lines: string[]; trunca
   const lines = all.map((l) => (l.endsWith('\r') ? l.slice(0, -1) : l));
   if (lines.length <= n) return { lines, truncated: false };
   return { lines: lines.slice(-n), truncated: true };
+}
+
+// ── an app's log ────────────────────────────────────────────────────────────
+//
+// It can be hundreds of MiB with one line in it, or have a hole at its start: length without content, which `tail`
+// reads as NULs. So no more than a window at its end is read, and no line but those asked for is sent: a reply has a
+// limit, and what comes before them could fill it. The script says by how it exits whether that is all there is.
+
+/** Longest window first. The first is as much as one reply holds; the last goes through whatever its bytes are, at six in a reply for each. */
+export const LOG_WINDOWS = [16 * 1024 * 1024, 2.5 * 1024 * 1024];
+/** The script's own exits: there is more before these lines; they start where the window does; what is at the path is no file. */
+const LOG_MORE_EXIT = 46, LOG_WINDOW_EXIT = 47, LOG_NOT_A_FILE_EXIT = 45;
+
+// tee sends the lines (4) and has them counted (5), which is a pipe where the reply itself can be a socket.
+// $r: how the first three of the pipe ended, which a shell without pipefail does not tell, and how many bytes were sent.
+// The size is taken after that, so a log that grew meanwhile has more. One byte before the window is read with it
+// (appTailArgv): it tells whether the window starts where a line does.
+const APP_TAIL = `[ -e "$1" ] || exit ${LOG_MISSING_EXIT}
+[ -f "$1" ] || { echo "not a regular file" >&2; exit ${LOG_NOT_A_FILE_EXIT}; }
+exec 4>&1
+r=$({ { tail -c "$3" -- "$1"; echo "$?" >&3; } | { tail -n "$2"; echo "$?" >&3; } | { tee /dev/fd/5 5>&1 >&4; echo "$?" >&3; } | wc -c; } 3>&1)
+set -- "$1" "$3" $r
+[ "$3$4$5" = 000 ] || exit 1
+s=$(stat -L -c %s -- "$1" 2>/dev/null || wc -c <"$1") || exit 1
+[ "$6" -lt "$s" ] || exit 0
+[ "$6" -lt "$2" ] || exit ${LOG_WINDOW_EXIT}
+exit ${LOG_MORE_EXIT}`;
+
+export function appTailArgv(path: string, n: number, window: number): string[] {
+  return ['sh', '-c', APP_TAIL, 'pt-logs', path, String(n), String(window + 1)];
+}
+
+export interface AppLogEnd {
+  /** At most the lines asked for, as printed. */
+  text: string;
+  /** The log has more than this: earlier lines, or the start of the first of these. */
+  truncated: boolean;
+}
+
+/** What appTailArgv's command answered; null = there is no log. Throws, with why, when it could not be read. */
+export function appLogEnd(r: { exit_code?: number; stdout?: string; stderr?: string; error?: string }): AppLogEnd | null {
+  const exit = r.exit_code ?? 0, text = r.stdout ?? '';
+  if (exit === LOG_MISSING_EXIT) return null;
+  if (r.error || (exit !== 0 && exit !== LOG_MORE_EXIT && exit !== LOG_WINDOW_EXIT)) {
+    throw new Error(`could not read ${APP_LOG} in the guest (exit ${r.exit_code ?? '?'}): ${(r.stderr || r.error || '').trim().slice(0, 300)}`);
+  }
+  if (exit !== LOG_WINDOW_EXIT) return { text, truncated: exit === LOG_MORE_EXIT };
+  // Up to the first newline it is the rest of a line, or nothing at all when that newline is the byte before the window.
+  const line = text.indexOf('\n');
+  if (line >= 0 && line < text.length - 1) return { text: text.slice(line + 1), truncated: true };
+  // The one line there is does not fit. Its end is kept, marked, from its first whole word on: half a secret is not
+  // found to be taken out.
+  const word = text.search(/\s/);
+  return { text: `…${text.slice(word >= 0 && word < text.length - 1 ? word + 1 : 1)}`, truncated: true };
 }

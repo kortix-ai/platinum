@@ -26,6 +26,7 @@ mock.module('../db/client', () => {
 });
 
 mock.module('../credits', () => ({
+  isAutoTopupHold: (r: any) => typeof r === 'string' && (r.startsWith('admin:') || r.startsWith('dispute:')),
   getAccount: async () => ({ balanceMicros: 0, autoTopupEnabled: false, autoTopupThresholdMicros: null, autoTopupAmountMicros: null }),
   getLedger: async () => [],
   setAutoTopup: async () => {},
@@ -45,7 +46,9 @@ mock.module('../credits', () => ({
 
 mock.module('../billing', () => ({
   getOrgUsage: async () => ({ by_event: {}, total_micros: 0, total_usd: 0 }),
+  getOrgUsageFromRollup: async () => ({ by_event: {}, total_micros: 0, total_usd: 0 }),
   getOrgUsageBySandbox: async () => ({ by_sandbox: [] }),
+  countSandboxesCreated: async () => 0,
   getOrgUsageSeries: async () => ({ series: [] }),
 }));
 
@@ -53,6 +56,7 @@ mock.module('../billing', () => ({
 mock.module('../spendLimits', () => ({
   // the routes refresh the gate AFTER their transaction commits
   refreshOrgOverLimit: async () => {},
+  otherRegionsUsageMicros: async () => 0,
   getUsageLimits: async () => ({ usageLimitMicros: 500_000_000, usageAlertMicros: null, periodSpendMicros: 0, periodStart: '2026-06-01' }),
   setUsageLimits: async () => {},
 }));

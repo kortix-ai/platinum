@@ -1,0 +1,92 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "guard-stops-command-group",
+  "pr": 3894,
+  "commit": "6cd1dec057abaf685e38a5c9898f708ea8822d13",
+  "claim": "The guest guard stops a whole process group when many processes of one command fill the box: 6 of 6 killed (old guard: 1 of 6), and at once when the group returns after a pause.",
+  "metrics": [
+    {
+      "name": "processes of a 6-process command group (6 x 1 GiB) the guard kills once the stall holds through its ladder",
+      "unit": "processes",
+      "before": 1,
+      "after": 6,
+      "n": 1,
+      "where": "local",
+      "source": "go test -run TestPtGuardStopsAWholeCommandGroup ./cmd/host-agent/ (golang:1.26, fake root): before = pt-guard.sh from origin/main (killed [701]), after = this commit (killed 701-706)"
+    },
+    {
+      "name": "processes of a 6-process command group the guard kills when the group fills the box again after a pause and a release",
+      "unit": "processes",
+      "before": 0,
+      "after": 6,
+      "n": 1,
+      "where": "local",
+      "source": "go test -run TestPtGuardStopsAGroupThatFillsTheBoxAgain ./cmd/host-agent/ (golang:1.26, fake root, pressure high while the group runs and 0 while it is paused): before = the group ladder without the repeat rule (killed none; paused and released it in a cycle), after = this commit (killed 701-706)"
+    },
+    {
+      "name": "guest run time a prod sandbox stayed stalled with 32 processes of one command holding its memory, guard on",
+      "unit": "s",
+      "before": 29180,
+      "n": 1,
+      "where": "prod",
+      "window": "2026-11-28T15:35Z/2026-11-30T21:08Z",
+      "source": "POST /v1/sandboxes/:id/exec on that sandbox with ps -eo pid,etime,comm (etime 08:06:20 on all 32 processes) and cat /sys/fs/cgroup/pt-hog/cgroup.procs (only the agent's model process in pt-hog)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_guard_group.py::guest.guard_stops_a_command_group",
+      "kind": "giga",
+      "command": "Benchmaxxer / live (label test-live) on this PR's head, isolated load lane",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/guest_guard_test.go: TestPtGuardStopsAWholeCommandGroup",
+      "kind": "shell",
+      "command": "docker run golang:1.26: cd hosts/host-agent && go test -count=1 -run TestPtGuardStopsAWholeCommandGroup ./cmd/host-agent/",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "pt-guard.sh from origin/main: killed [701], want the 6 processes of the command group (701-706); events lack the group lines"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/guest_guard_test.go: TestPtGuardStopsAGroupThatFillsTheBoxAgain",
+      "kind": "shell",
+      "command": "docker run golang:1.26: cd hosts/host-agent && go test -count=1 -run TestPtGuardStopsAGroupThatFillsTheBoxAgain ./cmd/host-agent/",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "killed [] and no 'filled it again' event: the group was slowed, paused and released, then a single process (706) was picked and paused over and over"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/guest_guard_test.go: TestPtGuardTakesNoMarkedOrSmallGroup and the other 23 TestPtGuard tests",
+      "kind": "shell",
+      "command": "docker run golang:1.26: cd hosts/host-agent && go test -count=1 -run TestPtGuard ./cmd/host-agent/ (26/26, twice)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "6cd1dec057abaf685e38a5c9898f708ea8822d13",
+      "result": "pass",
+      "detail": "TestPtGuard 26/26 on linux (golang:1.26), twice; sh -n pt-guard.sh ok; python3 -m py_compile verify/giga/checks_guard_group.py ok",
+      "source": "the commands in tests[], run on this commit on a developer machine (macOS + golang:1.26 container)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate on this commit",
+      "why": "not run from this developer machine; the release's own giga run on the load lane covers the new check at promotion"
+    },
+    {
+      "what": "the guard on prod after the change",
+      "why": "it reaches prod hosts with the next host-agent rollout after promotion; count pt-guard group lines in /run/pt/events then"
+    }
+  ],
+  "rollback": "git revert of this PR; the host agent reinstalls the previous pt-guard.sh in every guest on its next install (guard version change).",
+  "links": [
+    "hosts/host-agent/cmd/host-agent/pt-guard.sh",
+    "verify/giga/checks_guard_group.py"
+  ]
+}

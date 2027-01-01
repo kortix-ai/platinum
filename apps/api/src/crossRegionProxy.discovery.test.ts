@@ -60,6 +60,10 @@ test('missing local row discovers US, preserving the body for exactly one authen
   expect(calls.every(c => c.authorization === 'Bearer fixture-owner' && c.hop === '1')).toBe(true);
 });
 
+// These requests carry no Content-Length, so a remembered owner is never used
+// for them (the body could not be held for a re-check): every caller here runs
+// its own discovery. How a REMEMBERED route keeps tenants apart is pinned in
+// crossRegionProxy.remembered.test.ts.
 test('a successful discovery never gives another tenant or revoked token an ownership verdict', async () => {
   expect((await decideProxy(id, false, request())).kind).toBe('proxy');
   expect(await decideProxy(id, false, request('different-tenant'))).toEqual({ kind: 'local' });

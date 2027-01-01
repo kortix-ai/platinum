@@ -23,8 +23,10 @@ const ID_RE = /^vol_[0-9A-HJKMNP-TV-Z]{26}$/;
 export function volumeNameError(raw: string): string | null {
   const name = String(raw ?? '').trim();
   if (!name) return 'Enter a name.';
-  if (!NAME_RE.test(name)) return 'Use letters, digits, dot, dash or underscore (max 63), starting with a letter or digit.';
-  if (/^(vol_|tmp-)/i.test(name)) return 'Names cannot start with vol_ or tmp-.';
+  if (!NAME_RE.test(name)) return 'Use up to 63 letters, numbers, dots, dashes or underscores, starting with a letter or number.';
+  if (/^vol_/i.test(name)) return 'Names starting with vol_ are volume ids.';
+  if (/^tmp-/i.test(name)) return 'Names starting with tmp- are reserved for temporary volumes.';
+  if (name.toLowerCase() === 'limits') return '"limits" is reserved.';
   return null;
 }
 
@@ -151,6 +153,7 @@ export function mountErrorText(e: any): string {
     case 'volume_busy': return 'Files under the mount are still open in the sandbox. Close them and try again' + (holdersText(body) || '.');
     case 'read_only_mount': return 'This mount is read-only, so there is nothing to commit.';
     case 'template_lacks_volume_support': return "This sandbox's template was built before volumes were available. Build a new template from any image, then create the sandbox from it.";
+    case 'template_lacks_shared_volume_support': return "This sandbox's template is too old for Drives. Build a new template from any image, then create the sandbox from it.";
     case 'sandbox_not_running': return 'The sandbox is not running. Start it, then try again.';
     case 'path_exists': return `${body.path ?? 'That path'} already has a volume mounted. Pick another mount path.`;
     case 'volume_not_found': return 'That volume no longer exists.';
@@ -256,7 +259,8 @@ export function looksBinary(bytes: Uint8Array): boolean {
 
 export type UploadItem = { file: Blob & { lastModified?: number }; path: string };
 export type HashedItem = UploadItem & { blocks: string[] };
-export type UploadPhase = { phase: 'hashing' | 'planning' | 'uploading' | 'committing'; done: number; total: number; bytes?: number };
+/** `bytes` counts file bytes sent; `wire`, what went over the network after compression. */
+export type UploadPhase = { phase: 'hashing' | 'planning' | 'uploading' | 'committing'; done: number; total: number; bytes?: number; wire?: number; unit?: 'file' };
 
 const hex = (buf: ArrayBuffer) => Array.from(new Uint8Array(buf), b => b.toString(16).padStart(2, '0')).join('');
 
@@ -268,6 +272,30 @@ export async function hashChunks(file: Blob): Promise<string[]> {
     out.push(hex(await crypto.subtle.digest('SHA-256', buf)));
   }
   return out;
+}
+
+// Reads the bytes first: Bun's stream() of a sliced Blob runs past the slice's end.
+async function deflate(b: Blob): Promise<Blob> {
+  const src = new Response(await b.arrayBuffer()).body!;
+  return new Response(src.pipeThrough(new CompressionStream('deflate-raw' as CompressionFormat))).blob();
+}
+
+/**
+ * The block as a raw DEFLATE stream when that saves at least 10%, else null.
+ * A 64 KiB sample from the middle is tried first, so media, archives and
+ * model weights cost one small compression per block, not a whole one.
+ */
+export async function deflateIfSmaller(chunk: Blob): Promise<Blob | null> {
+  if (chunk.size < 4096 || typeof CompressionStream === 'undefined') return null;
+  try {
+    const at = Math.max(0, Math.floor(chunk.size / 2) - (32 << 10));
+    const sample = chunk.slice(at, at + (64 << 10));
+    if ((await deflate(sample)).size > sample.size * 0.9) return null;
+    const packed = await deflate(chunk);
+    return packed.size <= chunk.size * 0.9 ? packed : null;
+  } catch {
+    return null; // a browser without deflate-raw sends raw
+  }
 }
 
 /** Splits hashed files into plans the server accepts (≤10k files, ≤1M blocks each). */
@@ -297,46 +325,50 @@ export type VolApi = {
  */
 async function pool<T>(items: T[], width: number, fn: (it: T) => Promise<void>): Promise<void> {
   let next = 0;
-  let failed = null as { e: unknown } | null;
+  const failed: unknown[] = [];
   const run = async () => {
-    while (next < items.length && !failed) {
+    while (next < items.length && !failed.length) {
       const i = next++;
-      try { await fn(items[i]); } catch (e) { failed ??= { e }; }
+      try { await fn(items[i]); } catch (e) { failed.push(e); }
     }
   };
   await Promise.all(Array.from({ length: Math.min(width, items.length) }, run));
-  if (failed) throw failed.e;
+  if (failed.length) throw failed[0];
 }
 
-/** The gateway lost the plan (it restarted, or the plan expired). */
-const planLost = (e: any) => e?.status === 404 && e?.body?.code === 'not_found';
+/** The gateway no longer has the plan: it restarted, or the plan lapsed. Not one that another call committed. */
+const planLost = (e: any) => e?.status === 404 && e?.body?.code === 'not_found' && e.body.committed !== true;
 
 /**
  * Plan → blocks → commit. Only the blocks the server says it is missing are
- * sent; a re-upload of known bytes sends none. A plan lives in the gateway's
- * memory, so a gateway restart loses it mid-upload: the upload then plans
- * again, and the blocks already stored are not sent twice. Throws the API
- * error (err.body carries `code`, `paths`, `missing`).
+ * sent; a re-upload of known bytes sends none. The gateway keeps a plan in its
+ * memory, so a restart loses it with the upload under way: that one is planned
+ * again, and the blocks already stored are not sent twice. As often as a plan
+ * has less left to send than the one before, and three times without that, as
+ * the SDKs do. Throws the API error (err.body carries `code`, `paths`,
+ * `missing`).
  */
 export async function uploadPlan(
   api: VolApi, vol: string, items: HashedItem[], dirs: string[], overwrite: boolean,
   onProgress?: (p: UploadPhase) => void,
 ): Promise<any> {
-  for (let replans = 0; ; replans++) {
+  let left = Infinity;
+  for (let stale = 0; ;) {
+    const plan = await planUpload(api, vol, items, dirs, overwrite, onProgress);
+    const missing = plan?.missing?.length ?? 0;
+    stale = missing < left ? 0 : stale + 1;
+    left = missing;
     try {
-      return await uploadOnce(api, vol, items, dirs, overwrite, onProgress);
+      return await sendPlan(api, vol, plan, items, onProgress);
     } catch (e) {
-      if (!planLost(e) || replans >= 3) throw e;
+      if (!planLost(e) || stale >= 3) throw e;
     }
   }
 }
 
-async function uploadOnce(
-  api: VolApi, vol: string, items: HashedItem[], dirs: string[], overwrite: boolean,
-  onProgress?: (p: UploadPhase) => void,
-): Promise<any> {
+async function planUpload(api: VolApi, vol: string, items: HashedItem[], dirs: string[], overwrite: boolean, onProgress?: (p: UploadPhase) => void): Promise<any> {
   onProgress?.({ phase: 'planning', done: 0, total: items.length });
-  const plan = await api.post(volPath(vol, '/files/upload'), {
+  return api.post(volPath(vol, '/files/upload'), {
     overwrite,
     files: items.map(it => ({
       path: it.path, size: it.file.size, mode: 420,
@@ -345,32 +377,46 @@ async function uploadOnce(
     })),
     dirs,
   }, { quiet: true });
+}
+
+/** The missing blocks of one plan, then its commit. */
+async function sendPlan(api: VolApi, vol: string, plan: any, items: HashedItem[], onProgress?: (p: UploadPhase) => void): Promise<any> {
   // First location of each sha; the same bytes in two files upload once.
   const where = new Map<string, { file: Blob; index: number }>();
   for (const it of items) it.blocks.forEach((sha, index) => { if (!where.has(sha)) where.set(sha, { file: it.file, index }); });
   const missing: string[] = Array.from(new Set<string>(plan?.missing || [])).filter(sha => where.has(sha));
-  let done = 0, bytes = 0;
+  let done = 0, bytes = 0, wire = 0;
   // Each block holds its slot for a whole round trip to durable storage, so
   // the width, not the link, set the speed at 6. 16 matches the SDKs.
+  // The link, not the server, is the limit for most uploads: a block that
+  // deflates well goes compressed when the plan's gateway accepts it.
+  const codec = Array.isArray(plan?.codecs) && plan.codecs.includes('deflate-raw') ? 'deflate-raw' : null;
   const putBlocks = (shas: string[]) => pool(shas, VOL_UPLOAD_WIDTH, async (sha) => {
     const loc = where.get(sha)!;
     const chunk = loc.file.slice(loc.index * VOL_BLOCK_SIZE, Math.min(loc.file.size, (loc.index + 1) * VOL_BLOCK_SIZE));
+    let body: Blob = chunk, packed = codec ? await deflateIfSmaller(chunk) : null;
     // A block PUT is idempotent (content-addressed), so a dropped connection
     // or a busy proxy/gateway is retried instead of failing the whole upload.
     for (let attempt = 0; ; attempt++) {
+      body = packed ?? chunk;
       try {
-        await api.put(volPath(vol, `/files/upload/${encodeURIComponent(plan.upload_id)}/blocks/${sha}`), chunk,
-          { quiet: true, headers: { 'content-type': 'application/octet-stream' } });
+        await api.put(volPath(vol, `/files/upload/${encodeURIComponent(plan.upload_id)}/blocks/${sha}`), body, {
+          quiet: true,
+          headers: { 'content-type': 'application/octet-stream', ...(packed ? { 'x-pt-block-codec': codec } : {}) },
+        });
         break;
       } catch (e: any) {
+        // A control plane mid-deploy may predate the codec and forward the
+        // compressed bytes as raw: send that block raw instead.
+        if (packed && e?.status === 400) { packed = null; continue; }
         const transient = e instanceof TypeError || [429, 502, 503, 504].includes(e?.status);
         if (!transient || attempt >= 3) throw e;
         const after = Number(e?.body?.retry_after ?? e?.body?.retryAfterSeconds);
         await new Promise(r => setTimeout(r, after > 0 ? after * 1000 : 500 * 2 ** attempt));
       }
     }
-    done++; bytes += chunk.size;
-    onProgress?.({ phase: 'uploading', done, total: missing.length, bytes });
+    done++; bytes += chunk.size; wire += body.size;
+    onProgress?.({ phase: 'uploading', done, total: missing.length, bytes, wire });
   });
   onProgress?.({ phase: 'uploading', done, total: missing.length, bytes });
   await putBlocks(missing);
@@ -427,4 +473,105 @@ export async function collectDrop(dt: DataTransfer): Promise<{ files: { file: Fi
   };
   for (const e of entries) await walk(e, '');
   return { files, dirs };
+}
+
+// ── a connected bucket ───────────────────────────────────────────────────
+
+export type SourceProviderId = 'aws' | 'r2' | 'gcs' | 'tigris' | 'custom';
+
+/** The providers a volume can connect to, with what each preset fills in. */
+export const SOURCE_PROVIDERS: Array<{ id: SourceProviderId; label: string; region: string | null; endpoint: string | null; endpointHint?: string }> = [
+  { id: 'aws', label: 'Amazon S3', region: 'us-east-1', endpoint: null },
+  { id: 'r2', label: 'Cloudflare R2', region: null, endpoint: '', endpointHint: 'https://<account id>.r2.cloudflarestorage.com' },
+  { id: 'gcs', label: 'Google Cloud Storage', region: null, endpoint: 'https://storage.googleapis.com' },
+  { id: 'tigris', label: 'Tigris', region: null, endpoint: 'https://t3.storage.dev' },
+  { id: 'custom', label: 'Other S3-compatible', region: 'us-east-1', endpoint: '', endpointHint: 'https://s3.example.com' },
+];
+
+export type SourceForm = { provider: SourceProviderId; bucket: string; prefix: string; region: string; endpoint: string; accessKeyId: string; secretAccessKey: string };
+
+export function emptySourceForm(provider: SourceProviderId = 'aws'): SourceForm {
+  const p = SOURCE_PROVIDERS.find((x) => x.id === provider)!;
+  return { provider, bucket: '', prefix: '', region: p.region ?? '', endpoint: p.endpoint ?? '', accessKeyId: '', secretAccessKey: '' };
+}
+
+/** Switch provider, keeping what the user typed that still applies. */
+export function withProvider(f: SourceForm, provider: SourceProviderId): SourceForm {
+  const p = SOURCE_PROVIDERS.find((x) => x.id === provider)!;
+  return { ...f, provider, region: p.region ?? '', endpoint: p.endpoint ?? '' };
+}
+
+/** The first thing missing, or null when the form can be sent. */
+export function sourceFormError(f: SourceForm): string | null {
+  if (!f.bucket.trim()) return 'Enter the bucket name.';
+  const p = SOURCE_PROVIDERS.find((x) => x.id === f.provider)!;
+  if (p.endpoint === '' && !/^https:\/\/[^\s/]+\/?$/.test(f.endpoint.trim())) return 'Enter the https endpoint.';
+  if (!f.accessKeyId.trim()) return 'Enter the access key.';
+  if (!f.secretAccessKey) return 'Enter the secret.';
+  return null;
+}
+
+/** The API's `source` object for a form. */
+export function sourceBody(f: SourceForm): Record<string, string> {
+  const p = SOURCE_PROVIDERS.find((x) => x.id === f.provider)!;
+  return {
+    provider: f.provider, bucket: f.bucket.trim(),
+    ...(f.prefix.trim() ? { prefix: f.prefix.trim() } : {}),
+    ...(p.region !== null && f.region.trim() ? { region: f.region.trim() } : {}),
+    ...(p.endpoint === '' ? { endpoint: f.endpoint.trim().replace(/\/+$/, '') } : {}),
+    access_key_id: f.accessKeyId.trim(), secret_access_key: f.secretAccessKey,
+  };
+}
+
+export const sourceProviderLabel = (id: string) => SOURCE_PROVIDERS.find((p) => p.id === id)?.label ?? id;
+/** `bucket/prefix` as the user named it. */
+export const sourceLabel = (s: { bucket: string; prefix?: string }) => `${s.bucket}${s.prefix ? '/' + s.prefix.replace(/\/$/, '') : ''}`;
+
+/** A run's outcome in a few words: what moved and what needs a look. */
+export function runSummary(r: { copied?: number; conflicts?: number; failed?: number; skipped?: number } | null | undefined): string {
+  if (!r) return '';
+  const parts = [`${Number(r.copied ?? 0).toLocaleString()} copied`];
+  if (r.conflicts) parts.push(`${r.conflicts.toLocaleString()} ${r.conflicts === 1 ? 'conflict' : 'conflicts'}`);
+  if (r.failed) parts.push(`${r.failed.toLocaleString()} failed`);
+  if (r.skipped) parts.push(`${r.skipped.toLocaleString()} skipped`);
+  return parts.join(' · ');
+}
+
+// ── list and detail display ─────────────────────────────────────────────────
+
+/** Where the dashboard suggests mounting a volume, in the snippet and the empty folder. */
+export const VOL_SUGGESTED_MOUNT = '/mnt/data';
+
+/** The sandbox-create field that mounts a volume, as the TypeScript SDK takes it. */
+export const mountSnippet = (name: string, path = VOL_SUGGESTED_MOUNT) => `volumes: { ${JSON.stringify(path)}: ${JSON.stringify(name || 'my-volume')} }`;
+
+export type MountPerson = { id: string; name: string | null; email: string | null; image: string | null; sandboxes: number };
+export type MountsView = { sandboxes: number; readOnly: number; userCount: number; users: MountPerson[]; title: string };
+
+const count = (n: number, one: string, many: string) => `${n.toLocaleString()} ${n === 1 ? one : many}`;
+
+/**
+ * What the list's Mounts cell shows for a volume: the sandboxes with it
+ * mounted now, the people who made them (most sandboxes first) and the hover
+ * text. Reads `mount_summary` (GET /v1/volumes), else falls back to the
+ * `live_mounts` count from an API that does not send it yet.
+ */
+export function mountsView(v: any): MountsView {
+  const s = v?.mount_summary;
+  const sandboxes = Number(s?.sandboxes ?? v?.live_mounts ?? 0) || 0;
+  const readOnly = Number(s?.read_only ?? 0) || 0;
+  const users: MountPerson[] = Array.isArray(s?.users) ? s.users : [];
+  const userCount = Math.max(Number(s?.user_count ?? 0) || 0, users.length);
+  if (!sandboxes) return { sandboxes: 0, readOnly: 0, userCount: 0, users: [], title: 'Not mounted' };
+  const head = [count(sandboxes, 'sandbox', 'sandboxes')];
+  if (userCount) head.push(count(userCount, 'person', 'people'));
+  if (readOnly) head.push(`${readOnly.toLocaleString()} read-only`);
+  const lines = users.map((u) => `${u.name || u.email || 'Former member'}: ${count(Number(u.sandboxes) || 0, 'sandbox', 'sandboxes')}`);
+  if (userCount > users.length) lines.push(`and ${count(userCount - users.length, 'other', 'others')}`);
+  return { sandboxes, readOnly, userCount, users, title: [head.join(' · '), ...lines].join('\n') };
+}
+
+/** The folders on the way to `dir`, root first. The tree keeps them open so the folder in view shows in it. */
+export function volAncestors(dir: string): string[] {
+  return volCrumbs(dir).map((c) => c.path);
 }

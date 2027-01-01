@@ -26,6 +26,13 @@ if grep -nE '^mount -t tmpfs .* /tmp' scripts/template-from-docker.sh scripts/bu
   bad "a pt-init still mounts /tmp as tmpfs outside the pt-tmp fallback"
 else pass "no pt-init mounts /tmp as tmpfs unconditionally"; fi
 
+for f in scripts/template-from-docker.sh scripts/build-guest-rootfs.sh; do
+  w=$(grep -n '^wait "$PT_TMP_PID"' "$f" | head -1 | cut -d: -f1)
+  l=$(grep -nE '^(nohup |exec )/usr/local/bin/invm-agent' "$f" | head -1 | cut -d: -f1)
+  if [ -n "$w" ] && [ -n "$l" ] && [ "$w" -lt "$l" ]; then pass "$f waits for /tmp before invm-agent starts"
+  else bad "$f must wait for the background /tmp build before invm-agent starts (wait line ${w:-none}, agent line ${l:-none})"; fi
+done
+
 WORK=$(mktemp -d); trap 'rm -rf "$WORK"' EXIT
 # run <case> <df total KiB> <df avail KiB> [flags...]: executes the block with
 # stubs on PATH; flags: nomkfs noloop failmount. Prints the recorded calls.
@@ -46,7 +53,8 @@ run() {
   chmod +x "$d"/bin/*
   for real in awk rm mkdir; do ln -s "$(command -v $real)" "$d/bin/$real"; done
   : > "$d/calls"
-  PATH="$d/bin" PT_TMP_IMG="$d/var/pt-tmp.ext4" PT_TMP_DEV="$d/dev" /bin/sh -c "$DOCKER"
+  PATH="$d/bin" PT_TMP_IMG="$d/var/pt-tmp.ext4" PT_TMP_DEV="$d/dev" /bin/sh -c "$DOCKER"'
+''wait "$PT_TMP_PID"'
   cat "$d/calls"
 }
 expect() { # <case> <calls> <pattern> <message>
@@ -60,7 +68,7 @@ refuse() {
 c=$(run disk 20598272 9829376)
 expect disk "$c" "^truncate -s $(( 20598272 / 4 * 1024 )) " "sized at 25% of the rootfs (5029 MiB)"
 expect disk "$c" "^mkfs\.ext4 .*-O \^has_journal" "formats the image without a journal"
-expect disk "$c" "^mount -t ext4 -o loop,discard,relatime,nosuid,nodev .* /tmp$" "loop-mounts it on /tmp with discard, relatime, nosuid, nodev"
+expect disk "$c" "^mount -t ext4 -o loop,relatime,nosuid,nodev .* /tmp$" "loop-mounts it on /tmp with relatime, nosuid, nodev and no discard (fstrim hourly instead)"
 expect disk "$c" "^chmod 1777 /tmp$" "makes /tmp world-writable and sticky"
 refuse disk "$c" "tmpfs" "does not mount a tmpfs"
 

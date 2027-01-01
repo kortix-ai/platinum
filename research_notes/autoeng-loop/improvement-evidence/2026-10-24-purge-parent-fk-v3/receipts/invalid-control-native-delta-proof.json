@@ -1,0 +1,11 @@
+{
+  "scope": "Read-only native SQL on retained frozenpreimage/poststate afterfailedownedDBcleanup, not a recreated mutation.",
+  "beforeNativeJSON": "2026-10-24T00:28:51.958732+00:00",
+  "afterNativeJSON": "2026-10-24T00:28:51.958732+00:00",
+  "sql": "SELECT ('2026-10-24T00:28:51.958732+00:00'::text::timestamptz-'2026-10-24T00:28:51.958732+00:00'::text::timestamptz)::text AS delta,date_trunc('milliseconds','2026-10-24T00:28:51.958732+00:00'::text::timestamptz)=date_trunc('milliseconds','2026-10-24T00:28:51.958732+00:00'::text::timestamptz) AS same_millisecond",
+  "result": {
+    "delta": "00:00:00",
+    "same_millisecond": true
+  },
+  "cleanupAlreadyRetainedAudit": true
+}

@@ -1,0 +1,140 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "cmd-scan-timeouts",
+ "pr": 2577,
+ "commit": "9eff2c59afd4608535c535893be38498f78508a4",
+ "claim": "The lineage health read (8.7 s on prod) and the audit retention trim (23.8 s, timed out twice) read 109 and 306 buffers through partial indexes.",
+ "metrics": [
+  {
+   "name": "prod: lineage health read, read-only EXPLAIN ANALYZE (org ...9SXKPT, lineage kortix-default)",
+   "unit": "s",
+   "before": 8.707,
+   "after": null,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-03T15:20Z/2026-11-03T15:30Z",
+   "source": "forkB/p2.sql on pt-cp (BEGIN READ ONLY, statement_timeout 40s): Index Scan using host_cmd_created_idx, Rows Removed by Filter 33,354, 27 rows, Buffers shared hit=29,611 read=13,932"
+  },
+  {
+   "name": "prod: lineage health reads cancelled at the statement timeout",
+   "unit": "events",
+   "before": 1,
+   "after": null,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-02T15:30Z/2026-11-03T15:30Z",
+   "source": "ssh pt-cp journalctl -u 'platinum-control-plane@*' --since -24h | grep 'lineage health read failed' (13:54:26 UTC, statement timeout)"
+  },
+  {
+   "name": "prod: audit trim ranking for an org at its 50,000-row cap, read-only EXPLAIN ANALYZE of the DELETE's selector",
+   "unit": "s",
+   "before": 23.765,
+   "after": null,
+   "n": 50444,
+   "where": "prod",
+   "window": "2026-11-03T15:30Z/2026-11-03T15:40Z",
+   "source": "forkB/p4.sql on pt-cp (BEGIN READ ONLY): Index Scan Backward using audit_org_time_idx, Filter action, 50,444 rows walked for 444 kept, Buffers shared hit=9,612 read=15,740"
+  },
+  {
+   "name": "prod: audit over-cap scan, read-only EXPLAIN ANALYZE",
+   "unit": "s",
+   "before": 4.21,
+   "after": null,
+   "n": 202841,
+   "where": "prod",
+   "window": "2026-11-03T15:20Z/2026-11-03T15:30Z",
+   "source": "forkB/p2.sql on pt-cp: Parallel Seq Scan on audit_events, Buffers read=73,644"
+  },
+  {
+   "name": "prod: audit retention runs cancelled at the statement timeout",
+   "unit": "events",
+   "before": 2,
+   "after": null,
+   "n": 2,
+   "where": "prod",
+   "window": "2026-11-02T15:30Z/2026-11-03T15:30Z",
+   "source": "ssh pt-cp journalctl -u 'platinum-control-plane@*' --since -24h | grep 'audit retention err' (09:40:11 and 14:51:15 UTC)"
+  },
+  {
+   "name": "local: lineage read, generic plan, 33.4k commands (27 builds): ops bound vs literal + build index",
+   "unit": "buffers",
+   "before": 9176481,
+   "after": 109,
+   "n": 33400,
+   "where": "local",
+   "source": "forkB/ab.sql on Postgres 16 (pt-pg16-int, random_page_cost 1.1): Nested Loop over host_cmd_created_idx 1,087 loops, 15,244 ms -> Index Scan using host_commands_build_created_idx + Memoize, 1.726 ms"
+  },
+  {
+   "name": "local: audit trim ranking, generic plan, org of 50,225 rows among 643k, without vs with the index",
+   "unit": "buffers",
+   "before": 50833,
+   "after": 306,
+   "n": 50225,
+   "where": "local",
+   "source": "forkB/ab.sql on Postgres 16: Index Scan Backward using audit_org_time_idx + Filter 92.5 ms -> Index Only Scan Backward using audit_org_live_time_idx, Heap Fetches 0, 15.5 ms"
+  },
+  {
+   "name": "local: audit over-cap scan, without vs with audit_org_live_time_idx",
+   "unit": "buffers",
+   "before": 26406,
+   "after": 1067,
+   "n": 176232,
+   "where": "local",
+   "source": "forkB/ab.sql on Postgres 16: Parallel Bitmap Heap Scan 158 ms -> Parallel Index Only Scan using audit_org_live_time_idx, Heap Fetches 0, 27.4 ms"
+  }
+ ],
+ "tests": [
+  {
+   "id": "src/buildLineageIndex.int.test.ts: reads host_commands through host_commands_build_created_idx under a generic plan",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/buildLineageIndex.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the read back on BUILD_GATED_OPS_SQL (bound ops): Expected host_commands_build_created_idx, Received undefined; and the literal-list check fails on 'AND hc.op IN ($2, $3, $4, $5)'"
+  },
+  {
+   "id": "src/auditRetentionIndex.int.test.ts: the over-cap scan and the trim's ranking are index-only on audit_org_live_time_idx",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/auditRetentionIndex.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the index dropped and the migration emptied: over-cap scan Expected 'Index Only Scan', Received 'Seq Scan'; ranking Expected 1 node on the index, Received 0; predicate check fails (3 of 4)"
+  },
+  {
+   "id": "src/auditRetentionIndex.int.test.ts: the trim keeps the newest 2,500, the admin-token rows and the platform rows",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/auditRetentionIndex.int.test.ts",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "passes either way: it guards the retention's behaviour across the move to auditRetention.ts"
+  },
+  {
+   "id": "buildScheduler.int + reconciler.reaper.int + db/lint-migrations",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/buildScheduler.int.test.ts src/reconciler.reaper.int.test.ts src/db/lint-migrations.test.ts",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "pass either way: lineage avoidance behaviour, reconciler wiring and the hand-lane rules (38 tests with the two new files)"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "9eff2c59afd4608535c535893be38498f78508a4",
+   "result": "pass",
+   "detail": "tsc --noEmit clean; both migrations applied by psql to a fresh database migrated with CI's recipe (161 drizzle + hand lane, 0 failures); the five int files 38/38",
+   "source": "cd apps/api && bun x tsc --noEmit; bun run db:migrate + forkB/hand-migrate.sh on postgres://.../forkb_int; bun test (pinned bun 1.4.2)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate on the PR head",
+   "why": "the change is two expand-only indexes and the op list of one read; the gate exercises sandbox lifecycle latency, which neither read is on. The measured risk is the plan, covered by the generic-plan int tests."
+  },
+  {
+   "what": "prod effect",
+   "why": "needs merge, the hand-lane migrations at deploy, and promotion; then 0 'audit retention err' and 'lineage health read failed' lines, and both reads re-EXPLAINed read-only on prod"
+  }
+ ],
+ "rollback": "Revert the commit on main. The two indexes are expand-only and harmless to keep; drop them CONCURRENTLY in a later contract migration if wanted."
+}

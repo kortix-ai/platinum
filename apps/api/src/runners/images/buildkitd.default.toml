@@ -1,0 +1,6 @@
+# /home/runner/.docker/buildx/buildkitd.default.toml
+# buildx reads this when it creates a docker-container builder (setup-buildx
+# included). BuildKit falls back to registry-1.docker.io if the mirror errors.
+# options.ts mirrorConfig puts the mirror's host in place of the placeholder.
+[registry."docker.io"]
+  mirrors = ["mirror.placeholder.invalid"]

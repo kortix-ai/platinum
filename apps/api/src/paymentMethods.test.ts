@@ -33,19 +33,24 @@ const state: any = {
   detachCalls: [] as string[],
   detachImpl: null as null | ((id: string) => Promise<any>),
   pmList: null as null | ((args: any) => Promise<any>),
+  pmRetrieve: null as null | ((id: string) => Promise<any>),
   customerUpdates: [] as any[],
 };
 
-mock.module('./db/client', () => ({
-  db: {
+mock.module('./db/client', () => {
+  const db: any = {
     execute: async (q: any) => {
       const r = rendered(q);
       state.queries.push(r);
       for (const h of state.handlers) if (r.sql.includes(h.match)) return h.rows;
       return [];
     },
-  },
-}));
+  };
+  // Card mutations run under a per-org lock in a transaction; the fake runs
+  // the body inline against the same query log.
+  db.transaction = async (fn: any) => fn(db);
+  return { db };
+});
 
 // paymentMethods fires the tier evaluator after saving a card; stub it so the real
 // engine (which imports addCredits from the mocked ./credits below) isn't loaded.
@@ -80,6 +85,7 @@ mock.module('./stripe', () => ({
         return { id };
       },
       list: async (args: any) => (state.pmList ? state.pmList(args) : { data: [], has_more: false }),
+      retrieve: async (id: string) => (state.pmRetrieve ? state.pmRetrieve(id) : { id, customer: 'cus_1' }),
     },
   }),
 }));
@@ -123,6 +129,7 @@ beforeEach(() => {
   state.detachCalls = [];
   state.detachImpl = null;
   state.pmList = null;
+  state.pmRetrieve = null;
   state.customerUpdates = [];
 });
 
@@ -187,9 +194,10 @@ test('is_default is computed as "the org has no other active card"', async () =>
   state.handlers = [{ match: 'INSERT INTO billing_payment_methods', rows: [ROW] }];
   await recordPaymentMethod({ orgId: 'org_a', stripePaymentMethodId: 'pm_stripe1', stripeCustomerId: 'cus_1' });
   expect(state.queries[0].sql).toContain('NOT EXISTS');
-  // The new default demotes the others, so exactly one survives even if two
-  // concurrent checkouts both saw NOT EXISTS as true.
-  expect(state.queries[1].sql).toContain('SET is_default = false');
+  // Two concurrent first cards can both see NOT EXISTS as true, so the insert is
+  // followed by a heal, under the org's card lock, that leaves exactly one default.
+  expect(state.queries.some((q: any) => q.sql.includes('pg_advisory_xact_lock'))).toBe(true);
+  expect(state.queries.some((q: any) => q.sql.includes('ORDER BY is_default DESC'))).toBe(true);
 });
 
 test('a pm_ id already owned by ANOTHER org is REFUSED, not silently rewritten', async () => {
@@ -343,6 +351,21 @@ test('claim reports a genuinely NEW card as new', async () => {
   const res = await claimCardFromSetupSession({ id: 'cs_1', mode: 'setup', metadata: { org_id: 'org_a' }, setup_intent: 'si_1' });
   expect(res.alreadyOnFile).toBe(false);
   expect(res.card?.id).toBe('pm_row1');
+});
+
+test('replaying an OLD add-card session never repoints the live card at a detached method', async () => {
+  // Session S1 added a card; S2 re-added the same card, which collapsed the row
+  // onto S2's method and detached S1's at Stripe. Replaying S1 (a bookmarked
+  // return link, a resent webhook) hands back that detached method: it must not
+  // overwrite the live row nor detach the method that row now uses.
+  state.handlers = [{ match: 'AND fingerprint =', rows: [{ ...ROW, stripe_payment_method_id: 'pm_stripe_NEW' }] }];
+  state.siRetrieve = async (id: string) => ({ id, customer: 'cus_1', payment_method: {
+    id: 'pm_stripe_OLD', type: 'card', customer: null, card: { brand: 'visa', last4: '4242', fingerprint: 'fp_visa' } } });
+  const res = await claimCardFromSetupSession({ id: 'cs_old', mode: 'setup', metadata: { org_id: 'org_a' }, setup_intent: 'si_old' });
+  expect(res.alreadyOnFile).toBe(true);
+  expect(state.queries.some((q: any) => q.sql.includes('SET\n        stripe_payment_method_id') || /UPDATE billing_payment_methods SET\s+stripe_payment_method_id/.test(q.sql))).toBe(false);
+  expect(state.queries.some((q: any) => q.sql.includes('INSERT INTO billing_payment_methods'))).toBe(false);
+  expect(state.detachCalls).toHaveLength(0);
 });
 
 test('setup capture NEVER throws and audits the miss', async () => {
@@ -500,9 +523,29 @@ test('any OTHER Stripe error aborts the detach (the local row must not diverge s
   expect(state.queries).toHaveLength(0);
 });
 
+test('removing the same card twice at once succeeds both times instead of failing the second', async () => {
+  // Stripe refuses to detach a payment method that is no longer attached.
+  let attached = true;
+  state.detachImpl = async () => {
+    if (!attached) {
+      const e: any = new Error('The payment method you provided is not attached to a customer so detachment is impossible.');
+      e.type = 'StripeInvalidRequestError'; e.code = 'payment_method_unexpected_state';
+      throw e;
+    }
+    attached = false;
+    await Bun.sleep(5);
+    return { id: 'pm_stripe1', customer: null };
+  };
+  state.pmRetrieve = async (id: string) => ({ id, customer: attached ? 'cus_1' : null });
+  const results = await Promise.allSettled([detachPaymentMethod('org_a', CARD), detachPaymentMethod('org_a', CARD)]);
+  expect(results.map((r) => r.status)).toEqual(['fulfilled', 'fulfilled']);
+});
+
 test('removing the default promotes a remaining card so the org is never default-less', async () => {
   await detachPaymentMethod('org_a', CARD);
-  expect(state.queries.some((q: any) => q.sql.includes('SET is_default = true'))).toBe(true);
+  // Decided under the card lock, not from the caller's copy of the card.
+  expect(state.queries.some((q: any) => q.sql.includes('pg_advisory_xact_lock'))).toBe(true);
+  expect(state.queries.some((q: any) => q.sql.includes('ORDER BY is_default DESC'))).toBe(true);
 });
 
 test('removing a non-default card does not touch defaults', async () => {

@@ -1,0 +1,57 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "usage-read-own-client",
+  "pr": 2952,
+  "commit": "905c19bd2d59b9f6c5502064501b8119ba8e0c61",
+  "claim": "GET /v1/billing/usage reads on two connections of its own, so a long usage read can no longer hold up user reads queued behind it on the request pool.",
+  "metrics": [
+    {
+      "name": "prod: GET /v1/sandboxes/:id held behind a usage read, before this change",
+      "unit": "ms",
+      "before": 5031,
+      "n": 1,
+      "where": "prod",
+      "window": "2026-11-06T15:23:40Z/2026-11-06T15:23:50Z",
+      "source": "[req] and [db.hedge] lines plus [db.silent]: backend 6,818 ms into the usage statement in IO/AioIoCompletion, via pt-cp"
+    },
+    {
+      "name": "prod: slowest GET /v1/billing/usage answered in the last hour, before this change",
+      "unit": "ms",
+      "before": 13079,
+      "n": 2,
+      "where": "prod",
+      "window": "2026-11-06T15:20Z/2026-11-06T15:25Z",
+      "source": "[req] lines via pt-cp"
+    }
+  ],
+  "tests": [
+    {
+      "id": "billingUsageOwnConnection.int.test.ts::/usage waits on the usage read client, not on a request connection",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/billingUsageOwnConnection.int.test.ts (migrated Postgres 16, bun 1.4.2)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "all three shapes of the route: the statement waiting on the locked table comes from the request pool, expected the usage client"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "905c19bd2d59b9f6c5502064501b8119ba8e0c61",
+      "result": "pass",
+      "detail": "billingUsageOwnConnection.int 3/3, billingReadOwnConnection.int 2/2, billingOrgRange.int 4/4 on Postgres 16 with bun 1.4.2, poolSizing 9/9, tsc clean for these files",
+      "source": "local container run; PR checks on this commit"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test: no giga check is possible for this",
+      "why": "The fault needs a full request pool and a usage read over millions of cold rows, which the lane does not have. Which client serves the route is pinned by billingUsageOwnConnection.int.test.ts."
+    },
+    {
+      "what": "prod after-number",
+      "why": "It needs this on prod. Compare hedges on volume_mounts and sandbox reads during usage calls, and GETs over 5 s around them."
+    }
+  ],
+  "rollback": "Revert the PR: usage reads return to the request pool. No schema or config change."
+}

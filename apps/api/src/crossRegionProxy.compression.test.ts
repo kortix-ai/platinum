@@ -1,6 +1,7 @@
 import { afterAll, expect, test } from 'bun:test';
 import { Hono } from 'hono';
 import { gzipSync, brotliCompressSync } from 'node:zlib';
+import { z } from 'zod';
 import { forwardCreateToRegion, forwardToRegion, PROXY_HEADER } from './crossRegionProxy';
 
 const payload = JSON.stringify({ id: 'sbx_regional', metadata: { message: 'regional payload '.repeat(300) } });
@@ -19,7 +20,17 @@ const peer = Bun.serve({ hostname: '127.0.0.1', port: 0, async fetch(req) {
   } });
 } });
 const app = new Hono();
-app.post('/create', async c => forwardCreateToRegion(c, peer.url.origin, await c.req.json()));
+app.post('/create', async c => { await c.req.json(); return forwardCreateToRegion(c, peer.url.origin); });
+// The create handler parses with a schema whose OUTPUT is not valid INPUT: an
+// absent template becomes `template: null` (sandboxes.ts CreateBody). Before
+// 2026-10-04 that output was what got forwarded, and the us-east CP refused it.
+const createLike = z.object({ template: z.string().optional(), region: z.string().optional() })
+  .transform((b) => ({ ...b, template: b.template ?? null }));
+app.post('/create-parsed', async c => {
+  const parsed = createLike.parse(await c.req.json());
+  expect(parsed.template).toBeNull();
+  return forwardCreateToRegion(c, peer.url.origin);
+});
 app.all('*', c => forwardToRegion(c, peer.url.origin));
 const proxy = Bun.serve({ hostname: '127.0.0.1', port: 0, fetch: app.fetch });
 afterAll(() => { proxy.stop(true); peer.stop(true); });
@@ -41,3 +52,16 @@ for (const encoding of ['gzip', 'br']) {
     });
   }
 }
+
+test('a create is forwarded as the caller sent it, not as the handler parsed it', async () => {
+  calls = [];
+  const sent = JSON.stringify({ region: 'us-east' });
+  const r = await fetch(`${proxy.url.origin}/create-parsed`, {
+    method: 'POST', headers: { authorization: 'Bearer regional-fixture', 'content-type': 'application/json' }, body: sent,
+  });
+  expect(r.status).toBe(200);
+  expect(calls.map((x) => x.body)).toEqual([sent]);
+  // The target parses what it receives as INPUT; a forwarded `template: null` was a 400 there.
+  expect(createLike.safeParse(JSON.parse(calls[0].body)).success).toBe(true);
+  expect(createLike.safeParse({ region: 'us-east', template: null }).success).toBe(false);
+});

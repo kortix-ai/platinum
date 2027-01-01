@@ -1,0 +1,91 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-no-vm-503",
+  "pr": 5163,
+  "commit": "15ceee89b5ce",
+  "claim": "An app that lost its VM answers 503 with Retry-After until it has another one, in 72 of 72 visits, where it answered 404 as if there were no such app.",
+  "metrics": [
+    {
+      "name": "HTTP status of the first visit after an app's VM was deleted",
+      "unit": "HTTP status",
+      "before": 404,
+      "after": 503,
+      "n_before": 1,
+      "n_after": 3,
+      "where": "local",
+      "source": "apps.lost_vm_is_503 on real VMs with the control plane of main 215db3fea, and with this change"
+    },
+    {
+      "name": "visits answered 503 from the loss of the VM until the app answered again",
+      "unit": "visits",
+      "after": 72,
+      "n": 72,
+      "where": "local",
+      "source": "apps_lost_vm_503s of 3 runs of apps.lost_vm_is_503: 19, 35 and 18; one visit every 0.25 s, and none got another answer"
+    },
+    {
+      "name": "VM deleted until the app answers again",
+      "unit": "s",
+      "after": 4.8,
+      "n": 3,
+      "where": "local",
+      "source": "median of apps_lost_vm_back_s of the same 3 runs: 4.8, 8.8 and 4.6 s"
+    },
+    {
+      "name": "route query for an app with one VM",
+      "unit": "ms",
+      "before": 0.246,
+      "after": 0.252,
+      "n": 4000,
+      "where": "local",
+      "source": "the route query of routeSql.ts, 4,000 reads each on a database with 20,000 apps and 120,000 sandboxes, median; main 145d1542b against this change"
+    },
+    {
+      "name": "route query for an app without a VM",
+      "unit": "ms",
+      "before": 0.22,
+      "after": 0.356,
+      "n": 4000,
+      "where": "local",
+      "source": "the route query of routeSql.ts, 4,000 reads each on a database with 20,000 apps and 120,000 sandboxes, median; main 145d1542b against this change"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_lost_vm.py::apps.lost_vm_is_503",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.lost_vm_is_503",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the control plane of main 215db3fea: 0.0 s after its VM was deleted the app answered 404, no-such-app"
+    },
+    {
+      "id": "apps/api/src/apps/routeNow.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:5432/platinum_test bun test src/apps/routeNow.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the code of main its 5 older tests pass and the 2 new ones fail: the app that lost its VM answers 404 by its own name and by its custom domain"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "15ceee89b5ce",
+      "result": "pass",
+      "detail": "apps.lost_vm_is_503 passed 3 of 3 times on real VMs. Each time the app's VM was deleted; every visit from then on got the 503, a name nobody has kept its 404, and the app answered again after 4.8, 8.8 and 4.6 s.",
+      "source": "the giga command in tests[], on a local stack with real VMs, 2026-12-27 05:48 to 05:59 UTC"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "an app with several VMs that loses all of them, on real VMs",
+      "why": "the integration tests in vms.int.test.ts cover it; the live check uses the smallest app"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Nothing is stored; an app without a VM answers 404 again."
+}

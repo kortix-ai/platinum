@@ -1,0 +1,100 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "chunk-catalog-refs",
+  "pr": 3743,
+  "commit": "d03c105b45143042ad1ea48586acf9b96bb4122d",
+  "claim": "The chunk catalog writes a compact sampled table: modelled catalog WAL drops from 14.8 GB to 1.65 GB a day and its size from 89 GB to about 1 GB.",
+  "metrics": [
+    {
+      "name": "catalog WAL per prod day (1/40 model x40, 288 checkpoints, wal_compression off)",
+      "unit": "GB",
+      "before": 14.8,
+      "after": 1.65,
+      "n": 1,
+      "where": "local",
+      "source": "scratch chunkbench/bench.ts on Postgres 16: 3.98 M legacy rows, R1 (main) against R2 (refs table, legacy retired); pg_stat_wal.wal_bytes diff"
+    },
+    {
+      "name": "catalog deletes per prod day",
+      "unit": "rows",
+      "before": 5450000,
+      "after": 102000,
+      "n": 1,
+      "where": "local",
+      "source": "same run: pg_stat_user_tables.n_tup_del diff x40"
+    },
+    {
+      "name": "full-page writes per prod day",
+      "unit": "pages",
+      "before": 2850000,
+      "after": 268000,
+      "n": 1,
+      "where": "local",
+      "source": "same run: pg_stat_wal.wal_fpi diff x40"
+    },
+    {
+      "name": "catalog size (heap and indexes) at 1/40 of prod",
+      "unit": "MB",
+      "before": 1771,
+      "after": 24.6,
+      "n": 1,
+      "where": "local",
+      "source": "same run: pg_relation_size of the table and its indexes after the copy job"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/chunkCatalogRefs.int.test.ts: forgetPacks of a pack a copy batch is copying waits for it and drops the copies",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/chunkCatalogRefs.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with forgetPacks not taking CATALOG_COPY_LOCK the copied row outlives its pack: expected 2 rows dropped, received 1"
+    },
+    {
+      "id": "apps/api/src/vol/chunks.int.test.ts: a claim writes nothing: every new chunk is mine, a concurrent claim on this process waits, the first report wins and is inserted stored",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/chunks.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the locking upsert (ON CONFLICT DO UPDATE ... WHERE false) a duplicate report sets the row's xmax: expected 0, received 8457"
+    },
+    {
+      "id": "apps/api/src/vol/chunkCatalogRefs.int.test.ts: claims, reports from two processes, the copy and forgetPacks at once",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/chunkCatalogRefs.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_volume_catalog.py::volume.catalog.refs_dedupe_two_volumes",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check volume.catalog.refs_dedupe_two_volumes (the PR bench lane, Benchmaxxer / dynamic, lane c9145ad56 on d86cc4c27)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "d03c105b45143042ad1ea48586acf9b96bb4122d",
+      "result": "pass",
+      "detail": "api-int and api-unit pass on the PR head; locally the catalog, sweep, convert, save round-trip and ownership suites pass file by file against a scratch Postgres 16 with both migration lanes",
+      "source": "gh pr checks 3743; scratch perfile.sh over src/vol and src/db suites"
+    },
+    {
+      "kind": "giga",
+      "commit": "d86cc4c2728a8f3544d35981ad5fcc00d8864571",
+      "result": "pass",
+      "detail": "PR bench lane c9145ad56 on d86cc4c27: volume.catalog.refs_dedupe_two_volumes PASS (mount_commit 920 ms), light 222/222, heavy and destructive 129/129",
+      "source": "Benchmaxxer / dynamic on PR 3743 (the platinum-pr-report comment for d86cc4c27)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "WAL on prod",
+      "why": "nothing is run on prod; the numbers come from a 1/40 model and are re-measured after the runbook's rename"
+    }
+  ],
+  "rollback": "git revert of the PR; migration 0211 only adds two tables, and volume_chunks is untouched until the runbook renames it"
+}

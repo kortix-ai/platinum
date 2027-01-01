@@ -2,6 +2,7 @@ package egresspolicy
 
 import (
 	"net/http"
+	"net/netip"
 	"strings"
 )
 
@@ -25,17 +26,14 @@ import (
 // RequestHost returns the policy-relevant hostname for a request, or "" if
 // there is no single unambiguous answer.
 //
-// Returning "" is a REFUSAL, not a default: the caller treats an empty host as
-// "no hostname available", which under a domain allow-list means denied.
+// Returning "" is a REFUSAL, not a default: no hostname is available, so no
+// domain grant or transform rule can apply. The caller decides such a request
+// by its destination address only when RequestAddress says the authority is an
+// IP literal, and refuses it otherwise.
 func RequestHost(req *http.Request) string {
-	h := req.Host
-	if req.URL != nil && req.URL.Host != "" {
-		// Absolute form. If the two disagree there is no safe way to pick one —
-		// whichever we filter on, the origin may act on the other.
-		if h != "" && !strings.EqualFold(StripPort(h), StripPort(req.URL.Host)) {
-			return ""
-		}
-		h = req.URL.Host
+	h, ok := requestAuthority(req)
+	if !ok {
+		return ""
 	}
 	// Userinfo never appears in a Host header and is not part of the authority
 	// for policy purposes; a value carrying one is malformed, not normalizable.
@@ -47,6 +45,51 @@ func RequestHost(req *http.Request) string {
 		return ""
 	}
 	return n
+}
+
+// RequestAddress reports whether a request is addressed to an IP literal
+// (http://203.0.113.7/, Host: 203.0.113.7:8080) rather than to a hostname, and
+// returns that address.
+//
+// Such a request names nothing a domain grant or a transform rule could match,
+// the same as a TLS connection that sends no server name, so the proxy decides
+// it by the destination address the guest dialed. Before this, the proxy
+// answered every such request with 400 "missing Host header", which refused
+// plain HTTP to an address the policy allows (allow_out ["8.8.8.8"] next to a
+// hostname rule) and, on a sandbox whose policy arms the proxy, any request
+// made by IP.
+//
+// The address is for log lines and refusal text only. The verdict and the dial
+// use the destination, never this value.
+func RequestAddress(req *http.Request) (netip.Addr, bool) {
+	h, ok := requestAuthority(req)
+	if !ok || strings.Contains(h, "@") {
+		return netip.Addr{}, false
+	}
+	h = StripPort(h)
+	if strings.HasPrefix(h, "[") && strings.HasSuffix(h, "]") {
+		h = h[1 : len(h)-1]
+	}
+	a, err := netip.ParseAddr(h)
+	if err != nil || a.Zone() != "" {
+		return netip.Addr{}, false
+	}
+	return a.Unmap(), true
+}
+
+// requestAuthority returns the one authority a request names, or false when
+// an absolute-form request line and the Host header disagree. If the two
+// disagree there is no safe way to pick one: whichever the proxy filters on,
+// the origin may act on the other.
+func requestAuthority(req *http.Request) (string, bool) {
+	h := req.Host
+	if req.URL != nil && req.URL.Host != "" {
+		if h != "" && !strings.EqualFold(StripPort(h), StripPort(req.URL.Host)) {
+			return "", false
+		}
+		h = req.URL.Host
+	}
+	return h, true
 }
 
 // StripPort removes a trailing ":port" from an authority, leaving IPv6 literals

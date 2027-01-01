@@ -9,8 +9,10 @@
 // preview/resize). Toolbox (process/fs/git) lands in P2/P3.
 
 import { Hono } from 'hono';
+import { unfencedCompatCreateRefused } from '../../fencedNativeCreate';
 import { authenticateCompat } from '../core/auth';
 import { CompatError } from '../core/sandboxService';
+import { parsePortParam } from '../../portParam';
 import * as svc from '../core/sandboxService';
 import { toDaytonaSandbox, toNeutralCreate, toNetworkPolicy } from './adapters';
 import type { AuthCtx } from '../core/types';
@@ -31,7 +33,7 @@ function fail(c: any, e: unknown) {
 
 export const daytonaCompatRoute = new Hono<{ Variables: Vars }>();
 
-function toolboxBase(c: any): string {
+export function toolboxBase(c: any): string {
   const u = new URL(c.req.url);
   // This URL is handed to the vendor SDK, which fetches it from OUTSIDE — so it
   // must be the public, client-reachable URL. Behind a TLS-terminating proxy
@@ -52,12 +54,6 @@ function listQuery(c: any, name: string): string[] {
   return (c.req.queries(name) ?? []).flatMap((value: string) => value.split(',')).filter(Boolean);
 }
 
-// The Daytona state vocabulary lives in adapters.ts and is only reachable
-// through the Sandbox mapper. Borrowed rather than re-tabulated here: a second
-// copy of the mapping drifts the first time a native state is added.
-function daytonaStateOf(c: any, nativeState: unknown): string {
-  return String(mapped(c, svc.rowToNeutral({ id: '', state: nativeState })).state ?? '');
-}
 
 const num = (v: unknown) => (typeof v === 'number' && Number.isFinite(v) ? v : null);
 
@@ -154,6 +150,9 @@ daytonaCompatRoute.use('*', async (c, next) => {
 daytonaCompatRoute.post('/', async (c) => {
   try {
     const auth = c.get('auth');
+    if (await unfencedCompatCreateRefused(auth, c.req.header('idempotency-key'))) {
+      throw new CompatError(409, 'keyed compatibility creates are unavailable during the regional create canary', 'regional_create_unsupported');
+    }
     const body = await c.req.json().catch(() => ({}));
     // Inline image builds are the one create input with no native equivalent:
     // there is no path here that turns a Dockerfile in the request into a
@@ -343,7 +342,8 @@ daytonaCompatRoute.post('/:id/autodelete/:interval', async (c) => {
 // preview link: GET /:id/ports/:port/preview-url → { url, token, legacyProxyUrl }
 daytonaCompatRoute.get('/:id/ports/:port/preview-url', async (c) => {
   try {
-    const port = parseInt(c.req.param('port'));
+    const port = parsePortParam(c.req.param('port'));
+    if (port === null) throw new CompatError(400, 'port must be an integer between 1 and 65535', 'invalid_request');
     const ex = await svc.exposePort(c.get('auth'), c.req.param('id'), port, { public: false });
     return c.json({ sandboxId: c.req.param('id'), url: ex.url, token: ex.token ?? '', legacyProxyUrl: ex.url });
   } catch (e) { return fail(c, e); }

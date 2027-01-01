@@ -1,0 +1,83 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "get-readiness-probe-bounded",
+  "pr": 3213,
+  "commit": "04cb8b0080276ef3247573b146d181678cd2de13",
+  "claim": "A young sandbox's GET no longer waits 1.2 s on a guest slow to say ready, and the probe now reads the agent's runtime_ready, so ready shows without the 30 s heartbeat.",
+  "metrics": [
+    {
+      "name": "dev_get_ms_runtime_slow_p50",
+      "unit": "ms",
+      "before": 1275,
+      "n_before": 6,
+      "source": "pt-climb/bin/giga-dev-one on this branch's checkout, check lifecycle.get_answers_while_runtime_slow, giga run 20261110T140033-a84554 (Dev on main bc1675392: FAIL, median 1,275 ms, max 1,305 ms); after = lane run of this PR (merge 617d6e73f), GET median 269 ms, max 277 ms, then runtime_ready true after the stand-in answered ready (check PASS), 2026-11-10 17:15Z",
+      "after": 269,
+      "n_after": 6,
+      "where_before": "dev",
+      "where_after": "lane"
+    },
+    {
+      "name": "unit_read_ms_with_1200ms_probe",
+      "unit": "ms",
+      "before": 1202,
+      "after": 250,
+      "n_before": 2,
+      "n_after": 2,
+      "where": "local",
+      "source": "cd apps/api && bun test src/readiness.freshen.wait.test.ts (bun 1.3.14): with the bounded wait reverted to 'await probe.verdict' the two slow-probe tests fail at 1,202 and 1,204 ms; with it both reads return inside READINESS_READ_WAIT_MS (250 ms) and the test bound of 400 ms"
+    },
+    {
+      "name": "prod_kortix_get_sandbox_ms_1s_plus_3h",
+      "unit": "count",
+      "before": 286,
+      "n_before": 25486,
+      "where": "prod",
+      "window": "2026-11-10 10:55-13:55Z",
+      "source": "ssh pt-cp journalctl -u 'platinum-control-plane@*' --since -3h: '[req] GET /v1/sandboxes/sbx_* 200 Nms org:org_01KVE121TXMT2H3JW4RAETZ3FV' with N >= 1000: 286 of 25,486 (p50 1,232 ms); on 24 of 352 Kortix starts within 120 s, 2.5 such GETs per start, one box 117 s"
+    },
+    {
+      "name": "dev_runtime_ready_seen_s_after_ready",
+      "unit": "s",
+      "before": 12,
+      "n_before": 12,
+      "where": "dev",
+      "source": "scratchpad readyget/flip.py on Dev (main 145004dfb), pt-base box with the stand-in /kortix/health from checks_readiness.py: after touch /tmp/giga-ready every GET fell from 1,284-1,293 ms to 64-98 ms (the agent reached the ready answer on each ping), yet runtime_ready read null on all 12 polls over 12 s; metadata.agent never got runtimeReady (the CP read runtimeReady, the agent sends runtime_ready). Lane run of #3213 49cb01d1e (merge b9ee63c1f, without this fix): 'runtime_ready true after the runtime answered ready not reached in 15s'."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/readiness.freshen.wait.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/readiness.freshen.wait.test.ts src/readiness.freshen.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the wait reverted (const p = await probe.verdict): 3 pass, 2 fail, 'does not wait for a guest that takes 1.2 s' Received 1202.03 (Expected < 400) and 'polls of one box share one guest probe' Received 1203.57; restored: 17 pass across both files."
+    },
+    {
+      "id": "apps/api/src/readiness.ping.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/readiness.ping.test.ts src/readiness.freshen.wait.test.ts src/readiness.freshen.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With readinessFromPing reading only runtimeReady/runtimeReason (the old names): FAIL 'the agent's own field names' (3 pass, 1 fail); restored: 21 pass across the three files."
+    },
+    {
+      "id": "verify/giga/checks_readiness.py::lifecycle.get_answers_while_runtime_slow",
+      "kind": "giga",
+      "command": "pr-dynamic lane run of head f5f08aff6 (merge 617d6e73f with main 145004dfb), check lifecycle.get_answers_while_runtime_slow; Dev on main: pt-climb/bin/giga-dev-one on this branch's checkout",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Dev on main bc1675392: FAIL, 'GET of a young sandbox took 1275 ms (median of 6, max 1305) while its runtime was slow to answer', giga run 20261110T140033-a84554."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "f5f08aff608542b12383656fefcd095e2eda6a13",
+      "detail": "pr-dynamic lane run of head f5f08aff6 (merge 617d6e73f): lifecycle.get_answers_while_runtime_slow PASS (GET median 269 ms, max 277 ms while the stand-in runtime stalls; runtime_ready true once it answers ready), light 164/164, heavy+destructive 89/89.",
+      "source": "bench /var/log/pr-dynamic-worker.log 17:15:55 '#3213 f5f08aff6: success'",
+      "result": "pass"
+    }
+  ],
+  "rollback": "Revert the commit on main and promote it: reads wait for the guest's probe again (1.2 s while a runtime stalls), nothing persisted changes shape."
+}

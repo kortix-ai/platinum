@@ -1,0 +1,250 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-usage-limits",
+  "pr": 3929,
+  "commit": "1253555ea3b73754dda21128effc8df701ccad3e",
+  "claim": "A browser read shows its usage and estimated cost, a create can cap its run time (paused at expires_at, its own clock), orgs get a default idle timeout, and the running count has an endpoint.",
+  "metrics": [
+    {
+      "name": "GET /v1/browsers/limits answer on a local API with browsers switched on",
+      "unit": "http status",
+      "before": 404,
+      "after": 200,
+      "n": 1,
+      "where": "local",
+      "source": "verify/giga giga.py run --check browsers.cost_contract against bun src/server.ts on a throwaway Postgres 18: before, the API at gh/main a2b70cdfece3 (run 20261203T013448-2be9bf, 'browser not found', /limits read as a browser id); after, the API at this branch (run 20261203T013441-2316a1)"
+    },
+    {
+      "name": "idle_timeout_minutes a create without one gets, org override browserIdleTimeoutMinutes 20",
+      "unit": "minutes",
+      "before": 0,
+      "after": 20,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api: bun test src/browsers/limits.int.test.ts, test 'the org default idle timeout applies when a create names none'; before, with browsers/service.ts and api/browsers.ts taken from gh/main a2b70cdfece3 (Expected 20, Received 0); after, at this commit"
+    },
+    {
+      "name": "POST /v1/browsers with max_duration_minutes 90",
+      "unit": "http status",
+      "before": 400,
+      "after": 201,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api: bun test src/browsers/limits.int.test.ts, test 'max_duration_minutes rides on the sandbox'; before, the route from gh/main a2b70cdfece3 refused the field (strict body, Expected 201, Received 400); after, 201 with expires_at = started_at + 90 min"
+    },
+    {
+      "name": "usage read of one browser with 7 days of samples (20,160 uptime rows, 168 egress hours), p50",
+      "unit": "ms",
+      "after": 18.7,
+      "n": 21,
+      "where": "local",
+      "source": "apps/api: bun test src/browsers/limits.int.test.ts, test 'the usage read stays fast on a week of samples' on Postgres 18 at 127.0.0.1:55432, at 1253555ea3b7: '[metric] browser usage read, 7 days of samples: p50=18.7ms p95=19.8ms max=20.6ms n=21'"
+    },
+    {
+      "name": "estimated cost a get reports for 1 h of a 2 vCPU / 2 GiB browser, 1.5 GiB egress and 256 MiB residential",
+      "unit": "USD",
+      "after": 2.1464,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api: bun test src/browsers/limits.int.test.ts, test 'usage on a get': seeded billing_events (7200 vCPU-s at 9 µ$, 7200 GiB-s at 3 µ$) and sandbox_egress_hourly rows; compute 0.0864 matches getSandboxUsage, egress 0.06 and residential 2.0 at the registry prices"
+    },
+    {
+      "name": "browsers the expiry sweep acted on, of 3 past their policy and 5 that were not",
+      "unit": "browsers",
+      "after": 3,
+      "n": 8,
+      "where": "local",
+      "source": "apps/api: bun test src/browsers/limits.int.test.ts, test 'the expiry sweep pauses an expired browser': paused 1 (sandbox.stop enqueued), deleted 1 (on_expire delete), paused 1 whose sandbox has a live child (delete refused 409), left a younger, an uncapped, a paused and two forged policies running"
+    },
+    {
+      "name": "expires_at shift after a migration (a stop on the source, a start on the target, about 1 s later)",
+      "unit": "s",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api: bun test src/browsers/limits.int.test.ts, test 'max_duration_minutes rides on the sandbox': with limits.ts as at b2f581289 (a wake inferred from stopped_at) expires_at moved 1.014 s (Expected 04:07:41.314Z, Received 04:07:42.328Z); at aab60badd9b7 it stays"
+    },
+    {
+      "name": "expired on_expire delete browsers with a live child sandbox that the sweep paused (the cost cap held)",
+      "unit": "browsers",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api: bun test src/browsers/limits.int.test.ts with expiry.ts expireByDelete as at e52c48f0c (mark the row, then delete): the delete answered 409 and the parent was not paused (Expected paused to contain it, Received only the other browser); at aab60badd9b7 it is paused, deleted_at null, last_error null"
+    },
+    {
+      "name": "clock start after a create that took 1.5 s, measured from the create call",
+      "unit": "ms",
+      "before": 3,
+      "after": 1512,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api: bun test src/browsers/limits.int.test.ts, test 'the clock starts when the browser is ready' (the faked sandbox create sleeps 1500 ms): with started_ms taken at the create call (restartClock at ready removed) it was 3 ms after the call (1397 ms under the 1400 ms floor); at 1253555ea3b7 '[metric] clock start after a create that took 1.5 s: 1512 ms after the create call'"
+    },
+    {
+      "name": "expired on_expire delete browsers paused on a transient 409 (memory_fork_in_progress) instead of retried",
+      "unit": "browsers",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api: bun test src/browsers/limits.int.test.ts, test 'a transient 409 leaves the delete for the next pass': with the fallback on any 409 (as at b2f581289) the browser was paused; at aab60badd9b7 it stays running and the next pass deletes it"
+    },
+    {
+      "name": "paused delete-pending browsers deleted after the owner resumed them between the sweep's read and its delete",
+      "unit": "browsers",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api: bun test src/browsers/limits.int.test.ts, test 'a pending delete never takes a browser its owner resumed': the resume claim runs between the pending read and the delete, the child already gone. Without the mark taken first (takeDeleting removed) the browser was deleted (Received it in deleted); at aab60badd9b7 it is starting, deleted_at null"
+    },
+    {
+      "name": "POST /v1/sandboxes/:id/resume while the expiry sweep holds a browser's delete mark",
+      "unit": "http status",
+      "before": 200,
+      "after": 409,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api: bun test src/api/sandboxes.browser-lifetime.int.test.ts (the real sandboxes route on Postgres 18): with the claims ignoring the mark the resume answered 200 and enqueued a start; at 1253555ea3b7 it answers 409 sandbox_deleting and starts nothing (the same for /start)"
+    },
+    {
+      "name": "resume of a stopped browser sandbox whose delete mark is dated a day ahead",
+      "unit": "http status",
+      "before": 409,
+      "after": 200,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api: bun test src/api/sandboxes.browser-lifetime.int.test.ts, test 'a mark dated more than 60 s ahead holds nothing': without the upper bound the resume answered 409 (Expected < 300, Received 409); at 1253555ea3b7 it starts"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/limits.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/platinum_usage bun test src/browsers/limits.int.test.ts (13 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With service.ts and api/browsers.ts from gh/main a2b70cdfece3: 5 of 6 failed. Each review fix reverted alone fails a test: no mark before a pending delete (a resumed browser was deleted), a mark that never holds, a re-mark without a state guard, a mark that never expires, any restart record holding the clock, id-order retries."
+    },
+    {
+      "id": "verify/giga/checks_browsers_cost.py::browsers.cost_contract",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=$scratch/localapi/targets.json python3 -I giga.py run --target usage-branch --check browsers.cost_contract, the API from bun src/server.ts at 1253555ea3b7 on Postgres 18: PASS, run 20261203T032824-a90c0d",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The same check against the API at gh/main a2b70cdfece3 (run 20261203T013448-2be9bf): FAIL, GET /v1/browsers/limits answered 404 browser not found."
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.browser-lifetime.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/platinum_usage bun test src/api/sandboxes.browser-lifetime.int.test.ts (4 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Each reverted alone fails it on the real route: no sandbox_deleting answer (409 test), the claims ignoring the mark (Received 200), no clock restart in the claims (2 fail), any restart record holding the clock, no upper bound on the mark (Received 409)."
+    },
+    {
+      "id": "apps/edge/src/autoResume.test.ts",
+      "kind": "unit",
+      "command": "cd apps/edge && bun run test (323 pass), autoResume.test.ts 16 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With 409 sandbox_deleting not in REFUSED_409_CODES, the wake polled and returned the running route instead of null (expect(received).toBeNull())."
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.browser-lifetime.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/api/sandboxes.browser-lifetime.test.ts (5 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With dropLifetime out of the create transform, browser_lifetime out of UNCARRIED_METADATA, the clock restart or the delete-mark refusal out of the /start and /resume claims, a test fails (claims: Expected length 2, Received 0)."
+    },
+    {
+      "id": "apps/api/src/destructivePaths.guard.test.ts::browser-expired-delete",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/destructivePaths.guard.test.ts (7 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the browser-expired-delete entry removed: DESTROY key not present in DESTROY_SITES (browsers/expiry.ts:126). With the deleteBrowser rule removed: the entry declares 1 site but the source has 0."
+    },
+    {
+      "id": "apps/api/src/browsers/usage.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/usage.test.ts (5 pass)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/browsers/limits.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/limits.test.ts (5 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With clockStart reading sandboxes.started_at, as at e52c48f0c: 2 of 5 failed (expires_at moved with a re-stamp: Expected 11:30:00, Received 11:30:05)."
+    },
+    {
+      "id": "packages/cli/test/browser-usage.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/browser-usage.test.ts (3 pass)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages/sdk-py/tests/test_browser_limits.py",
+      "kind": "unit",
+      "command": "cd packages/sdk-py && python -m pytest tests/test_browser_limits.py (2 pass)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "1253555ea3b7",
+      "result": "pass",
+      "detail": "browsers.cost_contract PASS on a local API at this commit (run 20261203T032824-a90c0d): /limits shape and max_running from the pool, X-Total-Running equal to limits.running, four refused creates made no browser.",
+      "source": "verify/giga/giga.py run --target usage-branch --check browsers.cost_contract; API: apps/api bun src/server.ts, Postgres 18 database platinum_usage"
+    },
+    {
+      "kind": "ci",
+      "commit": "1253555ea3b7",
+      "result": "pass",
+      "detail": "Local at this commit: apps/api tsc clean; emit-openapi --check up to date; 16 real start and resume route int test files (191 tests) pass; edge 323 pass; the apps/api files listed in the PR body pass; SDK and web suites unchanged since aab60badd and d55b91142, where they passed.",
+      "source": "cd apps/api && bunx tsc --noEmit -p . && bun ../../apps/api/scripts/emit-openapi.ts --check; packages/sdk-ts bun run gen and packages/sdk-py/scripts/gen.sh then git status; bash verify/sdk-parity.sh; python3 unittest discover verify/giga test_*.py"
+    },
+    {
+      "kind": "ci",
+      "commit": "1253555ea3b7",
+      "result": "pass",
+      "detail": "git merge-tree --write-tree of this branch with each of 17 open browser branches: clean with every one. In sequence with all of them the conflict set is identical with and without this branch, and this branch merges clean last.",
+      "source": "git merge-tree --write-tree --name-only of this branch against each open browser branch head on gh: #3880 #3908 #3911-#3917 #3921-#3928, and a sequential commit-tree simulation from gh/main and from this branch"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "giga browsers.cost_guardrails (heavy) on the lane",
+      "why": "It creates browsers and waits for the sweep to pause one, so it needs a browser host and template; no host runs locally. The lane runs it on the PR head once ready-for-test is on."
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "Not run from this session; the gate runs on bench/main when the lane takes the PR. A get adds two indexed reads, run beside its guest probe (18.1 ms p50 on 7 days of rows)."
+    },
+    {
+      "what": "live-dev eval on api-dev.platinum.dev",
+      "why": "The PR is not merged, so Development still serves main."
+    },
+    {
+      "what": "estimate against a real bill",
+      "why": "No browser ran for an hour on a metered host from this session; the int test checks the formula against seeded billing rows and the sandbox usage reader."
+    }
+  ],
+  "rollback": "Revert this PR on main and promote the revert. No migration: the policy lives in sandbox metadata, which the reverted code ignores, so capped browsers simply stop expiring. browsers.default_idle_timeout_minutes stays 0 unless set.",
+  "links": [
+    "docs/browsers.md#cost-and-limits",
+    "apps/api/src/browsers/limits.ts",
+    "apps/api/src/browsers/usage.ts",
+    "apps/api/src/browsers/expiry.ts"
+  ]
+}

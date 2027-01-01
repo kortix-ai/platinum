@@ -29,34 +29,54 @@
 
 // Reserved control-loop pool: the reconciler is the loop whose delay turns a
 // request flood into 'hosts lost'. It must never queue behind request traffic.
+import { currentBrowserTemplates } from "./browsers/currentTemplates";
+import { runSandboxSchedules } from './sandboxScheduleRunner';
+import { billingReadDb } from './billingReadDb';
 import { dbControl as db } from './db/client';
 import { dbGlobal } from './db/global';
+import { purgeGlobalCreateResponses } from './globalCreateReceipt';
 import { isHomeRegion } from './cpRegion';
 import { s3Cfg, peerS3Cfg, makeClient } from './s3';
-import { reapExpiredHostCommands } from './hostCommandReaper';
-import { sandboxes, hostCommands, hosts, auditEvents, sandboxReplicas } from './db/schema';
-import { sql, eq, and, type SQL } from 'drizzle-orm';
+import { endBootsOnLostHost, reapBootsOnLostHosts, reapExpiredHostCommands } from './hostCommandReaper';
+import { sandboxes, hostCapacityGivebacks, hostCommands, hosts, sandboxReplicas } from './db/schema';
+import { AUDIT_RETENTION_EVERY_MS, auditRetentionPass } from './auditRetention';
+import { retentionDb } from './retentionDb';
+import { sql, eq, and, inArray, isNull, type SQL } from 'drizzle-orm';
 import { regionScope } from './regionSql';
+import { advanceRestarts, healEnabled, healTick, recoverLostHostBoxes } from './boxRestart';
 import { myDatacenters, normalizeToPublicRegion } from './regions';
 import { pingInvm, hasInFlightExec, type PingResult } from './invmAgent';
 import { BACKUP_ELIGIBLE_RUNTIMES } from './runtimes';
 import { TEMPLATE_RECOVERABLE_RUNTIMES } from './cellStorage';
-import { BUILDER_ORG_ID, inflightBuilders } from './seedBaker';
-import { releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
+import { ENV_BY_REF_KEY } from './hostCommandEnv';
+import { BUILDER_ORG_ID, burstColdPayloadFor, inflightBuilders } from './seedBaker';
+import { GUEST_RAM_SQL, expiredRecentReservations, givebacksTakenFor, guestRamMb, recomputedAllocation, releaseCapacity, requiredSecretPolicyVForSandbox } from './scheduler';
+import { poolPlacementForSandbox, poolTiers } from './hostPools';
+import { guestKernelCompatible } from './guestKernel';
 import { enqueueHostCommand, LIVE_BACKUP_CMDS } from './hostCommandPolicy';
 import { wakeHost } from './commandWake';
+import { reconcileQueuedBuilds, lineageAvoidHosts, hostNeeds } from './buildScheduler';
+import { failBuildsWithoutHost, waitsForAHost } from './buildVmHosts';
 import { claimAndEnqueueSandboxStop } from './sandboxStopAdmission';
+import { gpuAccessRefusal, gpuBootAllowedSql } from './gpu';
+import { lockOrgGpus, orgGpuViolation } from './orgPool';
+import { persistBrowserSandboxSql } from './browsers/persistSql';
+import { reapSandboxBudgets } from './sandboxBudget';
+import { metadataEnteringLost } from './hostState';
+import { HOST_COMMAND_TERMINAL_SQL } from './hostCommandStatus';
 import { claimAndEnqueueSandboxArchive } from './sandboxArchiveAdmission';
 import {
   BUILD_PRODUCING_OPS_SQL,
   BUILD_SECRET_PAYLOAD_FIELDS,
+  ENDED_PAYLOAD_SQL,
   safeIntEnv,
   safeBoolEnv,
 } from './buildOps';
-import { cfgBool, cfgNumber, cfgJson, orgLimits, K, billingSinks } from './config';
+import { cfgBool, cfgNumber, cfgJson, orgLimits, K, billingSinks, cellRuntimeEnabled, cellRuntimeOrgs } from './config';
 import { SANDBOX_PINS_TEMPLATE } from './templatePins';
+import { sweepRebuiltTemplates } from './contractRebuild';
 import { auditRaw } from './audit';
-import { finalizeInterval, isComputeState, noteDeferredSettlement, noteFailedSettlement } from './billingFinalize';
+import { finalizeInterval, isComputeState, noteDeferredSettlement, noteFailedSettlement, noteWriteOff, type FinalizeResult } from './billingFinalize';
 // Re-exported, not redefined: the counters moved to billingFinalize.ts so every
 // call site of the flush can reach them (see the comment there), and server.ts's
 // /metrics keeps importing the same name from the same module it always has.
@@ -65,8 +85,9 @@ import { closeOpenSegments } from './billingSegmentWriter';
 import { lit } from './billingAccumulator';
 import type { GateFlags } from './billingGate';
 import { sweepTierUpgrades } from './tierUpgrade';
-import { RESTORABLE, snapRefsRestorable } from './destruction';
+import { RESTORABLE, restorable, snapRefsRestorable } from './destruction';
 import { purgeCasTierStats } from './hostCasTierStats';
+import { purgeExpiredTokens } from './auth/tokenPurge';
 
 /**
  * Settle the interval a reconciler transition just ended.
@@ -99,9 +120,9 @@ async function settleTransition(args: {
    * watermark has never moved and a flush here would book its whole life.
    */
   pool?: boolean;
-  /** An open transaction to settle inside, so the claim and its bill are one commit. */
+  /** An open transaction to settle inside, so the claim and its bill are one commit. The result is for noteWriteOff, after it. */
   tx?: any;
-}): Promise<void> {
+}): Promise<FinalizeResult | undefined> {
   // Two skips, and they do NOT share a justification — the earlier wording said
   // the sampler excluded both, and it does not:
   //   pool:true      — genuinely invisible to the sampler (the predicate above),
@@ -132,6 +153,7 @@ async function settleTransition(args: {
       console.log(`[billing] ${args.label} flush ${args.id}: compute=${res.computeSecs}s storage=${res.storageSecs}s ` +
                   `micros=${Math.round(res.micros)} debited=${res.debitedMicros}`);
     }
+    return res;
   } catch (e: any) {
     noteFailedSettlement();
     // Logged, never rethrown. A convergence that cannot be billed must still
@@ -142,8 +164,32 @@ async function settleTransition(args: {
   }
 }
 
+const SCHEDULES_TICK_MS = 15_000;
+const REAP_NEGATIVE_MS = 30_000;
+// Per-sandbox spend caps (sandboxBudget.ts): usage lands about once a minute, so twice a minute is enough.
+const REAP_BUDGET_MS = 30_000;
 const CYCLE_MS = 10_000;   // 10s cycle. Capacity recompute needs to be fast under churn —
                             // 30s left a 503 window between bursts in the burst-e2e test.
+// The billing safety nets (3.53 close-outs, 3.54 watermark repair) run on THIS
+// cadence, not every cycle. They are nets: the delete handler finalizes its own
+// watermark and the create path writes one, and a net's window is 24 h. Each
+// reads all ~64k open watermarks or ~97k deleted sandboxes, and on prod's
+// database that is IO the cache cannot hold. Prod 2026-10-28: the stale close-out
+// alone is 61.5 s (44k blocks from disk) for ZERO matching rows; all four
+// statements hit the 30 s statement_timeout on every cycle (~40 an hour), so
+// they ran back to back, held a connection each, never completed, and starved
+// the queries behind them. Every 5 min keeps the nets with a fraction of the IO.
+// The repair adopts at now(), so an orphan's first <=5 min stay unmetered (was
+// one cycle, in practice ~2 min while every sweep ran into its timeout).
+export const BILLING_NET_EVERY_MS = 5 * 60_000;
+let billingNetLastAt = 0;
+/** True at most once per BILLING_NET_EVERY_MS; claims the slot when it is. */
+export function billingNetDue(now: number = Date.now()): boolean {
+  if (now - billingNetLastAt < BILLING_NET_EVERY_MS) return false;
+  billingNetLastAt = now;
+  return true;
+}
+export function __resetBillingNetForTest(): void { billingNetLastAt = 0; }
 const ORPHAN_CMD_AGE_MS = 10 * 60 * 1000;
 // Host-loss grace period: a host must be state='lost' (itself gated on >5 min
 // no heartbeat, set at the top of cycle()) for a FURTHER 10 min before we treat
@@ -153,7 +199,79 @@ const ORPHAN_CMD_AGE_MS = 10 * 60 * 1000;
 // SAME threshold both host-loss reapers key off: §1.5 (sandbox failover, below)
 // and reconcileWedgedTemplateBuilds (§1.55, the template.build_* analogue) —
 // one named constant, one grace period, no drift between the two.
-const HOST_LOST_GRACE_MS = 10 * 60 * 1000;
+export const HOST_LOST_GRACE_MS = 10 * 60 * 1000;
+// How long without a heartbeat before a host is demoted to 'lost'. The SILENT_HOST
+// predicate below reads this; it is named so the listening floor can use it too.
+const HOST_SILENT_MS = 5 * 60 * 1000;
+
+// THE CONTROL PLANE CANNOT TESTIFY TO SILENCE IT WAS NOT RUNNING TO HEAR.
+//
+// prod us-east 2026-11-19: the provider's VPS migration powered the region's only
+// CP off at 05:25 and back on at 07:00. Its first cycle read the host's last
+// heartbeat as 95 min old, demoted it to 'lost' AND failed over every running
+// sandbox on it in the same cycle (both gates key on last_heartbeat, and 95 min
+// clears 5 and 10 alike). The host had been healthy the whole time, its own
+// heartbeats refused only because nothing was listening. Its next beat was told
+// those boxes were stale and it killed 12 live VMs, a paying customer's Apps
+// among them. The fleet-blackout guard did not apply: it needs two hosts, and
+// us-east has one.
+//
+// Heartbeat age measures "time since a heartbeat landed", which equals "time the
+// host was silent" only while some CP was there to receive one. So no verdict on
+// silence is reached until THIS process has listened for the whole window: no
+// demotion in its first HOST_SILENT_MS, no host-loss failover in its first
+// HOST_LOST_GRACE_MS. A host that is really dead loses at most that long once
+// per CP restart; a healthy fleet behind a restarted CP loses nothing.
+// null until startReconciler() runs, so tests that drive these passes directly
+// see the old behaviour.
+//
+// Only after a real gap. The hold is for a region nobody was watching; a leader
+// handover (blue-green swap, restart) where the previous leader was probing hosts
+// until moments ago is continuous observation, and holding there would delay a
+// real failover by 10 min on every deploy and starve it entirely under a crash
+// loop. The evidence is hosts.proxy_checked_at, which the leader's :18048 probe
+// stamps on every host every 30 s: if the freshest stamp written BEFORE this
+// process took over is within OBSERVER_CONTINUITY_MS, there was no gap
+// (initListeningFloor). The incident read 05:25 at 07:01: a 95-min gap, hold.
+let listeningSinceMs: number | null = null;
+const OBSERVER_CONTINUITY_MS = 2 * 60 * 1000;
+
+/**
+ * Decide whether this new leader must hold silence verdicts. Reads the freshest
+ * proxy_checked_at written before `startMs` in this region; clears the hold when
+ * the previous observer was active within OBSERVER_CONTINUITY_MS. Returns the
+ * floor it left in force (null = no hold). Exported for the int test.
+ */
+export async function initListeningFloor(startMs: number): Promise<number | null> {
+  const rows = await db.execute(sql`
+    SELECT EXTRACT(EPOCH FROM MAX(h.proxy_checked_at)) * 1000 AS last_ms
+      FROM hosts h
+     WHERE h.state <> 'gone'
+       AND h.proxy_checked_at < ${new Date(startMs).toISOString()}::timestamptz
+       AND ${regionScope(sql`h.region`)}
+  `) as Array<{ last_ms: number | string | null }>;
+  const lastMs = rows[0]?.last_ms == null ? null : Number(rows[0].last_ms);
+  const gapMs = lastMs === null ? null : startMs - lastMs;
+  if (gapMs !== null && gapMs <= OBSERVER_CONTINUITY_MS) {
+    if (listeningSinceMs === startMs) listeningSinceMs = null;
+    console.log(`[reconciler] previous leader observed hosts ${Math.round(gapMs / 1000)} s before this one took over — no silence hold`);
+    return null;
+  }
+  console.log(`[reconciler] no CP observed this region's hosts for ${gapMs === null ? 'ever' : Math.round(gapMs / 60_000) + ' min'} before this leader — holding silence verdicts while it listens`);
+  return listeningSinceMs;
+}
+/** Has this CP been running long enough to call `ms` of silence real? */
+export function heardSilenceFor(ms: number, nowMs: number = Date.now()): boolean {
+  return listeningSinceMs === null || nowMs - listeningSinceMs >= ms;
+}
+/** Test-only: set when this CP "started listening" (null = never gate). */
+export function __setListeningSinceForTest(ms: number | null): void { listeningSinceMs = ms; }
+
+/** Step 1.49, the volumes' half: a lost host gives up the single-writer mounts deleted sandboxes left on it (vol/mounts.ts). */
+export async function endMountsLeftOnLostHosts(): Promise<number> {
+  if (!heardSilenceFor(HOST_LOST_GRACE_MS)) return 0;
+  return (await import('./vol/mounts')).endSoleMountsOnLostHosts(HOST_LOST_GRACE_MS, regionScope(sql`h.region`));
+}
 // How long after creation a running sandbox waits for its FIRST off-host backup.
 //
 // THE INCIDENT (node-2, hard reset): 10 running sandboxes died with the host and
@@ -424,6 +542,21 @@ export async function findHardResetHosts(): Promise<any[]> {
 }
 
 export async function claimDueBackups(): Promise<{ id: string; host_id: string }[]> {
+  // SPREAD KNOB (live via app_config, ~20s refresh, no deploy). Default 0 =
+  // disabled = the historical behaviour below (fill a host to archiveGate
+  // capacity in one cycle). When > 0 it caps NEW claims per host per cycle so a
+  // due cohort drains over several ticks instead of waking the host out of its
+  // /commands/poll wait all at once — see backup.max_new_claims_per_host_per_cycle
+  // in config.ts for why this never skips a due backup and cannot reduce
+  // steady-state throughput (the binding constraint is the host drain rate, not
+  // the claim rate). It is a REST, not an exclusion: the uncapped rows are the
+  // lowest-priority of this host's queue (the ORDER BY puts critical-first /
+  // never-backed-up at rn 1..), so the cap can only defer an already-safe copy
+  // by a cycle or two, never a durability-floor one.
+  const perCycleCap = Math.max(0, Math.floor(cfgNumber(K.BACKUP_MAX_NEW_CLAIMS_PER_HOST_PER_CYCLE)));
+  const perHostBudget = perCycleCap > 0
+    ? sql`LEAST(${BACKUP_INFLIGHT_PER_HOST} - busy, ${perCycleCap})`
+    : sql`${BACKUP_INFLIGHT_PER_HOST} - busy`;
   const rows = await db.execute(sql`
     WITH live AS (${LIVE_BACKUP_CMDS}),
     inflight AS (SELECT host_id, count(*) AS n FROM live GROUP BY host_id),
@@ -460,6 +593,9 @@ export async function claimDueBackups(): Promise<{ id: string; host_id: string }
              < ${BACKUP_INFLIGHT_PER_HOST}
          AND deleted_at IS NULL
          AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
+         -- A sandbox whose root disk is a volume has no rootfs to back up: its
+         -- volume commits continuously and is the off-host copy.
+         AND NOT EXISTS (SELECT 1 FROM volume_mounts rm WHERE rm.sandbox_id = s.id AND rm.mount_path = '/' AND rm.unmounted_at IS NULL)
          AND EXISTS (SELECT 1 FROM ${hosts} rh WHERE rh.id = host_id AND ${regionScope(sql`rh.region`)})
          AND (CASE WHEN last_backup_at IS NULL
                    THEN created_at     < NOW() - make_interval(mins => ${FIRST_BACKUP_AFTER_MIN})
@@ -592,7 +728,12 @@ export async function claimDueBackups(): Promise<{ id: string; host_id: string }
        -- above already produces — kept in both places because that predicate is
        -- one of the five documented rules and should not become load-bearing by
        -- accident.
-       WHERE rn <= ${BACKUP_INFLIGHT_PER_HOST} - busy
+       --
+       -- perHostBudget is (BACKUP_INFLIGHT_PER_HOST - busy) unless the spread
+       -- knob is on, in which case it is LEAST(that, cap): the free-slot count
+       -- is never exceeded (so the in-flight invariant is unchanged) and the cap
+       -- only ever LOWERS how many of the free slots are filled THIS cycle.
+       WHERE rn <= ${perHostBudget}
     )
     -- The due CTE is a statement snapshot. A user DELETE can commit after that scan
     -- but before this UPDATE obtains the row lock; re-check the terminal fence
@@ -608,7 +749,7 @@ export async function claimDueBackups(): Promise<{ id: string; host_id: string }
 }
 
 const CREATE_OPS_SQL = sql`('sandbox.create','sandbox.restore_clone','sandbox.restore_from_backup','sandbox.fork')`;
-const TERMINAL_STATUS_SQL = sql`('done','failed','timeout','cancelled')`;
+const TERMINAL_STATUS_SQL = HOST_COMMAND_TERMINAL_SQL;
 // 'sandbox.clone' covers /clone and /fork: both insert a NEW sandbox row in
 // state='resuming' and enqueue sandbox.clone. Without it here the stuck-transition
 // reaper's JOIN found no driving cmd, so a clone/fork whose completion was lost
@@ -627,6 +768,38 @@ const TERMINAL_STATUS_SQL = sql`('done','failed','timeout','cancelled')`;
 // a live migration).
 const LIFECYCLE_OPS_SQL = sql`('sandbox.stop','sandbox.start','sandbox.resume','sandbox.resize_boot','sandbox.clone','sandbox.restore')`;
 
+// THE LATEST COMMAND OF EACH SANDBOX THAT COULD MATCH, NOT OF EVERY SANDBOX.
+//
+// Six passes here join a sandbox to its newest host_command among some ops. They
+// used to compute that as DISTINCT ON (sandbox_id) over EVERY matching command in
+// the table and then keep the handful of rows whose sandbox was in the pass's
+// state. Prod 2026-10-16: selectStuckTransitionRows walked host_commands_sbx_idx
+// across ~186k lifecycle rows, a random heap fetch each, to serve 13 transitional
+// sandboxes. Median 9.2 s, max 17.6 s, in flight in half of 40 pg_stat_activity
+// samples, on a database whose 335 MB of shared_buffers hold a fraction of
+// host_commands. That read stood in front of every user's placement query.
+//
+// This drives the CTE from the sandboxes in the pass's own state(s), which each
+// pass's WHERE then requires anyway (state + deleted_at IS NULL), and probes the
+// same index once per sandbox: at most 365 commands per sandbox, p99 52. EXPLAIN
+// cost 40,984 -> 534. The rows are the same: per sandbox, its newest command
+// among `ops`. Two commands with the same created_at, which DISTINCT ON left to
+// chance, now resolve to the larger id. Pinned against the old query by
+// reconcilerLatestCmd.int.test.ts.
+export function latestCmdCte(states: SQL, ops: SQL, cols: readonly string[]): SQL {
+  for (const c of cols) if (!/^[a-z_]+$/.test(c)) throw new Error(`latestCmdCte: bad column ${c}`);
+  const pick = sql.raw(cols.map(c => `hc.${c}`).join(', '));
+  return sql`
+      SELECT cs.id AS sandbox_id, lc.*
+        FROM ${sandboxes} cs
+        CROSS JOIN LATERAL (
+          SELECT ${pick} FROM ${hostCommands} hc
+           WHERE hc.sandbox_id = cs.id AND hc.op IN ${ops}
+           ORDER BY hc.created_at DESC, hc.id DESC
+           LIMIT 1) lc
+       WHERE cs.state IN ${states} AND cs.deleted_at IS NULL`;
+}
+
 // The subset of LIFECYCLE_OPS that can put a row into 'starting'/'resuming'.
 // Everything else in that list is a STOP, and a row in 'starting' whose latest
 // lifecycle command is a stop has no start in existence to be stuck in.
@@ -641,7 +814,7 @@ export const START_OPS = new Set(['sandbox.start', 'sandbox.resume', 'sandbox.re
 // The longest pre-command branch fetches stop-snap refs inline (45s). Keep
 // enough margin for that legitimate hand-off; anything beyond this is an
 // abandoned claim that the reconciler must recover.
-export const START_CLAIM_GRACE_MS = 90_000;
+const START_CLAIM_GRACE_MS = 90_000;
 
 export function shouldRevertStartWithoutCommand(row: {
   state: unknown;
@@ -692,10 +865,20 @@ export function neverHeldData(row: {
     && row.archive_s3_key == null && row.snap_refs_rootfs_key == null;
 }
 
+// Sandbox `s` mounts a volume exclusively (its one writer). A backup restore
+// would pair it with an image of the volume as it was when the backup was
+// taken, so the recoveries that restore one leave it alone (the boot refuses
+// it too: vol/rootVolume.ts exclusiveBootRefusal). Deleted and created anew,
+// the sandbox gets the volume at its last save.
+const LIVE_EXCLUSIVE_MOUNT_SQL = sql`EXISTS (SELECT 1 FROM volume_mounts xm WHERE xm.sandbox_id = s.id AND xm.exclusive AND xm.unmounted_at IS NULL)`;
+
 // The marks that mean "we released the resource on suspicion" — every automation
 // path that now stops short of destroying. restorePhantomReaped walks these back
 // (req. 4: a destructive-turned-retentive path with no walk-back is just a slower
 // deletion). Kept as one list so a new mark cannot silently escape the recovery.
+// Literal on purpose: reconciler.phantomrestore.int.test.ts inlines this text.
+// The host-loss prefixes must match hostLossMarks.ts, which the heartbeat
+// walk-back composes from; reconciler.listeningfloor.int.test.ts fails if not.
 const RECOVERABLE_MARKS_SQL = sql`(
      s.error_message LIKE 'reaped: VM not in host ownedSandboxes%'
   OR s.error_message LIKE 'host hardware unreachable%'
@@ -714,6 +897,77 @@ const RECOVERABLE_MARKS_SQL = sql`(
 // row when the bound finally drops one.
 const FAILED_START_KEEP_DAYS = 30;
 const FAILED_START_KEEP_MAX = 200;
+
+// THE ORG'S GPU LIMIT (orgPool.ts) ON A RECOVERY. A sandbox the org has no GPU left for is not booted again, and is
+// not asked about on every pass either: its recovery ends there, with the reason on its row, and whoever frees a GPU
+// brings it back. The sandbox's own GPUs are never counted against it: a restoring or lost one still holds them.
+type GpuRow = { id: string; org_id: string; host_id: string | null; gpus: number | null };
+/** Why the org has no room for this sandbox's GPUs, or null. */
+async function gpuLimitReached(row: GpuRow, ex: Parameters<typeof orgGpuViolation>[0] = db): Promise<string | null> {
+  const over = await orgGpuViolation(ex, row.org_id, row.gpus ?? 0, row.id);
+  return over && `this organization is at its GPU limit (${over.used} of ${over.cap} in use, this sandbox needs ${over.adding})`;
+}
+/** The same question, final: first in the transaction that boots a sandbox holding no GPU yet (lockOrgGpus). */
+async function gpuLimitReachedLocked(tx: any, row: GpuRow): Promise<string | null> {
+  if (!((row.gpus ?? 0) > 0)) return null;
+  await lockOrgGpus(tx, row.org_id);
+  return gpuLimitReached(row, tx);
+}
+/**
+ * Which failure a failed-start sandbox `s` has: the claim that started it (lifecycle_claimed_at, stamped by every start,
+ * resize and restore, those of the passes below included) and when it went down. stopped_at alone does not say it: a
+ * failed start keeps the time of the last real stop (hosts.ts), so two starts in a row fail with the same one.
+ * Text, to keep the microseconds; metadata is compared with it and never cast, whatever is in it.
+ */
+const FAILURE_SQL = sql`(COALESCE(extract(epoch from s.lifecycle_claimed_at)::text, '') || '/' || COALESCE(extract(epoch from s.stopped_at)::text, ''))`;
+/** The same in an UPDATE of sandboxes; `at` when that statement writes stopped_at. */
+const failureOf = (at: SQL = sql`${sandboxes.stoppedAt}`) =>
+  sql`(COALESCE(extract(epoch from ${sandboxes.lifecycleClaimedAt})::text, '') || '/' || COALESCE(extract(epoch from ${at})::text, ''))`;
+/** The mark of a recovery that ended at the limit: the failure it was for. A later one is recovered as usual. */
+const gpuLimitEndedMark = (at?: SQL) => sql`jsonb_build_object('gpuLimitEndedFor', ${failureOf(at)}::text)`;
+/** The row `s` of a query has that mark. Asked before a pass's LIMIT, so ended rows never fill it. */
+const GPU_LIMIT_ENDED_SQL = sql`COALESCE(s.metadata->>'gpuLimitEndedFor' = ${FAILURE_SQL}, false)`;
+/** A failed-start sandbox as a recovery pass read it: `failure` is its FAILURE_SQL. */
+type FailedRow = GpuRow & { failure: string; error_message: string | null };
+/**
+ * The sandbox still has the failure the pass read, as it read it: same host and error, not deleted and not ended at
+ * the limit. In the WHERE of whatever a pass does to it: passes overlap (another control plane, a slow placement), and
+ * one that read the row earlier must not undo another's verdict, or answer a later failure with an old plan.
+ */
+const sameFailure = (row: FailedRow) => and(
+  eq(sandboxes.id, row.id), eq(sandboxes.state, 'failed-start'), isNull(sandboxes.deletedAt),
+  sql`${failureOf()} = ${row.failure}`,
+  sql`${sandboxes.hostId} IS NOT DISTINCT FROM ${row.host_id}`,
+  sql`${sandboxes.errorMessage} IS NOT DISTINCT FROM ${row.error_message}`,
+  sql`${sandboxes.metadata}->>'gpuLimitEndedFor' IS DISTINCT FROM ${row.failure}`,
+);
+/**
+ * Its backup is still the one the pass is about to restore, and still fresh enough to. Asked with the row locked, by the
+ * clock and not NOW(): the backup can go stale while the pass places the sandbox or waits for a lock, and NOW() is the
+ * time the transaction began. `oneShot`: does the pass restore a backup taken once, which has no age limit?
+ */
+async function backupStillGood(tx: any, row: { id: string; backup_s3_key: string }, staleMultiplier: number, oneShot: boolean): Promise<boolean> {
+  await tx.select({ id: sandboxes.id }).from(sandboxes).where(eq(sandboxes.id, row.id)).for('update');
+  const good = await tx.select({ id: sandboxes.id }).from(sandboxes).where(and(
+    eq(sandboxes.id, row.id), eq(sandboxes.backupS3Key, row.backup_s3_key),
+    sql`CASE WHEN COALESCE(${sandboxes.backupIntervalMin}, 0) <= 0 THEN ${oneShot}::boolean
+             ELSE ${sandboxes.lastBackupAt} >= clock_timestamp() - ${sandboxes.backupIntervalMin} * ${staleMultiplier}::float8 * INTERVAL '1 minute' END`));
+  return good.length > 0;
+}
+/** End a failed-start sandbox's recovery at the limit. False when that failure is no longer the sandbox's (sameFailure). */
+async function endAtGpuLimit(ex: any, row: FailedRow, errorMessage: string | SQL): Promise<boolean> {
+  const ended = await ex.update(sandboxes).set({
+    errorMessage,
+    metadata: sql`COALESCE(${sandboxes.metadata}, '{}'::jsonb) || ${gpuLimitEndedMark()}`,
+  }).where(sameFailure(row)).returning({ id: sandboxes.id });
+  return ended.length > 0;
+}
+const FREE_A_GPU = 'Stop a sandbox with GPUs, then restore this one with POST /v1/sandboxes/:id/restore-from-backup';
+async function recordGpuLimit(row: GpuRow, message: string): Promise<void> {
+  const { recordHostEvent } = await import('./hostEvents');
+  recordHostEvent({ hostId: row.host_id ?? 'unknown', sandboxId: row.id, kind: 'gpu_org_limit', severity: 'warn', message });
+  console.warn(`[reconciler] ${row.id}: ${message}`);
+}
 
 // Per-sandbox consecutive-failure counter so a single transient ping miss
 // doesn't trip a reconcile.
@@ -735,7 +989,7 @@ let lastCasTierPurgeAt = 0;
 // configured (dev) this is a no-op. Errors are logged, never thrown — the
 // reconciler must not crash because S3 had a hiccup; an operator can re-run
 // infra/scripts/cleanup-orphan-s3.sh against any objects we miss.
-export type S3Ref = { key: string; bucket: string | null };
+type S3Ref = { key: string; bucket: string | null };
 
 /**
  * Group objects by the bucket their row named and delete each group with a
@@ -839,24 +1093,119 @@ const RECOVERABLE = sql`(${RESTORABLE} OR archive_s3_key IS NOT NULL)`;
  *  retention expiring is not the platform destroying data. Folding it in would
  *  retain 12 rows / 87 GB instead of 2 rows / 1 923 MB — 45× the storage for
  *  zero recovery value — and would have paged 6 times in 24 hours for a policy
- *  working correctly. */
+ *  working correctly.
+ *
+ *  OFFSET 0 keeps this a per-row probe of sbx_del_sandbox_idx. Without it the
+ *  planner may rewrite the EXISTS as a hashed ANY and seq-scan the WHOLE ledger
+ *  to answer for a 200-row purge batch. Prod, 2026-10-31, cold: hashed = 135k
+ *  ledger rows, 150 MB, 470 ms per batch; probed = 30 index lookups, 81 ms. */
 const SYSTEM_DESTROYED = sql`EXISTS (
   SELECT 1 FROM sandbox_deletions d
    WHERE d.sandbox_id = sandboxes.id
      AND COALESCE(d.error_message, '') <> ''
-     AND d.prev_state IS DISTINCT FROM 'archived')`;
+     AND d.prev_state IS DISTINCT FROM 'archived'
+  OFFSET 0)`;
 
 /** Rows whose objects the exemption is holding past the ordinary 30 days, so
  *  the retained set is countable in one query from anywhere. */
-export const HELD_FROM_PURGE = sql`(
+const HELD_FROM_PURGE = sql`(
   deleted_at IS NOT NULL
   AND deleted_at < NOW() - INTERVAL '30 days'
   AND ${RECOVERABLE} AND ${SYSTEM_DESTROYED})`;
 
 /** The ordinary retention, and the bounded extension. Hardcoded, not knobs: a
  *  tunable here is a tunable that gets set to 0 during an incident. */
-export const PURGE_DAYS = 30;
-export const PURGE_DAYS_SYSTEM_DESTROYED = 90;
+const PURGE_DAYS = 30;
+const PURGE_DAYS_SYSTEM_DESTROYED = 90;
+
+// ── The purge must also FINISH ───────────────────────────────────────────────
+//
+// Until 2026-10-31 this was one DELETE whose cutoff was
+// `NOW() - CASE WHEN <recoverable> AND <system> THEN 90d ELSE 30d END`. The
+// cutoff depended on each row's own columns, so sandboxes_deleted_at_idx could
+// not bound it: every pass walked ALL soft-deleted rows, not the expired ones.
+// Measured read-only on prod that morning: 124 115 soft-deleted rows in a
+// 2.7 GB table, and the SELECT half alone ran past 28 s. The ctl pool's 30 s
+// statement_timeout cancelled it on every 5-minute pass, so it purged NOTHING
+// from about 10-21 on (12 038 rows overdue). It also cost a 30 s heap read
+// every 5 minutes on a small DB instance, and its exception escaped into the
+// cycle, which silently skipped every TTL sweep after it.
+//
+// Now the 30-day cutoff is a constant that the index range-scans. The 90-day
+// exemption is applied only inside that range. Rows go oldest first,
+// PURGE_BATCH per statement, for as many statements as PURGE_BUDGET_MS allows.
+// A backlog drains over a few passes instead of never.
+
+/** Rows per DELETE. Each one also runs the hard-delete ledger trigger and the
+ *  FK actions (volumes.attached_to has no index, so SET NULL scans volumes
+ *  once per row), so a batch stays small enough to finish in about a second. */
+const PURGE_BATCH = 200;
+/** Wall-clock one pass may spend deleting. A backlog continues next pass. */
+const PURGE_BUDGET_MS = 10_000;
+
+/** Tombstoned more than 30 days ago: a constant cutoff, so the index bounds it. */
+const PAST_PURGE_DAYS = sql`(
+  deleted_at IS NOT NULL
+  AND deleted_at < NOW() - make_interval(days => ${PURGE_DAYS}))`;
+
+/** A deleted sandbox that still anchors a durable snapshot (snapshotsDurable.ts)
+ *  is never purged: snapshots.sandbox_id cascades, so the purge would delete the
+ *  snapshot's row, and then the orphan sweep (hosts.ts reapSnapshots) its disk.
+ *  The row goes once the last durable snapshot is deleted. */
+const HOLDS_DURABLE_SNAPSHOT = sql`EXISTS (SELECT 1 FROM snapshots ds WHERE ds.sandbox_id = sandboxes.id AND ds.durable)`;
+
+/** Past retention: past 30 days, and past 90 when the exemption covers the row.
+ *  The exemption is tested with IS NOT TRUE, not NOT: RESTORABLE is NULL for a
+ *  half-written snap ref, and the old CASE sent a NULL to its ELSE
+ *  (30 days). Plain NOT would hold those rows to 90 days. */
+const PURGE_ELIGIBLE = sql`(
+  ${PAST_PURGE_DAYS}
+  AND (deleted_at < NOW() - make_interval(days => ${PURGE_DAYS_SYSTEM_DESTROYED})
+       OR (${RECOVERABLE} AND ${SYSTEM_DESTROYED}) IS NOT TRUE)
+  AND NOT ${HOLDS_DURABLE_SNAPSHOT})`;
+
+/** The legacy JuiceFS records that hold a sandbox row through ON DELETE
+ *  RESTRICT, directly or through the volume_attachments rows its delete
+ *  cascades to. They used to be skipped here ("durable on purpose"), but #1268
+ *  removed every writer and reader of those tables: no state in them can move
+ *  again, and keeping them kept their sandboxes, and those sandboxes' S3
+ *  objects, forever (prod 2026-10-31: 27 rows past retention). So the purge
+ *  deletes them with the sandbox, in the same transaction, children first.
+ *  Migration 0177 dropped the triggers that refused those deletes.
+ *
+ *  `ids` is a text[] of sandbox ids. Attachments (A), git workspaces (W) and
+ *  volume operations (O) are re-derived per statement; none of the three is
+ *  deleted until the rows that reference them are. */
+const LEGACY_A = (ids: SQL) => sql`(SELECT id FROM volume_attachments WHERE sandbox_id = ANY(${ids}))`;
+const LEGACY_W = (ids: SQL) => sql`(SELECT id FROM juicefs_git_workspaces
+  WHERE sandbox_id = ANY(${ids}) OR attachment_id IN ${LEGACY_A(ids)})`;
+const LEGACY_O = (ids: SQL) => sql`(SELECT id FROM juicefs_volume_operations
+  WHERE attachment_id IN ${LEGACY_A(ids)} OR git_workspace_id IN ${LEGACY_W(ids)})`;
+const legacyHeld = (ids: SQL) => sql`
+  SELECT EXISTS ${LEGACY_W(ids)} OR EXISTS ${LEGACY_O(ids)} AS held`;
+const clearLegacyHolders = (ids: SQL): SQL[] => [
+  sql`DELETE FROM juicefs_recovery_handoffs
+       WHERE previous_operation_id IN ${LEGACY_O(ids)} OR successor_operation_id IN ${LEGACY_O(ids)}`,
+  sql`DELETE FROM juicefs_usage_evidence_outbox
+       WHERE sample_id IN (SELECT id FROM juicefs_usage_evidence_samples WHERE source_operation_id IN ${LEGACY_O(ids)})`,
+  sql`DELETE FROM juicefs_usage_evidence_samples WHERE source_operation_id IN ${LEGACY_O(ids)}`,
+  sql`DELETE FROM juicefs_usage_evidence_watermarks WHERE last_source_operation_id IN ${LEGACY_O(ids)}`,
+  sql`DELETE FROM juicefs_git_usage_evidence_outbox
+       WHERE sample_id IN (SELECT id FROM juicefs_git_usage_evidence_samples WHERE source_operation_id IN ${LEGACY_O(ids)})`,
+  sql`DELETE FROM juicefs_git_usage_evidence_samples WHERE source_operation_id IN ${LEGACY_O(ids)}`,
+  sql`DELETE FROM juicefs_git_usage_evidence_watermarks WHERE last_source_operation_id IN ${LEGACY_O(ids)}`,
+  sql`DELETE FROM juicefs_git_checkpoints WHERE workspace_id IN ${LEGACY_W(ids)}`,
+  sql`DELETE FROM juicefs_volume_operations WHERE id IN ${LEGACY_O(ids)}`,
+  sql`DELETE FROM juicefs_git_workspaces WHERE id IN ${LEGACY_W(ids)}`,
+];
+
+/** The same two statements, for the org erasure's sandbox purge (orgErasure.ts):
+ *  one definition of what holds a sandbox row, not a second copy. */
+export const legacyHeldSql = legacyHeld;
+export const clearLegacyHoldersSql = clearLegacyHolders;
+
+const pgErrorCode = (e: any): string | undefined => e?.code ?? e?.cause?.code;
+const pgConstraint = (e: any): string | undefined => e?.constraint_name ?? e?.cause?.constraint_name;
 
 /**
  * Hard-delete sandbox rows past their retention and reap the S3 objects they
@@ -868,21 +1217,88 @@ export const PURGE_DAYS_SYSTEM_DESTROYED = 90;
  * still holds recoverable data (RECOVERABLE / SYSTEM_DESTROYED above) — those
  * get 90, so an incident a customer reports thirty hours later (2026-08-12) is
  * still recoverable when someone gets to it.
+ *
+ * Bounded: at most `budgetMs` of PURGE_BATCH-row statements per call (see "The
+ * purge must also FINISH" above). The knobs are parameters only so a test can
+ * prove the loop with a handful of rows.
  */
-export async function purgeSoftDeletedSandboxes(): Promise<{ purged: number; held: number }> {
-  const reapedSbxs = await db.execute(sql`
+export async function purgeSoftDeletedSandboxes(
+  { batch = PURGE_BATCH, budgetMs = PURGE_BUDGET_MS }: { batch?: number; budgetMs?: number } = {},
+): Promise<{ purged: number; held: number; more: boolean; restricted: number }> {
+  const reapedSbxs: any[] = [];
+  const started = Date.now();
+  let more = false;
+  // Rows this pass found held by a RESTRICT reference the purge does not
+  // know about. They are excluded for the rest of the pass so they cannot fail
+  // every batch after them; the next pass tries them once more.
+  const skipped: string[] = [];
+  const pick = () => sql`
+    SELECT id FROM ${sandboxes}
+     WHERE ${PURGE_ELIGIBLE}
+       AND id <> ALL(${textArray(skipped)}::text[])
+     ORDER BY deleted_at
+     LIMIT ${batch}`;
+  // The outer re-check runs on the row being deleted, so a sandbox restored
+  // mid-statement (deleted_at back to NULL) is skipped rather than deleted from
+  // a stale subquery result. Only the tombstone can change under us; the
+  // exemption's inputs on a 30-day-old tombstone cannot.
+  const purge = (ids: SQL) => sql`
     DELETE FROM ${sandboxes}
-     WHERE deleted_at IS NOT NULL
-       AND deleted_at < NOW() - (CASE WHEN ${RECOVERABLE} AND ${SYSTEM_DESTROYED}
-                                      THEN make_interval(days => ${PURGE_DAYS_SYSTEM_DESTROYED})
-                                      ELSE make_interval(days => ${PURGE_DAYS}) END)
+     WHERE id IN (${ids})
+       AND ${PAST_PURGE_DAYS}
+       AND NOT ${HOLDS_DURABLE_SNAPSHOT}
      RETURNING id,
                archive_s3_key, archive_s3_bucket,
                backup_s3_key, backup_s3_bucket,
-               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_bucket
-  `);
-  if ((reapedSbxs as any[]).length > 100) {
-    console.log(`[reconciler] purged ${(reapedSbxs as any[]).length} soft-deleted sandboxes (>${PURGE_DAYS}d)`);
+               snap_refs_rootfs_key, snap_refs_mem_key, snap_refs_sidecar_key, snap_refs_descriptor_key, snap_refs_bucket,
+               snap_refs_mem_dropped_key`;
+  // One batch. Almost always nothing legacy holds it, and it is the one DELETE
+  // it always was. Otherwise one transaction deletes the legacy JuiceFS rows
+  // holding it, then the sandbox rows, so a failure leaves both as they were;
+  // the cleanup runs in a savepoint, and if it fails (a holder or trigger
+  // nobody has named yet) the sandbox DELETE meets the RESTRICT reference and
+  // the row-by-row fallback below names it, as for any other holder.
+  const purgeIds = async (ids: string[]): Promise<any[]> => {
+    const arr = sql`${textArray(ids)}::text[]`;
+    const [h] = await db.execute(legacyHeld(arr)) as any[];
+    if (!h?.held) return await db.execute(purge(sql`SELECT unnest(${arr})`)) as any[];
+    return await db.transaction(async (tx) => {
+      try {
+        await tx.transaction(async (sp) => { for (const stmt of clearLegacyHolders(arr)) await sp.execute(stmt); });
+      } catch (e: any) {
+        console.warn(`[reconciler] purge: could not clear the legacy JuiceFS rows holding ${ids.join(',')}: ${e?.message ?? e}`);
+      }
+      return await tx.execute(purge(sql`SELECT unnest(${arr})`)) as any[];
+    });
+  };
+  for (;;) {
+    const ids = ((await db.execute(pick())) as any[]).map((r) => r.id as string);
+    const picked = ids.length;
+    if (!picked) break;
+    try {
+      reapedSbxs.push(...await purgeIds(ids));
+    } catch (e: any) {
+      if (pgErrorCode(e) !== '23503') throw e;
+      // A row in this batch is held by a RESTRICT reference the purge does not
+      // know about. Delete this batch one row at a time, so the rest of it is
+      // not lost with that row, and name the holder.
+      for (const id of ids) {
+        try {
+          reapedSbxs.push(...await purgeIds([id]));
+        } catch (e1: any) {
+          if (pgErrorCode(e1) !== '23503') throw e1;
+          skipped.push(id);
+          console.warn(`[reconciler] purge: ${id} is held by ${pgConstraint(e1) ?? 'a RESTRICT reference'}, skipped. `
+            + `Delete that reference with the sandbox (see clearLegacyHolders), or resolve the record holding it.`);
+        }
+      }
+    }
+    if (picked < batch) break;
+    if (Date.now() - started >= budgetMs) { more = true; break; }
+  }
+  if (reapedSbxs.length > 100 || more) {
+    console.log(`[reconciler] purged ${reapedSbxs.length} soft-deleted sandboxes (>${PURGE_DAYS}d)`
+      + (more ? ` — ${budgetMs} ms budget spent, the backlog continues next pass` : ''));
   }
   // The retained set, COUNTED. An exemption nobody can see the size of is how a
   // storage leak starts; this makes it one grep. Bytes are the sandbox's own
@@ -897,40 +1313,149 @@ export async function purgeSoftDeletedSandboxes(): Promise<{ purged: number; hel
     console.log(`[reconciler] purge: holding back ${heldN} system-destroyed sandbox(es) past ${PURGE_DAYS}d (${gb} GB) — `
       + `restorable via POST /v1/sandboxes/:id/restore-from-backup until ${PURGE_DAYS_SYSTEM_DESTROYED}d, then purged for good`);
   }
+  // The RESTRICT-held set, counted for the same reason: rows that never purge
+  // must stay visible, or they become a silent leak.
+  const restricted = skipped.length;
+  if (restricted > 0) {
+    console.log(`[reconciler] purge: ${restricted} sandbox(es) past ${PURGE_DAYS}d are held by an unrecognised `
+      + `RESTRICT reference and are not purged`);
+  }
   // Each key travels with the bucket its row says it was written to. The
   // columns were write-only until now: with one bucket that was harmless, with
   // a second region it is the difference between reaping a US archive and
   // trying to delete its key out of the EU bucket (a silent 404, and a leak).
   const s3Objects: S3Ref[] = [];
-  for (const r of (reapedSbxs as any[])) {
+  for (const r of reapedSbxs) {
     if (r.archive_s3_key) s3Objects.push({ key: r.archive_s3_key as string, bucket: (r.archive_s3_bucket as string | null) ?? null });
     if (r.backup_s3_key)  s3Objects.push({ key: r.backup_s3_key  as string, bucket: (r.backup_s3_bucket  as string | null) ?? null });
     // Cross-host fast-resume snap pointers. The MANIFESTS are per-sandbox and
     // orphan immediately when the sandbox row is hard-deleted. The CHUNKS they
     // reference are shared across sandboxes (CAS keyed by content hash), so
     // deleting them here would silently break other sandboxes' snap restores —
-    // that's why we only reap the manifests + sidecar. Chunk-level GC is a
-    // separate sweeper (refcount walk).
+    // that's why we only reap the manifests + sidecar + immutable generation
+    // descriptor. Chunk-level GC is a separate sweeper (refcount walk).
     const snapBucket = (r.snap_refs_bucket as string | null) ?? null;
     if (r.snap_refs_rootfs_key)  s3Objects.push({ key: r.snap_refs_rootfs_key  as string, bucket: snapBucket });
     if (r.snap_refs_mem_key)     s3Objects.push({ key: r.snap_refs_mem_key     as string, bucket: snapBucket });
     if (r.snap_refs_sidecar_key) s3Objects.push({ key: r.snap_refs_sidecar_key as string, bucket: snapBucket });
+    if (r.snap_refs_descriptor_key) s3Objects.push({ key: r.snap_refs_descriptor_key as string, bucket: snapBucket });
+    // The memory manifest an archive memory drop moved out of snap_refs_mem_key
+    // (archiveMemoryDrop.ts): this sandbox's own object, an orphan once the row
+    // is gone, exactly like the manifests above.
+    if (r.snap_refs_mem_dropped_key) s3Objects.push({ key: r.snap_refs_mem_dropped_key as string, bucket: snapBucket });
   }
   if (s3Objects.length) void reapS3Objects(s3Objects);
-  return { purged: (reapedSbxs as any[]).length, held: heldN };
+  return { purged: reapedSbxs.length, held: heldN, more, restricted };
+}
+
+// audit_events retention — PER-ORG caps, on its own clock (startReconciler),
+// every AUDIT_RETENTION_EVERY_MS: as every 30th cycle it drained an org at most
+// 20,000 rows a ~5-min tick, slower than one org's S3 writes add them
+// (auditRetention.ts). Trim each org to its most-recent auditMaxRows AND drop
+// rows older than auditMaxAgeDays, both resolved via orgLimits() (default → tier
+// → org override); admin-editable, no deploy. ORG-SCOPED rows only (org_id NOT
+// NULL): platform forensics — admin.access.*, config.*, admin.impersonation_*,
+// admin.user_*, org-less rows — stay exempt (SECURITY.md leans on them).
+// auth.admin_token_used carries the admin org id so exclude it by action too.
+// Candidate orgs = those over the SMALLEST cap anywhere (default or any override)
+// so a lowered per-org cap is never missed; each is then trimmed to its exact
+// resolved limits, in bounded batches. The candidate scan runs hourly, and both
+// statements read audit_org_live_time_idx (auditRetention.ts).
+// audit_events is a global table (db/ownership.ts): retention runs in the home region only.
+async function auditRetentionTick(): Promise<void> {
+  if (!isHomeRegion()) return;
+  const ov = cfgJson<Record<string, any>>(K.ORG_OVERRIDES) || {};
+  const ovNums = (k: string) => Object.values(ov).map((e: any) => Number(e?.[k])).filter((n) => Number.isFinite(n) && n > 0);
+  const minRows = Math.max(1, Math.min(cfgNumber(K.AUDIT_MAX_ROWS), ...ovNums('auditMaxRows')));
+  const minAge  = Math.max(1, Math.min(cfgNumber(K.AUDIT_MAX_AGE_DAYS), ...ovNums('auditMaxAgeDays')));
+  // On its own connection (retentionDb.ts): the hourly scan is 24-29 s and must not
+  // hold up request statements or be re-sent by the hedge.
+  const audit = await auditRetentionPass(retentionDb(), minRows, minAge, orgLimits);
+  if (audit.reaped > 100) {
+    console.log(`[reconciler] purged ${audit.reaped} audit_events across ${audit.orgs} org(s) (per-org rows/age caps)`);
+  }
 }
 
 export function startReconciler(): void {
   if (started) return;
   started = true;
+  // Hold first (conservative), then lift it if the previous leader was watching.
+  // The first cycle below awaits the decision, so it never judges on the default.
+  const startMs = Date.now();
+  listeningSinceMs = startMs;
+  const floorDecided = initListeningFloor(startMs).catch((e: any) => {
+    console.warn(`[reconciler] listening floor: ${e?.message ?? e} — keeping the hold`);
+  });
   console.log('[reconciler] starting (cycle=' + CYCLE_MS + 'ms)');
   (async () => {
+    await floorDecided;
     while (true) {
       try { await cycle(); } catch (e: any) { console.warn(`[reconciler] cycle err: ${e.message}`); }
       await Bun.sleep(CYCLE_MS);
     }
   })();
+  // Negative-balance reaper (billing enforcement), on its own clock: the cycle
+  // has some 30 steps before this one that can throw, and one that throws every
+  // time would leave unpaid boxes running. Orgs whose prepaid balance has been
+  // below zero longer than the grace window get their running sandboxes STOPPED —
+  // never deleted: disk is kept, and /start works again the moment the balance
+  // recovers (the spend gate 402s until then). Grace exists because debits land
+  // on the 60s sampler cadence — a box legitimately runs a little past $0 before
+  // its debit posts. Internal orgs, pool VMs, and the builder org are exempt; the
+  // allowlist scopes pilot rollouts. Same stop mechanics as auto-stop (UPDATE →
+  // 'stopping' + sandbox.stop).
+  (async () => {
+    while (true) {
+      try { await reapNegativeBalances(); }
+      catch (e: any) { console.warn(`[reconciler] negative-balance reap err: ${e?.message ?? e}`); }
+      await Bun.sleep(REAP_NEGATIVE_MS);
+    }
+  })();
+  // Per-org audit retention, on its own clock (auditRetentionTick).
+  (async () => {
+    while (true) {
+      try { await auditRetentionTick(); }
+      catch (e: any) { console.warn(`[reconciler] audit retention err: ${e?.message ?? e}`); }
+      await Bun.sleep(AUDIT_RETENTION_EVERY_MS);
+    }
+  })();
+  // Per-sandbox spend caps (max_cost_usd), on their own clock for the same reason: a running
+  // sandbox whose usage reached its cap is stopped (memory and disk kept), and /start 402s
+  // until the cap is raised or cleared.
+  (async () => {
+    while (true) {
+      try { await reapSandboxBudgets(); }
+      catch (e: any) { console.warn(`[reconciler] budget reap err: ${e?.message ?? e}`); }
+      await Bun.sleep(REAP_BUDGET_MS);
+    }
+  })();
+  // Sandbox schedules (flags.sandbox_schedules): every 15 s, settle the runs whose
+  // process exited and start the due ones. Minute-resolution crons fire within
+  // one pass of their minute.
+  (async () => {
+    while (true) {
+      try { await runSandboxSchedules(); }
+      catch (e: any) { console.warn(`[reconciler] schedules err: ${e?.message ?? e}`); }
+      await Bun.sleep(SCHEDULES_TICK_MS);
+    }
+  })();
+  // The build queue drains on its own clock, not after the whole cycle: in prod
+  // one cycle ran ~80 s, so a build queued behind a full host waited that long
+  // for the move (2026-10-25). One cheap query over pending builds; every move
+  // is a fenced UPDATE, so another CP running the same loop cannot double-move.
+  (async () => {
+    while (true) {
+      try {
+        await reconcileQueuedBuilds();
+        if (heardSilenceFor(HOST_LOST_GRACE_MS)) await failBuildsWithoutHost();
+      }
+      catch (e: any) { console.warn(`[reconciler] reconcileQueuedBuilds: ${e?.message ?? e}`); }
+      await Bun.sleep(BUILD_QUEUE_LOOP_MS);
+    }
+  })();
 }
+
+const BUILD_QUEUE_LOOP_MS = 5_000;
 
 /**
  * "This host owes us a heartbeat and has not sent one."
@@ -962,7 +1487,7 @@ const SILENT_HOST = sql`
   -- ABANDONED install is still reaped rather than lingering forever.
   AND (h.state NOT IN ('installing', 'verifying')
        OR COALESCE(h.last_heartbeat, h.created_at) < NOW() - INTERVAL '2 hours')
-  AND (h.last_heartbeat IS NULL OR h.last_heartbeat < NOW() - INTERVAL '5 minutes')
+  AND (h.last_heartbeat IS NULL OR h.last_heartbeat < NOW() - (${HOST_SILENT_MS / 1000} || ' seconds')::INTERVAL)
 `;
 
 /** A host that is in service and therefore expected to be heartbeating now. */
@@ -1001,6 +1526,8 @@ export function isFleetWideBlackout(args: { silent: number; expected: number }):
  * predicate that a unit test cannot see is wrong.
  */
 export async function demoteSilentHosts(): Promise<{ id: string; prev_state: string }[]> {
+  // Silence this CP was not running to hear is not evidence (see listeningSinceMs).
+  if (!heardSilenceFor(HOST_SILENT_MS)) return [];
   // Survey before acting. The guard needs the whole in-region picture, and a
   // count taken in a second statement could disagree with the UPDATE.
   const survey = await db.execute(sql`
@@ -1029,8 +1556,13 @@ export async function demoteSilentHosts(): Promise<{ id: string; prev_state: str
     return [];
   }
 
+  // An operator state survives the spell in 'lost': the state it displaced is
+  // recorded here and the heartbeat that ends the silence restores it
+  // (hostState.ts). Without it a quarantined or draining host came back as
+  // 'ready' on its first beat, with no operator action.
   const justLost = await db.execute(sql`
-    UPDATE hosts h SET state = 'lost'
+    UPDATE hosts h SET state = 'lost',
+           metadata = ${metadataEnteringLost(sql`h.metadata`, sql`prev.state`)}
       FROM hosts prev
      WHERE prev.id = h.id
        AND ${SILENT_HOST}
@@ -1048,7 +1580,8 @@ export async function demoteSilentHosts(): Promise<{ id: string; prev_state: str
       // ignore the channel — and this channel carries real host failures.
       //
       // The state still becomes 'lost' (that is accurate, and the scheduler must
-      // skip it either way); only the severity reflects that we knew.
+      // skip it either way); only the severity reflects that we knew. The
+      // quarantine itself is kept aside and comes back with the heartbeat.
       const planned = h.prev_state === 'quarantined';
       recordHostEvent({
         hostId: h.id,
@@ -1123,7 +1656,10 @@ export async function cordonUnhealthyHosts(): Promise<void> {
                       FROM ${hostCommands} hc
                      WHERE hc.sandbox_id = s.id
                        AND hc.status IN ('pending','in_progress')),
-                   s.created_at) < NOW() - INTERVAL '90 seconds')::int`;
+                   s.created_at) < NOW() - INTERVAL '90 seconds'
+                     -- Once the host is at a boot with GPUs, it pins all of the RAM first (hostCommandPolicy.ts gpuPinS).
+                     - make_interval(secs => CASE WHEN s.gpus > 0 AND EXISTS (SELECT 1 FROM ${hostCommands} p
+                         WHERE p.sandbox_id = s.id AND p.status = 'in_progress') THEN s.ram_mb / 1024 ELSE 0 END))::int`;
   const stuckBootsExpr = stuckBootsFor(sql`h.id`);
 
   // GUARD 1 — the symptom has to be that work is not FINISHING here.
@@ -1314,27 +1850,30 @@ export async function cordonUnhealthyHosts(): Promise<void> {
         FROM hosts h
        WHERE h.state = 'ready'
          AND (h.metadata->>'cordoned') = 'true'
-         -- A cgroup-isolation cordon is NOT ours to clear: disk and boot
-         -- health say nothing about whether pt-vms.slice is loaded. It is
-         -- lifted only by the host reporting vmSlice=true on a heartbeat
-         -- (see cgroupIsolationCordon in api/hosts.ts).
-         AND COALESCE(h.metadata->>'cordonReason', '') <> 'cgroup_isolation'
-         -- Nor is a hardware-reset cordon ours to clear. Disk and boot health
-         -- say nothing about a CPU throwing uncorrected cache errors, and
-         -- silicon does not heal. Cleared by an operator, after an RMA.
-         AND COALESCE(h.metadata->>'cordonReason', '') <> 'host_reset'
-         -- Nor a probation cordon, and for a subtle reason: this step clears
-         -- on the ABSENCE of failures, but a cordoned host is given no work,
-         -- so absence is guaranteed. It would lift probation having proven
-         -- nothing — precisely the false confidence that let the scheduler
-         -- load .125 seven seconds after it came back on 2026-08-05.
-         -- Probation is lifted only by verifyProbationHosts(), which boots a
-         -- real sandbox on the host and requires it to succeed.
-         AND COALESCE(h.metadata->>'cordonReason', '') <> 'probation'
-         -- Nor an edge cordon: boot health and disk say nothing about whether
-         -- the host's edge proxy answers on :80. It is lifted by the edge
-         -- probe in hostHealth.ts the moment the proxy responds again.
-         AND COALESCE(h.metadata->>'cordonReason', '') <> 'edge_down'
+         -- ONLY the cordons this step can judge: the ones the reconciler itself
+         -- places on boot and disk health (slow_boot / disk_pressure above,
+         -- boot_health in 3.8b), plus a reason-less legacy cordon. An ALLOW-list.
+         --
+         -- It was a deny-list of reasons NOT to clear, which made every other
+         -- cordon clearable by default: an operator's ("maintenance",
+         -- "retired", "investigating") and any new subsystem's that forgot to
+         -- add itself here. There is no cordon route (only /uncordon), so an
+         -- operator cordons by writing these keys, and this step lifted that
+         -- within one pass on any host with healthy disk and no failures.
+         -- Seen on the bench 2026-10-14: a host cordoned by hand (reason
+         -- "retired_for_epyc8") was "recovered → returned to scheduling" on the next pass,
+         -- about a minute later, and took half of the next run's sandboxes.
+         --
+         -- The reasons the deny-list used to name, and why none is ours:
+         --   cgroup_isolation  lifted by the host reporting vmSlice=true
+         --                     (cgroupIsolationCordon in api/hosts.ts)
+         --   host_reset        silicon does not heal; an operator, after an RMA
+         --   probation         this step clears on the ABSENCE of failures, but a
+         --                     cordoned host gets no work, so absence proves
+         --                     nothing (.125, 2026-08-05); verifyProbationHosts()
+         --                     boots a real sandbox instead
+         --   edge_down         lifted by the edge probe in hostHealth.ts
+         AND COALESCE(h.metadata->>'cordonReason', '') IN ('', 'slow_boot', 'disk_pressure', 'boot_health')
          AND ${regionScope(sql`h.region`)}
     )
     UPDATE hosts h
@@ -1466,8 +2005,24 @@ async function cycle(): Promise<void> {
   // not spend p50 11s / p95 13.6s assembling ~20k chunks inside a user's session
   // start. Not awaited and never fatal — it is an optimisation, and the host
   // runs it under heavyOp so a booting guest always wins the disk.
-  void (await import('./templatePrewarm')).prewarmTemplates()
+  //
+  // NEW templates first (flags.template_publish_prewarm): a template nobody has
+  // spawned yet is not "hot", so the pass below never warms it, and its first
+  // wave of creates fetched and assembled it on every host at once (lane
+  // 2026-10-17: 10-16 s). Sequential, so the two passes never race for the
+  // same host's one materialize slot. Inert, with no query, while the flag and
+  // every org override are off.
+  const prewarm = await import('./templatePrewarm');
+  void prewarm.prewarmFreshTemplates()
+    .catch((e: any) => console.warn(`[prewarm] publish pass failed: ${e?.message ?? e}`))
+    .then(() => prewarm.prewarmTemplates())
     .catch((e: any) => console.warn(`[prewarm] pass failed: ${e?.message ?? e}`));
+
+  // (h3) FOLLOW THE ORG. Copy a new template into this region as soon as it is
+  // ready when its org boots sandboxes here, so the first create in this region
+  // does not wait for the copy (templateResidency.ts followOrgsIntoRegion).
+  void (await import('./templateResidency')).followOrgsIntoRegion()
+    .catch((e: any) => console.warn(`[residency] follow pass failed: ${e?.message ?? e}`));
 
   // (h) PROBATION verification. A host returning from 'lost' is cordoned until
   // it proves — by booting a real sandbox through the real create path — that it
@@ -1514,6 +2069,13 @@ async function cycle(): Promise<void> {
     RETURNING id`);
   if ((stuckMig as any[]).length) console.warn(`[reconciler] swept ${(stuckMig as any[]).length} stuck 'migrating' row(s) → stopped (orphaned mid-migrate)`);
 
+  // 1.49) A PTXP box on a lost host comes back elsewhere with its volumes
+  // (boxRestart.ts recoverLostHostBoxes), before the generic pass below would
+  // leave it failed-start behind mounts its dead host can never release.
+  try { if (heardSilenceFor(HOST_LOST_GRACE_MS)) await recoverLostHostBoxes(HOST_LOST_GRACE_MS, regionScope(sql`s.region`)); }
+  catch (e: any) { console.warn(`[reconciler] lost-host boxes: ${e?.message ?? e}`); }
+  try { await endMountsLeftOnLostHosts(); }
+  catch (e: any) { console.warn(`[reconciler] mounts left on lost hosts: ${e?.message ?? e}`); }
   // 1.5) Host-loss auto-failover — see reconcileLostHostSandboxes().
   await reconcileLostHostSandboxes();
 
@@ -1536,6 +2098,15 @@ async function cycle(): Promise<void> {
   // host_commands rather than sandboxes. See reconcileWedgedTemplateBuilds()
   // (bottom of file) for the full writeup of the bug and the fix.
   await reconcileWedgedTemplateBuilds();
+
+  // 1.9) Box restarts and the auto-heal of PTXP boxes whose guest stopped
+  // answering (boxRestart.ts), before the invm ping below (which skips them).
+  try {
+    await advanceRestarts(regionScope(sql`s.region`));
+    await healTick(Date.now(), regionScope(sql`s.region`));
+  } catch (e: any) {
+    console.warn(`[reconciler] restarts/heal: ${e?.message ?? e}`);
+  }
 
   // 2) Phantom running — POOL VMs ONLY. We don't phantom-check user sandboxes here
   // because (a) the warmPool ping was producing false negatives under burst load
@@ -1564,6 +2135,11 @@ async function cycle(): Promise<void> {
      WHERE s.state = 'running'
        AND s.internal_ip IS NOT NULL
        AND s.deleted_at IS NULL
+       -- A PTXP box's silent guest is the auto-heal's (boxRestart.ts): a
+       -- restart that saves its disk and starts it again, never a failed-start
+       -- tombstone over a VM that is still alive (2026-11-04, main2). A dead CH
+       -- still goes through the heartbeat's ownership reaper.
+       AND (${!healEnabled()} OR s.metadata->>'pt.experience' IS DISTINCT FROM 'box')
        -- Region scope: only ping guests on THIS CP's hosts. invm-agent dials the
        -- guest via the host's region-local proxy; a foreign-region CP can't reach
        -- it → false phantom-reap. Single-region → regionScope=true (no-op).
@@ -1756,6 +2332,14 @@ async function cycle(): Promise<void> {
   }
   if ((stuckCmds as any[]).length) {
     console.log(`[reconciler] reaped ${(stuckCmds as any[]).length} stuck in_progress commands (max_attempts exhausted)`);
+    // Bill any terminally-stalled template build among them for the CPU it
+    // burned before it was terminalized here — otherwise a hang-until-stall loop
+    // is free compute on the shared build fleet (buildMetering.ts). Off the
+    // sweep; idempotent on the command id, so it never double-bills a build the
+    // cancel path or a racing completion also metered.
+    void import('./buildMetering')
+      .then(({ meterStalledBuildCommands }) => meterStalledBuildCommands(stuckCmds as any[]))
+      .catch((e: any) => console.error(`[build-billing] stalled-build metering failed: ${e?.message ?? e}`));
   }
 
   // (sandbox-state ⇆ cmd-status reconciliation lives in cycle's §1 — see
@@ -1845,26 +2429,15 @@ async function cycle(): Promise<void> {
   // See reconcileStalledTemplateBuilds() (bottom of file) for the full writeup.
   await reconcileStalledTemplateBuilds();
 
-  // 3.2) Reap orphan host_commands: sandbox row got hard-deleted (legacy
-  // data path). The DB integrity migration scrubbed existing ones; this
-  // catches future drift so the count stays at 0 instead of growing.
-  // pg_stat_statements showed this query as the #1 by total exec time
-  // (56 ms × every 10 s cycle = 5 % of one core burned). Two fixes:
-  //   (a) Only check commands created in the last 7 days (older ones
-  //       were validated by a prior sweep and host_commands TTL purges
-  //       finalised ones at >7 d anyway).
-  //   (b) Only run every 30th cycle (~5 min). Ghost commands are a
-  //       legacy-drift safety net, not a hot path.
+  // 3.2) Reap ghost host_commands: their sandbox row was hard-deleted (the
+  // tombstone purge, the failed-start reapers). Every 30th cycle (~5 min).
+  // Each pass reads only the deletion ledger since the last one; the full
+  // 7-day scan runs on a process's first pass and once a day (ghostCommands.ts).
   if ((phantomTickCounter % 30) === 0) {
-    const ghosts = await db.execute(sql`
-      DELETE FROM ${hostCommands} c
-       WHERE c.sandbox_id IS NOT NULL
-         AND c.created_at > NOW() - INTERVAL '7 days'
-         AND NOT EXISTS (SELECT 1 FROM ${sandboxes} s WHERE s.id = c.sandbox_id)
-       RETURNING c.id
-    `);
-    if ((ghosts as any[]).length) {
-      console.log(`[reconciler] deleted ${(ghosts as any[]).length} ghost host_commands`);
+    const { reapGhostCommands } = await import('./ghostCommands');
+    const ghosts = await reapGhostCommands();
+    if (ghosts.deleted) {
+      console.log(`[reconciler] deleted ${ghosts.deleted} ghost host_commands (${ghosts.full ? 'full scan' : 'since the last pass'})`);
     }
   }
 
@@ -1888,58 +2461,14 @@ async function cycle(): Promise<void> {
       console.log(`[reconciler] purged ${(reapedCmds as any[]).length} old host_commands (>7d)`);
     }
 
-    // audit_events retention — PER-ORG caps. Trim each org to its most-recent
-    // auditMaxRows AND drop rows older than auditMaxAgeDays, both resolved via
-    // orgLimits() (default → tier → org override); admin-editable, no deploy.
-    // ORG-SCOPED rows only (org_id NOT NULL): platform forensics — admin.access.*,
-    // config.*, admin.impersonation_*, admin.user_*, org-less rows — stay exempt
-    // (SECURITY.md leans on them). auth.admin_token_used carries the admin org id
-    // so exclude it by action too. Candidate orgs = those over the SMALLEST cap
-    // anywhere (default or any override) so a lowered per-org cap is never missed;
-    // each is then trimmed to its exact resolved limits. Per-org DELETE is batched
-    // (LIMIT) so a big backlog drains over subsequent ~5-min ticks without blowing
-    // the 30s statement_timeout. Rides audit_org_time_idx.
-    // audit_events is a global table (db/ownership.ts): retention runs in the home region only.
-    if (isHomeRegion()) try {
-      const ov = cfgJson<Record<string, any>>(K.ORG_OVERRIDES) || {};
-      const ovNums = (k: string) => Object.values(ov).map((e: any) => Number(e?.[k])).filter((n) => Number.isFinite(n) && n > 0);
-      const minRows = Math.max(1, Math.min(cfgNumber(K.AUDIT_MAX_ROWS), ...ovNums('auditMaxRows')));
-      const minAge  = Math.max(1, Math.min(cfgNumber(K.AUDIT_MAX_AGE_DAYS), ...ovNums('auditMaxAgeDays')));
-      const heavy = await db.execute(sql`
-        SELECT org_id FROM ${auditEvents}
-         WHERE org_id IS NOT NULL AND action <> 'auth.admin_token_used'
-         GROUP BY org_id
-        HAVING count(*) > ${minRows}
-            OR min(created_at) < NOW() - make_interval(days => ${minAge})
-      `);
-      let auditReaped = 0;
-      for (const row of heavy as any[]) {
-        const lim = orgLimits(row.org_id);
-        const reaped = await db.execute(sql`
-          DELETE FROM ${auditEvents}
-           WHERE id IN (
-             SELECT id FROM (
-               SELECT id, created_at,
-                      row_number() OVER (ORDER BY created_at DESC) AS rn
-                 FROM ${auditEvents}
-                WHERE org_id = ${row.org_id} AND action <> 'auth.admin_token_used'
-             ) t
-             WHERE t.rn > ${lim.auditMaxRows}
-                OR t.created_at < NOW() - make_interval(days => ${lim.auditMaxAgeDays})
-             LIMIT 20000
-           )
-           RETURNING id
-        `);
-        auditReaped += (reaped as any[]).length;
-      }
-      if (auditReaped > 100) {
-        console.log(`[reconciler] purged ${auditReaped} audit_events across ${(heavy as any[]).length} org(s) (per-org rows/age caps)`);
-      }
+    // Its own try. Until 2026-10-31 a purge
+    // timeout escaped into the cycle and skipped every sweep below it, every
+    // pass, without a single line saying they had stopped.
+    try {
+      await purgeSoftDeletedSandboxes();
     } catch (e: any) {
-      console.warn(`[reconciler] audit retention err: ${e?.message ?? e}`);
+      console.warn(`[reconciler] soft-delete purge err: ${e?.message ?? e}`);
     }
-
-    await purgeSoftDeletedSandboxes();
 
     // failed-start: a tighter TTL on terminal-failure rows. The general 30 d
     // sweep above still applies, but failed-start rows have no UX value past
@@ -1983,6 +2512,7 @@ async function cycle(): Promise<void> {
        WHERE state = 'failed-start'
          AND ${NEVER_HELD_DATA_SQL}
          AND COALESCE(deleted_at, stopped_at, created_at) < NOW() - (${failedStartTTL} || ' hours')::INTERVAL
+         AND NOT ${HOLDS_DURABLE_SNAPSHOT}
        RETURNING id
     `);
     if ((reapedFailedStart as any[]).length > 0) {
@@ -2009,12 +2539,16 @@ async function cycle(): Promise<void> {
                     ORDER BY COALESCE(deleted_at, stopped_at, created_at) DESC
                     LIMIT ${FAILED_START_KEEP_MAX}))
        )
+         AND NOT ${HOLDS_DURABLE_SNAPSHOT}
        RETURNING id, org_id, backup_s3_key, archive_s3_key, snap_refs_rootfs_key
     `) as any[];
     for (const r of reapedWithData) {
       // The row goes; the S3 objects deliberately do NOT get reaped here (unlike
       // the 30-day tombstone sweep above), so these keys stay restorable by hand.
       // Bounded by the same 30 d / 200 rows, which is what makes that affordable.
+      // Kept 30 more days, not forever, while storage.org_erasure is on: the
+      // deletion ledger drives orgErasure.ts rowlessSandboxSweep and the
+      // backup becomes an orphan backup (orphanBackups.ts).
       console.warn(`[reconciler] DROPPING RETAINED failed-start row ${r.id} (org=${r.org_id}): bound reached `
         + `(${FAILED_START_KEEP_DAYS}d / ${FAILED_START_KEEP_MAX} rows). S3 objects KEPT — backup=${r.backup_s3_key ?? '-'} archive=${r.archive_s3_key ?? '-'} snap=${r.snap_refs_rootfs_key ?? '-'}`);
     }
@@ -2040,28 +2574,58 @@ async function cycle(): Promise<void> {
         if ((reapedKeys as any[]).length > 0) {
           console.log(`[reconciler] purged ${(reapedKeys as any[]).length} idempotency keys (>24h)`);
         }
+        // Webhook receipts are global and contain no second copy of the
+        // signing secret. Expiry is enforced by lookup even before this sweep.
+        if (isHomeRegion()) await purgeGlobalCreateResponses(dbGlobal);
+        // The process start keys (procIdempotency.ts): the same 24 h.
+        const reapedProc = await db.execute(sql`
+          DELETE FROM sandbox_process_idempotency_keys
+           WHERE ctid IN (
+             SELECT ctid FROM sandbox_process_idempotency_keys
+              WHERE created_at < NOW() - INTERVAL '24 hours'
+              LIMIT 5000
+           )
+           RETURNING key
+        `);
+        if ((reapedProc as any[]).length > 0) {
+          console.log(`[reconciler] purged ${(reapedProc as any[]).length} process idempotency keys (>24h)`);
+        }
       } catch (e: any) {
         console.warn(`[reconciler] idempotency-key purge err: ${e?.message ?? e}`);
       }
+      // sandbox_spawn_admissions: an expired admission (a create that died
+      // between admission and commit) already stopped counting at expires_at,
+      // and the org's next create deletes it. This catches the orgs that never
+      // create again. SKIP LOCKED: never wait on a row a create is consuming.
+      try {
+        const reapedAdmissions = await db.execute(sql`
+          DELETE FROM sandbox_spawn_admissions
+           WHERE id IN (
+             SELECT id FROM sandbox_spawn_admissions
+              WHERE expires_at < NOW()
+              LIMIT 5000
+                FOR UPDATE SKIP LOCKED
+           )
+           RETURNING id
+        `);
+        if ((reapedAdmissions as any[]).length > 0) {
+          console.log(`[reconciler] purged ${(reapedAdmissions as any[]).length} expired in-flight admissions`);
+        }
+      } catch (e: any) {
+        console.warn(`[reconciler] in-flight admission purge err: ${e?.message ?? e}`);
+      }
+      // Sign-in tokens, 30 days after they expired (auth/tokenPurge.ts).
+      try {
+        const tokens = await purgeExpiredTokens();
+        if (tokens > 0) console.log(`[reconciler] purged ${tokens} sign-in tokens (expired >30d)`);
+      } catch (e: any) {
+        console.warn(`[reconciler] sign-in token purge err: ${e?.message ?? e}`);
+      }
     }
 
-    // templates: hard-delete rows in state='deprecated' once zero sandboxes
-    // (live OR soft-deleted) reference them. By the time the sandbox purge
-    // above has drained, mock/inline/old-version templates have no FK refs
-    // left and can be dropped — keeping them around is just admin-view
-    // clutter and confusing for operators picking a template. On-disk
-    // rootfs.ext4 files stay until an operator runs the cleanup script;
-    // we don't auto-rm them from a reconciler because the wrong delete is
-    // unrecoverable.
-    const reapedTpls = await dbGlobal.execute(sql`
-      DELETE FROM templates t
-       WHERE t.state = 'deprecated'
-         AND NOT EXISTS (SELECT 1 FROM ${sandboxes} s WHERE s.template_id = t.id)
-       RETURNING id
-    `);
-    if ((reapedTpls as any[]).length > 0) {
-      console.log(`[reconciler] purged ${(reapedTpls as any[]).length} deprecated templates (0 sandbox refs)`);
-    }
+    // templates: hard-delete deprecated rows no sandbox references — hourly,
+    // on the control pool (deprecatedTemplatePurge.ts).
+    await (await import('./deprecatedTemplatePurge')).purgeDeprecatedTemplates();
   }
 
   // 3.5) Auto-lifecycle enforcement.
@@ -2077,21 +2641,8 @@ async function cycle(): Promise<void> {
   await enforceAutoArchive();
   await reapNeverUsedTemplates();
   await reapSupersededTemplates();
+  await sweepRebuiltTemplates();
   await enforceAutoDelete();
-
-  // 3.52) Negative-balance reaper (billing enforcement). Orgs whose prepaid
-  // balance has been below zero longer than the grace window get their running
-  // sandboxes STOPPED — never deleted: disk is kept, and /start works again
-  // the moment the balance recovers (the spend gate 402s until then). Grace
-  // exists because debits land on the 60s sampler cadence — a box legitimately
-  // runs a little past $0 before its debit posts. Internal orgs, pool VMs, and
-  // the builder org are exempt; the allowlist scopes pilot rollouts. Same
-  // stop mechanics as auto-stop above (UPDATE → 'stopping' + sandbox.stop).
-  // try/catch so a reaper failure (bad allowlist value, missing column on a
-  // drifted env) can never starve the later cycle steps — 3.55 disk-pressure
-  // and step 4 capacity self-heal run every cycle no matter what.
-  try { await reapNegativeBalances(); }
-  catch (e: any) { console.warn(`[reconciler] negative-balance reap err: ${e.message}`); }
 
   // 3.52a) Suspension cleanup. A suspended org whose optional cleanup grace has
   // elapsed gets its running sandboxes STOPPED, on exactly the same terms as the
@@ -2101,6 +2652,13 @@ async function cycle(): Promise<void> {
   // can't start new ones. Own try/catch for the same starvation reason.
   try { await reapSuspendedOrgs(); }
   catch (e: any) { console.warn(`[reconciler] suspension cleanup reap err: ${e.message}`); }
+
+  // 3.52a') Deleted-org cleanup. A soft-deleted org's running sandboxes are
+  // STOPPED, same mechanics as 3.52a, so a deleted tenant stops running and
+  // billing instead of waiting for its balance to go negative (and forever for
+  // postpaid/internal orgs, which that reaper exempts). Own try/catch.
+  try { await reapTombstonedOrgs(); }
+  catch (e: any) { console.warn(`[reconciler] deleted-org cleanup reap err: ${e.message}`); }
 
   // 3.52b) Tier-upgrade safety-net sweep. The event hooks (checkout grant,
   // auto-topup settle, card capture, email verification) cover the moment
@@ -2125,7 +2683,13 @@ async function cycle(): Promise<void> {
   // stamped, all in one transaction), and the flush's compare-and-swap makes the
   // two paths mutually exclusive: whoever gets there second sees finalized_at set
   // and writes nothing.
-  await closeDeletedWatermarks();
+  // On BILLING_NET_EVERY_MS, not every cycle (see there).
+  const billingNet = billingNetDue();
+  if (billingNet) {
+    await closeDeletedWatermarks();
+    // And the segments of live sandboxes parked where nothing settles them.
+    await closeParkedSegments();
+  }
 
   // 3.54) REPAIR: adopt any live sandbox that has no watermark row.
   //
@@ -2140,7 +2704,8 @@ async function cycle(): Promise<void> {
   // Adopting at now() deliberately forfeits the un-anchored past rather than
   // guessing created_at, which would retro-bill up to MAX_SAMPLE_SECS per box on a
   // fleet that has just finished deploying. Under-bill once, then meter correctly.
-  try {
+  // Same BILLING_NET_EVERY_MS cadence as 3.53.
+  if (billingNet) try {
     const adopted = await db.execute(sql`
       INSERT INTO sandbox_billing_watermark (sandbox_id, billed_through, storage_billed_through, updated_at)
       SELECT s.id, now(), now(), now()
@@ -2166,16 +2731,21 @@ async function cycle(): Promise<void> {
   // ENOSPC → 500 on every endpoint → kortix-master proxy stuck "starting"
   // → admin saw a green "running" badge for hours. With this step the
   // operator sees vm_disk_pressure in the events tab before the cascade.
+  // Grow nearly-full running disks live, and re-send grows that have not
+  // landed (diskGrow.ts). The /tmp sweep below cannot free a tenant's own data.
+  try { await (await import('./diskGrow')).autoGrowDisks(); }
+  catch (e: any) { console.warn(`[reconciler] disk grow err: ${e?.message ?? e}`); }
+  const { guestDiskUsedPctSql } = await import('./diskGrow');
   const vmWarnPct = parseInt(process.env.PT_VM_DISK_WARN_PCT ?? '85');
   const vmCritPct = parseInt(process.env.PT_VM_DISK_CRIT_PCT ?? '95');
   const vmPressureRows = await db.execute(sql`
     SELECT id, host_id,
-           (metadata->'vmDisk'->>'usedPct')::int    AS used_pct,
+           ${guestDiskUsedPctSql(sql`metadata`)}    AS used_pct,
            (metadata->'vmDisk'->>'availBytes')::bigint AS avail_bytes
       FROM ${sandboxes}
      WHERE state = 'running'
        AND deleted_at IS NULL
-       AND (metadata->'vmDisk'->>'usedPct')::int >= ${vmWarnPct}
+       AND ${guestDiskUsedPctSql(sql`metadata`)} >= ${vmWarnPct}
        -- Region scope: the critical-band self-heal dials freeTempSpaceInvm on the
        -- guest (region-local); a foreign CP can't reach it. Single-region → no-op.
        AND (host_id IS NULL OR EXISTS (
@@ -2185,17 +2755,23 @@ async function cycle(): Promise<void> {
   if ((vmPressureRows as any[]).length) {
     const { recordHostEvent } = await import('./hostEvents');
     const { freeTempSpaceInvm } = await import('./invmAgent');
+    const { vmHealStateFor, VM_HEAL_ERROR_STREAK } = await import('./vmDiskHeal');
     for (const r of (vmPressureRows as any[])) {
       const used = r.used_pct as number;
       const critical = used >= vmCritPct;
       // dedupeWithinMinutes=60: each band only emits once per hour per
-      // sandbox so a long-stuck guest doesn't bury the events feed.
+      // sandbox so a long-stuck guest doesn't bury the events feed. The row
+      // stays hourly; at critical the ERROR stops once the self-heal has
+      // freed nothing twice running (the disk is the tenant's own data), and
+      // the heal itself backs off (vmDiskHeal.ts).
+      const heal = critical ? await vmHealStateFor(r.id) : { streak: 0, waitMin: 60 };
+      const exhausted = heal.streak >= VM_HEAL_ERROR_STREAK;
       recordHostEvent({
         hostId: r.host_id,
         sandboxId: r.id,
         kind: 'vm_disk_pressure',
-        severity: critical ? 'error' : 'warn',
-        message: `in-VM rootfs ${used}% used${critical ? ' (critical)' : ''}`,
+        severity: critical && !exhausted ? 'error' : 'warn',
+        message: `in-VM rootfs ${used}% used${critical ? ' (critical)' : ''}${exhausted ? ', self-heal frees nothing' : ''}`,
         context: { usedPct: used, availBytes: r.avail_bytes, threshold: critical ? vmCritPct : vmWarnPct },
         dedupeWithinMinutes: 60,
       });
@@ -2207,7 +2783,7 @@ async function cycle(): Promise<void> {
         const recent = await db.execute(sql`
           SELECT 1 FROM host_events
            WHERE sandbox_id = ${r.id} AND kind = 'vm_disk_freed'
-             AND ts > NOW() - INTERVAL '1 hour' LIMIT 1
+             AND ts > NOW() - make_interval(mins => ${heal.waitMin}) LIMIT 1
         `);
         if (!(recent as any[]).length) {
           try {
@@ -2264,13 +2840,16 @@ async function cycle(): Promise<void> {
     if (inflight >= 2) continue;
     // One oldest stopped sandbox per pressured host per cycle. Skips pool
     // sandboxes (they're managed by the warm-pool maintenance loop).
+    // Not a box a /start tried in the last hour: the archive would tear down
+    // the jail the start is about to use (startAttemptedWithin).
     const victim = await db.execute(sql`
-      SELECT id, host_id FROM ${sandboxes}
-       WHERE host_id = ${h.id}
-         AND deleted_at IS NULL
-         AND state = 'stopped'
-         AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
-       ORDER BY stopped_at NULLS FIRST, created_at
+      SELECT s.id, s.host_id FROM ${sandboxes} s
+       WHERE s.host_id = ${h.id}
+         AND s.deleted_at IS NULL
+         AND s.state = 'stopped'
+         AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
+         AND NOT ${startAttemptedWithin(sql`INTERVAL '1 hour'`)}
+       ORDER BY s.stopped_at NULLS FIRST, s.created_at
        LIMIT 1
     `);
     const victRow = (victim as any[])[0];
@@ -2576,40 +3155,65 @@ async function cycle(): Promise<void> {
   // here, otherwise the reconciler undoes the release on its next tick
   // (verified bug: cap=21 → /stop releases → cap=17 → reconciler tick →
   // cap=21 again. Stopped sandboxes became permanent capacity ghosts.)
+  await recomputeRegionHostCapacity();
+}
+
+/**
+ * The cycle's capacity step (4 above): every host of this region's *_allocated counters from the live sandboxes on it
+ * and its recent reservations, taking the room its delete reports gave back and no fold took yet (givebacksTakenFor,
+ * hosts.capacity_giveback_setwise) in the same statements. Exported for its tests.
+ */
+export async function recomputeRegionHostCapacity(): Promise<void> {
   await db.execute(sql`
     WITH live AS (
       SELECT host_id,
              COALESCE(SUM(cpu), 0)::int      AS cpu,
-             COALESCE(SUM(ram_mb), 0)::int   AS ram_mb,
+             -- Its guest RAM: a burst RAM sandbox holds more than it asked for (scheduler.ts GUEST_RAM_SQL).
+             COALESCE(SUM(${GUEST_RAM_SQL}), 0)::int   AS ram_mb,
              COALESCE(SUM(disk_gb), 0)::int  AS disk_gb,
              COALESCE(SUM(gpus), 0)::int     AS gpus
         FROM ${sandboxes}
        WHERE deleted_at IS NULL
          AND state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
        GROUP BY host_id
-    )
+    ), ${givebacksTakenFor(sql`SELECT h1.id FROM hosts h1 JOIN live l1 ON l1.host_id = h1.id WHERE ${regionScope(sql`h1.region`)}`)}
     UPDATE hosts h
-       SET cpu_allocated      = COALESCE(l.cpu, 0),
-           ram_allocated_mb   = COALESCE(l.ram_mb, 0),
-           disk_allocated_gb  = COALESCE(l.disk_gb, 0),
-           gpu_allocated      = COALESCE(l.gpus, 0)
-      FROM live l
+       SET cpu_allocated      = ${recomputedAllocation('cpu_allocated', sql`COALESCE(l.cpu, 0)`, sql`COALESCE(gs.cpu, 0)`)},
+           ram_allocated_mb   = ${recomputedAllocation('ram_allocated_mb', sql`COALESCE(l.ram_mb, 0)`, sql`COALESCE(gs.ram_mb, 0)`)},
+           disk_allocated_gb  = ${recomputedAllocation('disk_allocated_gb', sql`COALESCE(l.disk_gb, 0)`, sql`COALESCE(gs.disk_gb, 0)`)},
+           gpu_allocated      = ${recomputedAllocation('gpu_allocated', sql`COALESCE(l.gpus, 0)`, sql`COALESCE(gs.gpus, 0)`)}
+      FROM live l LEFT JOIN gs ON gs.host_id = l.host_id
      WHERE h.id = l.host_id
        AND ${regionScope(sql`h.region`)}
   `);
   // Hosts with zero live sandboxes need to be zeroed too.
   await db.execute(sql`
+    WITH idle AS (
+      SELECT h0.id FROM hosts h0
+       WHERE NOT EXISTS (
+         SELECT 1 FROM ${sandboxes} s
+          WHERE s.host_id = h0.id
+            AND s.deleted_at IS NULL
+            AND s.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
+       )
+         -- A host with given-back rows is taken too, whatever its counters: a row left behind would otherwise be
+         -- folded later into counters that have taken new reservations since (givebacksTakenFor).
+         AND (h0.cpu_allocated > 0 OR h0.ram_allocated_mb > 0 OR h0.disk_allocated_gb > 0 OR h0.gpu_allocated > 0
+              OR EXISTS (SELECT 1 FROM ${hostCapacityGivebacks} gb0 WHERE gb0.host_id = h0.id))
+         AND ${regionScope(sql`h0.region`)}
+    ), ${givebacksTakenFor(sql`SELECT id FROM idle`)}
     UPDATE hosts h
-       SET cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0, gpu_allocated = 0
-     WHERE NOT EXISTS (
-       SELECT 1 FROM ${sandboxes} s
-        WHERE s.host_id = h.id
-          AND s.deleted_at IS NULL
-          AND s.state NOT IN ('failed-start', 'archived', 'archiving', 'stopped', 'deleted')
-     )
-       AND (h.cpu_allocated > 0 OR h.ram_allocated_mb > 0 OR h.disk_allocated_gb > 0 OR h.gpu_allocated > 0)
-       AND ${regionScope(sql`h.region`)}
+       SET cpu_allocated     = ${recomputedAllocation('cpu_allocated', sql`0`, sql`COALESCE(gs.cpu, 0)`)},
+           ram_allocated_mb  = ${recomputedAllocation('ram_allocated_mb', sql`0`, sql`COALESCE(gs.ram_mb, 0)`)},
+           disk_allocated_gb = ${recomputedAllocation('disk_allocated_gb', sql`0`, sql`COALESCE(gs.disk_gb, 0)`)},
+           gpu_allocated     = ${recomputedAllocation('gpu_allocated', sql`0`, sql`COALESCE(gs.gpus, 0)`)}
+      FROM idle i LEFT JOIN gs ON gs.host_id = i.id
+     WHERE h.id = i.id
   `);
+  // The recent reservations the recomputes no longer read (RESERVATION_GRACE_S).
+  await db.execute(expiredRecentReservations());
+  // Given-back rows of a host no longer in the fleet: nothing would take them.
+  await db.execute(sql`DELETE FROM ${hostCapacityGivebacks} g WHERE NOT EXISTS (SELECT 1 FROM ${hosts} h WHERE h.id = g.host_id)`);
 }
 
 // How many stopped sandboxes to evacuate per draining host per cycle. Rate-
@@ -2648,12 +3252,43 @@ const DRAIN_MIGRATIONS_PER_CYCLE = 3;
 // off again. Keyed by source host so a different host that needs relieving is
 // never suppressed. `force` (the manual button) bypasses it.
 let rebalanceAllBlocked: { hostId: string; until: number } | null = null;
+// Boxes whose move just failed, keyed to when they may be tried again
+// (REBALANCE_FAILED_RETRY_SEC). In-memory for the same reason as above: a swap
+// or leader change costs one more attempt per box, then they sit out again.
+const rebalanceFailedUntil = new Map<string, number>();
+
+/**
+ * The stopped boxes the rebalancer may move off `sourceHostId`, coldest first.
+ * See the selection notes in rebalanceFleet; exported so the filter runs
+ * against real Postgres in rebalance.int.test.ts.
+ */
+export async function rebalanceCandidates(sourceHostId: string, limit: number, skipIds: string[] = []): Promise<Array<{ id: string; internal_ip: string | null; guest_kernel: string | null }>> {
+  const { REBALANCE_ARCHIVE_HORIZON_HOURS } = await import('./rebalance');
+  const skipArr = `{${skipIds.join(',')}}`;
+  return await db.execute(sql`
+    SELECT id, internal_ip,
+           (SELECT t.guest_kernel FROM templates t WHERE t.id = ${sandboxes}.template_id) AS guest_kernel
+      FROM ${sandboxes}
+     WHERE host_id = ${sourceHostId} AND state = 'stopped' AND deleted_at IS NULL
+       AND (metadata->>'pool') IS NULL AND org_id <> ${BUILDER_ORG_ID}
+       AND snap_refs_rootfs_key IS NOT NULL AND snap_refs_mem_key IS NOT NULL
+       AND snap_refs_descriptor_key IS NOT NULL AND snap_refs_sidecar_key IS NOT NULL
+       AND snap_refs_bucket IS NOT NULL AND snap_refs_descriptor_etag IS NOT NULL
+       AND COALESCE(snap_refs_generation, '') <> ''
+       -- Same deadline enforceAutoArchive uses. auto_archive_days = 0 never archives.
+       AND NOT (COALESCE(auto_archive_days, 0) > 0
+                AND COALESCE(stopped_at, created_at) + make_interval(days => auto_archive_days)
+                    < NOW() + make_interval(hours => ${REBALANCE_ARCHIVE_HORIZON_HOURS}))
+       AND id <> ALL(${skipArr}::text[])
+     ORDER BY COALESCE(last_activity_at, stopped_at, created_at) ASC
+     LIMIT ${limit}`) as any[];
+}
 export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
   moved: number; reason: string;
   source?: string; target?: string; spreadPct?: number | null;
 }> {
   const { migrateSandbox } = await import('./migration');
-  const { planRebalance, rebalanceBackoffDecision, REBALANCE_MIGRATIONS_PER_CYCLE, REBALANCE_GUEST_IP_OVERFETCH, REBALANCE_COOLDOWN_SEC, REBALANCE_EPISODE_SEC } = await import('./rebalance');
+  const { planRebalance, rebalanceBackoffDecision, REBALANCE_MIGRATIONS_PER_CYCLE, REBALANCE_GUEST_IP_OVERFETCH, REBALANCE_COOLDOWN_SEC, REBALANCE_EPISODE_SEC, REBALANCE_FAILED_RETRY_SEC } = await import('./rebalance');
   const { hostsHoldingGuestIp, pickTargetAvoidingGuestIp } = await import('./guestIpPlacement');
 
   // A drain is a stronger and more urgent signal than a gradient, and it targets
@@ -2719,7 +3354,7 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
   // fullest host fell out of the plan the moment it crossed 90% and only an
   // operator drain could move its stopped sandboxes (prod node-5, 2026-09-16).
   const rows = await db.execute(sql`
-    SELECT h.id, h.public_ip, h.family, h.region,
+    SELECT h.id, h.public_ip, h.family, h.region, h.guest_kernel,
            COALESCE((1 - (h.metadata->'diskUsage'->>'fsAvailBytes')::float
                         / NULLIF((h.metadata->'diskUsage'->>'fsTotalBytes')::float, 0)) * 100, 0) AS disk_pct,
            ((h.metadata->>'cordoned') = 'true' AND (h.metadata->>'cordonReason') = 'disk_pressure') AS disk_cordoned
@@ -2728,6 +3363,12 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
        AND ((h.metadata->>'cordoned') IS DISTINCT FROM 'true' OR (h.metadata->>'cordonReason') = 'disk_pressure')
        AND h.last_heartbeat > NOW() - INTERVAL '30 seconds'
        AND (h.metadata->'diskUsage'->>'fsTotalBytes') IS NOT NULL
+       -- General fleet only (src/hostPools.ts). A dedicated pool is neither a
+       -- relief target for general boxes nor a source to level against them,
+       -- and planRebalance picks ONE source/target pair fleet-wide: letting an
+       -- empty fast host be "the emptiest" would stall every rebalance on the
+       -- cross-pool refusal in migrationCompatReason.
+       AND h.pool = 'general'
        AND ${regionScope(sql`h.region`)}`) as any[];
 
   const plan = planRebalance(
@@ -2735,6 +3376,7 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
     { force: opts.force, inEpisode },
   );
   if (!plan.move) return { moved: 0, reason: plan.reason, spreadPct: plan.spreadPct };
+  const hostKernel = new Map<string, string | null>(rows.map((h) => [h.id as string, h.guest_kernel ?? null]));
 
   // Backing off from a source whose movable rows were ALL guest-IP-blocked last
   // cycle — skip the expensive movable-fetch + per-candidate IP probes rather
@@ -2786,16 +3428,10 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
   // Over-fetch: a candidate whose guest IP the target already claims is
   // skipped this cycle (the target would refuse its resume) and the next
   // candidate takes its slot, so one colliding address cannot stall a batch.
-  const movable = await db.execute(sql`
-    SELECT id, internal_ip FROM ${sandboxes}
-     WHERE host_id = ${plan.source.id} AND state = 'stopped' AND deleted_at IS NULL
-       AND (metadata->>'pool') IS NULL AND org_id <> ${BUILDER_ORG_ID}
-       AND snap_refs_rootfs_key IS NOT NULL AND snap_refs_mem_key IS NOT NULL
-       AND snap_refs_descriptor_key IS NOT NULL AND snap_refs_sidecar_key IS NOT NULL
-       AND snap_refs_bucket IS NOT NULL AND snap_refs_descriptor_etag IS NOT NULL
-       AND COALESCE(snap_refs_generation, '') <> ''
-     ORDER BY COALESCE(last_activity_at, stopped_at, created_at) ASC
-     LIMIT ${REBALANCE_MIGRATIONS_PER_CYCLE * REBALANCE_GUEST_IP_OVERFETCH}`) as any[];
+  const now = Date.now();
+  for (const [id, until] of rebalanceFailedUntil) if (until <= now) rebalanceFailedUntil.delete(id);
+  const movable = await rebalanceCandidates(plan.source.id,
+    REBALANCE_MIGRATIONS_PER_CYCLE * REBALANCE_GUEST_IP_OVERFETCH, [...rebalanceFailedUntil.keys()]);
 
   if (!movable.length) {
     return { moved: 0, spreadPct: plan.spreadPct, source: plan.source.id, target: plan.target.id,
@@ -2816,8 +3452,15 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
       // stopped rows while the source kept filling (prod 2026-09-18: node-1 at
       // 67%, 1,608 skips of 8 rows in 45 min, all naming the one emptiest host,
       // moved=0). The drain pass already falls back this way (guestIpPlacement.ts).
+      // Only a relief target that boots the template's guest kernel (guestKernel.ts).
+      const receivers = plan.receivers.filter((h) => guestKernelCompatible(s.guest_kernel, hostKernel.get(h.id)));
+      if (!receivers.length) {
+        blocked++;
+        console.log(`[reconciler] rebalance: ${s.id} skipped — no relief target has guest kernel ${s.guest_kernel}`);
+        continue;
+      }
       const holders = await hostsHoldingGuestIp(s.internal_ip as string | null, s.id as string);
-      const pick = pickTargetAvoidingGuestIp(plan.receivers, holders);
+      const pick = pickTargetAvoidingGuestIp(receivers, holders);
       if (!pick || holders.includes(pick.target.id)) {
         // Every relief target claims the address. Moving a STOPPED sandbox onto
         // one would only relocate the resume bounce, so leave it for a cycle
@@ -2837,7 +3480,8 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
       // transient S3 hiccup simply retries. Logged at warn and NOT captured as an
       // exception — a failed optional optimisation must never page anyone.
       failed++;
-      console.warn(`[reconciler] rebalance: ${s.id} failed (will retry): ${e.message}`);
+      rebalanceFailedUntil.set(s.id as string, Date.now() + REBALANCE_FAILED_RETRY_SEC * 1000);
+      console.warn(`[reconciler] rebalance: ${s.id} failed (skipped for ${REBALANCE_FAILED_RETRY_SEC / 3600}h): ${e.message}`);
     }
   }
 
@@ -2889,7 +3533,7 @@ const RESIDUAL_CLOSE_PER_CYCLE = 100;
 // for an interval that ended last month — dated last month, against a balance
 // they have since topped up — is worse than forfeiting it. Bounds the blast
 // radius of this step to one day of deletes.
-export const RESIDUAL_BILL_MAX_AGE_HOURS = 24;
+const RESIDUAL_BILL_MAX_AGE_HOURS = 24;
 
 /**
  * Finalize the metering watermark of every soft-deleted sandbox: bill the
@@ -2902,14 +3546,71 @@ export const RESIDUAL_BILL_MAX_AGE_HOURS = 24;
  * `flags` is the same DI seam as reapNegativeBalances: tests drive enforcement
  * against real rows without touching the process-global config cache.
  */
+/**
+ * Open watermarks whose sandbox was ever deleted: the candidate set for both
+ * close-out sweeps below. Read from two indexes alone -- the open-watermark
+ * partial index and the deletion ledger's sandbox_id index (the ledger is
+ * append-only, so both scans are index-only) -- because every deleted_at edge
+ * and every hard delete writes a ledger row (trg_record_sandbox_deletion,
+ * trg_record_sandbox_hard_delete). Callers re-check their own predicates
+ * against the sandbox row, so this only narrows, never decides.
+ *
+ * Run ON ITS OWN, and the ids handed to the sweeps as an array. As a
+ * MATERIALIZED CTE inside the sweeps, the planner could not see that it returns
+ * almost nothing. Prod, 2026-10-31: it estimated 40 176 rows, the real answer
+ * was 1. So it planned hash joins over every deleted sandbox: the close-out
+ * SELECT read 14k heap rows in 5.4 s, and the stale UPDATE read ~72k and died
+ * at the 30 s statement_timeout. Both ran every 5 minutes, against a 2.7 GB
+ * table, on a small DB instance. Alone, this query takes 1.5 s cold. An array
+ * of known length plans as primary-key lookups.
+ *
+ * It reads on the billing loops' client, not on the reconciler's. It walks both
+ * indexes whole, so it grows with the ledger: prod 2026-11-07, 69,741 open
+ * watermarks and 249,652 ledger rows for one answer, 8.8 s, nearly all of it
+ * disk reads. That was 10 of the 19 hedges in 3 hours, and reconciler statements
+ * queued behind it for 5 s. Same database and same rows, so nothing changes in
+ * what it finds.
+ */
+const DELETED_OPEN_WATERMARKS = sql`
+  SELECT ow.sandbox_id FROM sandbox_billing_watermark ow
+   WHERE ow.finalized_at IS NULL
+     AND EXISTS (SELECT 1 FROM sandbox_deletions sd WHERE sd.sandbox_id = ow.sandbox_id)`;
+
+/** One text[] bind parameter. drizzle expands a JS array into a row of
+ *  parameters, which does not cast to text[]. Every element is quoted, and
+ *  `"` and `\` are escaped, so any string survives the array literal. */
+const textArray = (xs: string[]) => `{${xs.map((x) => `"${x.replace(/["\\]/g, '\\$&')}"`).join(',')}}`;
+
 export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
+  let cand: string[] = [];
   try {
+    cand = ((await billingReadDb().execute(DELETED_OPEN_WATERMARKS)) as any[]).map((r) => r.sandbox_id as string);
+  } catch (e: any) { console.warn(`[reconciler] watermark close candidates err: ${e.message}`); }
+
+  if (cand.length > 0) try {
+    // CANDIDATES FIRST, FROM TWO SMALL INDEXES. Nearly every watermark of a
+    // deleted sandbox is already finalized by the delete's own flush, so the
+    // answer is almost always empty -- and proving that by walking a day of
+    // deleted sandboxes (25k on prod, each a cold heap row plus its metadata)
+    // took longer than the 30 s statement_timeout on every 10 s cycle. See
+    // DELETED_OPEN_WATERMARKS; the sandbox rows are fetched for the survivors
+    // only, under the unchanged predicates below.
     const open = await db.execute(sql`
       SELECT s.id, s.org_id, s.created_by, s.cpu, s.ram_mb, s.disk_gb, s.state,
-             s.stopped_at, s.deleted_at
+             s.stopped_at, s.deleted_at, s.billable_since, d.prev_state
         FROM sandbox_billing_watermark w
         JOIN ${sandboxes} s ON s.id = w.sandbox_id
-       WHERE s.deleted_at IS NOT NULL
+        -- The state the tombstone was written FROM. The row's own state is
+        -- whatever the delete moved it to ('stopping', 'deleted'), which says
+        -- nothing about what was running or where the disk was. The deletion
+        -- ledger (0038) records it on the deleted_at edge for every writer,
+        -- the operator purge and a hand-run UPDATE included.
+        LEFT JOIN LATERAL (
+          SELECT sd.prev_state FROM sandbox_deletions sd
+           WHERE sd.sandbox_id = s.id AND sd.deleted_at = s.deleted_at
+           ORDER BY sd.id DESC LIMIT 1) d ON true
+       WHERE w.sandbox_id = ANY(${textArray(cand)}::text[])
+         AND s.deleted_at IS NOT NULL
          AND s.deleted_at > now() - (${RESIDUAL_BILL_MAX_AGE_HOURS} || ' hours')::interval
          AND w.finalized_at IS NULL
          -- Pool VMs are platform inventory, not customer compute. The sampler
@@ -2922,13 +3623,21 @@ export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
     `) as any[];
     for (const r of open) {
       const deletedAt = new Date(r.deleted_at);
-      const compute = isComputeState(r.state);
+      const prev: string = r.prev_state ?? r.state;
+      const compute = isComputeState(prev);
+      // An archived box's disk is billed at the archived price until the delete,
+      // floored at the instant it was archived: a tombstone out of 'archived'
+      // keeps billable_since (0131), so the row still carries it.
+      const archived = prev === 'archived';
       // The interval ends when the sandbox died, NEVER at now(): the DELETE
       // handler leaves the row in 'stopping' (a compute state) with deleted_at
       // stamped, so billing to now() here would charge running rates for every
       // cycle the row sat around — the exact over-bill the fenced primitive was
-      // written to kill. A box that was already stopped ends at its stopped_at.
-      const endAt = compute ? deletedAt : (r.stopped_at ? new Date(r.stopped_at) : deletedAt);
+      // written to kill. A stopped or archived box still held its disk until the
+      // delete; any other non-compute box ends at its stopped_at.
+      const endAt = compute || archived || prev === 'stopped'
+        ? deletedAt
+        : (r.stopped_at ? new Date(r.stopped_at) : deletedAt);
       try {
         const res = await finalizeInterval({
           spec: {
@@ -2938,6 +3647,7 @@ export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
           endAt,
           computeUntil: compute,
           terminal: true,
+          ...(archived ? { fromArchived: { since: r.billable_since ? new Date(r.billable_since) : null } } : {}),
           flags,
         });
         // A deferral leaves the watermark OPEN, so this row comes back next
@@ -2962,17 +3672,21 @@ export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
   // window, and pool VMs — is stamped closed so no later cycle can resurrect an
   // interval for a sandbox that is gone. Set-based and cheap: the WHERE only
   // matches rows that are deleted AND still open.
-  try {
+  if (cand.length > 0) try {
     // ONE snapshot for this whole stale close-out, not re-read per row: the
     // set-based UPDATE below and the segment close it drives must agree on
     // whether segments exist to close.
     const accWrite = billingSinks().accumulators;
     await db.transaction(async (tx) => {
+      // Same candidates as the close-out above, so the join no longer reads
+      // every deleted sandbox (97k on prod) to find none. The close-out may
+      // have finalized some of them since; finalized_at IS NULL drops those.
       const closed = await tx.execute(sql`
         UPDATE sandbox_billing_watermark w
            SET finalized_at = now(), updated_at = now()
           FROM ${sandboxes} s
          WHERE s.id = w.sandbox_id
+           AND w.sandbox_id = ANY(${textArray(cand)}::text[])
            AND s.deleted_at IS NOT NULL
            AND w.finalized_at IS NULL
            AND ((s.deleted_at <= now() - (${RESIDUAL_BILL_MAX_AGE_HOURS} || ' hours')::interval
@@ -3014,8 +3728,17 @@ export async function closeDeletedWatermarks(flags?: GateFlags): Promise<void> {
     });
   } catch (e: any) { console.warn(`[reconciler] stale watermark close err: ${e.message}`); }
 
-  await closeOrphanWatermarks();
+  // Orphans are rare (a live database had four) and only arise from a hard
+  // delete, so the sweep's full pass over the open watermarks runs hourly, not
+  // every cycle.
+  if (Date.now() - lastOrphanSweepMs >= ORPHAN_SWEEP_EVERY_MS) {
+    lastOrphanSweepMs = Date.now();
+    await closeOrphanWatermarks();
+  }
 }
+
+const ORPHAN_SWEEP_EVERY_MS = 3_600_000;
+let lastOrphanSweepMs = 0;
 
 /**
  * Stamp closed every watermark whose SANDBOX ROW IS GONE.
@@ -3094,6 +3817,92 @@ export async function closeOrphanWatermarks(only?: readonly string[]): Promise<n
   }
 }
 
+// How long a sandbox sits in a state the sampler does not bill before its open
+// segments are closed. Long enough that a box merely passing through starting,
+// archiving or migrating is left to its own next settlement, which would close
+// the segment anyway: that settlement's base is floored at billable_since, so it
+// reads as a gap.
+const PARKED_SEGMENT_CLOSE_SECS = 3600;
+
+/**
+ * Close the open segments of every live sandbox PARKED in a state the sampler
+ * does not bill — failed-start, a wedged archiving, anything outside
+ * running/stopping/stopped/archived — WITHOUT billing anything.
+ *
+ * Not billing is the existing policy, not a new one: the sampler skips those
+ * states, billable_since floors every later settlement past them (0102), and
+ * the archive flush settles stopped storage only up to the archive claim. But
+ * nothing ever closed the segment that was open when the box parked, so it
+ * dangled for as long as the box stayed there: prod had failed-start and
+ * archiving segments last settled weeks earlier. Closed at settled_through
+ * with reason 'park'; if the box comes back, its next settlement opens a new one.
+ *
+ * open_ver is bumped in the same transaction, like every out-of-band close, so
+ * a settlement that read these segments loses its claim and retries instead of
+ * accumulating into a closed row. Nothing else on the watermark moves.
+ *
+ * `only` scopes it to specific ids, the same test seam closeOrphanWatermarks has.
+ *
+ * THE PARKED SANDBOXES ARE READ FIRST, ON THEIR OWN, and nothing else is read
+ * when there are none. Parked boxes are a handful (prod 2026-11-14: 17 of
+ * 73,112 live, 16 failed-start + 1 archiving), but open segments belong to
+ * every live box. Asked in one statement, the planner walked every open
+ * watermark against every open segment and looked at the sandbox state last:
+ * 73,182 open segments fetched from an 8 GB table to find none parked, 3.7 s
+ * and ~11.5k cold page reads every BILLING_NET_EVERY_MS, and over 5 s (a
+ * [db.silent] line) whenever the disk was busy. Reading the parked ids first
+ * took 252 ms with ~1.1k reads, and the segment probe then runs for those ids
+ * only. The UPDATE re-checks the state, because a box can leave its parked
+ * state between the two statements.
+ */
+export async function closeParkedSegments(only?: readonly string[]): Promise<number> {
+  if (only && only.length === 0) return 0;
+  // Segments are written only in the accumulator modes; an events-mode
+  // generation that resumes closes whatever is open with 'reanchor'.
+  if (!billingSinks().accumulators) return 0;
+  const scope = only ? sql` AND s.id IN (${sql.raw(only.map(lit).join(','))})` : sql``;
+  try {
+    const candidates = (await db.execute(sql`
+      SELECT s.id FROM ${sandboxes} s
+       WHERE s.deleted_at IS NULL
+         AND s.state NOT IN ('running', 'stopping', 'stopped', 'archived')${scope}
+    `) as any as any[]).map((row: any) => String(row.id));
+    if (candidates.length === 0) return 0;
+    // Inlined, VALIDATED ids, as in closeOrphanWatermarks above.
+    const ids = sql.raw(candidates.map(lit).join(','));
+    return await db.transaction(async (tx) => {
+      const parked = await tx.execute(sql`
+        UPDATE sandbox_billing_watermark
+           SET open_ver = open_ver + 1, updated_at = now()
+         WHERE sandbox_id IN (
+                 SELECT w.sandbox_id
+                   FROM sandbox_billing_watermark w
+                   JOIN ${sandboxes} s ON s.id = w.sandbox_id
+                  WHERE w.sandbox_id IN (${ids})
+                    AND w.finalized_at IS NULL
+                    -- Deleted rows belong to the close-out above.
+                    AND s.deleted_at IS NULL
+                    AND s.state NOT IN ('running', 'stopping', 'stopped', 'archived')
+                    AND EXISTS (
+                      SELECT 1 FROM billing_usage_segments g
+                       WHERE g.sandbox_id = w.sandbox_id
+                         AND g.ended_at IS NULL
+                         AND g.settled_through < now() - ${sql.raw(`interval '${PARKED_SEGMENT_CLOSE_SECS} seconds'`)})
+                  ORDER BY w.sandbox_id
+                  LIMIT ${RESIDUAL_CLOSE_PER_CYCLE})
+        RETURNING sandbox_id
+      `) as any as any[];
+      if (parked.length === 0) return 0;
+      const n = await closeOpenSegments(tx, 'park', { sandboxIds: parked.map((row: any) => row.sandbox_id) });
+      console.log(`[reconciler] closed ${n} segment(s) of ${parked.length} sandbox(es) parked in an unbilled state`);
+      return parked.length;
+    });
+  } catch (e: any) {
+    console.warn(`[reconciler] parked segment close err: ${e.message}`);
+    return 0;
+  }
+}
+
 // Negative-balance reaper — see the call site in cycle() step 3.52. Split out
 // so a throw here can't skip the rest of the cycle (callers still get the
 // try/catch around cycle(), but this also keeps the SQL testable).
@@ -3157,6 +3966,8 @@ export async function reapNegativeBalances(flags: ReapFlags = liveReapFlags()): 
             AND ca.negative_since IS NOT NULL
             AND GREATEST(ca.negative_since, ${enfSinceIso}::timestamptz) < NOW() - (${graceMin} || ' minutes')::INTERVAL
             AND COALESCE(o.metadata->>'internal', '') <> 'true'
+            -- Postpaid (billingGate.ts): negative is money owed, never a stop.
+            AND COALESCE(o.metadata->>'postpaid', '') <> 'true'
             ${scoped ? sql`AND ca.org_id = ANY(${'{' + allow.join(',') + '}'}::text[])` : sql``}
        )
   `;
@@ -3198,8 +4009,9 @@ export async function reapNegativeBalances(flags: ReapFlags = liveReapFlags()): 
 // the tenant nothing but time.
 //
 // The grace clock runs from suspended_at, which the suspend upsert deliberately
-// does NOT bump on conflict — otherwise an operator editing the reason would
-// silently hand the org a fresh grace window every time.
+// does NOT bump while the suspension is active — otherwise an operator editing
+// the reason would silently hand the org a fresh grace window every time. It
+// does restart when a LAPSED suspension is suspended again (api/admin.ts).
 export async function reapSuspendedOrgs(): Promise<void> {
   const stopEligible = sql`
          state = 'running'
@@ -3237,6 +4049,46 @@ export async function reapSuspendedOrgs(): Promise<void> {
   }
 }
 
+// Deleted-org cleanup reaper — see the call site in cycle() step 3.52a'. The same
+// claim-then-enqueue shape and exemptions as reapSuspendedOrgs above, and the
+// same promise: it only STOPS. Archive and delete stay the tenant's (DELETE is
+// still open to a deleted org, server.ts), so nothing here can lose data.
+//
+// No grace and no internal/postpaid exemption, on purpose. A deleted org has
+// nobody left to manage it, and those two exemptions are exactly what kept a
+// deleted postpaid or internal org's boxes running and accruing forever: the
+// negative-balance reaper never reaches them.
+export async function reapTombstonedOrgs(): Promise<void> {
+  const stopEligible = sql`
+         state = 'running'
+       AND deleted_at IS NULL
+       AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
+       AND org_id <> ${BUILDER_ORG_ID}
+       AND org_id IN (SELECT t.org_id FROM org_tombstones t)
+  `;
+  const rows = await db.execute(sql`
+    SELECT id, host_id, org_id FROM ${sandboxes} WHERE ${stopEligible}
+  `);
+  for (const row of (rows as any[])) {
+    try {
+      if (row.host_id) {
+        const commandId = await claimAndEnqueueSandboxStop(db, {
+          sandboxId: row.id, hostId: row.host_id, extraWhere: stopEligible,
+        });
+        if (!commandId) continue;
+      }
+    } catch (e: any) {
+      console.warn(`[reconciler] deleted-org stop enqueue failed for ${row.id}: ${e.message}`);
+    }
+    console.log(`[reconciler] deleted-org stop: ${row.id} org=${row.org_id}`);
+    void auditRaw({
+      orgId: row.org_id, action: 'org.tombstone_cleanup_stop',
+      resourceType: 'sandbox', resourceId: row.id,
+      actorType: 'system', status: 'ok',
+    });
+  }
+}
+
 // Region scope for a sweep that filters on SANDBOXES.region, fail-open on a row
 // that has none.
 //
@@ -3259,6 +4111,20 @@ export async function reapSuspendedOrgs(): Promise<void> {
 // inclusion means the sweep never runs at all.
 const sandboxRegionScope = () =>
   sql`(region IS NULL OR region = '' OR ${regionScope(sql`region`)})`;
+
+// The auto-stop predicate (see enforceIdleStop's comment for the two conditions), over an
+// unqualified sandboxes row. Exported for the persist browsers' idle stop (browsers/persist.ts),
+// which applies it to exactly the sandboxes this sweep leaves out, so an idle box is stopped by
+// one of the two and never by neither.
+export const idleStopEligibleSql = (): SQL => sql`
+       state = 'running'
+     AND deleted_at IS NULL
+     AND auto_stop_minutes > 0
+     AND GREATEST(last_activity_at, created_at) < NOW() - (auto_stop_minutes || ' minutes')::INTERVAL
+     AND COALESCE(started_at, created_at) < NOW() - (auto_stop_minutes || ' minutes')::INTERVAL
+     AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
+     AND ${sandboxRegionScope()}
+`;
 
 // Auto-stop. Extracted from cycle() so the exact idle-clock predicates are
 // directly fence-testable — this is where a subtle started_at /
@@ -3291,15 +4157,9 @@ export async function enforceIdleStop(): Promise<void> {
   //      repeatedly-resumed-but-idle box stops one window after its LAST resume
   //      instead of running forever. COALESCE(started_at, created_at) covers
   //      legacy rows that never recorded a started_at.
-  const stopEligible = sql`
-         state = 'running'
-       AND deleted_at IS NULL
-       AND auto_stop_minutes > 0
-       AND GREATEST(last_activity_at, created_at) < NOW() - (auto_stop_minutes || ' minutes')::INTERVAL
-       AND COALESCE(started_at, created_at) < NOW() - (auto_stop_minutes || ' minutes')::INTERVAL
-       AND (metadata->>'pool')::text IS DISTINCT FROM 'true'
-       AND ${sandboxRegionScope()}
-  `;
+  // A live persist browser's sandbox saves into its profile before it stops: browsers/persist.ts
+  // stops it, with this predicate, after the save. Everything else stops here.
+  const stopEligible = sql`${idleStopEligibleSql()} AND NOT ${persistBrowserSandboxSql(sql`${sandboxes}.id`)}`;
   const stopRows = await db.execute(sql`
     SELECT id, host_id FROM ${sandboxes} WHERE ${stopEligible}
   `);
@@ -3571,7 +4431,9 @@ export async function reconcileDrainingHosts(): Promise<void> {
     // Only evacuate stopped sandboxes that ACTUALLY have a cross-host snapshot in
     // S3 (rootfs + mem refs) — the rest were just archived above.
     const stopped = await db.execute(sql`
-      SELECT id, internal_ip FROM ${sandboxes}
+      SELECT id, internal_ip,
+             (SELECT t.guest_kernel FROM templates t WHERE t.id = ${sandboxes}.template_id) AS guest_kernel
+        FROM ${sandboxes}
        WHERE host_id = ${dh.id} AND state = 'stopped' AND deleted_at IS NULL
          AND (metadata->>'pool') IS NULL AND org_id <> ${BUILDER_ORG_ID}
          AND snap_refs_rootfs_key IS NOT NULL AND snap_refs_mem_key IS NOT NULL
@@ -3582,10 +4444,17 @@ export async function reconcileDrainingHosts(): Promise<void> {
         // The stop-snap carries the guest IP: a target that already claims it
         // refuses the resume and the user's start bounces (guestIpPlacement.ts).
         // Prefer the least-loaded target that does not hold it.
+        // Only a target that boots the template's guest kernel (guestKernel.ts):
+        // the stop-snap's rootfs carries that kernel's modules and no other.
+        const kernelTargets = targets.filter((h) => guestKernelCompatible(s.guest_kernel, h.guestKernel));
+        if (!kernelTargets.length) {
+          console.log(`[reconciler] drain ${dh.id}: ${s.id} has no target with guest kernel ${s.guest_kernel} — leaving it`);
+          continue;
+        }
         const holders = await hostsHoldingGuestIp(s.internal_ip as string | null, s.id as string);
-        const pick = pickTargetAvoidingGuestIp(targets, holders)!;
+        const pick = pickTargetAvoidingGuestIp(kernelTargets, holders)!;
         if (pick.avoided) {
-          console.log(`[reconciler] drain ${dh.id}: ${s.id} guest IP ${s.internal_ip} is claimed on ${targets[0].id} — target ${pick.target.id} instead`);
+          console.log(`[reconciler] drain ${dh.id}: ${s.id} guest IP ${s.internal_ip} is claimed on ${kernelTargets[0].id} — target ${pick.target.id} instead`);
         }
         await migrateSandbox(s.id as string, { targetHostId: pick.target.id, keepStopped: true });
         // moved off the draining host → the maintenance notice is fulfilled.
@@ -3623,13 +4492,7 @@ export async function reconcileDrainingHosts(): Promise<void> {
 // to free the capacity, which is all this pass ever needed to do.
 async function reconcileProvisioningRows(): Promise<void> {
   const flipped = await db.execute(sql`
-    WITH latest AS (
-      SELECT DISTINCT ON (sandbox_id) sandbox_id, status
-        FROM ${hostCommands}
-       WHERE sandbox_id IS NOT NULL
-         AND op IN ${CREATE_OPS_SQL}
-       ORDER BY sandbox_id, created_at DESC
-    )
+    WITH latest AS (${latestCmdCte(sql`('provisioning')`, CREATE_OPS_SQL, ['status'])})
     UPDATE ${sandboxes} s
        SET state = 'failed-start',
            error_message = COALESCE(error_message, 'reconcile: creating cmd terminal, state never transitioned'),
@@ -3689,8 +4552,9 @@ async function reconcileProvisioningRows(): Promise<void> {
 const DISK_PRESSURE_ARCHIVE_FRAC = 0.80;
 
 // Max sandbox.delete rows the auto_delete_days sweep may have outstanding per
-// host. 4x the host's ?max=4 poll batch — see enforceAutoDelete for why an
-// unbounded sweep tombstones rows whose deletes then rot in the queue.
+// host. 4x the host's ?max=4 poll batch (hosts.poll_claim_max, when set, only
+// drains it in fewer polls) — see enforceAutoDelete for why an unbounded sweep
+// tombstones rows whose deletes then rot in the queue.
 const AUTO_DELETE_PER_HOST = 16;
 
 /** How long after the reap a phantom stays eligible for automatic restore. */
@@ -3723,13 +4587,15 @@ const PHANTOM_RESTORE_WINDOW_MS = 60 * 60_000;
 export async function restorePhantomReaped(): Promise<void> {
   const BACKUP_STALE_MULTIPLIER = parseFloat(process.env.PT_BACKUP_STALE_MULTIPLIER ?? '1.5');
   const rows = await db.execute(sql`
-    SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region, s.runtime,
+    SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb, s.gpus, s.gpu_type, s.region, s.runtime,
            s.backup_s3_key,
-           s.last_backup_at, s.backup_interval_min, s.stopped_at
+           s.last_backup_at, s.backup_interval_min, s.error_message,
+           ${FAILURE_SQL} AS failure
       FROM ${sandboxes} s
      WHERE s.state = 'failed-start'
        AND s.deleted_at IS NULL
-       AND s.backup_state = 'completed'
+       -- The key alone: it is written only by a completed backup, while
+       -- backup_state is the latest attempt's (destruction.ts).
        AND s.backup_s3_key IS NOT NULL
        AND s.last_backup_at IS NOT NULL
        -- The marks that mean "we freed the resource on suspicion" — one shared
@@ -3743,10 +4609,14 @@ export async function restorePhantomReaped(): Promise<void> {
        -- re-check below is what keeps 'backup too stale' rows for an operator.
        AND ${RECOVERABLE_MARKS_SQL}
        AND s.stopped_at > NOW() - (${PHANTOM_RESTORE_WINDOW_MS / 1000} || ' seconds')::INTERVAL
+       AND NOT ${GPU_LIMIT_ENDED_SQL}
        -- One attempt per reap: re-armed when a later reap moves stopped_at.
        AND (s.metadata->>'autoRestoredAt' IS NULL
             OR (s.metadata->>'autoRestoredAt')::timestamptz < s.stopped_at)
        AND EXISTS (SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)})
+       AND NOT ${LIVE_EXCLUSIVE_MOUNT_SQL}
+       -- An org whose GPU access ended starts nothing: its sandboxes stay as they are, restorable once access is back.
+       AND ${gpuBootAllowedSql()}
      LIMIT 20
   `);
 
@@ -3761,62 +4631,71 @@ export async function restorePhantomReaped(): Promise<void> {
         continue;
       }
     }
-    const { schedule } = await import('./scheduler');
-    const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
-    const sched = await schedule({
-      cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
-      // Re-place onto a host that can RUN this backend, not merely fit it.
-      runtime: row.runtime,
-      region: normalizeToPublicRegion(row.region) ?? undefined,
-      minSecretPolicyV,
-    });
-    if (!sched) {
-      console.warn(`[reconciler] phantom-restore ${sbxId}: no capacity — will retry`);
+    // The mark stays in front: what reads the marks still knows it.
+    const endAtLimit = (ex: any, why: string) => endAtGpuLimit(ex, row,
+      sql`${sandboxes.errorMessage} || ${`; its backup was not restored: ${why}. ${FREE_A_GPU}`}`);
+    let atLimit = await gpuLimitReached(row);
+    if (atLimit) {
+      if (await endAtLimit(db, atLimit)) await recordGpuLimit(row, `not restored from its backup: ${atLimit}`);
       continue;
     }
+    const { schedule } = await import('./scheduler');
+    // The template first: its guest kernel bounds the hosts this can go to.
     const { templates: tpl } = await import('./db/schema');
     const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
     if (!tplRow) {
       console.warn(`[reconciler] phantom-restore ${sbxId}: template ${row.template_id} missing — skipping`);
       continue;
     }
-    let claimed = false;
+    const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
+    const sched = await schedule({
+      // Stay in the sandbox's host pool (src/hostPools.ts): a pooled box moves
+      // within its pool (spilling only if its fallback allows), an unpooled one
+      // never lands on a dedicated host.
+      ...(await poolPlacementForSandbox(sbxId, db)),
+      cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), diskGb: row.disk_gb, gpus: row.gpus ?? 0, gpuType: row.gpu_type,
+      // Re-place onto a host that can RUN this backend, not merely fit it.
+      runtime: row.runtime,
+      region: normalizeToPublicRegion(row.region) ?? undefined,
+      minSecretPolicyV,
+      // The backup's rootfs carries the template's guest-kernel modules.
+      guestKernel: tplRow.guestKernel,
+    });
+    if (!sched) {
+      console.warn(`[reconciler] phantom-restore ${sbxId}: no capacity — will retry`);
+      continue;
+    }
+    let claimed = false, ended = false;
     try {
       await db.transaction(async (tx) => {
-        const locked = await tx.execute(sql`
-          SELECT state, host_id, stopped_at
-            FROM ${sandboxes}
-           WHERE id = ${sbxId} AND deleted_at IS NULL
-           FOR UPDATE
-        `) as any[];
-        const current = locked[0];
-        if (!current || current.state !== 'failed-start'
-          || new Date(current.stopped_at).getTime() !== new Date(row.stopped_at).getTime()) return;
-        if (current.host_id) {
-          await releaseCapacity(current.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
-        }
-        await tx.update(sandboxes).set({
-          state: 'restoring', prevHostId: current.host_id, hostId: sched.hostId,
+        atLimit = await gpuLimitReachedLocked(tx, row); // the last GPU can be taken since the check above
+        if (atLimit) { ended = await endAtLimit(tx, atLimit); return; }
+        if (!await backupStillGood(tx, row, BACKUP_STALE_MULTIPLIER, true)) return;
+        // Nothing to release: what made it 'failed-start' gave its room back.
+        const moved = await tx.update(sandboxes).set({
+          state: 'restoring', prevHostId: row.host_id, hostId: sched.hostId,
           vsockCid: sched.vsockCid, internalIp: null, errorMessage: null,
-          metadata: sql`COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('autoRestoredAt', NOW())`,
-        }).where(eq(sandboxes.id, sbxId));
+          lifecycleClaimedAt: sql`NOW()`, metadata: sql`(${freshRestoreMetadata()}) || jsonb_build_object('autoRestoredAt', NOW())`,
+        }).where(sameFailure(row)).returning({ id: sandboxes.id });
+        if (!moved.length) return;
         await enqueueHostCommand({
           hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
           payload: {
             sandboxId: sbxId, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
-            cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
+            cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), gpus: row.gpus ?? 0,
             kernelPath: (tplRow as any).kernelPath,
           },
         }, tx);
         claimed = true;
       });
     } catch (error: any) {
-      await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      await releaseCapacity(sched.hostId, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0).catch(() => {});
       console.warn(`[reconciler] phantom-restore ${sbxId}: admission failed — ${error?.message ?? error}`);
       continue;
     }
     if (!claimed) {
-      await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      await releaseCapacity(sched.hostId, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0).catch(() => {});
+      if (ended) await recordGpuLimit(row, `not restored from its backup: ${atLimit}`);
       continue;
     }
     wakeHost(sched.hostId);
@@ -3840,7 +4719,7 @@ export async function restorePhantomReaped(): Promise<void> {
  * backup image, and requires `backup_s3_key IS NOT NULL`. A cell never has one:
  * the automatic backup sweep is restricted to runtimes that declare `snapshot`,
  * because a cell's rootfs is a cache and everything that matters is already
- * replicated to orgs/<org>/. So a cell whose host died was never a candidate
+ * replicated to its Worker's folder (orgs/<org>/workers/<worker>/). So a cell whose host died was never a candidate
  * and stayed down until a human recreated it.
  *
  * Restoring an image would have been the wrong repair anyway. The right one is
@@ -3860,9 +4739,23 @@ export async function restorePhantomReaped(): Promise<void> {
  */
 export async function recreateHostManagedReaped(): Promise<void> {
   if (TEMPLATE_RECOVERABLE_RUNTIMES.length === 0) return;
+  // Only orgs that have the cell runtime. Every other path that boots a cell
+  // asks cellRuntimeEnabled (create, /start, /resume, POST /:id/recreate); this
+  // one did not, so an org whose Workers an operator turned off got its cells
+  // booted again by the next host loss (2026-11-18 review). Its cells stay
+  // failed-start; turned back on within the reap window, the next pass recreates
+  // them. In the query, not a skip in the loop: 20 rows of an org that is off
+  // would fill the LIMIT on every pass and hold back every other org's recovery.
+  const orgs = cellRuntimeOrgs();
+  if ('only' in orgs && orgs.only.length === 0) return;
+  const orgScope = 'only' in orgs
+    ? sql`AND s.org_id IN (${sql.join(orgs.only.map(o => sql`${o}`), sql`, `)})`
+    : orgs.except.length
+      ? sql`AND s.org_id NOT IN (${sql.join(orgs.except.map(o => sql`${o}`), sql`, `)})`
+      : sql``;
   const rows = await db.execute(sql`
     SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb,
-           s.gpus, s.region, s.runtime, s.stopped_at
+           s.gpus, s.gpu_type, s.region, s.runtime, s.worker, s.stopped_at
       FROM ${sandboxes} s
      WHERE s.state = 'failed-start'
        AND s.deleted_at IS NULL
@@ -3875,32 +4768,81 @@ export async function recreateHostManagedReaped(): Promise<void> {
        AND (s.metadata->>'autoRestoredAt' IS NULL
             OR (s.metadata->>'autoRestoredAt')::timestamptz < s.stopped_at)
        AND EXISTS (SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)})
+       ${orgScope}
      LIMIT 20
   `) as any[];
   if (!rows.length) return;
 
-  const { schedule } = await import('./scheduler');
+  const { schedule, scheduleOnHost } = await import('./scheduler');
   const { templates: tpl } = await import('./db/schema');
+  const { workerFleetHost } = await import('./workerFleetHost');
 
   for (const row of rows) {
     const sbxId = row.id as string;
-    const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
-    // Re-place onto a host that can RUN this runtime, not merely fit it — the
-    // runner-kind gate is what keeps a cell off a host with no isolate runner.
-    const sched = await schedule({
-      cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
-      runtime: row.runtime,
-      region: normalizeToPublicRegion(row.region) ?? undefined,
-      minSecretPolicyV,
-    });
-    if (!sched) {
-      console.warn(`[reconciler] recreate ${sbxId}: no capacity for runtime ${row.runtime} — will retry`);
-      continue;
-    }
+    // The same question per row: the config may have changed since the set was read.
+    if (!cellRuntimeEnabled(row.org_id)) continue;
+    // The template first: its guest kernel bounds the hosts this can go to.
     const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
     if (!tplRow) {
-      await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
       console.warn(`[reconciler] recreate ${sbxId}: template ${row.template_id} missing — skipping`);
+      continue;
+    }
+    let boot: {
+      id: string; guestKernel: string | null; kernelPath: string | null; rootfsPath: string | null;
+      hostId: string | null; manifestS3Key: string | null; manifestS3Bucket: string | null; totalSizeBytes: number | null;
+    } = {
+      id: tplRow.id, guestKernel: tplRow.guestKernel, kernelPath: (tplRow as any).kernelPath ?? null, rootfsPath: (tplRow as any).rootfsPath ?? null,
+      hostId: tplRow.hostId ?? null, manifestS3Key: tplRow.manifestS3Key ?? null, manifestS3Bucket: tplRow.manifestS3Bucket ?? null,
+      totalSizeBytes: tplRow.totalSizeBytes ?? null,
+    };
+    // A retired runner (DELETE ignores cells, templatePins.ts) has had its rootfs
+    // evicted from the hosts, and a cell's disk is a cache: boot the runner a new
+    // cell of this org would get, as POST /:id/recreate does (cellRecreate.ts).
+    if (tplRow.state === 'deprecated') {
+      const { currentCellRunnerTemplate } = await import('./cellRecreate');
+      const current = await currentCellRunnerTemplate(row.org_id, db);
+      if (!current) {
+        console.warn(`[reconciler] recreate ${sbxId}: template ${row.template_id} is retired and no runner template replaces it — will retry`);
+        continue;
+      }
+      boot = current;
+    }
+    const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
+    const shape = {
+      cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0, gpuType: row.gpu_type,
+      runtime: row.runtime,
+      minSecretPolicyV,
+      guestKernel: boot.guestKernel,
+    };
+    // A Worker's cells run on ONE host (workerFleetHost.ts): celld calls each
+    // object's owner at its guest IP, and guest IPs are unique only per host.
+    // Every other start path pins to the host the Worker's live cells are on;
+    // this one placed freely, so a recreated cell could come up partitioned
+    // from its own fleet. With no live sibling (they died with the host) the
+    // first recreate places freely and the rest follow it here.
+    const fleetHost = row.worker ? await workerFleetHost(db, row.org_id, row.worker, sbxId) : null;
+    // A runner never chunked to S3 exists only where it was built: boot it there
+    // or not at all (cellRecreate.ts runnerBuiltOnlyOn). The host that died is
+    // usually the one that had it, so this waits for a runner that can travel.
+    const { runnerBuiltOnlyOn, runnerFetchPayload } = await import('./cellRecreate');
+    const builtOn = runnerBuiltOnlyOn(boot);
+    if (builtOn && fleetHost && builtOn !== fleetHost) {
+      console.warn(`[reconciler] recreate ${sbxId}: runner ${boot.id} exists only on ${builtOn}, but Worker ${row.worker}'s cells run on ${fleetHost} — will retry`);
+      continue;
+    }
+    const target = builtOn ?? fleetHost;
+    // Re-place onto a host that can RUN this runtime, not merely fit it — the
+    // runner-kind gate is what keeps a cell off a host with no isolate runner.
+    const sched = target
+      ? await scheduleOnHost(target, { ...shape, pools: poolTiers(await poolPlacementForSandbox(sbxId, db)) })
+      : await schedule({
+        // Same host pool as before (src/hostPools.ts).
+        ...(await poolPlacementForSandbox(sbxId, db)),
+        ...shape,
+        region: normalizeToPublicRegion(row.region) ?? undefined,
+      });
+    if (!sched) {
+      console.warn(`[reconciler] recreate ${sbxId}: no capacity for runtime ${row.runtime}${target ? ` on ${target}${builtOn ? ', the only host its runner is on' : `, where Worker ${row.worker}'s cells run`}` : ''} — will retry`);
       continue;
     }
     try {
@@ -3918,7 +4860,7 @@ export async function recreateHostManagedReaped(): Promise<void> {
         }
         await tx.update(sandboxes).set({
           state: 'provisioning', prevHostId: current.host_id, hostId: sched.hostId,
-          vsockCid: sched.vsockCid, internalIp: null, errorMessage: null,
+          vsockCid: sched.vsockCid, internalIp: null, errorMessage: null, templateId: boot.id,
           metadata: sql`COALESCE(metadata, '{}'::jsonb) || jsonb_build_object('autoRestoredAt', NOW())`,
         }).where(eq(sandboxes.id, sbxId));
         await enqueueHostCommand({
@@ -3927,20 +4869,34 @@ export async function recreateHostManagedReaped(): Promise<void> {
             sandboxId: sbxId,
             cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
             vsockCid: sched.vsockCid,
-            kernelPath: (tplRow as any).kernelPath ?? undefined,
-            rootfsPath: (tplRow as any).rootfsPath ?? undefined,
-            templateId: row.template_id,
-            envVars: {},
-            // The two fields the host needs to mint this sandbox's storage
-            // identity. orgId comes from the ROW, never from anything a caller
-            // supplied, so nothing can move the prefix.
+            kernelPath: boot.kernelPath ?? undefined,
+            rootfsPath: boot.rootfsPath ?? undefined,
+            // What the new host needs to FETCH the runner: it is rarely already
+            // there (the host that had it is the one that died). Without it the
+            // boot failed "template rootfs ... missing on this host".
+            ...runnerFetchPayload(boot),
+            templateId: boot.id,
+            // The cell's env, read from its row when the poll delivers this
+            // command (hostCommandEnv.ts attachEnvByRef), not copied here. It
+            // was `envVars: {}`: a cell brought back after host loss booted
+            // with none of what its owner set — the same "came back
+            // unconfigured" a resume had before #1214. A reference also keeps a
+            // big env out of this transaction and out of host_commands.
+            [ENV_BY_REF_KEY]: 1,
+            // The fields the host needs to mint this sandbox's storage
+            // identity. orgId and worker come from the ROW, never from anything
+            // a caller supplied, so nothing can move the prefix. The WORKER is
+            // the fence (cellS3Prefix: orgs/<org>/workers/<worker>/): without it
+            // the host refuses the cell, and before that it booted it into the
+            // org root, outside its own fleet.
             runtime: row.runtime,
             orgId: current.org_id ?? row.org_id,
+            worker: row.worker ?? undefined,
           },
         }, tx);
       });
       wakeHost(sched.hostId);
-      console.log(`[reconciler] recreate ${sbxId}: ${row.runtime} re-provisioned on ${sched.hostId} from template ${row.template_id}`);
+      console.log(`[reconciler] recreate ${sbxId}: ${row.runtime} re-provisioned on ${sched.hostId} from template ${boot.id}${boot.id !== row.template_id ? ` (its own, ${row.template_id}, is retired)` : ''}`);
     } catch (error: any) {
       await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
       console.warn(`[reconciler] recreate ${sbxId}: ${error?.message ?? error}`);
@@ -3953,28 +4909,48 @@ export async function recreateHostManagedReaped(): Promise<void> {
 // Extracted from cycle() for the same reason enforceIdleStop() was — the fence
 // that matters here is a SQL predicate (the per-host cap), and a source-only
 // check can't verify it. See reconciler.archivebackpressure.int.test.ts.
-export async function enforceAutoArchive(): Promise<void> {
-  // Bounded per host. The host executes at most archiveGate's width of archives
-  // concurrently (the 2026-07-21 archive-storm fix), so an unbounded sweep just
-  // builds a queue the host can't drain: enqueue 250 and the tail waits ~2.5 h,
-  // blows sandbox.archive's 1800 s visibility timeout, gets re-enqueued by the
-  // stuck-command reaper, and burns max_attempts until it's marked failed. Every
-  // one of those is a healthy box that lands back in 'stopped' having done
-  // nothing — and the whole fleet's archive throughput goes to retry churn.
-  // Nothing capped this: the sweep flipped EVERY eligible row in one tick.
-  // Reproduced 2026-07-27 (254 enqueued at once) and throttled by hand.
-  //
-  // 4 = twice the gate, so a host always has the next archive ready the instant
-  // one finishes, and never a backlog deeper than a few minutes. Oldest-idle
-  // first, so a box can't starve behind newer ones; the rest are simply picked up
-  // on a later tick. Idle boxes are not urgent — steady drain beats a thundering
-  // herd. Hardcoded on purpose (no env knob for something with one right answer).
-  const archRows = await db.execute(sql`
+/**
+ * SQL: a /start recently tried to bring sandbox `s` back and the box is still
+ * stopped. Any start-side command newer than the last stop counts (a failed
+ * sandbox.start, a fetch_snap, an unarchive), done or not: the failed ones are
+ * the point, because a start that fails on its host reverts the row to 'stopped'
+ * with the OLD stopped_at, so the box looks idle for as long as it was down.
+ * Prod 2026-10-13: a week-old stopped box (auto_archive_days = 1) failed a start
+ * on its host and the sweep archived it 57 s later, twice, while the caller was
+ * still retrying. Sibling of the 2026-09-25 completed-unarchive guard below.
+ * Uses host_commands_sbx_idx (sandbox_id).
+ */
+function startAttemptedWithin(window: SQL): SQL {
+  return sql`EXISTS (
+    SELECT 1 FROM ${hostCommands} a
+     WHERE a.sandbox_id = s.id
+       AND a.op IN ('sandbox.start', 'sandbox.resume', 'sandbox.fetch_snap', 'sandbox.unarchive')
+       AND a.created_at > COALESCE(s.stopped_at, s.created_at)
+       AND a.created_at > NOW() - ${window})`;
+}
+
+/**
+ * The auto-archive sweep's candidates (enforceAutoArchive): stopped boxes past
+ * their window, at most 4 in flight per host. Its two per-box probes of
+ * host_commands (a done unarchive within the window, a start attempted within
+ * it) go along host_commands_sbx_wake_idx
+ * (migrations/2026-11-09-background-sweep-indexes.sql), not every command the
+ * box ever had.
+ *
+ * PROD 2026-11-09 18:2x, read-only EXPLAIN (ANALYZE, BUFFERS) of one pass: 16.4 s.
+ * The unarchive probe went along host_commands_sbx_idx and dropped 104 commands
+ * per box (29 boxes, 2,916 buffers from disk), the start probe 450 more; neither
+ * op set had a narrower index (243 unarchives and 1,050 fetch_snaps of ~850k
+ * rows). pg_stat_activity samples (platinum-cp-ctl) caught a new pass about every
+ * 20 s, 5.5-16.5 s into its run, on DataFileRead.
+ */
+export function autoArchiveCandidatesSql(): SQL {
+  return sql`
     WITH inflight AS (
       SELECT host_id, COUNT(*) AS n
         FROM ${hostCommands}
        WHERE op = 'sandbox.archive'
-         AND status IN ('pending', 'in_progress')
+         AND status IN ('pending', 'in_progress') AND finished_at IS NULL
        GROUP BY host_id
     ), pressure AS (
       -- Host disk usage, straight from the heartbeat the agent already sends
@@ -3986,7 +4962,7 @@ export async function enforceAutoArchive(): Promise<void> {
         FROM ${hosts}
        WHERE metadata->'diskUsage'->>'fsTotalBytes' IS NOT NULL
     ), eligible AS (
-      SELECT s.id, s.host_id,
+      SELECT s.id, s.host_id, s.org_id,
              ROW_NUMBER() OVER (
                PARTITION BY s.host_id
                ORDER BY COALESCE(s.stopped_at, s.created_at) ASC
@@ -4045,21 +5021,81 @@ export async function enforceAutoArchive(): Promise<void> {
                     ELSE (s.auto_archive_days || ' days')::INTERVAL
                   END
          )
+         -- …and so is a box a /start just tried to start (see startAttemptedWithin).
+         AND NOT ${startAttemptedWithin(sql`CASE
+               WHEN COALESCE(p.used_frac, 0) >= ${DISK_PRESSURE_ARCHIVE_FRAC} THEN INTERVAL '1 hour'
+               ELSE (s.auto_archive_days || ' days')::INTERVAL
+             END`)}
     )
-    SELECT e.id, e.host_id
+    SELECT e.id, e.host_id, e.org_id
       FROM eligible e
        LEFT JOIN inflight i ON i.host_id = e.host_id
      WHERE e.rn <= GREATEST(0, 4 - COALESCE(i.n, 0))
      ORDER BY e.host_id, e.rn
-  `);
+`;
+}
+
+export async function enforceAutoArchive(): Promise<void> {
+  // Bounded per host. The host executes at most archiveGate's width of archives
+  // concurrently (the 2026-07-21 archive-storm fix), so an unbounded sweep just
+  // builds a queue the host can't drain: enqueue 250 and the tail waits ~2.5 h,
+  // blows sandbox.archive's 1800 s visibility timeout, gets re-enqueued by the
+  // stuck-command reaper, and burns max_attempts until it's marked failed. Every
+  // one of those is a healthy box that lands back in 'stopped' having done
+  // nothing — and the whole fleet's archive throughput goes to retry churn.
+  // Nothing capped this: the sweep flipped EVERY eligible row in one tick.
+  // Reproduced 2026-07-27 (254 enqueued at once) and throttled by hand.
+  //
+  // 4 = twice the gate, so a host always has the next archive ready the instant
+  // one finishes, and never a backlog deeper than a few minutes. Oldest-idle
+  // first, so a box can't starve behind newer ones; the rest are simply picked up
+  // on a later tick. Idle boxes are not urgent — steady drain beats a thundering
+  // herd. Hardcoded on purpose (no env knob for something with one right answer).
+  const archRows = await db.execute(autoArchiveCandidatesSql());
+
+  // PER-ORG BACKGROUND HEAVY-OP CAP. The per-host bound above stops one HOST
+  // drowning, but nothing stopped one ORG from spreading background heavy ops
+  // (archive/backup/unarchive/fetch_snap/migrate/transfer) across every host and
+  // saturating the fleet's disk/NIC — measured prod 2026-10-13, one org = ~75%
+  // of fleet heavy-op churn, stalling co-resident guest boots. These ops do not
+  // count against limits.org_max_inflight (that guards user-facing SPAWNS), so
+  // this is the only place that bounds them. An org already at its cap has its
+  // next auto-archive DEFERRED to a later tick (the queue it already has drains
+  // first); nothing is failed or dropped.
+  //
+  // FAIL-SAFE: user-facing sandbox.start/create/resume/restore never reach this
+  // sweep, so a user boot is NEVER delayed by this cap — only an org's own
+  // background maintenance waits behind its own backlog.
+  const heavyCap = cfgNumber(K.ORG_MAX_HEAVY_INFLIGHT);
+  const heavyByOrg = new Map<string, number>();
+  for (const r of (await db.execute(sql`
+    SELECT s.org_id AS org_id, COUNT(*)::int AS n
+      FROM ${hostCommands} hc
+      JOIN ${sandboxes} s ON s.id = hc.sandbox_id
+     WHERE hc.op IN ('sandbox.archive','sandbox.backup','sandbox.unarchive','sandbox.fetch_snap','sandbox.migrate','sandbox.transfer')
+       AND hc.finished_at IS NULL
+       AND s.org_id IS NOT NULL
+     GROUP BY s.org_id
+  `) as any[])) heavyByOrg.set(r.org_id, Number(r.n));
+
+  let deferred = 0;
   for (const row of (archRows as any[])) {
     if (!row.host_id) continue;
+    const org = row.org_id as string | null;
+    // Defer, don't drop: a later tick re-selects this box once the org's own
+    // heavy backlog drains below the cap. Count enqueues within THIS tick too,
+    // so one sweep can't push a single org past the cap.
+    if (org && (heavyByOrg.get(org) ?? 0) >= heavyCap) { deferred++; continue; }
     const commandId = await claimAndEnqueueSandboxArchive(db, {
       hostId: row.host_id, sandboxId: row.id,
       extraWhere: sql`${sandboxes.autoArchiveDays} > 0`,
     });
     if (!commandId) continue;
+    if (org) heavyByOrg.set(org, (heavyByOrg.get(org) ?? 0) + 1);
     console.log(`[reconciler] auto-archive: ${row.id}`);
+  }
+  if (deferred > 0) {
+    console.log(`[reconciler] auto-archive: deferred ${deferred} (org at limits.org_max_heavy_inflight=${heavyCap})`);
   }
 }
 
@@ -4078,7 +5114,8 @@ export async function enforceAutoArchive(): Promise<void> {
 // holding one in-flight command each.
 //
 // That queue does not merely drain slowly, it rots. The host claims 4 per poll
-// (?max=4, hosts.ts), while the stuck-command reaper measures the visibility
+// (?max=4, hosts.ts; hosts.poll_claim_max can raise that, which only drains
+// faster), while the stuck-command reaper measures the visibility
 // window from COALESCE(picked_at, created_at) — created_at for a row still
 // pending. So a sandbox.delete that waits longer than its 120 s visibility is
 // reaped BEFORE the host ever sees it, and with maxAttempts 2 the tail of a
@@ -4096,7 +5133,36 @@ export async function enforceAutoArchive(): Promise<void> {
 //
 // Host-less rows (host_id IS NULL) skip the cap: they enqueue no command, so
 // there is no queue to protect and no reason to slow-walk a pure DB tombstone.
+/**
+ * Whether any archived live box opted into auto-delete could be due: the
+ * predicate of sandboxes_auto_delete_due_idx word for word (so the planner can
+ * read that index alone), and a retention start more than a day old, which every
+ * due box has (auto_delete_days is an integer of at least 1 here).
+ *
+ * enforceAutoDelete runs it first and stops when it finds nothing. Its UPDATE
+ * names the same predicate, but the planner stopped choosing the partial index
+ * for it: prod 2026-11-20, the index held 0 rows and was last scanned
+ * 2026-11-19 09:48, while 48% of all sandbox rows (nearly all deleted) carry
+ * auto_delete_days = 1, so with state and auto_delete_days taken as independent
+ * the planner expected ~7k candidates and read every archived live box through
+ * sandboxes_live_state_idx instead (74.6k rows, 610M index tuples read by then)
+ * on every 10 s cycle, 8-17 s on IO/DataFileRead when cold, on the control pool.
+ * This probe is planned on its own: a first row in the index's own order, which
+ * prod plans as an Index Scan of sandboxes_auto_delete_due_idx with the age
+ * bound as its Index Cond (EXPLAIN 2026-11-20, cost 0.13..1.21), reading the
+ * index's root page while it is empty.
+ */
+export function autoDeleteMaybeDueSql(): SQL {
+  return sql`
+    SELECT 1 AS due FROM ${sandboxes}
+     WHERE state = 'archived' AND deleted_at IS NULL AND auto_delete_days > 0
+       AND COALESCE(stopped_at, created_at) < NOW() - INTERVAL '1 day'
+     ORDER BY host_id, COALESCE(stopped_at, created_at)
+     LIMIT 1`;
+}
+
 export async function enforceAutoDelete(): Promise<void> {
+  if ((await db.execute(autoDeleteMaybeDueSql()) as any[]).length === 0) return;
   // DESTROY(reconciler-auto-delete-days): UNSAFE, tracked. The org configured a
   // retention policy about the ARCHIVE; this purges a live S3 backup with it.
   const delRows = await db.execute(sql`
@@ -4104,10 +5170,10 @@ export async function enforceAutoDelete(): Promise<void> {
       SELECT host_id, COUNT(*) AS n
         FROM ${hostCommands}
        WHERE op = 'sandbox.delete'
-         AND status IN ('pending', 'in_progress')
+         AND status IN ('pending', 'in_progress') AND finished_at IS NULL
        GROUP BY host_id
     ), eligible AS (
-      SELECT s.id, s.host_id,
+      SELECT s.id, s.host_id, s.billable_since,
              ROW_NUMBER() OVER (
                PARTITION BY s.host_id
                ORDER BY COALESCE(s.stopped_at, s.created_at) ASC
@@ -4123,11 +5189,43 @@ export async function enforceAutoDelete(): Promise<void> {
       FROM eligible e
       LEFT JOIN inflight i ON i.host_id = e.host_id
      WHERE s.id = e.id
+       -- The eligible CTE is a statement snapshot. A /start that claimed the row
+       -- (archived -> unarchiving) or a DELETE can commit after that scan but
+       -- before this UPDATE gets the row lock; re-checked here, EvalPlanQual sees
+       -- the committed row and leaves it alone (as claimDueBackups does).
+       AND s.state = 'archived'
+       AND s.deleted_at IS NULL
        AND (e.host_id IS NULL
             OR e.rn <= GREATEST(0, ${AUTO_DELETE_PER_HOST} - COALESCE(i.n, 0)))
-     RETURNING s.id, s.host_id
+     RETURNING s.id, s.host_id, s.org_id, s.created_by, s.cpu, s.ram_mb, s.disk_gb, s.deleted_at,
+               (s.metadata->>'pool')::text AS pool,
+               -- From the CTE, i.e. BEFORE this UPDATE. A tombstone out of
+               -- 'archived' no longer re-stamps it (0131); read here regardless.
+               e.billable_since AS archived_since
   `);
+  let settled = 0;
   for (const row of (delRows as any[])) {
+    // Settle the archived tail HERE, in the cycle that wrote the tombstone. The
+    // close-out (§3.53) would bill it too, from the deletion ledger's
+    // prev_state; this is the fast path, not the only one. Bounded like the
+    // close-out, and the compare-and-swap means nothing is settled twice.
+    if (row.pool !== 'true' && row.org_id !== BUILDER_ORG_ID && settled < RESIDUAL_CLOSE_PER_CYCLE) {
+      settled++;
+      try {
+        const res = await finalizeInterval({
+          spec: { sandboxId: row.id, orgId: row.org_id, userId: row.created_by ?? null,
+                  cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb },
+          endAt: new Date(row.deleted_at),
+          computeUntil: false,
+          terminal: true,
+          fromArchived: { since: row.archived_since ? new Date(row.archived_since) : null },
+        });
+        if (res.deferred) noteDeferredSettlement(row.id, 'auto-delete');
+      } catch (e: any) {
+        noteFailedSettlement();
+        console.warn(`[reconciler] auto-delete flush failed for ${row.id} — archived tail unbilled: ${e?.message ?? e}`);
+      }
+    }
     // Always tell the host to purge this sandbox's on-disk homes (vms/<id> +
     // snapshots/<id>). Before this, auto-delete only stamped the DB row — the
     // host never got a sandbox.delete, so a large stateful stop-snap or any
@@ -4173,6 +5271,10 @@ export async function enforceAutoDelete(): Promise<void> {
 // retry churn. 20 per tick drains a large backlog within minutes at a 10 s cycle
 // while never handing the hosts more eviction than they can absorb.
 export async function reapNeverUsedTemplates(): Promise<void> {
+  // The current global browser templates are never "unused": every browser create starts from
+  // one (browsers/currentTemplates.ts). Reaping a quiet one made the next create in that region
+  // wait for a rebuild.
+  const pinned = await currentBrowserTemplates();
   const rows = await dbGlobal.execute(sql`
     UPDATE templates t
        SET state = 'deprecated',
@@ -4183,6 +5285,7 @@ export async function reapNeverUsedTemplates(): Promise<void> {
           AND last_used_at IS NULL
           AND created_at < NOW() - INTERVAL '7 days'
           AND NOT EXISTS (SELECT 1 FROM ${sandboxes} s WHERE s.template_id = templates.id)
+          ${pinned.length ? sql`AND NOT (templates.org_id IS NULL AND templates.name IN (${sql.join(pinned.map((n) => sql`${n}`), sql`, `)}))` : sql``}
         ORDER BY created_at ASC
         LIMIT 20)
     RETURNING t.id, t.name, t.org_id`) as any[];
@@ -4220,10 +5323,12 @@ export async function reapNeverUsedTemplates(): Promise<void> {
 //                                     sweepUnusedSnapshotTemplates; its snapshot
 //                                     dirs need the explicit drop the DELETE path
 //                                     does, which this sweep does not perform.
-//   - nothing PINS it               — SANDBOX_PINS_TEMPLATE, the same predicate
-//                                     DELETE /v1/templates/:id refuses on, so the
-//                                     sweep can never deprecate a template a user
-//                                     would be told is still in use.
+//   - nothing PINS it               — SANDBOX_PINS_TEMPLATE, which is STRICTER
+//                                     than what DELETE /v1/templates/:id refuses
+//                                     on (that one ignores cells), so the sweep
+//                                     can never deprecate a template a user would
+//                                     be told is still in use, and never retires
+//                                     a runner template its cells still run on.
 //
 // Age is measured from COALESCE(last_used_at, created_at): "not used since", with
 // a never-booted template falling back to its build date rather than to NULL.
@@ -4275,18 +5380,31 @@ export async function reapSupersededTemplates(
 export async function selectStuckTransitionRows(sandboxId?: string): Promise<any[]> {
   const onlySandbox = sandboxId ? sql`AND s.id = ${sandboxId}` : sql``;
   const rows = await db.execute(sql`
-    WITH latest AS (
-      SELECT DISTINCT ON (sandbox_id) sandbox_id, op, status, created_at, finished_at
-        FROM ${hostCommands}
-       WHERE sandbox_id IS NOT NULL AND op IN ${LIFECYCLE_OPS_SQL}
-       ORDER BY sandbox_id, created_at DESC
-    )
+    WITH latest AS (${latestCmdCte(sql`('stopping','starting','resuming')`, LIFECYCLE_OPS_SQL, ['op', 'status', 'created_at', 'finished_at'])})
     SELECT s.id, s.host_id, s.state, s.cpu, s.ram_mb, s.disk_gb, s.gpus, l.status AS cmd_status, l.op AS cmd_op,
            -- Billing attribution for the residual flush on the 'stopping' converge.
            s.org_id, s.created_by, (s.metadata->>'pool') AS pool,
            s.started_at, s.backup_s3_key, s.archive_s3_key, s.snap_refs_rootfs_key,
-           (s.lifecycle_claimed_at IS NOT NULL
-             AND s.lifecycle_claimed_at BETWEEN NOW() - (${START_CLAIM_GRACE_MS} || ' milliseconds')::INTERVAL AND NOW()) AS claim_fresh,
+           -- A claim is also fresh while its relocation fetch_snap is still open:
+           -- /start keeps the claim for a copy that outlives the inline wait
+           -- (startWhenRelocated), and fetch_snap is not a lifecycle op, so
+           -- nothing else would explain a claim older than the grace. And for 15
+           -- seconds after its end: the waiter looks once a second, and moves the
+           -- row on then. Without one (a control-plane restart) the claim goes
+           -- back after them.
+           -- No upper bound. NOW() is when this statement began and its snapshot
+           -- comes after planning, so a claim can be visible here with a later
+           -- timestamp than NOW(). That is the freshest claim there is: read as
+           -- stale, it reverted a start 20 ms before its command landed. PROD
+           -- 2026-11-06 22:34:17, sbx_01M6SFYS1HFJ6KR7ZTHRE6GKXC: the host
+           -- finished the start, the row said stopped, /start hung for 30 s.
+           ((s.lifecycle_claimed_at IS NOT NULL
+             AND s.lifecycle_claimed_at >= NOW() - (${START_CLAIM_GRACE_MS} || ' milliseconds')::INTERVAL)
+            OR (s.lifecycle_claimed_at IS NOT NULL AND EXISTS (
+                  SELECT 1 FROM ${hostCommands} f
+                   WHERE f.sandbox_id = s.id AND f.op = 'sandbox.fetch_snap'
+                     AND (f.status IN ('pending', 'in_progress') OR f.finished_at >= NOW() - INTERVAL '15 seconds')
+                     AND f.created_at >= s.lifecycle_claimed_at))) AS claim_fresh,
            (s.lifecycle_claimed_at IS NOT NULL AND l.created_at < s.lifecycle_claimed_at) AS cmd_predates_claim,
            (h.last_heartbeat IS NOT NULL AND h.last_heartbeat > NOW() - INTERVAL '90 seconds') AS host_fresh,
            (l.finished_at IS NOT NULL AND l.finished_at < NOW() - INTERVAL '3 minutes')        AS cmd_settled
@@ -4481,7 +5599,10 @@ export async function reconcileStuckTransitions(sandboxId?: string): Promise<voi
         // NULL started_at and repeats that over-bill on every later cycle.
         // The guest ran: the stop epoch the snap refs were bound to is consumed
         // (same 'ran:' marker as the host-reported running transition, hosts.ts).
-        await db.execute(sql`UPDATE ${sandboxes} SET state='running', started_at=NOW(), snap_refs_capture_token='ran:' || snap_capture_token WHERE id=${id} AND state IN ('starting','resuming')`);
+        // A relocation's origin copy is no longer a fallback either: the next
+        // heartbeat there reaps it (relocationOrigin.ts). Nor is the image's CPU
+        // record: that image is used (cpuFeatures.ts).
+        await db.execute(sql`UPDATE ${sandboxes} SET state='running', started_at=NOW(), snap_refs_capture_token='ran:' || snap_capture_token, relocation_origin_host_id=NULL, stop_cpu_features=NULL, stop_kernel_release=NULL WHERE id=${id} AND state IN ('starting','resuming')`);
         console.log(`[reconciler] stuck ${row.state} (guest alive) → running: ${id}`);
       } else if (row.cmd_op === 'sandbox.restore') {
         // A stuck in-place restore whose guest never came up reverts to 'stopped'
@@ -4514,13 +5635,12 @@ export async function reconcileStuckTransitions(sandboxId?: string): Promise<voi
 //   archiving   + done   → archived (only once archive_s3_key landed, else the
 //                          row would be an unusable archive; leave for ops)
 //   archiving   + failed → stopped  (revert; data intact under host_id)
+/** RESTORABLE for the aliased `sandboxes s` row in reconcileStuckArchive. */
+const RESTORABLE_S = restorable('s');
+
 export async function reconcileStuckArchive(): Promise<void> {
   const un = await db.execute(sql`
-    WITH latest AS (
-      SELECT DISTINCT ON (sandbox_id) sandbox_id, host_id, created_at, status FROM ${hostCommands}
-       WHERE sandbox_id IS NOT NULL AND op = 'sandbox.unarchive'
-        ORDER BY sandbox_id, created_at DESC, id DESC
-    )
+    WITH latest AS (${latestCmdCte(sql`('unarchiving')`, sql`('sandbox.unarchive')`, ['host_id', 'created_at', 'status'])})
     UPDATE ${sandboxes} s
        SET state = CASE WHEN l.status = 'done' THEN 'stopped' ELSE 'archived' END
       FROM latest l
@@ -4533,11 +5653,7 @@ export async function reconcileStuckArchive(): Promise<void> {
     RETURNING s.id, s.state
   `) as any[];
   const ar = await db.execute(sql`
-    WITH latest AS (
-      SELECT DISTINCT ON (sandbox_id) sandbox_id, host_id, created_at, status, error_message FROM ${hostCommands}
-       WHERE sandbox_id IS NOT NULL AND op = 'sandbox.archive'
-        ORDER BY sandbox_id, created_at DESC, id DESC
-    )
+    WITH latest AS (${latestCmdCte(sql`('archiving')`, sql`('sandbox.archive')`, ['host_id', 'created_at', 'status', 'error_message'])})
     UPDATE ${sandboxes} s
        SET state = CASE
              WHEN l.status = 'done' THEN 'archived'
@@ -4551,16 +5667,40 @@ export async function reconcileStuckArchive(): Promise<void> {
              -- + purges) to break the loop. ONLY on a genuine failure (status<>done);
              -- a benign "cannot stat" on a sub-file of a SUCCESSFUL archive stays
              -- 'archived' via the first branch.
+             -- The local files are gone, but a complete stop-snapshot in the CAS is
+             -- the copy a re-placed resume and sandbox.unarchive rebuild from. The
+             -- row is a restorable archive, not a loss (prod 2026-10-11..14: all 21
+             -- rows this branch deleted held one). 'archived' also ends the loop:
+             -- auto-archive and disk-pressure never pick an archived row.
+             WHEN l.error_message ILIKE '%cannot stat%' AND ${snapRefsRestorable('s')} THEN 'archived'
              WHEN l.error_message ILIKE '%cannot stat%' THEN 'failed-start'
              ELSE 'stopped'
            END,
-           -- DESTROY(reconciler-archive-source-gone): UNSAFE, tracked. "Unrecoverable"
-           -- is a claim about the LOCAL files; an S3 backup is a different key.
+           -- DESTROY(reconciler-archive-source-gone): guarded by RESTORABLE_S. Tombstone
+           -- only when nothing can restore the box: no CAS stop-snapshot, no
+           -- completed S3 backup, and no archive tarball from an earlier archive
+           -- (a failed-start row with archive_s3_key is unarchived by /start;
+           -- storageLeakReap.ts reaps the backup of an archived box that holds
+           -- one, so the tarball must count here on its own).
+           -- "Unrecoverable" is a claim about the LOCAL files.
            deleted_at = CASE
-             WHEN l.status <> 'done' AND l.error_message ILIKE '%cannot stat%' THEN NOW()
+             WHEN l.status <> 'done' AND l.error_message ILIKE '%cannot stat%' AND NOT ${RESTORABLE_S}
+                  AND s.archive_s3_key IS NULL THEN NOW()
              ELSE s.deleted_at END,
            stopped_at = COALESCE(s.stopped_at, NOW()),
+           -- The archive's age for the memory drop (archiveMemoryDrop.ts), on
+           -- both arms that land 'archived' above, as the completion stamps it.
+           archived_at = CASE
+             WHEN l.status = 'done' THEN NOW()
+             WHEN l.error_message ILIKE '%cannot stat%' AND ${snapRefsRestorable('s')} THEN NOW()
+             ELSE s.archived_at END,
            error_message = CASE
+             WHEN l.status <> 'done' AND l.error_message ILIKE '%cannot stat%' AND ${snapRefsRestorable('s')}
+               THEN 'archive source gone on host; kept as archived — restorable from its CAS stop-snapshot'
+             WHEN l.status <> 'done' AND l.error_message ILIKE '%cannot stat%' AND ${RESTORABLE_S}
+               THEN 'archive source gone on host; kept (not deleted) — restorable from its completed S3 backup'
+             WHEN l.status <> 'done' AND l.error_message ILIKE '%cannot stat%' AND s.archive_s3_key IS NOT NULL
+               THEN 'archive source gone on host; kept (not deleted) — restorable from its earlier archive tarball'
              WHEN l.status <> 'done' AND l.error_message ILIKE '%cannot stat%'
                THEN 'archive failed: sandbox files no longer exist on host (data lost) — terminalized to stop the retry loop'
              ELSE s.error_message END
@@ -4701,28 +5841,42 @@ export async function reconcileDriftedTombstones(): Promise<void> {
   // DESTROY(reconciler-drifted-tombstone): UNSAFE, tracked. It authors no
   // tombstone, but it is the step that turns ANY tombstone — however wrongly
   // minted upstream — into an irreversible on-disk purge.
-  const del = await db.execute(sql`
-    UPDATE ${sandboxes} s
-       SET state = 'deleted', stopped_at = COALESCE(s.stopped_at, NOW())
-     WHERE s.deleted_at IS NOT NULL
+  const drifted = sql`s.deleted_at IS NOT NULL
        AND s.state <> 'deleted'
        AND NOT EXISTS (
              SELECT 1 FROM ${hostCommands} hc
               WHERE hc.sandbox_id = s.id
                 AND hc.finished_at IS NULL)
        AND (s.host_id IS NULL OR EXISTS (
-             SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
-    RETURNING s.id, s.host_id
-  `) as any[];
-  for (const row of del) {
-    if (row.host_id) {
-      await enqueueHostCommand({
-        destroys: 'reconciler-drifted-tombstone',
-        hostId: row.host_id, sandboxId: row.id, op: 'sandbox.delete',
-        payload: { sandboxId: row.id },
-      }).catch(() => {});
+             SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))`;
+  const rows = await db.execute(sql`SELECT s.id FROM ${sandboxes} s WHERE ${drifted}`) as Array<{ id: string }>;
+  for (const { id } of rows) {
+    // Both or neither: no pass looks at a row that is 'deleted' already, so one
+    // whose command was lost would stay without. One transaction a row: one that
+    // fails holds back no other, and is tried again in the next cycle.
+    try {
+      const row = await db.transaction(async (tx) => {
+        const [r] = await tx.execute(sql`
+          UPDATE ${sandboxes} s
+             SET state = 'deleted', stopped_at = COALESCE(s.stopped_at, NOW())
+           WHERE s.id = ${id} AND ${drifted}
+          RETURNING s.host_id
+        `) as Array<{ host_id: string | null }>;
+        if (r?.host_id) {
+          await enqueueHostCommand({
+            destroys: 'reconciler-drifted-tombstone',
+            hostId: r.host_id, sandboxId: id, op: 'sandbox.delete',
+            payload: { sandboxId: id },
+          }, tx);
+        }
+        return r;
+      });
+      if (!row) continue;
+      if (row.host_id) wakeHost(row.host_id);
+      console.log(`[reconciler] drift: deleted_at set + live state → deleted (purge enqueued): ${id}`);
+    } catch (e: any) {
+      console.warn(`[reconciler] drift: ${id} is still to be set to deleted: ${e?.message ?? e}`);
     }
-    console.log(`[reconciler] drift: deleted_at set + live state → deleted (purge enqueued): ${row.id}`);
   }
   // A failed resume may have run and written its disk before readiness failed.
   // An old archive key does not make that local disk disposable. Keep failed-start
@@ -4735,21 +5889,34 @@ export async function reconcileDriftedTombstones(): Promise<void> {
 // PT_RESTORE_MAX_ATTEMPTS (default 3), pick a different host and re-enqueue;
 // once exhausted, flip to terminal failed-start so the row stops occupying
 // scheduler capacity and surfaces clearly to the user.
+//
+// EVERY RESTORE ENDS. A retry needs a host that has not failed it, and a region
+// with one eligible host has none: the row kept its capacity, its 'restoring'
+// refused every new restore, and once the failed command aged out of
+// host_commands (7 days) this pass no longer saw it at all. So the retries also
+// have RESTORE_RETRY_WINDOW_MS from the first failure (metadata.restoreFailedSince,
+// cleared with the host list by the next restore), and a restore whose command is
+// gone counts as failed. So does one its host has not picked up in
+// RESTORE_PICKUP_MS, lost or heartbeating without polling. Only a command still
+// 'pending': one a host has claimed may be running, whatever the host's
+// heartbeat says, and ends by its report or its visibility timeout.
+const RESTORE_RETRY_WINDOW_MS = 30 * 60 * 1000;
+const RESTORE_PICKUP_MS = 10 * 60 * 1000;
+/** `metadata` without the last restore's failures: what a new restore starts from. */
+const freshRestoreMetadata = () => sql`COALESCE(metadata, '{}'::jsonb) - 'restoreFailedHosts' - 'restoreFailedSince'`;
+
 export async function reconcileRestoringFailures(): Promise<void> {
   const maxAttempts = parseInt(process.env.PT_RESTORE_MAX_ATTEMPTS ?? '3');
   const rows = await db.execute(sql`
-    WITH latest AS (
-      SELECT DISTINCT ON (sandbox_id) sandbox_id, status, error_message
-        FROM ${hostCommands}
-       WHERE sandbox_id IS NOT NULL
-         AND op = 'sandbox.restore_from_backup'
-       ORDER BY sandbox_id, created_at DESC
-    )
-    SELECT s.id, s.org_id, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region, s.runtime,
+    WITH latest AS (${latestCmdCte(sql`('restoring')`, sql`('sandbox.restore_from_backup')`, ['id', 'status', 'error_message', 'created_at'])})
+    SELECT s.id, s.org_id, s.host_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb, s.gpus, s.gpu_type, s.region, s.runtime,
            s.template_id, s.backup_s3_key,
-           s.metadata, l.error_message
+           s.metadata, extract(epoch from s.lifecycle_claimed_at)::text AS claim, l.id AS cmd_id, l.status AS cmd_status,
+           CASE WHEN l.id IS NULL THEN 'its restore command is no longer recorded'
+                WHEN l.status = 'pending' THEN ${`its host did not pick the restore up in ${RESTORE_PICKUP_MS / 60_000} minutes`}
+                ELSE l.error_message END AS error_message
       FROM ${sandboxes} s
-      JOIN latest l ON l.sandbox_id = s.id
+      LEFT JOIN latest l ON l.sandbox_id = s.id
      WHERE s.state = 'restoring'
        AND s.deleted_at IS NULL
        -- Region scope: the retarget UPDATE below is NOT state-guarded, so two
@@ -4758,7 +5925,10 @@ export async function reconcileRestoringFailures(): Promise<void> {
        -- the failover placed it in-region. Single-region → regionScope=true.
        AND (s.host_id IS NULL OR EXISTS (
              SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
-       AND l.status IN ${TERMINAL_STATUS_SQL}
+       AND (l.id IS NULL OR l.status IN ${TERMINAL_STATUS_SQL}
+            -- No verdict on a host's silence this process was not up to hear (heardSilenceFor).
+            OR (${heardSilenceFor(RESTORE_PICKUP_MS)} AND l.status = 'pending'
+                AND l.created_at < NOW() - (${RESTORE_PICKUP_MS / 1000} || ' seconds')::INTERVAL))
      LIMIT 50
   `);
   if (!(rows as any[]).length) return;
@@ -4768,7 +5938,22 @@ export async function reconcileRestoringFailures(): Promise<void> {
   const { templates: tpl } = await import('./db/schema');
 
   for (const row of (rows as any[])) {
+    // This restore, not a later one of the same sandbox.
+    const sameRestore = and(eq(sandboxes.id, row.id), eq(sandboxes.state, 'restoring'), isNull(sandboxes.deletedAt),
+      sql`${sandboxes.hostId} IS NOT DISTINCT FROM ${row.host_id}`,
+      sql`extract(epoch from ${sandboxes.lifecycleClaimedAt})::text IS NOT DISTINCT FROM ${row.claim}`);
+    // A command read as 'pending' is taken from its host in the transaction that acts on it, and only while it still
+    // is: a host that polled since is running the restore, so nothing here may move the sandbox.
+    const takeUnclaimed = async (tx: any) => {
+      if (row.cmd_status !== 'pending') return;
+      const taken = await tx.execute(sql`
+        UPDATE ${hostCommands} SET status = 'failed', finished_at = NOW(), error_message = ${row.error_message}
+         WHERE id = ${row.cmd_id} AND status = 'pending' RETURNING id`) as any[];
+      if (!taken.length) throw new Error('its host has picked the restore up meanwhile');
+    };
     const md = (row.metadata ?? {}) as any;
+    const failedSince = Number(md.restoreFailedSince) || Date.now();
+    const expired = Date.now() - failedSince >= RESTORE_RETRY_WINDOW_MS;
     const failedHosts: string[] = Array.isArray(md.restoreFailedHosts) ? md.restoreFailedHosts : [];
     if (row.host_id && !failedHosts.includes(row.host_id)) failedHosts.push(row.host_id);
     const lastError = row.error_message ?? '(no error_message)';
@@ -4776,10 +5961,20 @@ export async function reconcileRestoringFailures(): Promise<void> {
     // other fields a concurrent writer set on this row (tags, last_activity,
     // pool flags, etc.) while we overwrite only restoreFailedHosts. Read-
     // mutate-write would clobber those concurrent writes silently.
-    const mdPatch = JSON.stringify({ restoreFailedHosts: failedHosts });
+    const mdPatch = JSON.stringify({ restoreFailedHosts: failedHosts, restoreFailedSince: failedSince });
+    // An org whose GPU access ended starts nothing: the restore ends here, its GPU free for others.
+    const noGpuAccess = !!await gpuAccessRefusal({ orgId: row.org_id, gpus: row.gpus });
+    // Nor does one past its GPU limit, which was lowered under the restore: this one holds its GPU already.
+    const atLimit = noGpuAccess || expired || failedHosts.length >= maxAttempts ? null : await gpuLimitReached(row);
+    const why = noGpuAccess ? 'stopped, GPU access is off for this organization'
+      : atLimit ? `stopped, ${atLimit}`
+      : failedHosts.length >= maxAttempts ? `exhausted ${failedHosts.length} hosts`
+      : `found no other host in ${RESTORE_RETRY_WINDOW_MS / 60_000} minutes`;
 
-    if (failedHosts.length >= maxAttempts) {
+    if (failedHosts.length >= maxAttempts || expired || noGpuAccess || atLimit) {
+      let flipped = false;
       try {
+        const endedAt = new Date();
         await db.transaction(async (tx) => {
           // NO deletedAt. Three hosts failing one restore is far more often one
           // bad S3 object / kernel / CAS condition than three independent
@@ -4788,19 +5983,31 @@ export async function reconcileRestoringFailures(): Promise<void> {
           // worthless". Marking releases the capacity; the tombstone was what
           // then 404'd /restore-from-backup and fed the 30-day S3 reaper, so the
           // operator's one remaining lever was removed by the failure itself.
-          await tx.update(sandboxes).set({
+          //
+          // Only while the row is still the restore read above, on the same
+          // host: the SELECT is stale by now, and a DELETE or a restore that
+          // went on elsewhere owns the row (and its capacity) from then on.
+          const moved = await tx.update(sandboxes).set({
             state: 'failed-start',
-            errorMessage: `restore_from_backup exhausted ${failedHosts.length} hosts; last error: ${lastError}`
+            errorMessage: (failedHosts.length >= maxAttempts && !noGpuAccess
+              ? `restore_from_backup exhausted ${failedHosts.length} hosts` : `restore_from_backup ${why}`) + `; last error: ${lastError}`
               + ' (backup KEPT in S3 — retry with POST /v1/sandboxes/:id/restore-from-backup)',
-            stoppedAt: new Date(),
-            metadata: sql`COALESCE(metadata, '{}'::jsonb) || ${mdPatch}::jsonb`,
-          }).where(eq(sandboxes.id, row.id));
-          if (row.host_id) {
-            await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
+            stoppedAt: endedAt,
+            metadata: sql`COALESCE(metadata, '{}'::jsonb) || ${mdPatch}::jsonb ${atLimit ? sql`|| ${gpuLimitEndedMark(sql`${endedAt.toISOString()}::timestamptz`)}` : sql``}`,
+          }).where(sameRestore).returning({ id: sandboxes.id });
+          flipped = moved.length > 0;
+          if (flipped) await takeUnclaimed(tx);
+          if (flipped && row.host_id) {
+            await releaseCapacity(row.host_id, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0, tx);
           }
         });
       } catch (e: any) {
         console.warn(`[reconciler] restore-terminal for ${row.id} failed: ${e?.message ?? e}`);
+        continue;
+      }
+      if (!flipped) continue;
+      if (atLimit) {
+        await recordGpuLimit(row, `restore ${why}`);
         continue;
       }
       recordHostEvent({
@@ -4808,25 +6015,35 @@ export async function reconcileRestoringFailures(): Promise<void> {
         sandboxId: row.id,
         kind: 'restore_failed_terminal',
         severity: 'error',
-        message: `restore exhausted ${failedHosts.length} hosts`,
+        message: `restore ${why}`,
         context: { failedHosts, lastError },
       });
       continue;
     }
 
-    // Pick a fresh host. Skip if none available; we'll try next cycle.
+    // The window opens at the first failure, not at the first retry that finds a host.
+    if (!md.restoreFailedSince) await db.execute(sql`
+      UPDATE ${sandboxes} SET metadata = COALESCE(metadata, '{}'::jsonb) || ${mdPatch}::jsonb
+       WHERE ${sameRestore}`);
+    // Pick a fresh host. Skip if none available; we'll try next cycle, until the window closes.
+    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
+    if (!tplRow) continue;
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(row.id, db);
     const sched = await schedule({
-      cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      // Stay in the sandbox's host pool (src/hostPools.ts): a pooled box moves
+      // within its pool (spilling only if its fallback allows), an unpooled one
+      // never lands on a dedicated host.
+      ...(await poolPlacementForSandbox(row.id, db)),
+      cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), diskGb: row.disk_gb, gpus: row.gpus ?? 0, gpuType: row.gpu_type,
       // Re-place onto a host that can RUN this backend, not merely fit it.
       runtime: row.runtime,
       excludeHostIds: failedHosts,
       region: normalizeToPublicRegion(row.region) ?? undefined,   // stay in-region (region-local S3/volumes)
       minSecretPolicyV,
+      // Only a host that boots the template's guest kernel (guestKernel.ts).
+      guestKernel: tplRow.guestKernel,
     });
     if (!sched) continue;
-    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
-    if (!tplRow) continue;
     const prevHostId = row.host_id;
     // Atomic: release old capacity, retarget the row, enqueue the new cmd.
     // If anything throws, the tx rolls back so we don't end up with split
@@ -4834,11 +6051,13 @@ export async function reconcileRestoringFailures(): Promise<void> {
     // it; or a pending cmd on a host the row no longer references).
     try {
       await db.transaction(async (tx) => {
-        const [locked] = await tx.select({ state: sandboxes.state, hostId: sandboxes.hostId })
-          .from(sandboxes).where(eq(sandboxes.id, row.id)).for('update');
-        if (!locked || locked.state !== 'restoring' || locked.hostId !== prevHostId) {
+        // Of the backup it was read with: a newer one is restored by the next pass, which reads it.
+        const [locked] = await tx.select({ id: sandboxes.id }).from(sandboxes)
+          .where(and(sameRestore, sql`${sandboxes.backupS3Key} IS NOT DISTINCT FROM ${row.backup_s3_key}`)).for('update');
+        if (!locked) {
           throw new Error('sandbox restore generation changed before retry admission');
         }
+        await takeUnclaimed(tx);
         if (prevHostId) {
           await releaseCapacity(prevHostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
         }
@@ -4847,6 +6066,7 @@ export async function reconcileRestoringFailures(): Promise<void> {
           vsockCid: sched.vsockCid,
           internalIp: null,
           errorMessage: null,
+          lifecycleClaimedAt: sql`NOW()`,
           metadata: sql`COALESCE(metadata, '{}'::jsonb) || ${mdPatch}::jsonb`,
         }).where(eq(sandboxes.id, row.id));
         await enqueueHostCommand({
@@ -4855,7 +6075,7 @@ export async function reconcileRestoringFailures(): Promise<void> {
           op: 'sandbox.restore_from_backup',
           payload: {
             sandboxId: row.id, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
-            cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
+            cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), gpus: row.gpus ?? 0,
             kernelPath: (tplRow as any).kernelPath,
           },
         }, tx);
@@ -4864,7 +6084,7 @@ export async function reconcileRestoringFailures(): Promise<void> {
       // enqueueHostCommand stays silent (the row is invisible until COMMIT). Signal here.
       wakeHost(sched.hostId);
     } catch (e: any) {
-      await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      await releaseCapacity(sched.hostId, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0).catch(() => {});
       console.warn(`[reconciler] restore-retry for ${row.id} failed: ${e?.message ?? e}`);
       continue;
     }
@@ -4911,7 +6131,7 @@ export async function reconcileRestoringFailures(): Promise<void> {
 // template clones in ~2 s on a host that is not saturated. Retrying is the whole
 // point of failing fast, and the pass below excludes the host that refused, so
 // the retry cannot land back on the saturated one.
-const BOOT_RETRYABLE_RE = /in-VM agent didn'?t respond|vsock.*(unreachable|no such file)|ch api\.sock never|reflink capacity exhausted/i;
+const BOOT_RETRYABLE_RE = /in-VM agent didn'?t respond|vsock.*(unreachable|no such file)|ch api\.sock never|reflink capacity exhausted|gpu_host_unsupported|gpu_type_mismatch/i;
 export async function reconcileFailedColdBoots(): Promise<void> {
   const maxAttempts = parseInt(process.env.PT_BOOT_MAX_ATTEMPTS ?? '3');
   if (maxAttempts <= 0) return;
@@ -4920,16 +6140,11 @@ export async function reconcileFailedColdBoots(): Promise<void> {
   // yet user-deleted-for-good (we set deleted_at ourselves only on exhaustion,
   // and we scan a bounded recent window so we never resurrect an old row).
   const rows = await db.execute(sql`
-    WITH latest AS (
-      SELECT DISTINCT ON (sandbox_id) sandbox_id, op, status, error_message
-        FROM ${hostCommands}
-       WHERE sandbox_id IS NOT NULL
-         AND op IN ('sandbox.create','sandbox.restore_clone')
-       ORDER BY sandbox_id, created_at DESC
-    )
-    SELECT s.id, s.host_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.region, s.vsock_cid, s.runtime,
-           s.template_id, s.env_vars, s.metadata, s.error_message,
+    WITH latest AS (${latestCmdCte(sql`('failed-start')`, sql`('sandbox.create','sandbox.restore_clone')`, ['op', 'status', 'error_message'])})
+    SELECT s.id, s.host_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb, s.gpus, s.gpu_type, s.region, s.vsock_cid, s.runtime,
+           s.org_id, s.template_id, s.env_vars, s.metadata, s.error_message,
            s.started_at, s.backup_s3_key, s.archive_s3_key, s.snap_refs_rootfs_key,
+           ${FAILURE_SQL} AS failure,
            l.op AS cmd_op, l.error_message AS cmd_error
       FROM ${sandboxes} s
       JOIN latest l ON l.sandbox_id = s.id
@@ -4940,6 +6155,20 @@ export async function reconcileFailedColdBoots(): Promise<void> {
        AND l.op = 'sandbox.create'
        AND l.status IN ${TERMINAL_STATUS_SQL}
        AND s.stopped_at > NOW() - INTERVAL '10 minutes'
+       AND NOT ${GPU_LIMIT_ENDED_SQL}
+       -- Only a sandbox that never ran. The latest CREATE is not the latest
+       -- command: a box created hours ago whose resume or unarchive just
+       -- failed matched too, and was cold-booted from its template on another
+       -- host, its own disk and memory discarded (and its volume mounts left
+       -- pointing at the host the failed start had chosen).
+       AND s.started_at IS NULL
+       AND s.archive_s3_key IS NULL
+       AND s.snap_refs_rootfs_key IS NULL
+       -- An org whose GPU access ended starts nothing: its sandboxes stay as they are, restorable once access is back.
+       AND ${gpuBootAllowedSql()}
+       -- A create with a gpu_type was admitted for the host its template is pinned to, and goes to no other.
+       AND (s.gpu_type IS NULL OR NOT EXISTS (
+             SELECT 1 FROM templates t WHERE t.id = s.template_id AND t.host_id IS NOT NULL))
      LIMIT 50
   `);
   if (!(rows as any[]).length) return;
@@ -4969,12 +6198,12 @@ export async function reconcileFailedColdBoots(): Promise<void> {
       // DESTROY(reconciler-coldboot-exhausted): gated on neverHeldData — the
       // tombstone is only stamped on a row with no backup, no archive, no snap
       // ref and no started_at.
-      await db.update(sandboxes).set({
+      const ended = await db.update(sandboxes).set({
         errorMessage: `cold-boot exhausted ${failedHosts.length} host(s); last error: ${String(lastError).slice(0, 300)}`,
         ...(neverHeldData(row) ? { deletedAt: new Date() } : {}),
         metadata: sql`COALESCE(metadata, '{}'::jsonb) || ${mdPatch}::jsonb`,
-      }).where(and(eq(sandboxes.id, row.id), eq(sandboxes.state, 'failed-start'))).catch(() => {});
-      recordHostEvent({
+      }).where(sameFailure(row)).returning({ id: sandboxes.id }).catch(() => []);
+      if (ended.length) recordHostEvent({
         hostId: row.host_id ?? 'unknown', sandboxId: row.id,
         kind: 'boot_failed_terminal', severity: 'error',
         message: `cold-boot exhausted ${failedHosts.length} host(s)`,
@@ -4983,22 +6212,42 @@ export async function reconcileFailedColdBoots(): Promise<void> {
       continue;
     }
 
+    const endAtLimit = (ex: any, why: string) => endAtGpuLimit(ex, row,
+      `not booted on another host: ${why}. Stop a sandbox with GPUs, then create this one again`);
+    let atLimit = await gpuLimitReached(row);
+    if (atLimit) {
+      if (await endAtLimit(db, atLimit)) await recordGpuLimit(row, `failed boot not retried on another host: ${atLimit}`);
+      continue;
+    }
+
     // Pick a host that hasn't already failed this boot.
+    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
+    if (!tplRow) continue;
     const minSecretPolicyV = await requiredSecretPolicyVForSandbox(row.id, db);
+    // The guest's RAM: a burst RAM create's retry boots at its burst_ram_mb again (scheduler.ts guestRamMb).
+    const guestRam = guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null });
     const sched = await schedule({
-      cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+      // Stay in the sandbox's host pool (src/hostPools.ts): a pooled box moves
+      // within its pool (spilling only if its fallback allows), an unpooled one
+      // never lands on a dedicated host.
+      ...(await poolPlacementForSandbox(row.id, db)),
+      cpu: row.cpu, ramMb: guestRam, diskGb: row.disk_gb, gpus: row.gpus ?? 0, gpuType: row.gpu_type,
       // Re-place onto a host that can RUN this backend, not merely fit it.
       runtime: row.runtime,
       excludeHostIds: failedHosts,
       region: normalizeToPublicRegion(row.region) ?? undefined,   // stay in-region (region-local S3/volumes)
       minSecretPolicyV,
+      // A cold boot from the template: only a host that boots its guest kernel
+      // (guestKernel.ts). With none free the row stays failed-start.
+      guestKernel: tplRow.guestKernel,
     });
     if (!sched) continue; // no other host free this cycle — try again next cycle
-    const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
-    if (!tplRow) continue;
     const prevHostId = row.host_id;
+    let claimed = false, ended = false;
     try {
-      await db.transaction(async (tx) => {
+      claimed = await db.transaction(async (tx) => {
+        atLimit = await gpuLimitReachedLocked(tx, row); // the last GPU can be taken since the check above
+        if (atLimit) { ended = await endAtLimit(tx, atLimit); return false; }
         // Flip state so a stale duplicate completion from the OLD host can't
         // win against the retry (the state WHERE guards the update).
         const moved = await tx.update(sandboxes).set({
@@ -5008,15 +6257,18 @@ export async function reconcileFailedColdBoots(): Promise<void> {
           internalIp: null,
           errorMessage: null,
           stoppedAt: null,
+          lifecycleClaimedAt: sql`NOW()`,
           metadata: sql`COALESCE(metadata, '{}'::jsonb) || ${mdPatch}::jsonb`,
-        }).where(and(eq(sandboxes.id, row.id), eq(sandboxes.state, 'failed-start'))).returning({ id: sandboxes.id });
-        if (!moved.length) return; // someone else moved it — skip enqueue
+        }).where(sameFailure(row)).returning({ id: sandboxes.id });
+        if (!moved.length) return false; // someone else moved it, or it failed again — skip enqueue
         await enqueueHostCommand({
           hostId: sched.hostId,
           sandboxId: row.id,
           op: 'sandbox.create',
           payload: {
-            sandboxId: row.id, cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+            sandboxId: row.id, cpu: row.cpu, ramMb: guestRam, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+            // The retry is the create's cold boot again: the org's burst vCPUs for its template (seedBaker.ts).
+            ...burstColdPayloadFor(row.org_id, tplRow, row.cpu, row.gpus, row.runtime),
             vsockCid: sched.vsockCid,
             kernelPath: (tplRow as any).kernelPath, rootfsPath: (tplRow as any).rootfsPath,
             envVars: row.env_vars ?? {},
@@ -5025,14 +6277,19 @@ export async function reconcileFailedColdBoots(): Promise<void> {
             totalSizeBytes: (tplRow as any).totalSizeBytes ?? undefined,
           },
         }, tx);
+        return true;
       });
-      // POST-COMMIT WAKE: the enqueue above runs inside the transaction, so
-      // enqueueHostCommand stays silent (row invisible until COMMIT). Signal here.
-      wakeHost(sched.hostId);
     } catch (e: any) {
       console.warn(`[reconciler] boot-retry for ${row.id} failed: ${e?.message ?? e}`);
+    }
+    if (!claimed) {
+      await releaseCapacity(sched.hostId, row.cpu, guestRam, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      if (ended) await recordGpuLimit(row, `failed boot not retried on another host: ${atLimit}`);
       continue;
     }
+    // POST-COMMIT WAKE: the enqueue above runs inside the transaction, so
+    // enqueueHostCommand stays silent (row invisible until COMMIT). Signal here.
+    wakeHost(sched.hostId);
     recordHostEvent({
       hostId: sched.hostId, sandboxId: row.id,
       kind: 'boot_retry', severity: 'warn',
@@ -5145,11 +6402,13 @@ export const BUILD_HOST_LOSS_EXTRA_ATTEMPTS = safeIntEnv('PT_BUILD_HOST_LOSS_MAX
 // (so a permanently-capacity-starved region still surfaces the failure instead
 // of polling forever). Separate from the retry budget on purpose — one bounds
 // "how many host deaths we survive", this bounds "how long we wait for capacity".
-export const BUILD_CAPACITY_WAIT_MS = safeIntEnv('PT_BUILD_CAPACITY_WAIT_MS', 20 * 60_000, { min: 60_000, max: 6 * 3600_000 });
+const BUILD_CAPACITY_WAIT_MS = safeIntEnv('PT_BUILD_CAPACITY_WAIT_MS', 20 * 60_000, { min: 60_000, max: 6 * 3600_000 });
 
 // Exported for the integration test harness (reconciler.buildhostloss.int.test.ts),
 // same rationale as reconcileStuckTransitions above.
 export async function reconcileWedgedTemplateBuilds(): Promise<void> {
+  // No host-loss verdict on silence this CP did not hear (see listeningSinceMs).
+  if (!heardSilenceFor(HOST_LOST_GRACE_MS)) return;
   // Candidates: a live (pending/in_progress) build command, targeting a
   // template that's still 'building', whose host has been 'lost' past the
   // shared grace period. sandbox_id IS NULL is characteristic of every
@@ -5179,6 +6438,7 @@ export async function reconcileWedgedTemplateBuilds(): Promise<void> {
        AND hc.status = 'pending'
        AND t.state = 'building'
        AND h.state = 'lost'
+       AND NOT ${waitsForAHost('h')} -- reconcileQueuedBuilds' and failBuildsWithoutHost's
        AND ${regionScope(sql`h.region`)}
        AND h.last_heartbeat < NOW() - (${HOST_LOST_GRACE_MS / 1000} || ' seconds')::INTERVAL
      LIMIT 50
@@ -5214,7 +6474,7 @@ export async function reconcileWedgedTemplateBuilds(): Promise<void> {
     // terminalized command's payload below). A public build has no secret.
     const carriedSecret = BUILD_SECRET_PAYLOAD_FIELDS.some((f) => {
       const v = (row.payload as Record<string, unknown> | null)?.[f];
-      return typeof v === 'string' && v.length > 0;
+      return typeof v === 'string' ? v.length > 0 : !!v && Object.keys(v).length > 0;
     });
 
     // Region scope for the replacement pick (control-plane boundary). NEVER fall
@@ -5226,8 +6486,11 @@ export async function reconcileWedgedTemplateBuilds(): Promise<void> {
     // scoped h.region to this CP's datacenters).
     const replacementRegion = row.template_region ?? row.dead_host_region ?? undefined;
     const budgetLeft = attemptsSoFar < maxTotal;
+    const needs = hostNeeds(row.payload);
     const host = budgetLeft && !carriedSecret
-      ? await pickHealthyBuildHost(replacementRegion, deadHostId)
+      ? await pickHealthyBuildHost(replacementRegion, deadHostId, {
+          ...needs, avoidHostIds: [...needs.avoidHostIds, ...await lineageAvoidHosts(row.org_id, row.template_name)],
+        })
       : null;
 
     // The atomic claim: terminalize the stuck command, conditional on it STILL
@@ -5378,9 +6641,11 @@ export async function reconcileWedgedTemplateBuilds(): Promise<void> {
 //       inflightBuilders set from the dead process is gone too, so the
 //       new CP's reconciler safely sweeps.
 // Active builds in *this* process are excluded via inflightBuilders so we
-// don't race a healthy build during the microsecond gap between its two
-// cmd enqueues.
-async function reconcileSnapshotBuilderRows(): Promise<void> {
+// don't race a healthy build during the gap between its two cmd enqueues;
+// builds driven by ANY process are excluded by their metadata.builderAliveAt
+// heartbeat (seedBaker.ts stampBuilderAlive), which stops when that process
+// dies. 90 s = three missed BUILDER_HEARTBEAT_MS beats.
+export async function reconcileSnapshotBuilderRows(): Promise<void> {
   const active = [...inflightBuilders];
   const activeArr = active.length ? `{${active.join(',')}}` : '{}';
   // DESTROY(reconciler-snapshot-builder): scoped to snapshotBuilder='true' — a
@@ -5394,6 +6659,7 @@ async function reconcileSnapshotBuilderRows(): Promise<void> {
        AND (s.host_id IS NULL OR EXISTS (
              SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
        AND s.id <> ALL(${activeArr}::text[])
+       AND COALESCE((s.metadata->>'builderAliveAt')::timestamptz < NOW() - INTERVAL '90 seconds', true)
        AND NOT EXISTS (
          SELECT 1 FROM ${hostCommands} hc
           WHERE hc.sandbox_id = s.id
@@ -5481,7 +6747,10 @@ export const PT_BUILD_STALL_TIMEOUT_MS = safeIntEnv('PT_BUILD_STALL_TIMEOUT_MS',
 // supervisor is gone, not just quiet), but a host-agent restart is a normal,
 // frequent event (32 in 8 days on prod), so give a restart room to resume
 // before declaring the build dead.
-export const PT_BUILD_ABANDON_TIMEOUT_MS = safeIntEnv('PT_BUILD_ABANDON_TIMEOUT_MS', 1_200_000, { min: 120_000, max: 12 * 3600_000 });
+// Case (C) below: a delivered build that never sent a heartbeat. Longer than the
+// host's 15 min build-context download, which runs before the first heartbeat.
+export const PT_BUILD_START_GRACE_MS = safeIntEnv('PT_BUILD_START_GRACE_MS', 1_800_000, { min: 300_000, max: 6 * 3600_000 });
+const PT_BUILD_ABANDON_TIMEOUT_MS = safeIntEnv('PT_BUILD_ABANDON_TIMEOUT_MS', 1_200_000, { min: 120_000, max: 12 * 3600_000 });
 
 // ENFORCEMENT GATE for the stall-detector (Phase-5 rollout control, 2026-07-23).
 // The redesigned detector distinguishes PROGRESS (build_last_output_at — stamped
@@ -5536,6 +6805,10 @@ export function stallEnforcementEnabled(): boolean {
 }
 
 export async function reconcileStalledTemplateBuilds(): Promise<void> {
+  // Every case below judges staleness of what the host REPORTS (output, build
+  // heartbeat, first heartbeat after pickup). Reports this CP was not running to
+  // receive are not staleness (see listeningSinceMs): wait out the longest window.
+  if (!heardSilenceFor(Math.max(PT_BUILD_STALL_TIMEOUT_MS, PT_BUILD_ABANDON_TIMEOUT_MS, PT_BUILD_START_GRACE_MS))) return;
   // Candidates: template still 'building', a live PRODUCING host_command whose
   // host is provably alive (not 'lost'), whose PROGRESS (build_last_output_at)
   // is stale past the threshold WHILE its supervisor is still LIVE
@@ -5564,7 +6837,8 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
     SELECT t.id AS template_id, t.org_id, t.name AS template_name,
            hc.id AS cmd_id, hc.host_id AS host_id,
            EXTRACT(EPOCH FROM (NOW() - t.build_last_output_at))::int    AS progress_age_s,
-           EXTRACT(EPOCH FROM (NOW() - t.build_last_heartbeat_at))::int AS heartbeat_age_s
+           EXTRACT(EPOCH FROM (NOW() - t.build_last_heartbeat_at))::int AS heartbeat_age_s,
+           (t.build_last_heartbeat_at IS NULL AND t.build_last_output_at IS NULL) AS never_started
       FROM templates t
       JOIN ${hostCommands} hc
         ON hc.payload->>'templateId' = t.id
@@ -5573,13 +6847,12 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
       JOIN ${hosts} h ON h.id = hc.host_id
      WHERE t.state = 'building'
        AND h.state <> 'lost'
-       AND t.build_last_output_at IS NOT NULL
-       AND t.build_last_heartbeat_at IS NOT NULL
        AND (
          -- (A) WEDGED CHILD, LIVE SUPERVISOR. The agent is still heartbeating
          -- for this build but the build itself has produced nothing: a hung
          -- fetch, a runaway RUN. The original case.
-         (    t.build_last_heartbeat_at > NOW() - (${PT_BUILD_STALL_TIMEOUT_MS / 1000} || ' seconds')::INTERVAL
+         (    t.build_last_output_at IS NOT NULL AND t.build_last_heartbeat_at IS NOT NULL
+          AND t.build_last_heartbeat_at > NOW() - (${PT_BUILD_STALL_TIMEOUT_MS / 1000} || ' seconds')::INTERVAL
           AND t.build_last_output_at    < NOW() - (${PT_BUILD_STALL_TIMEOUT_MS / 1000} || ' seconds')::INTERVAL)
          -- (B) SUPERVISOR GONE, HOST ALIVE. The heartbeat itself stopped while
          -- the host kept running — a host-agent restart (deploy, roll, crash)
@@ -5590,7 +6863,19 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
          -- and the matching host-side podman orphans were 4.0-6.3 DAYS old).
          -- A longer grace than (A) so a brief restart blip cannot terminalize a
          -- build that was about to resume reporting.
-         OR   t.build_last_heartbeat_at < NOW() - (${PT_BUILD_ABANDON_TIMEOUT_MS / 1000} || ' seconds')::INTERVAL
+         OR (     t.build_last_output_at IS NOT NULL
+              AND t.build_last_heartbeat_at < NOW() - (${PT_BUILD_ABANDON_TIMEOUT_MS / 1000} || ' seconds')::INTERVAL)
+         -- (C) DELIVERED, NEVER STARTED. The host acked the build and never sent
+         -- one heartbeat. With the claim capped at the host's build slots
+         -- (hostCommandClaim.ts) a delivered build starts at once, so silence
+         -- past the grace (which covers the context download) means it never
+         -- will. Before this case nothing reaped it short of the 100 min
+         -- visibility timeout (PROD 2026-10-24).
+         -- Both columns NULL: an old agent's running build still streams output
+         -- (build_last_output_at), so this cannot catch one.
+         OR (     t.build_last_heartbeat_at IS NULL AND t.build_last_output_at IS NULL
+              AND hc.status = 'in_progress' AND hc.acked_at IS NOT NULL
+              AND hc.picked_at < NOW() - (${PT_BUILD_START_GRACE_MS / 1000} || ' seconds')::INTERVAL)
        )
        AND ${regionScope(sql`h.region`)}
      LIMIT 50
@@ -5599,6 +6884,8 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
 
   const { recordHostEvent } = await import('./hostEvents');
   const graceMin = Math.round(PT_BUILD_STALL_TIMEOUT_MS / 60_000);
+  const startGraceMin = Math.round(PT_BUILD_START_GRACE_MS / 60_000);
+  const neverStartedNote = `[reconcile: build delivered but no heartbeat for > ${startGraceMin} min — the host never started it]`;
 
   for (const row of (rows as any[])) {
     // OBSERVE-ONLY (rollout gate): enforcement globally disabled → detect + emit
@@ -5623,8 +6910,8 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
     // can win this UPDATE. A lost race just `continue`s (idempotent).
     const claimed = await db.execute(sql`
       UPDATE ${hostCommands}
-         SET status = 'failed', finished_at = NOW(),
-             error_message = COALESCE(error_message || ' ', '') || '[reconcile: build produced no output for > ' || ${graceMin} || ' min on a live host — stalled/wedged build]'
+         SET status = 'failed', finished_at = NOW(), payload = ${ENDED_PAYLOAD_SQL},
+             error_message = COALESCE(error_message || ' ', '') || ${row.never_started ? neverStartedNote : `[reconcile: build produced no output for > ${graceMin} min on a live host — stalled/wedged build]`}
        WHERE id = ${row.cmd_id} AND status IN ('pending', 'in_progress')
        RETURNING id
     `);
@@ -5639,8 +6926,9 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
     const failedTpl = await dbGlobal.execute(sql`
       UPDATE templates
          SET state = 'failed',
-             build_logs = COALESCE(NULLIF(build_logs, ''), '')
-               || E'\n[reconcile] build produced no output for > ' || ${graceMin} || E' min while the host stayed live — terminalized as a stalled/wedged build (see host_commands for the underlying command).'
+             build_logs = COALESCE(NULLIF(build_logs, ''), '') || E'\n' || ${row.never_started
+               ? `${neverStartedNote} — terminalized so callers stop polling (see host_commands for the underlying command).`
+               : `[reconcile] build produced no output for > ${graceMin} min while the host stayed live — terminalized as a stalled/wedged build (see host_commands for the underlying command).`}
        WHERE id = ${row.template_id} AND state = 'building'
       RETURNING id
     `);
@@ -5666,9 +6954,11 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
     }
     recordHostEvent({
       hostId: row.host_id,
-      kind: 'template_build_stalled',
+      kind: row.never_started ? 'template_build_never_started' : 'template_build_stalled',
       severity: 'error',
-      message: `template ${row.template_name} build produced no output for > ${graceMin} min on a live host — terminalized to failed`,
+      message: row.never_started
+        ? `template ${row.template_name} build was delivered and never started (no heartbeat in ${startGraceMin} min) — terminalized to failed`
+        : `template ${row.template_name} build produced no output for > ${graceMin} min on a live host — terminalized to failed`,
       context: { templateId: row.template_id, orgId: row.org_id, name: row.template_name },
       dedupeWithinMinutes: 60,
     });
@@ -5719,9 +7009,10 @@ export async function reconcileStalledTemplateBuilds(): Promise<void> {
 export async function restoreLostStopSnap(): Promise<void> {
   const STALE_MULTIPLIER = parseFloat(process.env.PT_BACKUP_STALE_MULTIPLIER ?? '1.5');
   const rows = await db.execute(sql`
-    SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb, s.gpus, s.runtime,
+    SELECT s.id, s.org_id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb, s.gpus, s.gpu_type, s.runtime,
            s.region, s.backup_s3_key,
-           s.last_backup_at, s.backup_interval_min, s.snap_refs_generation
+           s.last_backup_at, s.backup_interval_min, s.snap_refs_generation, s.error_message,
+           ${FAILURE_SQL} AS failure
       FROM ${sandboxes} s
      WHERE s.state = 'failed-start'
        AND s.deleted_at IS NULL
@@ -5742,7 +7033,11 @@ export async function restoreLostStopSnap(): Promise<void> {
        -- only it.
        AND (s.error_message LIKE '%stop-meta%'
             OR s.error_message LIKE '%A backup exists but is%')
+       AND NOT ${GPU_LIMIT_ENDED_SQL}
        AND ${regionScope(sql`s.region`)}
+       AND NOT ${LIVE_EXCLUSIVE_MOUNT_SQL}
+       -- An org whose GPU access ended starts nothing: its sandboxes stay as they are, restorable once access is back.
+       AND ${gpuBootAllowedSql()}
      LIMIT 20
   `);
   if (!(rows as any[]).length) return;
@@ -5770,58 +7065,71 @@ export async function restoreLostStopSnap(): Promise<void> {
           `stop snapshot was lost (the stop could not snapshot this VM), so this sandbox cannot resume ` +
           `where it left off. A backup exists but is ${age} — restoring it would discard everything since. ` +
           `Not done automatically: restore explicitly if that trade-off is acceptable.`,
-      }).where(and(eq(sandboxes.id, sbxId), eq(sandboxes.state, 'failed-start')));
+      }).where(sameFailure(row));
       console.warn(`[reconciler] lost stop-snap ${sbxId}: backup ${age} — refusing to auto-restore`);
       continue;
     }
-
-    const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
-    const sched = await schedule({
-      cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
-      // Re-place onto a host that can RUN this backend, not merely fit it.
-      runtime: row.runtime,
-      region: normalizeToPublicRegion(row.region) ?? undefined,
-      minSecretPolicyV,
-    });
-    if (!sched) {
-      console.warn(`[reconciler] lost stop-snap ${sbxId}: no capacity — will retry`);
+    const endAtLimit = (ex: any, why: string) => endAtGpuLimit(ex, row,
+      `stop snapshot was lost, so this sandbox cannot resume where it left off. Its backup was not restored: ${why}. ${FREE_A_GPU}`);
+    let atLimit = await gpuLimitReached(row);
+    if (atLimit) {
+      if (await endAtLimit(db, atLimit)) await recordGpuLimit(row, `not restored from its backup: ${atLimit}`);
       continue;
     }
+
+    // The template first: its guest kernel bounds the hosts this can go to.
     const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
     if (!tplRow) {
       console.warn(`[reconciler] lost stop-snap ${sbxId}: template ${row.template_id} missing — skipping`);
       continue;
     }
-    let claimed = false;
+    const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
+    const sched = await schedule({
+      // Stay in the sandbox's host pool (src/hostPools.ts): a pooled box moves
+      // within its pool (spilling only if its fallback allows), an unpooled one
+      // never lands on a dedicated host.
+      ...(await poolPlacementForSandbox(sbxId, db)),
+      cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), diskGb: row.disk_gb, gpus: row.gpus ?? 0, gpuType: row.gpu_type,
+      // Re-place onto a host that can RUN this backend, not merely fit it.
+      runtime: row.runtime,
+      region: normalizeToPublicRegion(row.region) ?? undefined,
+      minSecretPolicyV,
+      guestKernel: tplRow.guestKernel,
+    });
+    if (!sched) {
+      console.warn(`[reconciler] lost stop-snap ${sbxId}: no capacity — will retry`);
+      continue;
+    }
+    let claimed = false, ended = false;
     try {
       await db.transaction(async (tx) => {
-        const [locked] = await tx.select({ state: sandboxes.state, hostId: sandboxes.hostId })
-          .from(sandboxes).where(and(eq(sandboxes.id, sbxId), sql`${sandboxes.deletedAt} IS NULL`)).for('update');
-        if (!locked || locked.state !== 'failed-start') return;
-        if (locked.hostId) {
-          await releaseCapacity(locked.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
-        }
-        await tx.update(sandboxes).set({
-          state: 'restoring', errorMessage: null, prevHostId: locked.hostId,
-          hostId: sched.hostId, vsockCid: sched.vsockCid, internalIp: null,
-        }).where(eq(sandboxes.id, sbxId));
+        atLimit = await gpuLimitReachedLocked(tx, row); // the last GPU can be taken since the check above
+        if (atLimit) { ended = await endAtLimit(tx, atLimit); return; }
+        if (!await backupStillGood(tx, row, STALE_MULTIPLIER, false)) return;
+        // Nothing to release: what made it 'failed-start' gave its room back.
+        const moved = await tx.update(sandboxes).set({
+          state: 'restoring', errorMessage: null, prevHostId: row.host_id, metadata: freshRestoreMetadata(),
+          hostId: sched.hostId, vsockCid: sched.vsockCid, internalIp: null, lifecycleClaimedAt: sql`NOW()`,
+        }).where(sameFailure(row)).returning({ id: sandboxes.id });
+        if (!moved.length) return;
         await enqueueHostCommand({
           hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
           payload: {
             sandboxId: sbxId, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
-            cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
+            cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), gpus: row.gpus ?? 0,
             kernelPath: (tplRow as any).kernelPath,
           },
         }, tx);
         claimed = true;
       });
     } catch (error: any) {
-      await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      await releaseCapacity(sched.hostId, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0).catch(() => {});
       console.warn(`[reconciler] lost stop-snap ${sbxId}: admission failed — ${error?.message ?? error}`);
       continue;
     }
     if (!claimed) {
-      await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      await releaseCapacity(sched.hostId, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0).catch(() => {});
+      if (ended) await recordGpuLimit(row, `not restored from its backup: ${atLimit}`);
       continue;
     }
     wakeHost(sched.hostId);
@@ -5839,11 +7147,40 @@ export async function restoreLostStopSnap(): Promise<void> {
 }
 
 
+/** The host `h` is lost, in this region, for longer than a blip. */
+const lostHostSql = () => sql`h.state = 'lost' AND ${regionScope(sql`h.region`)}
+       AND h.last_heartbeat < NOW() - (${HOST_LOST_GRACE_MS / 1000} || ' seconds')::INTERVAL`;
+/** The host of sandbox `id` is given up: the verdict on which reconcileLostHostSandboxes takes its sandboxes off it. */
+export const onLostHostSql = (id: SQL): SQL<boolean> => (heardSilenceFor(HOST_LOST_GRACE_MS)
+  ? sql<boolean>`EXISTS (SELECT 1 FROM sandboxes ls JOIN hosts h ON h.id = ls.host_id WHERE ls.id = ${id} AND ${lostHostSql()})` : sql<boolean>`false`);
+
+/** Run `take`, which moves the sandbox off its lost host and answers the rows it took, with the end of the boots that
+ *  host still held (endBootsOnLostHost). A take that found the row moved by something else, or the host back by the
+ *  time it held the locks, changes nothing. The host last: a completion locks command, sandbox, host. */
+async function takeOffLostHost(row: { id: string; host_id: string; gpus: number | null }, take: (tx: any) => Promise<any>): Promise<any[]> {
+  const notOurs = new Error('row moved');
+  try {
+    return await db.transaction(async (tx) => {
+      await endBootsOnLostHost(tx, row);
+      const rows = await take(tx) as any[];
+      if (!rows.length) throw notOurs;
+      const lost = await tx.execute(sql`SELECT 1 FROM hosts h WHERE h.id = ${row.host_id} AND ${lostHostSql()} FOR SHARE`) as any[];
+      if (!lost.length) throw notOurs;
+      return rows;
+    });
+  } catch (e) {
+    if (e === notOurs) return [];
+    throw e;
+  }
+}
+
 // §1.5 Host-loss auto-failover, extracted from cycle() so the settlement it
 // now performs can be driven directly by a test. Behaviour is unchanged: the
 // cycle calls it in the same place, and everything it touches was already
 // module scope.
 export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<void> {
+  // No host-loss verdict on silence this CP did not hear (see listeningSinceMs).
+  if (!heardSilenceFor(HOST_LOST_GRACE_MS)) return;
   // `sandboxId` is optional and defaults to fleet-wide: production (cycle(), §1.5)
   // calls it with no argument and behaves exactly as before. It exists for the
   // same reason selectStuckTransitionRows() takes one — every branch below
@@ -5853,6 +7190,9 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
   // satisfied by any row in the CP's own region, which is where a shared dev
   // database's foreign fixtures live too.
   const onlySandbox = sandboxId ? sql`AND s.id = ${sandboxId}` : sql``;
+  const lostHost = lostHostSql();
+  const ended = await reapBootsOnLostHosts(sandboxId ? sql`${lostHost} ${onlySandbox}` : lostHost);
+  if (ended.length) console.warn(`[reconciler] ended ${ended.length} GPU boot(s) their lost host never answered: ${ended.slice(0, 5).join(', ')}`);
   // 1.5) Host-loss auto-failover. When a host has been state='lost' (i.e.
   // 5 min no heartbeat) for > HOST_LOST_GRACE_MS, the sandboxes on it can't
   // be recovered locally. Two paths:
@@ -5875,12 +7215,15 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
   // message so the user/SDK can react.
   const BACKUP_STALE_MULTIPLIER = parseFloat(process.env.PT_BACKUP_STALE_MULTIPLIER ?? '1.5');
   const lostSbx = await db.execute(sql`
-    SELECT s.id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.disk_gb,
+    SELECT s.id, s.host_id, s.template_id, s.cpu, s.ram_mb, s.burst_ram_mb, s.disk_gb,
            -- created_by: billing attribution for the residual flush each branch
            -- below now performs. Without it the per-user accumulators would be
            -- blank for every host-loss settlement.
-           s.gpus, s.region, s.org_id, s.created_by, s.backup_s3_key, s.vsock_cid,
-           s.last_backup_at, s.backup_interval_min,
+           -- A sandbox with a volume mounted exclusively is never restored from
+           -- a backup: the image holds the volume as it was then, and the one
+           -- writer may not go back in time. It takes the no-backup branch.
+           s.gpus, s.gpu_type, s.region, s.org_id, s.created_by, CASE WHEN ${LIVE_EXCLUSIVE_MOUNT_SQL} THEN NULL ELSE s.backup_s3_key END AS backup_s3_key, s.vsock_cid,
+           s.last_backup_at, s.backup_interval_min, extract(epoch from s.lifecycle_claimed_at)::text AS claim,
            -- Which backend to re-place onto. schedule() gates the host on it.
            s.runtime
       FROM ${sandboxes} s
@@ -5888,15 +7231,18 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
      WHERE s.state IN ('running', 'starting', 'resuming')
        AND s.deleted_at IS NULL
        AND s.org_id <> ${BUILDER_ORG_ID}
-       AND h.state = 'lost'
-       AND ${regionScope(sql`h.region`)}
-       AND h.last_heartbeat < NOW() - (${HOST_LOST_GRACE_MS / 1000} || ' seconds')::INTERVAL
+       AND ${lostHost}
        ${onlySandbox}
      LIMIT 50
   `);
   for (const row of (lostSbx as any[])) {
     const sbxId = row.id as string;
     const hasBackup = !!row.backup_s3_key;
+    // The selection is stale by the time a branch writes: a DELETE, a stop, a move to another host or a later start
+    // in between owns the row.
+    const asSelected = and(eq(sandboxes.id, sbxId), isNull(sandboxes.deletedAt), eq(sandboxes.hostId, row.host_id),
+      inArray(sandboxes.state, ['running', 'starting', 'resuming']),
+      sql`extract(epoch from ${sandboxes.lifecycleClaimedAt})::text IS NOT DISTINCT FROM ${row.claim}`);
     // THE METER STOPS HERE, ON EVERY BRANCH BELOW.
     //
     // A lost host's sandboxes were still in a compute state when this pass found
@@ -5939,21 +7285,19 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
         // about S3, not about the host: the rootfs is sitting on the unreachable
         // machine, intact, and a stale backup is strictly MORE data than none.
         // Tombstoning it deleted both copies the moment the host came back.
-        const upd = await db.execute(sql`
+        const upd = await takeOffLostHost(row, (tx) => tx.execute(sql`
           WITH prev AS (SELECT state FROM ${sandboxes} WHERE id = ${sbxId})
           UPDATE ${sandboxes}
              SET state = 'failed-start',
                  error_message = ${`backup too stale to restore (last completed ${lastBackup ? Math.floor(ageMs / 60_000) + ' min ago' : 'never'}, interval=${row.backup_interval_min} min) — disk left INTACT on that host, backup still in S3`},
                  stopped_at = NOW()
-           WHERE id = ${sbxId}
-             AND state IN ('running', 'starting', 'resuming')
-             AND deleted_at IS NULL
+           WHERE ${asSelected}
              AND (
                last_backup_at IS NULL
                OR last_backup_at < NOW() - (${(intervalMs * BACKUP_STALE_MULTIPLIER) / 1000} || ' seconds')::INTERVAL
              )
            RETURNING id, stopped_at, (SELECT state FROM prev) AS prev_state
-        `);
+        `));
         const stale = (upd as any[])[0];
         if (!stale) continue; // concurrent backup landed; let next cycle decide
         await settleTransition({
@@ -5977,42 +7321,50 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
         continue;
       }
     }
-    if (hasBackup) {
+    // An org whose GPU access ended starts nothing. The branch below marks the box and settles what it ran, all the
+    // same; restorePhantomReaped brings it back from its backup if access does.
+    const noGpuAccess = !!await gpuAccessRefusal({ orgId: row.org_id, gpus: row.gpus });
+    // Nor does one past its GPU limit. That is final (gpuLimitEndedMark below): only the org can free a GPU.
+    const atLimit = hasBackup && !noGpuAccess ? await gpuLimitReached(row) : null;
+    if (hasBackup && !noGpuAccess && !atLimit) {
       // Try to schedule onto a fresh host (NOT the lost one). Skip if no
       // capacity — we'll try again next cycle.
       const { schedule } = await import('./scheduler');
+      // The template first: its guest kernel bounds the hosts this can go to.
+      const { templates: tpl } = await import('./db/schema');
+      const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
+      if (!tplRow) {
+        console.warn(`[reconciler] auto-failover ${sbxId}: template ${row.template_id} missing — skipping`);
+        continue;
+      }
       const minSecretPolicyV = await requiredSecretPolicyVForSandbox(sbxId, db);
       const sched = await schedule({
-        cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb, gpus: row.gpus ?? 0,
+        // Stay in the sandbox's host pool (src/hostPools.ts): a pooled box moves
+        // within its pool (spilling only if its fallback allows), an unpooled one
+        // never lands on a dedicated host.
+        ...(await poolPlacementForSandbox(sbxId, db)),
+        cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), diskGb: row.disk_gb, gpus: row.gpus ?? 0, gpuType: row.gpu_type,
         // Re-place onto a host that can RUN this backend, not merely fit it.
         runtime: row.runtime,
         // Keep the box IN its region — failover never crosses regions (S3 CAS is
         // region-local, so a cross-region restore 404s).
         region: normalizeToPublicRegion(row.region) ?? undefined,
         minSecretPolicyV,
+        // The backup's rootfs carries the template's guest-kernel modules.
+        guestKernel: tplRow.guestKernel,
       });
       if (!sched) {
         console.warn(`[reconciler] auto-failover ${sbxId}: no capacity for restore_from_backup — will retry`);
         continue;
       }
-      const { templates: tpl } = await import('./db/schema');
-      const [tplRow] = await db.select().from(tpl).where(eq(tpl.id, row.template_id)).limit(1);
-      if (!tplRow) {
-        await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
-        console.warn(`[reconciler] auto-failover ${sbxId}: template ${row.template_id} missing — skipping`);
-        continue;
-      }
       // Retarget the sandbox and the restore command as one commit.
       let claimed = false;
+      let settled: FinalizeResult | undefined;
       try {
-        claimed = await db.transaction(async (tx) => {
-          const [locked] = await tx.select({
-            hostId: sandboxes.hostId,
-            state: sandboxes.state,
-            deletedAt: sandboxes.deletedAt,
-          })
-            .from(sandboxes).where(eq(sandboxes.id, sbxId)).limit(1).for('update');
-          if (!locked || locked.hostId !== row.host_id || locked.deletedAt || !['running', 'starting', 'resuming'].includes(locked.state)) return false;
+        claimed = (await takeOffLostHost(row, async (tx) => {
+          settled = undefined; // a re-run transaction settles again
+          const [locked] = await tx.select({ state: sandboxes.state }).from(sandboxes).where(asSelected).limit(1).for('update');
+          if (!locked || !await backupStillGood(tx, row, BACKUP_STALE_MULTIPLIER, true)) return [];
           await tx.update(sandboxes).set({
             prevHostId: row.host_id,
             hostId: sched.hostId,
@@ -6020,6 +7372,8 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
             internalIp: null,
             state: 'restoring',
             errorMessage: null,
+            lifecycleClaimedAt: sql`NOW()`,
+            metadata: freshRestoreMetadata(),
           }).where(eq(sandboxes.id, sbxId));
           // Settle in THIS transaction, so the retarget and the bill for what
           // ran before it commit together. `locked.state` was read FOR UPDATE
@@ -6027,7 +7381,7 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
           // pre-transition state — the one fact a later re-read can no longer
           // recover, since 'restoring' is not a compute state and the restore
           // re-anchors started_at when the guest comes up on the new host.
-          await settleTransition({
+          settled = await settleTransition({
             id: sbxId, orgId: row.org_id, userId: row.created_by ?? null,
             cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb,
             endAt: lostAt, computeUntil: isComputeState(locked.state),
@@ -6037,21 +7391,22 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
             hostId: sched.hostId, sandboxId: sbxId, op: 'sandbox.restore_from_backup',
             payload: {
               sandboxId: sbxId, s3Key: row.backup_s3_key, vsockCid: sched.vsockCid,
-              cpu: row.cpu, ramMb: row.ram_mb, gpus: row.gpus ?? 0,
+              cpu: row.cpu, ramMb: guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), gpus: row.gpus ?? 0,
               kernelPath: (tplRow as any).kernelPath,
             },
           }, tx);
-          return true;
-        });
+          return [sbxId];
+        })).length > 0;
       } catch (error: any) {
-        await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+        await releaseCapacity(sched.hostId, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0).catch(() => {});
         console.warn(`[reconciler] auto-failover ${sbxId}: admission failed — ${error?.message ?? error}`);
         continue;
       }
       if (!claimed) {
-        await releaseCapacity(sched.hostId, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+        await releaseCapacity(sched.hostId, row.cpu, guestRamMb({ ramMb: row.ram_mb, burstRamMb: row.burst_ram_mb ?? null }), row.disk_gb, row.gpus ?? 0).catch(() => {});
         continue;
       }
+      noteWriteOff(settled);
       // The previous host is past its loss grace, so release only after the
       // target claim committed. The target reservation belongs to the restore.
       await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
@@ -6086,27 +7441,32 @@ export async function reconcileLostHostSandboxes(sandboxId?: string): Promise<vo
       // rootfs still occupied. It only ever moves the retention clock
       // (COALESCE(deleted_at, stopped_at, created_at)) FORWARD, so nothing is
       // aged out sooner by it.
-      const lost = (await db.execute(sql`
+      const lost = (await takeOffLostHost(row, (tx) => tx.execute(sql`
         WITH prev AS (SELECT state FROM ${sandboxes} WHERE id = ${sbxId})
         UPDATE ${sandboxes}
            SET state = 'failed-start',
                stopped_at = NOW(),
-               error_message = ${'host hardware unreachable > 10 min; no backup configured to restore '
+               error_message = ${(noGpuAccess ? 'host hardware unreachable > 10 min; its backup was not restored: GPU access is off for this organization '
+                 : atLimit ? `host hardware unreachable > 10 min; its backup was not restored: ${atLimit}. ${FREE_A_GPU} `
+                 : 'host hardware unreachable > 10 min; no backup configured to restore ')
                  + '(disk left INTACT on that host — recoverable if it returns)'}
-         WHERE id = ${sbxId}
+               ${atLimit ? sql`, metadata = COALESCE(metadata, '{}'::jsonb) || ${gpuLimitEndedMark(sql`NOW()`)}` : sql``}
+         WHERE ${asSelected}
         RETURNING id, stopped_at, (SELECT state FROM prev) AS prev_state
-      `) as any[])[0];
+      `)))[0];
+      if (!lost) continue;
       if (lost) {
         await settleTransition({
           id: sbxId, orgId: row.org_id, userId: row.created_by ?? null,
           cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb,
           endAt: new Date(lost.stopped_at),
           computeUntil: isComputeState(lost.prev_state),
-          label: 'host-loss (no backup)',
+          label: noGpuAccess ? 'host-loss (no GPU access)' : atLimit ? 'host-loss (GPU limit)' : 'host-loss (no backup)',
         });
       }
+      if (atLimit) await recordGpuLimit(row, `not restored from its backup after its host was lost: ${atLimit}`);
       await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
-      console.log(`[reconciler] auto-failover ${sbxId}: NO BACKUP — flipped to failed-start`);
+      console.log(`[reconciler] auto-failover ${sbxId}: ${noGpuAccess ? 'NO GPU ACCESS' : atLimit ? 'GPU LIMIT' : 'NO BACKUP'} — flipped to failed-start`);
     }
   }
 }

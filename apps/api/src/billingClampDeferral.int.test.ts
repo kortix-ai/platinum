@@ -21,17 +21,11 @@ import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
 import { sampleUptime, MAX_SAMPLE_SECS } from './billing';
-import { K, loadConfig, setConfig } from './config';
+import { K, loadConfig, setConfig, __setPolicyForTest, __resetPolicyForTest } from './config';
 
-// Written as a literal and set through a tolerant helper so this file still
-// LOADS against a build that predates the knob: the point of a regression test
-// is that its ASSERTIONS fail on the old behaviour, not that it cannot be
-// compiled against it.
 const MAX_ARREARS_KEY = 'billing.max_arrears_secs';
 async function setArrears(secs: number): Promise<void> {
-  try { await setConfig(MAX_ARREARS_KEY as any, secs, 'billingClampDeferral.int'); }
-  catch { /* key not in the registry on the baseline build */ }
-  await loadConfig();
+  __setPolicyForTest(K.MAX_ARREARS_SECS, secs);
 }
 
 let pg: ReturnType<typeof postgres> | null = null;
@@ -83,9 +77,10 @@ beforeAll(async () => {
   configSnapshot = await pg`SELECT key, value, updated_by, updated_at::text AS updated_at
                               FROM app_config WHERE key IN ${pg(CFG_KEYS as unknown as string[])}` as any;
   await pg`DELETE FROM app_config WHERE key IN (${K.BILLING_RESUME_AT}, ${K.COMPACT_READ_FROM})`;
+  __resetPolicyForTest();
   await setConfig(K.BILLING_WRITE_MODE, 'events', 'billingClampDeferral.int');
-  await setConfig(K.CPU_PRICE, 9, 'billingClampDeferral.int');
-  await setConfig(K.RAM_PRICE, 3, 'billingClampDeferral.int');
+  __setPolicyForTest(K.CPU_PRICE, 9);
+  __setPolicyForTest(K.RAM_PRICE, 3);
   await setConfig(K.BILL_STORAGE, false, 'billingClampDeferral.int');
   await pg`DELETE FROM app_config WHERE key = ${K.BILLING_RESUME_AT}`;
   await loadConfig();
@@ -104,6 +99,7 @@ afterAll(async () => {
   await pg`DELETE FROM templates WHERE id = ${TPL}`;
   await cleanupOrg(pg, ORG);
   await pg`DELETE FROM app_config WHERE key IN ${pg(CFG_KEYS as unknown as string[])}`;
+  __resetPolicyForTest();
   for (const row of configSnapshot) {
     await pg`INSERT INTO app_config (key, value, updated_by, updated_at)
              VALUES (${row.key}, ${pg.json(row.value as any)}, ${row.updated_by}, ${row.updated_at}::timestamptz)`;
@@ -190,7 +186,7 @@ dbTest('an uncapped cycle still settles through to the sample instant', async ()
 
 dbTest('arrears past billing.max_arrears_secs are written off, counted and named', async () => {
   // 30 minutes of tolerance against 2 hours of debt: 5,400 seconds must be
-  // written off, and the remaining 1,800 billed over two cycles.
+  // written off, and the remaining 1,800 billed in one cycle.
   await setArrears(1800);
   const { billingSamplerCounters, __resetBillingSamplerCounters } = await import('./billingSamplerCounters');
   const id = await seed(7200);
@@ -198,16 +194,16 @@ dbTest('arrears past billing.max_arrears_secs are written off, counted and named
 
   await cycle(id);
 
-  // The first cycle bills the clamp's worth, FROM the bound rather than from the
-  // true anchor.
-  expect(await cpuSecs(id)).toBe(MAX_SAMPLE_SECS);
+  // The first cycle bills everything inside the bound, FROM the bound rather
+  // than from the true anchor.
+  expect(await cpuSecs(id)).toBe(1800);
   const c1 = billingSamplerCounters();
   expect(c1.forgivenSandboxes).toBe(1);
   expect(c1.forgivenSecs).toBeGreaterThanOrEqual(7200 - 1800 - 30);
   expect(c1.forgivenSecs).toBeLessThanOrEqual(7200 - 1800 + 30);
 
-  // Second cycle drains the rest; nothing further is written off, because the
-  // sandbox is now inside the bound.
+  // A second cycle bills only the seconds since; nothing further is written
+  // off, because the sandbox is now inside the bound.
   await cycle(id);
   expect(await cpuSecs(id)).toBeGreaterThanOrEqual(1800);
   expect(await cpuSecs(id)).toBeLessThan(1800 + 30);

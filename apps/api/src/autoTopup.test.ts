@@ -85,6 +85,8 @@ mock.module('./db/client', () => {
       if (r.sql.includes(h.match)) return typeof h.rows === 'function' ? h.rows(r) : h.rows;
     }
     if (r.sql.includes('FOR UPDATE') && r.sql.includes('credit_accounts')) return lockedAccountRows();
+    // An in-flight attempt moving to requires_action, as a real UPDATE … RETURNING reports it.
+    if (r.sql.includes("SET state = 'requires_action'")) return [{ id: 'moved' }];
     return [];
   };
   return {
@@ -115,7 +117,8 @@ mock.module('./credits', () => ({
   },
   getAccount: async (orgId: string) => state.account ?? { orgId, balanceMicros: 0, autoTopupEnabled: false, autoTopupThresholdMicros: null, autoTopupAmountMicros: null, autoTopupPaymentMethodId: null, autoTopupSuspendedAt: null, autoTopupSuspendedReason: null, negativeSince: null },
   suspendAutoTopup: async (orgId: string, reason: string) => { state.suspendCalls.push([orgId, reason]); },
-  clearAutoTopupSuspension: async (orgId: string) => { state.clearSuspendCalls.push(orgId); },
+  clearAutoTopupSuspension: async (orgId: string) => { state.clearSuspendCalls.push(orgId); return true; },
+  isAutoTopupHold: (r: any) => typeof r === 'string' && (r.startsWith('admin:') || r.startsWith('dispute:')),
 }));
 
 // autoTopup now fires the tier evaluator after a successful settle; stub it so this
@@ -482,13 +485,14 @@ test('attempt cap: at max attempts in 24h the org is skipped (but NOT suspended)
   expect(state.suspendCalls).toHaveLength(0);
 });
 
-test('daily money cap EXHAUSTED (no room for a minimum top-up) → SUSPEND "daily cap exceeded"', async () => {
+test('daily money cap EXHAUSTED (no room for a minimum top-up) → PAUSE, never suspend', async () => {
   // $499.60 of a $500 cap: 40¢ left, below both Stripe's 50¢ floor and the $5
-  // configured minimum, so there is nothing useful left to charge.
+  // configured minimum, so there is nothing useful left to charge. The cap bounds
+  // money per rolling day; it resumes on its own, so nothing is suspended.
   setupHappyPath({ guards: { charged_cents_24h: 49_960 } });
   await sweepAutoTopups();
   expect(state.piCreate).toHaveLength(0);
-  expect(state.suspendCalls).toEqual([['org_a', 'daily cap exceeded']]);
+  expect(state.suspendCalls).toHaveLength(0);
   expect(state.audits.map((a: any) => a.action)).toContain('billing.topup_daily_cap');
 });
 
@@ -797,14 +801,22 @@ test('payment_failed with authentication_required routes to requires_action + su
 // ── recovery ──────────────────────────────────────────────────────────────
 
 test('recoverAutoTopup clears the suspension AND releases the stuck attempt holding the slot', async () => {
-  state.handlers = [{ match: 'UPDATE topup_attempts', rows: [{ id: 'tua_stuck' }] }];
+  state.handlers = [
+    { match: 'SELECT id, state, stripe_payment_intent_id', rows: [{
+      id: 'tua_stuck', state: 'requires_action', stripe_payment_intent_id: null,
+      charge_mode: 'payment_intent', charge_cents: 5900, credit_micros: 59_000_000,
+    }] },
+    { match: 'UPDATE topup_attempts', rows: [{ id: 'tua_stuck', prev_state: 'requires_action' }] },
+  ];
   const r = await recoverAutoTopup('org_a');
   expect(r.cleared).toBe(true);
   expect(r.canceled).toBe(1);
   expect(state.clearSuspendCalls).toEqual(['org_a']);
+  const sel = state.queries.find((x: any) => x.sql.includes('SELECT id, state, stripe_payment_intent_id'))!;
+  expect(sel.sql).toContain('granted_at IS NULL');        // never cancel a granted attempt
   const q = state.queries.find((x: any) => x.sql.includes('UPDATE topup_attempts'))!;
   expect(q.sql).toContain("state = 'canceled'");
-  expect(q.sql).toContain('granted_at IS NULL');          // never cancel a granted attempt
+  expect(q.sql).toContain('granted_at IS NULL');
 });
 
 test('lastAttempt surfaces the real failure text for the UI', async () => {
@@ -898,8 +910,10 @@ const STALE_NO_PI = (over: any = {}) => ({
   credit_micros: 59_000_000, stripe_payment_intent_id: null, payment_method_id: 'pm_row1',
   stripe_idempotency_key: 'topup_tua_unk', age_min: 45, ...over,
 });
-const reaperOnly = (row: any) => [
+const reaperOnly = (row: any, stillAuthorized = true) => [
   { match: 'FROM topup_attempts\n     WHERE state IN', rows: [row] },
+  // The reaper's "may this account still be charged?" check, ahead of any replay.
+  { match: 'JOIN billing_payment_methods pm ON pm.id = ca.auto_topup_payment_method_id', rows: stillAuthorized ? [{ ok: 1 }] : [] },
   { match: 'FROM credit_accounts ca', rows: [] },      // no candidates: reaper only
 ];
 /** 100 unrelated PaymentIntents — i.e. the attempt's own intent is NOT on page one. */

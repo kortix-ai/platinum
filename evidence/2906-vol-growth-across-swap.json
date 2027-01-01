@@ -1,0 +1,74 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "vol-growth-across-swap",
+  "pr": 2906,
+  "commit": "c0574d661658915fdf015d9b99068ae62db450d3",
+  "claim": "A blue-green swap keeps the org stored-bytes snapshots on disk, so the new colour's first budget checks and limits reads answer from them, not the exact read.",
+  "metrics": [
+    {
+      "name": "prod: slowest GET /v1/volumes/limits in the first minute after the 09:15 swap, before this change",
+      "unit": "ms",
+      "before": 22646,
+      "n": 3,
+      "where": "prod",
+      "window": "2026-11-06T09:15Z/2026-11-06T09:17Z",
+      "source": "[req] lines from the control plane journal, read-only via pt-cp"
+    },
+    {
+      "name": "prod: slowest GET /v1/volumes/limits in the first minutes after the 07:44 swap, before this change",
+      "unit": "ms",
+      "before": 20000,
+      "n": 2,
+      "where": "prod",
+      "window": "2026-11-06T07:44Z/2026-11-06T07:45Z",
+      "source": "[req] lines from the control plane journal, read-only via pt-cp, read at 07:52"
+    },
+    {
+      "name": "prod: [db.hedge] and [db.silent] lines in the two minutes after the 09:15 swap, before this change",
+      "unit": "lines",
+      "before": 18,
+      "n": 18,
+      "where": "prod",
+      "window": "2026-11-06T09:15Z/2026-11-06T09:17Z",
+      "source": "control plane journal, read-only via pt-cp"
+    }
+  ],
+  "tests": [
+    {
+      "id": "orgStoredBound.int.test.ts::a new colour answers from the snapshot the old one saved, without reading exactly",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/orgStoredBound.int.test.ts (migrated Postgres 16, bun 1.4.2)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the load removed the new process reads exactly: expected 1050703152, received 1055946032"
+    },
+    {
+      "id": "orgStoredBound.int.test.ts::a saved snapshot past its age limit, or a damaged file, is a cold start: the exact read answers",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/orgStoredBound.int.test.ts (migrated Postgres 16, bun 1.4.2)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the age guard removed a corrupt timestamp is used and the answer misses the backdated upload"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "c0574d661658915fdf015d9b99068ae62db450d3",
+      "result": "pass",
+      "detail": "orgStoredBound.int 6/6 on Postgres 16 with bun 1.4.2, dbEgress.guard 3/3, tsc clean",
+      "source": "local container run; PR checks on this commit"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test: no giga check is possible for this",
+      "why": "The behaviour needs a blue-green swap under an org with thousands of counted volumes, which a gate run does not have. The gate's own CP swap still drives the load path; the answers are pinned by orgStoredBound.int.test.ts."
+    },
+    {
+      "what": "prod after-number: the first minute of a swap with snapshots on disk",
+      "why": "The release that ships this writes the file for the first time, so its own swap still stalls. Read GET /v1/volumes/limits and [db.hedge] after the swap of the release following it, and compare with 22.6 s and 18 lines."
+    }
+  ],
+  "rollback": "Revert the PR: a new colour starts with no snapshots again. vol-growth.json stays on disk unused and can be deleted."
+}

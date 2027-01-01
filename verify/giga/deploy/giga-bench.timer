@@ -1,0 +1,7 @@
+[Unit]
+Description=giga eval twin run every 6 h, right after the 3-hourly suite (rate.py reserves these slots)
+[Timer]
+OnCalendar=*-*-* 01,07,13,19:05:00
+Persistent=false
+[Install]
+WantedBy=timers.target

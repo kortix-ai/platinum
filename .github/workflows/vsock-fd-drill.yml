@@ -1,0 +1,169 @@
+name: Guest vsock fd-exhaustion drill (Development)
+
+# Prod 2026-11-02 17:02, main2 on 51.158.248.122: the box's Cloud Hypervisor
+# reached its open-file limit (1024, inherited from the agent unit), so CH could
+# no longer accept on vsock.sock. Every host dial into the guest then timed out
+# after 3 s: guest sync, fsfreeze, exec, keepalive. The root disk stopped
+# saving, and the guest kept running unreachable until it was stopped.
+#
+# This drill reproduces that on a real CH and checks whether the host heals it.
+# On one throwaway box:
+#   1. it caps the box's CH at its current descriptor count plus a few;
+#   2. it fills those few with held host connections, as the box's own streams
+#      did, until a fresh CONNECT 18047 is no longer answered (the wedge);
+#   3. it keeps holding them and waits for the host-agent's fd guard
+#      (ch_nofile.go, every 30 s) to raise the limit, then proves a fresh dial
+#      answers again: no restart, and the held connections are still open.
+# Without the guard step 3 never recovers. The drill then puts the limit back
+# where it was and fails, so the box is usable either way.
+#
+# Development only, one sandbox per run, and only a host listed in the
+# Development HOSTS variable. Never a user's box: the operator names a
+# throwaway sandbox id.
+
+on:
+  workflow_dispatch:
+    inputs:
+      host:
+        description: The Development host's public IP the box runs on
+        required: true
+      sandbox:
+        description: The throwaway sandbox id (sbx_...)
+        required: true
+      recover_within:
+        description: Seconds the host may take to recover the box by itself
+        required: false
+        default: '75'
+
+concurrency:
+  group: vsock-fd-drill
+  cancel-in-progress: false
+
+permissions:
+  contents: read
+
+jobs:
+  drill:
+    runs-on: ${{ vars.CI_RUNNER_DEPLOY || 'ubuntu-latest' }}
+    environment: Development
+    timeout-minutes: 10
+    steps:
+      - name: Validate and configure host access
+        env:
+          HOST_INPUT: ${{ inputs.host }}
+          SANDBOX_INPUT: ${{ inputs.sandbox }}
+          WITHIN_INPUT: ${{ inputs.recover_within }}
+          ENVIRONMENT_HOSTS: ${{ vars.HOSTS }}
+          DEPLOY_KEY: ${{ secrets.CP_DEPLOY_SSH_KEY }}
+        run: |
+          [[ "$SANDBOX_INPUT" =~ ^sbx_[0-9A-HJKMNP-TV-Z]{26}$ ]] || { echo "::error::sandbox must look like sbx_01M5..."; exit 1; }
+          [[ "$HOST_INPUT" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]] || { echo "::error::host must be an IPv4 address"; exit 1; }
+          [[ "$WITHIN_INPUT" =~ ^[0-9]{1,3}$ ]] || { echo "::error::recover_within must be whole seconds"; exit 1; }
+          case " $ENVIRONMENT_HOSTS " in *" $HOST_INPUT "*) ;; *) echo "::error::$HOST_INPUT is not a Development host"; exit 1 ;; esac
+          [ -n "$(printf %s "$DEPLOY_KEY" | tr -d '[:space:]')" ] || { echo "::error::CP_DEPLOY_SSH_KEY is empty"; exit 1; }
+          mkdir -p ~/.ssh && chmod 700 ~/.ssh
+          printf '%s\n' "$DEPLOY_KEY" > ~/.ssh/deploy && chmod 600 ~/.ssh/deploy
+          printf 'Host *\n  User ubuntu\n  IdentityFile ~/.ssh/deploy\n  IdentitiesOnly yes\n  StrictHostKeyChecking yes\n' > ~/.ssh/config
+          chmod 600 ~/.ssh/config
+          ssh-keyscan -T 10 -t ed25519 "$HOST_INPUT" 2>/dev/null >> ~/.ssh/known_hosts || true
+          chmod 600 ~/.ssh/known_hosts
+
+      - name: Exhaust the box's CH descriptors and wait for the host to recover it
+        env:
+          HOST_INPUT: ${{ inputs.host }}
+          SANDBOX_INPUT: ${{ inputs.sandbox }}
+          WITHIN_INPUT: ${{ inputs.recover_within }}
+        run: |
+          ssh -o ConnectTimeout=10 "$HOST_INPUT" "PT_SBX='$SANDBOX_INPUT' PT_WITHIN='$WITHIN_INPUT' sudo -E bash -s" <<'REMOTE'
+          set -euo pipefail
+          data=$(sed -n 's/^DATA_ROOT=//p' /etc/platinum/host.env 2>/dev/null | tr -d '"' | tail -1); data=${data:-/var/platinum/data}
+          jail="$data/vms/$PT_SBX"
+          [ -S "$jail/vsock.sock" ] || { echo "no running VM for $PT_SBX on this host"; exit 1; }
+          pid=""
+          for p in /proc/[0-9]*; do
+            [ "$(cat "$p/comm" 2>/dev/null)" = cloud-hyperviso ] || continue
+            grep -q "$PT_SBX" "$p/cgroup" 2>/dev/null && { pid=${p#/proc/}; break; }
+          done
+          [ -n "$pid" ] || { echo "no cloud-hypervisor process for $PT_SBX"; exit 1; }
+          echo "host-agent: $(readlink /usr/local/bin/host-agent 2>/dev/null || true) $(cat /etc/platinum/install-version 2>/dev/null || true)"
+          exec python3 -I - "$pid" "$jail/vsock.sock" "$PT_WITHIN" <<'PY'
+          import os, socket, sys, time
+          pid, sock, within = int(sys.argv[1]), sys.argv[2], int(sys.argv[3])
+
+          def limits():
+              for line in open(f"/proc/{pid}/limits"):
+                  if line.startswith("Max open files"):
+                      f = line.split()
+                      return int(f[3]), (f[4] if f[4] == "unlimited" else int(f[4]))
+          def nfds():
+              return len(os.listdir(f"/proc/{pid}/fd"))
+          def setsoft(n):
+              os.system(f"prlimit --pid {pid} --nofile={n}: >/dev/null")
+          def dial(timeout=3.0):
+              # CH's host-side vsock handshake: CONNECT <port>, answered "OK <port>".
+              s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+              s.settimeout(timeout)
+              try:
+                  s.connect(sock)
+                  s.sendall(b"CONNECT 18047\n")
+                  buf = b""
+                  while not buf.endswith(b"\n"):
+                      b = s.recv(64)
+                      if not b:
+                          raise OSError("closed")
+                      buf += b
+                  if not buf.startswith(b"OK "):
+                      raise OSError(buf)
+                  s.settimeout(None)
+                  return s
+              except Exception:
+                  s.close()
+                  return None
+
+          soft0, hard0 = limits()
+          n0 = nfds()
+          print(f"ch pid={pid} fds={n0} limit={soft0}/{hard0}")
+          probe = dial()
+          if probe is None:
+              print("::error::the guest does not answer before the drill: nothing to measure"); sys.exit(1)
+          probe.close()
+          cap = n0 + 16
+          setsoft(cap)
+          print(f"capped soft limit at {limits()[0]}")
+          held, t_wedge = [], None
+          for i in range(200):
+              c = dial()
+              if c is None:
+                  t_wedge = time.monotonic()
+                  break
+              held.append(c)
+          if t_wedge is None:
+              setsoft(soft0)
+              print("::error::200 held connections never wedged the CH"); sys.exit(1)
+          print(f"WEDGED: a fresh CONNECT 18047 is no longer answered after {len(held)} held connections (fds={nfds()}, limit={limits()[0]})")
+          recovered = None
+          while time.monotonic() - t_wedge < within:
+              time.sleep(2)
+              c = dial()
+              if c is not None:
+                  recovered = time.monotonic() - t_wedge
+                  c.close()
+                  break
+          alive = 0
+          for c in held:
+              try:
+                  c.settimeout(1); c.send(b"\n"); alive += 1
+              except Exception:
+                  pass
+          soft1 = limits()[0]
+          for c in held:
+              c.close()
+          if recovered is None:
+              setsoft(soft0)
+              print(f"::error::NOT RECOVERED within {within}s: the CH limit stayed {soft1}; put back to {soft0}")
+              sys.exit(1)
+          print(f"RECOVERED by itself {recovered:.1f}s after the wedge: limit now {soft1}, {alive}/{len(held)} held connections still open, no restart (same pid {pid})")
+          if alive != len(held):
+              print("::error::connections held through the wedge were lost"); sys.exit(1)
+          PY
+          REMOTE

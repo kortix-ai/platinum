@@ -9,11 +9,13 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
+	"fmt"
 	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 )
@@ -200,5 +202,78 @@ func TestClientPinnedEndpointDoesNotShareTransportAcrossEndpoints(t *testing.T) 
 	}
 	if _, _, err := c.getOne(context.Background(), otherEP, testSHA); err == nil {
 		t.Fatal("endpoint pinned to a foreign key should have failed its own TLS dial")
+	}
+}
+
+// A restore's chunk GETs to one cache node must spread over several HTTP/1.1
+// connections, never multiplex onto one HTTP/2 connection (http1Only): on
+// prod that one connection capped every restore at ~256 MB/s per node. The
+// server here offers h2, as cache-agent's ServeTLS does, and holds each GET
+// until eight are in flight at once.
+func TestPinnedEndpointSpreadsConcurrentGetsOverHTTP1Connections(t *testing.T) {
+	const parallel = 8
+	var mu sync.Mutex
+	protos := map[string]int{}
+	conns := 0
+	arrived := make(chan struct{}, parallel)
+	release := make(chan struct{})
+	srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		protos[r.Proto]++
+		mu.Unlock()
+		arrived <- struct{}{}
+		select {
+		case <-release:
+		case <-time.After(5 * time.Second):
+		}
+		_, _ = w.Write([]byte("chunk"))
+	}))
+	srv.EnableHTTP2 = true
+	srv.Config.ConnState = func(_ net.Conn, s http.ConnState) {
+		if s == http.StateNew {
+			mu.Lock()
+			conns++
+			mu.Unlock()
+		}
+	}
+	srv.StartTLS()
+	defer srv.Close()
+
+	c := newTestClient(t, Config{
+		Endpoints:   []Endpoint{{URL: srv.URL, Pins: []SPKIPin{serverPin(t, srv)}}},
+		BearerToken: "secret",
+	})
+	var wg sync.WaitGroup
+	errs := make(chan error, parallel)
+	for i := 0; i < parallel; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if got, err := c.Get(context.Background(), testSHA); err != nil || string(got) != "chunk" {
+				errs <- fmt.Errorf("got=%q err=%v", got, err)
+			}
+		}()
+	}
+	for i := 0; i < parallel; i++ {
+		select {
+		case <-arrived:
+		case <-time.After(5 * time.Second):
+			close(release)
+			t.Fatalf("only %d of %d GETs reached the server at once: they are serialized", i, parallel)
+		}
+	}
+	close(release)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if protos["HTTP/1.1"] != parallel || len(protos) != 1 {
+		t.Fatalf("every GET must arrive as HTTP/1.1, got %v", protos)
+	}
+	if conns < parallel {
+		t.Fatalf("%d concurrent GETs used %d connections; they must not share one", parallel, conns)
 	}
 }

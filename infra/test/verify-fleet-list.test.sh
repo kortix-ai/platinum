@@ -11,7 +11,7 @@ bad()  { printf '  FAIL %s\n' "$1"; fails=$((fails+1)); }
 check() {
   out=$("$S" "$3" "$4" ${6:-} 2>&1); got=$?
   if [ "$got" -ne "$2" ]; then bad "$1 (exit $got, wanted $2)"; echo "$out" | sed 's/^/       /'; return; fi
-  if [ -n "${5:-}" ] && ! printf '%s' "$out" | grep -q -- "$5"; then
+  if [ -n "${5:-}" ] && ! grep -q -- "$5" <<<"$out"; then
     bad "$1 (output missing '$5')"; echo "$out" | sed 's/^/       /'; return
   fi
   ok "$1"

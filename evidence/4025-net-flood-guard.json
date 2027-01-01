@@ -1,0 +1,193 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "net-flood-guard",
+  "pr": 4025,
+  "commit": "163bd52aa06777931a51dccc8de3fb313fcf539c",
+  "claim": "An opt-in per-sandbox packet-rate guard on the host cut a guest's 64 B UDP flood from 302,679 to 10,000 pps and a SYN flood from 289,069 to 200/s, with 0 drops on normal workloads.",
+  "rollback": "Remove the PT_VM_FLOOD_* lines from /etc/platinum/host.env and restart platinum-host-agent: the agent deletes table inet pt_flood at startup and retries until a listing shows it gone. Or revert this PR.",
+  "metrics": [
+    {
+      "name": "guest UDP flood, 1 flow, 64 B, packets reaching a host-local sink (guard off vs drop, UDP_PPS=10000)",
+      "unit": "pps",
+      "before": 302679,
+      "after": 10000,
+      "n": 3,
+      "where": "bench",
+      "window": "2026-12-04 03:56-04:21Z",
+      "source": "python3 /home/agent/ci-wf/wf/net/net-flood-guard/summarize.py nfg-off nfg-guard (runs/nfg-{off-034310,guard-040858}.results.jsonl + sink.log, sink rx_packets over each 20 s hping3 burst, median of 3); allen-metal pool fast, 4 vCPU runner VM, PT_VM_NET_MBPS=500, branch first-shape build nfg-034056"
+    },
+    {
+      "name": "guest TCP SYN flood, port spray, SYNs reaching the sink (guard off vs drop, NEWCONN_PS=200 SYN_PS=200)",
+      "unit": "per_s",
+      "before": 289069,
+      "after": 200,
+      "n": 3,
+      "where": "bench",
+      "source": "same summarize.py run as the UDP metric, test flood/syn-spray, sink_pps median of 3"
+    },
+    {
+      "name": "guest ICMP echo flood, packets reaching the sink (guard off vs drop, ICMP_PPS=50)",
+      "unit": "pps",
+      "before": 303536,
+      "after": 50,
+      "n": 3,
+      "where": "bench",
+      "source": "same summarize.py run as the UDP metric, test flood/icmp-echo, sink_pps median of 3"
+    },
+    {
+      "name": "guest TCP RST flood, port spray, packets reaching the sink (guard off vs guard with OTHER_PPS=1000)",
+      "unit": "pps",
+      "before": 265302,
+      "after": 1000,
+      "n": 3,
+      "where": "bench",
+      "window": "2026-12-04 05:27-05:46Z",
+      "source": "cd /home/agent/ci-wf/wf/net/net-review-2 && python3 summarize.py runs/sink.log off pr fix (rst-spray, off vs fix, 15 s bursts, median of 3); platinum-jang pool iolab, 4 vCPU runner VM, PT_VM_NET_MBPS=500; dropped by rule ptf-inv4-1000-d-v1"
+    },
+    {
+      "name": "guest GRE (IP proto 47) flood, 64 B, packets reaching the sink (guard off vs guard with OTHER_PPS=1000)",
+      "unit": "pps",
+      "before": 267696,
+      "after": 1000,
+      "n": 3,
+      "where": "bench",
+      "source": "same net-review-2 summarize.py run, gre-raw-64B, off vs fix, median of 3; dropped by rule ptf-oth4-1000-d-v1"
+    },
+    {
+      "name": "guest TCP ACK flood, one tuple (not covered by the guard), packets reaching the sink",
+      "unit": "pps",
+      "before": 261958,
+      "after": 219915,
+      "n": 3,
+      "where": "bench",
+      "source": "same net-review-2 summarize.py run, ack-1tuple, off vs fix, median of 3; no rule counted it (dropped/s by rule = {})"
+    },
+    {
+      "name": "runnersbench download, 4 streams (guard off vs drop)",
+      "unit": "MB/s",
+      "before": 59.7,
+      "after": 60.1,
+      "n": 3,
+      "where": "bench",
+      "source": "python3 /home/agent/ci-wf/wf/net/net-flood-guard/summarize.py nfg-off nfg-guard, test rb, median of 3 (off 60.6/59.4/59.7, drop 60.0/60.5/60.1)"
+    },
+    {
+      "name": "1 GB single-stream download (guard off vs drop)",
+      "unit": "Mb/s",
+      "before": 511.3,
+      "after": 510.9,
+      "n": 3,
+      "where": "bench",
+      "source": "same summarize.py run, test dl1g, median of 3 (off 511.3/512.6/510.8, drop 513.7/510.4/510.9)"
+    },
+    {
+      "name": "git clone of kortix-ai/platinum (guard off vs drop)",
+      "unit": "s",
+      "before": 10.9,
+      "after": 13.9,
+      "n": 3,
+      "where": "bench",
+      "source": "same summarize.py run, test gitclone, median of 3 (off 14.8/10.3/10.9, drop 14.4/13.9/12.8; every drop run inside the off range, 0 over-limit packets)"
+    },
+    {
+      "name": "over-limit packets during 4 normal workloads (runnersbench, 1 GB download, git clone, docker pull), guard in drop mode",
+      "unit": "packets",
+      "after": 0,
+      "n": 12,
+      "where": "bench",
+      "source": "same summarize.py run, guard_overlimit_pkts (growth of every pt_flood rule counter across each workload window), nfg-guard, 4 workloads x 3 runs"
+    },
+    {
+      "name": "combined with #4023 on one host: guest UDP 64 B flood reaching the sink at UDP_PPS=1000, drop mode, current rule shape",
+      "unit": "pps",
+      "after": 1075,
+      "n": 1,
+      "where": "bench",
+      "window": "2026-12-04 12:33-13:09Z",
+      "source": "/home/agent/ci-wf/wf/net/net-combined/runs/v2-flood.{txt,sink,guard} (15 s burst, sink rx counters; 378,772 pkt/s sent); jang, local merge of 8fe95049b and 163bd52aa, PT_L2_ISOLATION=enforce; summary in /home/agent/ci-wf/wf/reviewfix/4025.md"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_network.py::network.flood_guard_status",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=ltargets.json python3 verify/giga/giga.py run --target local --check network.flood_guard_status, against this branch's CP (apps/api, 0cf33472f7ac) on a throwaway Postgres, after a host heartbeat with the floodStatus block: PASS (off, and drop log-only); a stale-table block FAILs",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On the rig (CP and both hosts on main 9ae94c6053f7) the check failed: both ready hosts have no floodGuard status in their heartbeat metadata. With origin/main's hosts.ts on the local CP the same heartbeat was dropped and the check failed the same way."
+    },
+    {
+      "id": "apps/api/src/hostFloodGuardMetric.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55525/pt_ev4025 bun test src/hostFloodGuardMetric.int.test.ts src/hostGuestInputMetric.int.test.ts (9 pass, after merging origin/main)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With origin/main's apps/api/src/api/hosts.ts the route drops floodGuard: 3 of 4 tests failed (expected the 8-field status in hosts.metadata, received no floodGuard)."
+    },
+    {
+      "id": "verify/giga/test_flood_guard_status.py",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_flood_guard_status (7 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With checks_network.py from before this commit, all 7 tests errored: checks_network has no _flood_guard_problem or flood_guard_status."
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/floodguard_review_test.go and floodguard_test.go",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -count=1 -v -run 'Flood|Antispoof|StageTapBindings|EnsureAntispoof' ./cmd/host-agent ./internal/l2iso (40 pass; TestFloodScriptsParseInNft skips without root)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "infra/test/host-install-vm-net-carry.test.sh",
+      "kind": "shell",
+      "command": "bash infra/test/host-install-vm-net-carry.test.sh (9 passed, 0 failed)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "163bd52aa06777931a51dccc8de3fb313fcf539c",
+      "result": "pass",
+      "detail": "Tests run 47328865155 on this head: 18 jobs passed and 6 were skipped by path, including go (hosts/host-agent), api-int, api-unit and infra-sh; only the gate job failed, because the Benchmaxxer dynamic lane had not run on that head.",
+      "source": "gh run view 47328865155 --json headSha,conclusion,jobs"
+    },
+    {
+      "kind": "bench",
+      "commit": "163bd52aa06777931a51dccc8de3fb313fcf539c",
+      "result": "pass",
+      "detail": "This build's host-agent on jang (PT_L2_ISOLATION=enforce, UDP_PPS=1000, drop) with one runner VM: IPv4 800 pps plus IPv6 800 pps for 8 s gave 2801 packets dropped under one budget; with PT_L2_ISOLATION=audit 8000 over and 0 dropped; unsetting the flags removed inet pt_flood.",
+      "source": "/home/agent/ci-wf/wf/reviewfix/4025.md log, 2026-12-04 11:53-11:59Z"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "network.flood_guard_status on the load lane with this branch's agent on real hosts",
+      "why": "The lane run (Benchmaxxer / dynamic) is queued on the bench lane; the check ran here against this branch's CP with a heartbeat body shaped as floodguard.go floodStatus, and against the rig on main."
+    },
+    {
+      "what": "pre-prod gate run",
+      "why": "Not run before merge; the lane runs the release's verify/giga, which now includes network.flood_guard_status."
+    },
+    {
+      "what": "prod effect and prod fast-host flood rates",
+      "why": "The guard is off by default and not enabled on any prod host; NET.md prod-fast numbers are projections from calibration.json, not measurements."
+    },
+    {
+      "what": "IPv6 flood rates at the sink",
+      "why": "The rig sinks were IPv4 only; IPv6 was checked only as 800 pps into a shared 1000 pps budget, not as a full-rate flood."
+    },
+    {
+      "what": "fragmented UDP volume",
+      "why": "Measured as not covered: 60,000 B datagrams reached 494 Mb/s with or without the guard; it needs a separate byte-rate bound that is not in this PR."
+    }
+  ],
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4025",
+    "hosts/host-agent/cmd/host-agent/floodguard.go",
+    "verify/giga/checks_network.py"
+  ]
+}

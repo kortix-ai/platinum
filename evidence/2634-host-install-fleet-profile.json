@@ -1,0 +1,64 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "host-install-fleet-profile",
+ "pr": 2634,
+ "commit": "ba8c7fad1da3477bb561055ad1bc9d99deb1f912",
+ "claim": "A newly installed host starts with the fleet's guest-boot and hardening host.env flags instead of none; node-7 booted guests 200 ms slower without them.",
+ "metrics": [
+  {
+   "name": "prod node-7: waitGuestReady p50 before parity",
+   "unit": "ms",
+   "before": 617,
+   "n": 78,
+   "where": "prod",
+   "window": "2026-11-04T07:40Z/2026-11-04T10:40Z",
+   "source": "host-agent journal [perf] lines on 51.158.248.138 (read-only); .121 413 (n=35), .124 393 (n=38) same window"
+  },
+  {
+   "name": "prod node-7: waitGuestReady after the flags + ptg2 kernel by hand",
+   "unit": "ms",
+   "before": 617,
+   "after": 363,
+   "n": 3,
+   "where": "prod",
+   "window": "2026-11-04T10:44Z/2026-11-04T11:07Z",
+   "source": "host-agent journal [perf]: 363, 363, 356 ms (11:06:50 first launch under the hardening flags: uid 997, CapEff 0, NoNewPrivs 1)"
+  },
+  {
+   "name": "prod general-fleet create p50, all orgs",
+   "unit": "s",
+   "before": 1.183,
+   "after": 0.629,
+   "n": 42,
+   "where": "prod",
+   "window": "before 2026-11-04T08:14Z/10:44Z (n=177), after 10:44Z/10:56Z",
+   "source": "host_commands read-only, sandbox.create + restore_clone done on general hosts, warm pool excluded; same-org: X1M9D9 1.326 -> 0.531, VKMF9C 0.878 -> 0.682; run p50 0.757 -> 0.473. Includes mix (fewer Kortix creates after)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "infra/test/host-install-hardening-carry.test.sh",
+   "kind": "unit",
+   "command": "bash infra/test/host-install-hardening-carry.test.sh",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "16 passed, 3 failed: a new host gets no fleet profile, no cmdline line, an explicit PT_GUEST_RAM_THP=0 is not carried"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "ba8c7fad1da3477bb561055ad1bc9d99deb1f912",
+   "result": "pass",
+   "detail": "carry test 19/19 (16/19 on main)",
+   "source": "local bash run"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "a fresh host install with the profile",
+   "why": "no new host is being onboarded now; the next onboarding (or a reinstall on Dev) exercises it end to end"
+  }
+ ],
+ "rollback": "Revert the PR; a new host again needs every flag exported by the operator."
+}

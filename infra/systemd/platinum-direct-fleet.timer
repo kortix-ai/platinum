@@ -1,0 +1,15 @@
+# Runs only with the direct listener: bound to it (stops when it stops), and wanted by it once
+# enabled (`systemctl enable platinum-direct-fleet.timer` links it under
+# platinum-edge-direct.service.wants, so it starts when the listener starts). A host that does not
+# run the listener never runs this.
+[Unit]
+Description=Platinum direct listener fleet addresses, every 5 min
+BindsTo=platinum-edge-direct.service
+After=platinum-edge-direct.service
+
+[Timer]
+OnActiveSec=90s
+OnUnitActiveSec=5min
+
+[Install]
+WantedBy=platinum-edge-direct.service

@@ -16,7 +16,10 @@
 // hold a tarball: 29,248 pass both, 1,236 are pre-v2, 31 are stale and 4,174
 // have no refs at all. Every one of those 5,441 must keep its tarball.
 import { test, expect } from 'bun:test';
-import { snapRefsPayloadFor } from './migration';
+import {
+  hasCompleteImmutableResumeRefs, hasDiskOnlyImmutableResumeRefs, hasRestorableImmutableResumeRefs,
+  snapRefsPayloadFor, unarchivePayloadFor, unarchiveSnapRefsPayloadFor,
+} from './migration';
 
 // Shaped on a real prod row (sbx_01M0TEB7AD8751QMA3GEKHGMZ2).
 const GEN = '1787820241108-fee979a0ec086f28b7567a2f42533f7e';
@@ -89,4 +92,66 @@ test('a row with no refs at all is refused rather than throwing', () => {
     snapRefsBucket: null, snapRefsDescriptorKey: null, snapRefsDescriptorEtag: null,
     snapRefsGeneration: null, snapRefsUploadedAt: null, stoppedAt: null,
   })).toBeNull();
+});
+
+// ── DISK-ONLY: an archive whose memory image archiveMemoryDrop.ts dropped ──────
+//
+// The unarchive of such a row hands the host rootfs-only refs, marked, and the
+// host cold-boots the disk (host-agent unarchive_disk_only.go). Only the
+// unarchive may: a start, migrate or relocation needs RAM and keeps asking
+// snapRefsPayloadFor, which must keep refusing the shape.
+const diskOnly = () => ({ ...good(), snapRefsMemKey: null, snapRefsMemSize: null, snapRefsMemDroppedGen: GEN });
+
+test('a disk-only row unarchives with rootfs-only refs, marked, and nothing for RAM', () => {
+  const p = unarchiveSnapRefsPayloadFor(diskOnly())!;
+  expect(p).not.toBeNull();
+  // The wire contract with SnapRefs (snapshot_s3.go): no memory fields at all,
+  // and diskOnly, which the host requires before it restores without RAM.
+  expect(Object.keys(p).sort()).toEqual([
+    'captureToken', 'descriptorETag', 'descriptorKey', 'diskOnly', 'generation',
+    'rootfsManifestKey', 'rootfsSizeBytes', 's3Bucket', 'sidecarS3Key', 'sidecarSizeBytes',
+  ]);
+  expect(p.diskOnly).toBe(true);
+  expect(p.rootfsManifestKey).toBe(`${base}/rootfs.manifest`);
+  expect(hasDiskOnlyImmutableResumeRefs(diskOnly())).toBe(true);
+  expect(hasRestorableImmutableResumeRefs(diskOnly())).toBe(true);
+});
+
+test('the disk-only shape is never a memory resume', () => {
+  expect(hasCompleteImmutableResumeRefs(diskOnly())).toBe(false);
+  expect(snapRefsPayloadFor(diskOnly())).toBeNull();
+});
+
+test('a complete row still unarchives as a memory resume, marker or not', () => {
+  expect(unarchiveSnapRefsPayloadFor(good())).toEqual(snapRefsPayloadFor(good()));
+  expect(unarchiveSnapRefsPayloadFor({ ...good(), snapRefsMemDroppedGen: GEN })).toEqual(snapRefsPayloadFor(good()));
+  expect(hasDiskOnlyImmutableResumeRefs({ ...good(), snapRefsMemDroppedGen: GEN })).toBe(false);
+});
+
+test('a memory key that is merely MISSING is not disk-only: no refs, the tarball decides', () => {
+  expect(unarchiveSnapRefsPayloadFor({ ...good(), snapRefsMemKey: null, snapRefsMemSize: null })).toBeNull();
+  // ...nor a marker from another generation (a later stop voided it).
+  expect(unarchiveSnapRefsPayloadFor({ ...diskOnly(), snapRefsMemDroppedGen: '1787820241109-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa' })).toBeNull();
+  // ...nor a memory size left behind.
+  expect(unarchiveSnapRefsPayloadFor({ ...diskOnly(), snapRefsMemSize: 4 * 1024 ** 3 })).toBeNull();
+});
+
+test('a disk-only row is held to the same envelope and freshness', () => {
+  expect(unarchiveSnapRefsPayloadFor({ ...diskOnly(), snapRefsUploadedAt: new Date('2026-09-20T08:00:00Z') })).toBeNull();
+  expect(unarchiveSnapRefsPayloadFor({ ...diskOnly(), snapRefsDescriptorEtag: null })).toBeNull();
+  expect(unarchiveSnapRefsPayloadFor({ ...diskOnly(), snapRefsSidecarSize: 0 })).toBeNull();
+  expect(unarchiveSnapRefsPayloadFor({ ...diskOnly(), snapRefsBucket: null })).toBeNull();
+  expect(unarchiveSnapRefsPayloadFor({
+    ...diskOnly(), snapRefsRootfsKey: `prod/vms/sbx_01M0TEB7AD8751QMA3GEKHGMZ2/generations/1787820241109-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa/rootfs.manifest`,
+  })).toBeNull();
+});
+
+test('the unarchive payload carries the shape only for a disk-only restore', () => {
+  const row = { ...diskOnly(), archiveS3Key: null, cpu: 2, ramMb: 1024, vsockCid: 4321 };
+  const p = unarchivePayloadFor('sbx_x', row);
+  expect(p).toMatchObject({ sandboxId: 'sbx_x', cpu: 2, ramMb: 1024, vsockCid: 4321 });
+  expect((p.snapRefs as any).diskOnly).toBe(true);
+  expect(p.s3Key).toBeUndefined();
+  const full = unarchivePayloadFor('sbx_x', { ...good(), archiveS3Key: 'prod/archives/sbx_x.tar.zst', cpu: 2, ramMb: 1024, vsockCid: 4321 });
+  expect(full).toEqual({ sandboxId: 'sbx_x', s3Key: 'prod/archives/sbx_x.tar.zst', snapRefs: snapRefsPayloadFor(good()) });
 });

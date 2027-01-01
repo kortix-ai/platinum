@@ -741,7 +741,7 @@ func TestAttribution_CancellationUnchanged(t *testing.T) {
 	}()
 
 	deadline := time.After(10 * time.Second)
-	for len(materializeInflight) == 0 {
+	for hostSlotsHeld() == 0 {
 		select {
 		case err := <-done:
 			t.Fatalf("materialize finished before it could be cancelled: %v", err)
@@ -767,10 +767,10 @@ func TestAttribution_CancellationUnchanged(t *testing.T) {
 	}
 
 	waitForDrain := time.After(10 * time.Second)
-	for len(materializeInflight) != 0 {
+	for hostSlotsHeld() != 0 {
 		select {
 		case <-waitForDrain:
-			t.Fatalf("%d slot(s) leaked after a cancelled materialize", len(materializeInflight))
+			t.Fatalf("%d slot(s) leaked after a cancelled materialize", hostSlotsHeld())
 		default:
 			time.Sleep(time.Millisecond)
 		}
@@ -877,15 +877,19 @@ func TestAttribution_NilStatsIsTheDefault(t *testing.T) {
 	})
 
 	t.Run("the four legacy entry points pass nil through, by source shape", func(t *testing.T) {
+		// Both trailing args are nil: the stats out-param AND the lowerIO
+		// closure. A legacy entry point is never the background snapshot path,
+		// so it neither collects attribution nor idles its I/O — it must pass
+		// nil for both or it has grown behaviour it is not supposed to have.
 		src := readSelfSource(t, "materialize.go")
 		for _, want := range []string{
-			`return m.materializeFrom(ctx, "", templateID, manifestS3Key, rootfsPath, expectedSize, "", nil)`,
-			`return m.materializeFrom(ctx, "", templateID, manifestS3Key, rootfsPath, expectedSize, manifestSHA256, nil)`,
-			`return m.materializeFrom(ctx, bucket, templateID, manifestS3Key, rootfsPath, expectedSize, manifestSHA256, nil)`,
-			`return m.materializeFrom(ctx, bucket, templateID, manifestS3Key, rootfsPath, expectedSize, "", nil)`,
+			`return m.materializeFrom(ctx, "", templateID, manifestS3Key, rootfsPath, expectedSize, "", nil, nil)`,
+			`return m.materializeFrom(ctx, "", templateID, manifestS3Key, rootfsPath, expectedSize, manifestSHA256, nil, nil)`,
+			`return m.materializeFrom(ctx, bucket, templateID, manifestS3Key, rootfsPath, expectedSize, manifestSHA256, nil, nil)`,
+			`return m.materializeFrom(ctx, bucket, templateID, manifestS3Key, rootfsPath, expectedSize, "", nil, nil)`,
 		} {
 			if !strings.Contains(src, want) {
-				t.Fatalf("materialize.go no longer contains %q — a legacy entry point may no longer pass nil stats", want)
+				t.Fatalf("materialize.go no longer contains %q — a legacy entry point may no longer pass nil stats/lowerIO", want)
 			}
 		}
 	})

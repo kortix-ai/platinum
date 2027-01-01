@@ -1,0 +1,271 @@
+{
+  "schemaVersion": 1,
+  "recordedAt": "2026-10-25T06:13:26.947586+00:00",
+  "scope": "ONLY_THIS_CYCLE_OWNED_LOCAL_AND_NATIVE_REMOTE_SCRATCH_AFTER_CAPTURE_AND_REPLAY",
+  "localRoot": "/var/folders/0p/9pldd_9x1gnd6b7vxmzm1khh0000gn/T/native-timer-policy-20261025-aj0hpy7h",
+  "localRootAbsent": true,
+  "removedLocalRegularFiles": 1047,
+  "removedLocalLogicalBytes": 109783557,
+  "physicalFreeSpaceGainClaimed": false,
+  "archive": {
+    "path": "research_notes/autoeng-loop/improvement-evidence/2026-10-25-native-acquisition-evidence.tar.xz",
+    "sha256": "1b7ad5649bdbbf2488b0b695735b2d72a5f673cd2e2a27bb26eb49cd49a98869",
+    "memberCount": 462,
+    "allMembersVerified": true
+  },
+  "remoteCleanup": {
+    "scope": "ONLY_EXACT_OWNED_NATIVE_RUNTIME_ROOTS_AFTER_ALL_ARTIFACTS_RETAINED",
+    "at": "2026-10-25T06:08:41.098507+00:00",
+    "removed": [
+      {
+        "root": "/tmp/native-timer-policy-20261025-aj0hpy7h-native-55dad8b0",
+        "captureManifestSHA256": "9d62d388d5249608d7da5a2b895d658df3726bcb010dc059c161e9cdde66609f",
+        "nativeArtifactsReverifiedBeforeRemoval": 44,
+        "regularFiles": 47,
+        "logicalBytes": 80773616,
+        "symlinks": 0,
+        "rootAbsent": true
+      },
+      {
+        "root": "/tmp/native-timer-policy-20261025-aj0hpy7h-sql-f4949f33",
+        "captureManifestSHA256": "57bda66ff225a0728281a8270b3cce7ae923678096690c9a0b28689d52d168e4",
+        "nativeArtifactsReverifiedBeforeRemoval": 29,
+        "regularFiles": 35950,
+        "logicalBytes": 313477968,
+        "symlinks": 10,
+        "rootAbsent": true
+      },
+      {
+        "root": "/tmp/native-timer-policy-20261025-aj0hpy7h-sql2-21af9202",
+        "captureManifestSHA256": "9638e8e8b737cf6478a8f957e95bf413c0aed745398d521e03830cc6b97da982",
+        "nativeArtifactsReverifiedBeforeRemoval": 113,
+        "regularFiles": 36035,
+        "logicalBytes": 313796329,
+        "symlinks": 10,
+        "rootAbsent": true
+      },
+      {
+        "root": "/tmp/native-timer-policy-20261025-aj0hpy7h-sql3-2a7e4389",
+        "captureManifestSHA256": "ac1487cd744b6b16e1c589eb6ae420a5c2d99da3d4e550bda1da6ecd3b23a0d7",
+        "nativeArtifactsReverifiedBeforeRemoval": 121,
+        "regularFiles": 36055,
+        "logicalBytes": 321915205,
+        "symlinks": 10,
+        "rootAbsent": true
+      },
+      {
+        "root": "/tmp/native-timer-policy-20261025-aj0hpy7h-pg-8d64d5b2",
+        "controllerRoot": "/tmp/native-timer-policy-20261025-aj0hpy7h-sql-f4949f33",
+        "controllerOwner": "native-timer-policy-20261025-aj0hpy7h-sql-f4949f33",
+        "ownedMarker": {
+          "owner": "native-timer-policy-20261025-aj0hpy7h-sql-f4949f33",
+          "controllerRoot": "/tmp/native-timer-policy-20261025-aj0hpy7h-sql-f4949f33",
+          "scope": "OWNED_FRESH_PRIVATE_PG_ONLY"
+        },
+        "hostDataDirectoryEmptyAndUnmounted": true,
+        "regularFiles": 2,
+        "logicalBytes": 809,
+        "symlinks": 0,
+        "rootAbsent": true
+      },
+      {
+        "root": "/tmp/native-timer-policy-20261025-aj0hpy7h-pg2-3f2f63f2",
+        "controllerRoot": "/tmp/native-timer-policy-20261025-aj0hpy7h-sql2-21af9202",
+        "controllerOwner": "native-timer-policy-20261025-aj0hpy7h-sql2-21af9202",
+        "ownedMarker": {
+          "owner": "native-timer-policy-20261025-aj0hpy7h-sql2-21af9202",
+          "controllerRoot": "/tmp/native-timer-policy-20261025-aj0hpy7h-sql2-21af9202",
+          "scope": "OWNED_FRESH_PRIVATE_PG_ONLY"
+        },
+        "hostDataDirectoryEmptyAndUnmounted": true,
+        "regularFiles": 2,
+        "logicalBytes": 815,
+        "symlinks": 0,
+        "rootAbsent": true
+      },
+      {
+        "root": "/tmp/native-timer-policy-20261025-aj0hpy7h-pg3-6d6661d0",
+        "controllerRoot": "/tmp/native-timer-policy-20261025-aj0hpy7h-sql3-2a7e4389",
+        "controllerOwner": "native-timer-policy-20261025-aj0hpy7h-sql3-2a7e4389",
+        "ownedMarker": {
+          "owner": "native-timer-policy-20261025-aj0hpy7h-sql3-2a7e4389",
+          "controllerRoot": "/tmp/native-timer-policy-20261025-aj0hpy7h-sql3-2a7e4389",
+          "scope": "OWNED_FRESH_PRIVATE_PG_ONLY"
+        },
+        "hostDataDirectoryEmptyAndUnmounted": true,
+        "regularFiles": 2,
+        "logicalBytes": 815,
+        "symlinks": 0,
+        "rootAbsent": true
+      }
+    ],
+    "physicalFreeSpaceGainClaimed": false,
+    "activeOwnedUnitsBefore": {
+      "argv": [
+        "systemctl",
+        "list-units",
+        "--all",
+        "--state=active,activating,deactivating",
+        "--no-legend",
+        "--plain",
+        "native-timer-policy-20261025-aj0hpy7h-*"
+      ],
+      "exitCode": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "processesWithOwnedWorkingDirectories": [],
+    "successfulDependencies": {
+      "postgres": {
+        "name": "postgres",
+        "version": "3.4.9",
+        "manifestSHA256": "944d492614959389a5739ef2893bc1830fb773ff042159d9b331d43b2f6792e9"
+      },
+      "drizzle-orm": {
+        "name": "drizzle-orm",
+        "version": "0.36.4",
+        "manifestSHA256": "50a731de24926cd1f7b0f7967f28218019cd848455838d3261697f14d860c8ad"
+      }
+    },
+    "installedRuntimeBeforeSHA256": "7ce7d6b654eddeec20afddf2396317fba6dc19ab52788a27e894e1806bf8f24b",
+    "installedRuntimeAfterSHA256": "7ce7d6b654eddeec20afddf2396317fba6dc19ab52788a27e894e1806bf8f24b",
+    "canonicalUnits": {
+      "argv": [
+        "systemctl",
+        "is-active",
+        "bench-suite.timer",
+        "bench-rate.timer",
+        "platinum-bench-cp"
+      ],
+      "exitCode": 0,
+      "stdout": "active\nactive\nactive\n",
+      "stderr": ""
+    },
+    "activeOwnedUnitsAfter": {
+      "argv": [
+        "systemctl",
+        "list-units",
+        "--all",
+        "--state=active,activating,deactivating",
+        "--no-legend",
+        "--plain",
+        "native-timer-policy-20261025-aj0hpy7h-*"
+      ],
+      "exitCode": 0,
+      "stdout": "",
+      "stderr": ""
+    },
+    "passed": true,
+    "installedRuntimeUnchanged": true,
+    "canonicalTimerOrServiceChanges": false,
+    "existingProductionOrSharedDatabaseAccess": false
+  },
+  "localNativeResourceAudit": {
+    "scope": "OWNED_LOCAL_NATIVE_TIMER_RESOURCES_ONLY",
+    "owners": [
+      {
+        "owner": "native-timer-policy-20261025-aj0hpy7h",
+        "checks": {
+          "containers": {
+            "argv": [
+              "docker",
+              "ps",
+              "-a",
+              "--filter",
+              "label=platinum.owner=native-timer-policy-20261025-aj0hpy7h",
+              "--format",
+              "{{.ID}}"
+            ],
+            "exitCode": 0,
+            "remaining": [],
+            "stderr": ""
+          },
+          "volumes": {
+            "argv": [
+              "docker",
+              "volume",
+              "ls",
+              "--filter",
+              "label=platinum.owner=native-timer-policy-20261025-aj0hpy7h",
+              "--format",
+              "{{.Name}}"
+            ],
+            "exitCode": 0,
+            "remaining": [],
+            "stderr": ""
+          },
+          "networks": {
+            "argv": [
+              "docker",
+              "network",
+              "ls",
+              "--filter",
+              "label=platinum.owner=native-timer-policy-20261025-aj0hpy7h",
+              "--format",
+              "{{.Name}}"
+            ],
+            "exitCode": 0,
+            "remaining": [],
+            "stderr": ""
+          }
+        }
+      },
+      {
+        "owner": "native-libc-control-2432f63e",
+        "checks": {
+          "containers": {
+            "argv": [
+              "docker",
+              "ps",
+              "-a",
+              "--filter",
+              "label=platinum.owner=native-libc-control-2432f63e",
+              "--format",
+              "{{.ID}}"
+            ],
+            "exitCode": 0,
+            "remaining": [],
+            "stderr": ""
+          },
+          "volumes": {
+            "argv": [
+              "docker",
+              "volume",
+              "ls",
+              "--filter",
+              "label=platinum.owner=native-libc-control-2432f63e",
+              "--format",
+              "{{.Name}}"
+            ],
+            "exitCode": 0,
+            "remaining": [],
+            "stderr": ""
+          },
+          "networks": {
+            "argv": [
+              "docker",
+              "network",
+              "ls",
+              "--filter",
+              "label=platinum.owner=native-libc-control-2432f63e",
+              "--format",
+              "{{.Name}}"
+            ],
+            "exitCode": 0,
+            "remaining": [],
+            "stderr": ""
+          }
+        }
+      }
+    ],
+    "at": "2026-10-25T06:10:04.671258+00:00"
+  },
+  "unrelatedWorktreesProfilesKeysPanelAndFrozenC8": "UNCHANGED_NOT_ACCESSED",
+  "runtimePinsCanonicalServicesAndSSHTrust": "UNCHANGED",
+  "sourceContextAndVendorDuplicatesRemovedOnlyAfterRetainedProvenance": [
+    "native-linux-142-control/bun:79,500,640B publicvendorbinary; exactimmutableOCIplatformandSHAretained, not committed",
+    "native-sql-smoke/runtime-source/:580exactcurrentmainsourcefiles, fullmanifest+priorfrozenarchive retained",
+    "native-sql-smoke/runtime-source.tar: duplicate9,379,840B priorarchive member",
+    "native-sql-smoke/frozen-dynamic.ts,frozen-consumer-oracle.ts,frozen-preflight.ts: read-onlycontextcopies; original priorarchive+hash retained; every adaptedexecutedsource retained"
+  ]
+}

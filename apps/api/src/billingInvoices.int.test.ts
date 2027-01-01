@@ -102,9 +102,28 @@ dbTest('a late finalized event cannot walk a PAID invoice back to open', async (
   // Stripe redelivering an OLDER event after a newer one.
   await upsertInvoice({ id, status: 'open', amount_due: 2000, amount_paid: 0, customer: 'cus_x', created: 1_760_000_000, metadata: {} },
     { orgId: orgA, source: 'purchase' });
-  const rows = await pg`SELECT status, amount_paid_cents FROM billing_invoices WHERE id = ${id}`;
+  // …nor to uncollectible, nor rewrite what was paid.
+  await upsertInvoice({ id, status: 'uncollectible', amount_due: 9999, amount_paid: 0, customer: 'cus_x', created: 1_760_000_000, metadata: {} },
+    { orgId: orgA, source: 'purchase' });
+  const rows = await pg`SELECT status, amount_paid_cents, amount_due_cents FROM billing_invoices WHERE id = ${id}`;
   expect(rows[0].status).toBe('paid');
   expect(Number(rows[0].amount_paid_cents)).toBe(2000);
+  expect(Number(rows[0].amount_due_cents)).toBe(2000);
+});
+
+dbTest('a late created event cannot walk an OPEN invoice back to draft', async () => {
+  const id = `in_draft_${RUN}`;
+  await upsertInvoice({ id, status: 'open', amount_due: 2000, amount_paid: 0, customer: 'cus_x', created: 1_760_000_000, metadata: {} },
+    { orgId: orgA, source: 'purchase' });
+  // invoice.created delivered after invoice.finalized.
+  await upsertInvoice({ id, status: 'draft', amount_due: 2000, amount_paid: 0, customer: 'cus_x', created: 1_760_000_000, metadata: {} },
+    { orgId: orgA, source: 'purchase' });
+  const rows = await pg`SELECT status FROM billing_invoices WHERE id = ${id}`;
+  expect(rows[0].status).toBe('open');
+  // ...and it still moves forward.
+  await upsertInvoice({ id, status: 'paid', amount_due: 2000, amount_paid: 2000, customer: 'cus_x', created: 1_760_000_000, metadata: {} },
+    { orgId: orgA, source: 'purchase' });
+  expect((await pg`SELECT status FROM billing_invoices WHERE id = ${id}`)[0].status).toBe('paid');
 });
 
 dbTest('getInvoice refuses to hand an invoice to another org', async () => {

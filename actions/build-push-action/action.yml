@@ -1,0 +1,154 @@
+# docker/build-push-action on the Platinum Runners sticky-disk builder
+# (actions/setup-docker-builder). The same inputs and outputs; `builder`
+# defaults to the one setup-docker-builder makes, and is set up here if no
+# step did. No cache-from / cache-to needed: BuildKit's cache is on the disk.
+#
+#   - uses: kortix-ai/platinum/actions/build-push-action@main
+#     with: { context: ., tags: ghcr.io/acme/app:latest, push: true }
+name: Platinum build-push-action
+description: docker/build-push-action, warm from the Platinum Runners sticky disk.
+author: Platinum
+inputs:
+  builder:
+    description: "Builder to use (default the setup-docker-builder one, created if missing)."
+    default: platinum
+  context:
+    description: "Build context (default: the Git context, as docker/build-push-action)"
+    default: ''
+  file:
+    description: "Dockerfile path"
+    default: ''
+  tags:
+    description: "Image tags (newline or comma separated)"
+    default: ''
+  labels:
+    description: "Image labels"
+    default: ''
+  annotations:
+    description: "Image annotations"
+    default: ''
+  build-args:
+    description: "Build arguments"
+    default: ''
+  build-contexts:
+    description: "Additional build contexts"
+    default: ''
+  target:
+    description: "Target stage"
+    default: ''
+  platforms:
+    description: "Target platforms"
+    default: ''
+  push:
+    description: "Push the result"
+    default: 'false'
+  load:
+    description: "Load the result into docker images"
+    default: 'false'
+  pull:
+    description: "Always pull referenced images"
+    default: 'false'
+  no-cache:
+    description: "Do not use the cache"
+    default: 'false'
+  cache-from:
+    description: "External cache sources (the sticky disk needs none)"
+    default: ''
+  cache-to:
+    description: "External cache destinations (the sticky disk needs none)"
+    default: ''
+  outputs:
+    description: "Output destinations"
+    default: ''
+  secrets:
+    description: "Build secrets (id=value)"
+    default: ''
+  secret-files:
+    description: "Build secret files (id=path)"
+    default: ''
+  secret-envs:
+    description: "Build secret env vars (id=ENV)"
+    default: ''
+  ssh:
+    description: "SSH agent sockets or keys"
+    default: ''
+  provenance:
+    description: "Provenance attestation"
+    default: ''
+  sbom:
+    description: "SBOM attestation"
+    default: ''
+  network:
+    description: "Networking mode for RUN"
+    default: ''
+  shm-size:
+    description: "Size of /dev/shm"
+    default: ''
+  ulimit:
+    description: "Ulimit options"
+    default: ''
+  add-hosts:
+    description: "Custom host-to-IP mappings"
+    default: ''
+  allow:
+    description: "Extra privileged entitlements"
+    default: ''
+  github-token:
+    description: "Token for the Git context"
+    default: ${{ github.token }}
+outputs:
+  imageid:
+    description: "Image ID"
+    value: ${{ steps.build.outputs.imageid }}
+  digest:
+    description: "Image digest"
+    value: ${{ steps.build.outputs.digest }}
+  metadata:
+    description: "Build result metadata"
+    value: ${{ steps.build.outputs.metadata }}
+runs:
+  using: composite
+  steps:
+    - id: builder
+      shell: bash
+      env:
+        PB_NAME: ${{ inputs.builder }}
+      run: |
+        if docker buildx inspect "$PB_NAME" >/dev/null 2>&1; then
+          echo "name=$PB_NAME" >> "$GITHUB_OUTPUT"
+        else
+          "$GITHUB_ACTION_PATH/../setup-docker-builder/setup.sh"
+        fi
+    # v7.4.0, pinned by commit.
+    - id: build
+      uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc
+      with:
+        builder: ${{ steps.builder.outputs.name }}
+        context: ${{ inputs.context }}
+        file: ${{ inputs.file }}
+        tags: ${{ inputs.tags }}
+        labels: ${{ inputs.labels }}
+        annotations: ${{ inputs.annotations }}
+        build-args: ${{ inputs.build-args }}
+        build-contexts: ${{ inputs.build-contexts }}
+        target: ${{ inputs.target }}
+        platforms: ${{ inputs.platforms }}
+        push: ${{ inputs.push }}
+        load: ${{ inputs.load }}
+        pull: ${{ inputs.pull }}
+        no-cache: ${{ inputs.no-cache }}
+        cache-from: ${{ inputs.cache-from }}
+        cache-to: ${{ inputs.cache-to }}
+        outputs: ${{ inputs.outputs }}
+        secrets: ${{ inputs.secrets }}
+        secret-files: ${{ inputs.secret-files }}
+        secret-envs: ${{ inputs.secret-envs }}
+        ssh: ${{ inputs.ssh }}
+        provenance: ${{ inputs.provenance }}
+        sbom: ${{ inputs.sbom }}
+        network: ${{ inputs.network }}
+        shm-size: ${{ inputs.shm-size }}
+        ulimit: ${{ inputs.ulimit }}
+        add-hosts: ${{ inputs.add-hosts }}
+        allow: ${{ inputs.allow }}
+        github-token: ${{ inputs.github-token }}

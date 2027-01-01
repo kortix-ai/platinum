@@ -38,9 +38,9 @@ import { loadKeyring, openSecret, sealSecret, type SecretCtx, type SecretEnvelop
 /** The kid the delete path writes over erased ciphertext. Never re-wrappable. */
 const ERASED_KID = 'ERASED';
 
-export type RewrapCursor = { secretId: string; gen: number } | null;
+type RewrapCursor = { secretId: string; gen: number } | null;
 
-export type RewrapResult = {
+type RewrapResult = {
   scanned: number;
   rewrapped: number;
   /** Already at the active kid, or erased by a delete. */
@@ -88,6 +88,7 @@ export async function rewrapBatch(opts: {
     allow: orgSecrets.allow,
     headers: orgSecrets.headers,
     onEcho: orgSecrets.onEcho,
+    mode: orgSecrets.mode,
   })
     .from(orgSecretVersions)
     .innerJoin(orgSecrets, eq(orgSecrets.id, orgSecretVersions.secretId))
@@ -121,6 +122,7 @@ export async function rewrapBatch(opts: {
       allow: (r.allow ?? []) as string[],
       headers: (r.headers ?? []) as string[],
       onEcho: r.onEcho,
+      mode: r.mode,
     };
 
     let next: SecretEnvelopeV2;

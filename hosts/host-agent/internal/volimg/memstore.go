@@ -2,6 +2,7 @@ package volimg
 
 import (
 	"context"
+	"errors"
 	"sync"
 )
 
@@ -30,7 +31,7 @@ func (m *MemStore) set(key string, b []byte) {
 }
 
 func (m *MemStore) getObj(kind Kind, org, sha string) ([]byte, error) {
-	for _, k := range []string{ObjectKey(org, kind, sha), TrashKey(org, kind, sha), ObjectKey(PlatformOrg, kind, sha)} {
+	for _, k := range []string{ObjectKey(org, kind, sha), TrashKey(org, kind, sha), ObjectKey(PlatformOrg, kind, sha), TrashKey(PlatformOrg, kind, sha)} {
 		if b, ok := m.get(k); ok {
 			return b, nil
 		}
@@ -47,8 +48,12 @@ func (m *MemStore) putObj(kind Kind, org string, raw []byte) (string, bool) {
 	return sha, true
 }
 
-func (m *MemStore) Get(_ context.Context, org, sha string) ([]byte, error) {
-	return m.getObj(KindBlocks, org, sha)
+func (m *MemStore) Get(ctx context.Context, org, sha string) ([]byte, error) {
+	b, err := m.getObj(KindBlocks, org, sha)
+	if errors.Is(err, ErrNotFound) {
+		return assembleBlock(ctx, m, org, sha)
+	}
+	return b, err
 }
 
 func (m *MemStore) Put(_ context.Context, org string, raw []byte) (string, bool, error) {

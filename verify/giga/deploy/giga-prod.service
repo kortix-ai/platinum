@@ -1,0 +1,7 @@
+[Unit]
+Description=giga eval: prod pulse (light, 4 sandboxes max, Kortix-owned key) against api.platinum.dev
+After=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/opt/giga/run.sh prod
+TimeoutStartSec=1500

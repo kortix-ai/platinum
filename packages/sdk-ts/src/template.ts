@@ -43,6 +43,17 @@ export interface BuildOpts {
   wait_ms?: number;
 }
 
+/** When a stateful template's builder is ready to capture. With neither
+ *  `cmd` nor `http`, the capture happens as soon as the builder boots. */
+export interface CaptureCondition {
+  /** Capture once this command exits 0 inside the builder. */
+  cmd?: string;
+  /** Capture once `GET http://localhost:<port><path>` inside the builder returns 2xx. */
+  http?: { port: number; path: string; timeoutSec?: number };
+  /** Seconds to wait for `cmd` (default 180, at most 1800). */
+  timeoutSec?: number;
+}
+
 export interface BuildResult {
   id: string;
   name: string;
@@ -74,6 +85,7 @@ export class Template {
   private steps: BuildStep[] = [];
   private _entrypoint?: string;
   private _readyCmd?: string;
+  private _capture?: { when?: CaptureCondition; env?: Record<string, string> };
 
   private constructor(base: string) { this.base = base; }
 
@@ -108,6 +120,15 @@ export class Template {
   /** Probe that runs inside the guest after entrypoint launches. Sandbox reports
    *  ready only when this exits 0. */
   readyCmd(cmd: string): this   { this._readyCmd  = cmd; return this; }
+  /** Capture the running builder, memory included, once `when` passes.
+   *  Sandboxes created from the template then start from that capture with
+   *  its processes already running. `env` is set in the builder only, and
+   *  every sandbox inherits it through the capture. Needs `build()`: an inline
+   *  `image` at sandbox create cannot be captured. */
+  stateful(when?: CaptureCondition, env?: Record<string, string>): this {
+    this._capture = { when, env };
+    return this;
+  }
 
   // ── build ───────────────────────────────────────────────────────────────
   toSpec(opts: BuildOpts): Record<string, unknown> {
@@ -122,6 +143,9 @@ export class Template {
       default_ram_mb: opts.default_ram_mb ?? 512,
       default_disk_gb: opts.default_disk_gb ?? 2,
       size_mb: opts.size_mb ?? 1024,
+      capture: this._capture ? 'stateful' : undefined,
+      capture_condition: this._capture?.when,
+      capture_env: this._capture?.env,
     });
   }
 
@@ -132,6 +156,9 @@ export class Template {
    * one row. Pass this directly via `sandboxes.create({ image: tpl, ... })`.
    */
   toImageSpec(opts?: { default_cpu?: number; default_ram_mb?: number; default_disk_gb?: number; size_mb?: number }): Record<string, unknown> {
+    if (this._capture) {
+      throw new PlatinumError(0, undefined, 'stateful(): an inline image cannot be captured. Build a named template with build() and create from its name.', 'stateful_needs_build');
+    }
     return compact({
       base_image: this.base,
       steps: this.steps,

@@ -1,0 +1,66 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "private-inference-prod-ready",
+  "pr": 2599,
+  "commit": "b60117708bdfd9efd65f93b30a2b54df7d14d329",
+  "claim": "Gemini 3.5 Flash-Lite served through Google's own API (887 ms, 10/10 right), and the Groq and Inworld keys in Staging and Production.",
+  "metrics": [
+    {
+      "name": "gemini-3.5-flash-lite through OpenRouter on Production, before (the key answers 401)",
+      "unit": "requests served",
+      "before": 0,
+      "n": 1,
+      "where": "prod",
+      "source": "POST https://api.platinum.dev/v1/inference/chat/completions as Kortix dev's org after its grant, 2026-11-03T20:2xZ: 503; GET /internal/admin/inference.json failovers: openrouter status 401"
+    },
+    {
+      "name": "gemini-3.5-flash-lite reading a slide through Google's OpenAI-compatible endpoint",
+      "unit": "ms",
+      "after": 887,
+      "n": 10,
+      "where": "local",
+      "source": "10 serial POSTs to generativelanguage.googleapis.com/v1beta/openai/chat/completions with a 1280x720 JPEG slide and 'What is the monthly churn on this slide?', reasoning_effort minimal; 10/10 answered 2.7%; client in Belgrade"
+    },
+    {
+      "name": "private Groq and audio models answering on Production before this change",
+      "unit": "requests served",
+      "before": 0,
+      "n": 4,
+      "where": "prod",
+      "source": "qwen3.8-27b, gemini-3.5-flash-lite, whisper-large-v3-turbo and inworld-tts-2 as Kortix dev's org on api.platinum.dev after the grant: all 503 (qwen3.8-27b 'is not available right now': no PT_INFERENCE_GROQ_API_KEY in .env.prod)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/inference.private.test.ts: the screen reader is served by Google's own API first, its body OpenAI fields only",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/api/inference.private.test.ts (bun 1.4.4, Platinum box sbx_01M6H93FDBPZK8B3WPP24X7YCZ)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with origin/main's inferenceModels.ts (no google step): expected 200, received 503; 9 pass, 1 fail"
+    },
+    {
+      "id": "apps/api inference.router, inferenceWarm, audit-coverage, openapi/generate suites",
+      "kind": "unit",
+      "command": "bun test each named suite in apps/api on the Platinum box: 17 + 3 + 7 + 9 pass, 0 fail; tsc --noEmit clean",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "b60117708bdfd9efd65f93b30a2b54df7d14d329",
+      "result": "pass",
+      "detail": "the private-inference suites pass and tsc --noEmit -p apps/api is clean on this commit, on a Platinum box",
+      "source": "scratch pt-box-test.sh on sbx_01M6H93FDBPZK8B3WPP24X7YCZ"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the four private models answering on Production after this change",
+      "why": "Production receives it with the next promotion; measured then through Kortix dev's own key and added here in a follow-up commit"
+    }
+  ],
+  "rollback": "git revert this PR's merge commit: the Gemini chain goes back to OpenRouter alone and the three keys leave the Staging and Production profiles; no migration"
+}

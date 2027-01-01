@@ -110,6 +110,15 @@ read/write path only.
   claim is "never provisioned into the guest", NOT "the sandbox can never read
   it": an allowlisted host that echoes the value back discloses it, so the
   allowlist is the boundary and response scrubbing is a tripwire.
+- **Placeholder-mode secrets put a placeholder in the guest's env**
+  (`mode: "placeholder"`): the guest holds `pt_secret_…`, never the value, and
+  the proxy swaps it only inside the secret's own `headers` (Basic auth
+  decoded and re-encoded), toward its exact `allow` hosts, over HTTPS. There is
+  no URL, query or body substitution. The placeholder lands in snapshots and
+  anything the sandbox writes; it resolves only on the egress of the sandbox it
+  was issued to. A fork gets no binding, and a process restored from its
+  parent's memory keeps a placeholder that resolves nothing there. Attaching to
+  a running sandbox reaches new processes only, the same as `PATCH /:id/env`.
 
 ### What's *not* enforced
 
@@ -117,8 +126,12 @@ read/write path only.
 - **Separate Postgres roles per org**: one bad `WHERE` clause = leak.
 - **mTLS control plane ↔ host agent**: shared `ADMIN_TOKEN` today. Fine on
   single-box; required for a multi-host fleet.
-- **SNI-aware egress**: nftables egress filter is CIDR + port. CDN allowlists
-  ("`*.cloudfront.net`") aren't expressible.
+- **Name-aware egress beyond HTTP(S)**: a domain allow-list
+  (`allow_out: ["api.example.com", "*.cloudfront.net"]`) is enforced by name
+  only on ports 80 and 443, where the host's transparent egress proxy reads the
+  TLS SNI or the HTTP `Host` header ([networking](networking.md)). Every other
+  port and protocol is filtered by destination address (nftables CIDR rules),
+  so a hostname cannot allow, for example, SSH to `git.example.com`.
 - **Audit immutability**: `audit_events` is an ordinary Postgres table; admin
   can DELETE rows.
 - **Admin panel network isolation**: same `:3000` as the API by default. The
@@ -346,6 +359,15 @@ Continuous backup (wave 7) is **filesystem-level**, not memory+disk. The flow:
 7. Upload to `s3://<bucket>/<prefix>/backups/<sandboxId>.tar.zst`.
 8. Drop local staging.
 
+There is one backup object per sandbox, and each backup overwrites it: no backup
+history. Automatic backups run only while the sandbox is `running` (the first
+about 3 min after create, then whenever the last completed one is older than
+`backup_interval_min`, default 60; `FIRST_BACKUP_AFTER_MIN` and
+`claimDueBackups` in `apps/api/src/reconciler.ts`). Host-loss failover restores
+it only when it is at most 1.5 × the interval old (`PT_BACKUP_STALE_MULTIPLIER`),
+so up to about 90 min of disk writes, plus all memory, can be lost at the
+default. User-facing version: `docs/snapshots.md`, "Know what a backup protects".
+
 What survives: **everything on disk** at the moment of pause. Files in
 `/tmp`, `/root`, `/etc/environment`, sshd keys, package state, app data.
 
@@ -378,6 +400,15 @@ Roadmap, ordered by priority:
 7. Live migration (not just stopped migration). Active TCP sockets break on
    the IP swap today.
 8. HA story for the control plane. Single Bun process / Postgres today.
+9. Raw TCP exposures (`protocol: 'tcp'`) have no UDP counterpart, no source-IP
+   allowlist, and drop open connections on a control-plane deploy: the old
+   colour's sockets end when it exits. Clients reconnect to the same address.
+   Each connection is metered as one request; bytes are not metered. Without
+   `proxy_protocol` the guest sees every client as the host's address. A
+   `direct: true` exposure's host address changes when the sandbox moves to
+   another host; only the region address is stable. Direct connections are
+   metered and recorded as activity in the edge's next bindings poll (≤5 s),
+   not per connection.
 9. gRPC wire (currently framed-JSON over vsock — functionally equivalent;
    gRPC adds proto-gen ergonomics).
 10. Per-org Postgres roles + per-org rate limits (one org can drain the warm

@@ -58,14 +58,18 @@ import { ulid } from 'ulid';
 import { cfgBool, cfgNumber, K } from './config';
 import { getStripe } from './stripe';
 import {
-  applyCreditAdjustment, getAccount, suspendAutoTopup, clearAutoTopupSuspension,
+  applyCreditAdjustment, getAccount, suspendAutoTopup, clearAutoTopupSuspension, isAutoTopupHold,
 } from './credits';
+import { captureMessage } from './observability';
 import { getPaymentMethodById, markPaymentMethodGone } from './paymentMethods';
 import { billingAudit } from './billingOrders';
 import { attachInvoiceToAttempt, invoicePaymentIntentId, upsertInvoice } from './billingInvoices';
+import { CREDIT_MEMO, TOPUP_LINE, orgCustomFields } from './billingDocText';
 import { maybeEvaluateOrg } from './tierUpgrade';
+import { afterCashMoved } from './referralHook';
+import { deliverTopupPaused, type TopupPauseCause } from './billingNotify';
 
-export type AttemptState = 'pending' | 'processing' | 'succeeded' | 'failed' | 'requires_action' | 'canceled';
+import { moveAttempt, attemptStateList, type AttemptState } from './topupAttemptState';
 
 /** Stripe's floor for a USD charge. Below this the API rejects with amount_too_small. */
 const STRIPE_MIN_CENTS = 50;
@@ -107,6 +111,27 @@ const TRANSIENT_DECLINES = new Set([
   'processing_error', 'try_again_later', 'issuer_not_available',
   'approve_with_id', 'reenter_transaction',
 ]);
+
+/**
+ * THE decline policy. Every place a charge can come back refused — the sweep's
+ * own Stripe call, the payment_failed webhook, the reaper reading a PaymentIntent
+ * back — classifies through this one function. They used to keep separate lists,
+ * and the webhook's saw `code=card_declined` as hard even when the decline_code
+ * said the issuer was merely unavailable, so a blip Stripe says to retry
+ * suspended auto top-up until the customer noticed and re-enabled it.
+ *
+ * Transient wins over everything else: card_declined is the envelope Stripe uses
+ * for both kinds, and only decline_code tells them apart.
+ */
+type DeclineClass = 'authentication' | 'transient' | 'missing' | 'hard' | 'invalid' | 'other';
+function classifyDecline(code: string, declineCode: string, type = ''): DeclineClass {
+  if (code === 'authentication_required' || declineCode === 'authentication_required') return 'authentication';
+  if (TRANSIENT_DECLINES.has(code) || TRANSIENT_DECLINES.has(declineCode)) return 'transient';
+  if (code === 'resource_missing' || declineCode === 'resource_missing') return 'missing';
+  if (HARD_DECLINES.has(code) || HARD_DECLINES.has(declineCode) || type === 'StripeCardError') return 'hard';
+  if (type === 'StripeInvalidRequestError') return 'invalid';
+  return 'other';
+}
 
 interface TopupConfig {
   minMicros: number;
@@ -206,9 +231,10 @@ export async function sweepAutoTopups(): Promise<void> {
 
   const cfg = readConfig();
   let candidates: Candidate[] = [];
+  await retryPauseNotices();
   try {
     await reapStaleAttempts();
-    candidates = await findCandidates();
+    candidates = await findCandidates(cfg);
   } catch (e: any) {
     console.warn(`[topup] sweep setup failed: ${e?.message ?? e}`);
     return;
@@ -230,7 +256,17 @@ export async function sweepAutoTopups(): Promise<void> {
   console.log(`[topup] cycle: candidates=${candidates.length} charged=${charged} skipped=${skipped} failed=${failed}`);
 }
 
-async function findCandidates(): Promise<Candidate[]> {
+/**
+ * The accounts worth trying this cycle, lowest balance first.
+ *
+ * Accounts that CANNOT be charged this cycle — an attempt in flight, inside the
+ * cooldown, out of attempts for the day — are filtered out BEFORE the limit. The
+ * limit used to come first, and those accounts sort to the front (they are the
+ * ones sitting deepest in the red), so 100 of them filled every batch and a
+ * chargeable account behind them was never reached until their budgets recovered.
+ * This is only a pre-filter: topUpOrg re-checks all of it under the row lock.
+ */
+async function findCandidates(cfg: TopupConfig): Promise<Candidate[]> {
   const rows = await db.execute(sql`
     SELECT ca.org_id, ca.balance_micros, ca.auto_topup_threshold_micros AS threshold,
            ca.auto_topup_amount_micros AS amount, ca.auto_topup_payment_method_id AS pm_id
@@ -246,6 +282,18 @@ async function findCandidates(): Promise<Candidate[]> {
        AND COALESCE(o.metadata->>'internal', '') <> 'true'
        -- A soft-deleted tenant must never have its card charged again.
        AND NOT EXISTS (SELECT 1 FROM org_tombstones t WHERE t.org_id = ca.org_id)
+       AND NOT EXISTS (
+         SELECT 1 FROM topup_attempts ta
+          WHERE ta.org_id = ca.org_id
+            AND (ta.state IN ('pending', 'processing')
+                 OR ta.created_at > now() - make_interval(mins => ${cfg.cooldownMin}::int)))
+       AND (SELECT COUNT(*) FROM topup_attempts ta
+             WHERE ta.org_id = ca.org_id AND ta.created_at > now() - interval '24 hours') < ${cfg.maxAttempts}
+       -- Paused on the daily cap: no room left for a minimum top-up.
+       AND (${cfg.dailyCapCents}::bigint = 0
+            OR (SELECT COALESCE(SUM(ta.charge_cents), 0) FROM topup_attempts ta
+                 WHERE ta.org_id = ca.org_id AND ta.state = 'succeeded'
+                   AND ta.created_at > now() - interval '24 hours') + ${capFloorCents(cfg)} <= ${cfg.dailyCapCents})
      ORDER BY ca.balance_micros ASC
      LIMIT ${MAX_ORGS_PER_CYCLE}
   `) as any[];
@@ -314,7 +362,52 @@ function paymentIntentParams(orgId: string, attemptId: string, card: SavedCard, 
 //   customer about — emails, retries, an "unpaid invoice" balance on their account
 //   — for a top-up we already recorded as failed. auto_advance:false turns off
 //   Stripe's collection automation, and a definitive failure voids the invoice.
-const INVOICE_DESCRIPTION = 'Platinum auto top-up';
+
+/**
+ * The EXACT invoice-create body for an attempt, and its one line item. One
+ * builder, used by the sweep and by the reaper's replay, for the same reason as
+ * paymentIntentParams(): Stripe rejects a replay under the `:inv` key whose
+ * parameters differ from the original (idempotency_error), and the reaper's
+ * replay is the definitive "was an invoice ever raised" answer. Everything in it
+ * is a pure function of the attempt (see billingDocText.ts).
+ */
+export function topupInvoiceParams(orgId: string, attemptId: string, card: SavedCard) {
+  return {
+    customer: card.stripeCustomerId,
+    collection_method: 'charge_automatically',
+    default_payment_method: card.stripePaymentMethodId,
+    currency: 'usd',
+    description: CREDIT_MEMO,
+    custom_fields: orgCustomFields(orgId),
+    // No dunning. Stripe must not chase, retry or email about this invoice on its
+    // own schedule: the sweep owns the retry policy (cooldown, daily cap, attempt
+    // budget) and a parallel Stripe retry would charge outside every one of them.
+    auto_advance: false,
+    // pending_invoice_items_behavior:'exclude' is load-bearing. Any unrelated
+    // pending invoice item on this customer would otherwise be swept onto OUR
+    // invoice and charged with it — a bigger charge than the attempt was claimed
+    // for, which would then disagree with the credit granted.
+    pending_invoice_items_behavior: 'exclude',
+    metadata: topupInvoiceMetadata(orgId, attemptId),
+  };
+}
+
+/** The line item, attached to THIS invoice explicitly (never left as a floating
+ *  pending item, which is what the exclude above defends against). */
+export function topupInvoiceItemParams(orgId: string, attemptId: string, card: SavedCard, invoiceId: string, chargeCents: number) {
+  return {
+    customer: card.stripeCustomerId,
+    invoice: invoiceId,
+    amount: chargeCents,
+    currency: 'usd',
+    description: TOPUP_LINE,
+    metadata: topupInvoiceMetadata(orgId, attemptId),
+  };
+}
+
+function topupInvoiceMetadata(orgId: string, attemptId: string) {
+  return { org_id: orgId, topup_attempt_id: attemptId, source: 'topup' };
+}
 
 interface InvoiceCharge {
   invoiceId: string;
@@ -334,36 +427,16 @@ async function chargeViaInvoice(args: {
 }): Promise<InvoiceCharge> {
   const { orgId, attemptId, card, chargeCents, idemKey } = args;
   const stripe = getStripe();
-  const metadata = { org_id: orgId, topup_attempt_id: attemptId, source: 'topup' };
+  const metadata = topupInvoiceMetadata(orgId, attemptId);
 
-  // pending_invoice_items_behavior:'exclude' is load-bearing. Any unrelated
-  // pending invoice item on this customer would otherwise be swept onto OUR
-  // invoice and charged with it — a bigger charge than the attempt was claimed
-  // for, which would then disagree with the credit granted.
-  let invoice: any = await stripe.invoices.create({
-    customer: card.stripeCustomerId,
-    collection_method: 'charge_automatically',
-    default_payment_method: card.stripePaymentMethodId,
-    currency: 'usd',
-    description: INVOICE_DESCRIPTION,
-    // No dunning. Stripe must not chase, retry or email about this invoice on its
-    // own schedule: the sweep owns the retry policy (cooldown, daily cap, attempt
-    // budget) and a parallel Stripe retry would charge outside every one of them.
-    auto_advance: false,
-    pending_invoice_items_behavior: 'exclude',
-    metadata,
-  } as any, { idempotencyKey: `${idemKey}:inv` });
+  let invoice: any = await stripe.invoices.create(
+    topupInvoiceParams(orgId, attemptId, card) as any, { idempotencyKey: `${idemKey}:inv` },
+  );
 
-  // Attach the line item to THIS invoice explicitly (never as a floating pending
-  // item, which is what the exclude above is defending against).
-  await stripe.invoiceItems.create({
-    customer: card.stripeCustomerId,
-    invoice: invoice.id,
-    amount: chargeCents,
-    currency: 'usd',
-    description: INVOICE_DESCRIPTION,
-    metadata,
-  } as any, { idempotencyKey: `${idemKey}:item` });
+  await stripe.invoiceItems.create(
+    topupInvoiceItemParams(orgId, attemptId, card, invoice.id, chargeCents) as any,
+    { idempotencyKey: `${idemKey}:item` },
+  );
 
   // Finalization is what mints the number, the PDF and the PaymentIntent.
   invoice = await stripe.invoices.finalizeInvoice(
@@ -401,7 +474,15 @@ async function chargeViaInvoice(args: {
     { off_session: true, payment_method: card.stripePaymentMethodId, expand: ['payment_intent'] } as any,
     { idempotencyKey: `${idemKey}:pay` },
   );
-  await upsertInvoice(paid, { orgId, source: 'topup', topupAttemptId: attemptId });
+  // Past this point Stripe has answered, and money may have moved. The mirror
+  // write is paperwork: a database error here used to throw into the decline
+  // handler, which recorded a PAID charge as failed and freed the slot for a
+  // second charge. The invoice.* webhook writes the same row again anyway.
+  try {
+    await upsertInvoice(paid, { orgId, source: 'topup', topupAttemptId: attemptId });
+  } catch (e: any) {
+    console.warn(`[topup] attempt=${attemptId} invoice ${paid?.id} mirror write failed: ${e?.message ?? e}`);
+  }
   const piStatus = typeof (paid as any)?.payment_intent === 'object'
     ? ((paid as any).payment_intent?.status ?? null) : null;
   return {
@@ -522,12 +603,18 @@ async function topUpOrg(cand: Candidate, cfg: TopupConfig): Promise<Outcome> {
   }
 
   if (decision.kind === 'cap_exhausted') {
+    // THE DAILY-CAP CONTRACT: the cap bounds money per rolling 24h; it is not a
+    // failure. Charging pauses and resumes by itself once the window frees
+    // enough headroom for a minimum top-up — the customer is told once, and has
+    // nothing to re-enable. It used to SUSPEND, which needed a manual re-enable,
+    // and a re-enable inside the same window simply suspended again.
+    // (findCandidates already skips capped accounts; reaching here means the cap
+    // filled between that read and this lock.)
     console.warn(
-      `[topup] org=${orgId} suspend: daily cap exhausted (charged ${decision.chargedCents24h}¢ of ` +
-      `${cfg.dailyCapCents}¢, ${decision.remainingCents}¢ left)`,
+      `[topup] org=${orgId} paused: daily cap reached (charged ${decision.chargedCents24h}¢ of ` +
+      `${cfg.dailyCapCents}¢, ${decision.remainingCents}¢ left) — resumes when the 24h window frees headroom`,
     );
-    await suspendAutoTopup(orgId, 'daily cap exceeded');
-    await notifySuspended(orgId, 'daily cap exceeded');
+    await notifyCapReached(orgId, cfg);
     await billingAudit({
       orgId,
       action: 'billing.topup_daily_cap',
@@ -555,11 +642,8 @@ async function topUpOrg(cand: Candidate, cfg: TopupConfig): Promise<Outcome> {
   // PaymentIntent for an attempt an invoice already charged (that would be a
   // second, uncollapsible charge).
   const viaInvoice = cfgBool(K.TOPUP_INVOICES);
-  await db.execute(sql`
-    UPDATE topup_attempts
-       SET state = 'processing', charge_mode = ${viaInvoice ? 'invoice' : 'payment_intent'}, updated_at = now()
-     WHERE id = ${attemptId}
-  `);
+  await moveAttempt(db, attemptId, 'processing',
+    sql`charge_mode = ${viaInvoice ? 'invoice' : 'payment_intent'},`, { from: ['pending'] });
 
   if (viaInvoice) {
     let charged: InvoiceCharge;
@@ -592,7 +676,7 @@ async function topUpOrg(cand: Candidate, cfg: TopupConfig): Promise<Outcome> {
     //                that was about to succeed.
     const ps = String(charged.piStatus ?? '');
     if (ps === 'requires_action' || ps === 'requires_confirmation' || ps === 'requires_payment_method' || !ps) {
-      await settleRequiresAction(orgId, attemptId, charged.piId, `invoice ${charged.status || 'open'} (pi ${ps || 'unknown'})`);
+      await settleUnpaidInvoice(orgId, attemptId, card.id, charged.invoice, ps, 'sweep');
       await voidInvoiceBestEffort(orgId, charged.invoiceId);
       return 'failed';
     }
@@ -625,7 +709,7 @@ async function topUpOrg(cand: Candidate, cfg: TopupConfig): Promise<Outcome> {
   // Stripe normally THROWS authentication_required for off_session; a returned
   // requires_action/requires_confirmation means the same thing.
   if (pi?.status === 'requires_action' || pi?.status === 'requires_confirmation' || pi?.status === 'requires_payment_method') {
-    await settleRequiresAction(orgId, attemptId, pi.id, pi.status);
+    await settleUnpaidPI(orgId, attemptId, card.id, pi, 'sweep');
     return 'failed';
   }
   // processing (async capture) — leave the row in flight; the webhook settles it.
@@ -714,8 +798,7 @@ async function claimUnderLock(
   let capClamped = false;
   if (cfg.dailyCapCents > 0) {
     const remaining = cfg.dailyCapCents - g.chargedCents24h;
-    const floorCents = Math.max(STRIPE_MIN_CENTS, Math.ceil(cfg.minMicros / 10_000));
-    if (remaining < floorCents) {
+    if (remaining < capFloorCents(cfg)) {
       return {
         kind: 'cap_exhausted',
         chargedCents24h: g.chargedCents24h,
@@ -753,6 +836,11 @@ async function claimUnderLock(
     )
   `);
   return { kind: 'claimed', chargeCents, creditMicros };
+}
+
+/** The smallest charge worth making: Stripe's floor, or the configured minimum. */
+function capFloorCents(cfg: TopupConfig): number {
+  return Math.max(STRIPE_MIN_CENTS, Math.ceil(cfg.minMicros / 10_000));
 }
 
 interface Guards {
@@ -804,34 +892,49 @@ async function settleSucceeded(
     actorType: 'system',
     metadata: { topup_attempt_id: attemptId, payment_intent: piId, charge_cents: chargeCents },
   });
-  await db.execute(sql`
-    UPDATE topup_attempts
-       SET state = 'succeeded',
-           stripe_payment_intent_id = COALESCE(stripe_payment_intent_id, ${piId}),
-           granted_at = COALESCE(granted_at, now()),
-           settled_at = COALESCE(settled_at, now()),
-           failure_code = NULL, failure_message = NULL,
-           updated_at = now()
-     WHERE id = ${attemptId}
-  `);
-  await clearNotification(orgId, 'topup_failed');
-  await clearNotification(orgId, 'topup_requires_action');
+  // From any state but succeeded itself: Stripe took the money, so a failed or
+  // canceled record was wrong and is corrected. A redelivered success for an
+  // attempt already succeeded does not move it (and so does nothing below).
+  const moved = await moveAttempt(db, attemptId, 'succeeded', sql`
+           stripe_payment_intent_id = COALESCE(t.stripe_payment_intent_id, ${piId}),
+           granted_at = COALESCE(t.granted_at, now()),
+           settled_at = COALESCE(t.settled_at, now()),
+           failure_code = NULL, failure_message = NULL,`);
+  // Only the settle that actually moved the attempt speaks for the org's state
+  // NOW. A redelivered success for an old top-up used to clear the notice of a
+  // pause that happened after it, so the customer was never told.
+  if (moved.moved) {
+    await clearNotification(orgId, 'topup_failed');
+    await clearNotification(orgId, 'topup_requires_action');
+    await clearNotification(orgId, 'topup_cap_reached');
+    // Whichever path settled the charge (the sweep, the webhook for an async
+    // capture or an invoice, the reaper) reports a day's cap it used up. Only the
+    // sweep's synchronous path did, so a partial top-up settled any other way
+    // never told the customer that auto top-up was done for the day.
+    const cfg = readConfig();
+    if (cfg.dailyCapCents > 0) {
+      const g = await readGuards(db, orgId, cfg.cooldownMin);
+      if (cfg.dailyCapCents - g.chargedCents24h < capFloorCents(cfg)) await notifyCapReached(orgId, cfg);
+    }
+  }
   console.log(
     `[topup] org=${orgId} attempt=${attemptId} CHARGED ${chargeCents}¢ → +${creditMicros}µ$ ` +
     `applied=${res.applied} balance=${res.balanceMicros}µ$ pi=${piId}`,
   );
   void maybeEvaluateOrg(orgId);
+  afterCashMoved(orgId);   // the referrer's commission on this top-up (referrals.ts)
 }
 
 async function settleRequiresAction(orgId: string, attemptId: string, piId: string | null, status: string): Promise<void> {
-  await db.execute(sql`
-    UPDATE topup_attempts
-       SET state = 'requires_action', failure_code = 'authentication_required',
+  // Only an attempt still in flight can come to need authentication. A settled
+  // or customer-canceled one is history: a late event must not reopen it and
+  // pause an org the customer already re-armed.
+  const moved = await moveAttempt(db, attemptId, 'requires_action', sql`
+           failure_code = 'authentication_required',
            failure_message = ${`PaymentIntent status ${status}`},
-           stripe_payment_intent_id = COALESCE(stripe_payment_intent_id, ${piId}),
-           settled_at = COALESCE(settled_at, now()), updated_at = now()
-     WHERE id = ${attemptId}
-  `);
+           stripe_payment_intent_id = COALESCE(t.stripe_payment_intent_id, ${piId}),
+           settled_at = COALESCE(t.settled_at, now()),`);
+  if (!moved.moved) return;
   // SCA cannot be completed by a background sweep — only the customer, on-session.
   await suspendAutoTopup(orgId, 'authentication required');
   await notifySuspended(orgId, 'authentication required', 'topup_requires_action');
@@ -859,7 +962,7 @@ async function handleChargeError(orgId: string, attemptId: string, cardId: strin
   const piId: string | null = e?.payment_intent?.id ?? e?.raw?.payment_intent?.id ?? null;
   const message = String(e?.message ?? e).slice(0, 500);
 
-  if (code === 'authentication_required' || declineCode === 'authentication_required') {
+  if (classifyDecline(code, declineCode, type) === 'authentication') {
     await settleRequiresAction(orgId, attemptId, piId, 'authentication_required');
     return;
   }
@@ -872,63 +975,142 @@ async function handleChargeError(orgId: string, attemptId: string, cardId: strin
   // FRESH Stripe idempotency key, which Stripe cannot collapse: the customer paid
   // twice for one top-up. Keep the slot claimed and let the reaper settle it
   // against Stripe. Holding a slot is recoverable; double-charging is not.
-  if (type === 'StripeConnectionError' || type === 'StripeAPIError' || code === 'lock_timeout') {
-    await db.execute(sql`
-      UPDATE topup_attempts
-         SET state = 'processing',
-             stripe_payment_intent_id = COALESCE(stripe_payment_intent_id, ${piId}),
+  //
+  // A 409 on the attempt's own idempotency key is the same case: another request
+  // under that key (the SDK's own retry of a call that timed out) is still in
+  // progress at Stripe and may yet charge. It arrives as an invalid request, which
+  // the decline policy would otherwise treat as our misconfiguration and suspend.
+  if (type === 'StripeConnectionError' || type === 'StripeAPIError' || code === 'lock_timeout'
+      || type === 'StripeIdempotencyError' || code === 'idempotency_key_in_use' || code === 'idempotency_error') {
+    // Only an attempt still in flight is held. The webhook may already have
+    // settled it while this call was timing out, and dragging a succeeded (or
+    // failed) attempt back to processing re-held the slot for a charge that was
+    // over and hid it from the daily-cap sum.
+    const held = await moveAttempt(db, attemptId, 'processing', sql`
+             stripe_payment_intent_id = COALESCE(t.stripe_payment_intent_id, ${piId}),
              failure_code = ${(code || type || 'unknown_outcome').slice(0, 64)},
-             failure_message = ${message},
-             updated_at = now()
-       WHERE id = ${attemptId}
-    `);
+             failure_message = ${message},`);
+    if (!held.moved) {
+      console.warn(`[topup] org=${orgId} attempt=${attemptId} unknown outcome (${type || code}) after it already settled — left as is`);
+      return;
+    }
     console.warn(`[topup] org=${orgId} attempt=${attemptId} UNKNOWN OUTCOME (${type || code}) — slot held for reconciliation`);
     return;
   }
 
-  const transient = TRANSIENT_DECLINES.has(code) || TRANSIENT_DECLINES.has(declineCode);
-  const hard = !transient && (HARD_DECLINES.has(code) || HARD_DECLINES.has(declineCode) || type === 'StripeCardError');
-  const missing = code === 'resource_missing' || declineCode === 'resource_missing';
-  const invalid = !transient && type === 'StripeInvalidRequestError';
+  await settleDeclined({ orgId, attemptId, cardId, piId, code, declineCode, type, message, via: 'sweep' });
+}
 
-  await db.execute(sql`
-    UPDATE topup_attempts
-       SET state = 'failed', failure_code = ${(declineCode || code || type || 'unknown').slice(0, 64)},
+/**
+ * Record a definitive refusal and apply the decline policy. The one path every
+ * source of a decline ends in, so the same code has the same consequence whether
+ * the sweep saw it thrown, the webhook delivered it, or the reaper read it back.
+ */
+async function settleDeclined(d: {
+  orgId: string; attemptId: string; cardId: string | null; piId: string | null;
+  code: string; declineCode: string; type?: string; message: string; via: string; eventId?: string;
+}): Promise<void> {
+  const { orgId, attemptId, cardId, piId, code, declineCode, message, via } = d;
+  const type = d.type ?? '';
+  const cls = classifyDecline(code, declineCode, type);
+  if (cls === 'authentication') {
+    await settleRequiresAction(orgId, attemptId, piId, 'authentication_required');
+    return;
+  }
+
+  await moveAttempt(db, attemptId, 'failed', sql`
+           failure_code = ${(declineCode || code || type || 'unknown').slice(0, 64)},
            failure_message = ${message},
-           stripe_payment_intent_id = COALESCE(stripe_payment_intent_id, ${piId}),
-           settled_at = now(), updated_at = now()
-     WHERE id = ${attemptId}
-  `);
+           stripe_payment_intent_id = COALESCE(t.stripe_payment_intent_id, ${piId}),
+           settled_at = COALESCE(t.settled_at, now()),`);
 
-  if (missing) {
+  if (cls === 'missing') {
     // The card no longer exists at Stripe (removed in the dashboard, or the
     // customer object was deleted). Our row is stale — mark it so the UI stops
     // offering it and the sweep stops choosing it.
-    await markPaymentMethodGone(cardId);
+    if (cardId) await markPaymentMethodGone(cardId);
     await suspendAutoTopup(orgId, 'saved card unavailable');
     await notifySuspended(orgId, 'saved card unavailable');
-  } else if (hard) {
+  } else if (cls === 'hard') {
     const reason = `card declined (${declineCode || code || 'declined'})`;
     await suspendAutoTopup(orgId, reason);
     await notifySuspended(orgId, reason);
-  } else if (invalid) {
+  } else if (cls === 'invalid') {
     const reason = `payment could not be set up (${code || 'invalid_request'})`;
     await suspendAutoTopup(orgId, reason);
     await notifySuspended(orgId, reason);
   }
 
-  const suspended = missing || hard || invalid;
+  const suspended = cls === 'missing' || cls === 'hard' || cls === 'invalid';
   await billingAudit({
     orgId,
     action: 'billing.topup_failed',
     resourceType: 'topup_attempt',
     resourceId: attemptId,
-    metadata: { code, decline_code: declineCode, type, payment_intent: piId, suspended, error: message },
+    metadata: {
+      code, decline_code: declineCode, type, payment_intent: piId, suspended, error: message, via,
+      ...(d.eventId ? { event: d.eventId } : {}),
+    },
     status: 'error',
   });
   console.warn(
-    `[topup] org=${orgId} attempt=${attemptId} FAILED code=${code || type || 'unknown'} ` +
+    `[topup] org=${orgId} attempt=${attemptId} FAILED via=${via} code=${code || type || 'unknown'} ` +
     `decline=${declineCode || '-'} suspended=${suspended}${suspended ? '' : ' (transient — will retry next window)'}`,
+  );
+}
+
+/**
+ * A PaymentIntent that ended without succeeding. requires_action and
+ * requires_confirmation are SCA: only the customer, on-session, can finish them.
+ * requires_payment_method WITH a last_payment_error is not — it is where an
+ * off-session decline leaves the intent, so it goes through the decline policy
+ * instead of being suspended as if it needed authentication.
+ */
+async function settleUnpaidPI(orgId: string, attemptId: string, cardId: string | null, pi: any, via: string): Promise<void> {
+  const err = pi?.last_payment_error;
+  if (pi?.status === 'requires_payment_method' && err) {
+    await settleDeclined({
+      orgId, attemptId, cardId, piId: pi?.id ?? null,
+      code: String(err.code ?? ''), declineCode: String(err.decline_code ?? ''),
+      message: String(err.message ?? 'payment failed').slice(0, 500), via,
+    });
+    return;
+  }
+  if (pi?.status === 'requires_payment_method') {
+    // No error means no payment was ever attempted: an invoice finalized by a
+    // sweep that died before paying it. Nothing was charged and nothing asked the
+    // customer to authenticate, so this must not pause auto top-up as if it had.
+    // Fail the attempt; the caller voids the invoice and the next window retries.
+    await moveAttempt(db, attemptId, 'failed', sql`
+             failure_code = 'not_attempted',
+             failure_message = 'no payment was attempted for this charge',
+             stripe_payment_intent_id = COALESCE(t.stripe_payment_intent_id, ${pi?.id ?? null}),
+             settled_at = COALESCE(t.settled_at, now()),`, { from: ['pending', 'processing'] });
+    console.warn(`[topup] org=${orgId} attempt=${attemptId} via=${via}: payment never attempted — failed without pausing`);
+    return;
+  }
+  await settleRequiresAction(orgId, attemptId, pi?.id ?? null, String(pi?.status ?? 'unknown'));
+}
+
+/**
+ * An invoice whose PaymentIntent ended unpaid. The expanded PaymentIntent goes
+ * through settleUnpaidPI, so an off-session decline sitting in
+ * requires_payment_method is classified by the decline policy like every other
+ * route: a transient issuer fault fails this attempt without suspending. Only
+ * when the invoice carries no PaymentIntent object is there nothing to classify,
+ * and the attempt is suspended as needing the customer, as before.
+ */
+async function settleUnpaidInvoice(
+  orgId: string, attemptId: string, cardId: string | null, invoice: any, piStatus: string, via: string,
+): Promise<void> {
+  const pi = typeof invoice?.payment_intent === 'object' ? invoice.payment_intent : null;
+  if (pi) {
+    await settleUnpaidPI(orgId, attemptId, cardId, pi, via);
+    return;
+  }
+  await settleRequiresAction(
+    orgId, attemptId, invoicePaymentIntentId(invoice),
+    `invoice ${invoice?.status || 'open'} (pi ${piStatus || 'unknown'})`,
   );
 }
 
@@ -1005,67 +1187,163 @@ export async function reconcileTopupFailed(pi: any, eventId: string): Promise<vo
     console.warn(`[topup] ${eventId}: ignoring payment_failed for already-succeeded attempt ${attemptId}`);
     return;
   }
-  const err = pi?.last_payment_error ?? {};
-  const code = String(err.code ?? '');
-  const declineCode = String(err.decline_code ?? '');
-  if (code === 'authentication_required' || declineCode === 'authentication_required') {
-    await settleRequiresAction(attempt.orgId, attempt.id, pi.id ?? null, 'authentication_required');
-    // An invoice-mode attempt leaves a live receivable behind when its charge
-    // fails. Void it, or Stripe dunning-emails the customer about a top-up we
-    // have already given up on.
-    await voidInvoiceBestEffort(attempt.orgId, attempt.stripeInvoiceId);
+  if (attempt.state === 'failed' || attempt.state === 'canceled') {
+    // Already settled: the sweep recorded this decline (and paused), or the
+    // customer has since re-armed and the attempt was canceled. Re-applying a
+    // stale or resent event paused auto top-up again AFTER the customer fixed
+    // their card (reproduced with a resent payment_failed).
+    console.log(`[topup] ${eventId}: payment_failed for already-${attempt.state} attempt ${attemptId} — nothing to do`);
     return;
   }
-  await db.execute(sql`
-    UPDATE topup_attempts
-       SET state = 'failed', failure_code = ${(declineCode || code || 'payment_failed').slice(0, 64)},
-           failure_message = ${String(err.message ?? 'payment failed').slice(0, 500)},
-           stripe_payment_intent_id = COALESCE(stripe_payment_intent_id, ${pi?.id ?? null}),
-           settled_at = COALESCE(settled_at, now()), updated_at = now()
-     WHERE id = ${attempt.id}
-  `);
-  await voidInvoiceBestEffort(attempt.orgId, attempt.stripeInvoiceId);
-  if (HARD_DECLINES.has(code) || HARD_DECLINES.has(declineCode)) {
-    const reason = `card declined (${declineCode || code})`;
-    await suspendAutoTopup(attempt.orgId, reason);
-    await notifySuspended(attempt.orgId, reason);
-  }
-  await billingAudit({
-    orgId: attempt.orgId,
-    action: 'billing.topup_failed',
-    resourceType: 'topup_attempt',
-    resourceId: attempt.id,
-    metadata: { code, decline_code: declineCode, payment_intent: pi?.id ?? null, event: eventId, via: 'webhook' },
-    status: 'error',
+  const err = pi?.last_payment_error ?? {};
+  await settleDeclined({
+    orgId: attempt.orgId, attemptId: attempt.id, cardId: attempt.paymentMethodId, piId: pi?.id ?? null,
+    code: String(err.code ?? '') || 'payment_failed', declineCode: String(err.decline_code ?? ''),
+    message: String(err.message ?? 'payment failed').slice(0, 500), via: 'webhook', eventId,
   });
-  console.warn(`[topup] ${eventId}: attempt=${attempt.id} failed via webhook code=${code || declineCode || 'unknown'}`);
+  // An invoice-mode attempt leaves a live receivable behind when its charge
+  // fails. Void it, or Stripe dunning-emails the customer about a top-up we
+  // have already given up on.
+  await voidInvoiceBestEffort(attempt.orgId, attempt.stripeInvoiceId);
 }
 
 /**
  * Re-arm after the customer authenticates or replaces a card.
  *
- * Cancelling the stuck 'requires_action' attempt is the important half: it is not
- * in a terminal state for the in-flight index, so leaving it there would block
- * every future top-up for the org even once the card is fixed.
+ * Cancelling the stuck 'requires_action' attempt is the important half: the
+ * suspension it caused is what stops the sweep, and lifting it while the
+ * attempt's PaymentIntent is still live at Stripe left TWO ways to pay for one
+ * shortfall: the customer completing the old authentication, and the next
+ * sweep's fresh charge. So the old charge is closed AT STRIPE first (the
+ * PaymentIntent canceled, or an invoice-mode attempt's invoice voided), and only
+ * an attempt Stripe confirms is dead is canceled here. If Stripe cannot confirm
+ * it, nothing is re-armed: the customer gets an error and can retry, which is
+ * recoverable; a second charge is not.
+ *
+ * Never lifts a HOLD (admin:/dispute:), even one that lands while this runs:
+ * clearAutoTopupSuspension() refuses it in SQL.
  */
-export async function recoverAutoTopup(orgId: string): Promise<{ cleared: boolean; canceled: number }> {
-  const canceled = await db.execute(sql`
-    UPDATE topup_attempts
-       SET state = 'canceled', settled_at = COALESCE(settled_at, now()), updated_at = now()
+type RecoverResult =
+  | { cleared: true; canceled: number }
+  | { cleared: false; canceled: number; reason: 'hold' | 'stripe_unresolved' };
+
+export async function recoverAutoTopup(orgId: string): Promise<RecoverResult> {
+  const acct = await getAccount(orgId);
+  if (acct.autoTopupSuspendedAt && isAutoTopupHold(acct.autoTopupSuspendedReason)) {
+    return { cleared: false, canceled: 0, reason: 'hold' };
+  }
+  const rows = await db.execute(sql`
+    SELECT id, state, stripe_payment_intent_id, stripe_invoice_id, charge_mode, charge_cents, credit_micros
+      FROM topup_attempts
      WHERE org_id = ${orgId}
-       AND state IN ('requires_action', 'pending', 'processing')
+       AND state IN (${attemptStateList(['requires_action', 'pending', 'processing'])})
        AND granted_at IS NULL
        -- Never cancel an attempt that might still be a live authorisation.
-       AND (stripe_payment_intent_id IS NULL OR state = 'requires_action')
-     RETURNING id
+       -- An in-flight attempt with no PaymentIntent id is an UNKNOWN outcome (the
+       -- Stripe call may be running now, or timed out after charging), and the
+       -- reaper settles it from Stripe. Canceling it freed the slot and let the
+       -- next sweep charge the card again under a fresh key. Release it only once
+       -- it is past the age at which the reaper can still get a definitive answer.
+       AND (state = 'requires_action'
+            OR (stripe_payment_intent_id IS NULL
+                AND created_at < now() - make_interval(mins => ${IDEMPOTENT_REPLAY_MAX_AGE_MIN}::int)))
   `) as any[];
-  await clearAutoTopupSuspension(orgId);
+
+  let canceled = 0;
+  let unresolved = 0;
+  for (const r of rows) {
+    const attempt = {
+      id: r.id as string, state: r.state as AttemptState,
+      piId: (r.stripe_payment_intent_id ?? null) as string | null,
+      invoiceId: (r.stripe_invoice_id ?? null) as string | null,
+      chargeMode: String(r.charge_mode ?? 'payment_intent'),
+      chargeCents: Number(r.charge_cents), creditMicros: Number(r.credit_micros),
+    };
+    if (attempt.state === 'requires_action') {
+      const atStripe = await closeAtStripe(orgId, attempt);
+      if (atStripe === 'succeeded') continue;              // settled and granted instead
+      if (atStripe === 'unresolved') { unresolved++; continue; }
+    }
+    const moved = await moveAttempt(db, attempt.id, 'canceled', sql`settled_at = COALESCE(t.settled_at, now()),`,
+      { from: [attempt.state], where: sql`t.granted_at IS NULL` });
+    if (moved.moved) canceled++;
+  }
+
+  if (unresolved) {
+    console.warn(`[topup] org=${orgId} recovery: ${unresolved} attempt(s) could not be closed at Stripe; NOT re-armed`);
+    alertOps('auto top-up recovery could not close a requires_action charge at Stripe', {
+      alertKey: 'billing.topup_recover_unresolved', orgId, unresolved,
+    });
+    return { cleared: false, canceled, reason: 'stripe_unresolved' };
+  }
+  if (!(await clearAutoTopupSuspension(orgId))) {
+    return { cleared: false, canceled, reason: 'hold' };
+  }
   await clearNotification(orgId, 'topup_failed');
   await clearNotification(orgId, 'topup_requires_action');
-  if (canceled.length) {
-    console.log(`[topup] org=${orgId} recovery: suspension cleared, ${canceled.length} stuck attempt(s) canceled`);
+  await clearNotification(orgId, 'topup_cap_reached');
+  if (canceled) {
+    console.log(`[topup] org=${orgId} recovery: suspension cleared, ${canceled} stuck attempt(s) canceled`);
   }
-  return { cleared: true, canceled: canceled.length };
+  return { cleared: true, canceled };
+}
+
+/**
+ * Close a requires_action attempt's charge at Stripe so it can never complete.
+ *   'canceled'   Stripe confirms nothing can be collected (or there is nothing at
+ *                Stripe to close: no PaymentIntent and no invoice).
+ *   'succeeded'  it had already been paid; settled (and granted) here.
+ *   'unresolved' Stripe confirmed neither; leave everything as it is.
+ * Idempotent: the cancel is keyed per attempt, and a repeat finds it canceled.
+ */
+async function closeAtStripe(orgId: string, a: {
+  id: string; piId: string | null; invoiceId: string | null; chargeMode: string; chargeCents: number; creditMicros: number;
+}): Promise<'canceled' | 'succeeded' | 'unresolved'> {
+  const stripe = getStripe();
+  try {
+    if (a.chargeMode === 'invoice' && a.invoiceId) {
+      // An invoice's PaymentIntent cannot be canceled directly; voiding the
+      // invoice is what closes it.
+      let inv: any;
+      try { inv = await stripe.invoices.voidInvoice(a.invoiceId); }
+      catch { inv = await stripe.invoices.retrieve(a.invoiceId); }
+      await upsertInvoice(inv, { orgId, source: 'topup', topupAttemptId: a.id });
+      const st = String(inv?.status ?? '');
+      if (st === 'void' || st === 'uncollectible') return 'canceled';
+      if (st === 'paid') {
+        await settleSucceeded(orgId, a.id, invoicePaymentIntentId(inv) ?? a.piId, a.creditMicros, a.chargeCents);
+        return 'succeeded';
+      }
+      return 'unresolved';
+    }
+    if (!a.piId) return 'canceled';                         // nothing at Stripe to complete
+    let pi: any;
+    try {
+      pi = await stripe.paymentIntents.cancel(a.piId, { cancellation_reason: 'abandoned' } as any,
+        { idempotencyKey: `topup_${a.id}:cancel` });
+    } catch {
+      // Already canceled, already succeeded, or still processing: Stripe refuses
+      // the cancel, and the PaymentIntent itself says which.
+      pi = await stripe.paymentIntents.retrieve(a.piId);
+    }
+    const st = String(pi?.status ?? '');
+    if (st === 'canceled') return 'canceled';
+    if (st === 'succeeded') {
+      await settleSucceeded(orgId, a.id, pi.id ?? a.piId, a.creditMicros, a.chargeCents);
+      return 'succeeded';
+    }
+    return 'unresolved';
+  } catch (e: any) {
+    // Stripe has no such object: there is nothing left that could be collected.
+    if ((e?.code ?? e?.raw?.code) === 'resource_missing') return 'canceled';
+    console.warn(`[topup] org=${orgId} attempt=${a.id} could not close at Stripe: ${e?.message ?? e}`);
+    return 'unresolved';
+  }
+}
+
+/** A money condition no automatic path can resolve: page an operator. Never throws. */
+function alertOps(message: string, context: Record<string, unknown>): void {
+  try { captureMessage(`[billing] ${message}`, 'error', context); } catch { /* alerting must not fail billing */ }
 }
 
 // ── stale-attempt reaper ──────────────────────────────────────────────────
@@ -1130,11 +1408,20 @@ async function reapStaleAttempts(): Promise<void> {
         await settleFromRetrievedPI(attempt, pi);
         continue;
       }
-      // No PI id. Ask Stripe what OUR original request did, under its own key.
-      const replay = await replayUnderIdempotencyKey(attempt);
-      if (replay === 'resolved') continue;
-      if (replay === 'inconclusive') continue;              // slot stays claimed
-      // Only a replay that was not POSSIBLE falls through to the scan.
+      // No PI id. Ask Stripe what OUR original request did, under its own key —
+      // but only while the account still authorizes a charge. If the original
+      // request never reached Stripe, the replay IS the charge, so it must not
+      // run for a customer who has since turned auto top-up off, detached the
+      // card, or no longer needs the money. Those go straight to the read-only
+      // scan: it finds a charge that exists and cannot create one that does not.
+      if (await mayStillCharge(attempt.orgId, attempt.cardId)) {
+        const replay = await replayUnderIdempotencyKey(attempt);
+        if (replay === 'resolved') continue;
+        if (replay === 'inconclusive') continue;            // slot stays claimed
+      } else {
+        console.warn(`[topup] attempt=${attempt.id} org=${attempt.orgId} no longer authorized to charge — scanning instead of replaying`);
+      }
+      // A replay that was not possible (or not allowed) falls through to the scan.
       const found = await findPaymentIntentForAttempt(attempt.orgId, attempt.cardId, attempt.id);
       if (found) {
         await db.execute(sql`
@@ -1144,18 +1431,40 @@ async function reapStaleAttempts(): Promise<void> {
         await settleFromRetrievedPI({ ...attempt, piId: found.id }, found);
         continue;
       }
-      await db.execute(sql`
-        UPDATE topup_attempts
-           SET state = 'failed', failure_code = 'abandoned',
+      await moveAttempt(db, attempt.id, 'failed', sql`
+               failure_code = 'abandoned',
                failure_message = 'no PaymentIntent was created for this attempt',
-               settled_at = now(), updated_at = now()
-         WHERE id = ${attempt.id} AND state IN ('pending', 'processing')
-      `);
+               settled_at = now(),`, { from: ['pending', 'processing'] });
       console.warn(`[topup] reaped abandoned attempt=${attempt.id} org=${attempt.orgId} (no charge found at Stripe)`);
     } catch (e: any) {
       console.warn(`[topup] reap failed for attempt=${attempt.id}: ${e?.message ?? e}`);
+    } finally {
+      try { await alertIfStuck(attempt.id, attempt.orgId); } catch { /* alerting must not stop the reaper */ }
     }
   }
+}
+
+/**
+ * Does the account, right now, still authorize an off-session charge on this
+ * card? The same conditions the sweep requires to START a charge; the reaper
+ * asks before any call that could start one.
+ */
+async function mayStillCharge(orgId: string, cardId: string | null): Promise<boolean> {
+  if (!cardId) return false;
+  const rows = await db.execute(sql`
+    SELECT 1 AS ok
+      FROM credit_accounts ca
+      JOIN billing_payment_methods pm ON pm.id = ca.auto_topup_payment_method_id
+     WHERE ca.org_id = ${orgId}
+       AND ca.auto_topup_enabled
+       AND ca.auto_topup_suspended_at IS NULL
+       AND ca.auto_topup_payment_method_id = ${cardId}
+       AND pm.detached_at IS NULL
+       AND ca.auto_topup_threshold_micros IS NOT NULL
+       AND ca.balance_micros < ca.auto_topup_threshold_micros
+       AND NOT EXISTS (SELECT 1 FROM org_tombstones t WHERE t.org_id = ca.org_id)
+  `) as any[];
+  return rows.length > 0;
 }
 
 /**
@@ -1175,32 +1484,49 @@ async function reapInvoiceAttempt(attempt: {
   piId: string | null; cardId: string | null; idemKey: string | null; invoiceId: string | null; ageMin: number;
 }): Promise<void> {
   let invoiceId = attempt.invoiceId;
+  const card = invoiceId || !attempt.cardId ? null : await getPaymentMethodById(attempt.cardId);
 
   if (!invoiceId) {
-    if (!attempt.idemKey || !(attempt.ageMin < IDEMPOTENT_REPLAY_MAX_AGE_MIN)) {
-      // Past Stripe's key retention the replay would raise a NEW invoice rather
-      // than return the original, which tells us nothing. Leave the slot claimed;
-      // recoverAutoTopup() releases it when the customer acts.
-      console.warn(`[topup] attempt=${attempt.id} invoice-mode, no invoice id, key unusable — slot held`);
-      return;
-    }
-    const card = attempt.cardId ? await getPaymentMethodById(attempt.cardId) : null;
     if (!card || card.orgId !== attempt.orgId || !card.stripeCustomerId) {
+      // Nothing to ask Stripe with. Held; reapStaleAttempts pages once it is old.
       console.warn(`[topup] attempt=${attempt.id} invoice-mode, cannot resolve the card — slot held`);
       return;
     }
+    if (!attempt.idemKey || !(attempt.ageMin < IDEMPOTENT_REPLAY_MAX_AGE_MIN)) {
+      // Past Stripe's key retention the replay would raise a NEW invoice rather
+      // than return the original, which tells us nothing. Read the customer's
+      // invoices instead: every invoice a top-up raises carries its attempt id in
+      // metadata, so a full read of the history is a definitive answer. Before
+      // this the slot was held until the customer acted, which a customer whose
+      // card works never does: the org was silently never topped up again.
+      const scan = await findInvoiceForAttempt(card.stripeCustomerId, attempt.id);
+      if (scan === 'unknown') {
+        console.warn(`[topup] attempt=${attempt.id} invoice-mode, no invoice id, history not fully readable — slot held`);
+        return;
+      }
+      if (!scan) {
+        // The invoice is created before anything can be charged, and only an
+        // invoice carrying this attempt id is ever paid for it. None exists, so
+        // no charge does.
+        await moveAttempt(db, attempt.id, 'failed', sql`
+                 failure_code = 'abandoned',
+                 failure_message = 'no invoice was raised for this attempt',
+                 settled_at = now(),`, { from: ['pending', 'processing'] });
+        console.warn(`[topup] reaped abandoned invoice-mode attempt=${attempt.id} org=${attempt.orgId} (no invoice at Stripe)`);
+        return;
+      }
+      invoiceId = scan.id as string;
+      await attachInvoiceToAttempt(attempt.id, invoiceId);
+    }
+  }
+
+  if (!invoiceId && card?.stripeCustomerId) {
     let replayed: any;
     try {
-      replayed = await getStripe().invoices.create({
-        customer: card.stripeCustomerId,
-        collection_method: 'charge_automatically',
-        default_payment_method: card.stripePaymentMethodId,
-        currency: 'usd',
-        description: INVOICE_DESCRIPTION,
-        auto_advance: false,
-        pending_invoice_items_behavior: 'exclude',
-        metadata: { org_id: attempt.orgId, topup_attempt_id: attempt.id, source: 'topup' },
-      } as any, { idempotencyKey: `${attempt.idemKey}:inv` });
+      replayed = await getStripe().invoices.create(
+        topupInvoiceParams(attempt.orgId, attempt.id, card) as any,
+        { idempotencyKey: `${attempt.idemKey}:inv` },
+      );
     } catch (e: any) {
       console.warn(`[topup] attempt=${attempt.id} invoice replay inconclusive: ${e?.message ?? e} — slot held`);
       return;
@@ -1209,13 +1535,10 @@ async function reapInvoiceAttempt(attempt: {
       // A fresh empty draft: the original request never reached Stripe, so no
       // charge exists. Clean it up and free the slot.
       try { await getStripe().invoices.del(replayed.id); } catch { /* cosmetic */ }
-      await db.execute(sql`
-        UPDATE topup_attempts
-           SET state = 'failed', failure_code = 'abandoned',
+      await moveAttempt(db, attempt.id, 'failed', sql`
+               failure_code = 'abandoned',
                failure_message = 'no invoice was raised for this attempt',
-               settled_at = now(), updated_at = now()
-         WHERE id = ${attempt.id} AND state IN ('pending', 'processing')
-      `);
+               settled_at = now(),`, { from: ['pending', 'processing'] });
       console.warn(`[topup] reaped abandoned invoice-mode attempt=${attempt.id} org=${attempt.orgId}`);
       return;
     }
@@ -1235,24 +1558,21 @@ async function reapInvoiceAttempt(attempt: {
   const piStatus = typeof inv?.payment_intent === 'object' ? String(inv.payment_intent?.status ?? '') : '';
   if (piStatus === 'processing') return;                    // still in flight; leave it
   if (piStatus === 'requires_action' || piStatus === 'requires_confirmation' || piStatus === 'requires_payment_method') {
-    await settleRequiresAction(attempt.orgId, attempt.id, piId, `invoice ${inv?.status} (pi ${piStatus})`);
+    await settleUnpaidInvoice(attempt.orgId, attempt.id, attempt.cardId ?? null, inv, piStatus, 'reaper');
     await voidInvoiceBestEffort(attempt.orgId, invoiceId);
     return;
   }
-  await db.execute(sql`
-    UPDATE topup_attempts
-       SET state = 'failed', failure_code = ${String(inv?.status ?? 'unknown').slice(0, 64)},
+  await moveAttempt(db, attempt.id, 'failed', sql`
+           failure_code = ${String(inv?.status ?? 'unknown').slice(0, 64)},
            failure_message = 'resolved from Stripe by the stale-attempt reaper',
-           stripe_payment_intent_id = COALESCE(stripe_payment_intent_id, ${piId}),
-           settled_at = now(), updated_at = now()
-     WHERE id = ${attempt.id} AND state IN ('pending', 'processing')
-  `);
+           stripe_payment_intent_id = COALESCE(t.stripe_payment_intent_id, ${piId}),
+           settled_at = now(),`, { from: ['pending', 'processing'] });
   await voidInvoiceBestEffort(attempt.orgId, invoiceId);
   console.warn(`[topup] reaper failed invoice-mode attempt=${attempt.id} (invoice status ${inv?.status})`);
 }
 
 async function settleFromRetrievedPI(
-  attempt: { id: string; orgId: string; chargeCents: number; creditMicros: number; piId: string | null },
+  attempt: { id: string; orgId: string; chargeCents: number; creditMicros: number; piId: string | null; cardId?: string | null },
   pi: any,
 ): Promise<void> {
   if (pi?.status === 'succeeded') {
@@ -1261,17 +1581,14 @@ async function settleFromRetrievedPI(
     return;
   }
   if (pi?.status === 'requires_action' || pi?.status === 'requires_confirmation' || pi?.status === 'requires_payment_method') {
-    await settleRequiresAction(attempt.orgId, attempt.id, pi.id, pi.status);
+    await settleUnpaidPI(attempt.orgId, attempt.id, attempt.cardId ?? null, pi, 'reaper');
     return;
   }
   if (pi?.status === 'processing') return;                  // still in flight; leave it
-  await db.execute(sql`
-    UPDATE topup_attempts
-       SET state = 'failed', failure_code = ${String(pi?.status ?? 'unknown').slice(0, 64)},
+  await moveAttempt(db, attempt.id, 'failed', sql`
+           failure_code = ${String(pi?.status ?? 'unknown').slice(0, 64)},
            failure_message = 'resolved from Stripe by the stale-attempt reaper',
-           settled_at = now(), updated_at = now()
-     WHERE id = ${attempt.id} AND state IN ('pending', 'processing')
-  `);
+           settled_at = now(),`, { from: ['pending', 'processing'] });
   console.warn(`[topup] reaper failed attempt=${attempt.id} (pi status ${pi?.status})`);
 }
 
@@ -1399,16 +1716,80 @@ async function findPaymentIntentForAttempt(
   }
 }
 
+/**
+ * Read the customer's invoices for the one a top-up raised for this attempt.
+ * Returns the invoice, null when the whole history was read and none carries the
+ * attempt id (a definitive "no invoice"), or 'unknown' when it could not be read
+ * to the end. Read-only: unlike a replay, nothing here can create anything.
+ */
+async function findInvoiceForAttempt(customer: string, attemptId: string): Promise<any | null | 'unknown'> {
+  try {
+    let startingAfter: string | undefined;
+    for (let page = 0; page < PI_SCAN_PAGES; page++) {
+      const args: any = { customer, limit: PI_SCAN_PAGE_SIZE };
+      if (startingAfter) args.starting_after = startingAfter;
+      const list: any = await getStripe().invoices.list(args);
+      const data: any[] = list?.data ?? [];
+      for (const inv of data) {
+        if (inv?.metadata?.topup_attempt_id === attemptId) return inv;
+      }
+      if (!list?.has_more || !data.length) return null;
+      startingAfter = data[data.length - 1]?.id;
+      if (!startingAfter) return 'unknown';
+    }
+    return 'unknown';
+  } catch (e: any) {
+    console.warn(`[topup] invoice lookup for attempt=${attemptId} failed: ${e?.message ?? e}`);
+    return 'unknown';
+  }
+}
+
+/** How long an attempt may stay in flight before an operator is paged. */
+const STUCK_ALERT_MIN = 6 * 60;
+/** Last page per attempt, so a wedged slot pages hourly, not every sweep. */
+const stuckAlerted = new Map<string, number>();
+
+/**
+ * Page when an attempt is still holding the org's in-flight slot long after the
+ * reaper should have resolved it. Every "slot held" exit above is the right call
+ * for the money (an unknown outcome is never guessed into "no charge"), but each
+ * one used to end in a console.warn, so an org could go un-topped-up for days
+ * with nobody told.
+ */
+async function alertIfStuck(attemptId: string, orgId: string): Promise<void> {
+  const rows = await db.execute(sql`
+    SELECT state, EXTRACT(EPOCH FROM (now() - created_at)) / 60 AS age_min
+      FROM topup_attempts WHERE id = ${attemptId}
+  `) as any[];
+  const r = rows[0];
+  if (!r || !['pending', 'processing'].includes(r.state) || Number(r.age_min) < STUCK_ALERT_MIN) {
+    stuckAlerted.delete(attemptId);
+    return;
+  }
+  const last = stuckAlerted.get(attemptId) ?? 0;
+  if (Date.now() - last < 60 * 60_000) return;
+  stuckAlerted.set(attemptId, Date.now());
+  const ageMin = Math.round(Number(r.age_min));
+  console.error(`[topup] attempt=${attemptId} org=${orgId} STUCK in ${r.state} for ${ageMin}m — the reaper cannot resolve it`);
+  alertOps('an auto top-up attempt is stuck in flight and blocks every later top-up for its org', {
+    alertKey: 'billing.topup_stuck', orgId, attemptId, state: r.state, ageMin,
+  });
+  await billingAudit({
+    orgId, action: 'billing.topup_stuck', resourceType: 'topup_attempt', resourceId: attemptId,
+    metadata: { state: r.state, age_min: ageMin }, status: 'error',
+  });
+}
+
 interface AttemptRow {
   id: string; orgId: string; state: AttemptState; chargeCents: number; creditMicros: number;
   stripePaymentIntentId: string | null; grantedAt: Date | null;
-  chargeMode: string; stripeInvoiceId: string | null;
+  chargeMode: string; stripeInvoiceId: string | null; paymentMethodId: string | null;
 }
 
 async function getAttempt(id: string): Promise<AttemptRow | null> {
   const rows = await db.execute(sql`
     SELECT id, org_id, state, charge_cents, credit_micros, stripe_payment_intent_id, granted_at,
-           charge_mode, stripe_invoice_id
+           charge_mode, stripe_invoice_id, payment_method_id
       FROM topup_attempts WHERE id = ${id} LIMIT 1
   `) as any[];
   if (!rows.length) return null;
@@ -1423,6 +1804,7 @@ async function getAttempt(id: string): Promise<AttemptRow | null> {
     grantedAt: r.granted_at ?? null,
     chargeMode: String(r.charge_mode ?? 'payment_intent'),
     stripeInvoiceId: r.stripe_invoice_id ?? null,
+    paymentMethodId: r.payment_method_id ?? null,
   };
 }
 
@@ -1454,23 +1836,168 @@ export async function lastAttempt(orgId: string): Promise<null | {
 // the condition resolves so the next failure notifies again. Writing the row is
 // all this file does — delivery belongs to whoever owns the email surface.
 
-async function notifySuspended(orgId: string, reason: string, kind = 'topup_failed'): Promise<void> {
+async function notifySuspended(
+  orgId: string, reason: string, kind = 'topup_failed',
+  extra: { cause?: TopupPauseCause; dailyCapUsd?: number; resumesAtIso?: string | null } = {},
+): Promise<void> {
   try {
     const acct = await getAccount(orgId);
-    await db.execute(sql`
-      INSERT INTO billing_notifications (org_id, kind, notified_at, balance_at_notify, cleared_at)
-      VALUES (${orgId}, ${kind}, now(), ${acct.balanceMicros}, NULL)
+    // The claim decides who delivers: only the write that actually (re)armed the
+    // row returns it, so one pause is one notice however many paths report it,
+    // and a pause that persists re-mails at most once a day. It also resets the
+    // delivery state and stamps this attempt, so the retry pass leaves the first
+    // send alone.
+    const claimed = await db.execute(sql`
+      INSERT INTO billing_notifications
+        (org_id, kind, notified_at, balance_at_notify, cleared_at, delivered_at, delivery_attempted_at)
+      VALUES (${orgId}, ${kind}, now(), ${acct.balanceMicros}, NULL, NULL, now())
       ON CONFLICT (org_id, kind) DO UPDATE SET
         notified_at = now(),
         balance_at_notify = ${acct.balanceMicros},
-        cleared_at = NULL
+        cleared_at = NULL,
+        delivered_at = NULL,
+        delivery_attempted_at = now()
       WHERE billing_notifications.cleared_at IS NOT NULL
          OR billing_notifications.notified_at < now() - interval '24 hours'
-    `);
+      RETURNING org_id
+    `) as any[];
+    if (!claimed.length) return;
     console.log(`[topup] org=${orgId} notification armed kind=${kind} reason="${reason}"`);
+    void deliverPauseNotice(orgId, kind, {
+      cause: extra.cause ?? pauseCause(kind, reason), reason, balanceMicros: acct.balanceMicros,
+      dailyCapUsd: extra.dailyCapUsd, resumesAtIso: extra.resumesAtIso, webhook: true,
+    });
   } catch (e: any) {
     console.warn(`[topup] notification write failed org=${orgId} kind=${kind}: ${e?.message ?? e}`);
   }
+}
+
+const PAUSE_KINDS = ['topup_failed', 'topup_requires_action', 'topup_cap_reached'];
+const PAUSE_RETRY_AFTER = '5 minutes';
+
+function pauseCause(kind: string, reason: string): TopupPauseCause {
+  if (kind === 'topup_cap_reached') return 'daily_cap';
+  if (kind === 'topup_requires_action') return 'authentication';
+  return /declin|card|payment could not/i.test(reason) ? 'card' : 'other';
+}
+
+/** Deliver, then record the outcome. Only a full delivery marks the row done. */
+async function deliverPauseNotice(
+  orgId: string, kind: string, n: Omit<Parameters<typeof deliverTopupPaused>[0], 'orgId'>,
+): Promise<void> {
+  const ok = await deliverTopupPaused({ orgId, ...n });
+  if (!ok) {
+    console.warn(`[topup] org=${orgId} pause notice kind=${kind} not delivered — will retry`);
+    return;
+  }
+  try {
+    await db.execute(sql`
+      UPDATE billing_notifications SET delivered_at = now()
+       WHERE org_id = ${orgId} AND kind = ${kind} AND cleared_at IS NULL AND delivered_at IS NULL
+    `);
+  } catch (e: any) {
+    console.warn(`[topup] org=${orgId} pause notice kind=${kind} delivered but not recorded: ${e?.message ?? e}`);
+  }
+}
+
+/**
+ * Re-send pause notices whose email did not go out. A notice is retried while
+ * the pause still stands (not cleared) and is less than a day old, at most once
+ * per PAUSE_RETRY_AFTER. The conditional UPDATE is the claim, so two control
+ * planes sharing the sweep cannot both send the same retry. The body is rebuilt
+ * from the account as it is now, which is what the customer needs to read.
+ */
+export async function retryPauseNotices(limit = 50): Promise<number> {
+  let due: any[];
+  try {
+    due = await db.execute(sql`
+      UPDATE billing_notifications n
+         SET delivery_attempted_at = now()
+        FROM (
+          SELECT org_id, kind FROM billing_notifications
+           WHERE kind = ANY(${'{' + PAUSE_KINDS.join(',') + '}'}::text[])
+             AND cleared_at IS NULL AND delivered_at IS NULL
+             AND notified_at > now() - interval '24 hours'
+             AND (delivery_attempted_at IS NULL
+                  OR delivery_attempted_at < now() - ${PAUSE_RETRY_AFTER}::interval)
+           ORDER BY notified_at
+           LIMIT ${limit}
+           FOR UPDATE SKIP LOCKED
+        ) d
+       WHERE n.org_id = d.org_id AND n.kind = d.kind
+      RETURNING n.org_id, n.kind
+    `) as any[];
+  } catch (e: any) {
+    console.warn(`[topup] pause notice retry scan failed: ${e?.message ?? e}`);
+    return 0;
+  }
+  const cfg = readConfig();
+  for (const row of due) {
+    try {
+      const acct = await getAccount(row.org_id);
+      const cap = row.kind === 'topup_cap_reached';
+      const reason = cap ? 'daily limit reached' : (acct.autoTopupSuspendedReason ?? 'auto top-up paused');
+      await deliverPauseNotice(row.org_id, row.kind, {
+        cause: pauseCause(row.kind, reason), reason, balanceMicros: acct.balanceMicros,
+        ...(cap ? { dailyCapUsd: cfg.dailyCapCents / 100, resumesAtIso: await capResumesAt(row.org_id, cfg) } : {}),
+        webhook: false,
+      });
+    } catch (e: any) {
+      console.warn(`[topup] pause notice retry failed org=${row.org_id} kind=${row.kind}: ${e?.message ?? e}`);
+    }
+  }
+  return due.length;
+}
+
+/** Auto top-up has used the day's cap. Not a suspension: it resumes by itself. */
+async function notifyCapReached(orgId: string, cfg: TopupConfig): Promise<void> {
+  const resumesAt = await capResumesAt(orgId, cfg);
+  await notifySuspended(orgId, 'daily limit reached', 'topup_cap_reached', {
+    cause: 'daily_cap', dailyCapUsd: cfg.dailyCapCents / 100, resumesAtIso: resumesAt,
+  });
+}
+
+/**
+ * When the rolling 24h window will next have room for a minimum top-up: walk the
+ * window's succeeded charges oldest first until enough of them have aged out.
+ * Null when there is no cap, or no succeeded charge to age out.
+ */
+async function capResumesAt(orgId: string, cfg: TopupConfig): Promise<string | null> {
+  if (cfg.dailyCapCents <= 0) return null;
+  try {
+    const rows = await db.execute(sql`
+      SELECT created_at + interval '24 hours' AS frees_at, charge_cents
+        FROM topup_attempts
+       WHERE org_id = ${orgId} AND state = 'succeeded' AND created_at > now() - interval '24 hours'
+       ORDER BY created_at
+    `) as any[];
+    let used = rows.reduce((t, r) => t + Number(r.charge_cents), 0);
+    for (const r of rows) {
+      used -= Number(r.charge_cents);
+      if (cfg.dailyCapCents - used >= capFloorCents(cfg)) return new Date(r.frees_at).toISOString();
+    }
+    return null;
+  } catch { return null; }
+}
+
+/**
+ * What the billing API shows next to the org's own settings: whether automatic
+ * charging is live on this deployment at all, and where the org stands against
+ * the daily cap. Without `available`, a customer could turn auto top-up on and
+ * be told it was active while the sweep never ran.
+ */
+export async function autoTopupStatus(orgId: string): Promise<{
+  available: boolean; dailyCapUsd: number | null; charged24hUsd: number; capPausedUntil: string | null;
+}> {
+  const cfg = readConfig();
+  const g = await readGuards(db, orgId, cfg.cooldownMin);
+  const capped = cfg.dailyCapCents > 0 && cfg.dailyCapCents - g.chargedCents24h < capFloorCents(cfg);
+  return {
+    available: cfgBool(K.AUTO_TOPUP),
+    dailyCapUsd: cfg.dailyCapCents > 0 ? cfg.dailyCapCents / 100 : null,
+    charged24hUsd: g.chargedCents24h / 100,
+    capPausedUntil: capped ? await capResumesAt(orgId, cfg) : null,
+  };
 }
 
 async function clearNotification(orgId: string, kind: string): Promise<void> {

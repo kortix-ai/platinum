@@ -103,19 +103,17 @@ func TestProcessHardeningRunsAtTheTopOfMain(t *testing.T) {
 // ---------------------------------------------------------------------------
 
 func TestTeardownAndStopZeroize(t *testing.T) {
-	src := srcOf(t, "main.go")
-
-	td := funcBody(t, src, "func teardownVM(sandboxID string, keepDisk bool) {")
+	td := funcBody(t, srcOf(t, "vm_end.go"), "func endVMWithin(")
 	z := strings.Index(td, "zeroizeSandbox(")
-	early := strings.Index(td, "if !ok {")
+	early := strings.Index(td, "if e == nil {\n\t\treturn nil")
 	if z < 0 {
-		t.Fatal("teardownVM does not zeroize — a stopped or deleted sandbox would keep its credential in host memory")
+		t.Fatal("endVM does not zeroize — a stopped or deleted sandbox would keep its credential in host memory")
 	}
-	if early >= 0 && z > early {
-		t.Fatal("teardownVM zeroizes AFTER the not-in-map early return; a stopped-then-deleted box takes exactly that path")
+	if z > early {
+		t.Fatal("endVM zeroizes AFTER the early return of a sandbox without a VM here; a stopped-then-deleted box takes exactly that path")
 	}
 
-	stop := caseBody(t, src, "sandbox.stop")
+	stop := caseBody(t, srcOf(t, "main.go"), "sandbox.stop")
 	zs := strings.Index(stop, "zeroizeSandbox(")
 	ps := strings.Index(stop, "pauseAndSave(")
 	if zs < 0 {
@@ -202,7 +200,7 @@ func TestRehydrationOnlyActsOnIdsTheControlPlaneAnsweredFor(t *testing.T) {
 		t.Fatal("rehydrateEgressFor must ignore ids this host is not running")
 	}
 	if !strings.Contains(fn, "if it.Egress == nil {") || !strings.Contains(fn, "clearEgressPolicyFromTap(") ||
-		!strings.Contains(fn, "applyEgressPolicyToTap(") {
+		!strings.Contains(fn, "applyEgressPolicyToTapGated(") {
 		t.Fatal("an explicit `egress: null` must clear the TAP instead of parsing an invalid empty Wire — otherwise ordinary recovered VMs stay unhydrated forever")
 	}
 	if !strings.Contains(fn, "markPolicyHydrated(it.SandboxID)") {
@@ -232,7 +230,7 @@ func TestGuestCATrustStaysPendingUntilTheGuestOperationSucceeds(t *testing.T) {
 }
 
 func TestWarmRestoreOverlapsCATrustWithMandatoryNetworkReadiness(t *testing.T) {
-	fn := funcBody(t, srcOf(t, "snapshot.go"), "func restoreClone(")
+	fn := funcBody(t, srcOf(t, "snapshot.go"), "func restoreCloneFrom(")
 	start := strings.Index(fn, "go func() { done <- installCAInGuest(sandboxID, guestCA) }()")
 	reconfigure := strings.Index(fn, "setGuestMAC(sandboxID, newMac)")
 	verify := strings.Index(fn, "verifyGuestOnIP(")
@@ -305,5 +303,21 @@ func TestRehydrationPostsTheAgreedShape(t *testing.T) {
 	}
 	if len(body.SandboxIDs) != 2 || body.SandboxIDs[0] != "sbx_1" {
 		t.Fatalf("request body = %+v, want {sandboxIds:[sbx_1 sbx_2]}", body)
+	}
+}
+
+// Boot rehydration only covers vms[] at boot. A VM tracked later (a held VM
+// adopted by the retry loop, or one rebuilt from disk on demand) must fail
+// closed from the moment it is tracked and get its policy re-applied.
+func TestLateAdoptionFailsClosedAndRehydrates(t *testing.T) {
+	body := funcBody(t, srcOf(t, "recovery_pending.go"), "func adopt(sandboxID string, v *vmEntry, was *pendingVM) bool {")
+	mark := strings.Index(body, "markAdoptedUnhydrated(")
+	track := strings.Index(body, "trackVMLocked(")
+	rehydrate := strings.Index(body, "rehydrateAdoptedVM(")
+	if mark < 0 || track < 0 || rehydrate < 0 || mark > track || rehydrate < track {
+		t.Error("a late-adopted VM must be marked unhydrated before it is tracked and rehydrated after it")
+	}
+	if one := funcBody(t, srcOf(t, "main.go"), "func recoverOneFromDisk("); !strings.Contains(one, "adopt(sandboxID, v, nil)") {
+		t.Error("a VM rebuilt from disk on demand must go through adopt")
 	}
 }

@@ -1,0 +1,150 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "sharedfs-peer-pair",
+ "pr": 4218,
+ "commit": "f10cbda4f5068480f651718ac8c47c7517fe6682",
+ "claim": "A metad pair uploads each chunk once (S3 bytes per GiB written 2.00 -> 1.00) and streams the peer copy: 4 KiB fsync p50 3.30 -> 2.47 ms, 4x1 GiB writes 66.6 -> 86.3 MiB/s.",
+ "metrics": [
+  {
+   "name": "S3 PUT bytes per GiB written, metad pair, -durability peer (sum of both metads' s3_put_bytes)",
+   "unit": "GiB",
+   "before": 2.0,
+   "after": 1.0,
+   "n_before": 10,
+   "n_after": 10,
+   "where": "bench",
+   "source": "rig jang (2 metads -peer each other, FDB 7.3.81, MinIO) + client on allen-metal; /stats chunks.s3_put_bytes deltas over seq1g, seq4x1g, seq10g, med1m runs, interleaved base 0d0c (origin/main 0d0ce40a0) vs this commit"
+  },
+  {
+   "name": "S3 object PUTs (packs + recipes) per GiB written, -durability peer, 1 GiB sequential",
+   "unit": "PUTs",
+   "before": 2304,
+   "after": 1152,
+   "n": 2,
+   "where": "bench",
+   "source": "same runs: f2_pack_puts + f2_recipe_puts over both metads"
+  },
+  {
+   "name": "S3 PUT bytes per GiB of 4 KiB fsynced writes, -durability s3 pair",
+   "unit": "GiB",
+   "before": 31.42,
+   "after": 7.65,
+   "n": 2,
+   "where": "bench",
+   "source": "sfsbench.py fsync --secs 15 (2000 x 4 KiB write+fsync); before, the replica re-cut every delta chunk whole from its read-back copy"
+  },
+  {
+   "name": "4 KiB write+fsync p50, -durability peer",
+   "unit": "ms",
+   "before": 3.3,
+   "after": 2.47,
+   "n": 4,
+   "where": "bench",
+   "source": "sfsbench.py fsync --secs 15, plp disk profile; streaming off (variant build) measured 3.30 ms, single upload off 2.61 ms"
+  },
+  {
+   "name": "4 KiB write+fsync p50, -durability s3",
+   "unit": "ms",
+   "before": 3.92,
+   "after": 3.24,
+   "n": 2,
+   "where": "bench",
+   "source": "sfsbench.py fsync --secs 15"
+  },
+  {
+   "name": "sequential write, 4 streams x 1 GiB + fsync, -durability peer",
+   "unit": "MiB/s",
+   "before": 66.6,
+   "after": 86.26,
+   "n": 4,
+   "where": "bench",
+   "source": "sfsbench.py seqwrite --mib 1024 --streams 4; streaming off 93.8 MiB/s (n=2), single upload off 73.0 (n=1): the gain is the single upload"
+  },
+  {
+   "name": "sequential write, 10 GiB fio + end fsync, -durability peer",
+   "unit": "MiB/s",
+   "before": 81.82,
+   "after": 104.07,
+   "n": 1,
+   "where": "bench",
+   "source": "fio --size=10g --bs=1m --rw=write --refill_buffers --end_fsync=1"
+  },
+  {
+   "name": "1 MiB files (1000, create+write+close), -durability peer",
+   "unit": "files/s",
+   "before": 92.11,
+   "after": 118.23,
+   "n": 3,
+   "where": "bench",
+   "source": "sfsbench.py smallwrite --n 1000 --size 1048576"
+  }
+ ],
+ "tests": [
+  {
+   "id": "hosts/sharedfs/internal/metad/pair_test.go::TestPairStreamInParallel",
+   "kind": "integration",
+   "command": "cd hosts/sharedfs && go test -race -run 'TestPair|TestStreamBuf' ./internal/metad/",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the stream off (noPeerStream) the PUT took 814 ms: the peer copy waited for the local one"
+  },
+  {
+   "id": "hosts/sharedfs/internal/metad/pair_test.go::TestPairOneUpload",
+   "kind": "integration",
+   "command": "cd hosts/sharedfs && go test -race -run TestPairOneUpload ./internal/metad/",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with deferral off (noPairDefer) 8402312 bytes were uploaded for 4194304 of data, 0 confirmed from the peer"
+  },
+  {
+   "id": "hosts/sharedfs/internal/metad/pair_test.go::TestPairUploaderDies, TestPairTakeOverClaimsPeerCopy, TestPairPeerRestartWaitedOut, TestPairSlowReplicaNotTakenOver",
+   "kind": "integration",
+   "command": "cd hosts/sharedfs && go test -race -run TestPair ./internal/metad/",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "TestPairSlowReplicaNotTakenOver before the arm fix: primary took over 1, uploaded 65668 bytes; with deferral off the take-over tests see 0 taken over"
+  },
+  {
+   "id": "hosts/sharedfs/internal/metad/pair_test.go::TestPairStreamedCopy, TestPairPeerDown, TestPairPeerCrashMidStream, TestStreamBuf, TestPairPeerRequestsCarryOrg, TestPairOtherStoreUploadsOwn",
+   "kind": "integration",
+   "command": "cd hosts/sharedfs && go test -race -run 'TestPair|TestStreamBuf' ./internal/metad/",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_sharedfs.py::volume.shared.chunked_files_round_trip",
+   "kind": "giga",
+   "command": "Mac, ffffdf0c8: CP volume routes (ptfs e2e stack, scratch DB) over two metads paired with -peer, -durability s3, local S3 (moto); giga.py run --target local --check volume.shared.chunked_files_round_trip: PASS (run 20261210T022357-3ba069); serving metad /stats peer_puts 10, peer holds the same 10 chunks",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "bench",
+   "commit": "f10cbda4f5068480f651718ac8c47c7517fe6682",
+   "result": "pass",
+   "detail": "rig drill: the uploader metad killed -9 right after a 2 GiB fsync was acked (496 chunks not yet uploaded) and left dead; the other metad confirmed 839 from its answers, took over 1209 after the 30 s grace (1049 claimed from copies already in S3), and the file read back byte for byte from S3 alone (both caches dropped, fresh client). A second drill killed and restarted the uploader mid-write: read back from S3 matched.",
+   "source": "drill.py ps5 drillB 2048 dead / drillA 2048 restart (session scratchpad), runs at 06:18-06:20 IST 7 Dec"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test: a giga check that fails without the change",
+   "why": "The change makes the pair's copy streamed and its upload single; a write reads back the same either way, so volume.shared.chunked_files_round_trip passes with or without it. The pair tests in tests[] are the discriminating ones"
+  },
+  {
+   "what": "the pre-prod gate on the PR head",
+   "why": "not run from this session; the bench lane runs on the PR"
+  },
+  {
+   "what": "gains on hosts with their own disks and remote S3",
+   "why": "the rig runs both metads and MinIO on one RAID1 disk, so halving S3 writes also halves local disk writes there; the S3 byte and PUT counts hold anywhere, the throughput deltas are this rig's"
+  }
+ ],
+ "rollback": "Revert the squash commit. No format, key or migration change. Engages only when metad runs with -peer; a pair with one node on the old build falls back to both nodes uploading (404 on /chunks/uploaded, replica PUTs accept the stream header).",
+ "links": [
+  "hosts/sharedfs/internal/metad/pair.go",
+  "hosts/sharedfs/internal/metad/pair_test.go"
+ ]
+}

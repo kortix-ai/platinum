@@ -1,0 +1,179 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "template-docker-on-demand",
+ "pr": 5200,
+ "commit": "d69e7f4b18f924ca48253e7c6b2deb5bd1a92bbb",
+ "claim": "A node22 template whose dockerd starts on first use: prod bench-lab image 272 -> 140 MiB, host RSS 290 -> 151 MiB per sandbox, c100 tti p95 1367 -> 1062 ms (run means).",
+ "metrics": [
+  {
+   "name": "Memory image data of the 1 vCPU / 1 GiB capture every c100 burst restores (node22-us -> node22-us-lean, bench-lab)",
+   "unit": "MiB",
+   "before": 272.5,
+   "after": 140.2,
+   "n": 2,
+   "where": "prod",
+   "source": "us-east DB, read-only: host_commands op='template.snapshot' result->>'memDataBytes' (allocated after the zero-hole punch), both hosts: node22-us (tpl_01M9S0J9M0K8GBF3C8NXVQ0NEA, captured 2026-12-26 17:20Z) OVH 285765632 B = 272.5 MiB, us-node1 283836416 B = 270.7 MiB; node22-us-lean (tpl_01MAW64PENAC2A1K9XFXATJEXC, this recipe, 16:43Z) OVH 140.2, us-node1 138.7 MiB (before the br_netfilter preload: 141.5 / 137.9); the control rebuilt from the same recipe with dockerd at boot (node22-us-ctl tpl_01MAW3ZGMVK4D5VK9FD1BB0HJ7, same minute) 293.5 / 270.5 MiB"
+  },
+  {
+   "name": "Memory image data of the 8 vCPU / 16 GiB burst-RAM capture a lone create restores",
+   "unit": "MiB",
+   "before": 628.1,
+   "after": 439.2,
+   "n": 2,
+   "where": "prod",
+   "source": "us-east DB, read-only: host_commands op='template.snapshot' result->>'memDataBytes' (allocated after the zero-hole punch), both hosts-vcpu8-ram16384: node22-us OVH 658640896 B = 628.1, us-node1 637288448 B = 607.8 MiB; node22-us-lean OVH 439.2, us-node1 437.3 MiB; control 593.6 / 576.7 MiB. 278 MiB of every 16 GiB image is the guest's struct page array (in-guest /proc/kpageflags walk), which this change does not touch"
+  },
+  {
+   "name": "Host RSS of a fresh sandbox's cloud-hypervisor, 1 GiB capture (OVH host)",
+   "unit": "MiB",
+   "before": 290,
+   "after": 151,
+   "n_before": 6,
+   "n_after": 25,
+   "where": "prod",
+   "source": "ubuntu@40.160.19.203 (pt-us-east-fast-1), read-only: VmRSS in /proc/PID/status of each cloud-hypervisor within ~10 s of each create of a 16-create storm (scratchpad lean/hostrss.sh); node22-us 289-291 MiB (RssShmem 281-283), node22-us-lean 150-151 MiB (RssShmem 143; 16 with the br_netfilter build, 9 with this recipe)"
+  },
+  {
+   "name": "Host RSS of a fresh sandbox's cloud-hypervisor, 16 GiB burst-RAM capture (OVH host)",
+   "unit": "MiB",
+   "before": 652,
+   "after": 456,
+   "n_before": 4,
+   "n_after": 4,
+   "where": "prod",
+   "source": "same read as above: node22-us 650-654 MiB, node22-us-lean 453-461 MiB"
+  },
+  {
+   "name": "Image data held by dockerd + containerd + the kernel state they set up (node22-us, OVH capture)",
+   "unit": "MiB",
+   "before": 129.4,
+   "after": 0,
+   "n": 1,
+   "where": "prod",
+   "source": "fresh fork of each OVH capture (lean: the build before the br_netfilter preload): each data-extent PFN of memory-ranges attributed via /proc/PID/pagemap + /proc/kpageflags (scratchpad lean/gana.py). node22-us 272.5 MiB = dockerd 68.0 (50.0 text) + containerd 34.6 + kernel other (vmalloc, stacks) 26.8 + page cache 25.3 + kernel image 39.5 + free-but-dirty pages 20.5 + memmap 18.2 + slab 15.3; lean 137.9 = page cache 23.8 + kernel image 39.5 + memmap 18.1 + slab 14.5 + kernel other 11.7 + dirty free 9.2 + invm-agent 11.3 + pt-on-demand 4.1; before = 68.0 + 34.6 + (26.8 - 11.7)"
+  },
+  {
+   "name": "Non-zero guest RAM in a fresh fork, Dev A/B of the same recipe built the same minute (boot vs on-demand)",
+   "unit": "MiB",
+   "before": 271.2,
+   "after": 140.0,
+   "n": 1,
+   "where": "dev",
+   "source": "Dev bench org, nd-ctl-1227 (tpl_01MAW3B6JK1AN21V0W9P1E9WXK, node22-us's warm command) vs nd-lean2-1227 (tpl_01MAW3ZX3BA5W0ARCDS21TEYEG), templateZeroHoles on for the org: one restored create each, then every 4 KiB page of physical RAM read through /proc/kcore and counted non-zero (scratchpad lean/kcount.py); calibration on prod: a node22-us 16 GiB fork read 565 MiB against its 628 MiB image"
+  },
+  {
+   "name": "First docker command in a fresh fork (docker info, dockerd started by it)",
+   "unit": "ms",
+   "before": 120,
+   "after": 548,
+   "n": 1,
+   "where": "prod",
+   "source": "bench-lab, exec in a fresh fork: node22-us (dockerd running from the capture) first `docker info` 120 ms, first `docker run --rm hello-world` with the pull 638 ms; node22-us-lean (this recipe) first `docker info` 548 ms (earlier builds 542, 549), first `docker run --rm hello-world` with the pull 547 ms, the next run 101 ms; Dev nd-lean2-1227: 1,407 ms and 3,257 ms. The once-per-sandbox cost of the change"
+  },
+  {
+   "name": "os-capabilities bench (docker preflight + docker run in a fresh sandbox): capabilityScore",
+   "unit": "score",
+   "before": 100,
+   "after": 100,
+   "n": 2,
+   "where": "prod",
+   "source": "runner 2, /root/repo1223: `npx tsx packages/benchsdk-runner/dist/bin.js run benchmarks/stealth/sandbox/os-capabilities.bench.ts --provider platinum --no-ingest --iterations 2`, defaultTemplate node22-us (2026-12-25) vs node22-us-lean (this recipe, 16:54Z; br_netfilter build 16:32Z): 39 checks, capable, missingCaps cgroupWritable both; without the br_netfilter preload 99.23"
+  },
+  {
+   "name": "ci-capabilities bench (dockerd bring-up, pull, run, detached, container networking, 17 checks): checks passed",
+   "unit": "checks",
+   "before": 17,
+   "after": 17,
+   "n": 1,
+   "where": "prod",
+   "source": "runner 2: `... run benchmarks/stealth/sandbox/sandbox-ci-capabilities.bench.ts --provider platinum --no-ingest --iterations 1`, node22-us 2026-12-23 results/sandbox_ci_capabilities/latest.json 17/17; node22-us-lean 17/17 twice: this recipe (2026-12-27T16:59:00Z result file) and the build before the br_netfilter preload (16:25Z)"
+  },
+  {
+   "name": "c100 tti p50 / p95 on us-node1, mean of the runs' per-host values",
+   "unit": "ms",
+   "before": 1032,
+   "after": 853,
+   "n_before": 6,
+   "n_after": 4,
+   "where": "prod",
+   "source": "`flock -x ~/dev/sbx-bench/runs/us-runner.lock python3 ~/dev/sbx-bench/bin/r2x.py \"python3 /root/edge_burst.py 1 100 nyc\" 900`, bench-lab defaultTemplate set per arm under the lock (scratchpad lean/arm.sh), 2026-12-27 16:08-16:52Z, arms alternating. lean = lean1/2 (pre-br_netfilter build) + lean4a/b (this recipe); lean3 excluded (its us-node1 capture was wiped, 16 cold boots). p50 node22-us 1061 1039 1104 977 934 1078, lean 838 855 807 911; p95 node22-us 1180 1267 1306 1230 1202 1232 (mean 1236), lean 976 1012 993 1234 (mean 1054)"
+  },
+  {
+   "name": "c100 tti p50 / p95 on OVH, mean of the runs' per-host values",
+   "unit": "ms",
+   "before": 1155,
+   "after": 912,
+   "n_before": 6,
+   "n_after": 4,
+   "where": "prod",
+   "source": "`flock -x ~/dev/sbx-bench/runs/us-runner.lock python3 ~/dev/sbx-bench/bin/r2x.py \"python3 /root/edge_burst.py 1 100 nyc\" 900`, bench-lab defaultTemplate set per arm under the lock (scratchpad lean/arm.sh), 2026-12-27 16:08-16:52Z, arms alternating. lean = lean1/2 (pre-br_netfilter build) + lean4a/b (this recipe); lean3 excluded (its us-node1 capture was wiped, 16 cold boots). p50 node22-us 1164 1161 1192 1128 1123 1161, lean 838 820 824 1164; p95 node22-us 1367 1395 1385 1396 1412 1439 (mean 1399), lean 973 978 976 1280 (mean 1052)"
+  },
+  {
+   "name": "c100 tti over both hosts, p95, mean of runs",
+   "unit": "ms",
+   "before": 1367,
+   "after": 1062,
+   "n_before": 6,
+   "n_after": 4,
+   "where": "prod",
+   "source": "`flock -x ~/dev/sbx-bench/runs/us-runner.lock python3 ~/dev/sbx-bench/bin/r2x.py \"python3 /root/edge_burst.py 1 100 nyc\" 900`, bench-lab defaultTemplate set per arm under the lock (scratchpad lean/arm.sh), 2026-12-27 16:08-16:52Z, arms alternating. p50/p95/p99 node22-us 1066/1321/1417 1082/1346/1417 1116/1360/1392 1088/1366/1443 1036/1385/1480 1112/1425/1497; lean 838/976/1012 842/1009/1027 822/990/1006 1006/1273/1291; control (dockerd at boot, rebuilt today) 1096/1336/1379 1055/1335/1445; 100/100 ok via restore in every counted run"
+  }
+ ],
+ "tests": [
+  {
+   "id": "infra/test/pt-on-demand.test.sh",
+   "kind": "shell",
+   "command": "bash infra/test/pt-on-demand.test.sh: 14 claims PASS (socket before any client with mode 0660 and its group, no daemon before the first client, first and second client answered by the daemon exec'd in place under the activator's PID with LISTEN_FDS=1 and LISTEN_PID its own, stale socket replaced, usage errors exit 2, the recipe and its warm command)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the activator's wait loop removed (`while (1)` -> `while (0)`, the daemon started at boot as node22-us does): FAIL the daemon started with no client; FAIL pid 870325 is not the waiting activator: perl .../daemon.pl"
+  },
+  {
+   "id": "verify/giga/test_stateful_daemon_on_demand.py",
+   "kind": "unit",
+   "command": "cd verify/giga && python3 -m unittest test_stateful_daemon_on_demand: 4 tests OK (the check's own probe run against the shipped activator and stand-in daemon on this machine; a daemon already started reads before=PID and no waiter)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_stateful_template.py::template.stateful_daemon_on_demand",
+   "kind": "giga",
+   "command": "GIGA_DEV_KEY_FILE=~/.config/pt-climb/dev.key python3 ~/.pt-climb-runner/bin/giga-dev-one /work/dev/platinum-dev/.worktrees/lean-template template.stateful_daemon_on_demand out.json: PASS 43.1 s on Dev run 20261227T161853-19f40a (1 pass, 0 fail, 0 skip; daemon_on_demand_first_answer_ms 54, 1 cold spawn before the warm fork)",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "c8a55277be75a9acfcd16c10aaf713a911e0c3b0",
+   "result": "pass",
+   "detail": "The recipe on Dev (main's hosts and CP): boot vs on-demand built the same minute, non-zero RAM in a fresh fork 271.2 -> 140.0 MiB; in the on-demand fork no dockerd or containerd until `docker info` (1,407 ms, dockerd started by it), `docker run --rm hello-world` passes; the new giga check PASS",
+   "source": "Dev bench org org_01KRKAWTMAQWXCZ9YPVC0APQWN, templates nd-ctl-1227 / nd-lean2-1227, scratchpad lean/kcount.py, giga run 20261227T161853-19f40a"
+  },
+  {
+   "kind": "live-prod",
+   "commit": "d69e7f4b18f924ca48253e7c6b2deb5bd1a92bbb",
+   "result": "pass",
+   "detail": "bench-lab only (prod us-east, both hosts), this commit's recipe: images, host RSS, c100 bursts alternating with node22-us (400/400 ok via restore), docker on first use and a restart over a live stale pid file in fresh forks, os-capabilities 100; bench-lab's defaultTemplate is back on node22-us after every arm",
+   "source": "scratchpad lean/{arm.sh,ab.sh,runs/lean-*.out,hostrss.sh,gana.py}; host_commands memDataBytes on the us-east DB"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "Pre-prod gate run on this head",
+   "why": "the gate runs the release's verify/giga on the load lane at release; the new check passed live on Dev and needs no host, key, Docker or egress, so it cannot Skip there"
+  },
+  {
+   "what": "The client org",
+   "why": "per-org first: bench-lab only; the client's switch is the enable steps in the PR body, outside its benchmark windows"
+  }
+ ],
+ "rollback": "PATCH /internal/admin/org-overrides/ORG_ID {\"set\":{\"defaultTemplate\":\"node22-us\"}}: creates follow at the next config refresh (~20 s). Nothing else reads the recipe; reverting needs no migration.",
+ "links": [
+  "infra/templates/docker-on-demand/pt-on-demand",
+  "infra/templates/docker-on-demand/spec.py",
+  "infra/test/pt-on-demand.test.sh",
+  "verify/giga/checks_stateful_template.py"
+ ]
+}

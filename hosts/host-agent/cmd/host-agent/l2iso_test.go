@@ -18,9 +18,14 @@ import (
 type nftRecorder struct {
 	cmds    []string
 	scripts []string
+	ipCmds  []string
 	// tables maps "<family> <name>" to the JSON `nft -j list table` returns.
 	tables  map[string]string
 	nextErr map[string]error
+	// deleteBatchErr fails a `nft -f -` batch of element deletes.
+	deleteBatchErr error
+	// addBatchErr fails a `nft -f -` batch of element adds.
+	addBatchErr error
 }
 
 func newRecorder() *nftRecorder {
@@ -30,7 +35,20 @@ func newRecorder() *nftRecorder {
 // install swaps the package's exec hooks and restores them on cleanup.
 func (r *nftRecorder) install(t *testing.T) {
 	t.Helper()
-	oldNft, oldScript, oldBrif := runNft, runNftScript, brifDir
+	oldNative := tryNativeTapBindings
+	tryNativeTapBindings = func(string, []tapBindingAdd) error { return fmt.Errorf("exercise nft fallback") }
+	oldNft, oldScript, oldBrif, oldRA := runNft, runNftScript, brifDir, bridgeAcceptRA
+	oldDetect, oldIP, oldUplink := detectIP6Uplink, runIP, guestIP6Uplink
+	bridgeAcceptRA = filepath.Join(t.TempDir(), "accept_ra") // absent: a host with no bridge yet
+	oldNeighRoot := bridgeNeighRoot
+	bridgeNeighRoot = t.TempDir() // no pt-br0 under it: ensureBridgeNeighProbe leaves the real /proc alone
+	// Guest IPv6 OFF unless a test turns it on: no uplink, no bridge.
+	detectIP6Uplink = func() (string, string) { return "", "test host has no IPv6 uplink" }
+	runIP = func(args ...string) ([]byte, error) {
+		r.ipCmds = append(r.ipCmds, strings.Join(args, " "))
+		return nil, fmt.Errorf("no bridge in tests")
+	}
+	guestIP6Uplink = ""
 	runNft = func(args ...string) ([]byte, error) {
 		joined := strings.Join(args, " ")
 		if len(args) >= 5 && args[0] == "-j" && args[1] == "list" && args[2] == "table" {
@@ -41,12 +59,22 @@ func (r *nftRecorder) install(t *testing.T) {
 	}
 	runNftScript = func(script string) ([]byte, error) {
 		r.scripts = append(r.scripts, script)
+		if r.deleteBatchErr != nil && strings.HasPrefix(script, "delete element") {
+			return nil, r.deleteBatchErr
+		}
+		if r.addBatchErr != nil && strings.HasPrefix(script, "add element") {
+			return nil, r.addBatchErr
+		}
 		return nil, nil
 	}
 	t.Cleanup(func() {
-		runNft, runNftScript, brifDir = oldNft, oldScript, oldBrif
+		tryNativeTapBindings = oldNative
+		runNft, runNftScript, brifDir, bridgeAcceptRA = oldNft, oldScript, oldBrif, oldRA
+		bridgeNeighRoot = oldNeighRoot
+		detectIP6Uplink, runIP, guestIP6Uplink = oldDetect, oldIP, oldUplink
 		l2Mu.Lock()
 		antispoofInstalled = false
+		antispoofExempt = nil
 		l2LastUncovered = ""
 		managedTaps = map[string]struct{}{}
 		l2Mu.Unlock()
@@ -54,6 +82,9 @@ func (r *nftRecorder) install(t *testing.T) {
 }
 
 func (r *nftRecorder) allScripts() string { return strings.Join(r.scripts, "\n") }
+
+// everything is every command the recorder saw, single ones and batches.
+func (r *nftRecorder) everything() string { return strings.Join(r.cmds, "|") + "|" + r.allScripts() }
 
 // setBrif points brifDir at a temp dir holding one empty file per bridge port.
 func setBrif(t *testing.T, ports ...string) {
@@ -89,6 +120,7 @@ const bridgeTableJSON = `{"nftables":[
  {"table":{"family":"bridge","name":"pt_l2_v1"}},
  {"set":{"family":"bridge","name":"tap_ip","table":"pt_l2_v1","type":["ifname","ipv4_addr"],"elem":[]}},
  {"set":{"family":"bridge","name":"tap_mac","table":"pt_l2_v1","type":["ifname","ether_addr"],"elem":[]}},
+ {"set":{"family":"bridge","name":"tap_ip6","table":"pt_l2_v1","type":["ifname","ipv6_addr"],"elem":[]}},
  {"set":{"family":"bridge","name":"peer_pairs","table":"pt_l2_v1","type":["ifname","ifname"]}},
  {"chain":{"family":"bridge","name":"antispoof","table":"pt_l2_v1","type":"filter","hook":"prerouting","prio":-300}},
  {"chain":{"family":"bridge","name":"xtenant","table":"pt_l2_v1","type":"filter","hook":"forward","prio":-200}},
@@ -96,7 +128,33 @@ const bridgeTableJSON = `{"nftables":[
  {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant","expr":[{"counter":"c_xtenant"},{"drop":null}]}}
 ]}`
 
+// pt_xtenant as this agent leaves it with guest IPv6 OFF: the tagged rules,
+// verbatim from nft v1.0.9 (see internal/l2iso's fixtures).
 const filterTableJSON = `{"nftables":[
+ {"table":{"family":"inet","name":"platinum_filter"}},
+ {"set":{"family":"inet","name":"peer_ips","table":"platinum_filter","type":["ipv4_addr","ipv4_addr"]}},
+ {"chain":{"family":"inet","name":"pt_xtenant","table":"platinum_filter","type":"filter","hook":"forward","prio":-20}},
+ {"rule":{"family":"inet","table":"platinum_filter","chain":"pt_xtenant","expr":[{"match":{"op":"==","left":{"concat":[{"payload":{"protocol":"ip","field":"saddr"}},{"payload":{"protocol":"ip","field":"daddr"}}]},"right":"@peer_ips"}},{"counter":"c_peer_routed"},{"accept":null}]}},
+ {"rule":{"family":"inet","table":"platinum_filter","chain":"pt_xtenant","comment":"pt-ip6 f8f6f741","expr":[{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"pt-br0"}},{"match":{"op":"==","left":{"payload":{"protocol":"ip6","field":"saddr"}},"right":{"prefix":{"addr":"fd11:17ec:184c::","len":64}}}},{"counter":"c_ip6_fwd"},{"reject":{"type":"icmpv6","expr":"admin-prohibited"}}]}},
+ {"rule":{"family":"inet","table":"platinum_filter","chain":"pt_xtenant","comment":"pt-ip6 f8f6f741","expr":[{"match":{"op":"==","left":{"meta":{"key":"nfproto"}},"right":"ipv6"}},{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"pt-br0"}},{"counter":"c_ip6_fwd"},{"drop":null}]}},
+ {"rule":{"family":"inet","table":"platinum_filter","chain":"pt_xtenant","comment":"pt-ip6 f8f6f741","expr":[{"match":{"op":"==","left":{"meta":{"key":"nfproto"}},"right":"ipv6"}},{"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":"pt-br0"}},{"counter":"c_ip6_fwd"},{"drop":null}]}},
+ {"rule":{"family":"inet","table":"platinum_filter","chain":"pt_xtenant","expr":[{"counter":"c_xtenant_routed"},{"drop":null}]}}
+]}`
+
+// The #1490 chain every prod host runs until this agent rolls: the same drops,
+// untagged, and no refusal for the guest prefix.
+const ip6GateFilterJSON = `{"nftables":[
+ {"table":{"family":"inet","name":"platinum_filter"}},
+ {"set":{"family":"inet","name":"peer_ips","table":"platinum_filter","type":["ipv4_addr","ipv4_addr"]}},
+ {"chain":{"family":"inet","name":"pt_xtenant","table":"platinum_filter","type":"filter","hook":"forward","prio":-20}},
+ {"rule":{"family":"inet","table":"platinum_filter","chain":"pt_xtenant","expr":[{"match":{"op":"==","left":{"concat":[{"payload":{"protocol":"ip","field":"saddr"}},{"payload":{"protocol":"ip","field":"daddr"}}]},"right":"@peer_ips"}},{"counter":"c_peer_routed"},{"accept":null}]}},
+ {"rule":{"family":"inet","table":"platinum_filter","chain":"pt_xtenant","expr":[{"match":{"op":"==","left":{"meta":{"key":"nfproto"}},"right":"ipv6"}},{"match":{"op":"==","left":{"meta":{"key":"iifname"}},"right":"pt-br0"}},{"counter":"c_ip6_fwd"},{"drop":null}]}},
+ {"rule":{"family":"inet","table":"platinum_filter","chain":"pt_xtenant","expr":[{"match":{"op":"==","left":{"meta":{"key":"nfproto"}},"right":"ipv6"}},{"match":{"op":"==","left":{"meta":{"key":"oifname"}},"right":"pt-br0"}},{"counter":"c_ip6_fwd"},{"drop":null}]}},
+ {"rule":{"family":"inet","table":"platinum_filter","chain":"pt_xtenant","expr":[{"counter":"c_xtenant_routed"},{"drop":null}]}}
+]}`
+
+// Every prod host on 2026-10-08: peering in place, no IPv6 gate.
+const preIP6FilterJSON = `{"nftables":[
  {"table":{"family":"inet","name":"platinum_filter"}},
  {"set":{"family":"inet","name":"peer_ips","table":"platinum_filter","type":["ipv4_addr","ipv4_addr"]}},
  {"chain":{"family":"inet","name":"pt_xtenant","table":"platinum_filter","type":"filter","hook":"forward","prio":-20}},
@@ -182,6 +240,55 @@ func TestEnsureL2IsolationSteadyStateIsReadOnly(t *testing.T) {
 	}
 }
 
+// A prod host as it is before the IPv6 gate ships: one L3 re-apply (flush and
+// re-add in one transaction), nothing deleted, the bridge layer untouched.
+func TestEnsureL2IsolationAddsIP6GateInPlace(t *testing.T) {
+	r := newRecorder()
+	r.install(t)
+	r.tables["bridge pt_l2_v1"] = bridgeTableJSON
+	r.tables["inet platinum_filter"] = preIP6FilterJSON
+	runNftScript = func(script string) ([]byte, error) {
+		r.scripts = append(r.scripts, script)
+		if strings.Contains(script, "add table inet platinum_filter") {
+			r.tables["inet platinum_filter"] = filterTableJSON
+		}
+		return nil, nil
+	}
+	if err := ensureL2Isolation(); err != nil {
+		t.Fatalf("a pre-IPv6-gate host must converge in one pass, got %v", err)
+	}
+	if len(r.scripts) != 1 || !strings.Contains(r.scripts[0], `meta nfproto ipv6 iifname "pt-br0" counter name c_ip6_fwd drop`) {
+		t.Fatalf("want exactly one L3 apply carrying the IPv6 drops, got %v", r.scripts)
+	}
+	if len(r.cmds) != 0 {
+		t.Fatalf("adding the gate must not delete or touch anything else, cmds=%v", r.cmds)
+	}
+}
+
+// The bridge must never learn routes from a guest: accept_ra goes to 0 once,
+// and a host without the bridge yet is left alone.
+func TestEnsureL2IsolationIgnoresGuestRouterAdverts(t *testing.T) {
+	r := newRecorder()
+	r.install(t)
+	r.tables["bridge pt_l2_v1"] = bridgeTableJSON
+	r.tables["inet platinum_filter"] = filterTableJSON
+	if err := ensureL2Isolation(); err != nil {
+		t.Fatalf("no bridge yet must not fail the gate: %v", err)
+	}
+	if _, err := os.Stat(bridgeAcceptRA); !os.IsNotExist(err) {
+		t.Fatalf("must not create the sysctl when the bridge does not exist (err=%v)", err)
+	}
+	if err := os.WriteFile(bridgeAcceptRA, []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := ensureL2Isolation(); err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := os.ReadFile(bridgeAcceptRA); strings.TrimSpace(string(b)) != "0" {
+		t.Fatalf("accept_ra = %q, want 0", b)
+	}
+}
+
 // The apply "succeeds" but the readback shows no drop. The gate must fail:
 // this is what stops a host from taking sandboxes while tenants can reach each
 // other.
@@ -240,48 +347,73 @@ func TestEnsureL2IsolationRecreatesDriftedXtenantChain(t *testing.T) {
 }
 
 // Coverage false: a bridge port with no binding is a guest this agent cannot
-// account for. Anti-spoof must DISARM, not blackhole it.
-func TestEnsureAntispoofDisarmsWhenAPortIsUncovered(t *testing.T) {
+// account for. Anti-spoof must not blackhole it, and must not disarm the bound
+// TAPs either: only the uncovered port is exempt.
+func TestEnsureAntispoofExemptsOnlyTheUncoveredPort(t *testing.T) {
+	t.Setenv("PT_L2_ISOLATION", "enforce")
 	r := newRecorder()
 	r.install(t)
-	r.tables["bridge pt_l2_v1"] = bridgeTableJSON
+	armedJSON := strings.Replace(bridgeTableJSON,
+		`{"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant"`,
+		armedAntispoofRules(l2Mode())+`{"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant"`, 1)
+	r.tables["bridge pt_l2_v1"] = armedJSON
 	setBrif(t, "pt-tap-1", "pt-clo-99")
 	setVMs(t, &vmEntry{tapName: "pt-tap-1", ip: "10.42.0.5", mac: "02:42:00:00:00:05"})
 
 	ensureAntispoof()
 	scripts := r.allScripts()
-	if !strings.Contains(scripts, "flush chain bridge pt_l2_v1 antispoof") {
-		t.Fatalf("expected the anti-spoof chain to be emptied, got %q", scripts)
+	if strings.Count(scripts, "add rule bridge pt_l2_v1 antispoof") != len(l2iso.AntispoofRules(l2Mode())) {
+		t.Fatalf("the bound TAPs must keep anti-spoof, got %q", scripts)
 	}
+	if !strings.Contains(scripts, `add element bridge pt_l2_v1 antispoof_exempt { "pt-clo-99" }`) {
+		t.Fatalf("the uncovered port must be the only exempt one: %q", scripts)
+	}
+	if !antispoofCovers("pt-tap-1") {
+		t.Fatal("a bound TAP must stay covered while another port is exempt")
+	}
+	if antispoofCovers("pt-clo-99") {
+		t.Fatal("the exempt port is not covered")
+	}
+	if antispoofEnforcing() {
+		t.Fatal("org secrets need every port covered: an exempt guest can forge a neighbour")
+	}
+}
+
+// A failed element apply leaves no trustworthy plan, so the chain is emptied as
+// before and no TAP counts as covered.
+func TestEnsureAntispoofDisarmsWhenTheSetApplyFails(t *testing.T) {
+	r := newRecorder()
+	r.install(t)
+	r.tables["bridge pt_l2_v1"] = bridgeTableJSON
+	setBrif(t, "pt-tap-1")
+	setVMs(t, &vmEntry{tapName: "pt-tap-1", ip: "10.42.0.5", mac: "02:42:00:00:00:05"})
+	r.nextErr[`add element bridge pt_l2_v1 tap_ip { "pt-tap-1" . 10.42.0.5 }`] = fmt.Errorf("exit status 1")
+
+	ensureAntispoof()
+	scripts := r.allScripts()
 	if strings.Contains(scripts, "add rule bridge pt_l2_v1 antispoof") {
-		t.Fatalf("no anti-spoof rule may be installed while a port is uncovered: %q", scripts)
+		t.Fatalf("no anti-spoof rule may be installed after a failed set apply: %q", scripts)
 	}
-	l2Mu.Lock()
-	armed := antispoofInstalled
-	l2Mu.Unlock()
-	if armed {
-		t.Fatal("antispoofInstalled must be false while disarmed")
+	if antispoofCovers("pt-tap-1") {
+		t.Fatal("no TAP is covered while disarmed")
 	}
 }
 
 func TestEnsureAntispoofArmsWhenCovered(t *testing.T) {
 	r := newRecorder()
 	r.install(t)
-	// After the apply the readback must show the three rules.
+	// After the apply the readback must show the armed chain.
 	armedJSON := strings.Replace(bridgeTableJSON,
 		`{"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant"`,
-		`{"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},
-		 {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},
-		 {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},
-		 {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant"`, 1)
+		armedAntispoofRules(l2Mode())+`{"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant"`, 1)
 	r.tables["bridge pt_l2_v1"] = armedJSON
 	setBrif(t, "pt-tap-1")
 	setVMs(t, &vmEntry{tapName: "pt-tap-1", ip: "10.42.0.5", mac: "02:42:00:00:00:05"})
 
 	ensureAntispoof()
 	scripts := r.allScripts()
-	if strings.Count(scripts, "add rule bridge pt_l2_v1 antispoof") != 3 {
-		t.Fatalf("expected the three anti-spoof rules, got %q", scripts)
+	if strings.Count(scripts, "add rule bridge pt_l2_v1 antispoof") != len(l2iso.AntispoofRules(l2Mode())) {
+		t.Fatalf("expected the anti-spoof rules, got %q", scripts)
 	}
 	l2Mu.Lock()
 	armed := antispoofInstalled
@@ -299,23 +431,64 @@ func TestEnsureAntispoofArmsWhenCovered(t *testing.T) {
 	}
 }
 
+// armedAntispoofRules is the anti-spoof chain as `nft -j` echoes it once
+// AntispoofScript(mode) is applied, each rule followed by a comma: the tagged
+// EtherType allowlist first, then the address rules. l2iso.VerifyAntispoof
+// reads only the comment and the verdict.
+func armedAntispoofRules(mode l2iso.Mode) string {
+	first := fmt.Sprintf(`{"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","comment":%q,"expr":[{"drop":null}]}},`,
+		l2iso.EtherTypeTag(mode))
+	return first + strings.Repeat(`{"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},`,
+		len(l2iso.AntispoofRules(mode))-1)
+}
+
+// A host an older agent armed holds anti-spoof without the EtherType
+// allowlist, so VLAN-tagged frames pass it. A rule count is no proof the
+// chain is current: the chain is re-applied, and while the read-back still
+// lacks the allowlist anti-spoof is not reported armed (secret leases need
+// it, secretlease.go).
+func TestEnsureAntispoofRearmsAChainWithoutTheEtherTypeAllowlist(t *testing.T) {
+	t.Setenv("PT_L2_ISOLATION", "enforce")
+	r := newRecorder()
+	r.install(t)
+	stale := strings.Repeat(`{"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},`,
+		len(l2iso.AntispoofRules(l2iso.ModeEnforce)))
+	r.tables["bridge pt_l2_v1"] = strings.Replace(bridgeTableJSON,
+		`{"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant"`,
+		stale+`{"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant"`, 1)
+	setBrif(t, "pt-tap-1")
+	setVMs(t, &vmEntry{tapName: "pt-tap-1", ip: "10.42.0.5", mac: "02:42:00:00:00:05"})
+	l2Mu.Lock()
+	antispoofInstalled = true
+	l2Mu.Unlock()
+
+	ensureAntispoof()
+
+	if !strings.Contains(r.allScripts(), `add rule bridge pt_l2_v1 antispoof iifname "pt-*" ether type != { ip, arp, ip6 }`) {
+		t.Fatalf("a chain without the EtherType allowlist must be re-applied, scripts: %q", r.allScripts())
+	}
+	l2Mu.Lock()
+	armed := antispoofInstalled
+	l2Mu.Unlock()
+	if armed {
+		t.Fatal("a read-back without the EtherType allowlist must not report anti-spoof armed")
+	}
+}
+
 func TestEnsureAntispoofArmsOnIdleHostWithoutBridge(t *testing.T) {
 	r := newRecorder()
 	r.install(t)
 	armedJSON := strings.Replace(bridgeTableJSON,
 		`{"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant"`,
-		`{"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},
-		 {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},
-		 {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},
-		 {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant"`, 1)
+		armedAntispoofRules(l2Mode())+`{"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant"`, 1)
 	r.tables["bridge pt_l2_v1"] = armedJSON
 	brifDir = filepath.Join(t.TempDir(), "missing-brif")
 	setVMs(t)
 
 	ensureAntispoof()
 
-	if strings.Count(r.allScripts(), "add rule bridge pt_l2_v1 antispoof") != 3 {
-		t.Fatalf("idle host must install the three anti-spoof rules, got %q", r.allScripts())
+	if strings.Count(r.allScripts(), "add rule bridge pt_l2_v1 antispoof") != len(l2iso.AntispoofRules(l2Mode())) {
+		t.Fatalf("idle host must install the anti-spoof rules, got %q", r.allScripts())
 	}
 	l2Mu.Lock()
 	armed := antispoofInstalled
@@ -352,10 +525,7 @@ func TestEnsureAntispoofKeepsManagedTapCoveredBeforeVMRegistration(t *testing.T)
 		`"elem":[]`, `"elem":[{"concat":["pt-tap-1","10.42.0.5"]}]`, 1)
 	armedJSON = strings.Replace(armedJSON,
 		`{"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant"`,
-		`{"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},
-		 {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},
-		 {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"antispoof","expr":[{"drop":null}]}},
-		 {"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant"`, 1)
+		armedAntispoofRules(l2Mode())+`{"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant"`, 1)
 	r.tables["bridge pt_l2_v1"] = armedJSON
 	setBrif(t)
 	setVMs(t)
@@ -400,12 +570,12 @@ func TestAuditModeKeepsCrossTenantDrops(t *testing.T) {
 	if !strings.Contains(l2iso.L2Ruleset(), "counter name c_xtenant drop") {
 		t.Fatal("the switched cross-tenant drop must not depend on the mode")
 	}
-	if !strings.Contains(l2iso.L3Ruleset(), "counter name c_xtenant_routed drop") {
+	if !strings.Contains(l2iso.L3Ruleset(l2iso.IP6Egress{}), "counter name c_xtenant_routed drop") {
 		t.Fatal("the routed cross-tenant drop must not depend on the mode")
 	}
 }
 
-func TestDelTapElemsRemovesEveryElementForThatTap(t *testing.T) {
+func TestReleaseRemovesEveryElementForThatTap(t *testing.T) {
 	r := newRecorder()
 	r.install(t)
 	r.tables["bridge pt_l2_v1"] = `{"nftables":[
@@ -414,8 +584,8 @@ func TestDelTapElemsRemovesEveryElementForThatTap(t *testing.T) {
 	 {"set":{"family":"bridge","name":"tap_mac","table":"pt_l2_v1","type":["ifname","ether_addr"],
 	   "elem":[{"concat":["pt-tap-1","02:42:00:00:00:05"]}]}}
 	]}`
-	delTapElems("pt-tap-1")
-	joined := strings.Join(r.cmds, "|")
+	releaseTapBindings("pt-tap-1")
+	joined := r.everything()
 	for _, want := range []string{
 		`delete element bridge pt_l2_v1 tap_ip { "pt-tap-1" . 10.42.0.5 }`,
 		`delete element bridge pt_l2_v1 tap_ip { "pt-tap-1" . 10.42.0.9 }`,
@@ -476,21 +646,38 @@ func TestAntispoofArmedOnlyAfterRecovery(t *testing.T) {
 // EBUSY note in network.go's header).
 func TestSetupTAPBindsBeforeBridgeJoin(t *testing.T) {
 	src := srcOf(t, "network.go")
-	fn := src[strings.Index(src, "func setupTAP("):]
-	fn = fn[:strings.Index(fn, "\n}\n")]
-	bind := strings.Index(fn, "stageTapBindings(")
-	master := strings.Index(fn, `"master", bridgeName`)
-	up := strings.Index(fn, `"up"`)
-	if bind < 0 || master < 0 || up < 0 {
-		t.Fatalf("setupTAP shape changed (bind=%d master=%d up=%d)", bind, master, up)
+	body := func(decl string) string {
+		fn := src[strings.Index(src, decl):]
+		return fn[:strings.Index(fn, "\n}\n")]
 	}
-	if bind > master {
+	setup, join, prep := body("func setupTAP("), body("func joinTapBridge("), body("func prepareTapNetwork(")
+	bind, joined := strings.Index(setup, "stageTapBindings("), strings.Index(setup, "joinTapBridge(")
+	// joinTapBridge's two steps live in tapJoinUp (net_nospawn.go): the `ip -batch`
+	// lines, or with PT_NET_NOSPAWN=1 the same two as rtnetlink requests.
+	nsrc := srcOf(t, "net_nospawn.go")
+	tj := nsrc[strings.Index(nsrc, "func tapJoinUp("):]
+	tj = tj[:strings.Index(tj, "\n}\n")]
+	master := strings.Index(tj, `"link set dev %s master %s"`)
+	up := strings.Index(tj, `"link set dev %s up"`)
+	nmaster, nup := strings.Index(tj, "bridgeJoinNative("), strings.Index(tj, "linkUpNative(")
+	if bind < 0 || joined < 0 || !strings.Contains(join, "tapJoinUp(") || master < 0 || up < 0 || nmaster < 0 || nup < 0 {
+		t.Fatalf("setupTAP shape changed (bind=%d join=%d master=%d up=%d native master=%d up=%d)", bind, joined, master, up, nmaster, nup)
+	}
+	if bind > joined {
 		t.Fatal("setupTAP must register the TAP's addresses BEFORE it joins the bridge")
 	}
-	if master > up {
-		t.Fatal("setupTAP must keep the master-before-up order (EBUSY history on the burst spawn path)")
+	if master > up || nmaster > nup {
+		t.Fatal("joinTapBridge must keep the master-before-up order, both ways (EBUSY history on the burst spawn path)")
 	}
-	if !strings.Contains(src, "releaseTapBindings(tapName)") {
+	// The concurrent path keeps the same order (proven by timing in
+	// TestPrepareTapNetworkResumeKeepsEveryOrderingAndOverlapsTheRest).
+	if s, j := strings.Index(prep, "tapNet.stageBindings("), strings.Index(prep, "tapNet.joinBridge("); s < 0 || j < 0 || s > j {
+		t.Fatal("prepareTapNetwork must stage the TAP's bindings before it joins the bridge")
+	}
+	// Both orders of the teardown (netlocks_create_first.go) drop the registry
+	// entry and the nft bindings.
+	if td := body("func teardownTAPOrdered("); !strings.Contains(td, "releaseTapBindingsBehindStarts(tapName)") ||
+		!strings.Contains(td, "releaseTapBindings(tapName)") {
 		t.Fatal("teardownTAP must release the TAP registry entry and nft bindings")
 	}
 }
@@ -524,9 +711,11 @@ func TestClonePathBindsBakedAndNewAddress(t *testing.T) {
 	if i < 0 {
 		t.Fatal("clone attach must bind the new address")
 	}
-	tail := src[i : i+600]
-	if !strings.Contains(tail, "l2iso.MACToIP(meta.GuestMac)") || !strings.Contains(tail, "attachTAPBridge(tapName, binds...)") {
-		t.Fatalf("clone attach must also bind the snapshot's baked address:\n%s", tail)
+	tail := src[i : i+900]
+	// A one-trip guest (restore_one_trip.go) has left the baked pair before the
+	// attach, so only it skips that binding.
+	if !strings.Contains(tail, "l2iso.MACToIP(img.bakedMac); ok && img.bindBaked && !moved {") || !strings.Contains(tail, "attachTAPBridge(tapName, binds...)") {
+		t.Fatalf("clone attach must also bind the snapshot's baked address when the image has no live owner (bindBaked) and the guest has not moved yet:\n%s", tail)
 	}
 	if !strings.Contains(src, "l2iso.MACToIP(oldMac)") {
 		t.Fatal("the fork path must bind the parent snapshot's baked address too")
@@ -757,7 +946,7 @@ func TestReleaseTapBindingsRevokesPeersOnBothLayers(t *testing.T) {
 		[][2]string{{"pt-tap-11", "10.42.0.11"}, {"pt-tap-12", "10.42.0.12"}})
 
 	releaseTapBindings("pt-tap-11")
-	got := strings.Join(r.cmds, "|")
+	got := r.everything()
 	for _, want := range []string{
 		`delete element bridge pt_l2_v1 peer_pairs { "pt-tap-11" . "pt-tap-12" }`,
 		`delete element bridge pt_l2_v1 peer_pairs { "pt-tap-12" . "pt-tap-11" }`,
@@ -777,6 +966,35 @@ func TestReleaseTapBindingsRevokesPeersOnBothLayers(t *testing.T) {
 	bindIdx := strings.Index(got, `delete element bridge pt_l2_v1 tap_ip`)
 	if peerIdx < 0 || bindIdx < 0 || peerIdx > bindIdx {
 		t.Fatalf("peer_ips withdrawal must run BEFORE tap_ip is dropped (peer=%d bind=%d): %v", peerIdx, bindIdx, r.cmds)
+	}
+}
+
+// A teardown removes everything in one nft transaction (one process, one
+// commit), peers first, and deletes nothing one element at a time.
+func TestReleaseTapBindingsIsOneTransaction(t *testing.T) {
+	r := newRecorder()
+	r.install(t)
+	peerTables(r,
+		[][2]string{{"pt-tap-11", "pt-tap-12"}, {"pt-tap-12", "pt-tap-11"}},
+		[][2]string{{"10.42.0.11", "10.42.0.12"}, {"10.42.0.12", "10.42.0.11"}},
+		[][2]string{{"pt-tap-11", "10.42.0.11"}, {"pt-tap-12", "10.42.0.12"}})
+
+	releaseTapBindings("pt-tap-11")
+	if len(r.scripts) != 1 {
+		t.Fatalf("%d nft transactions, want 1: %q", len(r.scripts), r.scripts)
+	}
+	for _, c := range r.cmds {
+		if strings.HasPrefix(c, "delete") {
+			t.Fatalf("an element went on its own: %v", r.cmds)
+		}
+	}
+	s := r.scripts[0]
+	pairs, ips, bind := strings.Index(s, "peer_pairs"), strings.Index(s, "peer_ips"), strings.Index(s, "tap_ip {")
+	if pairs < 0 || ips < 0 || bind < 0 || pairs > bind || ips > bind {
+		t.Fatalf("peers must go before the binding (pairs=%d ips=%d bind=%d):\n%s", pairs, ips, bind, s)
+	}
+	if strings.Contains(s, "pt-tap-12\" . 10.42.0.12") {
+		t.Fatalf("another TAP's binding was removed:\n%s", s)
 	}
 }
 
@@ -899,4 +1117,82 @@ func TestPeerBudgetBoundsWhatOneHostWillSpend(t *testing.T) {
 			t.Fatalf("a group whose members are mostly elsewhere was mis-costed: %+v", got)
 		}
 	})
+}
+
+// A create or resume binds its TAP's three addresses in ONE nft transaction,
+// and a batch that fails is retried element by element, so one bad element
+// cannot cost the TAP the bindings that would have worked.
+func TestStageBindsInOneTransactionAndRetriesEachOnFailure(t *testing.T) {
+	r := newRecorder()
+	r.install(t)
+	stageTapBindings("pt-tap-7", l2iso.Binding{IP: "10.42.3.7", MAC: "02:42:00:00:03:07"})
+	if len(r.scripts) != 1 || len(r.cmds) != 0 {
+		t.Fatalf("want one batch and no single commands, got scripts=%q cmds=%q", r.scripts, r.cmds)
+	}
+	for _, want := range []string{
+		`add element bridge pt_l2_v1 tap_ip { "pt-tap-7" . 10.42.3.7 }`,
+		`add element bridge pt_l2_v1 tap_mac { "pt-tap-7" . 02:42:00:00:03:07 }`,
+		`add element bridge pt_l2_v1 tap_ip6 { "pt-tap-7" . fd11:17ec:184c::a2a:307 }`,
+	} {
+		if !strings.Contains(r.scripts[0], want+"\n") {
+			t.Fatalf("batch is missing %q:\n%s", want, r.scripts[0])
+		}
+	}
+
+	r2 := newRecorder()
+	r2.install(t)
+	r2.addBatchErr = fmt.Errorf("exit status 1")
+	r2.nextErr[`add element bridge pt_l2_v1 tap_mac { "pt-tap-7" . 02:42:00:00:03:07 }`] = fmt.Errorf("exit status 1")
+	stageTapBindings("pt-tap-7", l2iso.Binding{IP: "10.42.3.7", MAC: "02:42:00:00:03:07"})
+	if len(r2.cmds) != 3 {
+		t.Fatalf("a failed batch must retry all three elements on their own, got %q", r2.cmds)
+	}
+	if !strings.Contains(r2.cmds[0], "tap_ip {") || !strings.Contains(r2.cmds[2], "tap_ip6 {") {
+		t.Fatalf("the IPv4 and IPv6 bindings must still be tried around the failing MAC: %q", r2.cmds)
+	}
+}
+
+// A VM held for recovery adoption is alive on the bridge but not in vms[]. Read
+// as an unaccounted port it disarmed anti-spoof for the whole host, and the
+// secrets health gate then zeroized every armed credential on it. Its TAP and
+// address are known from its own hypervisor, so it is bound like any other.
+func TestEnsureAntispoofArmsWithAVMHeldForRecovery(t *testing.T) {
+	r := newRecorder()
+	r.install(t)
+	armedJSON := strings.Replace(bridgeTableJSON,
+		`{"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant"`,
+		armedAntispoofRules(l2Mode())+`{"rule":{"family":"bridge","table":"pt_l2_v1","chain":"xtenant"`, 1)
+	r.tables["bridge pt_l2_v1"] = armedJSON
+	setBrif(t, "pt-tap-1", "pt-clo-262")
+	setVMs(t, &vmEntry{tapName: "pt-tap-1", ip: "10.42.0.5", mac: "02:42:00:00:00:05"})
+
+	// A restored hypervisor's argv carries no NIC; its restore config does.
+	src := t.TempDir()
+	if err := os.WriteFile(filepath.Join(src, "config.json"),
+		[]byte(`{"net":[{"tap":"pt-clo-262","mac":"02:42:00:00:01:06"}]}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	tap, ip := restoreConfigTapIP([]string{"/usr/local/bin/cloud-hypervisor", "--api-socket", "/x/api.sock",
+		"--restore", "source_url=file://" + src + ",resume=true"})
+	if tap != "pt-clo-262" || ip != "10.42.1.6" {
+		t.Fatalf("restore config NIC: tap=%q ip=%q", tap, ip)
+	}
+	id := "sbx-held-for-recovery"
+	pendingMu.Lock()
+	pendingVMs[id] = &pendingVM{tap: tap, ip: ip, mac: guestMAC(262), ipOct: 262}
+	pendingMu.Unlock()
+	t.Cleanup(func() { dropPending(id) })
+
+	ensureAntispoof()
+	l2Mu.Lock()
+	armed := antispoofInstalled
+	l2Mu.Unlock()
+	if !armed {
+		t.Fatalf("a held VM's TAP disarmed anti-spoof host-wide: %q", r.allScripts())
+	}
+	joined := strings.Join(r.cmds, "|")
+	if !strings.Contains(joined, `add element bridge pt_l2_v1 tap_ip { "pt-clo-262" . 10.42.1.6 }`) ||
+		!strings.Contains(joined, `add element bridge pt_l2_v1 tap_mac { "pt-clo-262" . 02:42:00:00:01:06 }`) {
+		t.Fatalf("held VM not bound: %v", r.cmds)
+	}
 }

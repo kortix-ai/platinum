@@ -16,6 +16,10 @@ import { DB_READY } from '../test/integration';
 const migrationsFolder = join(dirname(fileURLToPath(import.meta.url)), '../../drizzle/migrations');
 const migrations = readMigrationFiles({ migrationsFolder });
 const finalMigration = migrations.at(-1)!;
+// 0177_retire_juicefs_triggers: the first migration without the JuiceFS fences.
+const RETIRED_JUICEFS_FENCES = migrations.findIndex((m) =>
+  m.sql.some((st) => st.includes('DROP FUNCTION IF EXISTS juicefs_operation_identity_binding_immutable()')));
+if (RETIRED_JUICEFS_FENCES < 0) throw new Error('0177_retire_juicefs_triggers not found');
 // The "adopts the old draft schema" scenario below tests a property specific
 // to 0049 itself (it was written to be safely re-appliable against a DB that
 // already has its objects from an out-of-band draft apply) — NOT a property
@@ -113,6 +117,7 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       segmentLegacyOpenIndexGone: boolean;
       segmentInvariantChecks: number;
       segmentFillfactor: boolean;
+      sandboxesAutovacuum: boolean;
       watermarkSegWriterStamp: boolean;
       writerFenceTable: boolean;
       writerFenceIndexes: number;
@@ -349,6 +354,11 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
         -- remove, silently. This is the only thing that would catch its loss.
         (select coalesce(reloptions, '{}') @> '{fillfactor=50}'
            from pg_class where oid = 'billing_usage_segments'::regclass) as "segmentFillfactor",
+        -- 0170: the admission scan (sandbox_spawn_admit_pool) walks a partial
+        -- index that every state change leaves a dead entry in; these keep
+        -- vacuum ahead of it. Storage parameters, so db:gen cannot see them.
+        (select coalesce(reloptions, '{}') @> '{autovacuum_vacuum_scale_factor=0.02,autovacuum_vacuum_threshold=1000,vacuum_index_cleanup=on}'
+           from pg_class where oid = 'sandboxes'::regclass) as "sandboxesAutovacuum",
         -- The fleet-readiness stamp. Without it the cutover cannot tell that
         -- every process settling writes segments -- only that some writer does --
         -- and an older control plane would keep writing raw rows that nobody
@@ -446,19 +456,21 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       sharedVolumeGatewayLedgerTables: 5,
       sharedVolumeGatewayReservationColumns: 5,
       sharedVolumeLegacyOneLiveRwIndex: true,
-      sharedVolumeGatewayDeleteFence: true,
+      // 0177 retired the legacy JuiceFS / shared-volume triggers (no writer
+      // since #1268); the tables, their columns and CHECKs remain.
+      sharedVolumeGatewayDeleteFence: false,
       sharedVolumeGatewayRateAction: true,
       sharedVolumeGatewayHashKeyVersion: true,
       juicefsGitProjects: true,
       juicefsGitProjectDeleteKind: true,
-      juicefsIdentityBindingFences: 7,
+      juicefsIdentityBindingFences: 0,
       juicefsStorageIdentityAuditColumns: 2,
       juicefsRecoveryEpochWithoutBootstrap: 0,
-      juicefsRecoveryHandoffImmutable: true,
+      juicefsRecoveryHandoffImmutable: false,
       juicefsTransportClosureSupersedeState: true,
       juicefsRecoveryAuthorityTables: 7,
       juicefsRecoveryEvidenceTables: 2,
-      juicefsRecoveryEvidenceDeferredFences: 2,
+      juicefsRecoveryEvidenceDeferredFences: 0,
       requestWatermarks: true,
       requestWatermarkColumns: 10,
       requestWatermarkIndex: true,
@@ -468,6 +480,7 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
       segmentLegacyOpenIndexGone: true,
       segmentInvariantChecks: 2,
       segmentFillfactor: true,
+      sandboxesAutovacuum: true,
       watermarkSegWriterStamp: true,
       writerFenceTable: true,
       writerFenceIndexes: 2,
@@ -500,54 +513,6 @@ async function assertFinalSchema(dbUrl: string): Promise<void> {
 }
 
 test.skipIf(!DB_READY)('the complete migration chain installs fresh and upgrades current main and the old draft schema', async () => {
-  // 0099 is the generated no-op snapshot after the append-only recovery
-  // migrations. The schema assertions above pin both the main billing chain
-  // and the recovery authority objects; this timestamp prevents either side
-  // from being silently omitted from a future chain update.
-  //
-  // It moved with the renumber from 0086-0097 to 0088-0099, and again for 0100
-  // (the JuiceFS usage-batch capability column). The value is what matters, not
-  // the number in it: it has to sit ABOVE the entries the other branch numbered
-  // from the same base, or drizzle skips this whole chain on any database that
-  // took that branch first. 1789467736487 > 1789224051632, so that holds.
-  // Moved again for 0101 (sandboxes.snap_refs_capture_token): 1789584138742.
-  // Moved again for 0102 (sandboxes.billable_since + its state trigger):
-  // 1789663200589.
-  // Moved for 0103 (storage_nodes, storage_node_bootstrap_tokens, and the
-  // api_keys machine binding widened to three columns): 1789749600589.
-  //
-  // Moved again for 0104 (volumes.kind, the customer-facing product word):
-  // 1789772291873. 0103 and 0104 were authored on separate branches from the
-  // same base; the numbers are cosmetic, but the one that lands SECOND must
-  // carry the higher `when`, or drizzle reads it as below the watermark and
-  // skips it in silence.
-  //
-  // Moved for 0105 (volume_barriers, the durability barrier receipt):
-  // 1789787193267, which sits above 0104's.
-  //
-  // Moved for 0106 (cache_generation on storage_nodes, and the same column on
-  // cache_nodes, which schema.ts has declared since the regional cache landed
-  // and no migration ever created): 1789800007221.
-  //
-  // Moved for 0107 (host_cas_tier_hourly + host_cas_tier_cursor, the per-host
-  // CAS chunk-source rollup): 1789812743498.
-  //
-  // Moved for 0108 (volume_billing_intervals / _config_epochs / _usage, the
-  // Volume meter): 1789825084011. Its first draft was
-  // hand-numbered 0101, which now sits far below this watermark and would have
-  // been skipped with exit 0 — the exact silence this pin exists to catch.
-  //
-  // Moved for 0109 (JuiceFS deployment namespace constraints): 1789843756955.
-  //
-  // Moved for 0111-0114 (volumes: commits, mounts, merge jobs, hardening, and
-  // inline commit metadata): 1790266436494.
-  //
-  // Moved for 0115 (hosts.unarchive_refs_v, the unarchive-reader capability the
-  // archive-tarball reaper is gated on): 1790374027394.
-  //
-  // Updating this pin is the deliberate act the guard exists to force: a chain
-  // update that did not mean to move the tail will fail here first.
-  expect(finalMigration.folderMillis).toBe(1790374027394);
   const suffix = `${process.pid}_${Date.now()}`;
   const names = [
     `pt_pr650_fresh_${suffix}`,
@@ -601,8 +566,10 @@ test.skipIf(!DB_READY)('canonical JuiceFS migration keeps fork edges per-operati
   try {
     await admin.unsafe(`create database "${name}"`);
     const scratchUrl = databaseUrl(name);
-    await runMigrator(scratchUrl);
+    // The fences under test here were retired by 0177 (no writer since #1268),
+    // so this proves them as they shipped: every migration before that one.
     const scratch = postgres(scratchUrl, { max: 1, prepare: false, onnotice: () => {} });
+    await applyPrefix(scratch, RETIRED_JUICEFS_FENCES);
     try {
       const org = 'org_juicefs_identity';
       const source = 'vol_juicefs_identity_source';

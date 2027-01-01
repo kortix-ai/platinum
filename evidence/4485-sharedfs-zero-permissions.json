@@ -1,0 +1,52 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sharedfs-zero-permissions",
+  "pr": 4485,
+  "commit": "c9dcea8afcf94fb28817b5e418beb7f6ee63f510",
+  "claim": "Incorrect mode readings across two mounts changed from 6 to 0.",
+  "metrics": [
+    {
+      "name": "Incorrect mode readings across two mounts",
+      "unit": "readings",
+      "before": 6,
+      "after": 0,
+      "n_before": 6,
+      "n_after": 6,
+      "where": "local",
+      "source": "cd hosts/sharedfs && go test -c -o /tmp/fusetest ./internal/client2 && sudo env SFS_FUSE_TEST=1 /tmp/fusetest -test.run TestFUSEZeroPermissions -test.v"
+    }
+  ],
+  "tests": [
+    {
+      "id": "TestFUSEZeroPermissions",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && go test -c -o /tmp/fusetest ./internal/client2 && sudo env SFS_FUSE_TEST=1 /tmp/fusetest -test.run TestFUSEZeroPermissions -test.v",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Both mounts returned 755 for the directory and 644 for both files on main."
+    },
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.shared_zero_mode",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 giga.py run --target bench --match volume.deep.shared_zero_mode on the combined rig, run 20261212T015819-32a9f9",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "c9dcea8afcf94fb28817b5e418beb7f6ee63f510",
+      "result": "pass",
+      "detail": "Both Linux FUSE mounts reported 000 for the directory and files after create and chmod.",
+      "source": "cd hosts/sharedfs && go test -c -o /tmp/fusetest ./internal/client2 && sudo env SFS_FUSE_TEST=1 /tmp/fusetest -test.run TestFUSEZeroPermissions -test.v on Jang using the combined local volume branches"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Preproduction gate and live Development behavior",
+      "why": "Validation used isolated local services. Managed sandbox reattachment remains unverified."
+    }
+  ],
+  "rollback": "Pause conversions and drain active writes before reverting the change. Keep existing volume fences in force."
+}

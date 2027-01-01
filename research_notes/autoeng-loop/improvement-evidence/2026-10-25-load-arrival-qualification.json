@@ -1,0 +1,172 @@
+{
+  "id": "2026-10-25-load-arrival-integrity",
+  "result": "PASS_SCOPED_HARNESS_COMPONENT",
+  "score": null,
+  "baseline": "af4e258a31ab46b128b8666e054cda3552fd88fd",
+  "source": [
+    {
+      "path": "verify/giga/loadkit.py",
+      "bytes": 57337,
+      "sha256": "645cdeda0e8e5efcc8129617e0e97f444908536e7e123ca440e7be922ef51c00"
+    },
+    {
+      "path": "verify/giga/test_load_measurement.py",
+      "bytes": 19892,
+      "sha256": "0a2e6bb8c8fd4743618ee348ec106ddf11c43f2ef1c3747c8f080e3f7a0dde95"
+    },
+    {
+      "path": "verify/giga/loadlab_decision.py",
+      "bytes": 29660,
+      "sha256": "d64edb5290dd49f68b36622d85198c7718bf427f62610ecfb16b4dd798402b41"
+    },
+    {
+      "path": "verify/giga/test_loadlab_decision.py",
+      "bytes": 39036,
+      "sha256": "61ff16cee662bb4583cf6cef1cd71c12ce5957f66a05c03890ca89277a814f0b"
+    },
+    {
+      "path": "verify/giga/benchmark_receipts.py",
+      "bytes": 21691,
+      "sha256": "2f48319e9a133e855772af576a2c49455d57494ede358f554b17986e46238496"
+    },
+    {
+      "path": "verify/giga/test_benchmark_receipts.py",
+      "bytes": 14584,
+      "sha256": "ce8b01802beab518e7290b352bc56861b867d0c384d07a3ad9dcfb16ceafa24d"
+    },
+    {
+      "path": "verify/giga/LOAD.md",
+      "bytes": 59966,
+      "sha256": "49f5b089519eec62eb35608197e29148004a81ceebfd028ba90e4887c6598bbe"
+    },
+    {
+      "path": "verify/giga/LOADLAB.md",
+      "bytes": 74499,
+      "sha256": "0cdeeaee39537b4d78aea1eaf54ba76148ba24366b367866cb055a8b1215b1ce"
+    },
+    {
+      "path": "tests/test.ts",
+      "bytes": 57571,
+      "sha256": "822acf1892990ce4c11f3c2a10489464df713c7d317b9149fb02299ee60ed4d9"
+    }
+  ],
+  "memory": {
+    "qualification": "PASS_SCOPED_COMPONENT_ALLOCATION_ONLY",
+    "score": null,
+    "contract_sha256": "5bcf51434e005bf56fca8538c16fc04b77d59f2aa24692e87ef1dc41a124a0ee",
+    "before_sha256": "4c84dc1fad6ae062f66c6c2cdae409110deab253377699463f0fb8ecfcd64574",
+    "final_sha256": "645cdeda0e8e5efcc8129617e0e97f444908536e7e123ca440e7be922ef51c00",
+    "reference_peak_bytes": [
+      12636886,
+      12636839,
+      12633603
+    ],
+    "candidate_peak_bytes": [
+      4019803,
+      4019803,
+      4019758
+    ],
+    "worst_candidate_over_best_reference": 0.31818341925102445,
+    "required_ratio_max": 0.75,
+    "callback_rows_per_run": 5175,
+    "total_verified_callback_rows": 31050,
+    "missing_error_harness_rows": 0,
+    "callback_loss_negative_control": "EXPECTED_INVOCATION_FAILURE_NO_PARTIAL_CREDIT",
+    "intermediate_a181_candidate": "WITHDRAWN_NOT_SHIPPED;originalrecordsretained",
+    "platform_latency_RSS_or_statistical_win": false
+  },
+  "accounting": {
+    "unique_coverage": {
+      "before_valid_case_passes": 4392,
+      "after_valid_case_passes": 549,
+      "unique_identities": 549,
+      "raw_case_records_retained": 4392,
+      "raw_load_records_retained": 8,
+      "distinct_loads": 1,
+      "status_before": "INVALID",
+      "status_after": "INVALID",
+      "metric_before": null,
+      "metric_after": null,
+      "scope": "syntheticunqualifiedartifactfixture,notplatformpasses",
+      "receipt": "decision/summary.json"
+    },
+    "cleanup_failure": {
+      "positive_final_snapshot_residue": 1,
+      "before": "INVALID",
+      "after": "FAIL",
+      "metric_before": null,
+      "metric_after": null,
+      "reusable_per_case_guests_are_not_final_residue": true,
+      "unmeasured_cleanup_remains_unproven": true,
+      "receipt": "receipt/outcomes.json"
+    },
+    "callback_handoff": {
+      "intermediate_source_sha256": "a1815074a4cb734f0a03ed66d7b0397da7e6169e2857e0c41f43b3ae989338e7",
+      "before_expected": 10,
+      "before_returned": 9,
+      "before_harness_n": 0,
+      "after": "RuntimeError; no partial result",
+      "intermediate_candidate_shipped": false,
+      "receipt_before": "callback-drop-before-closure.json",
+      "receipt_after": "callback-drop-after-closure.json",
+      "disposition": "intermediate-collector-disposition.json"
+    }
+  },
+  "verification": {
+    "harness_tests_passed": 464,
+    "harness_failed": 0,
+    "harness_skipped": 0,
+    "canonical_command": [
+      "bun",
+      "--no-env-file",
+      "tests/test.ts",
+      "run",
+      "giga-harness"
+    ],
+    "flow_command": [
+      "bun",
+      "--no-env-file",
+      "run",
+      "test:flows"
+    ],
+    "flows": 32,
+    "suites": 44,
+    "explicit_gaps": 21,
+    "socket_positive_rows": 69,
+    "socket_negative_wrong": 1,
+    "socket_negative_harness": 36,
+    "socket_negative_still_FAIL": true,
+    "fatal_native_controls": [
+      0,
+      3
+    ],
+    "socket_threads_joined": true,
+    "native_receipt": "final-allocation/native-scheduler-smoke.json",
+    "final_validation_receipt": "final-allocation/parent-validation.json"
+  },
+  "evidence": {
+    "archive": "research_notes/autoeng-loop/improvement-evidence/2026-10-25-load-arrival-evidence.tar.xz",
+    "archive_sha256": "48e8c1b2876cd9d87e999b28087efdcbeceae9372795fc08ee3833070374be4f",
+    "archive_bytes": 1373408,
+    "manifest": "research_notes/autoeng-loop/improvement-evidence/2026-10-25-load-arrival-evidence.manifest.json",
+    "member_files": 116,
+    "member_bytes": 30648418
+  },
+  "qualification": {
+    "statistical_win": false,
+    "fleet_qualified": false,
+    "performance_win": false,
+    "production_effect_measured": false,
+    "guest_execution": false,
+    "process_RSS_credit": false,
+    "latency_credit": false,
+    "credit_scope": "Deterministic source accounting plus nativePython3.14 scheduler traced peak allocation; all six finalcallback cohorts complete",
+    "limits": [
+      "No originalC8 rerating or failed native-index reference calibration retry; index remainswithheld,scoreNULL.",
+      "No full549case/eightload,livePlatinum lifecycle,guest/fleet ortimingWIN.",
+      "No runtimepin/profile/panel/password/sharedDev/Productionload orQAresource changes.",
+      "No live benchmark-service rollout claimed from source publication.",
+      "Human dashboardQA blocked bymissing dedicated credentials/bypass/login; no personalCLI fallback."
+    ]
+  }
+}

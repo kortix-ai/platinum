@@ -37,6 +37,7 @@
 // same admin exemption, same `0 disables`.
 
 import { envInt, rateCheck } from './rateLimit';
+import { orgMutLimits } from './config';
 
 /** Documented in OPS.md. Changing either changes a published default. */
 const DEFAULT_RATE = 20;
@@ -53,7 +54,7 @@ export const orgMutBurst = (): number => envInt('PT_ORG_MUT_BURST', DEFAULT_BURS
 
 let denied = 0;
 
-export type OrgMutationDecision =
+type OrgMutationDecision =
   | { ok: true }
   | { ok: false; ratePerS: number; burst: number; retryAfterS: number };
 
@@ -64,8 +65,8 @@ export type OrgMutationDecision =
  * they are policy about WHO is limited and belong beside the routing, not here.
  */
 export function orgMutationCheck(orgId: string, now: number = Date.now()): OrgMutationDecision {
-  const ratePerS = orgMutRatePerS();
-  const burst = orgMutBurst();
+  // The org's own mutRatePerS / mutBurst, else the platform's (config.ts orgMutLimits).
+  const { ratePerS, burst } = orgMutLimits(orgId, orgMutRatePerS(), orgMutBurst());
   if (ratePerS <= 0) return { ok: true };
   const r = rateCheck(`orgmut:${orgId}`, ratePerS, burst, now);
   if (r.ok) return { ok: true };

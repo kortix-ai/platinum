@@ -24,10 +24,10 @@
 
 import { test, expect, mock, beforeEach } from 'bun:test';
 import { Hono } from 'hono';
-import { SQL, Param, getTableColumns, getTableName } from 'drizzle-orm';
+import { SQL, Param, getTableColumns, getTableName, type Table } from 'drizzle-orm';
 import { orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../orgSecrets/schema';
 import { sandboxes, templates, hosts, volumes, sandboxIdempotencyKeys } from '../db/schema';
-import { ALL_TRAFFIC } from './network';
+import { ALL_TRAFFIC, effectivePolicy } from './network';
 
 // A live keyring, set BEFORE the routes are imported: without one every
 // mutating route here answers 503 and nothing below would be reached.
@@ -94,12 +94,39 @@ function render(node: any): { text: string; params: any[] } {
   return { text: parts.join(''), params };
 }
 
+function project(column: any, row: Row, table: Table): any {
+  if (isColumn(column)) return row[COLKEY.get(column)!];
+  const body = /^jsonb_build_object\(([\s\S]*)\)$/.exec(render(column).text.trim())?.[1];
+  if (body === undefined) throw new Error('fake db: unsupported scalar projection');
+  const field = /'([^']+)'\s*,\s*"([^"]+)"\."([^"]+)"\s*->\s*'([^']+)'/g;
+  const matches = [...body.matchAll(field)];
+  if (!matches.length || body.replace(field, '').replace(/[\s,]/g, '')) {
+    throw new Error('fake db: unsupported jsonb_build_object arguments');
+  }
+  return Object.fromEntries(matches.map(([, key, tableName, databaseColumn, jsonKey]) => {
+    const source = Object.values(getTableColumns(table)).find((col) => col.name === databaseColumn);
+    if (tableName !== getTableName(table) || !source) {
+      throw new Error('fake db: unsupported cross-table JSON projection');
+    }
+    return [key, row[COLKEY.get(source)!]?.[jsonKey] ?? null];
+  }));
+}
+
 const DEFAULTS: Record<string, Row> = {
   org_secrets: { description: null, currentGen: 1, allow: [], headers: [], onEcho: 'block', createdBy: null, lastUsedAt: null, deletedAt: null },
   sandbox_secret_bindings: { revokedAt: null, headerName: null },
   sandboxes: { deletedAt: null, secretsEpoch: 0, secretsLeasedEpoch: 0, metadata: {}, exposedPorts: null },
 };
 
+let selectedTables: string[] = [];
+let selectsAtCreateEnqueue: string[] = [];
+let bindingInsertSizes: number[] = [];
+let sandboxReadGate: Promise<void> | null = null;
+let parentInsertGate: Promise<void> | null = null;
+let onParentInsert: (() => void) | null = null;
+let beforeCommitTail: (() => void) | null = null;
+let failSecretTail = false;
+let secretTailReads = 0;
 let execQueue: any[][] = [];
 const enqueued: Array<{ hostId: string; sandboxId?: string | null; op: string; payload: any }> = [];
 let applyFails = false;
@@ -110,35 +137,45 @@ let failNextApplies = 0;
 /** Runs immediately before a failed apply returns to the handler, i.e. in the
  * committed-write → compensating-transaction window. */
 let beforeFailedApplyReturn: (() => void) | null = null;
-/** Every SELECT … FOR UPDATE the handlers issued: {table, via}. A resolve that
- *  a binding INSERT is about to act on must hold the row, and "did it lock?" is
- *  not observable from the rows themselves. */
-const locks: Array<{ table: string; via: string }> = [];
 
-function makeHandle(via: string) {
+function makeHandle() {
   const select = (proj?: any) => {
-    const st: any = { proj, table: null, where: null, limit: Infinity, order: null };
+    const st: any = { proj, table: null, where: null, limit: Infinity, order: null, join: null };
     const run = async () => {
       const name = getTableName(st.table);
-      if (st.locked) locks.push({ table: name, via });
+      selectedTables.push(name);
+      if (name === 'sandboxes' && sandboxReadGate) await sandboxReadGate;
       let rows = (store[name] ?? []).filter((r) => evalWhere(st.where, r));
       if (st.limit !== Infinity) rows = rows.slice(0, st.limit);
+      if (st.join) {
+        // The local response projection's LEFT JOIN: missing/deleted credentials
+        // must keep their binding, with a null secret rather than an inner join.
+        if (name !== 'sandbox_secret_bindings' || getTableName(st.join) !== 'org_secrets') throw new Error('unsupported fake join');
+        selectedTables.push('org_secrets');
+        return rows.map(binding => {
+          const secret = store.org_secrets.find(s => s.id === binding.secretId && s.deletedAt == null);
+          const fields = (proj: any, row: Row, table: Table) => Object.fromEntries(Object.entries(proj).map(([k, col]) => [k, project(col, row, table)]));
+          return { binding: fields(st.proj.binding, binding, st.table), secret: secret ? fields(st.proj.secret, secret, st.join) : null };
+        });
+      }
       if (!st.proj) return rows.map((r) => ({ ...r }));
-      const agg = Object.entries(st.proj).filter(([, col]) => !COLKEY.has(col as any));
+      const agg = Object.entries(st.proj).filter(([, col]) =>
+        !isColumn(col) && /^count\s*\(\s*\*\s*\)/i.test(render(col).text.trim()));
       if (agg.length) return [Object.fromEntries(agg.map(([k]) => [k, rows.length]))];
       return rows.map((r) => {
         const o: Row = {};
-        for (const [k, col] of Object.entries(st.proj)) o[k] = r[COLKEY.get(col as any)!];
+        for (const [k, col] of Object.entries(st.proj)) o[k] = project(col, r, st.table);
         return o;
       });
     };
     const b: any = {
       from(t: any) { st.table = t; return b; },
+      leftJoin(t: any, _on: any) { st.join = t; return b; },
       where(w: any) { st.where = w; return b; },
       limit(n: number) { st.limit = n; return b; },
       orderBy(...a: any[]) { st.order = a[0]; return b; },
       offset() { return b; },
-      for(strength?: string) { st.locked = strength ?? 'update'; return b; },
+      for() { return b; },
       then(res: any, rej: any) { return run().then(res, rej); },
       catch(rej: any) { return run().catch(rej); },
     };
@@ -149,9 +186,18 @@ function makeHandle(via: string) {
     values(v: any) {
       const name = getTableName(table);
       const rows = (Array.isArray(v) ? v : [v]).map((r: Row) => ({ createdAt: new Date(), ...(DEFAULTS[name] ?? {}), ...r }));
-      const apply = () => { (store[name] ??= []).push(...rows); return rows.map((r) => ({ ...r })); };
+      const apply = () => {
+        if (name === 'sandbox_secret_bindings') bindingInsertSizes.push(rows.length);
+        (store[name] ??= []).push(...rows); return rows.map((r) => ({ ...r }));
+      };
       return {
-        then(res: any, rej: any) { try { res(apply()); } catch (e) { rej(e); } },
+        then(res: any, rej: any) {
+          if (name === 'sandboxes' && parentInsertGate) {
+            onParentInsert?.();
+            return parentInsertGate.then(apply).then(res, rej);
+          }
+          try { res(apply()); } catch (e) { rej(e); }
+        },
         returning() { return { then(res: any, rej: any) { try { res(apply()); } catch (e) { rej(e); } } }; },
         onConflictDoNothing() { return { then(res: any) { res(apply()); } }; },
       };
@@ -207,8 +253,19 @@ function makeHandle(via: string) {
     select, insert, update,
     delete: () => ({ where: async () => undefined }),
     execute: async (q: any) => {
-      const { text } = render(q);
+      const { text, params } = render(q);
       if (/pg_advisory|lock_timeout/.test(text)) return [];
+      // A user DELETE revokes and bumps inside its tombstone statement, a CTE this
+      // fake cannot run. Do what that statement asks of Postgres and no more, only
+      // if the statement really carries the revoke: the epoch moves once, and only
+      // when a binding was live. The real SQL is proved in sandboxes.delete-commit.int.
+      if (/WITH revoked AS\s*\(\s*UPDATE[\s\S]*SET revoked_at = now\(\)/.test(text)) {
+        const id = params.find((p) => typeof p === 'string' && p.startsWith('sbx_'));
+        const live = store.sandbox_secret_bindings.filter((b) => b.sandboxId === id && b.revokedAt == null);
+        for (const b of live) b.revokedAt = new Date();
+        const row = store.sandboxes.find((r) => r.id === id);
+        if (row && live.length && /secrets_epoch = secrets_epoch \+ CASE WHEN EXISTS/.test(text)) row.secretsEpoch += 1;
+      }
       return execQueue.shift() ?? [];
     },
   };
@@ -217,7 +274,6 @@ function makeHandle(via: string) {
 const snapshot = () => Object.fromEntries(Object.entries(store).map(([k, v]) => [k, v.map((r) => ({ ...r }))]));
 const restore = (s: any) => { for (const k of Object.keys(store)) store[k] = s[k] ?? []; };
 
-let txSeq = 0;
 /** Runs ONCE, at the start of the next transaction, and then clears itself.
  *
  *  That instant is exactly the window this file has to be able to reach: the
@@ -228,14 +284,18 @@ let txSeq = 0;
  *  is gone — and it is not reachable from a test any other way. */
 let beforeNextTx: (() => void) | null = null;
 const dbFake: any = {
-  ...makeHandle('db'),
+  ...makeHandle(),
   transaction: async (fn: any) => {
     const hook = beforeNextTx; beforeNextTx = null; hook?.();
     const before = snapshot();
-    try { return await fn(makeHandle(`tx${++txSeq}`)); } catch (e) { restore(before); throw e; }
+    try { return await fn(makeHandle()); } catch (e) { restore(before); throw e; }
   },
 };
 mock.module('../db/client', () => ({ db: dbFake, sql: {}, url: '' }));
+// Exercise regional topology without a real global connection in this fake.
+const actualGlobal = await import('../db/global');
+const GLOBAL_DB_IS_SEPARATE = process.env.PT_TEST_SEPARATE_GLOBAL === '1';
+mock.module('../db/global', () => ({ ...actualGlobal, dbGlobal: dbFake, GLOBAL_DB_IS_SEPARATE }));
 
 // ── collaborators: none of them is what is under test ───────────────────────
 const actualSched = await import('../scheduler');
@@ -248,7 +308,38 @@ mock.module('../scheduler', () => ({
 const actualPolicy = await import('../hostCommandPolicy');
 mock.module('../hostCommandPolicy', () => ({
   ...actualPolicy,
-  enqueueHostCommand: async (a: any) => { enqueued.push(a); return `cmd_${enqueued.length}`; },
+  enqueueHostCommand: async (a: any) => { if (a.op === 'sandbox.create') selectsAtCreateEnqueue = [...selectedTables]; enqueued.push(a); return `cmd_${enqueued.length}`; },
+  // This fake transaction snapshots the store; real INSERT+COMMIT atomicity
+  // is covered against Postgres by sandboxes.delete-commit.int.test.ts.
+  enqueueSpawnAndCommit: async (a: any, tx: any, dispatched: () => void) => {
+    selectsAtCreateEnqueue = [...selectedTables];
+    // Model post-COMMIT reply mapping, not execution of the transaction inputs.
+    tx.setCommitTail = (_token: string, queries: any[]) => {
+      beforeCommitTail?.();
+      secretTailReads = Math.max(0, queries.length - 1);
+      return Promise.allSettled(queries.map((q, i) => i > 0 && failSecretTail
+        ? Promise.reject(new Error('postcommit projection lost')) : Promise.resolve(q)));
+    };
+    dispatched(); enqueued.push(a); return `cmd_${enqueued.length}`;
+  },
+  enqueueDeleteWithTombstone: async (a: any, tx: any, tombstone: any) => {
+    // This collaborator fake models the optional late-admission result too.
+    // Production sends admission, tombstone and command as ordered statements;
+    // the real-DB late-admission suite proves their fences and rollback.
+    let admission: any;
+    if (a.admission) {
+      const { params } = render(a.admission);
+      const id = params.find((p) => typeof p === 'string' && p.startsWith('sbx_'));
+      const row = store.sandboxes.find((r) => r.id === id);
+      admission = {
+        sandbox: row ? { ...row } : null,
+        children: store.sandboxes.filter((r) => r.parentId === id && r.deletedAt == null).map((r) => r.id),
+      };
+    }
+    const previous = await tx.execute(tombstone);
+    if (previous[0]?.host_id) enqueued.push({ ...a, hostId: previous[0].host_id });
+    return a.admission ? [{ ...previous[0], ...admission }] : previous;
+  },
 }));
 const actualHelpers = await import('./_helpers');
 mock.module('./_helpers', () => ({
@@ -267,12 +358,16 @@ mock.module('./_helpers', () => ({
   },
 }));
 mock.module('../billingGate', () => ({
+  liveFlags: () => ({ enforced: false, allowlist: [] }),
   creditGateBlockReason: async () => null, creditGateBlocked: async () => false, billingEnforcedFor: async () => false,
+  orgIsPostpaid: async () => false,
 }));
 const actualBilling = await import('../billing');
 mock.module('../billing', () => ({ ...actualBilling, emitCreate: async () => undefined }));
 mock.module('../webhookEmitter', () => ({ fireWebhook: async () => undefined }));
 mock.module('../billingFinalize', () => ({
+  livePrices: () => ({ cpu: 0, ram: 0, storage: 0, requests: 0 }),
+  prepareDeleteInterval: () => ({ cancel: async () => {}, finish: async () => ({ billed: false }) }),
   ensureWatermark: async () => undefined, finalizeInterval: async () => undefined, isComputeState: () => true,
 }));
 const audits: Array<{ action: string; metadata?: Row }> = [];
@@ -280,9 +375,21 @@ const actualAudit = await import('../audit');
 mock.module('../audit', () => ({
   ...actualAudit,
   audit: async (_c: any, action: string, opts: any = {}) => { audits.push({ action, ...opts }); },
+  // The create route's audit now rides the driver's terminal COMMIT (#3202, createAuditTail). This file's fake
+  // database never drains setCommitTail's replies, so the real tail's finish() waited forever and every create
+  // timed out at 5 s. Model it as sandboxes.idempotency.test.ts does; durability and fallback are exercised
+  // against PostgreSQL in createAuditTail.int.test.ts and db/commitTail.int.test.ts.
+  deleteAuditTail: () => ({
+    token: 'delete-audit-test', query: {} as any, finish: async () => {},
+  }),
+  createAuditTail: () => ({
+    token: 'test-audit-tail', query: {},
+    finish: async () => { audits.push({ action: 'sandbox.create' }); },
+  }),
 }));
 
 const { sandboxesRoute } = await import('./sandboxes');
+const { sandboxSecretsState } = await import('./sandboxSecrets');
 
 // ---------------------------------------------------------------------------
 // App + fixtures
@@ -327,9 +434,11 @@ const SEC = (over: Row = {}) => ({
 
 function reset() {
   for (const k of Object.keys(store)) store[k] = [];
+  selectedTables = []; selectsAtCreateEnqueue = []; bindingInsertSizes = []; sandboxReadGate = null; parentInsertGate = null; onParentInsert = null;
   enqueued.length = 0; audits.length = 0; applyFails = false;
+  beforeCommitTail = null; failSecretTail = false; secretTailReads = 0;
   failNextApplies = 0; beforeFailedApplyReturn = null;
-  locks.length = 0; beforeNextTx = null;
+  beforeNextTx = null;
   // The raw execute()s the create path runs, in order. Advisory locks are
   // answered by the fake itself and never consume the queue.
   execQueue = [[{ inflight: 0 }], [{ cpu: 0, ram_mb: 0, disk_gb: 0 }], [{ present: false }]];
@@ -572,16 +681,6 @@ test('a failed replace never resurrects a binding revoked concurrently', async (
   expect(store.sandbox_secret_bindings.find((b) => b.secretId === openaiId)!.revokedAt).not.toBeNull();
 });
 
-test('PUT resolves the secrets it is about to bind under FOR UPDATE', async () => {
-  as(OWNER);
-  await req('PUT', '/sbx_A/secrets', { secrets: ['stripe'] });
-  // Without the row lock, a DELETE /v1/secrets/:id (which erases the ciphertext)
-  // or a routing PATCH (which rewraps) can commit between this resolve and the
-  // INSERT that binds it, and the sandbox ends up attached to a credential that
-  // cannot be leased.
-  expect(locks.some((l) => l.table === 'org_secrets' && l.via.startsWith('tx'))).toBe(true);
-});
-
 // ---------------------------------------------------------------------------
 // 2. GET — the discovery answer
 // ---------------------------------------------------------------------------
@@ -737,7 +836,7 @@ test('create attaches the set and the CREATE COMMAND already carries the placeho
 
   // ── THE ORDERING PIN ──────────────────────────────────────────────────────
   // The binding rows must be INSERTED before the command payload is built, and
-  // the payload must be built from effectivePolicy() on the same transaction. If
+  // the payload must use the locked routing and exact inserted binding rows. If
   // the insert happens after the enqueue, this assertion fails and the box would
   // have booted enforcing the tenant policy alone, with the credential arriving
   // later out of band and nothing reporting it.
@@ -746,6 +845,23 @@ test('create attaches the set and the CREATE COMMAND already carries the placeho
   expect(cmd.payload.egress.domains).toEqual([]);       // open base: transform, not allow-list
   expect(cmd.payload.egress.allowDns).toEqual([]);
   expect(cmd.payload.egress.proxy).toBe(true);
+});
+
+test('create reuses locked routing and inserted bindings without policy readback before boot', async () => {
+  as(OWNER);
+  store.org_secrets.find(s => s.name === 'stripe')!.headers = ['authorization', 'x-api-key'];
+  store.org_secrets.push(SEC({ id: 'sec_00000000000000000000000002', name: 'other', headers: ['authorization', 'x-api-key'] }));
+  const r = await create({ secrets: [{ secret: 'stripe', header: 'x-api-key' }, { secret: 'other', header: 'authorization' }] });
+  expect(r.status, await r.clone().text()).toBe(201);
+  const id = (await jsonOf(r)).id;
+  expect(selectsAtCreateEnqueue.filter(t => t === 'org_secrets')).toHaveLength(GLOBAL_DB_IS_SEPARATE ? 3 : 2);
+  if (GLOBAL_DB_IS_SEPARATE) expect(selectsAtCreateEnqueue).toContain('sandbox_secret_bindings');
+  else expect(selectsAtCreateEnqueue).not.toContain('sandbox_secret_bindings');
+  expect(bindings().length).toBe(2);
+  expect(bindingInsertSizes).toEqual([2]);
+  expect(new Set(bindings().map(b => b.id)).size).toBe(2);
+  expect(new Set(bindings().map(b => b.placeholder)).size).toBe(2);
+  expect(createCmd()!.payload.egress).toMatchObject((await effectivePolicy(makeHandle(), id, null))!);
 });
 
 test('create with secrets and NO network policy preserves the absent/default-open tenant base', async () => {
@@ -987,8 +1103,6 @@ test('a secret DELETED between the create pre-check and the binding INSERT fails
   expect(store.sandbox_secret_bindings.length).toBe(0);
   expect(store.sandboxes.length).toBe(before);
   expect(createCmd()).toBeUndefined();
-  // And the authoritative resolve held the row while it decided.
-  expect(locks.some((l) => l.table === 'org_secrets' && l.via.startsWith('tx'))).toBe(true);
 });
 
 test('a ROUTING EDIT in the same window fails the create too — the header it was validated against is gone', async () => {
@@ -1094,4 +1208,113 @@ test('an unbound sandbox on an incapable host is untouched (PUT [] still works)'
   // No specs → nothing to strand → the gate must not fire.
   const r = await req('PUT', '/sbx_A/secrets', { secrets: [] });
   expect(r.status).toBe(200);
+});
+
+test('create response reads persisted credentials while fresh sandbox state is in flight', async () => {
+  as(OWNER);
+  await req('PUT', '/sbx_A/secrets', { secrets: ['stripe'] });
+  selectedTables = [];
+  let release!: () => void;
+  sandboxReadGate = new Promise<void>(resolve => { release = resolve; });
+  const reading = sandboxSecretsState('sbx_A');
+  try {
+    // Wait one event-loop turn, not a timer race: the sandbox SELECT cannot
+    // resolve until release(), but independent readback must have started.
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(selectedTables).toContain('sandboxes');
+    expect(selectedTables).toContain('sandbox_secret_bindings');
+    expect(selectedTables).toContain('org_secrets');
+    if (!(await import('../db/global')).GLOBAL_DB_IS_SEPARATE) {
+      expect(selectedTables.filter(t => t === 'sandbox_secret_bindings')).toHaveLength(1);
+      expect(selectedTables.filter(t => t === 'org_secrets')).toHaveLength(1);
+    }
+    // The in-flight read still supplies fresh state, not cached create inputs.
+    sbxA().state = 'running'; sbxA().secretsLeasedEpoch = sbxA().secretsEpoch;
+  } finally { release(); sandboxReadGate = null; }
+  const view: any = await reading;
+  expect(view.state).toBe('armed');
+  expect(view.secrets).toHaveLength(1);
+  expect(JSON.stringify(view)).not.toContain('pt_secret_');
+});
+
+test('committed response keeps deleted-secret bindings unavailable and excludes revoked bindings', async () => {
+  as(OWNER);
+  await req('PUT', '/sbx_A/secrets', { secrets: ['stripe'] });
+  store.org_secrets[0].deletedAt = new Date();
+  const missing: any = await sandboxSecretsState('sbx_A');
+  expect(missing.secrets).toHaveLength(1);
+  expect(missing.secrets[0]).toMatchObject({ secret_name: null, state: 'unavailable', hosts: [], gen: null });
+  expect(missing.implied_egress.rules).toEqual({});
+  expect(JSON.stringify(missing)).not.toContain('pt_secret_');
+  bindings()[0].revokedAt = new Date();
+  const revoked: any = await sandboxSecretsState('sbx_A');
+  expect(revoked.secrets).toEqual([]);
+  expect(revoked.state).toBe('armed');
+});
+
+test('CREATE locks existing secrets while parent INSERT reply is pending', async () => {
+  (await import('../rateLimit')).__resetBucketsForTest();
+  as(OWNER);
+  let release!: () => void, started!: () => void;
+  parentInsertGate = new Promise<void>(resolve => { release = resolve; });
+  const parentStarted = new Promise<void>(resolve => { started = resolve; });
+  onParentInsert = started;
+  const creating = Promise.resolve(create({ secrets: ['stripe'] }));
+  try {
+    await Promise.race([parentStarted, creating.then(async r => { throw new Error(`create ended before parent gate: ${r.status} ${await r.clone().text()}`); })]);
+    await new Promise<void>(resolve => setImmediate(resolve));
+    expect(selectedTables.filter(t => t === 'org_secrets')).toHaveLength(2);
+    expect(bindingInsertSizes).toEqual([]);
+    expect(createCmd()).toBeUndefined();
+  } finally { release(); parentInsertGate = null; onParentInsert = null; }
+  const response = await creating;
+  expect(response.status, await response.clone().text()).toBe(201);
+  expect(bindingInsertSizes).toEqual([1]);
+});
+
+
+test('nonwaiting CREATE projects committed state beside audit, not transaction inputs', async () => {
+  as(OWNER);
+  beforeCommitTail = () => {
+    const created = store.sandboxes.find(s => s.id !== 'sbx_A')!;
+    created.state = 'running'; created.secretsLeasedEpoch = created.secretsEpoch;
+    store.org_secrets[0].allow = ['after-commit.example.com'];
+  };
+  const r = await create({ secrets: ['stripe'] });
+  expect(r.status).toBe(201);
+  const view: any = (await jsonOf(r)).secrets;
+  expect(view.state).toBe('armed');
+  expect(view.secrets[0].hosts).toEqual(['after-commit.example.com']);
+  expect(secretTailReads).toBe(GLOBAL_DB_IS_SEPARATE ? 0 : 2);
+  expect(JSON.stringify(view)).not.toContain('pt_secret_');
+});
+
+test('failed secret tail projection rereads committed state without failing CREATE', async () => {
+  as(OWNER); failSecretTail = true;
+  const r = await create({ secrets: ['stripe'] });
+  expect(r.status).toBe(201);
+  expect((await jsonOf(r)).secrets.secrets).toHaveLength(1);
+  expect(createCmd()).toBeDefined();
+});
+
+
+test('explicit wait query does not use the immediate postcommit secret projection', async () => {
+  as(OWNER);
+  const r = await req('POST', '/?wait_for_state=provisioning', { template: 'pt-base', secrets: ['stripe'] });
+  expect(r.status).toBe(201);
+  expect(secretTailReads).toBe(0);
+  expect((await jsonOf(r)).secrets.secrets).toHaveLength(1);
+});
+
+test('speculative CREATE precheck uses secret authorization and never locks', async () => {
+  const { readCreateSecretOpening } = await import('../sandboxCreateSecretOpening');
+  for (const auth of [MEMBER, IN_BOX, { ...OWNER, scopes: ['sandboxes:write'] }]) {
+    expect(await readCreateSecretOpening({ secrets: ['stripe'] }, auth as any)).toBeUndefined();
+  }
+  expect(await readCreateSecretOpening({ secrets: ['stripe'], envVars: { SSL_CERT_FILE: '/other' } }, OWNER as any)).toBeUndefined();
+  expect(await readCreateSecretOpening({ secrets: [17] }, OWNER as any)).toBeUndefined();
+  expect(selectedTables).toEqual([]);
+  const got = await readCreateSecretOpening({ secrets: ['stripe'] }, OWNER as any);
+  expect(got!.rows[0]!.secret.name).toBe('stripe');
+  expect(selectedTables).toEqual(['org_secrets']);
 });

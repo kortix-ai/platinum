@@ -1,0 +1,85 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "giga-serial-chains",
+ "pr": 4262,
+ "commit": "1753a0b5d52c446f453356bcb6ee5c897b251b06",
+ "claim": "The release gate's serial giga tail runs a browsers chain beside a storage chain: 1123.2 s replayed one at a time on gh/main, 902.9 s with this change, over gate b0f9aff20's 44 measured walls.",
+ "metrics": [
+  {
+   "name": "gate_serial_tail_replay_s",
+   "unit": "s",
+   "before": 1123.2,
+   "after": 902.9,
+   "n": 3,
+   "where": "local",
+   "source": "python3 serial_tail_replay.py <verify/giga> giga-full.jsonl 0.01 3 (script in the PR body): giga.py cmd_run with the gate's flags (--only correctness --cost heavy --parallel 6 --serial-pool 3) over the 44 checks that started after the pool in /var/lib/giga/preprod/b0f9aff203fa-20261207T061957Z/giga-full.jsonl (bench, run 20261207T062758-10e271), each a stand-in sleeping its measured wall_ms/100; before = gh/main 5fdfd00c7 verify/giga, after = this commit; 3 reps each, spread < 0.2 s"
+  },
+  {
+   "name": "gate_serial_tail_one_at_a_time_s",
+   "unit": "s",
+   "before": 1122.6,
+   "n": 44,
+   "where": "lane",
+   "source": "sum of wall_ms of the 44 checks that started after the pool (812 s to 1934 s) in /var/lib/giga/preprod/b0f9aff203fa-20261207T061957Z/giga-full.jsonl (bench, run 20261207T062758-10e271)"
+  },
+  {
+   "name": "gate_heavy_step_s",
+   "unit": "s",
+   "before": 1934.4,
+   "n": 1,
+   "where": "lane",
+   "source": "max(ts) - min(ts - wall_ms/1000) over the heavy run in /var/lib/giga/preprod/b0f9aff203fa-20261207T061957Z/giga-full.jsonl (bench, run 20261207T062758-10e271)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/test_serial_pool.py",
+   "kind": "unit",
+   "command": "python3 -c \"import sys,unittest; s=unittest.defaultTestLoader.discover('verify/giga', pattern='test_serial_pool.py'); sys.exit(not unittest.TextTestRunner().run(s).wasSuccessful())\"",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with gh/main's giga.py and these tests, 14 of 24 error: module 'giga' has no attribute serial_plan, SERIAL_CHAINS or SERIAL_CHAIN_OF (the chain lists, the plan of the measured tail, chains side by side and cmd_run's order)"
+  },
+  {
+   "id": "verify/giga/test_*.py (every module, as tests.yml's Giga benchmark evidence guards step runs them)",
+   "kind": "unit",
+   "command": "tests.yml 'Giga benchmark evidence guards': one unittest discover process per verify/giga/test_*.py",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_sharedfs.py::volume.shared.concurrent_files_tree_hash",
+   "kind": "giga",
+   "command": "giga.py run --target lane --only correctness --cost heavy --parallel 6 --serial-pool 3 (pre-prod gate b0f9aff20, before this change: alone in the serial tail, 41.2 s)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_browsers_cost.py::browsers.cost_guardrails",
+   "kind": "giga",
+   "command": "giga.py run --target lane --only correctness --cost heavy --parallel 6 --serial-pool 3 (pre-prod gate b0f9aff20, before this change: alone in the serial tail, 95.2 s)",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "bench",
+   "commit": "1753a0b5d52c446f453356bcb6ee5c897b251b06",
+   "result": "pass",
+   "detail": "local: the 24 serial-pool tests and every giga unit test module pass, and the chain guard fails on each of 5 list mutations; the tail replay through this commit's cmd_run takes 902.9 s against 1123.2 s on gh/main",
+   "source": "commands in tests[0], tests[1] and metrics[0]"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test: the two chains side by side on the lane, and the gate's heavy step wall time after",
+   "why": "unmerged code never runs on the bench or the lane; the next pre-prod gate runs this giga.py from the candidate tree, its Tests and Features verdicts name any chained check that fails beside the other chain, and its giga-full.jsonl gives the new heavy step time"
+  }
+ ],
+ "rollback": "Revert this commit on main; or set PT_GATE_SERIAL_POOL=1 on the bench, which turns off the pool and the chains together (every serial check alone, as before #4182).",
+ "links": [
+  "verify/giga/giga.py",
+  "verify/giga/test_serial_pool.py"
+ ]
+}

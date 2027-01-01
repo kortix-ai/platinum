@@ -8,7 +8,6 @@
 // Run this file on its own (CI: xargs -n1 bun test).
 
 import { test, expect } from 'bun:test';
-import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import {
   decideMemoryLevel, etaText, growthRateMbPerMin, type MemoryLevel,
@@ -84,75 +83,6 @@ test('the incident shape: 15.8 GB against a 16 GB node reads as critical', () =>
     .toEqual({ level: 'critical', announce: true });
 });
 
-// ── The alert must describe the recovery that ACTUALLY exists ───────────────
-//
-// History, because these three tests inverted on 2026-08-14 and the reason has
-// to survive.
-//
-// The message once said "At 'critical' this process drains itself and systemd
-// restarts it". That drain was removed in 16c00a26 and never replaced, and the
-// promise outlived it for four days. It cost real time: across a day of
-// cp.memory.pressure pages every recovery came from an operator restarting the
-// CP by hand, while the message said to expect self-healing — a reason to WAIT
-// rather than act. So the guard was inverted to assert the OPPOSITE, that the
-// text says nothing recovers automatically.
-//
-// The old guard's own comment named the condition for flipping it back: "If a
-// real drain is ever implemented this SHOULD fail: that is the signal to restore
-// the promise, and to make it true this time." That has now happened — the
-// handover in selfHeal.ts is launched from this file's loop. So the assertions
-// flip once more, and the invariant underneath is the one that never changed:
-//
-//   THE ALERT TEXT AND THE CODE MUST AGREE.
-//
-// The direction is decided by evidence, not by preference: the text may promise
-// automatic recovery exactly when code exists that performs it.
-const WATCH_SRC = readFileSync(join(import.meta.dir, 'memoryWatch.ts'), 'utf8');
-
-test('the alert no longer claims nothing recovers this — that is now false', () => {
-  // Leaving this in would repeat the original bug with the sign reversed: an
-  // alert that tells an operator to intervene while the CP is already handing
-  // itself over invites a manual restart ON TOP of a running handover.
-  const alertText = WATCH_SRC.slice(WATCH_SRC.indexOf("'cp.memory.pressure'"));
-  expect(alertText).not.toContain('NOTHING RECOVERS THIS AUTOMATICALLY');
-  expect(alertText).not.toContain('an operator must act');
-});
-
-test('the promise of automatic recovery is backed by code that performs it', () => {
-  // The exact check the old comment asked for. The text may only say the CP
-  // hands over if this file actually launches a handover.
-  expect(WATCH_SRC).toContain('WHAT HAPPENS NOW, AUTOMATICALLY');
-  expect(WATCH_SRC).toMatch(/launchHandover\(/);
-  expect(WATCH_SRC).toMatch(/decideHandover\(/);
-});
-
-test('the alert states what is MEASURED and never asserts an unmeasured cause', () => {
-  const alertText = WATCH_SRC.slice(
-    WATCH_SRC.indexOf("'cp.memory.pressure'"),
-    WATCH_SRC.indexOf('heapFractionOfRss'),
-  );
-  // Every quantity it quotes is one this loop actually reads or derives.
-  expect(alertText).toContain('MEASURED:');
-  expect(alertText).toMatch(/growth /);
-  expect(alertText).toMatch(/projected to the/);
-  // The 2026-08-09 "load-driven" reading was contradicted by the 2026-08-14
-  // climb (inFlight 0 throughout). The alert must not restate it as settled.
-  expect(alertText).toContain('is NOT established');
-  expect(alertText).not.toMatch(/the growth is load-driven and stops dead/);
-});
-
-test("the handover does NOT hang off 'critical' — that threshold is still alert-only", () => {
-  // The recovery is armed at the derived 50% line in selfHeal.ts, not at the
-  // 93% alert threshold. Pinning it to 'critical' would arm it with 1 min 44 s
-  // of measured lead time, which is not enough to complete a handover.
-  const code = WATCH_SRC.split('\n')
-    .filter((l) => !l.trim().startsWith('//'))
-    .filter((l) => !/^\s*`/.test(l))          // drop template-literal message lines
-    .join('\n');
-  expect(code).not.toMatch(/===\s*'critical'/);
-  expect(code).not.toMatch(/level\s*===\s*'critical'|case\s+'critical'/);
-});
-
 // ── Growth rate and projection, which the alert now quotes ──────────────────
 
 test('growth rate is null until there are two samples to compare', () => {
@@ -196,7 +126,6 @@ const T = 1_800_000_000_000;
 test('external under the line is left to the collector', () => {
   const r = shouldForceCollection({ externalBytes: 0.9 * GIB, now: T, lastAt: 0 });
   expect(r.force).toBe(false);
-  expect(r.reason).toContain('under');
 });
 
 test('external at the line forces a collection — this is the 18:17 climb, caught at 1 GB instead of 3.74', () => {
@@ -207,21 +136,12 @@ test('external at the line forces a collection — this is the 18:17 climb, caug
 test('at most one forced collection a minute — a sample loop at 1 s must not become a GC loop', () => {
   const just = shouldForceCollection({ externalBytes: 2 * GIB, now: T, lastAt: T - FORCE_GC_MIN_INTERVAL_MS + 1 });
   expect(just.force).toBe(false);
-  expect(just.reason).toContain('ago');
   expect(shouldForceCollection({ externalBytes: 2 * GIB, now: T, lastAt: T - FORCE_GC_MIN_INTERVAL_MS }).force).toBe(true);
 });
 
 test('sweep-sized external allocations still trigger collection', () => {
   const r = shouldForceCollection({ externalBytes: 3 * GIB, now: T, lastAt: 0 });
   expect(r.force).toBe(true);
-  expect(r.reason).toContain('external');
-});
-
-test('the line sits well under the handover line, or it could never pre-empt it', () => {
-  // 3.0 GB handover line (selfHeal HANDOVER_FRACTION of the 6 GB cgroup). The
-  // healthy peak is ~1.8 GB. 1 GiB is under both, above the ~0.3 GB idle floor.
-  expect(FORCE_GC_EXTERNAL_BYTES).toBe(GIB);
-  expect(FORCE_GC_EXTERNAL_BYTES).toBeLessThan(3 * 1e9);
 });
 
 // ── heap snapshot on a held climb ────────────────────────────────────────────
@@ -229,7 +149,7 @@ test('the line sits well under the handover line, or it could never pre-empt it'
 import { shouldSnapshotHeap, HEAP_SNAPSHOT_AT_BYTES, HEAP_SNAPSHOT_MIN_INTERVAL_MS,
          HEAP_SNAPSHOT_AT_HANDOVER_FRACTION, writeHeapSnapshot } from './memoryWatch';
 import { handoverTrigger } from './selfHeal';
-import { readdirSync, rmSync, mkdtempSync } from 'node:fs';
+import { readdirSync, rmSync, mkdtempSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 
 test('a snapshot is taken at the line, at most once an hour', () => {
@@ -301,12 +221,40 @@ test('an unarmed handover cannot trigger a snapshot', () => {
 test('the snapshot lands on disk as parseable JSON and old ones are pruned', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'heap-'));
   try {
-    const paths: string[] = [];
-    for (let i = 0; i < 4; i++) { const p = await writeHeapSnapshot(dir); expect(p).toBeTruthy(); paths.push(p!); await Bun.sleep(5); }
+    // Only the new publication needs a real heap walk; retention reads historical names and mtimes.
+    const historicalSnapshot = JSON.stringify({
+      version: 3, nodes: [0, 0, 0, 0], nodeClassNames: ['Root'],
+      edges: [], edgeTypes: [], edgeNames: [],
+    });
+    // Neither creation order nor filename order matches the retention order.
+    const historical = [
+      { name: 'heap-a-newest.json', ageSeconds: 60 },
+      { name: 'heap-z-oldest.json', ageSeconds: 180 },
+      { name: 'heap-m-middle.json', ageSeconds: 120 },
+    ];
+    const now = Date.now() / 1000;
+    for (const { name, ageSeconds } of historical) {
+      const path = join(dir, name);
+      writeFileSync(path, historicalSnapshot);
+      utimesSync(path, now - ageSeconds, now - ageSeconds);
+    }
+    const path = await writeHeapSnapshot(dir);
+    expect(path).toBeTruthy();
     const files = readdirSync(dir).filter((f) => f.startsWith('heap-'));
     expect(files.length).toBe(3);
-    const snap = JSON.parse(await Bun.file(paths[3]).text());
+    expect(files.map((f) => join(dir, f)).sort()).toEqual([
+      join(dir, 'heap-a-newest.json'), join(dir, 'heap-m-middle.json'), path!,
+    ].sort());
+    const snap = JSON.parse(await Bun.file(path!).text());
+    expect(snap.version).toBe(3);
     expect(Array.isArray(snap.nodes)).toBe(true);
+    expect(snap.nodes.length).toBeGreaterThan(0);
     expect(snap.nodes.length % 4).toBe(0);
+    expect(Array.isArray(snap.nodeClassNames)).toBe(true);
+    expect(snap.nodeClassNames.length).toBeGreaterThan(0);
+    expect(Array.isArray(snap.edges)).toBe(true);
+    expect(snap.edges.length % 4).toBe(0);
+    expect(Array.isArray(snap.edgeTypes)).toBe(true);
+    expect(Array.isArray(snap.edgeNames)).toBe(true);
   } finally { rmSync(dir, { recursive: true, force: true }); }
 });

@@ -10,7 +10,9 @@ import { Hono } from 'hono';
 import {
   requiredScope, scopeAllows, terminalScopeAllowed, pathToResource,
   normalizeScopes, suspiciousScopePath, SCOPE_RESOURCES, SCOPE_PRESETS,
+  regionListAllowed, REGION_PLACED_RESOURCES, PLACEMENT_METADATA_ROUTES,
 } from './scopes';
+import { OAUTH_EXCLUDED_SCOPE_RESOURCES } from './oauth';
 
 describe('requiredScope', () => {
   test('GET terminal upgrade requires sandboxes:WRITE (not read)', () => {
@@ -214,7 +216,7 @@ describe('SCOPE_PRESETS never mint a secrets scope', () => {
   });
   test('the Read-only preset still covers every presetable resource', () => {
     const read = SCOPE_PRESETS.find((p) => p.key === 'read')!;
-    expect([...read.scopes]).toEqual(['sandboxes:read', 'templates:read', 'volumes:read', 'apps:read']);
+    expect([...read.scopes]).toEqual(['sandboxes:read', 'templates:read', 'volumes:read', 'apps:read', 'inference:read', 'browsers:read']);
   });
   test('every preset scope survives normalizeScopes', () => {
     for (const p of SCOPE_PRESETS) expect(() => normalizeScopes([...p.scopes])).not.toThrow();
@@ -318,5 +320,185 @@ describe('percent-encoding cannot split the gate from Hono’s router', () => {
     expect(requiredScope('GET', '/v1/sandboxes/sbx_A/terminal').action).toBe('write');
     expect(requiredScope('GET', '/v1/sandboxes/sbx_A/%74erminal').action).toBe('read');
     expect(suspiciousScopePath('/v1/sandboxes/sbx_A/%74erminal')).toBe(true);
+  });
+});
+
+// ── Mount-by-path: the one encoded segment the gate admits ──────────────────
+
+describe('a volume mount addressed by its encoded guest path', () => {
+  test('admits exactly /v1/sandboxes/<id>/volumes/%2F<path>[/commit|/pull]', () => {
+    for (const p of [
+      '/v1/sandboxes/sbx_01KY/volumes/%2Fdata',
+      '/v1/sandboxes/sbx_01KY/volumes/%2fdata',
+      '/v1/sandboxes/sbx_01KY/volumes/%2Fmnt%2Fmodels',
+      '/v1/sandboxes/sbx_01KY/volumes/%2Fdata/commit',
+      '/v1/sandboxes/sbx_01KY/volumes/%2Fdata/pull',
+    ]) expect(suspiciousScopePath(p)).toBe(false);
+  });
+  test('refuses every other encoded shape', () => {
+    for (const p of [
+      '/v1/sandboxes/sbx_01KY/volumes/%2Fdata/%74erminal',   // a second encoded segment
+      '/v1/sandboxes/sbx_01KY/volumes/%2Fdata/exec',         // an unknown suffix
+      '/v1/sandboxes/sbx%5F01KY/volumes/%2Fdata',            // encoded id
+      '/v1/sandboxes/sbx_01KY/%76olumes/%2Fdata',            // encoded literal
+      '/v1/sandboxes/sbx_01KY/volumes/data%2F',              // not an absolute path
+      '/v1/sandboxes/sbx_01KY/volumes/%2F%2525',             // double encoding
+      '/v1/sandboxes/sbx_01KY/volumes/%2F..%2Fetc',          // dot segment inside
+      '/v1/sandboxes/sbx_01KY/volumes/%2F%E0%A4%A',          // malformed escape
+    ]) expect(suspiciousScopePath(p)).toBe(true);
+  });
+  test('the router reaches the mount handler the gate graded, with the decoded path', async () => {
+    const app = new Hono();
+    const graded: string[] = [];
+    app.use('/v1/*', async (c: any, next: any) => {
+      const path = new URL(c.req.url).pathname;
+      if (suspiciousScopePath(path)) return c.text('REFUSED', 400);
+      const { resource, action } = requiredScope(c.req.method, path);
+      graded.push(`${resource}:${action}`);
+      return next();
+    });
+    app.get('/v1/sandboxes/:id/terminal', (c) => c.text('TERMINAL'));
+    app.post('/v1/sandboxes/:id/volumes/:mount/commit', (c) => c.text(`COMMIT ${c.req.param('mount')}`));
+    app.get('/v1/sandboxes/:id/volumes/:mount', (c) => c.text(`MOUNT ${c.req.param('mount')}`));
+    app.all('*', (c) => c.text('NOTFOUND', 404));
+    let res = await app.request('http://x/v1/sandboxes/sbx_A/volumes/%2Fdata%2Fx', { method: 'GET' });
+    expect(await res.text()).toBe('MOUNT /data/x');
+    res = await app.request('http://x/v1/sandboxes/sbx_A/volumes/%2Fdata/commit', { method: 'POST' });
+    expect(await res.text()).toBe('COMMIT /data');
+    res = await app.request('http://x/v1/sandboxes/sbx_A/volumes/%2Fterminal', { method: 'GET' });
+    expect(await res.text()).toBe('MOUNT /terminal');
+    expect(graded).toEqual(['sandboxes:read', 'sandboxes:write', 'sandboxes:read']);
+  });
+});
+
+// ── An OAuth-issued '*' is narrowed away from secrets + inference ───────────
+//
+// Finding: scopeAllows(['*'], 'secrets', 'use') returned true, so an OAuth
+// client that phished user consent to a bare '*' obtained secrets:use
+// (irreversible credential disclosure) and inference spend — even though those
+// resources are never grantable over OAuth (OAUTH_EXCLUDED_SCOPE_RESOURCES).
+// An OAuth credential now passes that list as `starExcept`; a real API key with
+// '*' does not, so it is UNCHANGED.
+describe("an OAuth '*' does not reach secrets or inference", () => {
+  const EXCL = OAUTH_EXCLUDED_SCOPE_RESOURCES;   // ['secrets','inference']
+
+  test('an OAuth * is refused every action on the excluded resources', () => {
+    for (const action of ['use', 'read', 'write'] as const) {
+      expect(scopeAllows(['*'], 'secrets', action, EXCL)).toBe(false);
+    }
+    for (const action of ['read', 'write'] as const) {
+      expect(scopeAllows(['*'], 'inference', action, EXCL)).toBe(false);
+    }
+  });
+
+  test('an OAuth * still grants every non-excluded resource', () => {
+    for (const r of ['sandboxes', 'templates', 'volumes', 'apps'] as const) {
+      expect(scopeAllows(['*'], r, 'write', EXCL)).toBe(true);
+      expect(scopeAllows(['*'], r, 'read', EXCL)).toBe(true);
+    }
+    // …and account-level routes (resource null) stay full account access.
+    expect(scopeAllows(['*'], null, 'write', EXCL)).toBe(true);
+  });
+
+  test('a real API-key * is UNCHANGED — starExcept defaults to empty', () => {
+    expect(scopeAllows(['*'], 'secrets', 'use')).toBe(true);
+    expect(scopeAllows(['*'], 'inference', 'write')).toBe(true);
+    expect(scopeAllows(['*'], 'secrets', 'use', [])).toBe(true);
+  });
+
+  test('narrowing touches ONLY the excluded resources, not the whole * grant', () => {
+    // A single excluded resource does not disable * for the others.
+    expect(scopeAllows(['*'], 'secrets', 'use', ['secrets'])).toBe(false);
+    expect(scopeAllows(['*'], 'inference', 'write', ['secrets'])).toBe(true);  // not excluded here
+  });
+
+  // The /v1 gate decision (server.ts) is fast-path '*' UNLESS it is an OAuth
+  // credential whose path resolves to an excluded resource — then grade with
+  // the exclusion list. This reproduces exactly that composition.
+  test('gate composition: OAuth * denied on secrets/inference, allowed elsewhere', () => {
+    const gatePasses = (oauth: boolean, method: string, path: string): boolean => {
+      const scopes = ['*'];
+      const starRes = oauth ? pathToResource(path) : null;
+      if (!(starRes && (EXCL as readonly string[]).includes(starRes))) return true;   // fast-path
+      const { resource, action } = requiredScope(method, path);
+      return !!resource && scopeAllows(scopes, resource, action, oauth ? EXCL : undefined);
+    };
+    // OAuth *: the two excluded resources are refused…
+    expect(gatePasses(true, 'POST', '/v1/inference/chat/completions')).toBe(false);
+    expect(gatePasses(true, 'POST', '/v1/secrets/bindings')).toBe(false);   // graded secrets:use
+    expect(gatePasses(true, 'GET', '/v1/secrets')).toBe(false);
+    // …everything else still passes.
+    expect(gatePasses(true, 'POST', '/v1/sandboxes')).toBe(true);
+    expect(gatePasses(true, 'GET', '/v1/templates')).toBe(true);
+    expect(gatePasses(true, 'GET', '/v1/billing')).toBe(true);              // account-level (resource null)
+    // A real API-key * is unchanged: it fast-paths everywhere.
+    expect(gatePasses(false, 'POST', '/v1/inference/chat/completions')).toBe(true);
+    expect(gatePasses(false, 'POST', '/v1/secrets/bindings')).toBe(true);
+  });
+});
+
+// GET /v1/regions graded as account-level, so it needed '*' while a
+// `sandboxes:*` key could create in every region it lists (prod docs run,
+// 2026-11-17). Any key that can place something in a region may read it.
+describe('regionListAllowed', () => {
+  test('a key that can place something in a region may list regions', () => {
+    for (const scopes of [['sandboxes:*'], ['sandboxes:read'], ['sandboxes'], ['sandboxes:write'],
+      ['templates:read'], ['apps:write'], ['browsers:*'], ['sandbox:sbx_01KYCGYMSXSAMSCETWFMDD5A1X'],
+      ['volumes:*', 'sandboxes:read'], ['*']]) {
+      expect({ scopes, ok: regionListAllowed(scopes) }).toEqual({ scopes, ok: true });
+    }
+  });
+  test('a key that places nothing does not', () => {
+    for (const scopes of [['volumes:*'], ['inference:read'], ['secrets:*'], ['secrets:use'], []]) {
+      expect({ scopes, ok: regionListAllowed(scopes) }).toEqual({ scopes, ok: false });
+    }
+  });
+  test('the resources it names are real resources whose creates take a region', () => {
+    const keys = new Set<string>(SCOPE_RESOURCES.map((r) => r.key));
+    for (const r of REGION_PLACED_RESOURCES) expect({ r, real: keys.has(r) }).toEqual({ r, real: true });
+    expect([...REGION_PLACED_RESOURCES]).not.toContain('secrets');
+    expect([...REGION_PLACED_RESOURCES]).not.toContain('inference');
+  });
+  test('the route is still not a resource group: every other gate decision is unchanged', () => {
+    expect(pathToResource('/v1/regions')).toBeNull();
+    expect(requiredScope('GET', '/v1/regions')).toEqual({ resource: null, action: 'read' });
+  });
+});
+
+// GET /v1/runtimes, /v1/capacity and /v1/gpu/capacity graded as account-level,
+// so they needed '*' while a `sandboxes:*` key could create the sandbox they
+// describe (prod docs run, 2026-11-17). Each is read on `sandboxes` now.
+describe('placement metadata routes', () => {
+  const ROUTES = ['/v1/runtimes', '/v1/capacity', '/v1/gpu/capacity'];
+  test('each is graded sandboxes:read, for GET and HEAD', () => {
+    for (const path of ROUTES) for (const method of ['GET', 'HEAD']) {
+      expect({ method, path, s: requiredScope(method, path) })
+        .toEqual({ method, path, s: { resource: 'sandboxes', action: 'read' } });
+    }
+  });
+  test('a key that can read sandboxes passes; one that cannot is refused sandboxes:read', () => {
+    for (const path of ROUTES) {
+      const { resource, action } = requiredScope('GET', path);
+      for (const scopes of [['sandboxes:*'], ['sandboxes:read'], ['sandboxes:write'], ['sandboxes'],
+        ['sandbox:sbx_01KYCGYMSXSAMSCETWFMDD5A1X'], ['volumes:*', 'sandboxes:read'], ['*']]) {
+        expect({ path, scopes, ok: scopeAllows(scopes, resource, action) }).toEqual({ path, scopes, ok: true });
+      }
+      for (const scopes of [['volumes:*'], ['templates:*'], ['apps:*'], ['browsers:*'], ['inference:*'], ['secrets:*'], []]) {
+        expect({ path, scopes, ok: scopeAllows(scopes, resource, action) }).toEqual({ path, scopes, ok: false });
+      }
+    }
+  });
+  test('only the exact read routes: a write, a sub-path or a lookalike stays account-level', () => {
+    for (const [method, path] of [['POST', '/v1/capacity'], ['DELETE', '/v1/runtimes'], ['PUT', '/v1/gpu/capacity'],
+      ['GET', '/v1/capacity/'], ['GET', '/v1/runtimes/microvm'], ['GET', '/v1/gpu'], ['GET', '/v1/gpu/capacityx'],
+      ['GET', '/v1/constructor'], ['GET', '/v1/billing']] as const) {
+      expect({ method, path, s: requiredScope(method, path) })
+        .toEqual({ method, path, s: { resource: null, action: method === 'GET' ? 'read' : 'write' } });
+    }
+    expect([...PLACEMENT_METADATA_ROUTES.keys()].sort()).toEqual([...ROUTES].sort());
+  });
+  test('the routes are still no resource group, and /v1/regions keeps its own rule', () => {
+    for (const path of ROUTES) expect(pathToResource(path)).toBeNull();
+    expect(requiredScope('GET', '/v1/regions')).toEqual({ resource: null, action: 'read' });
   });
 });

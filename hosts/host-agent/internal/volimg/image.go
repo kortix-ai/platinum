@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"sort"
-	"sync"
 )
 
 // ImageMap is a loaded image: the descriptor plus every map segment, so that
@@ -172,21 +171,25 @@ func (m *ImageMap) AllSegments() []Segment {
 	return out
 }
 
+// imageCacheKiB bounds the loaded maps kept, by the segments they hold: a
+// map holds 128 KiB a non-hole 4 GiB segment, so a bound by count held
+// anything from KB to (256 maps of 40 TiB) hundreds of GB.
+const imageCacheKiB = 1 << 20
+
 // imageCache keeps loaded maps by image sha; images are immutable.
-var imageCache = struct {
-	sync.Mutex
-	m     map[string]*ImageMap
-	order []string
-}{m: map[string]*ImageMap{}}
+var imageCache = newWeightedLRU[*ImageMap](imageCacheKiB, func(m *ImageMap) int {
+	n := 0
+	for _, s := range m.segs {
+		n += 32 * len(s)
+	}
+	return (n + 1023) >> 10
+})
 
 // LoadImage loads image.json from dir (see RefDir) and all its segments in
 // parallel. When wantSha is non-empty the file must hash to it.
 func LoadImageAt(ctx context.Context, st BlockStore, org, dir, wantSha string) (*ImageMap, error) {
 	if wantSha != "" {
-		imageCache.Lock()
-		m, ok := imageCache.m[wantSha]
-		imageCache.Unlock()
-		if ok {
+		if m, ok := imageCache.get(wantSha); ok {
 			return m, nil
 		}
 	}
@@ -234,17 +237,7 @@ func LoadImageAt(ctx context.Context, st BlockStore, org, dir, wantSha string) (
 // rememberImage caches a map under its image sha, so the next mutation on a
 // head this host just published loads nothing from S3.
 func rememberImage(sha string, m *ImageMap) {
-	imageCache.Lock()
-	defer imageCache.Unlock()
-	if _, ok := imageCache.m[sha]; ok {
-		return
-	}
-	imageCache.m[sha] = m
-	imageCache.order = append(imageCache.order, sha)
-	if len(imageCache.order) > 256 {
-		delete(imageCache.m, imageCache.order[0])
-		imageCache.order = imageCache.order[1:]
-	}
+	imageCache.put(sha, m)
 }
 
 // LoadImage loads the image a CommitRef names.

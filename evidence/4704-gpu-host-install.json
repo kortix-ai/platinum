@@ -1,0 +1,99 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "gpu-host-install",
+  "pr": 4704,
+  "commit": "fb7ba35711b2f5b19f0a1e70197e5e7baaee6280",
+  "claim": "A bootstrap token with gpu: true gives an install command that binds the host's GPUs to vfio-pci; on a real host the prep picked 2 of 2 GPUs and left the BMC's display adapter alone.",
+  "metrics": [
+    {
+      "name": "install commands that carry --gpu, for a token minted with gpu: true",
+      "unit": "commands",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "gpu_tokens_with_gpu_option of the giga check hosts.gpu_install_command (POST /v1/admin/hosts/bootstrap-tokens): run 20261221T022114-a148ea on f57d6423f (before), 20261221T022114-758c43 on fb7ba3571 (after); private control planes"
+    },
+    {
+      "name": "region or zone values that are an option or shell syntax, accepted into the install command",
+      "unit": "values",
+      "before": 5,
+      "after": 0,
+      "n": 5,
+      "where": "local",
+      "source": "unsafe_region_or_zone_accepted of the same two hosts.gpu_install_command runs: '--gpu' as region and as zone, 'zone-2; reboot', 'eu-west $(id)', 'EU-West'"
+    },
+    {
+      "name": "GPUs picked for vfio-pci on a real host with 2 NVIDIA RTX PRO 4500 Blackwell and a BMC display adapter",
+      "unit": "GPUs",
+      "after": 2,
+      "n_after": 2,
+      "where": "bench",
+      "source": "bash infra/scripts/prep-gpu-vfio.sh as root on the host, 2026-12-21, script as of 37934a871 (one commit before this one): 'vfio-pci ids=10de:2c3a (2 GPU(s), 2 PCI function(s))', 'skip ... (0x1a03 display adapter, not an NVIDIA GPU: left to the host)', and the rebuilt initramfs 'carries vfio-pci, its ids and the early load'"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_gpu_install.py::hosts.gpu_install_command",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target ins6 --cost light,heavy --match hosts.gpu_install_command",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against f57d6423f's control plane: the installer gets region and zone but no --gpu, 5 of 5 unsafe region or zone values are accepted, and the served installer does not run the GPU prep"
+    },
+    {
+      "id": "infra/test/prep-gpu-vfio.test.sh",
+      "kind": "shell",
+      "command": "bash infra/test/prep-gpu-vfio.test.sh: 88 passed, 0 failed (fake sysfs trees, fake initramfs tools)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the script of 37934a871, before the firmware check: 85 passed, 3 failed; it exits 0 with the IOMMU off in the firmware and writes its config on a host that cannot pass a GPU"
+    },
+    {
+      "id": "apps/api/src/api/cluster.bootstrapTokens.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/api/cluster.bootstrapTokens.int.test.ts (Postgres 16): 2 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on f57d6423f's code both tests fail: Expected 400, Received 201 for a zone named --gpu, and gpu is undefined in the answer"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "fb7ba35711b2f5b19f0a1e70197e5e7baaee6280",
+      "result": "pass",
+      "detail": "Run 20261221T022114-758c43 against a private control plane at this commit: gpu: true ends the command with --gpu, a plain token has none, 5 of 5 unsafe region or zone values are refused with 400, and the served /install.sh runs the prep. No host was installed by it.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target ins6 --cost light,heavy --match hosts.gpu_install_command"
+    },
+    {
+      "kind": "ci",
+      "commit": "fb7ba35711b2f5b19f0a1e70197e5e7baaee6280",
+      "result": "pass",
+      "detail": "Every suite job that ran passed, infra-sh, api-int 1-2 and api-unit 1-3 among them. The run's gate job is red because the PR had no feature label or evidence file yet.",
+      "source": "https://github.com/kortix-ai/platinum/actions/runs/50710696290"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the reboot onto vfio-pci, and a GPU offered by a host prepared this way",
+      "why": "the one real host had the IOMMU off in its firmware, so no GPU there could be passed to a sandbox"
+    },
+    {
+      "what": "the script of this commit on a real host",
+      "why": "the real run used 37934a871, which did not notice that the IOMMU was off; this commit adds the stop for that case, proven only on a fake sysfs tree"
+    },
+    {
+      "what": "a whole /install.sh --gpu run, and a host with an Intel CPU",
+      "why": "only the prep script ran on the real host, which has an AMD CPU"
+    },
+    {
+      "what": "Dev, staging and the pre-prod gate",
+      "why": "Dev runs main, not this branch; the giga check needs only the operator key there, no GPU host"
+    }
+  ],
+  "rollback": "Revert the PR. A host already prepared keeps its /etc/modprobe.d/platinum-vfio*.conf files until they are removed.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4704"
+  ]
+}

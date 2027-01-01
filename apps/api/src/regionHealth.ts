@@ -23,7 +23,7 @@ const readReplication = createReplicationHealthReader({
   regional: (query) => db.execute(query), global: (query) => dbGlobal.execute(query),
 });
 
-export type RegionHealth = Omit<ReplicationHealth, 'replicationLagBytes' | 'replicationHeardAgeS' | 'replicationWorkerUp'> & {
+type RegionHealth = Omit<ReplicationHealth, 'replicationLagBytes' | 'replicationHeardAgeS' | 'replicationWorkerUp'> & {
   region: string;
   homeRegion: string;
   home: boolean;
@@ -44,6 +44,18 @@ export type RegionHealth = Omit<ReplicationHealth, 'replicationLagBytes' | 'repl
   globalCircuitOpen: number | null;
   globalCircuitShortCircuited: number | null;
 };
+
+// WHERE, not FILTER: shipped rows are kept for SHIPPED_RETENTION_DAYS, so the
+// table is a million or more rows of which a handful are pending. FILTER read every
+// one of them on each scrape (prod: a 926 MB scan per minute that hit the 30 s
+// statement_timeout). The WHERE matches billing_settlement_outbox_pending_idx.
+export const OUTBOX_HEALTH_SQL = sql`
+  SELECT count(*)::int AS pending,
+         count(*) FILTER (WHERE attempts > 0)::int AS failing,
+         COALESCE(EXTRACT(EPOCH FROM (now() - MIN(created_at)))::int, 0) AS oldest_age_s
+    FROM billing_settlement_outbox
+   WHERE shipped_at IS NULL
+`;
 
 export async function regionHealth(): Promise<RegionHealth> {
   const region = publicRegionForDatacenter(PT_REGION) ?? PT_REGION ?? '';
@@ -68,12 +80,7 @@ export async function regionHealth(): Promise<RegionHealth> {
       FROM audit_outbox
   `).catch(() => [{ pending: 0, oldest_age_s: 0, max_attempts: 0 }]) as Promise<Array<{ pending: number; oldest_age_s: number; max_attempts: number }>>;
 
-  const outboxQ = db.execute(sql`
-    SELECT count(*) FILTER (WHERE shipped_at IS NULL)::int AS pending,
-           count(*) FILTER (WHERE shipped_at IS NULL AND attempts > 0)::int AS failing,
-           COALESCE(EXTRACT(EPOCH FROM (now() - MIN(created_at) FILTER (WHERE shipped_at IS NULL)))::int, 0) AS oldest_age_s
-      FROM billing_settlement_outbox
-  `) as Promise<Array<{ pending: number; failing: number; oldest_age_s: number }>>;
+  const outboxQ = db.execute(OUTBOX_HEALTH_SQL) as Promise<Array<{ pending: number; failing: number; oldest_age_s: number }>>;
 
   const [o, a, replication] = await Promise.all([
     outboxQ, auditQ, GLOBAL_DB_IS_SEPARATE ? readReplication() : Promise.resolve(null),
@@ -140,7 +147,7 @@ export async function regionHealthLines(): Promise<string[]> {
       `# HELP platinum_audit_outbox_max_attempts Highest retry count among waiting audit rows; above 0 a batch is stuck.`,
       `# TYPE platinum_audit_outbox_max_attempts gauge`,
       `platinum_audit_outbox_max_attempts ${h.auditMaxAttempts}`,
-      `# HELP platinum_global_db_circuit_open 1 = calls to the global database are being refused immediately (it is unreachable).`,
+      `# HELP platinum_global_db_circuit_open 1 = the breaker tripped and no call has succeeded since: calls to the global database are refused, except one trial at a time.`,
       `# TYPE platinum_global_db_circuit_open gauge`,
       `platinum_global_db_circuit_open ${h.globalCircuitOpen ?? 0}`,
       `# HELP platinum_global_db_circuit_refused_total Calls refused by the breaker since this process started.`,

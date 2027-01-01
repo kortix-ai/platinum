@@ -95,7 +95,7 @@ export const hostB_CERT = FIXTURES.hostB!.cert;
 export const hostB_KEY = FIXTURES.hostB!.key;
 
 export const loopOnly_CERT = FIXTURES.loopOnly!.cert;
-export const loopOnly_KEY = FIXTURES.loopOnly!.key;
+const loopOnly_KEY = FIXTURES.loopOnly!.key;
 
 export const notCa_CERT = FIXTURES.notCa!.cert;
-export const notCa_KEY = FIXTURES.notCa!.key;
+const notCa_KEY = FIXTURES.notCa!.key;

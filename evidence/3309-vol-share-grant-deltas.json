@@ -1,0 +1,100 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "vol-share-grant-deltas",
+  "pr": 3309,
+  "commit": "8bc842424fe138c50ae63ff2004fe5fdf0c052a3",
+  "claim": "A node-share attach sends the volume daemon only its sandbox's grants: 533 bytes per attach at 2,000 attachments on a host, down from 631 KB.",
+  "metrics": [
+    {
+      "name": "bytes sent to the volume daemon per node attach, attaches 1801-2000 on one host",
+      "unit": "bytes",
+      "before": 631080,
+      "after": 536,
+      "n": 200,
+      "where": "local",
+      "source": "cd hosts/host-agent && go test -count=1 -run TestVolShareAttachCostIsFlat ./cmd/host-agent -v on the Linux scratch box (8 cores, CPUQuota=300%), before on origin/main 50405f98e with the same test file minus the post-change helpers, after on this branch; request body bytes counted by the test daemon's handler"
+    },
+    {
+      "name": "bytes sent to the volume daemon per node attach, attaches 201-400 on one host",
+      "unit": "bytes",
+      "before": 99880,
+      "after": 534,
+      "n": 200,
+      "where": "local",
+      "source": "Same run as the 1801-2000 metric"
+    },
+    {
+      "name": "time per node attach (stubbed guest and replica), attaches 1801-2000 on one host",
+      "unit": "ms",
+      "before": 54.2,
+      "after": 7.7,
+      "n": 200,
+      "where": "local",
+      "source": "Same run as the bytes metrics, no -race; attaches 201-400 took 11.2 ms before and 3.2 ms after. What still grows after is the registry file, written whole (about 58% of the attach's CPU in a pprof of the after run)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/vol_share_grants_test.go::TestVolShareAttachCostIsFlat",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race -count=1 -run TestVolShareAttachCostIsFlat ./cmd/host-agent",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On origin/main 50405f98e: vol_share_grants_test.go:145: bytes per attach grew from 99880 to 631080 --- FAIL: TestVolShareAttachCostIsFlat (59.08s)"
+    },
+    {
+      "id": "hosts/host-agent/internal/vold/shares_test.go::TestSharesGrantOrder",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race -count=1 -run TestSharesGrantOrder ./internal/vold",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/vol_share_grants_test.go: TestVolShareLostGrantPushIsRepaired, TestVolShareDetachThenAttachLeavesNoOldGrant, TestVolShareOldDaemonGetsWholePushes, TestVolShareOldAgentThenNewAgent, TestVolShareConcurrentChangesLeaveExactGrants",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race -count=1 -run 'TestVolShare' ./cmd/host-agent (as root, so the FUSE end-to-end, agent-restart and new-daemon tests run too)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_node_share.py::volume.node_share.grants_follow_attach_detach",
+      "kind": "giga",
+      "command": "bench load lane run of PR head e02980e9aafa (lane 886abeea4, lane org with node share on), commit status Benchmaxxer / dynamic 2026-11-14T05:49:24Z",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Lane result on e02980e9aafa: grants_follow_attach_detach PASS (node_attach_to_mounted 403 ms), light 173/173, heavy+destructive 103/103. Not run without the change."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "8bc842424fe138c50ae63ff2004fe5fdf0c052a3",
+      "result": "pass",
+      "detail": "On the Linux scratch box: go test -race of every TestVolShare and TestShares test (as root, so the FUSE ones run) passes; internal/nodefs passes; the whole cmd/host-agent and internal/vold suites, run while a second copy and other jobs shared the box, failed only in TestVolSQLiteSet* and TestStagedBlock*/TestStaleStage* (timing), which pass when run alone on this branch and on origin/main. The verify/giga unittest discovery CI runs passes.",
+      "source": "go test -race -count=1 -run 'TestVolShare|TestShares' ./cmd/host-agent ./internal/vold; go test -race -count=1 -run 'TestVolSQLiteSet|TestStagedBlock|TestStaleStage' ./cmd/host-agent ./internal/vold; python3 unittest discover verify/giga test_*.py"
+    },
+    {
+      "kind": "bench",
+      "commit": "e02980e9aafae988748ad9cd941dd5331d1efba5",
+      "result": "pass",
+      "detail": "Load lane run of this PR's head with the lane org's node share on: grants_follow_attach_detach PASS (node_attach_to_mounted 403 ms), light 173/173, heavy+destructive 103/103, lane 886abeea4.",
+      "source": "gh api repos/kortix-ai/platinum/commits/e02980e9aafae988748ad9cd941dd5331d1efba5/statuses (context Benchmaxxer / dynamic, 2026-11-14T05:49:24Z)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "live-dev eval and pre-prod gate run",
+      "why": "Not deployed: the owner merges and deploys."
+    },
+    {
+      "what": "registry file cost per attach",
+      "why": "vol-shares.json is still written whole per change (concurrent changes now share one write); a journal changes what an older agent reads on a rollback, which needs a decision first."
+    }
+  ],
+  "rollback": "Revert the PR. Either side may roll first: an agent with this change sends whole pushes to a daemon without the route, and a daemon with it takes an older agent's whole pushes as before.",
+  "links": [
+    "hosts/host-agent/cmd/host-agent/vol_share.go",
+    "hosts/host-agent/internal/vold/shares.go",
+    "verify/giga/checks_node_share.py"
+  ]
+}

@@ -1,0 +1,67 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "ghost-commands-incremental",
+ "pr": 2768,
+ "commit": "f7ca9cffb609a69f9e024d12888a7c73da51aa7c",
+ "claim": "The 5-minute ghost host_commands pass reads only the deletion ledger since its last pass; the full 7-day scan runs on a process's first pass and once a day.",
+ "metrics": [
+  {
+   "name": "prod: buffers one ghost pass touches (old full scan)",
+   "unit": "blocks",
+   "before": 109030,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-05T00:12Z",
+   "source": "read-only EXPLAIN (ANALYZE, BUFFERS) of the full scan as a SELECT: parallel seq scan of host_commands, shared read=77,126 hit=31,904, 4,156 ms, 0 rows"
+  },
+  {
+   "name": "prod: buffers one ghost pass touches (incremental, cursor 5 min old)",
+   "unit": "blocks",
+   "before": 109030,
+   "after": 59,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-05T01:30Z",
+   "source": "read-only EXPLAIN (ANALYZE, BUFFERS) of the incremental statement as a SELECT with the cursor at the last ledger id older than 6 min: 62 ledger rows via sandbox_deletions_pkey, 0 hard deletes, shared hit=59"
+  },
+  {
+   "name": "prod: host_commands blocks read from disk in 5 min (all statements)",
+   "unit": "blocks",
+   "before": 157358,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-04T23:57:49Z/2026-11-05T00:02:49Z",
+   "source": "pg_statio_user_tables delta (heap_blks_read + idx_blks_read), read-only; the whole database read 910,425 blocks in the same window"
+  }
+ ],
+ "tests": [
+  {
+   "id": "ghostCommands.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/ghostCommands.int.test.ts (Postgres 16, the ledger trigger of migration 0046)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the old reaper takes the full 7-day scan on every pass: 'the next pass is not a full scan' (next.full === false) fails"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "f7ca9cffb609a69f9e024d12888a7c73da51aa7c",
+   "result": "pass",
+   "detail": "ghostCommands.int 3/3, reconciler.archivebackpressure.int 4/4, tsc --noEmit clean",
+   "source": "local bun test against pt-pg16-int (Postgres 16), Bun 1.3.14"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "prod host_commands disk reads per 5 min after the deploy",
+   "why": "a pg_statio delta once live"
+  },
+  {
+   "what": "dynamic test (giga) for the ghost reaper",
+   "why": "a background pass with no API surface: nothing a user calls changes; the int test drives the ledger trigger and the pass itself"
+  }
+ ],
+ "rollback": "Revert the PR: every pass is the full 7-day scan again."
+}

@@ -125,6 +125,26 @@ need_key() {
 # Two tiers, on purpose. The FILE checks need no private key, so CI can run
 # them on every PR and prove nothing plaintext was committed. The DECRYPT
 # checks need a key and are skipped where there isn't one.
+# check_profile_parity STAGING PROD EXCEPTIONS: every key in STAGING is in
+# PROD or named in EXCEPTIONS (KEY reason). An exception for a key PROD now has,
+# or Staging no longer has, is stale and fails too, so the list cannot rot.
+check_profile_parity() {
+  local stg="$1" prd="$2" exc="$3" missing="" stale="" k
+  keys_of() { grep -oE '^[A-Z][A-Z0-9_]*=' "$1" | tr -d '=' | grep -vE '^DOTENV_PUBLIC_KEY_' | sort -u; }
+  excepted() { [ -f "$exc" ] && grep -vE '^[[:space:]]*(#|$)' "$exc" | awk '{print $1}' | sort -u; }
+  for k in $(comm -23 <(keys_of "$stg") <(keys_of "$prd")); do
+    excepted | grep -qx "$k" || missing="$missing $k"
+  done
+  for k in $(excepted); do
+    if keys_of "$prd" | grep -qx "$k" || ! keys_of "$stg" | grep -qx "$k"; then stale="$stale $k"; fi
+    [ -n "$(grep -E "^$k[[:space:]]+[^[:space:]]" "$exc")" ] || die "infra/env-profile-exceptions: $k has no reason"
+  done
+  [ -z "$missing" ] || die "Staging has keys Production does not, with no reason in infra/env-profile-exceptions:$missing
+       Set each on Production (infra/env.sh set prod KEY VALUE) or add 'KEY reason' there, verified against the code."
+  [ -z "$stale" ] || die "infra/env-profile-exceptions lists keys that are no longer Staging-only:$stale — remove them"
+  echo "ok   every Staging key is on Production or excepted with a reason"
+}
+
 cmd_check() {
   local profiles=(dev staging prod) pub=() have_keys=1
   for p in "${profiles[@]}"; do
@@ -148,6 +168,13 @@ cmd_check() {
       | grep -vE '^DOTENV_PUBLIC_KEY_[A-Z]+=' | grep -vE '^[A-Z_0-9]+="?encrypted:' | cut -d= -f1 || true)"
     [ -z "$bad" ] || die "$p profile has UNENCRYPTED values: $(echo "$bad" | tr '\n' ' ')— run: bunx dotenvx encrypt -f $(profile_file "$p")"
   done
+  # The vendor account file (infra/vendors/README.md): ciphertext like the
+  # profiles, never rendered onto a node.
+  local vf="$ROOT/infra/vendors/.env.vendors"
+  if [ -f "$vf" ]; then
+    local vbad; vbad="$(grep -E '^[A-Z_0-9]+=' "$vf" | grep -vE '^DOTENV_PUBLIC_KEY_[A-Z]+=' | grep -vE '^[A-Z_0-9]+="?encrypted:' | cut -d= -f1 || true)"
+    [ -z "$vbad" ] || die "infra/vendors/.env.vendors has UNENCRYPTED values: $(echo "$vbad" | tr '\n' ' ')"
+  fi
   echo "ok   no plaintext values committed"
 
   # FILE POLICY over the whole repo, not just the two known profiles. gitleaks
@@ -158,7 +185,7 @@ cmd_check() {
   # the allow-listed ciphertext/example files, it fails. Deterministic, and it
   # runs in CI with no key.
   local tracked_env allowed bad_files=""
-  allowed=" apps/api/.env.dev apps/api/.env.staging apps/api/.env.prod apps/api/.env.example .env.example "
+  allowed=" apps/api/.env.dev apps/api/.env.staging apps/api/.env.prod apps/api/.env.example .env.example infra/vendors/.env.vendors "
   tracked_env="$(git -C "$ROOT" ls-files 2>/dev/null | grep -E '(^|/)\.env($|\.)' || true)"
   for f in $tracked_env; do
     case "$allowed" in *" $f "*) continue ;; esac
@@ -170,6 +197,13 @@ cmd_check() {
        or it must be gitignored. See docs/env-management.md."
   fi
   echo "ok   no unexpected .env files tracked by git"
+
+  # PROFILE PARITY (kortix-ai/platinum#3249). A key Staging has and Production
+  # lacks is drift until someone says why. EDGE_HINT_SECRET sat in that gap for
+  # four months: the feature degraded silently without it, every prod preview
+  # became a Postgres query from the host, and a database reset hung two hosts.
+  # Names only, no key needed.
+  check_profile_parity "$(profile_file staging)" "$(profile_file prod)" "$ROOT/infra/env-profile-exceptions"
 
   # Decrypt checks: whichever key source answers (Armor, .env.keys, exported
   # secret) is fine — CI has none of them and still passes the file checks.
@@ -424,6 +458,7 @@ REMOTE
 
 case "${1:-}" in
   check)  cmd_check ;;
+  parity) check_profile_parity "${2:?staging file}" "${3:?prod file}" "${4:?exceptions file}" ;;
   ls)     cmd_ls "${2:?profile}" ;;
   get)    cmd_get "${2:?profile}" "${3:?KEY}" ;;
   set)    cmd_set "${2:?profile}" "${3:?KEY}" "${4:?VALUE}" ;;

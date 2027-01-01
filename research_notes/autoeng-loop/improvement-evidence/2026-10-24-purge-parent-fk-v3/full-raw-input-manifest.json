@@ -1,0 +1,2865 @@
+{
+  "scope": "Complete original verbatim raw/source/control/invalid/cleanup inputs; no dotenv/privateenvironment or DBdatadir archived.",
+  "files": {
+    "pt-purge-fk-20261024-v3/A1.json": {
+      "bytes": 12070857,
+      "sha256": "16be4d0abc0911aaba5f24b774ff6efa7f2064a86c7a1e554ee615a6cafddb8d"
+    },
+    "pt-purge-fk-20261024-v3/A2.json": {
+      "bytes": 12072398,
+      "sha256": "e7e9e958dc5159559146294ebd65a58dbdd43313595bc15ddddfec454a3d2d9f"
+    },
+    "pt-purge-fk-20261024-v3/AA1.json": {
+      "bytes": 12072917,
+      "sha256": "aec98b25c475a8bbffb56497e4fea4b27d427eb70aae9ca63fafb31ee5339783"
+    },
+    "pt-purge-fk-20261024-v3/AA2.json": {
+      "bytes": 12074134,
+      "sha256": "394c4ca1de616ec905081c9f9de7b88fcf894c8ee4c48349d288901bb339a094"
+    },
+    "pt-purge-fk-20261024-v3/B1.json": {
+      "bytes": 12066299,
+      "sha256": "86715bb8895a2262804d0b5a5e82507f39827e8f693e1d8daa0ea66e4b75d56a"
+    },
+    "pt-purge-fk-20261024-v3/B2.json": {
+      "bytes": 12067351,
+      "sha256": "dbf750944c93d477683ed831c77eda86adbc7d2156ceb78be406199054628103"
+    },
+    "pt-purge-fk-20261024-v3/aa-admission.json": {
+      "bytes": 939,
+      "sha256": "0483ecdf2cb62f175631dd36e9eca15e4bc77e8cbb492b3a1cfa68ad73035987"
+    },
+    "pt-purge-fk-20261024-v3/actual-main-source-equivalence.json": {
+      "bytes": 9003,
+      "sha256": "42278f0184d73f7861886fbe7e926d28ef874427ad02f1cf147533f9670a4b81"
+    },
+    "pt-purge-fk-20261024-v3/actual-main153-audit-upgrade.json": {
+      "bytes": 538,
+      "sha256": "7d81b96f6b3abc62f30d8ef2848db200897cdd53df449d3b4621bee768fcbfd8"
+    },
+    "pt-purge-fk-20261024-v3/admission-A1.json": {
+      "bytes": 366,
+      "sha256": "102b154a4c54c7d9ab53fea4488741ff0470dd76a94163b7f7f8a735e709d898"
+    },
+    "pt-purge-fk-20261024-v3/admission-A2.json": {
+      "bytes": 365,
+      "sha256": "00b7478de92ea93dd1565e470f2649387d67adfa36b3951d21fa4ccdd12ae012"
+    },
+    "pt-purge-fk-20261024-v3/admission-AA1.json": {
+      "bytes": 367,
+      "sha256": "cfc383e42e95370f923cb888eb02e8cd2990c511178cabd8fcc238cc8793864c"
+    },
+    "pt-purge-fk-20261024-v3/admission-AA2.json": {
+      "bytes": 367,
+      "sha256": "e36774a38c98de0a0e16ac6520a7a7f407f5ebdc71320909339c0abbef3cf437"
+    },
+    "pt-purge-fk-20261024-v3/admission-B1.json": {
+      "bytes": 367,
+      "sha256": "e5dc0dec0612ce4b5298d076ebccbc87ddbdf71a099d0e1874057bfb6dd4cf7d"
+    },
+    "pt-purge-fk-20261024-v3/admission-B2.json": {
+      "bytes": 367,
+      "sha256": "6797a8876821291b69efb74b1a020177fbe2aa3379a83dd598f516ebba7388c3"
+    },
+    "pt-purge-fk-20261024-v3/analysis-aa-final.log.json": {
+      "bytes": 1223,
+      "sha256": "75fb16cca5121e9d88d54e98d77f042aeefcbd58ad39b3857bb353cc3dbbb21e"
+    },
+    "pt-purge-fk-20261024-v3/analysis-abba-final.log.json": {
+      "bytes": 3996,
+      "sha256": "1825165ad68b2f44c41047916e6c9f16ba1ef6b7735fce8b618f20e9f6b93e2a"
+    },
+    "pt-purge-fk-20261024-v3/analysis-epoch-A1.log.json": {
+      "bytes": 603,
+      "sha256": "a67e774ac3cb9d7efe753b5e14d484d16e338e61fce2609f07f653c636391e5c"
+    },
+    "pt-purge-fk-20261024-v3/analysis-epoch-A2.log.json": {
+      "bytes": 602,
+      "sha256": "d36ebed166b0d1b6b3e000f421fd3982b31c6c376e4706afd76b037f03c5e6ff"
+    },
+    "pt-purge-fk-20261024-v3/analysis-epoch-AA1.log.json": {
+      "bytes": 605,
+      "sha256": "4aaa7ddf7350123e067a7441c3c16a818f96319c5f601b7860535fb92894b0ca"
+    },
+    "pt-purge-fk-20261024-v3/analysis-epoch-AA2.log.json": {
+      "bytes": 605,
+      "sha256": "94d2f6c3348a8ac14b4086b0c9888575dcc7d60b16811f2d9c67408d37cede75"
+    },
+    "pt-purge-fk-20261024-v3/analysis-epoch-B1.log.json": {
+      "bytes": 604,
+      "sha256": "54c4ccda4e73bd76bf9eefb1cc34a709d4e009ecf46fc947b572b1c47df3c643"
+    },
+    "pt-purge-fk-20261024-v3/analysis-epoch-B2.log.json": {
+      "bytes": 604,
+      "sha256": "b68737457fdaf52046bb3a2693c512ca82f6f771c26de95432779a26d092460c"
+    },
+    "pt-purge-fk-20261024-v3/analyze.py": {
+      "bytes": 4677,
+      "sha256": "5e565e6ce0dd33234dd82efec5809ebc1aa0de1439f3ecfe2cb0610b34a2c395"
+    },
+    "pt-purge-fk-20261024-v3/base152/0000_baseline.sql": {
+      "bytes": 23427,
+      "sha256": "0eb5b4affb0a79b1330241937e98be2b48b601668b322b78a6ec92923e6784dc"
+    },
+    "pt-purge-fk-20261024-v3/base152/0001_app_config.sql": {
+      "bytes": 186,
+      "sha256": "2a8db52a832f69a4bd296a377e19e16d95abaed50bbcaf08d87557a5c333c04a"
+    },
+    "pt-purge-fk-20261024-v3/base152/0002_host_proxy_reachable.sql": {
+      "bytes": 186,
+      "sha256": "957baf3123bb47767d3bf679dfff1b3c8da5442c68d6992713529caddf8fe363"
+    },
+    "pt-purge-fk-20261024-v3/base152/0003_sandbox_runtime.sql": {
+      "bytes": 92,
+      "sha256": "e87076e3e19bca029b18df901688685228348d24804b22cf22fc1d327f047d63"
+    },
+    "pt-purge-fk-20261024-v3/base152/0004_sandbox_name.sql": {
+      "bytes": 503,
+      "sha256": "a5b54164ef6513b6a4a817480c52c15ed4c122a7ba910afe724d53d0bebb86d5"
+    },
+    "pt-purge-fk-20261024-v3/base152/0005_leader_lease.sql": {
+      "bytes": 283,
+      "sha256": "821368b1d377f743fe2b494a28faa70b7979d2dbc10dd4fab0b6e5c4fe64cb1c"
+    },
+    "pt-purge-fk-20261024-v3/base152/0006_reconcile_drift.sql": {
+      "bytes": 1073,
+      "sha256": "f2cd76492943845042e0e3212e235795def84e2238afabbe36ebfc96b1667443"
+    },
+    "pt-purge-fk-20261024-v3/base152/0007_noisy_catseye.sql": {
+      "bytes": 2329,
+      "sha256": "de20a72e9f98ea5af5fd47e9aad32e5cd668ce68bd48c8f074aae889e6234a18"
+    },
+    "pt-purge-fk-20261024-v3/base152/0008_org_spend_limits.sql": {
+      "bytes": 491,
+      "sha256": "1a99ddbd7c3faa5ff083a587bb824d21aa9b9b3a03084e0813d062ec42c5eb21"
+    },
+    "pt-purge-fk-20261024-v3/base152/0009_user_avatar.sql": {
+      "bytes": 493,
+      "sha256": "7e911fb69672d71f88bb81e72aa8ee0d844b01a92ea85e3244c11856a53bb144"
+    },
+    "pt-purge-fk-20261024-v3/base152/0010_per_user_spend_limits.sql": {
+      "bytes": 1066,
+      "sha256": "9eeb0ce904f9dc7a4a76dd5557d78ef3bd1bdadd06e52b4e3c20121ecb2aede8"
+    },
+    "pt-purge-fk-20261024-v3/base152/0011_audit_actor_status_source.sql": {
+      "bytes": 568,
+      "sha256": "21f486d8fa7edac0c0b426bbb1410701d84cf2b3ed88c448ec5edf4003b0e27b"
+    },
+    "pt-purge-fk-20261024-v3/base152/0012_rename_competitor_reference.sql": {
+      "bytes": 592,
+      "sha256": "c7bc200d6276d0923457c61a84544176c593b61af3eb2fedee326ce44cc36c79"
+    },
+    "pt-purge-fk-20261024-v3/base152/0013_template_name_per_org.sql": {
+      "bytes": 1603,
+      "sha256": "265c49bbeba7e9497e6ee6c6b5d3997b7eee255e54c10fa564959426be8c8174"
+    },
+    "pt-purge-fk-20261024-v3/base152/0014_apps.sql": {
+      "bytes": 1984,
+      "sha256": "4af2e0c5f9f5cd7ec273c728581eeb350dd5e61213ca10bd1e1701c763185463"
+    },
+    "pt-purge-fk-20261024-v3/base152/0015_git_connections.sql": {
+      "bytes": 997,
+      "sha256": "0bc03f60c26809fe48b3908e317634603fb9178f5cb8c67987c23d777f2ff26c"
+    },
+    "pt-purge-fk-20261024-v3/base152/0016_apikey_expiry.sql": {
+      "bytes": 323,
+      "sha256": "2b696e979ab04fd4a741606cf3b89724e3ed46eb6a53e5d635744e079746ea11"
+    },
+    "pt-purge-fk-20261024-v3/base152/0017_many_silvermane.sql": {
+      "bytes": 514,
+      "sha256": "4c430a83e24d5f9856d8120d578aa70e947be3f61a71efe880c2ae49e3cc79a3"
+    },
+    "pt-purge-fk-20261024-v3/base152/0018_backfill_sandbox_region.sql": {
+      "bytes": 1162,
+      "sha256": "1a2fc2a26b61619684351b95f0534de40aa0cbf8e0e86e860f105b9b578a1f97"
+    },
+    "pt-purge-fk-20261024-v3/base152/0019_drop_sandbox_type.sql": {
+      "bytes": 1033,
+      "sha256": "0cb847ac16fb64cbd764e7fc0a29b9c6fc5c651559a1905ef8e88c5e920ca891"
+    },
+    "pt-purge-fk-20261024-v3/base152/0020_build_progress.sql": {
+      "bytes": 675,
+      "sha256": "a009d35d38952d0518a2443cd40be0cfccfa8ceb4053fa55d726e748efa5f194"
+    },
+    "pt-purge-fk-20261024-v3/base152/0021_sandbox_idempotency_keys.sql": {
+      "bytes": 1143,
+      "sha256": "1c768f000cf69c47c8e5b7e8da988895a124f181efd4e64363436da7629923c7"
+    },
+    "pt-purge-fk-20261024-v3/base152/0022_open_layla_miller.sql": {
+      "bytes": 7604,
+      "sha256": "de07be0b8ea8e3b42702a574ccd76fdbd6cbd8e96166ab397543a03900c573aa"
+    },
+    "pt-purge-fk-20261024-v3/base152/0023_build_lifecycle_heartbeat.sql": {
+      "bytes": 818,
+      "sha256": "ab87b29ef1a357f386cc22a0549b4a41ee7cf3a22fbe41e7c6f4fae73ab4865e"
+    },
+    "pt-purge-fk-20261024-v3/base152/0024_calm_vindicator.sql": {
+      "bytes": 10703,
+      "sha256": "0ace7cafb6803bc9b43b6abb7afaf7f83c8c27a65a403b306680c24f27297236"
+    },
+    "pt-purge-fk-20261024-v3/base152/0025_noisy_lady_ursula.sql": {
+      "bytes": 2111,
+      "sha256": "cf0c3bdeece60eb7c92f2518a98755e81a4b92b2a75d01c6f2028942c3f1000b"
+    },
+    "pt-purge-fk-20261024-v3/base152/0026_overconfident_khan.sql": {
+      "bytes": 822,
+      "sha256": "c6b2839352514b34de9aa99d22febfa3f7e589f212ce6b6078d1b246d65c97c9"
+    },
+    "pt-purge-fk-20261024-v3/base152/0027_absent_thena.sql": {
+      "bytes": 488,
+      "sha256": "9012ea6eaf18cfe33abc9ec2c549332bd0bc29ff998998e150fc6b511deb4035"
+    },
+    "pt-purge-fk-20261024-v3/base152/0028_awesome_mystique.sql": {
+      "bytes": 902,
+      "sha256": "3392814912bcc1f3385391c61c3d91adcd7e9596fc26479addc460d24ee81119"
+    },
+    "pt-purge-fk-20261024-v3/base152/0029_mean_blackheart.sql": {
+      "bytes": 323,
+      "sha256": "72550895a4920f80b23d610432bf595b054bec577cd27465721c2bf900e79b81"
+    },
+    "pt-purge-fk-20261024-v3/base152/0030_exotic_matthew_murdock.sql": {
+      "bytes": 257,
+      "sha256": "d64bb5a7bbe7cb455fc9b2169e55b05820d00c098a343edf212a9d3a70aa128d"
+    },
+    "pt-purge-fk-20261024-v3/base152/0031_late_captain_britain.sql": {
+      "bytes": 1545,
+      "sha256": "e12144ab40dbb7f548ebb06db6ea13a4e4c01f47eeb434125f4f7c9e9d4d1e0e"
+    },
+    "pt-purge-fk-20261024-v3/base152/0032_supreme_kronos.sql": {
+      "bytes": 1443,
+      "sha256": "df6c67394fd82e230d446152e94c9839487c9d3052dbe7cf6eb8b40c4d18b713"
+    },
+    "pt-purge-fk-20261024-v3/base152/0033_ordinary_puma.sql": {
+      "bytes": 575,
+      "sha256": "b5a97a96a3210c13ee64522ffdedbe8063e75515095a7e29f4b1dc39a5af5bbb"
+    },
+    "pt-purge-fk-20261024-v3/base152/0034_true_dorian_gray.sql": {
+      "bytes": 1096,
+      "sha256": "c246c29acc94d1da2b3f751007c967f062fe813ffb16694ceb282a1f0d17e845"
+    },
+    "pt-purge-fk-20261024-v3/base152/0035_kind_maverick.sql": {
+      "bytes": 4175,
+      "sha256": "fd2333954da54e2b18b5360bf5509e60f80fe30ac42e44def6f8988294d447d5"
+    },
+    "pt-purge-fk-20261024-v3/base152/0036_sticky_falcon.sql": {
+      "bytes": 1485,
+      "sha256": "2bd645d33d17b473e083c75c9ae2257684c07e1fab1af0223d602c1653f4928f"
+    },
+    "pt-purge-fk-20261024-v3/base152/0037_amusing_lake.sql": {
+      "bytes": 177,
+      "sha256": "224e2115a06c0daf52786e928f8f2d7de94a124efe7aeb0a0f20591f500ea19f"
+    },
+    "pt-purge-fk-20261024-v3/base152/0038_natural_sleeper.sql": {
+      "bytes": 4139,
+      "sha256": "c8b406306019ebd98f6775fe2660925d099993d96b6952b9d3353c69e1a19c01"
+    },
+    "pt-purge-fk-20261024-v3/base152/0039_lively_blazing_skull.sql": {
+      "bytes": 61,
+      "sha256": "9309e85659037556545fd452f5e128f77fc0cf74a083309bdbffbb162ed22e6e"
+    },
+    "pt-purge-fk-20261024-v3/base152/0040_abnormal_flatman.sql": {
+      "bytes": 1758,
+      "sha256": "d17c138c52f154f0220c683819f8302b74945a2879cdf1b9210fd867883b183e"
+    },
+    "pt-purge-fk-20261024-v3/base152/0041_curly_punisher.sql": {
+      "bytes": 72,
+      "sha256": "e32acc2f0b4a364a97ed2f34337208cffd7638b33baaaf0fb3ce855759461db3"
+    },
+    "pt-purge-fk-20261024-v3/base152/0042_panoramic_wilson_fisk.sql": {
+      "bytes": 4490,
+      "sha256": "866c51cae223134d0a46b219a4d107c2be1b35bd014e247afc8653254234298f"
+    },
+    "pt-purge-fk-20261024-v3/base152/0043_eminent_photon.sql": {
+      "bytes": 1796,
+      "sha256": "c5d388efcb9a1dd1750092e0be59091648300ad35fee7aa7a82fb355dff34d3a"
+    },
+    "pt-purge-fk-20261024-v3/base152/0044_numerous_kylun.sql": {
+      "bytes": 562,
+      "sha256": "b14cd4541897875c54b001a2398bf68eb6b3fa8fc0d52634f76b3a036be95e1e"
+    },
+    "pt-purge-fk-20261024-v3/base152/0045_gigantic_steel_serpent.sql": {
+      "bytes": 554,
+      "sha256": "ebb5d450574b42e0eb1ba961f1a4e0ce985387a2fabdcdcdb9378c23ad8faad6"
+    },
+    "pt-purge-fk-20261024-v3/base152/0046_hard_delete_ledger.sql": {
+      "bytes": 11266,
+      "sha256": "956ff4e53d831effeb2b8e599b13ba1347d29d22b8f1b5ef3d92059fd9446785"
+    },
+    "pt-purge-fk-20261024-v3/base152/0047_refuse_sandbox_truncate.sql": {
+      "bytes": 7750,
+      "sha256": "b1d49cf1de7c920293547ca72653d633f1a3b9c6e4803bc5ce47e6286c621efe"
+    },
+    "pt-purge-fk-20261024-v3/base152/0048_heal_failed_start_voided_stop_snaps.sql": {
+      "bytes": 20855,
+      "sha256": "2b6071bbf9b95ed38551acfc0c54de83fbc49c648827ad912704e2be006227e1"
+    },
+    "pt-purge-fk-20261024-v3/base152/0049_regional_l2_cache.sql": {
+      "bytes": 4075,
+      "sha256": "c2720d16eaa8e32e599d83572f7d702e450ad65b6b2a0a5aee4a35910631a095"
+    },
+    "pt-purge-fk-20261024-v3/base152/0050_regional_l2_cache_onboarding.sql": {
+      "bytes": 1293,
+      "sha256": "7f97901779b584352bb50fce3dc59d244faf5942d1e67ad4dd130e2e6831d6bf"
+    },
+    "pt-purge-fk-20261024-v3/base152/0051_sandbox_lifecycle_claimed_at.sql": {
+      "bytes": 314,
+      "sha256": "4d22f4a2c201ecf9353ca9065ba22fa64ed1f6d51229afdd848ff09abd8021c3"
+    },
+    "pt-purge-fk-20261024-v3/base152/0052_shared_volumes.sql": {
+      "bytes": 4479,
+      "sha256": "aa60c5ed7c9f51b48a23042b2fd835774727d2ea97e59606c0bba72f8c093b8c"
+    },
+    "pt-purge-fk-20261024-v3/base152/0053_volume_name_not_null.sql": {
+      "bytes": 322,
+      "sha256": "1807d0844575d58e04e8fc814085c314296ee8dee799a4c5369b73f30675d052"
+    },
+    "pt-purge-fk-20261024-v3/base152/0054_snapshot_volume_attachment_manifests.sql": {
+      "bytes": 534,
+      "sha256": "0fc6f8b5697d6dc6046dbaf2cf6cdf6e15905e466600dd99fbdb07f70d946e61"
+    },
+    "pt-purge-fk-20261024-v3/base152/0055_volume_snapshots_usage.sql": {
+      "bytes": 1972,
+      "sha256": "602dac69910ddbc2fbbd02fc6614e1b1b7519aca79a14490f06597a729674dec"
+    },
+    "pt-purge-fk-20261024-v3/base152/0056_volume_snapshot_operations.sql": {
+      "bytes": 838,
+      "sha256": "9f0ef5de64da491309093391649dc0630bf8f4ebaa40243e2d2218a9faa69bfd"
+    },
+    "pt-purge-fk-20261024-v3/base152/0057_volume_name_default_cleanup.sql": {
+      "bytes": 558,
+      "sha256": "de132cfdd277d768f59702ddcd1a1c47f26ccd6e14aace4795c8f13beef6d781"
+    },
+    "pt-purge-fk-20261024-v3/base152/0058_volume_snapshot_run_fencing.sql": {
+      "bytes": 275,
+      "sha256": "b373f3d8d724afc39f48bbb85bb1c0add5dcfc66d22ef6dbd1571de1d4d395ea"
+    },
+    "pt-purge-fk-20261024-v3/base152/0059_volume_attachment_command_fencing.sql": {
+      "bytes": 455,
+      "sha256": "67a1ab88b25a476001989a8dacc4d3efe39b8a9f1788bc4989ae8b27ee598fe8"
+    },
+    "pt-purge-fk-20261024-v3/base152/0060_shared_volume_hard_limits.sql": {
+      "bytes": 2853,
+      "sha256": "5b44ef5a562bcb8d2ccf9b03363b6236607ec96c0e4f0b07bf6ba6a477f88700"
+    },
+    "pt-purge-fk-20261024-v3/base152/0061_shared_volume_host_capability.sql": {
+      "bytes": 761,
+      "sha256": "e082eb2e39fa6980492fa0ab8bb51a3cb52b9ff81a28a81e259d091ba7b41ba1"
+    },
+    "pt-purge-fk-20261024-v3/base152/0062_shared_volume_storage_binding.sql": {
+      "bytes": 716,
+      "sha256": "08f7d4fdc420e25d9767cebba8ece21b10abeb380ccccf5da67aec3811e8771a"
+    },
+    "pt-purge-fk-20261024-v3/base152/0063_local_volume_limits.sql": {
+      "bytes": 4908,
+      "sha256": "ba5ce82ac2741e75ae16d6af5151f8e09d7041160f8bbd9b895e98638f9f6b4a"
+    },
+    "pt-purge-fk-20261024-v3/base152/0064_shared_volume_write_gateway_capability.sql": {
+      "bytes": 531,
+      "sha256": "46d73c07e03bf30492f9a079b355e1f6cfffd00f1009c3e91e8d70cc773e9800"
+    },
+    "pt-purge-fk-20261024-v3/base152/0065_shared_volume_write_gateway_ledger.sql": {
+      "bytes": 10296,
+      "sha256": "f97904357a74ec50e48cd6e30b94b274f869c1b52b13790bcb30ceab6940a503"
+    },
+    "pt-purge-fk-20261024-v3/base152/0066_juicefs_shared_volumes.sql": {
+      "bytes": 104483,
+      "sha256": "6c9616c84f6c7d911f4d4f1d28c30b9a663d75196e2f3271db1701927372fa75"
+    },
+    "pt-purge-fk-20261024-v3/base152/0067_juicefs_recovery_epoch_requires_bootstrap.sql": {
+      "bytes": 2479,
+      "sha256": "f4ff8f13f282a83f7dd8a48fba2b818ca5b2b86160ee82b8acad412d74ed8b90"
+    },
+    "pt-purge-fk-20261024-v3/base152/0068_schema_snapshot_resync.sql": {
+      "bytes": 959,
+      "sha256": "9073157377684cba6179ab90787f63d535b497d8c4aa729e9bffb17dc74ba0ad"
+    },
+    "pt-purge-fk-20261024-v3/base152/0069_sandbox_worker.sql": {
+      "bytes": 49,
+      "sha256": "2ff5e34bdb0b03082b6e21392ce495fd227bfcc288e50959ed855bdbd9bb87e4"
+    },
+    "pt-purge-fk-20261024-v3/base152/0070_request_watermarks.sql": {
+      "bytes": 588,
+      "sha256": "4974eed9edf2db5f642b76b8d81f04af944a15533e12988ecc8410a23a676172"
+    },
+    "pt-purge-fk-20261024-v3/base152/0071_request_policy_identity.sql": {
+      "bytes": 179,
+      "sha256": "0b93a6b3f1be054743e5050a5c03aaa3e9b63086ceeb923a8a0a80e7662cb640"
+    },
+    "pt-purge-fk-20261024-v3/base152/0074_compact_usage_segments.sql": {
+      "bytes": 4063,
+      "sha256": "7cf8ef5c62227c036fa5853682e2814b5f59781db18829c91d04458415476f29"
+    },
+    "pt-purge-fk-20261024-v3/base152/0082_billing_writer_fence.sql": {
+      "bytes": 9765,
+      "sha256": "5efef1cc75b65b9f435c4a3bc5f742927d158118214b3c0ff06fe58ba4c67ee1"
+    },
+    "pt-purge-fk-20261024-v3/base152/0083_billing_fence_enable_always.sql": {
+      "bytes": 1505,
+      "sha256": "8ce41acb318f90e6ad9b4ff20f38b76d035b50dc380d71a1b44bbcd56ab2995b"
+    },
+    "pt-purge-fk-20261024-v3/base152/0084_billing_fence_storage_columns.sql": {
+      "bytes": 235,
+      "sha256": "cf2e915faa07e951392371e0e8e72f6637289b2120063066f0af92be78348fa5"
+    },
+    "pt-purge-fk-20261024-v3/base152/0085_billing_fence_storage_null.sql": {
+      "bytes": 3780,
+      "sha256": "04a259892fb6f01426b4913d34f1d801d4374b82d62f2fdc981dc4e87ea1ad98"
+    },
+    "pt-purge-fk-20261024-v3/base152/0086_usage_export_outbox.sql": {
+      "bytes": 3076,
+      "sha256": "8c0f7681fd786541bc6e8748e96e5f8e26d0a9a8b7fa0e2429a7c60016f8eabd"
+    },
+    "pt-purge-fk-20261024-v3/base152/0087_usage_export_retention.sql": {
+      "bytes": 1302,
+      "sha256": "a05ed8ae6970cef1a6c80da8cb1341698de4dc82a642f729bdb8bc11782334a4"
+    },
+    "pt-purge-fk-20261024-v3/base152/0088_juicefs_recovery_handoffs.sql": {
+      "bytes": 2451,
+      "sha256": "96ba05209ef323f9c9617a18cd032514289e865a29314e63b61f829bca7d546a"
+    },
+    "pt-purge-fk-20261024-v3/base152/0089_juicefs_transport_closures.sql": {
+      "bytes": 3789,
+      "sha256": "7be92673fb9e3e573a3304601efe46dd5cf81b8a3097279358db33ece1bd6fb8"
+    },
+    "pt-purge-fk-20261024-v3/base152/0090_juicefs_transport_closure_live_witness.sql": {
+      "bytes": 903,
+      "sha256": "ba85c2854ac993af9d36b06fcd96bd372bf131ae6fbf653d8b4663514f682962"
+    },
+    "pt-purge-fk-20261024-v3/base152/0091_juicefs_transport_closure_freeze.sql": {
+      "bytes": 488,
+      "sha256": "962be7f906ac34a615017994304d72b27f39eec9bb687492ec8b9d88c0e83f5b"
+    },
+    "pt-purge-fk-20261024-v3/base152/0092_juicefs_runtime_recovery_abort.sql": {
+      "bytes": 563,
+      "sha256": "a65fed4c702fe1f5f7b8c9dffb4b5ef6af758af21a5a2fad2284965d51f5c6de"
+    },
+    "pt-purge-fk-20261024-v3/base152/0093_juicefs_transport_closure_supersede.sql": {
+      "bytes": 2197,
+      "sha256": "bba3bab08a5b68d02bd893962979406582f3ab539dbdd069b9173439c99b2c4e"
+    },
+    "pt-purge-fk-20261024-v3/base152/0094_juicefs_recovery_participants.sql": {
+      "bytes": 3746,
+      "sha256": "0b3c48fff5becc4bb22628cf0ba0cdfa8f56226015e29bd0985235da5ddf6ef1"
+    },
+    "pt-purge-fk-20261024-v3/base152/0095_juicefs_recovery_obligation_kinds.sql": {
+      "bytes": 871,
+      "sha256": "ec323932b77591516606a016be023d608984c4456af5a42bc7ea002bc613024b"
+    },
+    "pt-purge-fk-20261024-v3/base152/0096_juicefs_recovery_rounds.sql": {
+      "bytes": 2127,
+      "sha256": "7c46d125072adb590bf2cd091060691786494f185160a7b82598e143df7c06d2"
+    },
+    "pt-purge-fk-20261024-v3/base152/0097_juicefs_recovery_maintenance_gate.sql": {
+      "bytes": 1071,
+      "sha256": "3c9454b7a8f0a063cc4616bc9f07e8dcd74f0660a7db6a7581a38326638f9809"
+    },
+    "pt-purge-fk-20261024-v3/base152/0098_juicefs_recovery_absence_evidence.sql": {
+      "bytes": 10664,
+      "sha256": "305693ed617afca9ed8cf9f5ff95661674c917db62f74c0c2e55a182b80c8c0d"
+    },
+    "pt-purge-fk-20261024-v3/base152/0099_schema_snapshot_resync.sql": {
+      "bytes": 670,
+      "sha256": "93c4a24e4b1470566b92a69f79a5340ad2b04d647ad185d723e4d28642eb49c1"
+    },
+    "pt-purge-fk-20261024-v3/base152/0100_juicefs_usage_batch_capability.sql": {
+      "bytes": 82,
+      "sha256": "503d0a24b6a9da58abeac51c5b722aea0a8cc41e0da38cc71cb7d90eeaabca09"
+    },
+    "pt-purge-fk-20261024-v3/base152/0101_snap_refs_capture_token.sql": {
+      "bytes": 66,
+      "sha256": "ac18f086307ae46f3125b7031f9a276cd4777c9e7594f2ebf813a66292d7905b"
+    },
+    "pt-purge-fk-20261024-v3/base152/0102_sandbox_billable_since.sql": {
+      "bytes": 1271,
+      "sha256": "e32aaa2eb3c2f314021417db2d37203569f618c6c0a80e822e24bb72969f3b97"
+    },
+    "pt-purge-fk-20261024-v3/base152/0103_storage_nodes.sql": {
+      "bytes": 6451,
+      "sha256": "2e316da37ab099eba4ecc7ba3407eae3b89b80102e1042d589ffb988a6aeec11"
+    },
+    "pt-purge-fk-20261024-v3/base152/0104_volume_product_kind.sql": {
+      "bytes": 761,
+      "sha256": "bfef940c3c7a29e97a03ab526025db444eeb00d98bb0602d491e50d85d3f93ad"
+    },
+    "pt-purge-fk-20261024-v3/base152/0105_volume_barriers.sql": {
+      "bytes": 3345,
+      "sha256": "3afd91c5cafcdd77974d569ac19b5585b470838680433e4b4aba00bddeff3f5c"
+    },
+    "pt-purge-fk-20261024-v3/base152/0106_node_cache_generation.sql": {
+      "bytes": 1134,
+      "sha256": "2acb0b6cdd4c5a02d5bdcfa33ade0186f8892e222fb0704c014e5bf8b3d08ec6"
+    },
+    "pt-purge-fk-20261024-v3/base152/0107_host_cas_tier_stats.sql": {
+      "bytes": 2337,
+      "sha256": "9fa6ba93a5c33116fbc22dd4dfcad121b45c92a94c7e57ac9cf2f98d8780e834"
+    },
+    "pt-purge-fk-20261024-v3/base152/0108_volume_metering.sql": {
+      "bytes": 10810,
+      "sha256": "093d6750ab348a6b304970719d8534814fc4af1c2837c91217b050f55cd816ad"
+    },
+    "pt-purge-fk-20261024-v3/base152/0109_juicefs_environment_namespaces.sql": {
+      "bytes": 3033,
+      "sha256": "fa696c24d61d7c93a60fd6a0f18f56934e23bb868f08e2af33731084ef57356d"
+    },
+    "pt-purge-fk-20261024-v3/base152/0110_multiregion_tables.sql": {
+      "bytes": 2497,
+      "sha256": "c8312a9fd9ffb22eb2f3deadb31d622a2b20c72d94429095156facceddb9cbfa"
+    },
+    "pt-purge-fk-20261024-v3/base152/0111_vol_v1.sql": {
+      "bytes": 14319,
+      "sha256": "65ae1fa459f42197cc882c2ec93302cb80dcf7abd67e87c7d2329914f13208fc"
+    },
+    "pt-purge-fk-20261024-v3/base152/0112_vol_v1_hardening.sql": {
+      "bytes": 5048,
+      "sha256": "da00a338981b2159d5dee801371f5c77a730c7c2fa6bdffb9afa4b955def8edf"
+    },
+    "pt-purge-fk-20261024-v3/base152/0113_vol_v1_hardening_2.sql": {
+      "bytes": 2187,
+      "sha256": "25ad449a5219b245ab33c766a0d7f0f953b054cfa98965bcb3680691765d4d84"
+    },
+    "pt-purge-fk-20261024-v3/base152/0114_vol_fast_commit.sql": {
+      "bytes": 5769,
+      "sha256": "57f86ef80f64ed37d84efe67750b0c63fcc00363b352b55fbd69dc15ee40bd0c"
+    },
+    "pt-purge-fk-20261024-v3/base152/0115_host_unarchive_refs_v.sql": {
+      "bytes": 77,
+      "sha256": "34ce3a3abd4f6f293c4bb8e10292de950df4d018b029f2e78e495205543be99b"
+    },
+    "pt-purge-fk-20261024-v3/base152/0116_vol_sync_mode.sql": {
+      "bytes": 347,
+      "sha256": "bfc2d2b94f39ee6d929740a15468d44f8727e9eafe541dc6a4230e9cbedf135e"
+    },
+    "pt-purge-fk-20261024-v3/base152/0117_sandbox_auto_resume.sql": {
+      "bytes": 449,
+      "sha256": "508a1df01d00e3ab121b4334a7776cd70f2fadd8b27e80c734925bd54b354424"
+    },
+    "pt-purge-fk-20261024-v3/base152/0118_topup_notice_delivery.sql": {
+      "bytes": 717,
+      "sha256": "5c0a44b1800b1082a9819b37c2eb33eb063610196c0b38ef14ace012aa49a7aa"
+    },
+    "pt-purge-fk-20261024-v3/base152/0119_vol_drive_log.sql": {
+      "bytes": 1648,
+      "sha256": "a5d071e401ca45005a9fc31a694758a0a2d1caee6257b75774a963744f1dbcff"
+    },
+    "pt-purge-fk-20261024-v3/base152/0120_vol_mount_pinned_commit.sql": {
+      "bytes": 63,
+      "sha256": "3deae16cf3d252513043b5d800e1d2673108ffed889335cc2fd60cd4ada0269f"
+    },
+    "pt-purge-fk-20261024-v3/base152/0121_backfill_child_sandbox_region.sql": {
+      "bytes": 900,
+      "sha256": "239a91a9b0a317bc5e6a02bc70d56b7325187e4683696384456131d3b4f9dbdb"
+    },
+    "pt-purge-fk-20261024-v3/base152/0122_vol_drive_log_inline.sql": {
+      "bytes": 151,
+      "sha256": "fc430a597457e8c856be09a510bbcc83636e068257f04b2b6b3f4767708638d7"
+    },
+    "pt-purge-fk-20261024-v3/base152/0123_volumes_org_live_id_idx.sql": {
+      "bytes": 384,
+      "sha256": "04260ff5c186226ac4d41ea01111f16ed11ade55cbb16e4fbf3d25b856930f8c"
+    },
+    "pt-purge-fk-20261024-v3/base152/0124_volume_org_usage.sql": {
+      "bytes": 3640,
+      "sha256": "4a1e143628b2e67b88ba2b1eb9edfa7199085502519fdd8332ea6ed84c6ae0ad"
+    },
+    "pt-purge-fk-20261024-v3/base152/0125_cache_node_insight.sql": {
+      "bytes": 668,
+      "sha256": "63974eaf9c301e2388c1c54fcecb0df38a8a91e01a7382c3bd3de2dfa483e4c2"
+    },
+    "pt-purge-fk-20261024-v3/base152/0126_l2_tier_class_cause.sql": {
+      "bytes": 3733,
+      "sha256": "89834f5cceddd9b083e25c3e108597fb5f94113c8b71b933604a0a5afd6e270a"
+    },
+    "pt-purge-fk-20261024-v3/base152/0127_vol_swept_bytes.sql": {
+      "bytes": 786,
+      "sha256": "dfa390180de4ccb00939d11ced1cc667331667dafdaffeffe00165a690ad714d"
+    },
+    "pt-purge-fk-20261024-v3/base152/0128_archived_billable_since.sql": {
+      "bytes": 651,
+      "sha256": "d280ec6943d404edc2935263a001478901718c024965c5544ee58199d1a93a5a"
+    },
+    "pt-purge-fk-20261024-v3/base152/0129_period_org_volume_accrued.sql": {
+      "bytes": 100,
+      "sha256": "daf9c25de6427b2dd03016e48c132a4ff1dabb37801cc428b39ef46c83260201"
+    },
+    "pt-purge-fk-20261024-v3/base152/0130_volume_created_by.sql": {
+      "bytes": 728,
+      "sha256": "df6640b69087fc69f17d68de5ab0e4ee1cba363b8a0167a4fd3f5ea9b50c09ac"
+    },
+    "pt-purge-fk-20261024-v3/base152/0131_archived_tombstone_billable_since.sql": {
+      "bytes": 1192,
+      "sha256": "c86a05053a51997f216d9a673b08233d5ef102ab8edd952d08a52068ad0f3ff3"
+    },
+    "pt-purge-fk-20261024-v3/base152/0132_request_journal.sql": {
+      "bytes": 438,
+      "sha256": "997e7295975021eaf7aa31dbb7148acf2005a4573bc67d7f6117786f0d47d38a"
+    },
+    "pt-purge-fk-20261024-v3/base152/0133_meter_egress_builds_snapshots.sql": {
+      "bytes": 1297,
+      "sha256": "e564b13cf3c500679fd155b2a83e14173b555d5b4fd119520d4a4ea0db899d9b"
+    },
+    "pt-purge-fk-20261024-v3/base152/0134_settlement_next_attempt.sql": {
+      "bytes": 94,
+      "sha256": "80dcac74419ffcd7ba5c32d39098044e9eb5f26896cc903aa89ad6f1641d27e0"
+    },
+    "pt-purge-fk-20261024-v3/base152/0135_host_pools.sql": {
+      "bytes": 2314,
+      "sha256": "366be428ce6981d3bdf68226ba521dbe1a4aa35c1a97d89c4074c7f2aa7da918"
+    },
+    "pt-purge-fk-20261024-v3/base152/0136_guest_kernel.sql": {
+      "bytes": 131,
+      "sha256": "ed357b26b9bc73664f2fb04a31ee84499636c2e8d83e04e683d8cd631747b9d1"
+    },
+    "pt-purge-fk-20261024-v3/base152/0137_sandbox_env_derived.sql": {
+      "bytes": 1408,
+      "sha256": "5d10c578a44366ad7be49421a2b29360995334b2085f86a1250f1b5160639f94"
+    },
+    "pt-purge-fk-20261024-v3/base152/0138_vol_drive_log_subdir.sql": {
+      "bytes": 85,
+      "sha256": "359605e70351f40c0db7b9e2f82353d6a1f70188c6eac0ad404ba37d3194d74e"
+    },
+    "pt-purge-fk-20261024-v3/base152/0139_vol_sub_current.sql": {
+      "bytes": 1166,
+      "sha256": "0b1a7042ef284350cb37c0dfec5f0ed978d4e386c6075c58cc7f64b78b5bafde"
+    },
+    "pt-purge-fk-20261024-v3/base152/0140_vol_node_replicas.sql": {
+      "bytes": 2667,
+      "sha256": "6889e0ab5a9b48c2365b20a2fb3a4048568e042e3343a8b4d51a6681fc8f8016"
+    },
+    "pt-purge-fk-20261024-v3/base152/0141_volume_directory.sql": {
+      "bytes": 706,
+      "sha256": "7568a9a45d3166de4be1bccea533ef86cf4ce40a7e03ad0a5d21178135aef244"
+    },
+    "pt-purge-fk-20261024-v3/base152/0142_sandbox_spawn_admissions.sql": {
+      "bytes": 3213,
+      "sha256": "689d47aaac838b0fb41bc8e25e56baf733e4dad2376aabcd3041befa3c7c71bb"
+    },
+    "pt-purge-fk-20261024-v3/base152/0143_vol_seq_stream.sql": {
+      "bytes": 80,
+      "sha256": "6560abbf030a6e1331c6f5f6d353514cb9a75173d40cc7a57bcdd78b36b9bdc9"
+    },
+    "pt-purge-fk-20261024-v3/base152/0144_vol_chunk_catalog.sql": {
+      "bytes": 912,
+      "sha256": "b7ec948575a599d952e2a3e0bf87143f2d73e2d3c37852d8b9d092203cc9d38b"
+    },
+    "pt-purge-fk-20261024-v3/base152/0145_inference_requests.sql": {
+      "bytes": 1027,
+      "sha256": "eb29672466fcc504c86cc7014e2ced1adc6a152203d365173e076f1c1cc9bd26"
+    },
+    "pt-purge-fk-20261024-v3/base152/0146_inference_request_phases.sql": {
+      "bytes": 59,
+      "sha256": "a8e1d90d40096e05cd84df4fa608f48ecb46405a2ac67eb959d9c541af11eab8"
+    },
+    "pt-purge-fk-20261024-v3/base152/0147_auth_invalidations.sql": {
+      "bytes": 332,
+      "sha256": "eff99effce11c66c4f8789475cff0b10a664f695aebfab5e7d1a821e5fbc5ca9"
+    },
+    "pt-purge-fk-20261024-v3/base152/0148_bauth_invitation_created_at.sql": {
+      "bytes": 924,
+      "sha256": "4315297f94e8a5b2163dc59538b1904d879b4498451658f41ebb2e7cbe105af7"
+    },
+    "pt-purge-fk-20261024-v3/base152/0149_sandbox_org_live_count.sql": {
+      "bytes": 183,
+      "sha256": "2f43be9bfb85e8d145a9a64db8be5d010afb7c09b462a9b1dde5ada3fd87388c"
+    },
+    "pt-purge-fk-20261024-v3/base152/0150_cell_states.sql": {
+      "bytes": 347,
+      "sha256": "1ea5b5cf83f5c6208b4dc54acbe6bd13f0f30178f3501b51b8b010a8bc44377d"
+    },
+    "pt-purge-fk-20261024-v3/base152/0151_sandbox_cells.sql": {
+      "bytes": 166,
+      "sha256": "498548a8770050a1ae3f74c0835e9f0e902a30d60b82fb438e496851c9916012"
+    },
+    "pt-purge-fk-20261024-v3/base152/0152_sandbox_worker_associations.sql": {
+      "bytes": 194,
+      "sha256": "23f8b3f5be3ae3cf68886b2e0c55db64da708715b16a9137448b946b3aaa00e7"
+    },
+    "pt-purge-fk-20261024-v3/base152/meta/_journal.json": {
+      "bytes": 21641,
+      "sha256": "8f6b0471348f8653a87736bafca0b0ff477cbb9e57865e68f4c5a58aaf31e54c"
+    },
+    "pt-purge-fk-20261024-v3/base152-migration-readback.json": {
+      "bytes": 19766,
+      "sha256": "ed959bcaa112c3d0adec08774894fbda75625e1104602eb14eea29db68e95969"
+    },
+    "pt-purge-fk-20261024-v3/baseline-state-main153-indexes.json": {
+      "bytes": 4673,
+      "sha256": "5003e73fd69b3969d0bd95160914e3a5b497f7d534dbb09e8d7aeefd10b639ca"
+    },
+    "pt-purge-fk-20261024-v3/baseline-state-main153-native-indexes.json": {
+      "bytes": 4673,
+      "sha256": "5003e73fd69b3969d0bd95160914e3a5b497f7d534dbb09e8d7aeefd10b639ca"
+    },
+    "pt-purge-fk-20261024-v3/baseline-state-main153-native-preimages.json": {
+      "bytes": 53389,
+      "sha256": "b71bfd414f4a054fb1bd36debb25c0f86cf8e2d0fdd4f81c1d7867a37588941f"
+    },
+    "pt-purge-fk-20261024-v3/baseline-state-main153-native.json": {
+      "bytes": 220752,
+      "sha256": "d20fce25b65948acdb3cc9939dddac2228a3d375a9653b68352ec4903496c447"
+    },
+    "pt-purge-fk-20261024-v3/baseline-state-main153-preimages.json": {
+      "bytes": 53200,
+      "sha256": "a0f179fc5fd97759ad1988edb4df5a6aca414c0fbb827468169bc0177dfe825c"
+    },
+    "pt-purge-fk-20261024-v3/baseline-state-main153.json": {
+      "bytes": 220259,
+      "sha256": "ad7bd53a57e398fbcdaaaca7768c81827ffa9cb629cf3785acc678cd14f9d0a4"
+    },
+    "pt-purge-fk-20261024-v3/baseline-state.json": {
+      "bytes": 219460,
+      "sha256": "299cd3d1d3753607414bd85fba26a5ef856b3019bf4fe9394d5fd3b3cb07a871"
+    },
+    "pt-purge-fk-20261024-v3/candidate-add-1792804122524.json": {
+      "bytes": 2765,
+      "sha256": "84b8665ea0210863746833e6c9350bf3268768a302bb4e497b22238c5cdaaad6"
+    },
+    "pt-purge-fk-20261024-v3/candidate-drop-1792804457257.json": {
+      "bytes": 2645,
+      "sha256": "f6f544eeb9aaa01b10619cd7dd86b44079e2839aac2fb8e514c9abf156954cd1"
+    },
+    "pt-purge-fk-20261024-v3/canonical-operational-baseline.json": {
+      "bytes": 10611,
+      "sha256": "8d94b0a4d5ef7533d06cb866cb63bb6521665bc7d671f17917c20fac760d0186"
+    },
+    "pt-purge-fk-20261024-v3/canonical-tracked-readiness-secret-scan.json": {
+      "bytes": 786,
+      "sha256": "e249ba47f059041a8772df77e6f63d4cf02ee84658c5f2e23d1057fc9c7006e5"
+    },
+    "pt-purge-fk-20261024-v3/capture.ts": {
+      "bytes": 1052,
+      "sha256": "8ddd43b2b2f09dceaf48e116322c1ad69a5ca661b3d47f2229c235e5c18294c5"
+    },
+    "pt-purge-fk-20261024-v3/capture.ts-owned.log.json": {
+      "bytes": 500,
+      "sha256": "af88b6e7097419feb8fc01f209dba5958524d0468a30a418de6acf306162456e"
+    },
+    "pt-purge-fk-20261024-v3/common-audit-storage-model.json": {
+      "bytes": 4756,
+      "sha256": "a966c1b8f1c39d2e1ad9fa3746fe65264d4d3ec6d84a01bdd3744097788372e4"
+    },
+    "pt-purge-fk-20261024-v3/comparison-add-1792804121.log.json": {
+      "bytes": 513,
+      "sha256": "3a9698be14349cbd157dc0828f76ba2bf4e87ef09d4361c94d551a16e1bdc89d"
+    },
+    "pt-purge-fk-20261024-v3/comparison-drop-1792804456.log.json": {
+      "bytes": 514,
+      "sha256": "2eee1f97f8e85a8da696de9d3598c8c38fb8ba7d27ef69f342d89cc48ea038f2"
+    },
+    "pt-purge-fk-20261024-v3/comparison-epoch-A1.log.json": {
+      "bytes": 524,
+      "sha256": "1b9bf5ed9ba568962c5f0e6379ff7888ed081a1f1ade609a24e73921df4a227d"
+    },
+    "pt-purge-fk-20261024-v3/comparison-epoch-A2.log.json": {
+      "bytes": 524,
+      "sha256": "77e82210ca30bab6ce05ed33a3dee9a51443e3f3775b9910b82409d8976543bc"
+    },
+    "pt-purge-fk-20261024-v3/comparison-epoch-AA1.log.json": {
+      "bytes": 524,
+      "sha256": "308f80ad4f08a77e77b910815d3f174e1ad6658b197ece27dced46484346efcd"
+    },
+    "pt-purge-fk-20261024-v3/comparison-epoch-AA2.log.json": {
+      "bytes": 525,
+      "sha256": "6304807de9473f524bf55cfef9ea41ab6667412f0fafcbc406732464b70f57a3"
+    },
+    "pt-purge-fk-20261024-v3/comparison-epoch-B1.log.json": {
+      "bytes": 526,
+      "sha256": "4a52f33b749f56d1f46e42659db8a1e0f1edaa36d3a03edc2dec78b0ba9e5334"
+    },
+    "pt-purge-fk-20261024-v3/comparison-epoch-B2.log.json": {
+      "bytes": 525,
+      "sha256": "d54cdf3053f65b5a1532f4193b99255f5b132a61b5c37e8b82a283c886b3f7fa"
+    },
+    "pt-purge-fk-20261024-v3/comparison-plan-baseline.log.json": {
+      "bytes": 530,
+      "sha256": "fb3679ce58b98462b41acc7a209e41262e5ffbed8bc1b53926cd98d7436240d9"
+    },
+    "pt-purge-fk-20261024-v3/comparison-plan-candidate.log.json": {
+      "bytes": 530,
+      "sha256": "7bea1bac6a561f17c050682676b41c573e29b082441a789229e9192c8ee737c3"
+    },
+    "pt-purge-fk-20261024-v3/comparison-plan-reversal.log.json": {
+      "bytes": 529,
+      "sha256": "70f34e926b04b1b9b6e24099f4a888b44432c4e2f7142f313f2a4e87710c9148"
+    },
+    "pt-purge-fk-20261024-v3/database-cleanup.json": {
+      "bytes": 88,
+      "sha256": "db5ff18dee3c59a5f2a7d686e579866a3edf459466c9e4a7b0dd11c1f86d79ff"
+    },
+    "pt-purge-fk-20261024-v3/decode-native-evidence.mjs": {
+      "bytes": 2354,
+      "sha256": "3c2d9d5356cca412c93a9224b970dfb2557ffa5589e9356014fe2cf67fe48f5b"
+    },
+    "pt-purge-fk-20261024-v3/diagnose-native-bind.mjs": {
+      "bytes": 1223,
+      "sha256": "846cfd75bdb3d68aa46fc471d3ea0a76ba48505487f4af90c92b52d925711d67"
+    },
+    "pt-purge-fk-20261024-v3/diagnose-native-bind.mjs-owned.log.json": {
+      "bytes": 516,
+      "sha256": "377e8cc63d0cc3969d707589c52852768f886cd4d68c30eaf026fef4fe970c6d"
+    },
+    "pt-purge-fk-20261024-v3/diagnose-native-return-plus-one-rollback.mjs": {
+      "bytes": 2083,
+      "sha256": "a525124ff02087cb3f610e3026638a1c2b703d9c7e61d2f8dc91b5e0d68c4f41"
+    },
+    "pt-purge-fk-20261024-v3/diagnose-native-return-plus-one-rollback.mjs-owned.log.json": {
+      "bytes": 535,
+      "sha256": "66a629069f8ac3bb97519729fc9a0893dfad70a1ae2bf4b211bed2f32fbd8f51"
+    },
+    "pt-purge-fk-20261024-v3/diagnose-native-return.mjs": {
+      "bytes": 2011,
+      "sha256": "1c516fd152411ce89140f365b0aa44078d85d9fd9a8cb6be2e176d48a96c54cd"
+    },
+    "pt-purge-fk-20261024-v3/diagnose-native-return.mjs-owned.log.json": {
+      "bytes": 516,
+      "sha256": "cc9dbbedc6d54051127339b1403eb9ed58b7bc601ab169e7273472ac9e7a45c3"
+    },
+    "pt-purge-fk-20261024-v3/eligible-preimages.json": {
+      "bytes": 6788,
+      "sha256": "3fc27c8feed5e1e30833ce3baee07e67ed9e596d300682694db997899db749d0"
+    },
+    "pt-purge-fk-20261024-v3/encode-native-evidence.mjs": {
+      "bytes": 3033,
+      "sha256": "14d2e383d4bda56796eae543349632035e459e594282686d150d94a662dae03a"
+    },
+    "pt-purge-fk-20261024-v3/evaluator-native-bigint-amendment.json": {
+      "bytes": 517,
+      "sha256": "e184a3442c847019bac338485e3d2b5dfbc57e8bd19a99cff6534ced4e2ee1f6"
+    },
+    "pt-purge-fk-20261024-v3/final-independent-native-model-readbacks.json": {
+      "bytes": 115154,
+      "sha256": "09d3e438c3218366806371ed61cc9789a547531473be43a2e7bd43579e6e2273"
+    },
+    "pt-purge-fk-20261024-v3/final-pre-destruction.json": {
+      "bytes": 43,
+      "sha256": "b37fe64468db2806248e6283bc088ed8dbed7430e78ebb091d32cdd75c5bc006"
+    },
+    "pt-purge-fk-20261024-v3/final-source-binding.before-bigint-normalization.json": {
+      "bytes": 3752,
+      "sha256": "702cdc15d35c84c093513a4ada9062063f60b8bb17a9a5b01fdfbb0daafd1656"
+    },
+    "pt-purge-fk-20261024-v3/final-source-binding.json": {
+      "bytes": 3752,
+      "sha256": "d6fee45d265826aac6a61fc9439ba2922943812a61b2a6e784602e1f348321ee"
+    },
+    "pt-purge-fk-20261024-v3/harness.before-native-json.mjs": {
+      "bytes": 18889,
+      "sha256": "6164c16c58d3621ea896b628b9e440d8373a6c8f050e9ccf205aec61ffc04e8c"
+    },
+    "pt-purge-fk-20261024-v3/harness.mjs": {
+      "bytes": 22857,
+      "sha256": "f523660fc012b2110239085514dfba7787fafd5beaa86e130957c601a1a6332a"
+    },
+    "pt-purge-fk-20261024-v3/harness.mjs-cleanup.log.json": {
+      "bytes": 515,
+      "sha256": "97a885fc38049c9bc42c3c85d5ac3e831a3bb6b85d984a8b68d2f2cb0a65d6d0"
+    },
+    "pt-purge-fk-20261024-v3/harness.mjs-fullbaseline-baseline-state-main153-native.log.json": {
+      "bytes": 559,
+      "sha256": "702c965ec4c6c99f76c6330c3a6d3c8e96f01fe8f69c82dac691b4d5f7ac3ed7"
+    },
+    "pt-purge-fk-20261024-v3/harness.mjs-fullbaseline-baseline-state-main153.log.json": {
+      "bytes": 552,
+      "sha256": "410cc88151c5df6c98b2b68c92312f9650e9d86ba8829fe6dad8f1eec2c70c8e"
+    },
+    "pt-purge-fk-20261024-v3/harness.mjs-precision-control-native-text.log.json": {
+      "bytes": 540,
+      "sha256": "f5117fe0f56a0d779f7ae89b69926de743551307c95c105dfbc72d16b07c0597"
+    },
+    "pt-purge-fk-20261024-v3/harness.mjs-precision-control.log.json": {
+      "bytes": 1012,
+      "sha256": "2b1b7b202324dfa90f3012293791173d083e12fd7afeb96c39f380a4123b1ca1"
+    },
+    "pt-purge-fk-20261024-v3/harness.mjs-sample-native_delayed_readiness_fixed.log.json": {
+      "bytes": 594,
+      "sha256": "077d5c41e4a87c64fcbe9ae650bf89cc9e3552e4a790493fcabe15399d40e396"
+    },
+    "pt-purge-fk-20261024-v3/harness.mjs-setup.log.json": {
+      "bytes": 515,
+      "sha256": "e9e961cb4fbfe649e29de0449343c1c5d5fe772e457d566cd96931fd6bd18eb9"
+    },
+    "pt-purge-fk-20261024-v3/harness.native-json-before-text-bind.mjs": {
+      "bytes": 22399,
+      "sha256": "1f9dc4bf6f0571b7f1fb33ece221231397d5c8610361b40d68fb081381de53d5"
+    },
+    "pt-purge-fk-20261024-v3/invalid-control-native-delta-proof.json": {
+      "bytes": 680,
+      "sha256": "957f0d1d594c23096202d7b7df397d870a5ff6a38598291fe1d6d65c75c246de"
+    },
+    "pt-purge-fk-20261024-v3/invalid-native-control-cleanup.json": {
+      "bytes": 181,
+      "sha256": "debf162fd28ec970fa76818401eaf60c816fd755c5fa0fb0623b6ef034776094"
+    },
+    "pt-purge-fk-20261024-v3/invalid-native-control-poststate.json": {
+      "bytes": 88362,
+      "sha256": "a19684a246daa878d1a9807200f61a801bfd417bc4aeedb144b50fb0d685f2a2"
+    },
+    "pt-purge-fk-20261024-v3/invalid-native-control-receipt.json": {
+      "bytes": 162227,
+      "sha256": "8f80554e15d301f3ad4f5a2a0bf54737f3a8399c0eca591bfc59915a66295017"
+    },
+    "pt-purge-fk-20261024-v3/migrate-base152-corrected.ts": {
+      "bytes": 1399,
+      "sha256": "66816d5dd5314c2c5d81962af71368672a0d685627f75fb383a7e3f401e2d752"
+    },
+    "pt-purge-fk-20261024-v3/migrate-base152-corrected.ts-owned.log.json": {
+      "bytes": 519,
+      "sha256": "7874b18072e59a49fc6edcb1c045ab2e7f44d192fa700b39936f96a4e57a7865"
+    },
+    "pt-purge-fk-20261024-v3/native-bind-precision-diagnosis.json": {
+      "bytes": 698,
+      "sha256": "dddedbec4b8ef2c9b0809efa95cbf723713baf54e8cd493ab9c67f7e1c178f50"
+    },
+    "pt-purge-fk-20261024-v3/native-controls-readiness-result.json": {
+      "bytes": 2443,
+      "sha256": "f63e71897ab196e0a80bb16c613ea72f5ab2b9394ef56fa5cd1d23696153149f"
+    },
+    "pt-purge-fk-20261024-v3/native-microsecond-fixed-mutation-readback.json": {
+      "bytes": 173322,
+      "sha256": "aac12c9111f24b6296a7edabf11069b3fdb82007d0be965851c7e45fdcc6bb67"
+    },
+    "pt-purge-fk-20261024-v3/native-microsecond-fixed-witness.json": {
+      "bytes": 9103,
+      "sha256": "9663c23ebc06ba8faa9e3f9b62b23f226498ac67e7706a2e1a8c40eceeec9209"
+    },
+    "pt-purge-fk-20261024-v3/native-microsecond-negative-control-fixed-cleanup.json": {
+      "bytes": 69,
+      "sha256": "e8643df9025a779c8f00f860a79861e1ffad56e75f41e5a8ab6c67984e1a4011"
+    },
+    "pt-purge-fk-20261024-v3/native-microsecond-negative-control-fixed.json": {
+      "bytes": 220054,
+      "sha256": "005a78c48f8b43080c915d2f0536a84276042b1ffe69ea062b9a7760208d0cd4"
+    },
+    "pt-purge-fk-20261024-v3/native-precision-source-amendment.json": {
+      "bytes": 2409,
+      "sha256": "13f98c3a6c16fe49db5411a0f33380bc9d938f4401ad7771e16b958f4d4a80f7"
+    },
+    "pt-purge-fk-20261024-v3/native-return-plus-one-rollback-diagnosis.json": {
+      "bytes": 13544,
+      "sha256": "a801df6323181f1407c167fba156ac16859af776f6be3489f82555dc7aeb0d74"
+    },
+    "pt-purge-fk-20261024-v3/native-return-rollback-diagnosis.json": {
+      "bytes": 13506,
+      "sha256": "3811f166e6ee27e4acd73d531afb8d20428b4b434dd2a59a1fae4237552919cf"
+    },
+    "pt-purge-fk-20261024-v3/native-text-bind-source-amendment.json": {
+      "bytes": 2866,
+      "sha256": "da736477b73c87bd6103905462d023cf13f26ff8e4efc4274a2ce3749a767a59"
+    },
+    "pt-purge-fk-20261024-v3/native_delayed_readiness_fixed.json": {
+      "bytes": 607607,
+      "sha256": "cd0adbbd0d82178fe66e81680ec9b1006f2f73bfe75224165d2df4fedf13977e"
+    },
+    "pt-purge-fk-20261024-v3/owned-resource-provenance.json": {
+      "bytes": 667,
+      "sha256": "30a924fae26e3867e5cae806da73bdb97b252bea337ba19531d4dc1f033fa865"
+    },
+    "pt-purge-fk-20261024-v3/parent-comparison-approval.json": {
+      "bytes": 925,
+      "sha256": "52e46919284af8ce3251858fb5a927033d32ae029a2160e791cdb0cdced5f341"
+    },
+    "pt-purge-fk-20261024-v3/physical-cleanup-readback.json": {
+      "bytes": 1319,
+      "sha256": "fd1e13d8e45feb3b585a3e8d50d892a0a58730e8a4ec39e7091d47b08676a362"
+    },
+    "pt-purge-fk-20261024-v3/plan-baseline.json": {
+      "bytes": 344170,
+      "sha256": "fb6e210bf7b036f4be5706236eacd8979ffcdf260bd7eed7f4477b416de0e7be"
+    },
+    "pt-purge-fk-20261024-v3/plan-candidate.json": {
+      "bytes": 344941,
+      "sha256": "2b5b96e56594dce74901af2d2aaaa8fcbbf53d8455d09d44ca9e1d03bb48fc9c"
+    },
+    "pt-purge-fk-20261024-v3/plan-cleanup-baseline.json": {
+      "bytes": 53,
+      "sha256": "041ad284f5df82f304574d1bae9de3a9a052624f0cf97ef90e62787b800e5478"
+    },
+    "pt-purge-fk-20261024-v3/plan-cleanup-candidate.json": {
+      "bytes": 54,
+      "sha256": "c05cf580222c921b4bfac06a5fb1cd7f2d54e17e3d4afaece21bb7fff407d8fa"
+    },
+    "pt-purge-fk-20261024-v3/plan-cleanup-reversal.json": {
+      "bytes": 53,
+      "sha256": "a674a428de9f53c108ba09799e6c3f8def7489ce479bb505a18c5910eb0b7a85"
+    },
+    "pt-purge-fk-20261024-v3/plan-reversal.json": {
+      "bytes": 344174,
+      "sha256": "57c59eaa1a3c42fda01edc339caef9741d4edc12733230db5ccddd2bba3f6007"
+    },
+    "pt-purge-fk-20261024-v3/pre-smoke-source-binding.json": {
+      "bytes": 2992,
+      "sha256": "70e8fdd5ce8a627031a5411840f39e3d227186bb83538c430eeeef707656afa7"
+    },
+    "pt-purge-fk-20261024-v3/preregistration.json": {
+      "bytes": 5166,
+      "sha256": "2f580e60d9285f9544fdb80153cc657c4723e4511fb246afa863fc1c440d1e8c"
+    },
+    "pt-purge-fk-20261024-v3/production-query-main153.json": {
+      "bytes": 2440,
+      "sha256": "b896770783a1ef9255a3deb09b9b43b7209d27389168c6ab4d679360983599b7"
+    },
+    "pt-purge-fk-20261024-v3/run-comparisons.py": {
+      "bytes": 2151,
+      "sha256": "4b4cab5016a7b3a8f3bfccb152a295c9211ce3d5a8f4020d8f07c9b078d9aa00"
+    },
+    "pt-purge-fk-20261024-v3/seed-audit-storage.ts": {
+      "bytes": 1933,
+      "sha256": "aeee1d85919c6bb01a7126d009d5c427ebd7526f58b370d6657d3446096d16b4"
+    },
+    "pt-purge-fk-20261024-v3/seed-audit-storage.ts-owned.log.json": {
+      "bytes": 512,
+      "sha256": "819ebf89b9ca1f3fc9b354b10e8adfc948e668746c85e2f135634251b96237bd"
+    },
+    "pt-purge-fk-20261024-v3/server-logs-after-comparisons.json": {
+      "bytes": 173124,
+      "sha256": "ec770be8e7f5cdd92efc553318c6d352573f04ef5e7ad0e1be62ef181d13aedf"
+    },
+    "pt-purge-fk-20261024-v3/server-logs-after-fixed-native-smokes.json": {
+      "bytes": 11082,
+      "sha256": "6245308f43f5892f8008ff05aa6461b6cc7c4a86be5b2ae49188cb8503bfa83b"
+    },
+    "pt-purge-fk-20261024-v3/server-logs-before-native-smokes.json": {
+      "bytes": 6697,
+      "sha256": "18d02cc53fa0f2016e2b0712dd2f40a2ef26f84a69821f636cc0cd436995e3a9"
+    },
+    "pt-purge-fk-20261024-v3/server-logs-before-smoke.json": {
+      "bytes": 6268,
+      "sha256": "c3e04a9d702f1e28f6973a4b1ab7c1c44c14dec44a0de0434ba20851b2e1883b"
+    },
+    "pt-purge-fk-20261024-v3/setup.json": {
+      "bytes": 237939,
+      "sha256": "d9dae971aa89b07f7c8dc3a96a27c9c7e4d4af265713bd87c74b39ed5abdda8e"
+    },
+    "pt-purge-fk-20261024-v3/stats.mjs": {
+      "bytes": 1789,
+      "sha256": "c527d8c081b6e018eb73da9627ee5ca541a07846b934f6eda6fae9b73146b987"
+    },
+    "pt-purge-fk-20261024-v3/verdict.json": {
+      "bytes": 3433,
+      "sha256": "f3446aa84c02ab24d04871b61d4072e71b0d125b3849a3bfaa6248cdd1259368"
+    },
+    "pt-purge-fk-20261024-v3/wait-approval.py": {
+      "bytes": 605,
+      "sha256": "bb30bc2803271e17c2e620ff23fece90290b0b77317f58111a00c7df26bf682e"
+    },
+    "pt-purge-fk-20261024/AA1.json": {
+      "bytes": 1462676,
+      "sha256": "ac300db587508467e41da499474ba9ba42802e2996cc55558d9e126c1a5546c2"
+    },
+    "pt-purge-fk-20261024/analyze.py": {
+      "bytes": 2781,
+      "sha256": "60b62b392e54267be3943496c0fa117680e0e9a0ad26eef1eac6c29ea51f80be"
+    },
+    "pt-purge-fk-20261024/audit154correctness.json": {
+      "bytes": 488416,
+      "sha256": "aef162ada955b8ae0c8f4eb8de15eed86aef1dde61a9f121ede0a24922b11317"
+    },
+    "pt-purge-fk-20261024/baseline-state-audit154-indexes.json": {
+      "bytes": 4673,
+      "sha256": "5003e73fd69b3969d0bd95160914e3a5b497f7d534dbb09e8d7aeefd10b639ca"
+    },
+    "pt-purge-fk-20261024/baseline-state-audit154-preimages.json": {
+      "bytes": 53200,
+      "sha256": "01c0f1530f28b84445a65991501d5ce2e1d84231c393775be071419a7d5e32e1"
+    },
+    "pt-purge-fk-20261024/baseline-state-audit154.json": {
+      "bytes": 220259,
+      "sha256": "eced141678297467ab8852e5d7571b9c16d390dce0a088bab5cb9eb7794610dc"
+    },
+    "pt-purge-fk-20261024/baseline-state-canonical-indexes.json": {
+      "bytes": 4673,
+      "sha256": "5003e73fd69b3969d0bd95160914e3a5b497f7d534dbb09e8d7aeefd10b639ca"
+    },
+    "pt-purge-fk-20261024/baseline-state-canonical-preimages.json": {
+      "bytes": 53284,
+      "sha256": "9ea222322303b729269f4f09a664859e5b90cb012fedee71377806828c5dd553"
+    },
+    "pt-purge-fk-20261024/baseline-state-canonical.json": {
+      "bytes": 219460,
+      "sha256": "255517ac0333ea307632abaae7292335b8793f795c8757e7a4c2b5d59f5613d0"
+    },
+    "pt-purge-fk-20261024/baseline-state-full.json": {
+      "bytes": 219460,
+      "sha256": "255517ac0333ea307632abaae7292335b8793f795c8757e7a4c2b5d59f5613d0"
+    },
+    "pt-purge-fk-20261024/baseline-state.json": {
+      "bytes": 29689,
+      "sha256": "15080b1be3d3a745569c09e6cda21513a364ba4c687a5afa61e2287a9e2b2b28"
+    },
+    "pt-purge-fk-20261024/canonical-operational-baseline.json": {
+      "bytes": 13164,
+      "sha256": "5cbb7878bfb3d19d8254724010b6e5c022487a5c3e7bebd81b759a6b948a92c8"
+    },
+    "pt-purge-fk-20261024/canonicalcorrectness.json": {
+      "bytes": 482210,
+      "sha256": "e20a819c647052aefda34198ac765a336801068f8ab66b2ddf4b1010ae361f28"
+    },
+    "pt-purge-fk-20261024/capture-audit154.log.json": {
+      "bytes": 429,
+      "sha256": "a098a733b2c81a57d8ec95cc659cd70b5e1ed6e2ccffa2a0323446be9c861d18"
+    },
+    "pt-purge-fk-20261024/capture-failed.log.json": {
+      "bytes": 436,
+      "sha256": "67e62879e403c1dc3be3dc0fae48faa8912078d44da202bbf88766f2856ff4c7"
+    },
+    "pt-purge-fk-20261024/capture-failed.ts": {
+      "bytes": 2211,
+      "sha256": "4caa56f621b70f7c8d70d15226685899e58da49939dbb07f1057da0ae23e848c"
+    },
+    "pt-purge-fk-20261024/capture-final.log.json": {
+      "bytes": 429,
+      "sha256": "a098a733b2c81a57d8ec95cc659cd70b5e1ed6e2ccffa2a0323446be9c861d18"
+    },
+    "pt-purge-fk-20261024/capture.ts": {
+      "bytes": 931,
+      "sha256": "b5b23fca2e63d5809a7eebe0408623ba42893102da47a8216ab1d66e12f296e3"
+    },
+    "pt-purge-fk-20261024/cleanup-owned.log.json": {
+      "bytes": 509,
+      "sha256": "38df3bb8c29ebfd5d5eb6b24260379c005a571c7a2a2093b4e639f288e1c7780"
+    },
+    "pt-purge-fk-20261024/common-audit-storage-model.json": {
+      "bytes": 4872,
+      "sha256": "f214d57a69abdb00f9873de86dde4aaa5996d63e3203dc6abce5d9bc3b686bb3"
+    },
+    "pt-purge-fk-20261024/common-audit-storage-seed.log.json": {
+      "bytes": 440,
+      "sha256": "b22d0ed2a6b4519f3fc0516ac250007ae0ddcf271e4ef28089b4d3df7092d406"
+    },
+    "pt-purge-fk-20261024/common-audit154-independent-readback.json": {
+      "bytes": 2517,
+      "sha256": "97b78b9486fc7b5c09d1b8fb4f03bbc68d9c787d394c7d2f5ac92c5123841713"
+    },
+    "pt-purge-fk-20261024/common-audit154-migrate.log.json": {
+      "bytes": 532,
+      "sha256": "3a02eee87e895e9a2830bf6c9725bc75b3ffc225257c7f204259b9d2aed5f42e"
+    },
+    "pt-purge-fk-20261024/comparison-epoch-AA1.log.json": {
+      "bytes": 1246,
+      "sha256": "8237188d611fb813257f087e533838b89662e2f3eb715404bca035a92a3f5203"
+    },
+    "pt-purge-fk-20261024/database-cleanup.json": {
+      "bytes": 128,
+      "sha256": "6896ea3e3abd23dfd1a334405f0a66d821cf094116119412018122204eb201ae"
+    },
+    "pt-purge-fk-20261024/eligible-preimages.json": {
+      "bytes": 6788,
+      "sha256": "3fc27c8feed5e1e30833ce3baee07e67ed9e596d300682694db997899db749d0"
+    },
+    "pt-purge-fk-20261024/failed-audit154.log.json": {
+      "bytes": 458,
+      "sha256": "20372612c63f7e3d9b11c72b128e9dfa1da97d32bbc483632231e7ceebd7fa4b"
+    },
+    "pt-purge-fk-20261024/failed-baseline.log.json": {
+      "bytes": 461,
+      "sha256": "2ccdaf6796b181923bf2e3ac1d264da7dde5b12486a641d0d61d5e4ec7f86a74"
+    },
+    "pt-purge-fk-20261024/failed-smoke.ts": {
+      "bytes": 3548,
+      "sha256": "6c6f9c027a4581bcc70a44c8fe2eda8716d28a287d471dccb044bd692d30812c"
+    },
+    "pt-purge-fk-20261024/failed-start-source-queries.json": {
+      "bytes": 3539,
+      "sha256": "894ff042f1fbc691b8e9bbf8f1d763da27954370de6e0829214e46a93d49bba9"
+    },
+    "pt-purge-fk-20261024/final-pre-destruction.json": {
+      "bytes": 77,
+      "sha256": "bd42cd4623ec3f4227beed7282a257dca70a21b4e6e4eaa927fa9c6ef3337c6a"
+    },
+    "pt-purge-fk-20261024/finalsourcecorrectness.json": {
+      "bytes": 483858,
+      "sha256": "fc730ee6772899dc113f31c3d7180ed588dbcee9319f47805dd2589e57829cc2"
+    },
+    "pt-purge-fk-20261024/fullbaseline-baseline-state-audit154.log.json": {
+      "bytes": 545,
+      "sha256": "3a7f49217af6da43dfa69af08d48a11ad6fe8e24dcfacdf4cfcb2b21fafafde1"
+    },
+    "pt-purge-fk-20261024/fullbaseline-baseline-state-canonical.log.json": {
+      "bytes": 547,
+      "sha256": "9c348dfdf177168d16754ebe57bd2faee06a1f0ce9248b9579ce18cbf5405fed"
+    },
+    "pt-purge-fk-20261024/fullbaseline-owned.log.json": {
+      "bytes": 514,
+      "sha256": "33092ae720eba7322b564b5af3883d3eea592425aca077b282743a60dc42e224"
+    },
+    "pt-purge-fk-20261024/fullrowcorrectness.json": {
+      "bytes": 481860,
+      "sha256": "fbf062f40955066d57244faef2a404bdd926c5356f9e4f5c71a369921c2add15"
+    },
+    "pt-purge-fk-20261024/harness.ts": {
+      "bytes": 13131,
+      "sha256": "1b738a7455fafc06fcee19419519aed0320a03d589e98a13af9fdf5cdb9ef669"
+    },
+    "pt-purge-fk-20261024/invalid-final-model-readbacks.json": {
+      "bytes": 13713,
+      "sha256": "a510bf90ebc09b634efb59b6d778ea2cb3723aa948376804b0888d9cfdb13b08"
+    },
+    "pt-purge-fk-20261024/invalid-receipts.json": {
+      "bytes": 885,
+      "sha256": "764c5c210aa7fe8d475aa4b6dbd583b97c7407c5f41a49a977ff9775f9a3b519"
+    },
+    "pt-purge-fk-20261024/owned-resource-provenance.json": {
+      "bytes": 1331,
+      "sha256": "373439e35c6c3686fcf94afd0996964bdd99a3c96b0f2df0c788918484598f50"
+    },
+    "pt-purge-fk-20261024/pfk_failed_audit-cleanup.json": {
+      "bytes": 39,
+      "sha256": "32912f9e8899bcdb356252b05a728449cf52a76a94bc4e28b8d783f6433656a0"
+    },
+    "pt-purge-fk-20261024/pfk_failed_audit.json": {
+      "bytes": 50502,
+      "sha256": "f27dc44157aeedbf6cc2df4360db6d2cbb39129d524caa08094963b167096894"
+    },
+    "pt-purge-fk-20261024/pfk_failed_baseline-cleanup.json": {
+      "bytes": 42,
+      "sha256": "c53108847c245c0f5c322776b4492574b112f778150f48b8e8a42ccf2479c473"
+    },
+    "pt-purge-fk-20261024/pfk_failed_baseline.json": {
+      "bytes": 48858,
+      "sha256": "955ae00920be4d86516e8cc62687338af7a012936afb18f9a8fd9b1b3158f6a5"
+    },
+    "pt-purge-fk-20261024/physical-cleanup-readback.json": {
+      "bytes": 1310,
+      "sha256": "f1e6edcd7ce2d47ccfe04a9d594c56f7bc1d1f7c489a12ea8c0fcd257b850fa5"
+    },
+    "pt-purge-fk-20261024/preregistration-audit154-amendment.json": {
+      "bytes": 3321,
+      "sha256": "8f9472c61501357367816b4c787305f4d5d9c740a608ce066aea4914323a4d34"
+    },
+    "pt-purge-fk-20261024/preregistration-final-source-amendment.json": {
+      "bytes": 2634,
+      "sha256": "faf4ec5cf5380a8f095f7bf698f9a7c12a91b8d33ce4d1ddbfe2e79fabf72cf8"
+    },
+    "pt-purge-fk-20261024/preregistration-identical-warmup-amendment.json": {
+      "bytes": 1840,
+      "sha256": "2a5db72ed6eced1bce33a54c6fae139aed8fe3408c90a7a39e07c012f1af5beb"
+    },
+    "pt-purge-fk-20261024/preregistration.json": {
+      "bytes": 2558,
+      "sha256": "c6039560f3cfca6ef1be923fe59e889fc7ae47cc7b77846a0ac30e33d9501d60"
+    },
+    "pt-purge-fk-20261024/production-query-audit154.json": {
+      "bytes": 2465,
+      "sha256": "8efc96081a00de89aa0ae3885d63726588453ebfa443a29580f657df74cc1b15"
+    },
+    "pt-purge-fk-20261024/production-query-final.json": {
+      "bytes": 2465,
+      "sha256": "8efc96081a00de89aa0ae3885d63726588453ebfa443a29580f657df74cc1b15"
+    },
+    "pt-purge-fk-20261024/production-query.json": {
+      "bytes": 2439,
+      "sha256": "7f2d4418013e499ace2ae0d161108998469193cea699c8b9ce26cf38488a578f"
+    },
+    "pt-purge-fk-20261024/quiet-approval.json": {
+      "bytes": 498,
+      "sha256": "4f4c1b5679c2dbf430badd0571978c65014d5044a5776f3bff877d23ad97133d"
+    },
+    "pt-purge-fk-20261024/run-comparisons.py": {
+      "bytes": 1791,
+      "sha256": "bf2870da54dbdad252737dc24de5e4e7f6d2f1320e3ce6ee6de80a7cdb1191d3"
+    },
+    "pt-purge-fk-20261024/sample-audit154correctness.log.json": {
+      "bytes": 536,
+      "sha256": "ea4e7734dc3ce83ce8596b756ee098704534e2229cc3622133695fa732bfe247"
+    },
+    "pt-purge-fk-20261024/sample-canonicalcorrectness.log.json": {
+      "bytes": 537,
+      "sha256": "348ae83264299be24fe0161171fd2236334adfc616c436f23f995bb1ceb42f5a"
+    },
+    "pt-purge-fk-20261024/sample-finalsourcecorrectness.log.json": {
+      "bytes": 539,
+      "sha256": "83bacc5176e38220d6ac94d5c435ee9f21daa12e79769a4646750f2101ec28f1"
+    },
+    "pt-purge-fk-20261024/sample-fullrowcorrectness.log.json": {
+      "bytes": 535,
+      "sha256": "ca3b440e60d16a8e05c717d68acc5343fcf238b7aed64cff4aa480559151c20b"
+    },
+    "pt-purge-fk-20261024/sample-setupcorrectness.log.json": {
+      "bytes": 535,
+      "sha256": "8d5e652a8a88ca44dd7445bf185f7a7284f7750e218cfbc94ce75b26398107e3"
+    },
+    "pt-purge-fk-20261024/seed-audit-storage.ts": {
+      "bytes": 2048,
+      "sha256": "63edba87d174e8f2a0c9fdcb5cba4484a547eb23d895c11f695ef47a8e05acef"
+    },
+    "pt-purge-fk-20261024/setup-owned.log.json": {
+      "bytes": 507,
+      "sha256": "9d27ee7b6bd002df23674bfba6dfbf8de2513ddf8e084e22f5ca943172df5466"
+    },
+    "pt-purge-fk-20261024/setup.json": {
+      "bytes": 35478,
+      "sha256": "77236e97232117dba8163d5b36c06d5944ab1a6675e3b5d307190874ec5d7f78"
+    },
+    "pt-purge-fk-20261024/setupcorrectness.json": {
+      "bytes": 137602,
+      "sha256": "aaad53eeeee45aeffe72b666f850555c2dc6b32ebf09c0c8654b52bff660c68e"
+    },
+    "pt-purge-fk-20261024/sha256-manifest.json": {
+      "bytes": 10492,
+      "sha256": "ceeb76c8da9f010ab9110a4d6dae6c37db2e2ef0109aa7cd2a85e6fdca9cd9f9"
+    },
+    "pt-purge-fk-20261024/source-bindings-fullrow.json": {
+      "bytes": 913,
+      "sha256": "cc9807dc60e65ca29319e04896eeb259a66ed6583130c847798fcb55191d2dea"
+    },
+    "pt-purge-fk-20261024/source-manifest.json": {
+      "bytes": 1221,
+      "sha256": "0583e63d2bcd5a7c91d4275b86938012ec87de1c8b12aa8ecc4632d3a246938c"
+    },
+    "pt-purge-fk-20261024/verdict.json": {
+      "bytes": 1954,
+      "sha256": "da9799998741d18f32c39243c218d3c1e38c14993de2925e7a68abc9c5c490ef"
+    },
+    "pt-purge-fk-20261024/wait-quiet.py": {
+      "bytes": 621,
+      "sha256": "b694fbe8a2b9db5f77a066d2be05248a687e8ae1cdd7c78a61b8fd9701070a2b"
+    },
+    "pt-purge-fk-20261024-v2/AA1.json": {
+      "bytes": 1464673,
+      "sha256": "676fac830ad25a8bf8c790a14a6a4513719ce065dd1d243b5ee7e55caef35772"
+    },
+    "pt-purge-fk-20261024-v2/analyze.py": {
+      "bytes": 4138,
+      "sha256": "a65a50f9919662e4d42ba6d376db6d180ec9e08b1bb233b4a6159534b3da1ec4"
+    },
+    "pt-purge-fk-20261024-v2/base152/0000_baseline.sql": {
+      "bytes": 23427,
+      "sha256": "0eb5b4affb0a79b1330241937e98be2b48b601668b322b78a6ec92923e6784dc"
+    },
+    "pt-purge-fk-20261024-v2/base152/0001_app_config.sql": {
+      "bytes": 186,
+      "sha256": "2a8db52a832f69a4bd296a377e19e16d95abaed50bbcaf08d87557a5c333c04a"
+    },
+    "pt-purge-fk-20261024-v2/base152/0002_host_proxy_reachable.sql": {
+      "bytes": 186,
+      "sha256": "957baf3123bb47767d3bf679dfff1b3c8da5442c68d6992713529caddf8fe363"
+    },
+    "pt-purge-fk-20261024-v2/base152/0003_sandbox_runtime.sql": {
+      "bytes": 92,
+      "sha256": "e87076e3e19bca029b18df901688685228348d24804b22cf22fc1d327f047d63"
+    },
+    "pt-purge-fk-20261024-v2/base152/0004_sandbox_name.sql": {
+      "bytes": 503,
+      "sha256": "a5b54164ef6513b6a4a817480c52c15ed4c122a7ba910afe724d53d0bebb86d5"
+    },
+    "pt-purge-fk-20261024-v2/base152/0005_leader_lease.sql": {
+      "bytes": 283,
+      "sha256": "821368b1d377f743fe2b494a28faa70b7979d2dbc10dd4fab0b6e5c4fe64cb1c"
+    },
+    "pt-purge-fk-20261024-v2/base152/0006_reconcile_drift.sql": {
+      "bytes": 1073,
+      "sha256": "f2cd76492943845042e0e3212e235795def84e2238afabbe36ebfc96b1667443"
+    },
+    "pt-purge-fk-20261024-v2/base152/0007_noisy_catseye.sql": {
+      "bytes": 2329,
+      "sha256": "de20a72e9f98ea5af5fd47e9aad32e5cd668ce68bd48c8f074aae889e6234a18"
+    },
+    "pt-purge-fk-20261024-v2/base152/0008_org_spend_limits.sql": {
+      "bytes": 491,
+      "sha256": "1a99ddbd7c3faa5ff083a587bb824d21aa9b9b3a03084e0813d062ec42c5eb21"
+    },
+    "pt-purge-fk-20261024-v2/base152/0009_user_avatar.sql": {
+      "bytes": 493,
+      "sha256": "7e911fb69672d71f88bb81e72aa8ee0d844b01a92ea85e3244c11856a53bb144"
+    },
+    "pt-purge-fk-20261024-v2/base152/0010_per_user_spend_limits.sql": {
+      "bytes": 1066,
+      "sha256": "9eeb0ce904f9dc7a4a76dd5557d78ef3bd1bdadd06e52b4e3c20121ecb2aede8"
+    },
+    "pt-purge-fk-20261024-v2/base152/0011_audit_actor_status_source.sql": {
+      "bytes": 568,
+      "sha256": "21f486d8fa7edac0c0b426bbb1410701d84cf2b3ed88c448ec5edf4003b0e27b"
+    },
+    "pt-purge-fk-20261024-v2/base152/0012_rename_competitor_reference.sql": {
+      "bytes": 592,
+      "sha256": "c7bc200d6276d0923457c61a84544176c593b61af3eb2fedee326ce44cc36c79"
+    },
+    "pt-purge-fk-20261024-v2/base152/0013_template_name_per_org.sql": {
+      "bytes": 1603,
+      "sha256": "265c49bbeba7e9497e6ee6c6b5d3997b7eee255e54c10fa564959426be8c8174"
+    },
+    "pt-purge-fk-20261024-v2/base152/0014_apps.sql": {
+      "bytes": 1984,
+      "sha256": "4af2e0c5f9f5cd7ec273c728581eeb350dd5e61213ca10bd1e1701c763185463"
+    },
+    "pt-purge-fk-20261024-v2/base152/0015_git_connections.sql": {
+      "bytes": 997,
+      "sha256": "0bc03f60c26809fe48b3908e317634603fb9178f5cb8c67987c23d777f2ff26c"
+    },
+    "pt-purge-fk-20261024-v2/base152/0016_apikey_expiry.sql": {
+      "bytes": 323,
+      "sha256": "2b696e979ab04fd4a741606cf3b89724e3ed46eb6a53e5d635744e079746ea11"
+    },
+    "pt-purge-fk-20261024-v2/base152/0017_many_silvermane.sql": {
+      "bytes": 514,
+      "sha256": "4c430a83e24d5f9856d8120d578aa70e947be3f61a71efe880c2ae49e3cc79a3"
+    },
+    "pt-purge-fk-20261024-v2/base152/0018_backfill_sandbox_region.sql": {
+      "bytes": 1162,
+      "sha256": "1a2fc2a26b61619684351b95f0534de40aa0cbf8e0e86e860f105b9b578a1f97"
+    },
+    "pt-purge-fk-20261024-v2/base152/0019_drop_sandbox_type.sql": {
+      "bytes": 1033,
+      "sha256": "0cb847ac16fb64cbd764e7fc0a29b9c6fc5c651559a1905ef8e88c5e920ca891"
+    },
+    "pt-purge-fk-20261024-v2/base152/0020_build_progress.sql": {
+      "bytes": 675,
+      "sha256": "a009d35d38952d0518a2443cd40be0cfccfa8ceb4053fa55d726e748efa5f194"
+    },
+    "pt-purge-fk-20261024-v2/base152/0021_sandbox_idempotency_keys.sql": {
+      "bytes": 1143,
+      "sha256": "1c768f000cf69c47c8e5b7e8da988895a124f181efd4e64363436da7629923c7"
+    },
+    "pt-purge-fk-20261024-v2/base152/0022_open_layla_miller.sql": {
+      "bytes": 7604,
+      "sha256": "de07be0b8ea8e3b42702a574ccd76fdbd6cbd8e96166ab397543a03900c573aa"
+    },
+    "pt-purge-fk-20261024-v2/base152/0023_build_lifecycle_heartbeat.sql": {
+      "bytes": 818,
+      "sha256": "ab87b29ef1a357f386cc22a0549b4a41ee7cf3a22fbe41e7c6f4fae73ab4865e"
+    },
+    "pt-purge-fk-20261024-v2/base152/0024_calm_vindicator.sql": {
+      "bytes": 10703,
+      "sha256": "0ace7cafb6803bc9b43b6abb7afaf7f83c8c27a65a403b306680c24f27297236"
+    },
+    "pt-purge-fk-20261024-v2/base152/0025_noisy_lady_ursula.sql": {
+      "bytes": 2111,
+      "sha256": "cf0c3bdeece60eb7c92f2518a98755e81a4b92b2a75d01c6f2028942c3f1000b"
+    },
+    "pt-purge-fk-20261024-v2/base152/0026_overconfident_khan.sql": {
+      "bytes": 822,
+      "sha256": "c6b2839352514b34de9aa99d22febfa3f7e589f212ce6b6078d1b246d65c97c9"
+    },
+    "pt-purge-fk-20261024-v2/base152/0027_absent_thena.sql": {
+      "bytes": 488,
+      "sha256": "9012ea6eaf18cfe33abc9ec2c549332bd0bc29ff998998e150fc6b511deb4035"
+    },
+    "pt-purge-fk-20261024-v2/base152/0028_awesome_mystique.sql": {
+      "bytes": 902,
+      "sha256": "3392814912bcc1f3385391c61c3d91adcd7e9596fc26479addc460d24ee81119"
+    },
+    "pt-purge-fk-20261024-v2/base152/0029_mean_blackheart.sql": {
+      "bytes": 323,
+      "sha256": "72550895a4920f80b23d610432bf595b054bec577cd27465721c2bf900e79b81"
+    },
+    "pt-purge-fk-20261024-v2/base152/0030_exotic_matthew_murdock.sql": {
+      "bytes": 257,
+      "sha256": "d64bb5a7bbe7cb455fc9b2169e55b05820d00c098a343edf212a9d3a70aa128d"
+    },
+    "pt-purge-fk-20261024-v2/base152/0031_late_captain_britain.sql": {
+      "bytes": 1545,
+      "sha256": "e12144ab40dbb7f548ebb06db6ea13a4e4c01f47eeb434125f4f7c9e9d4d1e0e"
+    },
+    "pt-purge-fk-20261024-v2/base152/0032_supreme_kronos.sql": {
+      "bytes": 1443,
+      "sha256": "df6c67394fd82e230d446152e94c9839487c9d3052dbe7cf6eb8b40c4d18b713"
+    },
+    "pt-purge-fk-20261024-v2/base152/0033_ordinary_puma.sql": {
+      "bytes": 575,
+      "sha256": "b5a97a96a3210c13ee64522ffdedbe8063e75515095a7e29f4b1dc39a5af5bbb"
+    },
+    "pt-purge-fk-20261024-v2/base152/0034_true_dorian_gray.sql": {
+      "bytes": 1096,
+      "sha256": "c246c29acc94d1da2b3f751007c967f062fe813ffb16694ceb282a1f0d17e845"
+    },
+    "pt-purge-fk-20261024-v2/base152/0035_kind_maverick.sql": {
+      "bytes": 4175,
+      "sha256": "fd2333954da54e2b18b5360bf5509e60f80fe30ac42e44def6f8988294d447d5"
+    },
+    "pt-purge-fk-20261024-v2/base152/0036_sticky_falcon.sql": {
+      "bytes": 1485,
+      "sha256": "2bd645d33d17b473e083c75c9ae2257684c07e1fab1af0223d602c1653f4928f"
+    },
+    "pt-purge-fk-20261024-v2/base152/0037_amusing_lake.sql": {
+      "bytes": 177,
+      "sha256": "224e2115a06c0daf52786e928f8f2d7de94a124efe7aeb0a0f20591f500ea19f"
+    },
+    "pt-purge-fk-20261024-v2/base152/0038_natural_sleeper.sql": {
+      "bytes": 4139,
+      "sha256": "c8b406306019ebd98f6775fe2660925d099993d96b6952b9d3353c69e1a19c01"
+    },
+    "pt-purge-fk-20261024-v2/base152/0039_lively_blazing_skull.sql": {
+      "bytes": 61,
+      "sha256": "9309e85659037556545fd452f5e128f77fc0cf74a083309bdbffbb162ed22e6e"
+    },
+    "pt-purge-fk-20261024-v2/base152/0040_abnormal_flatman.sql": {
+      "bytes": 1758,
+      "sha256": "d17c138c52f154f0220c683819f8302b74945a2879cdf1b9210fd867883b183e"
+    },
+    "pt-purge-fk-20261024-v2/base152/0041_curly_punisher.sql": {
+      "bytes": 72,
+      "sha256": "e32acc2f0b4a364a97ed2f34337208cffd7638b33baaaf0fb3ce855759461db3"
+    },
+    "pt-purge-fk-20261024-v2/base152/0042_panoramic_wilson_fisk.sql": {
+      "bytes": 4490,
+      "sha256": "866c51cae223134d0a46b219a4d107c2be1b35bd014e247afc8653254234298f"
+    },
+    "pt-purge-fk-20261024-v2/base152/0043_eminent_photon.sql": {
+      "bytes": 1796,
+      "sha256": "c5d388efcb9a1dd1750092e0be59091648300ad35fee7aa7a82fb355dff34d3a"
+    },
+    "pt-purge-fk-20261024-v2/base152/0044_numerous_kylun.sql": {
+      "bytes": 562,
+      "sha256": "b14cd4541897875c54b001a2398bf68eb6b3fa8fc0d52634f76b3a036be95e1e"
+    },
+    "pt-purge-fk-20261024-v2/base152/0045_gigantic_steel_serpent.sql": {
+      "bytes": 554,
+      "sha256": "ebb5d450574b42e0eb1ba961f1a4e0ce985387a2fabdcdcdb9378c23ad8faad6"
+    },
+    "pt-purge-fk-20261024-v2/base152/0046_hard_delete_ledger.sql": {
+      "bytes": 11266,
+      "sha256": "956ff4e53d831effeb2b8e599b13ba1347d29d22b8f1b5ef3d92059fd9446785"
+    },
+    "pt-purge-fk-20261024-v2/base152/0047_refuse_sandbox_truncate.sql": {
+      "bytes": 7750,
+      "sha256": "b1d49cf1de7c920293547ca72653d633f1a3b9c6e4803bc5ce47e6286c621efe"
+    },
+    "pt-purge-fk-20261024-v2/base152/0048_heal_failed_start_voided_stop_snaps.sql": {
+      "bytes": 20855,
+      "sha256": "2b6071bbf9b95ed38551acfc0c54de83fbc49c648827ad912704e2be006227e1"
+    },
+    "pt-purge-fk-20261024-v2/base152/0049_regional_l2_cache.sql": {
+      "bytes": 4075,
+      "sha256": "c2720d16eaa8e32e599d83572f7d702e450ad65b6b2a0a5aee4a35910631a095"
+    },
+    "pt-purge-fk-20261024-v2/base152/0050_regional_l2_cache_onboarding.sql": {
+      "bytes": 1293,
+      "sha256": "7f97901779b584352bb50fce3dc59d244faf5942d1e67ad4dd130e2e6831d6bf"
+    },
+    "pt-purge-fk-20261024-v2/base152/0051_sandbox_lifecycle_claimed_at.sql": {
+      "bytes": 314,
+      "sha256": "4d22f4a2c201ecf9353ca9065ba22fa64ed1f6d51229afdd848ff09abd8021c3"
+    },
+    "pt-purge-fk-20261024-v2/base152/0052_shared_volumes.sql": {
+      "bytes": 4479,
+      "sha256": "aa60c5ed7c9f51b48a23042b2fd835774727d2ea97e59606c0bba72f8c093b8c"
+    },
+    "pt-purge-fk-20261024-v2/base152/0053_volume_name_not_null.sql": {
+      "bytes": 322,
+      "sha256": "1807d0844575d58e04e8fc814085c314296ee8dee799a4c5369b73f30675d052"
+    },
+    "pt-purge-fk-20261024-v2/base152/0054_snapshot_volume_attachment_manifests.sql": {
+      "bytes": 534,
+      "sha256": "0fc6f8b5697d6dc6046dbaf2cf6cdf6e15905e466600dd99fbdb07f70d946e61"
+    },
+    "pt-purge-fk-20261024-v2/base152/0055_volume_snapshots_usage.sql": {
+      "bytes": 1972,
+      "sha256": "602dac69910ddbc2fbbd02fc6614e1b1b7519aca79a14490f06597a729674dec"
+    },
+    "pt-purge-fk-20261024-v2/base152/0056_volume_snapshot_operations.sql": {
+      "bytes": 838,
+      "sha256": "9f0ef5de64da491309093391649dc0630bf8f4ebaa40243e2d2218a9faa69bfd"
+    },
+    "pt-purge-fk-20261024-v2/base152/0057_volume_name_default_cleanup.sql": {
+      "bytes": 558,
+      "sha256": "de132cfdd277d768f59702ddcd1a1c47f26ccd6e14aace4795c8f13beef6d781"
+    },
+    "pt-purge-fk-20261024-v2/base152/0058_volume_snapshot_run_fencing.sql": {
+      "bytes": 275,
+      "sha256": "b373f3d8d724afc39f48bbb85bb1c0add5dcfc66d22ef6dbd1571de1d4d395ea"
+    },
+    "pt-purge-fk-20261024-v2/base152/0059_volume_attachment_command_fencing.sql": {
+      "bytes": 455,
+      "sha256": "67a1ab88b25a476001989a8dacc4d3efe39b8a9f1788bc4989ae8b27ee598fe8"
+    },
+    "pt-purge-fk-20261024-v2/base152/0060_shared_volume_hard_limits.sql": {
+      "bytes": 2853,
+      "sha256": "5b44ef5a562bcb8d2ccf9b03363b6236607ec96c0e4f0b07bf6ba6a477f88700"
+    },
+    "pt-purge-fk-20261024-v2/base152/0061_shared_volume_host_capability.sql": {
+      "bytes": 761,
+      "sha256": "e082eb2e39fa6980492fa0ab8bb51a3cb52b9ff81a28a81e259d091ba7b41ba1"
+    },
+    "pt-purge-fk-20261024-v2/base152/0062_shared_volume_storage_binding.sql": {
+      "bytes": 716,
+      "sha256": "08f7d4fdc420e25d9767cebba8ece21b10abeb380ccccf5da67aec3811e8771a"
+    },
+    "pt-purge-fk-20261024-v2/base152/0063_local_volume_limits.sql": {
+      "bytes": 4908,
+      "sha256": "ba5ce82ac2741e75ae16d6af5151f8e09d7041160f8bbd9b895e98638f9f6b4a"
+    },
+    "pt-purge-fk-20261024-v2/base152/0064_shared_volume_write_gateway_capability.sql": {
+      "bytes": 531,
+      "sha256": "46d73c07e03bf30492f9a079b355e1f6cfffd00f1009c3e91e8d70cc773e9800"
+    },
+    "pt-purge-fk-20261024-v2/base152/0065_shared_volume_write_gateway_ledger.sql": {
+      "bytes": 10296,
+      "sha256": "f97904357a74ec50e48cd6e30b94b274f869c1b52b13790bcb30ceab6940a503"
+    },
+    "pt-purge-fk-20261024-v2/base152/0066_juicefs_shared_volumes.sql": {
+      "bytes": 104483,
+      "sha256": "6c9616c84f6c7d911f4d4f1d28c30b9a663d75196e2f3271db1701927372fa75"
+    },
+    "pt-purge-fk-20261024-v2/base152/0067_juicefs_recovery_epoch_requires_bootstrap.sql": {
+      "bytes": 2479,
+      "sha256": "f4ff8f13f282a83f7dd8a48fba2b818ca5b2b86160ee82b8acad412d74ed8b90"
+    },
+    "pt-purge-fk-20261024-v2/base152/0068_schema_snapshot_resync.sql": {
+      "bytes": 959,
+      "sha256": "9073157377684cba6179ab90787f63d535b497d8c4aa729e9bffb17dc74ba0ad"
+    },
+    "pt-purge-fk-20261024-v2/base152/0069_sandbox_worker.sql": {
+      "bytes": 49,
+      "sha256": "2ff5e34bdb0b03082b6e21392ce495fd227bfcc288e50959ed855bdbd9bb87e4"
+    },
+    "pt-purge-fk-20261024-v2/base152/0070_request_watermarks.sql": {
+      "bytes": 588,
+      "sha256": "4974eed9edf2db5f642b76b8d81f04af944a15533e12988ecc8410a23a676172"
+    },
+    "pt-purge-fk-20261024-v2/base152/0071_request_policy_identity.sql": {
+      "bytes": 179,
+      "sha256": "0b93a6b3f1be054743e5050a5c03aaa3e9b63086ceeb923a8a0a80e7662cb640"
+    },
+    "pt-purge-fk-20261024-v2/base152/0074_compact_usage_segments.sql": {
+      "bytes": 4063,
+      "sha256": "7cf8ef5c62227c036fa5853682e2814b5f59781db18829c91d04458415476f29"
+    },
+    "pt-purge-fk-20261024-v2/base152/0082_billing_writer_fence.sql": {
+      "bytes": 9765,
+      "sha256": "5efef1cc75b65b9f435c4a3bc5f742927d158118214b3c0ff06fe58ba4c67ee1"
+    },
+    "pt-purge-fk-20261024-v2/base152/0083_billing_fence_enable_always.sql": {
+      "bytes": 1505,
+      "sha256": "8ce41acb318f90e6ad9b4ff20f38b76d035b50dc380d71a1b44bbcd56ab2995b"
+    },
+    "pt-purge-fk-20261024-v2/base152/0084_billing_fence_storage_columns.sql": {
+      "bytes": 235,
+      "sha256": "cf2e915faa07e951392371e0e8e72f6637289b2120063066f0af92be78348fa5"
+    },
+    "pt-purge-fk-20261024-v2/base152/0085_billing_fence_storage_null.sql": {
+      "bytes": 3780,
+      "sha256": "04a259892fb6f01426b4913d34f1d801d4374b82d62f2fdc981dc4e87ea1ad98"
+    },
+    "pt-purge-fk-20261024-v2/base152/0086_usage_export_outbox.sql": {
+      "bytes": 3076,
+      "sha256": "8c0f7681fd786541bc6e8748e96e5f8e26d0a9a8b7fa0e2429a7c60016f8eabd"
+    },
+    "pt-purge-fk-20261024-v2/base152/0087_usage_export_retention.sql": {
+      "bytes": 1302,
+      "sha256": "a05ed8ae6970cef1a6c80da8cb1341698de4dc82a642f729bdb8bc11782334a4"
+    },
+    "pt-purge-fk-20261024-v2/base152/0088_juicefs_recovery_handoffs.sql": {
+      "bytes": 2451,
+      "sha256": "96ba05209ef323f9c9617a18cd032514289e865a29314e63b61f829bca7d546a"
+    },
+    "pt-purge-fk-20261024-v2/base152/0089_juicefs_transport_closures.sql": {
+      "bytes": 3789,
+      "sha256": "7be92673fb9e3e573a3304601efe46dd5cf81b8a3097279358db33ece1bd6fb8"
+    },
+    "pt-purge-fk-20261024-v2/base152/0090_juicefs_transport_closure_live_witness.sql": {
+      "bytes": 903,
+      "sha256": "ba85c2854ac993af9d36b06fcd96bd372bf131ae6fbf653d8b4663514f682962"
+    },
+    "pt-purge-fk-20261024-v2/base152/0091_juicefs_transport_closure_freeze.sql": {
+      "bytes": 488,
+      "sha256": "962be7f906ac34a615017994304d72b27f39eec9bb687492ec8b9d88c0e83f5b"
+    },
+    "pt-purge-fk-20261024-v2/base152/0092_juicefs_runtime_recovery_abort.sql": {
+      "bytes": 563,
+      "sha256": "a65fed4c702fe1f5f7b8c9dffb4b5ef6af758af21a5a2fad2284965d51f5c6de"
+    },
+    "pt-purge-fk-20261024-v2/base152/0093_juicefs_transport_closure_supersede.sql": {
+      "bytes": 2197,
+      "sha256": "bba3bab08a5b68d02bd893962979406582f3ab539dbdd069b9173439c99b2c4e"
+    },
+    "pt-purge-fk-20261024-v2/base152/0094_juicefs_recovery_participants.sql": {
+      "bytes": 3746,
+      "sha256": "0b3c48fff5becc4bb22628cf0ba0cdfa8f56226015e29bd0985235da5ddf6ef1"
+    },
+    "pt-purge-fk-20261024-v2/base152/0095_juicefs_recovery_obligation_kinds.sql": {
+      "bytes": 871,
+      "sha256": "ec323932b77591516606a016be023d608984c4456af5a42bc7ea002bc613024b"
+    },
+    "pt-purge-fk-20261024-v2/base152/0096_juicefs_recovery_rounds.sql": {
+      "bytes": 2127,
+      "sha256": "7c46d125072adb590bf2cd091060691786494f185160a7b82598e143df7c06d2"
+    },
+    "pt-purge-fk-20261024-v2/base152/0097_juicefs_recovery_maintenance_gate.sql": {
+      "bytes": 1071,
+      "sha256": "3c9454b7a8f0a063cc4616bc9f07e8dcd74f0660a7db6a7581a38326638f9809"
+    },
+    "pt-purge-fk-20261024-v2/base152/0098_juicefs_recovery_absence_evidence.sql": {
+      "bytes": 10664,
+      "sha256": "305693ed617afca9ed8cf9f5ff95661674c917db62f74c0c2e55a182b80c8c0d"
+    },
+    "pt-purge-fk-20261024-v2/base152/0099_schema_snapshot_resync.sql": {
+      "bytes": 670,
+      "sha256": "93c4a24e4b1470566b92a69f79a5340ad2b04d647ad185d723e4d28642eb49c1"
+    },
+    "pt-purge-fk-20261024-v2/base152/0100_juicefs_usage_batch_capability.sql": {
+      "bytes": 82,
+      "sha256": "503d0a24b6a9da58abeac51c5b722aea0a8cc41e0da38cc71cb7d90eeaabca09"
+    },
+    "pt-purge-fk-20261024-v2/base152/0101_snap_refs_capture_token.sql": {
+      "bytes": 66,
+      "sha256": "ac18f086307ae46f3125b7031f9a276cd4777c9e7594f2ebf813a66292d7905b"
+    },
+    "pt-purge-fk-20261024-v2/base152/0102_sandbox_billable_since.sql": {
+      "bytes": 1271,
+      "sha256": "e32aaa2eb3c2f314021417db2d37203569f618c6c0a80e822e24bb72969f3b97"
+    },
+    "pt-purge-fk-20261024-v2/base152/0103_storage_nodes.sql": {
+      "bytes": 6451,
+      "sha256": "2e316da37ab099eba4ecc7ba3407eae3b89b80102e1042d589ffb988a6aeec11"
+    },
+    "pt-purge-fk-20261024-v2/base152/0104_volume_product_kind.sql": {
+      "bytes": 761,
+      "sha256": "bfef940c3c7a29e97a03ab526025db444eeb00d98bb0602d491e50d85d3f93ad"
+    },
+    "pt-purge-fk-20261024-v2/base152/0105_volume_barriers.sql": {
+      "bytes": 3345,
+      "sha256": "3afd91c5cafcdd77974d569ac19b5585b470838680433e4b4aba00bddeff3f5c"
+    },
+    "pt-purge-fk-20261024-v2/base152/0106_node_cache_generation.sql": {
+      "bytes": 1134,
+      "sha256": "2acb0b6cdd4c5a02d5bdcfa33ade0186f8892e222fb0704c014e5bf8b3d08ec6"
+    },
+    "pt-purge-fk-20261024-v2/base152/0107_host_cas_tier_stats.sql": {
+      "bytes": 2337,
+      "sha256": "9fa6ba93a5c33116fbc22dd4dfcad121b45c92a94c7e57ac9cf2f98d8780e834"
+    },
+    "pt-purge-fk-20261024-v2/base152/0108_volume_metering.sql": {
+      "bytes": 10810,
+      "sha256": "093d6750ab348a6b304970719d8534814fc4af1c2837c91217b050f55cd816ad"
+    },
+    "pt-purge-fk-20261024-v2/base152/0109_juicefs_environment_namespaces.sql": {
+      "bytes": 3033,
+      "sha256": "fa696c24d61d7c93a60fd6a0f18f56934e23bb868f08e2af33731084ef57356d"
+    },
+    "pt-purge-fk-20261024-v2/base152/0110_multiregion_tables.sql": {
+      "bytes": 2497,
+      "sha256": "c8312a9fd9ffb22eb2f3deadb31d622a2b20c72d94429095156facceddb9cbfa"
+    },
+    "pt-purge-fk-20261024-v2/base152/0111_vol_v1.sql": {
+      "bytes": 14319,
+      "sha256": "65ae1fa459f42197cc882c2ec93302cb80dcf7abd67e87c7d2329914f13208fc"
+    },
+    "pt-purge-fk-20261024-v2/base152/0112_vol_v1_hardening.sql": {
+      "bytes": 5048,
+      "sha256": "da00a338981b2159d5dee801371f5c77a730c7c2fa6bdffb9afa4b955def8edf"
+    },
+    "pt-purge-fk-20261024-v2/base152/0113_vol_v1_hardening_2.sql": {
+      "bytes": 2187,
+      "sha256": "25ad449a5219b245ab33c766a0d7f0f953b054cfa98965bcb3680691765d4d84"
+    },
+    "pt-purge-fk-20261024-v2/base152/0114_vol_fast_commit.sql": {
+      "bytes": 5769,
+      "sha256": "57f86ef80f64ed37d84efe67750b0c63fcc00363b352b55fbd69dc15ee40bd0c"
+    },
+    "pt-purge-fk-20261024-v2/base152/0115_host_unarchive_refs_v.sql": {
+      "bytes": 77,
+      "sha256": "34ce3a3abd4f6f293c4bb8e10292de950df4d018b029f2e78e495205543be99b"
+    },
+    "pt-purge-fk-20261024-v2/base152/0116_vol_sync_mode.sql": {
+      "bytes": 347,
+      "sha256": "bfc2d2b94f39ee6d929740a15468d44f8727e9eafe541dc6a4230e9cbedf135e"
+    },
+    "pt-purge-fk-20261024-v2/base152/0117_sandbox_auto_resume.sql": {
+      "bytes": 449,
+      "sha256": "508a1df01d00e3ab121b4334a7776cd70f2fadd8b27e80c734925bd54b354424"
+    },
+    "pt-purge-fk-20261024-v2/base152/0118_topup_notice_delivery.sql": {
+      "bytes": 717,
+      "sha256": "5c0a44b1800b1082a9819b37c2eb33eb063610196c0b38ef14ace012aa49a7aa"
+    },
+    "pt-purge-fk-20261024-v2/base152/0119_vol_drive_log.sql": {
+      "bytes": 1648,
+      "sha256": "a5d071e401ca45005a9fc31a694758a0a2d1caee6257b75774a963744f1dbcff"
+    },
+    "pt-purge-fk-20261024-v2/base152/0120_vol_mount_pinned_commit.sql": {
+      "bytes": 63,
+      "sha256": "3deae16cf3d252513043b5d800e1d2673108ffed889335cc2fd60cd4ada0269f"
+    },
+    "pt-purge-fk-20261024-v2/base152/0121_backfill_child_sandbox_region.sql": {
+      "bytes": 900,
+      "sha256": "239a91a9b0a317bc5e6a02bc70d56b7325187e4683696384456131d3b4f9dbdb"
+    },
+    "pt-purge-fk-20261024-v2/base152/0122_vol_drive_log_inline.sql": {
+      "bytes": 151,
+      "sha256": "fc430a597457e8c856be09a510bbcc83636e068257f04b2b6b3f4767708638d7"
+    },
+    "pt-purge-fk-20261024-v2/base152/0123_volumes_org_live_id_idx.sql": {
+      "bytes": 384,
+      "sha256": "04260ff5c186226ac4d41ea01111f16ed11ade55cbb16e4fbf3d25b856930f8c"
+    },
+    "pt-purge-fk-20261024-v2/base152/0124_volume_org_usage.sql": {
+      "bytes": 3640,
+      "sha256": "4a1e143628b2e67b88ba2b1eb9edfa7199085502519fdd8332ea6ed84c6ae0ad"
+    },
+    "pt-purge-fk-20261024-v2/base152/0125_cache_node_insight.sql": {
+      "bytes": 668,
+      "sha256": "63974eaf9c301e2388c1c54fcecb0df38a8a91e01a7382c3bd3de2dfa483e4c2"
+    },
+    "pt-purge-fk-20261024-v2/base152/0126_l2_tier_class_cause.sql": {
+      "bytes": 3733,
+      "sha256": "89834f5cceddd9b083e25c3e108597fb5f94113c8b71b933604a0a5afd6e270a"
+    },
+    "pt-purge-fk-20261024-v2/base152/0127_vol_swept_bytes.sql": {
+      "bytes": 786,
+      "sha256": "dfa390180de4ccb00939d11ced1cc667331667dafdaffeffe00165a690ad714d"
+    },
+    "pt-purge-fk-20261024-v2/base152/0128_archived_billable_since.sql": {
+      "bytes": 651,
+      "sha256": "d280ec6943d404edc2935263a001478901718c024965c5544ee58199d1a93a5a"
+    },
+    "pt-purge-fk-20261024-v2/base152/0129_period_org_volume_accrued.sql": {
+      "bytes": 100,
+      "sha256": "daf9c25de6427b2dd03016e48c132a4ff1dabb37801cc428b39ef46c83260201"
+    },
+    "pt-purge-fk-20261024-v2/base152/0130_volume_created_by.sql": {
+      "bytes": 728,
+      "sha256": "df6640b69087fc69f17d68de5ab0e4ee1cba363b8a0167a4fd3f5ea9b50c09ac"
+    },
+    "pt-purge-fk-20261024-v2/base152/0131_archived_tombstone_billable_since.sql": {
+      "bytes": 1192,
+      "sha256": "c86a05053a51997f216d9a673b08233d5ef102ab8edd952d08a52068ad0f3ff3"
+    },
+    "pt-purge-fk-20261024-v2/base152/0132_request_journal.sql": {
+      "bytes": 438,
+      "sha256": "997e7295975021eaf7aa31dbb7148acf2005a4573bc67d7f6117786f0d47d38a"
+    },
+    "pt-purge-fk-20261024-v2/base152/0133_meter_egress_builds_snapshots.sql": {
+      "bytes": 1297,
+      "sha256": "e564b13cf3c500679fd155b2a83e14173b555d5b4fd119520d4a4ea0db899d9b"
+    },
+    "pt-purge-fk-20261024-v2/base152/0134_settlement_next_attempt.sql": {
+      "bytes": 94,
+      "sha256": "80dcac74419ffcd7ba5c32d39098044e9eb5f26896cc903aa89ad6f1641d27e0"
+    },
+    "pt-purge-fk-20261024-v2/base152/0135_host_pools.sql": {
+      "bytes": 2314,
+      "sha256": "366be428ce6981d3bdf68226ba521dbe1a4aa35c1a97d89c4074c7f2aa7da918"
+    },
+    "pt-purge-fk-20261024-v2/base152/0136_guest_kernel.sql": {
+      "bytes": 131,
+      "sha256": "ed357b26b9bc73664f2fb04a31ee84499636c2e8d83e04e683d8cd631747b9d1"
+    },
+    "pt-purge-fk-20261024-v2/base152/0137_sandbox_env_derived.sql": {
+      "bytes": 1408,
+      "sha256": "5d10c578a44366ad7be49421a2b29360995334b2085f86a1250f1b5160639f94"
+    },
+    "pt-purge-fk-20261024-v2/base152/0138_vol_drive_log_subdir.sql": {
+      "bytes": 85,
+      "sha256": "359605e70351f40c0db7b9e2f82353d6a1f70188c6eac0ad404ba37d3194d74e"
+    },
+    "pt-purge-fk-20261024-v2/base152/0139_vol_sub_current.sql": {
+      "bytes": 1166,
+      "sha256": "0b1a7042ef284350cb37c0dfec5f0ed978d4e386c6075c58cc7f64b78b5bafde"
+    },
+    "pt-purge-fk-20261024-v2/base152/0140_vol_node_replicas.sql": {
+      "bytes": 2667,
+      "sha256": "6889e0ab5a9b48c2365b20a2fb3a4048568e042e3343a8b4d51a6681fc8f8016"
+    },
+    "pt-purge-fk-20261024-v2/base152/0141_volume_directory.sql": {
+      "bytes": 706,
+      "sha256": "7568a9a45d3166de4be1bccea533ef86cf4ce40a7e03ad0a5d21178135aef244"
+    },
+    "pt-purge-fk-20261024-v2/base152/0142_sandbox_spawn_admissions.sql": {
+      "bytes": 3213,
+      "sha256": "689d47aaac838b0fb41bc8e25e56baf733e4dad2376aabcd3041befa3c7c71bb"
+    },
+    "pt-purge-fk-20261024-v2/base152/0143_vol_seq_stream.sql": {
+      "bytes": 80,
+      "sha256": "6560abbf030a6e1331c6f5f6d353514cb9a75173d40cc7a57bcdd78b36b9bdc9"
+    },
+    "pt-purge-fk-20261024-v2/base152/0144_vol_chunk_catalog.sql": {
+      "bytes": 912,
+      "sha256": "b7ec948575a599d952e2a3e0bf87143f2d73e2d3c37852d8b9d092203cc9d38b"
+    },
+    "pt-purge-fk-20261024-v2/base152/0145_inference_requests.sql": {
+      "bytes": 1027,
+      "sha256": "eb29672466fcc504c86cc7014e2ced1adc6a152203d365173e076f1c1cc9bd26"
+    },
+    "pt-purge-fk-20261024-v2/base152/0146_inference_request_phases.sql": {
+      "bytes": 59,
+      "sha256": "a8e1d90d40096e05cd84df4fa608f48ecb46405a2ac67eb959d9c541af11eab8"
+    },
+    "pt-purge-fk-20261024-v2/base152/0147_auth_invalidations.sql": {
+      "bytes": 332,
+      "sha256": "eff99effce11c66c4f8789475cff0b10a664f695aebfab5e7d1a821e5fbc5ca9"
+    },
+    "pt-purge-fk-20261024-v2/base152/0148_bauth_invitation_created_at.sql": {
+      "bytes": 924,
+      "sha256": "4315297f94e8a5b2163dc59538b1904d879b4498451658f41ebb2e7cbe105af7"
+    },
+    "pt-purge-fk-20261024-v2/base152/0149_sandbox_org_live_count.sql": {
+      "bytes": 183,
+      "sha256": "2f43be9bfb85e8d145a9a64db8be5d010afb7c09b462a9b1dde5ada3fd87388c"
+    },
+    "pt-purge-fk-20261024-v2/base152/0150_cell_states.sql": {
+      "bytes": 347,
+      "sha256": "1ea5b5cf83f5c6208b4dc54acbe6bd13f0f30178f3501b51b8b010a8bc44377d"
+    },
+    "pt-purge-fk-20261024-v2/base152/0151_sandbox_cells.sql": {
+      "bytes": 166,
+      "sha256": "498548a8770050a1ae3f74c0835e9f0e902a30d60b82fb438e496851c9916012"
+    },
+    "pt-purge-fk-20261024-v2/base152/0152_sandbox_worker_associations.sql": {
+      "bytes": 194,
+      "sha256": "23f8b3f5be3ae3cf68886b2e0c55db64da708715b16a9137448b946b3aaa00e7"
+    },
+    "pt-purge-fk-20261024-v2/base152/meta/_journal.json": {
+      "bytes": 21641,
+      "sha256": "8f6b0471348f8653a87736bafca0b0ff477cbb9e57865e68f4c5a58aaf31e54c"
+    },
+    "pt-purge-fk-20261024-v2/base152-migration-readback.json": {
+      "bytes": 19766,
+      "sha256": "ed959bcaa112c3d0adec08774894fbda75625e1104602eb14eea29db68e95969"
+    },
+    "pt-purge-fk-20261024-v2/baseline-state-audit154-indexes.json": {
+      "bytes": 4673,
+      "sha256": "5003e73fd69b3969d0bd95160914e3a5b497f7d534dbb09e8d7aeefd10b639ca"
+    },
+    "pt-purge-fk-20261024-v2/baseline-state-audit154-preimages.json": {
+      "bytes": 53200,
+      "sha256": "623e776e4fddee97f2d5b82f2bfa482d4448666afaa98d6882f30d86dce1ba0d"
+    },
+    "pt-purge-fk-20261024-v2/baseline-state-audit154.json": {
+      "bytes": 220259,
+      "sha256": "5c417e84d3746c6a1dac7be2be9b67f42d70efe1e0c4797e341d1a0a96360541"
+    },
+    "pt-purge-fk-20261024-v2/baseline-state.json": {
+      "bytes": 219460,
+      "sha256": "b9099b011f75b6d5d81b92f024bfb1b7db202b6ce0f2c110beb3a1891c52b6e5"
+    },
+    "pt-purge-fk-20261024-v2/canonical-operational-baseline.json": {
+      "bytes": 10611,
+      "sha256": "8d94b0a4d5ef7533d06cb866cb63bb6521665bc7d671f17917c20fac760d0186"
+    },
+    "pt-purge-fk-20261024-v2/capture.ts": {
+      "bytes": 1064,
+      "sha256": "943b2353e52ffc46c60a270cfaa91fde20d2091fa7ba00724a9634f4719252c5"
+    },
+    "pt-purge-fk-20261024-v2/capture.ts-owned.log.json": {
+      "bytes": 499,
+      "sha256": "29a515aadc8535c0adc196accb5be743467f9cb7ed1db67b284ef8a132f0c7d8"
+    },
+    "pt-purge-fk-20261024-v2/common-audit-migrate.json": {
+      "bytes": 535,
+      "sha256": "d37293cda930b638dac55cc5ab4fa2639f2534b1ca5a9b3d857bf1e12e5eb646"
+    },
+    "pt-purge-fk-20261024-v2/common-audit-storage-model.json": {
+      "bytes": 4756,
+      "sha256": "a966c1b8f1c39d2e1ad9fa3746fe65264d4d3ec6d84a01bdd3744097788372e4"
+    },
+    "pt-purge-fk-20261024-v2/comparison-epoch-AA1.log.json": {
+      "bytes": 997,
+      "sha256": "d2162e1c82592461c6a122856cca51bbb5a24b9b8ba91ba6935d470b14f5815d"
+    },
+    "pt-purge-fk-20261024-v2/database-cleanup.json": {
+      "bytes": 130,
+      "sha256": "c8dfd339c76fd221f37f2c81639dedc1843b4e1c24068048767e31ad58437b83"
+    },
+    "pt-purge-fk-20261024-v2/delayedreadiness.json": {
+      "bytes": 490576,
+      "sha256": "ab0d9d018bcb5212b378b460a913cde4c8aa7f598d7406c53de7f2acdffe1a8a"
+    },
+    "pt-purge-fk-20261024-v2/delayedreadinessfixed.json": {
+      "bytes": 491360,
+      "sha256": "ac3804f4bd584604a140f9da4cd59382f88ee7738c9d54c9876f9dffe95777c5"
+    },
+    "pt-purge-fk-20261024-v2/eligible-preimages.json": {
+      "bytes": 6788,
+      "sha256": "3fc27c8feed5e1e30833ce3baee07e67ed9e596d300682694db997899db749d0"
+    },
+    "pt-purge-fk-20261024-v2/final-independent-model-readbacks.json": {
+      "bytes": 53003,
+      "sha256": "22e8f6a14b3d28caccdde8b4ac48fff3afcb0013c694a86b653d01e109b00683"
+    },
+    "pt-purge-fk-20261024-v2/final-pre-destruction.json": {
+      "bytes": 79,
+      "sha256": "518d4ba291192c93bc26d9aa55dfe177640bc6c04c958ffbda6f74bc6a05fdda"
+    },
+    "pt-purge-fk-20261024-v2/final-source-binding.json": {
+      "bytes": 2487,
+      "sha256": "ac5f05cdbf18052bc131c9e7602c2e718ad2138a6610da176e50225854f993f5"
+    },
+    "pt-purge-fk-20261024-v2/harness.mjs": {
+      "bytes": 17322,
+      "sha256": "0f300b406ffa6d59bc8a48ba5cfb00bc6e39368047a32856b9a600dc2dc44ab4"
+    },
+    "pt-purge-fk-20261024-v2/harness.mjs-cleanup.log.json": {
+      "bytes": 515,
+      "sha256": "3759411d089752bd99696438c84a15ea2a348a529bd2fb302b78cfafb70e726b"
+    },
+    "pt-purge-fk-20261024-v2/harness.mjs-fullbaseline-baseline-state-audit154.log.json": {
+      "bytes": 552,
+      "sha256": "f0bf1706587a505c9d846d780b8a132c73e8e975b94a784cf5852b8a7cbf4949"
+    },
+    "pt-purge-fk-20261024-v2/harness.mjs-sample-delayedreadiness.log.json": {
+      "bytes": 1049,
+      "sha256": "65091db3349f4ec03f5b3f36cfd949264b55131c19152553df3ec37e57347cb1"
+    },
+    "pt-purge-fk-20261024-v2/harness.mjs-sample-delayedreadinessfixed.log.json": {
+      "bytes": 586,
+      "sha256": "67b8e888d6741ff3aeced492ad71a27b60df3577ae374fe445a76d61608d3e04"
+    },
+    "pt-purge-fk-20261024-v2/harness.mjs-setup.log.json": {
+      "bytes": 513,
+      "sha256": "50a8cb7955e86101281a57828b3a80d18fad28286bf712fc057406d184e060ee"
+    },
+    "pt-purge-fk-20261024-v2/harness.pre-guard-scope-fix.mjs": {
+      "bytes": 16856,
+      "sha256": "dc57811840ea125e08aa419eaaea792916f443e05db76f66ba68a1f78a84a209"
+    },
+    "pt-purge-fk-20261024-v2/invalid-preparation-1.json": {
+      "bytes": 739,
+      "sha256": "7113f5e89ebffd42239d33c7de42255aef5ff69adda69976905933b677d021d5"
+    },
+    "pt-purge-fk-20261024-v2/invalid-v2-delivery-verdict.json": {
+      "bytes": 826,
+      "sha256": "3ffb32c987a9633f1f35598a31fd75e5caeb4f5cbd2916328780e113a9ba4a26"
+    },
+    "pt-purge-fk-20261024-v2/mandatory-delayed-readiness-fixed-result.json": {
+      "bytes": 1040,
+      "sha256": "c105abf14d8f7ba8afa43ea73d0b93d1bac2fbe48c7279fa974636044fc06fa1"
+    },
+    "pt-purge-fk-20261024-v2/mandatory-delayed-readiness-result.json": {
+      "bytes": 1038,
+      "sha256": "03dc3408a10585162dc1af57e73122b09dfa7f998d2b2a8f8f02bbcf92353918"
+    },
+    "pt-purge-fk-20261024-v2/migrate-base152-corrected.ts": {
+      "bytes": 1397,
+      "sha256": "822ee4c67616c71a62726602010f86e748c26b9ecb2d53525afaab3ee98b0b5c"
+    },
+    "pt-purge-fk-20261024-v2/migrate-base152-corrected.ts-owned.log.json": {
+      "bytes": 518,
+      "sha256": "4a0e8212cbe1ed93505b8749e5acc60bbcc2e93fece6102bb7d7d6d6cfe18ed6"
+    },
+    "pt-purge-fk-20261024-v2/migrate-base152.ts": {
+      "bytes": 1264,
+      "sha256": "786181b9c4baf7815dae550831a2120d31823afa07ff7b555229a48116996146"
+    },
+    "pt-purge-fk-20261024-v2/migrate-base152.ts-owned.log.json": {
+      "bytes": 1376,
+      "sha256": "cb2a19d15616e229dd366fcd92eb0866a1870e74a7bd424ce563b1672b01c54f"
+    },
+    "pt-purge-fk-20261024-v2/owned-resource-provenance.json": {
+      "bytes": 1334,
+      "sha256": "bd334d675d7ca003b5d4a383b4b1026a54750b1f051639e21ea09a91e7bbe1e1"
+    },
+    "pt-purge-fk-20261024-v2/parent-comparison-approval.json": {
+      "bytes": 737,
+      "sha256": "6ae2258b8a0cade77204799b64974ed0c5f37ca9d94cd52d6b11d7c90c163c3b"
+    },
+    "pt-purge-fk-20261024-v2/physical-cleanup-readback.json": {
+      "bytes": 1312,
+      "sha256": "1ec2d90295fb40577c173a7ec560d50b300e898e72ecc98b57e168f6ece2f0dc"
+    },
+    "pt-purge-fk-20261024-v2/precomparison-source-hash-readback.json": {
+      "bytes": 4603,
+      "sha256": "d4cd761f87a55b8e2775b8a4fdc8721d1caa159c7021226e4799d879ede84e30"
+    },
+    "pt-purge-fk-20261024-v2/preregistration-guard-scope-amendment.json": {
+      "bytes": 1709,
+      "sha256": "fa69152bead6a0425b65b9a72120f4da42f03950989f6521adf1a8962c7b044e"
+    },
+    "pt-purge-fk-20261024-v2/preregistration.json": {
+      "bytes": 3939,
+      "sha256": "1b53f831b2e63c5669b6cd2b219975a4da45d4417d8d86db84a7db18dd85379f"
+    },
+    "pt-purge-fk-20261024-v2/production-query-audit154.json": {
+      "bytes": 2451,
+      "sha256": "de4536fbd3c74fcc697d204939c87c26ead6d10ed19171f9a932bd4545caefca"
+    },
+    "pt-purge-fk-20261024-v2/run-comparisons.py": {
+      "bytes": 2150,
+      "sha256": "027692a22226b12ee2ade215047dfe7a686b24c90fc496003fd79a599fccd818"
+    },
+    "pt-purge-fk-20261024-v2/seed-audit-storage.ts": {
+      "bytes": 1929,
+      "sha256": "a9bdc5b5b736b6bd4907fcf42385bd968c595462eeaed35b109f7ff3c8fa5061"
+    },
+    "pt-purge-fk-20261024-v2/seed-audit-storage.ts-owned.log.json": {
+      "bytes": 511,
+      "sha256": "ca497b6edf0b3d6bbd027e01307cf6f2eaee5c344ae0d5642b55708397d44104"
+    },
+    "pt-purge-fk-20261024-v2/setup.json": {
+      "bytes": 237939,
+      "sha256": "0297217a47746fd5c1431bd09d063653d54152bc4d734e7f4ac31f0506b0039f"
+    },
+    "pt-purge-fk-20261024-v2/sha256-manifest.json": {
+      "bytes": 29990,
+      "sha256": "25dd2177a874bc09829ff4394c76bbb00b44846c27f315fbbd923189aa234f26"
+    },
+    "pt-purge-fk-20261024-v2/wait-approval.py": {
+      "bytes": 605,
+      "sha256": "0719500a885e9bf8d4d2c003ef9dedbf3635b0dd046dabc9cd1f663685fd7ef7"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0000_baseline.sql": {
+      "bytes": 23427,
+      "sha256": "0eb5b4affb0a79b1330241937e98be2b48b601668b322b78a6ec92923e6784dc"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0001_app_config.sql": {
+      "bytes": 186,
+      "sha256": "2a8db52a832f69a4bd296a377e19e16d95abaed50bbcaf08d87557a5c333c04a"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0002_host_proxy_reachable.sql": {
+      "bytes": 186,
+      "sha256": "957baf3123bb47767d3bf679dfff1b3c8da5442c68d6992713529caddf8fe363"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0003_sandbox_runtime.sql": {
+      "bytes": 92,
+      "sha256": "e87076e3e19bca029b18df901688685228348d24804b22cf22fc1d327f047d63"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0004_sandbox_name.sql": {
+      "bytes": 503,
+      "sha256": "a5b54164ef6513b6a4a817480c52c15ed4c122a7ba910afe724d53d0bebb86d5"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0005_leader_lease.sql": {
+      "bytes": 283,
+      "sha256": "821368b1d377f743fe2b494a28faa70b7979d2dbc10dd4fab0b6e5c4fe64cb1c"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0006_reconcile_drift.sql": {
+      "bytes": 1073,
+      "sha256": "f2cd76492943845042e0e3212e235795def84e2238afabbe36ebfc96b1667443"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0007_noisy_catseye.sql": {
+      "bytes": 2329,
+      "sha256": "de20a72e9f98ea5af5fd47e9aad32e5cd668ce68bd48c8f074aae889e6234a18"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0008_org_spend_limits.sql": {
+      "bytes": 491,
+      "sha256": "1a99ddbd7c3faa5ff083a587bb824d21aa9b9b3a03084e0813d062ec42c5eb21"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0009_user_avatar.sql": {
+      "bytes": 493,
+      "sha256": "7e911fb69672d71f88bb81e72aa8ee0d844b01a92ea85e3244c11856a53bb144"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0010_per_user_spend_limits.sql": {
+      "bytes": 1066,
+      "sha256": "9eeb0ce904f9dc7a4a76dd5557d78ef3bd1bdadd06e52b4e3c20121ecb2aede8"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0011_audit_actor_status_source.sql": {
+      "bytes": 568,
+      "sha256": "21f486d8fa7edac0c0b426bbb1410701d84cf2b3ed88c448ec5edf4003b0e27b"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0012_rename_competitor_reference.sql": {
+      "bytes": 592,
+      "sha256": "c7bc200d6276d0923457c61a84544176c593b61af3eb2fedee326ce44cc36c79"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0013_template_name_per_org.sql": {
+      "bytes": 1603,
+      "sha256": "265c49bbeba7e9497e6ee6c6b5d3997b7eee255e54c10fa564959426be8c8174"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0014_apps.sql": {
+      "bytes": 1984,
+      "sha256": "4af2e0c5f9f5cd7ec273c728581eeb350dd5e61213ca10bd1e1701c763185463"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0015_git_connections.sql": {
+      "bytes": 997,
+      "sha256": "0bc03f60c26809fe48b3908e317634603fb9178f5cb8c67987c23d777f2ff26c"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0016_apikey_expiry.sql": {
+      "bytes": 323,
+      "sha256": "2b696e979ab04fd4a741606cf3b89724e3ed46eb6a53e5d635744e079746ea11"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0017_many_silvermane.sql": {
+      "bytes": 514,
+      "sha256": "4c430a83e24d5f9856d8120d578aa70e947be3f61a71efe880c2ae49e3cc79a3"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0018_backfill_sandbox_region.sql": {
+      "bytes": 1162,
+      "sha256": "1a2fc2a26b61619684351b95f0534de40aa0cbf8e0e86e860f105b9b578a1f97"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0019_drop_sandbox_type.sql": {
+      "bytes": 1033,
+      "sha256": "0cb847ac16fb64cbd764e7fc0a29b9c6fc5c651559a1905ef8e88c5e920ca891"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0020_build_progress.sql": {
+      "bytes": 675,
+      "sha256": "a009d35d38952d0518a2443cd40be0cfccfa8ceb4053fa55d726e748efa5f194"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0021_sandbox_idempotency_keys.sql": {
+      "bytes": 1143,
+      "sha256": "1c768f000cf69c47c8e5b7e8da988895a124f181efd4e64363436da7629923c7"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0022_open_layla_miller.sql": {
+      "bytes": 7604,
+      "sha256": "de07be0b8ea8e3b42702a574ccd76fdbd6cbd8e96166ab397543a03900c573aa"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0023_build_lifecycle_heartbeat.sql": {
+      "bytes": 818,
+      "sha256": "ab87b29ef1a357f386cc22a0549b4a41ee7cf3a22fbe41e7c6f4fae73ab4865e"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0024_calm_vindicator.sql": {
+      "bytes": 10703,
+      "sha256": "0ace7cafb6803bc9b43b6abb7afaf7f83c8c27a65a403b306680c24f27297236"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0025_noisy_lady_ursula.sql": {
+      "bytes": 2111,
+      "sha256": "cf0c3bdeece60eb7c92f2518a98755e81a4b92b2a75d01c6f2028942c3f1000b"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0026_overconfident_khan.sql": {
+      "bytes": 822,
+      "sha256": "c6b2839352514b34de9aa99d22febfa3f7e589f212ce6b6078d1b246d65c97c9"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0027_absent_thena.sql": {
+      "bytes": 488,
+      "sha256": "9012ea6eaf18cfe33abc9ec2c549332bd0bc29ff998998e150fc6b511deb4035"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0028_awesome_mystique.sql": {
+      "bytes": 902,
+      "sha256": "3392814912bcc1f3385391c61c3d91adcd7e9596fc26479addc460d24ee81119"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0029_mean_blackheart.sql": {
+      "bytes": 323,
+      "sha256": "72550895a4920f80b23d610432bf595b054bec577cd27465721c2bf900e79b81"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0030_exotic_matthew_murdock.sql": {
+      "bytes": 257,
+      "sha256": "d64bb5a7bbe7cb455fc9b2169e55b05820d00c098a343edf212a9d3a70aa128d"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0031_late_captain_britain.sql": {
+      "bytes": 1545,
+      "sha256": "e12144ab40dbb7f548ebb06db6ea13a4e4c01f47eeb434125f4f7c9e9d4d1e0e"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0032_supreme_kronos.sql": {
+      "bytes": 1443,
+      "sha256": "df6c67394fd82e230d446152e94c9839487c9d3052dbe7cf6eb8b40c4d18b713"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0033_ordinary_puma.sql": {
+      "bytes": 575,
+      "sha256": "b5a97a96a3210c13ee64522ffdedbe8063e75515095a7e29f4b1dc39a5af5bbb"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0034_true_dorian_gray.sql": {
+      "bytes": 1096,
+      "sha256": "c246c29acc94d1da2b3f751007c967f062fe813ffb16694ceb282a1f0d17e845"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0035_kind_maverick.sql": {
+      "bytes": 4175,
+      "sha256": "fd2333954da54e2b18b5360bf5509e60f80fe30ac42e44def6f8988294d447d5"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0036_sticky_falcon.sql": {
+      "bytes": 1485,
+      "sha256": "2bd645d33d17b473e083c75c9ae2257684c07e1fab1af0223d602c1653f4928f"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0037_amusing_lake.sql": {
+      "bytes": 177,
+      "sha256": "224e2115a06c0daf52786e928f8f2d7de94a124efe7aeb0a0f20591f500ea19f"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0038_natural_sleeper.sql": {
+      "bytes": 4139,
+      "sha256": "c8b406306019ebd98f6775fe2660925d099993d96b6952b9d3353c69e1a19c01"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0039_lively_blazing_skull.sql": {
+      "bytes": 61,
+      "sha256": "9309e85659037556545fd452f5e128f77fc0cf74a083309bdbffbb162ed22e6e"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0040_abnormal_flatman.sql": {
+      "bytes": 1758,
+      "sha256": "d17c138c52f154f0220c683819f8302b74945a2879cdf1b9210fd867883b183e"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0041_curly_punisher.sql": {
+      "bytes": 72,
+      "sha256": "e32acc2f0b4a364a97ed2f34337208cffd7638b33baaaf0fb3ce855759461db3"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0042_panoramic_wilson_fisk.sql": {
+      "bytes": 4490,
+      "sha256": "866c51cae223134d0a46b219a4d107c2be1b35bd014e247afc8653254234298f"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0043_eminent_photon.sql": {
+      "bytes": 1796,
+      "sha256": "c5d388efcb9a1dd1750092e0be59091648300ad35fee7aa7a82fb355dff34d3a"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0044_numerous_kylun.sql": {
+      "bytes": 562,
+      "sha256": "b14cd4541897875c54b001a2398bf68eb6b3fa8fc0d52634f76b3a036be95e1e"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0045_gigantic_steel_serpent.sql": {
+      "bytes": 554,
+      "sha256": "ebb5d450574b42e0eb1ba961f1a4e0ce985387a2fabdcdcdb9378c23ad8faad6"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0046_hard_delete_ledger.sql": {
+      "bytes": 11266,
+      "sha256": "956ff4e53d831effeb2b8e599b13ba1347d29d22b8f1b5ef3d92059fd9446785"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0047_refuse_sandbox_truncate.sql": {
+      "bytes": 7750,
+      "sha256": "b1d49cf1de7c920293547ca72653d633f1a3b9c6e4803bc5ce47e6286c621efe"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0048_heal_failed_start_voided_stop_snaps.sql": {
+      "bytes": 20855,
+      "sha256": "2b6071bbf9b95ed38551acfc0c54de83fbc49c648827ad912704e2be006227e1"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0049_regional_l2_cache.sql": {
+      "bytes": 4075,
+      "sha256": "c2720d16eaa8e32e599d83572f7d702e450ad65b6b2a0a5aee4a35910631a095"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0050_regional_l2_cache_onboarding.sql": {
+      "bytes": 1293,
+      "sha256": "7f97901779b584352bb50fce3dc59d244faf5942d1e67ad4dd130e2e6831d6bf"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0051_sandbox_lifecycle_claimed_at.sql": {
+      "bytes": 314,
+      "sha256": "4d22f4a2c201ecf9353ca9065ba22fa64ed1f6d51229afdd848ff09abd8021c3"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0052_shared_volumes.sql": {
+      "bytes": 4479,
+      "sha256": "aa60c5ed7c9f51b48a23042b2fd835774727d2ea97e59606c0bba72f8c093b8c"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0053_volume_name_not_null.sql": {
+      "bytes": 322,
+      "sha256": "1807d0844575d58e04e8fc814085c314296ee8dee799a4c5369b73f30675d052"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0054_snapshot_volume_attachment_manifests.sql": {
+      "bytes": 534,
+      "sha256": "0fc6f8b5697d6dc6046dbaf2cf6cdf6e15905e466600dd99fbdb07f70d946e61"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0055_volume_snapshots_usage.sql": {
+      "bytes": 1972,
+      "sha256": "602dac69910ddbc2fbbd02fc6614e1b1b7519aca79a14490f06597a729674dec"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0056_volume_snapshot_operations.sql": {
+      "bytes": 838,
+      "sha256": "9f0ef5de64da491309093391649dc0630bf8f4ebaa40243e2d2218a9faa69bfd"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0057_volume_name_default_cleanup.sql": {
+      "bytes": 558,
+      "sha256": "de132cfdd277d768f59702ddcd1a1c47f26ccd6e14aace4795c8f13beef6d781"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0058_volume_snapshot_run_fencing.sql": {
+      "bytes": 275,
+      "sha256": "b373f3d8d724afc39f48bbb85bb1c0add5dcfc66d22ef6dbd1571de1d4d395ea"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0059_volume_attachment_command_fencing.sql": {
+      "bytes": 455,
+      "sha256": "67a1ab88b25a476001989a8dacc4d3efe39b8a9f1788bc4989ae8b27ee598fe8"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0060_shared_volume_hard_limits.sql": {
+      "bytes": 2853,
+      "sha256": "5b44ef5a562bcb8d2ccf9b03363b6236607ec96c0e4f0b07bf6ba6a477f88700"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0061_shared_volume_host_capability.sql": {
+      "bytes": 761,
+      "sha256": "e082eb2e39fa6980492fa0ab8bb51a3cb52b9ff81a28a81e259d091ba7b41ba1"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0062_shared_volume_storage_binding.sql": {
+      "bytes": 716,
+      "sha256": "08f7d4fdc420e25d9767cebba8ece21b10abeb380ccccf5da67aec3811e8771a"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0063_local_volume_limits.sql": {
+      "bytes": 4908,
+      "sha256": "ba5ce82ac2741e75ae16d6af5151f8e09d7041160f8bbd9b895e98638f9f6b4a"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0064_shared_volume_write_gateway_capability.sql": {
+      "bytes": 531,
+      "sha256": "46d73c07e03bf30492f9a079b355e1f6cfffd00f1009c3e91e8d70cc773e9800"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0065_shared_volume_write_gateway_ledger.sql": {
+      "bytes": 10296,
+      "sha256": "f97904357a74ec50e48cd6e30b94b274f869c1b52b13790bcb30ceab6940a503"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0066_juicefs_shared_volumes.sql": {
+      "bytes": 104483,
+      "sha256": "6c9616c84f6c7d911f4d4f1d28c30b9a663d75196e2f3271db1701927372fa75"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0067_juicefs_recovery_epoch_requires_bootstrap.sql": {
+      "bytes": 2479,
+      "sha256": "f4ff8f13f282a83f7dd8a48fba2b818ca5b2b86160ee82b8acad412d74ed8b90"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0068_schema_snapshot_resync.sql": {
+      "bytes": 959,
+      "sha256": "9073157377684cba6179ab90787f63d535b497d8c4aa729e9bffb17dc74ba0ad"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0069_sandbox_worker.sql": {
+      "bytes": 49,
+      "sha256": "2ff5e34bdb0b03082b6e21392ce495fd227bfcc288e50959ed855bdbd9bb87e4"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0070_request_watermarks.sql": {
+      "bytes": 588,
+      "sha256": "4974eed9edf2db5f642b76b8d81f04af944a15533e12988ecc8410a23a676172"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0071_request_policy_identity.sql": {
+      "bytes": 179,
+      "sha256": "0b93a6b3f1be054743e5050a5c03aaa3e9b63086ceeb923a8a0a80e7662cb640"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0074_compact_usage_segments.sql": {
+      "bytes": 4063,
+      "sha256": "7cf8ef5c62227c036fa5853682e2814b5f59781db18829c91d04458415476f29"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0082_billing_writer_fence.sql": {
+      "bytes": 9765,
+      "sha256": "5efef1cc75b65b9f435c4a3bc5f742927d158118214b3c0ff06fe58ba4c67ee1"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0083_billing_fence_enable_always.sql": {
+      "bytes": 1505,
+      "sha256": "8ce41acb318f90e6ad9b4ff20f38b76d035b50dc380d71a1b44bbcd56ab2995b"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0084_billing_fence_storage_columns.sql": {
+      "bytes": 235,
+      "sha256": "cf2e915faa07e951392371e0e8e72f6637289b2120063066f0af92be78348fa5"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0085_billing_fence_storage_null.sql": {
+      "bytes": 3780,
+      "sha256": "04a259892fb6f01426b4913d34f1d801d4374b82d62f2fdc981dc4e87ea1ad98"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0086_usage_export_outbox.sql": {
+      "bytes": 3076,
+      "sha256": "8c0f7681fd786541bc6e8748e96e5f8e26d0a9a8b7fa0e2429a7c60016f8eabd"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0087_usage_export_retention.sql": {
+      "bytes": 1302,
+      "sha256": "a05ed8ae6970cef1a6c80da8cb1341698de4dc82a642f729bdb8bc11782334a4"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0088_juicefs_recovery_handoffs.sql": {
+      "bytes": 2451,
+      "sha256": "96ba05209ef323f9c9617a18cd032514289e865a29314e63b61f829bca7d546a"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0089_juicefs_transport_closures.sql": {
+      "bytes": 3789,
+      "sha256": "7be92673fb9e3e573a3304601efe46dd5cf81b8a3097279358db33ece1bd6fb8"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0090_juicefs_transport_closure_live_witness.sql": {
+      "bytes": 903,
+      "sha256": "ba85c2854ac993af9d36b06fcd96bd372bf131ae6fbf653d8b4663514f682962"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0091_juicefs_transport_closure_freeze.sql": {
+      "bytes": 488,
+      "sha256": "962be7f906ac34a615017994304d72b27f39eec9bb687492ec8b9d88c0e83f5b"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0092_juicefs_runtime_recovery_abort.sql": {
+      "bytes": 563,
+      "sha256": "a65fed4c702fe1f5f7b8c9dffb4b5ef6af758af21a5a2fad2284965d51f5c6de"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0093_juicefs_transport_closure_supersede.sql": {
+      "bytes": 2197,
+      "sha256": "bba3bab08a5b68d02bd893962979406582f3ab539dbdd069b9173439c99b2c4e"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0094_juicefs_recovery_participants.sql": {
+      "bytes": 3746,
+      "sha256": "0b3c48fff5becc4bb22628cf0ba0cdfa8f56226015e29bd0985235da5ddf6ef1"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0095_juicefs_recovery_obligation_kinds.sql": {
+      "bytes": 871,
+      "sha256": "ec323932b77591516606a016be023d608984c4456af5a42bc7ea002bc613024b"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0096_juicefs_recovery_rounds.sql": {
+      "bytes": 2127,
+      "sha256": "7c46d125072adb590bf2cd091060691786494f185160a7b82598e143df7c06d2"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0097_juicefs_recovery_maintenance_gate.sql": {
+      "bytes": 1071,
+      "sha256": "3c9454b7a8f0a063cc4616bc9f07e8dcd74f0660a7db6a7581a38326638f9809"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0098_juicefs_recovery_absence_evidence.sql": {
+      "bytes": 10664,
+      "sha256": "305693ed617afca9ed8cf9f5ff95661674c917db62f74c0c2e55a182b80c8c0d"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0099_schema_snapshot_resync.sql": {
+      "bytes": 670,
+      "sha256": "93c4a24e4b1470566b92a69f79a5340ad2b04d647ad185d723e4d28642eb49c1"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0100_juicefs_usage_batch_capability.sql": {
+      "bytes": 82,
+      "sha256": "503d0a24b6a9da58abeac51c5b722aea0a8cc41e0da38cc71cb7d90eeaabca09"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0101_snap_refs_capture_token.sql": {
+      "bytes": 66,
+      "sha256": "ac18f086307ae46f3125b7031f9a276cd4777c9e7594f2ebf813a66292d7905b"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0102_sandbox_billable_since.sql": {
+      "bytes": 1271,
+      "sha256": "e32aaa2eb3c2f314021417db2d37203569f618c6c0a80e822e24bb72969f3b97"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0103_storage_nodes.sql": {
+      "bytes": 6451,
+      "sha256": "2e316da37ab099eba4ecc7ba3407eae3b89b80102e1042d589ffb988a6aeec11"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0104_volume_product_kind.sql": {
+      "bytes": 761,
+      "sha256": "bfef940c3c7a29e97a03ab526025db444eeb00d98bb0602d491e50d85d3f93ad"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0105_volume_barriers.sql": {
+      "bytes": 3345,
+      "sha256": "3afd91c5cafcdd77974d569ac19b5585b470838680433e4b4aba00bddeff3f5c"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0106_node_cache_generation.sql": {
+      "bytes": 1134,
+      "sha256": "2acb0b6cdd4c5a02d5bdcfa33ade0186f8892e222fb0704c014e5bf8b3d08ec6"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0107_host_cas_tier_stats.sql": {
+      "bytes": 2337,
+      "sha256": "9fa6ba93a5c33116fbc22dd4dfcad121b45c92a94c7e57ac9cf2f98d8780e834"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0108_volume_metering.sql": {
+      "bytes": 10810,
+      "sha256": "093d6750ab348a6b304970719d8534814fc4af1c2837c91217b050f55cd816ad"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0109_juicefs_environment_namespaces.sql": {
+      "bytes": 3033,
+      "sha256": "fa696c24d61d7c93a60fd6a0f18f56934e23bb868f08e2af33731084ef57356d"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0110_multiregion_tables.sql": {
+      "bytes": 2497,
+      "sha256": "c8312a9fd9ffb22eb2f3deadb31d622a2b20c72d94429095156facceddb9cbfa"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0111_vol_v1.sql": {
+      "bytes": 14319,
+      "sha256": "65ae1fa459f42197cc882c2ec93302cb80dcf7abd67e87c7d2329914f13208fc"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0112_vol_v1_hardening.sql": {
+      "bytes": 5048,
+      "sha256": "da00a338981b2159d5dee801371f5c77a730c7c2fa6bdffb9afa4b955def8edf"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0113_vol_v1_hardening_2.sql": {
+      "bytes": 2187,
+      "sha256": "25ad449a5219b245ab33c766a0d7f0f953b054cfa98965bcb3680691765d4d84"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0114_vol_fast_commit.sql": {
+      "bytes": 5769,
+      "sha256": "57f86ef80f64ed37d84efe67750b0c63fcc00363b352b55fbd69dc15ee40bd0c"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0115_host_unarchive_refs_v.sql": {
+      "bytes": 77,
+      "sha256": "34ce3a3abd4f6f293c4bb8e10292de950df4d018b029f2e78e495205543be99b"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0116_vol_sync_mode.sql": {
+      "bytes": 347,
+      "sha256": "bfc2d2b94f39ee6d929740a15468d44f8727e9eafe541dc6a4230e9cbedf135e"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0117_sandbox_auto_resume.sql": {
+      "bytes": 449,
+      "sha256": "508a1df01d00e3ab121b4334a7776cd70f2fadd8b27e80c734925bd54b354424"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0118_topup_notice_delivery.sql": {
+      "bytes": 717,
+      "sha256": "5c0a44b1800b1082a9819b37c2eb33eb063610196c0b38ef14ace012aa49a7aa"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0119_vol_drive_log.sql": {
+      "bytes": 1648,
+      "sha256": "a5d071e401ca45005a9fc31a694758a0a2d1caee6257b75774a963744f1dbcff"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0120_vol_mount_pinned_commit.sql": {
+      "bytes": 63,
+      "sha256": "3deae16cf3d252513043b5d800e1d2673108ffed889335cc2fd60cd4ada0269f"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0121_backfill_child_sandbox_region.sql": {
+      "bytes": 900,
+      "sha256": "239a91a9b0a317bc5e6a02bc70d56b7325187e4683696384456131d3b4f9dbdb"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0122_vol_drive_log_inline.sql": {
+      "bytes": 151,
+      "sha256": "fc430a597457e8c856be09a510bbcc83636e068257f04b2b6b3f4767708638d7"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0123_volumes_org_live_id_idx.sql": {
+      "bytes": 384,
+      "sha256": "04260ff5c186226ac4d41ea01111f16ed11ade55cbb16e4fbf3d25b856930f8c"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0124_volume_org_usage.sql": {
+      "bytes": 3640,
+      "sha256": "4a1e143628b2e67b88ba2b1eb9edfa7199085502519fdd8332ea6ed84c6ae0ad"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0125_cache_node_insight.sql": {
+      "bytes": 668,
+      "sha256": "63974eaf9c301e2388c1c54fcecb0df38a8a91e01a7382c3bd3de2dfa483e4c2"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0126_l2_tier_class_cause.sql": {
+      "bytes": 3733,
+      "sha256": "89834f5cceddd9b083e25c3e108597fb5f94113c8b71b933604a0a5afd6e270a"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0127_vol_swept_bytes.sql": {
+      "bytes": 786,
+      "sha256": "dfa390180de4ccb00939d11ced1cc667331667dafdaffeffe00165a690ad714d"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0128_archived_billable_since.sql": {
+      "bytes": 651,
+      "sha256": "d280ec6943d404edc2935263a001478901718c024965c5544ee58199d1a93a5a"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0129_period_org_volume_accrued.sql": {
+      "bytes": 100,
+      "sha256": "daf9c25de6427b2dd03016e48c132a4ff1dabb37801cc428b39ef46c83260201"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0130_volume_created_by.sql": {
+      "bytes": 728,
+      "sha256": "df6640b69087fc69f17d68de5ab0e4ee1cba363b8a0167a4fd3f5ea9b50c09ac"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0131_archived_tombstone_billable_since.sql": {
+      "bytes": 1192,
+      "sha256": "c86a05053a51997f216d9a673b08233d5ef102ab8edd952d08a52068ad0f3ff3"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0132_request_journal.sql": {
+      "bytes": 438,
+      "sha256": "997e7295975021eaf7aa31dbb7148acf2005a4573bc67d7f6117786f0d47d38a"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0133_meter_egress_builds_snapshots.sql": {
+      "bytes": 1297,
+      "sha256": "e564b13cf3c500679fd155b2a83e14173b555d5b4fd119520d4a4ea0db899d9b"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0134_settlement_next_attempt.sql": {
+      "bytes": 94,
+      "sha256": "80dcac74419ffcd7ba5c32d39098044e9eb5f26896cc903aa89ad6f1641d27e0"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0135_host_pools.sql": {
+      "bytes": 2314,
+      "sha256": "366be428ce6981d3bdf68226ba521dbe1a4aa35c1a97d89c4074c7f2aa7da918"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0136_guest_kernel.sql": {
+      "bytes": 131,
+      "sha256": "ed357b26b9bc73664f2fb04a31ee84499636c2e8d83e04e683d8cd631747b9d1"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0137_sandbox_env_derived.sql": {
+      "bytes": 1408,
+      "sha256": "5d10c578a44366ad7be49421a2b29360995334b2085f86a1250f1b5160639f94"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0138_vol_drive_log_subdir.sql": {
+      "bytes": 85,
+      "sha256": "359605e70351f40c0db7b9e2f82353d6a1f70188c6eac0ad404ba37d3194d74e"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0139_vol_sub_current.sql": {
+      "bytes": 1166,
+      "sha256": "0b1a7042ef284350cb37c0dfec5f0ed978d4e386c6075c58cc7f64b78b5bafde"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0140_vol_node_replicas.sql": {
+      "bytes": 2667,
+      "sha256": "6889e0ab5a9b48c2365b20a2fb3a4048568e042e3343a8b4d51a6681fc8f8016"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0141_volume_directory.sql": {
+      "bytes": 706,
+      "sha256": "7568a9a45d3166de4be1bccea533ef86cf4ce40a7e03ad0a5d21178135aef244"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0142_sandbox_spawn_admissions.sql": {
+      "bytes": 3213,
+      "sha256": "689d47aaac838b0fb41bc8e25e56baf733e4dad2376aabcd3041befa3c7c71bb"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0143_vol_seq_stream.sql": {
+      "bytes": 80,
+      "sha256": "6560abbf030a6e1331c6f5f6d353514cb9a75173d40cc7a57bcdd78b36b9bdc9"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0144_vol_chunk_catalog.sql": {
+      "bytes": 912,
+      "sha256": "b7ec948575a599d952e2a3e0bf87143f2d73e2d3c37852d8b9d092203cc9d38b"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0145_inference_requests.sql": {
+      "bytes": 1027,
+      "sha256": "eb29672466fcc504c86cc7014e2ced1adc6a152203d365173e076f1c1cc9bd26"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0146_inference_request_phases.sql": {
+      "bytes": 59,
+      "sha256": "a8e1d90d40096e05cd84df4fa608f48ecb46405a2ac67eb959d9c541af11eab8"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0147_auth_invalidations.sql": {
+      "bytes": 332,
+      "sha256": "eff99effce11c66c4f8789475cff0b10a664f695aebfab5e7d1a821e5fbc5ca9"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0148_bauth_invitation_created_at.sql": {
+      "bytes": 924,
+      "sha256": "4315297f94e8a5b2163dc59538b1904d879b4498451658f41ebb2e7cbe105af7"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0149_sandbox_org_live_count.sql": {
+      "bytes": 183,
+      "sha256": "2f43be9bfb85e8d145a9a64db8be5d010afb7c09b462a9b1dde5ada3fd87388c"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0150_cell_states.sql": {
+      "bytes": 347,
+      "sha256": "1ea5b5cf83f5c6208b4dc54acbe6bd13f0f30178f3501b51b8b010a8bc44377d"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0151_sandbox_cells.sql": {
+      "bytes": 166,
+      "sha256": "498548a8770050a1ae3f74c0835e9f0e902a30d60b82fb438e496851c9916012"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/0152_sandbox_worker_associations.sql": {
+      "bytes": 194,
+      "sha256": "23f8b3f5be3ae3cf68886b2e0c55db64da708715b16a9137448b946b3aaa00e7"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152/meta/_journal.json": {
+      "bytes": 21641,
+      "sha256": "8f6b0471348f8653a87736bafca0b0ff477cbb9e57865e68f4c5a58aaf31e54c"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/base152-migration-readback.json": {
+      "bytes": 19766,
+      "sha256": "ed959bcaa112c3d0adec08774894fbda75625e1104602eb14eea29db68e95969"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/baseline-state-audit154-indexes.json": {
+      "bytes": 4673,
+      "sha256": "5003e73fd69b3969d0bd95160914e3a5b497f7d534dbb09e8d7aeefd10b639ca"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/baseline-state-audit154-preimages.json": {
+      "bytes": 53200,
+      "sha256": "c788a9e1582bddf28ecf61c18fe51c03f539e455bcd7857bcff1653f971bbf44"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/baseline-state-audit154.json": {
+      "bytes": 220259,
+      "sha256": "20c7c638bee243ad515dccbb82e0910580b5450a25bd030dc8e5eec01271259e"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/baseline-state.json": {
+      "bytes": 219460,
+      "sha256": "426621001bee903e1b0aeb79bb0310c415100d9626459ca0b87248af9aef0094"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/canonical-operational-baseline.json": {
+      "bytes": 10611,
+      "sha256": "8d94b0a4d5ef7533d06cb866cb63bb6521665bc7d671f17917c20fac760d0186"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/capture.ts": {
+      "bytes": 1064,
+      "sha256": "943b2353e52ffc46c60a270cfaa91fde20d2091fa7ba00724a9634f4719252c5"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/capture.ts-owned.log.json": {
+      "bytes": 513,
+      "sha256": "dd5e7dff0a00cdd0c958a7b20c462da64b1d4b0a8ace8ab7b2b765128dea9191"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/checkpoint-log-correlation.json": {
+      "bytes": 9192,
+      "sha256": "04e256734567b86924138379bae250b0620a2774a18f026fcb66ec46769cacc6"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/cohort-process-results.json": {
+      "bytes": 464,
+      "sha256": "32fa4c3dbca59679f8473c43d78bace3c626add8bd26808d5ec9ea7a5737a4e4"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/common-audit-storage-model.json": {
+      "bytes": 4756,
+      "sha256": "a966c1b8f1c39d2e1ad9fa3746fe65264d4d3ec6d84a01bdd3744097788372e4"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/common-audit-upgrade.json": {
+      "bytes": 535,
+      "sha256": "414f234b150ff8644ad6c5ec3650a30fd718b9cb09adbe489838bc8a64131b01"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/database-cleanup.json": {
+      "bytes": 87,
+      "sha256": "6e853200c4a237c9bdda9955c6c96119ac855c2c6f50ef71567e10aae04f478c"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/diagnostic-boundary-summary.json": {
+      "bytes": 30199,
+      "sha256": "ed2cb17175146bb81ee6172aacec5d75736449a9c5763587c2e30f155547b6ff"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/diagnostic-conclusion.json": {
+      "bytes": 33908,
+      "sha256": "efc2056dbad06f4d4cdee27db5937ff2a07e098963d83f2f027cb3e40f94dc8a"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/diagnostic-plan.json": {
+      "bytes": 2918,
+      "sha256": "a6f89c5a1b5f2697d3b7155ec7b9ea7c55d0b247b3e11f4e7f6018e6a8112068"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/eligible-preimages.json": {
+      "bytes": 6788,
+      "sha256": "3fc27c8feed5e1e30833ce3baee07e67ed9e596d300682694db997899db749d0"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/file_copy0.json": {
+      "bytes": 602818,
+      "sha256": "618d393ab131799ee1bfee9e5cba0b4237a9237bf391fe5914de617f4d825b6e"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/file_copy1.json": {
+      "bytes": 603249,
+      "sha256": "33b4d2024c8ae4a72c66fa8d11f1fcdae6b0a88269c152e333ca5480d3c49370"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/file_copy2.json": {
+      "bytes": 603144,
+      "sha256": "35879f074579c5ced89c8e5b7f75affa10d8aeca26d3815d244625f6c2acd103"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/final-model-readbacks.json": {
+      "bytes": 5641,
+      "sha256": "e82189fd2a88cdba968242754955c51ac6e189778eae478c7183a88e865d1980"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/final-pre-destruction.json": {
+      "bytes": 42,
+      "sha256": "67c7fcf87e70a1139682fcdacf0b53fdf4781ed60626d4296b8f2ad64cf8677d"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/frozen-diagnostic-source.json": {
+      "bytes": 1304,
+      "sha256": "49155ae7106970f0ef85dc932573b3a8b6445223b7aa667185b51794ccea2b4a"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/harness.mjs": {
+      "bytes": 16459,
+      "sha256": "e7ed83bb8e14bcbb637a550f8baca9c578efe0e165e0a4c3a9370ef51d3e8e12"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/harness.mjs-cleanup.log.json": {
+      "bytes": 529,
+      "sha256": "a88610390cca02beb0f937aaae29305a3b40aeecc745568bc873e675357b9bf1"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/harness.mjs-diagnostic-file_copy0-FILE_COPY.log.json": {
+      "bytes": 567,
+      "sha256": "0555bd8ac30bf005cb4c6ec23045921d200c69a38f5de6d14e18fdd264d1356b"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/harness.mjs-diagnostic-file_copy1-FILE_COPY.log.json": {
+      "bytes": 568,
+      "sha256": "322740c730f20582a2bc85b197e04a5816848c1e51903042e1a69448327b90dd"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/harness.mjs-diagnostic-file_copy2-FILE_COPY.log.json": {
+      "bytes": 567,
+      "sha256": "9914411e73757c55dc142183a5bee4ff17b3959f183ecb301cd44bd9a4af517c"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/harness.mjs-diagnostic-wal_log0-WAL_LOG.log.json": {
+      "bytes": 564,
+      "sha256": "246fc121146d9c06abef6d38263469dc5d59e8e7ffcf1fd9f6c14832975cffd3"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/harness.mjs-diagnostic-wal_log1-WAL_LOG.log.json": {
+      "bytes": 564,
+      "sha256": "289e20af9bda7b74b219b141836268555c0cbc5f41f571f55d6b0ea12785026e"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/harness.mjs-diagnostic-wal_log2-WAL_LOG.log.json": {
+      "bytes": 562,
+      "sha256": "9ac379a25e761988a1e6e1d0a682c5c7104d7acfe4cf8c8a63a6ea48a1720d1d"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/harness.mjs-fullbaseline-baseline-state-audit154.log.json": {
+      "bytes": 565,
+      "sha256": "375e7ef8ed30197e1b147d93b86d441dfcc9fb576e4c451fb6c197d3b4000add"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/harness.mjs-setup.log.json": {
+      "bytes": 528,
+      "sha256": "e6bcf654ef543ec7926262123ded50de8622d971dc568f1e3edb04f6ccf623da"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/migrate-base152.ts": {
+      "bytes": 1397,
+      "sha256": "4817eec8f1b16670d8b8b18f038e3373ec31587fcd58b6757db1ee13dae88e29"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/migrate-base152.ts-owned.log.json": {
+      "bytes": 522,
+      "sha256": "843441e0ce70077fc6701aaf3e9b7ded2cfc2cf61c0db111f00c4ccabb2a0ba7"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/owned-resource-provenance.json": {
+      "bytes": 666,
+      "sha256": "d1d1d4c8d493f1af1c6bd7a00f529b550bfacf5adfcc9da0a67547003053ca9d"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/physical-cleanup-readback.json": {
+      "bytes": 1312,
+      "sha256": "8e96ccefe75860003d03578f5e9415b0200be30219d0ecd6587e8ce25bbbf930"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/production-query-audit154.json": {
+      "bytes": 2451,
+      "sha256": "de4536fbd3c74fcc697d204939c87c26ead6d10ed19171f9a932bd4545caefca"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/seed-audit-storage.ts": {
+      "bytes": 1929,
+      "sha256": "d80ccc7a70805170526ce61592c297c66067b88fea2ffb6ad9d2fda0444d6c4c"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/seed-audit-storage.ts-owned.log.json": {
+      "bytes": 524,
+      "sha256": "485794c24ad01a0ec07fb8d626b357cf716ad4fbd4b403369e6933eb0a058bd6"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/server-logs-after.json": {
+      "bytes": 11986,
+      "sha256": "11882dc1146d01a7a02e402fb824157bd6181d60e0f8c0aeaa0cc5e4bfd31aa6"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/server-logs-before.json": {
+      "bytes": 6268,
+      "sha256": "235cd477691a74ab7a237061ca711983118789fd39c413ea00247199f42e7667"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/setup.json": {
+      "bytes": 237939,
+      "sha256": "d6dbdc128a15bb20826f25b83578e97e4dfd2c0700d5bfcb0c296d64bb5fd72d"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/sha256-manifest.json": {
+      "bytes": 30141,
+      "sha256": "2c4eace277fe25c7042a983a4a281bc6a496035e7d1c2185283be95a4a6274f2"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/stats.mjs": {
+      "bytes": 1788,
+      "sha256": "5f6002fb17a723e2351f0c21bf743a8fd3ae0f5e1e4068d4ae7f053eb85f79bb"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/unchanged-pg-settings.json": {
+      "bytes": 1286,
+      "sha256": "c2d3c7218e7eafc976f087391df158d4e206968797b04182178bcbc75bf8a449"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/wal_log0.json": {
+      "bytes": 602814,
+      "sha256": "923a5477fc51d6e307d984909500bd20d28b64746203f8c33a427faf0d0a17c5"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/wal_log1.json": {
+      "bytes": 602538,
+      "sha256": "c3fbc976e6e1a6db46ead2742f27abfcf0e70fa11f9e04e1300d1ed3c19e63cd"
+    },
+    "pt-purge-fk-20261024-clone-diagnostic/wal_log2.json": {
+      "bytes": 602552,
+      "sha256": "b283b3c6e323b3e30ae6f8edfd99a6d589513c3338ca3e9966e76dbb5411211e"
+    }
+  }
+}

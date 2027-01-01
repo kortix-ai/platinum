@@ -54,8 +54,9 @@ with `failed-start` / `lost` / `migrating` / `resuming` branches. (`apps/api/src
 | **delete** | `DELETE /:id` | Soft-delete tombstone + capacity release + final billing fragment. |
 | **files** | `GET/PUT/DELETE /:id/files`, `/files/{list,stat,mkdir,find,grep,replace,watch}` | small file ops (`?path=`). watch = SSE; find/grep server-side. |
 | **expose / unexpose / revoke** | `POST /:id/expose`, `DELETE /:id/expose/:port`, `POST /:id/expose/revoke` | Mints HMAC URL; revoke bumps a per-port generation counter. Returns `{url,port,sandbox_id,token,public}`. |
+| **Raw TCP expose** | `POST /:id/expose {port, protocol:'tcp'}` | Allocates a public port from `PT_TCP_PORT_RANGE` (default 20000-29999) on the region's CP; `tcpIngress.ts` listens (reusePort) and pipes each connection over a signed `x-pt-tcp` WebSocket to the host edge, which dials the guest (`tcpTunnel.ts`). Always public. Returns `{url:'tcp://host:public_port', host, public_port, protocol}`. `direct: true` also opens `public_port` on the sandbox's own host (`apps/edge/src/directTcp.ts`, bindings from `POST /internal/hosts/:id/tcp-bindings`) and returns `direct_host` / `direct_url`: one hop, no CP in the byte path. |
 | **ssh-keys / egress-policy** | `POST /:id/ssh-keys`, `/:id/egress-policy` | Inject keys; per-sandbox nft egress rules. |
-| **managed processes** | `POST/GET /:id/processes`, `GET/DELETE /:id/processes/:handle`, `/logs`, `/stdin`, `/signal`, `/resize`, `/stream` | Processes that outlive the request, owned by the guest agent's registry. Offset-addressed logs (base64 on the wire), SSE tail, PTY + resize, `?wait_ms=` server-side wait. 409 `managed_procs_unsupported` on a pre-`proc_*` guest. |
+| **managed processes** | `POST/GET /:id/processes`, `GET/DELETE /:id/processes/:handle`, `/logs`, `/stdin`, `/signal`, `/resize`, `/stream` | Processes that outlive the request, owned by the guest agent's registry. Offset-addressed logs (base64 on the wire), SSE tail, PTY + resize, `?wait_ms=` server-side wait. 409 `managed_procs_unsupported` on a pre-`proc_*` guest. Rate limits: `stdin`/`resize`/`signal` draw from the per-org process-I/O budget (`PT_ORG_PROC_IO_RATE` 200/s, burst 400), not the 20/s org write budget, plus the per-sandbox guest-RPC bucket shared with `/exec` (`PT_SBX_RPC_RATE` 50/s, burst 100); every 429 carries `code: rate_limited`, `bucket` and `Retry-After`. |
 | **terminal** | `GET /:id/terminal` (WS) | PTY over the guest RPC PTY upgrade. |
 | **metrics / state / heartbeat** | `GET /:id/metrics`, `/:id/state`, host-only heartbeat | Per-sandbox CPU/RAM/disk; host capacity. |
 
@@ -105,7 +106,7 @@ Other loops: warm-pool maintenance 2 s, billing sampler 60 s, webhook retry 30 s
 - **Host events**: structured timeline (`failed_start`, `ch_died`, `phantom_reap`, `disk_pressure_archive`, `warm_pool_fail`, `host_lost/recovered`), 7-day retention.
 - **Snapshot-compatibility family**: `<vendor>-<microarch>-<region>` (family.go) — `/restore` requires a CPUID subset; CP refuses cross-family migration up front (migration.ts:42).
 - **Providers**: `cloud_providers` holds AES-256-GCM-encrypted creds; `provision-host` decrypts in-process, mints a bootstrap token, forks `infra/scripts/providers/{aws,scaleway,hetzner}.sh`. **No terminate API** (delete the cloud instance manually; host falls off as `lost`).
-- **GPU**: VFIO pool detected at host start; atomic all-or-nothing `claimGPUs`; device reset (vfio unbind/rebind) on release clears CUDA context (NVRM Xid 140). CP gates `gpus>0` on org `gpu_enabled` + cluster capacity; the hypervisor gets `--device path=…,iommu=on`.
+- **GPU (EXPERIMENTAL)**: off by default via the admin-managed org `gpuEnabled` grant (no global GPU switch or hosted offering). Whole-device VFIO passthrough (host-agent `gpu.go`; DEPLOY.md, GPU support). A released device is reset, with the result checked, before anyone else can claim it; one that cannot be reset is quarantined and leaves the capacity. CP gates `gpus>0` on org `gpuEnabled` + `gpu_total - gpu_allocated`; what needs a memory image answers `409 gpu_unsupported`.
 
 ---
 
@@ -130,8 +131,9 @@ State: `running → migrating → starting → running` (migration.ts).
 - **Orgs**: multi-org membership (owner/admin/member), invites (7-day), org switch, auto personal-org on signup, per-org `gpuEnabled`, internal pool org. Signup gated by `PT_SIGNUP_MODE` + domain allowlist.
 - **Admin gate**: `/_admin/*` + `/internal/admin/*` behind `PT_ADMIN_IP_ALLOWLIST` + role; every hit audited.
 - **Billing**: metered CPU-seconds + RAM-MB-seconds via `sandbox.create`/`sandbox.uptime` (60 s sampler)/`sandbox.delete`; host lifetime cost from `price_per_hour_cents`. `GET /v1/billing/usage` (org), admin spend. *(Storage GB-hour: schema ready, no active emitter — stub.)*
-- **Webhooks**: events `sandbox.created/state_updated/deleted`, `template.state_updated` (`snapshot.*` reserved, not emitted); body is an envelope `{event, org_id, ts, data}`; HMAC-SHA256 (`x-pt-signature`, body-only); retries 30 s/2 m/10 m/1 h/6 h → `dead_letter`; manual retry endpoint.
+- **Webhooks**: events `sandbox.created/state_updated/deleted`, `template.state_updated` (`snapshot.*` reserved, not emitted); body is an envelope `{event, org_id, ts, delivery_id, data}` (`ts` per attempt, `delivery_id` stable across retries, also in `x-pt-delivery-id`); HMAC-SHA256 (`x-pt-signature`, body-only, so `ts` and `delivery_id` are signed); signing secret AES-256-GCM at rest, bound to its webhook id and org once `flags.webhook_secret_aad` is on; retries 30 s/2 m/10 m/1 h/6 h → `dead_letter`; manual retry endpoint.
 - **Org secrets** (`/v1/secrets`): org-scoped credential the guest never holds — no env var, no file, no placeholder in the VM (`transform-only`). Value sealed with AES-256-GCM under a keyring whose AAD binds org/secret/gen AND the routing decision (`allow`, `headers`, `on_echo`), so editing the allowlist is a generation bump + rewrap. `allow` is EXACT hostnames (wildcards refused); `headers` names the request headers the host egress proxy `Set`s the value into, on :443 only (a rule carrying a secret on :80 → `426`; a rule of ordinary static values still applies on :80). The guarantee is "never provisioned into the guest", not "the sandbox can never read it" — an allowlisted host that echoes the value back discloses it, so the allowlist is the boundary and `on_echo` scrubbing is a tripwire. A binding (`sandbox_secret_bindings`) is what arms a sandbox; rotation keeps the binding + placeholder stable. Values are returned by NO endpoint at any scope. Scopes `secrets:read|write|use`; mutations require an owner/admin or an exact service-key id in `PT_SECRET_MANAGER_API_KEY_IDS`; service keys also need write **and** use. Cap: 32 allow hosts, 16 header names, 16 bindings/sandbox, 4096-byte value.
+- **Placeholder mode** (`mode: "placeholder"` on create, immutable): the binding's alias becomes an env var holding the binding's `pt_secret_…` placeholder, written into `env_vars` in the bind's own transaction and kept in sync by every bind/unbind/replace/delete (`orgSecrets/placeholderEnv.ts`), so every boot and exec path delivers it. The policy carries a `substitute` header-name grant per exact host and no placeholder; the host proxy (`substituteGuestRequest`) swaps a guest-written placeholder in those headers only, Basic auth included, toward the binding's own hosts, :443 with SNI = Host, once per request; anything it does not resolve goes out verbatim. Stored value is the bare credential (`value_has_scheme` refuses `Bearer …`); `mode` is bound into the value's AAD; headers default to `authorization`,`x-api-key`. Needs host `secretsV` ≥ 3; header mode still needs only 2.
 - **Attach at create** (`POST /v1/sandboxes` `secrets:`, ≤16): resolves and binds inside the create transaction, and the egress each credential needs (its hostnames + the header it lands in) is derived and applied to the interface BEFORE first boot — so the box is never up with the destination reachable and the credential absent. An unresolvable entry fails the create. Read/replace/detach per sandbox with `GET|PUT /v1/sandboxes/:id/secrets` and `DELETE /v1/sandboxes/:id/secrets/:alias`; the GET returns descriptors only (no value, no placeholder) plus an `armed|arming|unavailable` verdict per binding, and the PUT is a declarative set-replace whose diff on (secret, alias, header) makes re-sending an unchanged set a genuine no-op. `alias` is the binding key (`env_name` is the same field under its original spelling; both accepted, both returned, always equal).
 - **Crypto**: HMAC preview tokens `{s,p,g,x}` (generation gate + revocation); Ed25519 snapshot signing (`PT_SIG_PRIVATE_KEY`, `kid = sha256(pub)[:16]`, retired-key rotation, `PT_SIG_REQUIRED`), public key at `/.well-known/aec-snapshot-key.json`.
 
@@ -139,13 +141,13 @@ State: `running → migrating → starting → running` (migration.ts).
 
 ## 8. Host agent — VM runtime, networking, isolation
 
-- **Command loop**: long-poll `commands/poll?max=4` → dispatch → `commands/complete`; `watchCHExit` publishes synthetic `failed-start` on unexpected VM death.
-- **VM launch** (`launchCH`): `--seccomp true`, shared-memory + THP (memory-dedup/snapshot), network interface, guest transport, `--device …iommu=on` per GPU.
+- **Command loop**: long-poll `commands/poll?max=4` (the control plane claims up to `hosts.poll_claim_max` instead, when set) → dispatch → `commands/complete`; `watchCHExit` publishes synthetic `failed-start` on unexpected VM death.
+- **VM launch** (`launchCH`): `--seccomp true`, shared-memory + THP (`shared=on` is what snapshot/restore needs; the memory is not marked mergeable, so there is no KSM dedup), network interface, guest transport, `--device …iommu=on` per GPU.
 - **Per-VM cgroup** (`cgroup.go`, via `systemd-run --scope` in `pt-vms.slice`): `CPUWeight=cpu×100`, `CPUQuota=cpu×100%`, `MemoryMax=ramMb×2+256`, `MemoryHigh=−64`, `TasksMax=1024`; unique unit name avoids systemd deactivation-lag collisions; falls back to bare exec if the slice isn't loaded.
 - **Networking**: `pt-br0` (10.42.0.0/16); IP+MAC encode each other (recover on restore); idempotent network-interface setup; nft masquerade; per-sandbox egress chain inserted atop `forward` (matches `ip saddr`).
 - **Guest RPC proxy** (`:18048`): TLS + optional mTLS + Bearer + sandbox-id allowlist; single-RPC, streamed read_file (≤256 MB), and PTY upgrade. Lets the CP run on a separate box.
 - **Startup flow**: CID collision check → template preflight → rootfs clone → inject env into overlay (avoids the ~1 KB kernel-cmdline limit) → network interface → GPU claim → VM start → fix up the guest socket.
-- **Self-heal**: `sweepOrphanCH` (60 s), `sweepOrphanTaps` (5 min), `sweepUnusedTemplateRootfs` (1 h, `PT_TEMPLATE_EVICT_AFTER_HOURS` 72), `recoverRunningVMs` on boot (survives host-agent restart; `KillMode=process`). Memory-dedup tuned aggressively (`ksm.go`).
+- **Self-heal**: `sweepOrphanCH` (60 s), `sweepOrphanTaps` (5 min), `sweepUnusedTemplateRootfs` (1 h, `PT_TEMPLATE_EVICT_AFTER_HOURS` 72), `recoverRunningVMs` on boot (survives host-agent restart; `KillMode=process`). `ksm.go` turns KSM on and raises its scan rate, but no guest RAM is marked mergeable (Cloud Hypervisor v52 rejects `mergeable` with `shared=on`), so it merges no guest memory.
 
 ---
 
@@ -155,7 +157,7 @@ State: `running → migrating → starting → running` (migration.ts).
 - **zstd v2 codec** (`codec.go`): 4-byte magic `0xCA5F0002`, auto-detect v1/v2, hash-stable; `PT_CAS_COMPRESS=zstd` on producers (readers always handle both). ~4.5× on guest memory dumps.
 - **Materialize**: idempotent (size + manifest-ETag sidecar); singleflight per template; parallelism 64 (`PT_CAS_PARALLELISM`); 256 MiB disk-space safety margin; filesystem clone (~0 ms).
 - **Upload**: HEAD-dedup; per-sandbox pause→S3 mutex (kills rapid stop/resume races); manifest signed by CP.
-- **Snapshots**: `snapshotVM` (pause→snapshot→resume, domain-separated manifest hash); `snapshotTemplate` (pool builder, clones the rootfs-template); `prepGuestForSnapshot` (sync+drop_caches+zero free RAM → more mergeable zero pages).
+- **Snapshots**: `snapshotVM` (pause→snapshot→resume, domain-separated manifest hash); `snapshotTemplate` (pool builder, clones the rootfs-template); `prepGuestForSnapshot` (sync+drop_caches+zero free RAM → more mergeable zero pages); a browser template's snapshot (`keepPageCache`) only syncs, so its image keeps Chromium's files in the guest page cache.
 - **Restore**: **on-demand memory restore** lazy-faults memory → resume in ~700–900 ms vs ~9 s memcpy; `waitForUFFDPrefault` drains before pause (pausing mid-fault crashed the VM). Restore-mode history flip-flopped 5× in git log; the real culprit was the reaper, now fixed by tri-state `pingInvm`. Copy-mode restore is the fallback.
 - **S3 stop-snap** (`PT_STOP_SNAP_S3`): async upload of rootfs+memory CAS after pause; `SnapRefs` only persisted if fully uploaded; cross-host fetch unpacks sidecar then materializes in parallel. `snap_version` bumped on upload; family-peer warm-chunk dispatch (≤2 peers).
 - **Chunk warmer** (`warmer.go`): drains CP-pushed warm targets; parallelism 2; throttled by `PT_WARMER_CPU_LIMIT_PCT` (70).
@@ -167,8 +169,8 @@ State: `running → migrating → starting → running` (migration.ts).
 - **HMAC verify**: parse `<payload>.<sig>`, check revocation set + expiry + sandbox + port + generation. Revocations via startup `SELECT` + `LISTEN pt_token_revoked` + 5-min safety poll.
 - **CP-signed route hint** (`x-pt-route` + `x-pt-route-sig`): lets the CP gateway pass the route inline so firewalled hosts skip the Postgres lookup; falls back to local DB query.
 - **Subdomain routing**: `<port>-<shortId>.sbx.<dom>` (regex parse, 200 ms route cache).
-- **Auto-resume**: inbound HTTP to a stopped/archived exposed port fires `/resume` and polls until running (`AUTO_RESUME_MS` 30 s).
-- **Token inputs**: `?t=`, `x-pt-token`, and `x-pt-preview-token` (preview header). Public exposures skip the token. Bad token → 50 ms delay then 404.
+- **Auto-resume**: inbound HTTP to a stopped/archived exposed port fires `/resume` and polls until running (`AUTO_RESUME_MS` 30 s). Only after the port and token checks pass (`previewGate.ts`), and only when the sandbox's `auto_resume` is true; the CP refuses the host key's `/resume` with 403 `auto_resume_disabled` otherwise.
+- **Token inputs**: `?t=`, `x-pt-token`, `x-pt-preview-token` (preview header), and `x-daytona-preview-token` (what the Daytona SDKs send). Public exposures skip the token. Bad token → 50 ms delay then 404.
 - **Raw-TCP HTTP forward**: hand-parses HTTP/1.1 to accept >16 KiB headers (Bun `fetch` rejects them); `PT_EDGE_MAX_HEADERS_BYTES` (1 MiB). WebSocket upgrade with pre-open buffering (≤4 MiB).
 
 ---
@@ -208,10 +210,16 @@ State: `running → migrating → starting → running` (migration.ts).
 | `PT_CAS_COMPRESS` / `PT_CAS_PARALLELISM` | off / 64 | CAS |
 | `PT_STOP_SNAP_S3` | on (if S3) | cross-host resume |
 | `PT_WARMER_CPU_LIMIT_PCT` / `PT_TEMPLATE_EVICT_AFTER_HOURS` | 70 / 72 | host-agent |
+| `PT_VM_NET_MBPS` / `PT_VM_DISK_MBPS` / `PT_VM_DISK_IOPS` / `PT_VM_DISK_BURST_S` | off / off / off / 1 | host-agent: per-sandbox Cloud Hypervisor token buckets (fleet profile 500 / 200 / 10000). NIC Mb/s each way; each guest disk MB/s and IOPS. `PT_VM_DISK_BURST_S=N` makes each disk bucket N seconds deep and refill over N seconds: the sustained rate is unchanged, a quiet disk can spend N seconds of it at device speed; see `vm_ratelimit.go`. An org's own `vmDiskMBps` / `vmDiskIOPS` / `vmNetMbps` (limits.org_overrides) replace them for its sandboxes; see `vm_disklimits.go` |
+| `PT_CH_PRIVDROP` | off | host-agent: `1` execs every cloud-hypervisor through `setpriv --no-new-privs` with no capabilities; see `ch_privdrop.go` |
+| `PT_CH_UID` | off | host-agent: a user name (installers create `platinum-vmm`) every cloud-hypervisor runs as instead of uid 0; see `ch_uid.go` |
+| `PT_CH_UID_PER_VM` | off | host-agent: `1` runs every cloud-hypervisor as its own uid from `1610612736:65536` (gid = uid), its jail `0700` and owned by it, restore sources read through per-uid ACL entries; layered on the two above, unset falls back to them for the next launch; needs `infra/scripts/ensure-ch-uid-range.sh`; a host offers GPUs only with it; see `ch_pervm_uid.go` |
+| `PT_BUILD_USERNS` | off | host-agent: `1` runs `template-from-docker.sh`'s package-install chroot in its own user and PID namespace (`--userns`); needs `infra/scripts/ensure-build-userns.sh`; see `build_userns.go` |
+| `PT_BUILD_ROOTLESS` | off | host-agent: `1` runs spec, context and git builds' `podman build` rootless as `pt-builder` (`infra/scripts/pt-builder-podman.sh`, wrapper `--rootless`); needs `infra/scripts/ensure-build-rootless.sh`; see `build_rootless.go` |
 | `EDGE_HMAC_SECRET` / `EDGE_HINT_SECRET` / `AUTO_RESUME_MS` | — / — / 30000 | edge |
 | `PT_SIG_PRIVATE_KEY` / `PT_SIG_REQUIRED` / `PT_SIG_RETIRED_KEYS` | — / prod=1 | snapshot signing |
 | `PT_ADMIN_IP_ALLOWLIST` / `PT_SIGNUP_MODE` | — / open | auth |
-| `PT_S3_*`, `PT_VSOCK_RPC_*`, `GPU_PCIS`, `IP_OFFSET`, `IP_SLICE_SIZE` | — | host-agent |
+| `PT_S3_*`, `PT_VSOCK_RPC_*`, `GPU_PCIS`, `PT_GPU_SCRUB_CMD`, `IP_OFFSET`, `IP_SLICE_SIZE` | — | host-agent |
 
 ---
 
@@ -221,7 +229,7 @@ These are **suspect**, surfaced by the audit — each needs a human decision.
 
 1. **MCP dead tools**: resolved 2026-07-21. The server was rebuilt around 17 task-shaped tools (§12) that all route through `@platinum-dev/sdk`; the old `git_clone`, `session_create`, and `session_exec` tools (which targeted routes that never existed) are gone. No MCP tool now calls a missing endpoint.
 2. **`git.md`** documents a full `/git/*` HTTP API that doesn't exist (banner already added; run git via `exec`).
-3. **Webhook signature** is body-only HMAC with no timestamp ⇒ no replay protection (docs match code per prior decision; hardening is a separate call).
+3. **Webhook replay**: resolved. The signed body carries `ts` (per attempt) and `delivery_id` (stable across retries), and docs/webhooks.md tells receivers to refuse a stale `ts` and a seen id. Platinum cannot enforce it: a receiver that skips those checks still accepts a replay inside its own window.
 4. **Webhook retry off-by-one**: code comment says "initial + 4 retries" but the loop delivers 6 attempts.
 5. **Storage billing** (`storage.gb_hour`): schema + pricing exist, no emitter — never billed.
 6. **`startSessionGc` no-op** (auth.ts) — legacy stub kept for caller compatibility.

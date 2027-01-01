@@ -8,6 +8,7 @@
 // the always-present "Open ↗" is the fallback — no silent failure.
 
 import React, { useEffect, useRef, useState } from 'react';
+import { Button } from '@/components/ui/button';
 import { api } from './lib';
 
 type Props = { sandboxId: string; port: number; running: boolean; active: boolean };
@@ -64,8 +65,8 @@ export function BrowserTab({ sandboxId, port, running, active }: Props) {
       <div className="flex h-8 shrink-0 items-center gap-2 border-b border-[var(--tb-border,#212126)] bg-[var(--tb-panel,#101013)] px-2">
         <span className="text-[11px] font-mono text-[var(--tb-dim,#a1a1aa)]">localhost:{port}</span>
         <div className="flex-1" />
-        <button onClick={reload} title="reload" className="icon-btn">↻</button>
-        <button onClick={openExternal} title="open in new tab" disabled={!url} className="icon-btn">↗</button>
+        <Button variant="ghost" size="sm" icon aria-label="reload" onClick={reload} title="reload">↻</Button>
+        <Button variant="ghost" size="sm" icon aria-label="open in new tab" onClick={openExternal} title="open in new tab" disabled={!url}>↗</Button>
       </div>
       {/* body */}
       <div className="relative min-h-0 flex-1">

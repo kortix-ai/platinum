@@ -41,6 +41,7 @@ package main
 // nowhere to land. See the report; do not rely on ionice alone while single-homed.
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log"
@@ -52,6 +53,8 @@ import (
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/l2iso"
 )
 
 // ── Build pause-during-boot ──────────────────────────────────────────────────
@@ -93,7 +96,7 @@ var (
 	// then template-from-docker.sh), each its own pgroup, so a template maps to a
 	// SET. This is the load-bearing mapping for build CANCEL (template.build_cancel):
 	// the CP knows only the templateId, so the host must resolve it to the live
-	// pgroup(s) to SIGKILL. Populated/cleared alongside buildPGs in runLowPrioBuild
+	// pgroup(s) to SIGKILL. Populated/cleared alongside buildPGs in runLowPrioBuildTemplate
 	// under the same mutex, so a cancel racing a subprocess handoff sees a coherent set.
 	buildTplPGs = map[string]map[int]struct{}{}
 )
@@ -155,10 +158,25 @@ func unregisterBuildPG(pgid int, templateID string) {
 	}
 }
 
+// buildWaits maps a template id to what ends the wait of its build for an answer of the
+// control plane. A build that waits has no process that a cancel could kill.
+var buildWaits sync.Map
+
+// cancellableWait is ctx until cancelTemplateBuild is called for templateID. Taken before
+// the build waits for its slot, so that a cancel that comes then counts too.
+func cancellableWait(ctx context.Context, templateID string) (context.Context, func()) {
+	ctx, cancel := context.WithCancel(ctx)
+	buildWaits.Store(templateID, &cancel)
+	return ctx, func() {
+		buildWaits.CompareAndDelete(templateID, &cancel)
+		cancel()
+	}
+}
+
 // cancelTemplateBuild SIGKILLs every live build for a templateId. Returns how many
 // build roots it targeted; 0 means no build is currently running for that template
 // (already finished, never started here, or a stale/duplicate cancel) — a SUCCESS
-// for an idempotent cancel, not an error. The killed runLowPrioBuild returns an
+// for an idempotent cancel, not an error. The killed runLowPrioBuildTemplate returns an
 // error → the build command completes 'failed', but the CP has already terminalized
 // the template, so the completion is a no-op ratify against a non-'building' row.
 //
@@ -178,6 +196,10 @@ func unregisterBuildPG(pgid int, templateID string) {
 func cancelTemplateBuild(templateID string) int {
 	if templateID == "" {
 		return 0
+	}
+	cancelRailpack(templateID)
+	if cancel, ok := buildWaits.Load(templateID); ok {
+		(*cancel.(*context.CancelFunc))()
 	}
 	buildPGMu.Lock()
 	roots := make([]int, 0, len(buildTplPGs[templateID]))
@@ -396,8 +418,12 @@ func sampleBuildTreeResources(templateID string) buildResSample {
 	buildPGMu.Unlock()
 	var s buildResSample
 	seen := map[int]bool{}
+	trees := [][]int{railpackPIDs(templateID)}
 	for _, root := range roots {
-		for _, pid := range descendantPIDs(root) {
+		trees = append(trees, descendantPIDs(root))
+	}
+	for _, tree := range trees {
+		for _, pid := range tree {
 			if seen[pid] {
 				continue
 			}
@@ -598,14 +624,39 @@ var buildGate = make(chan struct{}, 2)
 // not scheduling priority. So we hold the build's HEAVY phase off while a guest is
 // booting, bounded so a build can never starve indefinitely (a boot window is a few
 // seconds; the cap keeps a pathological boot-storm from blocking builds forever).
-func acquireBuildSlot() {
+//
+// The moment it returns is when templateID's build starts doing work: it is
+// recorded for buildActiveMs, so the build is billed from here and not for the
+// time it spent queued behind other builds or held off by a booting guest.
+func acquireBuildSlot(templateID string) {
 	buildGate <- struct{}{}
 	deadline := time.Now().Add(20 * time.Second)
 	for guestBooting() && time.Now().Before(deadline) {
 		time.Sleep(200 * time.Millisecond)
 	}
+	buildSlotAt.Store(templateID, time.Now())
 }
 func releaseBuildSlot() { <-buildGate }
+
+// buildSlotAt maps a template id to when its build last acquired a slot.
+var buildSlotAt sync.Map
+
+// stampBuildActive adds buildActiveMs to a build command's result: how long the
+// build ran from acquiring its slot (acquireBuildSlot) to now, the result being
+// ready (boot test and chunk upload included). The control plane bills that
+// instead of the time since the command was picked up, which also counts the
+// wait for a slot. 0 when the build never got a slot.
+func stampBuildActive(result any, templateID string) {
+	m, ok := result.(map[string]any)
+	if !ok {
+		return
+	}
+	var ms int64
+	if at, ok := buildSlotAt.LoadAndDelete(templateID); ok {
+		ms = time.Since(at.(time.Time)).Milliseconds()
+	}
+	m["buildActiveMs"] = ms
+}
 
 // archiveGate bounds concurrent sandbox archive + backup operations on this host.
 // Each is a tar+zstd of a multi-GB rootfs FOLLOWED BY a multi-GB S3 upload. Run
@@ -887,9 +938,17 @@ func heavyOpBackground(f func() error) error {
 // directly in it, so crun's `write /sys/fs/cgroup/pt-builds.slice/cgroup.procs`
 // returns EBUSY ("Device or resource busy") and the build dies — surfacing either
 // as `exit status 1` at container creation or, a beat later, `container exited on
-// killed`. Nesting one level down into a leaf we own sidesteps the rule while keeping
-// every build process UNDER pt-builds.slice, so the CPU/IO cap is fully preserved
-// (verified live: build proc host cgroup = 0::/pt-builds.slice/b-<n>).
+// killed`. Nesting one level down into a leaf we own sidesteps the rule.
+//
+// CORRECTED 2026-10-29: the leaf was "pt-builds.slice/b-<n>", which cgroupfs
+// takes as a path from the cgroup root, i.e. a TOP-LEVEL cgroup of crun's own
+// (0::/pt-builds.slice/b-<n>, cpu.max max, io.weight 100). systemd's slice is
+// pt.slice/pt-builds.slice (a dash in a slice name is nesting), so RUN steps
+// never had the slice's CPUQuota/CPUWeight/IOWeight, and the build egress guard,
+// keyed to that top-level cgroup, missed every other build process. The leaf is
+// now inside systemd's slice (l2iso.BuildSlice): 0::/pt.slice/pt-builds.slice/
+// b-<n>, under the slice's cpu.max and io.weight, next to the systemd-run scopes
+// of the wrapper and the rest, all of it under the guard.
 //
 // CRITICAL #2 (isolated on prod 2026-07-23): the leaf MUST be UNIQUE PER BUILD, never a
 // shared fixed name. crun writes each build's procs DIRECTLY into --cgroup-parent (no
@@ -910,7 +969,7 @@ func podmanCgroupParentArgs() []string {
 	// time.Now() for human-readable ordering + an atomic counter so two builds that
 	// start within the same nanosecond STILL get distinct leaves (collision would
 	// re-introduce the cross-kill this guards against).
-	leaf := fmt.Sprintf("pt-builds.slice/b-%d-%d", time.Now().UnixNano(), buildLeafSeq.Add(1))
+	leaf := fmt.Sprintf("%s/b-%d-%d", l2iso.BuildSlice, time.Now().UnixNano(), buildLeafSeq.Add(1))
 	return []string{"--cgroup-manager=cgroupfs", "--cgroup-parent=" + leaf}
 }
 
@@ -973,28 +1032,14 @@ func lowPrioBuildCommand(argv ...string) *exec.Cmd {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
 	cmd.SysProcAttr.Setpgid = true
+	// Never the agent's own environment: every build child runs tenant code or
+	// hands it a shell (buildenv.go). systemd-run --scope passes this on.
+	cmd.Env = buildChildEnv()
 	return cmd
 }
 
-// runLowPrioBuild runs a build command to completion, registering its process
-// group with the pause watcher for the duration so it's frozen while any guest
-// is booting. Returns combined stdout+stderr, like cmd.CombinedOutput().
-//
-// A deadline monitor enforces the build's own kill ceiling on ACTIVE (unpaused)
-// time: paused-for-boot seconds are added back before the check, so a build that's
-// slow only because it kept getting frozen for boots is NEVER killed for it. This
-// is what stops the 2026-07-22 failure where a build was killed ~30 min in during
-// pip install purely because it had been paused past the CP's visibility timeout.
-// A hung build (active runtime > ceiling, or absolute wall-clock past the backstop)
-// IS killed — SIGKILL the whole pgroup — and the returned error propagates up so
-// the command completes 'failed' → /commands/complete marks the template failed
-// (the CP wedge-reaper is a backstop, not the primary path).
-func runLowPrioBuild(cmd *exec.Cmd) ([]byte, error) {
-	return runLowPrioBuildTemplate("", nil, cmd)
-}
-
-// runLowPrioBuildTemplate is runLowPrioBuild with the templateId threaded through
-// so the process group is indexed for template.build_cancel AND (when sink != nil)
+// runLowPrioBuildTemplate runs a build command to completion with the templateId threaded
+// through, so the process group is indexed for template.build_cancel AND (when sink != nil)
 // its output is STREAMED incrementally to the CP as it's produced — instead of only
 // being returned at completion. Streaming is what turns the admin build panel from
 // "Build queued — waiting for the first output…" (for the whole 30-46 min of a heavy
@@ -1004,9 +1049,14 @@ func runLowPrioBuild(cmd *exec.Cmd) ([]byte, error) {
 // tail of combined stdout+stderr, cut on LINE boundaries (except the final flush) so
 // per-chunk redaction + phase-detection never split a secret or a marker mid-token.
 func runLowPrioBuildTemplate(templateID string, sink func([]byte), cmd *exec.Cmd) ([]byte, error) {
+	if railpackCancelled(templateID) {
+		return nil, errBuildCancelled
+	}
 	buf := &syncBuffer{cap: buildOutputRingBytes}
 	cmd.Stdout = buf
 	cmd.Stderr = buf
+	leaf := buildLeaf(cmd.Args)
+	limitBuildMemory(leaf)
 	if err := cmd.Start(); err != nil {
 		return buf.Bytes(), err
 	}
@@ -1014,6 +1064,10 @@ func runLowPrioBuildTemplate(templateID string, sink func([]byte), cmd *exec.Cmd
 	pgid := cmd.Process.Pid
 	registerBuildPG(pgid, templateID)
 	defer unregisterBuildPG(pgid, templateID)
+	// A cancel between the check above and registering did not see this one.
+	if railpackCancelled(templateID) {
+		cancelTemplateBuild(templateID)
+	}
 
 	start := time.Now()
 	done := make(chan struct{})
@@ -1122,7 +1176,7 @@ func runLowPrioBuildTemplate(templateID string, sink func([]byte), cmd *exec.Cmd
 		return buf.Bytes(), fmt.Errorf("build killed: exceeded active-time ceiling %s (active≈%s, wall=%s, paused excluded) — treated as hung; %w",
 			buildActiveCeiling.Round(time.Minute), active.Round(time.Second), time.Since(start).Round(time.Second), err)
 	}
-	return buf.Bytes(), err
+	return buf.Bytes(), explainBuildMemory(leaf, err)
 }
 
 // lastNewline returns the index of the last '\n' in b, or -1 if there is none.
@@ -1341,7 +1395,7 @@ func (b *atomicBool) get() bool { return atomic.LoadInt32(&b.v) == 1 }
 const (
 	buildOutputRingBytes = 1 << 20  // 1 MiB retained tail
 	maxIncompleteLine    = 64 << 10 // 64 KiB force-ship cap for an unbroken line
-	redactCarryBytes     = 1 << 10  // 1 KiB redaction carry (must exceed any secret token)
+	redactCarryBytes     = 8 << 10  // 8 KiB redaction carry (must exceed any secret token: a git token has up to 4096 characters, 5.5 KB as a Basic header)
 )
 
 // syncBuffer is a mutex-guarded, MEMORY-BOUNDED sink for a build's combined
@@ -1690,7 +1744,9 @@ func runReflinkAdmitted(what string, background bool, onAdmit func(), argv ...st
 		onAdmit()
 	}
 	t0 := time.Now()
-	out, err = exec.Command(argv[0], argv[1:]...).CombinedOutput()
+	if !trySpawnReflink(what, background, argv) {
+		out, err = exec.Command(argv[0], argv[1:]...).CombinedOutput()
+	}
 	workMs = time.Since(t0).Milliseconds()
 	if queuedMs > reflinkSlowQueueMs {
 		// stats() includes this op, which still holds its slot until the defer.

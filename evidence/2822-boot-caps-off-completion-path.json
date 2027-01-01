@@ -1,0 +1,99 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "boot-caps-off-completion-path",
+ "pr": 2822,
+ "commit": "da7042577362fdf138eee1dd1ed3e0938ba60866",
+ "claim": "Create and start completions no longer wait for a guest caps RPC: on the lane start guest-up to finished_at p90 17.7 to 2.0 ms; caps still reach the CP after.",
+ "metrics": [
+  {
+   "name": "lane: start guest-up -> CP finished_at p90",
+   "unit": "ms",
+   "before": 17.7,
+   "after": 2.0,
+   "n": 32,
+   "where": "lane",
+   "window": "2026-11-05T12:00Z/2026-11-05T12:42Z",
+   "source": "lanegap.py: host journal 'resumed from stop-snap' vs lane DB host_commands.finished_at; before 2c227f78e, after fb8327231 (2.2 ms on daf3dd95d)"
+  },
+  {
+   "name": "lane: start guest-up -> CP finished_at p50",
+   "unit": "ms",
+   "before": 3.9,
+   "after": 1.4,
+   "n": 32,
+   "where": "lane",
+   "window": "2026-11-05T12:00Z/2026-11-05T12:42Z",
+   "source": "same runs; 1.7 ms on daf3dd95d"
+  },
+  {
+   "name": "prod: create guest-up -> CP finished_at p50 (before only)",
+   "unit": "ms",
+   "before": 53,
+   "n": 90,
+   "where": "prod",
+   "window": "2026-11-05T11:00Z/2026-11-05T12:00Z",
+   "source": "node-5 host journal 'waitGuestReady' vs host_commands.finished_at, 1 h real traffic; start p50 24 / p90 91; stops 1-2 ms"
+  }
+ ],
+ "tests": [
+  {
+   "id": "vol_bootcaps_test.go::TestTheCompletionIsPostedBeforeTheGuestIsAskedForCaps",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go test ./cmd/host-agent/ -run TestTheCompletionIsPostedBeforeTheGuestIsAskedForCaps",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "main's handle() calls volBootResult (the caps probe) while building the completion"
+  },
+  {
+   "id": "vol_bootcaps_test.go::TestACreatesGuestCapsArePostedWithItsCommand",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go test ./cmd/host-agent/ -run TestACreatesGuestCaps",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "no volBootCapsAfterComplete on main"
+  },
+  {
+   "id": "hosts.guestCaps.int.test.ts::a host's own create of the sandbox records its guest caps on the template",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/api/hosts.guestCaps.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "no /guest-caps route on main (404)"
+  },
+  {
+   "id": "hostConfinement.hostposts.test.ts::the host-agent can reach every endpoint it posts to",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/hostConfinement.hostposts.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "without the allowlist entry the host's guest-caps POST is confined (403), as the lane showed"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "da7042577362fdf138eee1dd1ed3e0938ba60866",
+   "result": "pass",
+   "detail": "guestCaps int 2/2; Go vol_bootcaps 5/5 + vet; confinement 94/94; audit-coverage 7/7; tsc clean; unit-runner and host-agent pkg failures identical on unmodified main (local env)",
+   "source": "local bun 1.4.2 + postgres:16; golang:1.26 container"
+  },
+  {
+   "kind": "load",
+   "commit": "da7042577362fdf138eee1dd1ed3e0938ba60866",
+   "result": "pass",
+   "detail": "lane rolled to fb8327231/daf3dd95d: start gap p50 3.9->1.4-1.7 ms, p90 17.7->2.0-2.2 ms; /guest-caps 8 x 200; cleared template caps re-recorded by one create via the new route",
+   "source": "lane-roll.sh + lanegap.py + probe_lane.py on the bench"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test: none is possible as a giga check",
+   "why": "the change is in the host's completion ordering and a host-only route; a giga check sees only end-to-end create/start latency, which the pre-prod gate's latency step measures. Proven on the lane with real VMs (lanegap.py) and measured on prod after the host roll."
+  },
+  {
+   "what": "prod create gap after the host roll",
+   "why": "measured after deploy; lane creates are dominated by a lane-only clone-hygiene identity phase (prod logs path=none 0 ms)"
+  }
+ ],
+ "rollback": "Revert the PR: completions wait for the guest caps RPC again and carry guestCaps in the result."
+}

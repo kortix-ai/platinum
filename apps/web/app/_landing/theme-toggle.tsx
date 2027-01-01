@@ -27,7 +27,7 @@ export default function ThemeToggle() {
   return (
     <button
       type="button"
-      className="pt-theme-toggle"
+      className="pt-theme-toggle hit-area-3"
       onClick={toggle}
       aria-label={light ? 'Switch to dark mode' : 'Switch to light mode'}
       title={light ? 'Switch to dark mode' : 'Switch to light mode'}

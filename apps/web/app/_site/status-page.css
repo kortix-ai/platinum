@@ -1,0 +1,24 @@
+/* The 404 and the error page (app/not-found.tsx, app/error.tsx): one cell with the message in the middle, on the
+   landing's cell grid. Inter throughout, as on the landing. */
+
+.landing-root.pt-status, .landing-root.pt-status :not(pre, code, pre *, code *, svg, svg *, .st-mark *) {
+  font-family: var(--font-inter), Inter, system-ui, sans-serif !important;
+}
+.landing-root.pt-status .pt-eyebrow::before { content: '// '; color: var(--pt-accent); }
+
+.pt-status .st-cell {
+  display: flex; flex-direction: column; align-items: center; justify-content: center; text-align: center;
+  min-height: calc(100svh - 62px); padding: clamp(48px, 7vw, 96px) var(--pl-px);
+}
+.pt-status .st-art { width: 100%; max-width: 360px; margin-bottom: 36px; }
+.landing-root.pt-status .st-h1 { margin: 10px 0 0; }
+.pt-status .st-lead { margin: 16px 0 0; max-width: 32em; font-size: 16px; line-height: 1.6; color: var(--pt-400); text-wrap: balance; }
+.pt-status .st-btns { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; margin-top: 32px; }
+.pt-status .st-btns :is(a, button) { height: 42px; padding: 0 18px; text-decoration: none; }
+.pt-status .st-ref { margin: 28px 0 0; font-size: 12px; color: var(--pt-600); }
+.pt-status .st-ref code { font-family: var(--font-mono), ui-monospace, monospace; color: var(--pt-500); }
+
+/* the error page has no site header (it must render even when the page around it failed): one cell on the ground */
+.pt-status.st-alone { min-height: 100svh; padding: 1px; background: var(--pl-gap); }
+.pt-status.st-alone .st-cell { min-height: calc(100svh - 2px); position: relative; }
+.pt-status .st-mark { position: absolute; top: 22px; left: var(--pl-px); color: var(--pt-100); }

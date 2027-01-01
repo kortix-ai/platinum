@@ -8,7 +8,7 @@ import { UseCaseArt, type UseCaseArtKind } from './feature-art';
 
 const CASES: { t: string; d: string; a: UseCaseArtKind }[] = [
   { t: 'Coding agents',        a: 'agent',    d: 'Build your agent cloud around any harness: Codex, Claude Code, OpenCode, Pi. Ready to scale.' },
-  { t: 'Code interpreter',     a: 'exec',     d: 'Run untrusted, AI-generated code. Stream the output. Throw the box away.' },
+  { t: 'Code interpreter',     a: 'exec',     d: 'Run untrusted, AI-generated code. Stream the output. Delete the sandbox.' },
   { t: 'AI evaluations',       a: 'evals',    d: 'Fork one snapshot into hundreds of identical parallel runs, each with reproducible state.' },
   { t: 'Data analysis',        a: 'data',     d: 'Point an agent at your data. Explore, compute, and chart in isolation.' },
   { t: 'Deep research agents', a: 'research', d: 'Long-running research over big inputs. Pause it, resume it, keep digging.' },

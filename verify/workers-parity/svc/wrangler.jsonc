@@ -1,0 +1,8 @@
+{
+  // The service-binding target. celld resolves `services[].service` through
+  // deploy/<service>/current.json in the same fleet prefix, so deploy this
+  // BEFORE the app: every `celld deploy` also moves deploy/current.json.
+  "name": "parity-svc",
+  "main": "index.js",
+  "compatibility_date": "2026-08-18"
+}

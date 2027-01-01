@@ -8,7 +8,7 @@
 // catches a disagreement between what the meter counted and what the export
 // says was counted.
 
-import { describe, expect, beforeAll, afterAll, beforeEach } from 'bun:test';
+import { describe, expect, beforeAll, afterAll } from 'bun:test';
 import postgres from 'postgres';
 import { dbTest, DB_READY } from '../test/integration';
 

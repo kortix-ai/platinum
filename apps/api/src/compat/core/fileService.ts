@@ -159,9 +159,9 @@ export async function grep(auth: AuthCtx, id: string, path: string, pattern: str
 //
 // NOTE for callers checking the outcome: the native route runs sed with `2>&1`,
 // so sed's own diagnostics come back on STDOUT and `stderr` is effectively
-// always empty. `ok` is the guest agent's did-not-time-out flag, not an exit
-// status. A successful pass prints nothing at all, so non-empty stdout is the
-// failure signal (see the toolbox `/files/replace` handler).
+// always empty. A failed sed (or a timeout) is a native `replace_failed` error;
+// it comes back here as ok:false with sed's output, a per-file answer rather
+// than a thrown request failure (see the toolbox `/files/replace` handler).
 export async function replaceInFiles(
   auth: AuthCtx, id: string,
   opts: { path: string; find: string; replace: string; glob?: string },
@@ -170,6 +170,9 @@ export async function replaceInFiles(
   const res = await internalRequest<any>(auth, 'POST', `/${full}/files/replace`, {
     path: opts.path, find: opts.find, replace: opts.replace, glob: opts.glob ?? '*',
   });
+  if (res.body?.code === 'replace_failed') {
+    return { ok: false, stdout: res.body?.stdout ?? '', stderr: res.body?.stderr ?? '' };
+  }
   check(res.status, res.body);
   return { ok: res.body?.ok !== false, stdout: res.body?.stdout ?? '', stderr: res.body?.stderr ?? '' };
 }

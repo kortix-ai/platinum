@@ -1,0 +1,74 @@
+[
+  {
+    "name": "checkpoint_completion_target",
+    "setting": "0.9",
+    "unit": null,
+    "source": "default"
+  },
+  {
+    "name": "checkpoint_timeout",
+    "setting": "300",
+    "unit": "s",
+    "source": "default"
+  },
+  {
+    "name": "fsync",
+    "setting": "on",
+    "unit": null,
+    "source": "default"
+  },
+  {
+    "name": "full_page_writes",
+    "setting": "on",
+    "unit": null,
+    "source": "default"
+  },
+  {
+    "name": "log_checkpoints",
+    "setting": "on",
+    "unit": null,
+    "source": "default"
+  },
+  {
+    "name": "max_wal_size",
+    "setting": "1024",
+    "unit": "MB",
+    "source": "configuration file"
+  },
+  {
+    "name": "min_wal_size",
+    "setting": "80",
+    "unit": "MB",
+    "source": "configuration file"
+  },
+  {
+    "name": "shared_buffers",
+    "setting": "16384",
+    "unit": "8kB",
+    "source": "configuration file"
+  },
+  {
+    "name": "synchronous_commit",
+    "setting": "on",
+    "unit": null,
+    "source": "default"
+  },
+  {
+    "name": "track_io_timing",
+    "setting": "off",
+    "unit": null,
+    "source": "default"
+  },
+  {
+    "name": "track_wal_io_timing",
+    "setting": "off",
+    "unit": null,
+    "source": "default"
+  },
+  {
+    "name": "wal_level",
+    "setting": "replica",
+    "unit": null,
+    "source": "default"
+  }
+]

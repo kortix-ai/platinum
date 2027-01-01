@@ -1,0 +1,13 @@
+── real kernel: two netns joined by a veth, a VLAN on top, packets counted per band
+  ok   installed on a real kernel (6.8.0-88-generic, tc utility, iproute2-6.1.0, libbpf 1.3.0): egress-shape: es0 public egress shaped to 500 Mbit/s (cake, e5:1); VLAN-tagged and private destinations unshaped (e5:2)
+  ok   15 filters, still 15 after a second run
+  ok   198.51.100.2 -> shaped, cake +20 pkts (untagged IPv4 to the internet)
+  ok   2001:db8:1::2 -> shaped, cake +20 pkts (untagged IPv6 to the internet)
+  ok   172.31.9.2 -> unshaped, fq_codel +22 pkts, cake +0 (untagged IPv4 to 172.16.0.0/12)
+  ok   fd00:9::2 -> unshaped, fq_codel +22 pkts, cake +0 (untagged IPv6 to fd00::/8)
+  ok   172.16.4.2 -> unshaped, fq_codel +23 pkts, cake +0 (IPv4 on the VLAN, like pn2832)
+  ok   fd00:2832::2 -> unshaped, fq_codel +21 pkts, cake +0 (IPv6 on the VLAN)
+  ok   203.0.113.2 -> unshaped, fq_codel +21 pkts, cake +0 (internet-looking address on the VLAN: the tag decides)
+  ok   PT_PUBLIC_EGRESS_MBIT=0: back to the kernel default (qdisc noqueue 0: root refcnt 2 )
+PASS egress-shape
+qdisc mq 0: root 

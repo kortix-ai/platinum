@@ -28,7 +28,11 @@ describe('the spawn body cap', () => {
   test('the 413 tells the caller what to shrink', () => {
     // A 413 carrying only a byte count leaves them guessing which field is the
     // problem, which is how a customer ends up retrying the same body.
-    const i = SRC.indexOf('SPAWN_BODY_MAX');
+    // Anchored on the DECLARATION, as the parse-order test below is: a bare
+    // 'SPAWN_BODY_MAX' also matches the env-patch doc comment that cites it
+    // (#1329), which sits a thousand lines earlier and made this read a block
+    // of unrelated code.
+    const i = SRC.indexOf('const SPAWN_BODY_MAX');
     const block = SRC.slice(i, i + 1600);
     expect(block).toContain('payload_too_large');
     expect(block).toMatch(/hint/);

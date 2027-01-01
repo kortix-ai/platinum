@@ -1,0 +1,119 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-start-url-guarded-save",
+  "pr": 4107,
+  "commit": "7b62c5fce80ca104c3f7c4866ecdb6bc7f33c000",
+  "claim": "A create's start_url hands the browser out with its tab on that page (10 of 10 on Dev), and a guarded save-profile refuses a signed-out jar: 0 profiles replaced, 1 before.",
+  "metrics": [
+    {
+      "name": "POST /v1/browsers to github.com/login committed in the start tab, Dev, managed US proxy, p50",
+      "unit": "ms",
+      "before": 4427.5,
+      "after": 5476.5,
+      "n_before": 10,
+      "n_after": 10,
+      "where": "dev",
+      "source": "bun measure.ts 10 https://github.com/login (session scratchpad), 2026-12-05 12:26-12:32 UTC on api-dev (main a3ab4ba9e), runs alternating, a new browser each: before = create, then this box's client opens cdp_url and sends Page.navigate until it answers; after = create, then startUrl.ts START_URL_SCRIPT from 88c59c34d run by POST /v1/sandboxes/:id/exec (a public round trip, p50 122.5 ms, the create's own step does not make). 20 of 20 tabs read back on the page 2 s later."
+    },
+    {
+      "name": "create answer to start page committed, same 20 runs, p50",
+      "unit": "ms",
+      "before": 1330,
+      "after": 2056.5,
+      "n_before": 10,
+      "n_after": 10,
+      "where": "dev",
+      "source": "the same runs: before = cdp_url WebSocket open (p50 710.5 ms) + Target.getTargets, attach and Page.navigate (p50 714 ms); after = the exec of the in-guest step (its own clock, node started: p50 1943.5 ms)"
+    },
+    {
+      "name": "slowest of the 10 runs, POST /v1/browsers to start page committed, Dev, managed US proxy",
+      "unit": "ms",
+      "before": 30311,
+      "after": 16968,
+      "n_before": 10,
+      "n_after": 10,
+      "where": "dev",
+      "source": "the same runs: before, 2 of 10 over 20 s (the cdp_url upgrade waited 23.8 s and 15.7 s for the guest's CDP proxy); after, the slowest was a 8.0 s create plus an 8.8 s navigation through the proxy"
+    },
+    {
+      "name": "saves of a cookie-cleared browser that replaced its saved profile (Chromium 159, local)",
+      "unit": "saves",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api bun test src/browsers/startUrlGuardedSave.int.test.ts, real-Chromium guarded-save test: with profiles.ts's refusal removed the save of the cleared jar answered 200 (store() ran); at 88c59c34d it answers 409 profile_save_refused (missing_origins, cookie_count 0) and the profile state and saved_at are unchanged"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/startUrlGuardedSave.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome DATABASE_URL=(own Postgres 18 database, both migration lanes) mise exec bun@1.4.2 -- bun test src/browsers/startUrlGuardedSave.int.test.ts (7 pass, 0 fail, 0 skip: the 2 real-Chromium tests ran)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With api/browsers.ts, api/browserProfiles.ts, browsers/profiles.ts and service.ts from gh/main: 6 of 7 fail (400 unknown key). With only profiles.ts's refusal removed: 2 of 7 fail, the real-Chromium save of a cleared jar answers 200 where the test wants 409."
+    },
+    {
+      "id": "apps/web/test/browser-create.test.ts",
+      "kind": "unit",
+      "command": "cd apps/web && mise exec bun@1.4.2 -- bun test test/browser-create.test.ts (18 pass, 0 fail); the whole web suite 687 pass, 0 fail",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "At 88c59c34d, with no Start page field, 'the panel follows the API contract on main' failed in CI web-unit (run 47516513863): API_CREATE_FIELDS is not exactly the API's CreateBody."
+    },
+    {
+      "id": "apps/api/src/browsers/startUrl.test.ts and profileGuard.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/startUrl.test.ts (5 pass, 0 fail) src/browsers/profileGuard.test.ts (3 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers_start_url.py::browsers.start_url_contract",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=(local targets.json) python3 -I giga.py run --target local4107 --check browsers.start_url_contract; API: bun src/server.ts (NODE_ENV=development, bun 1.4.2) at 88c59c34d0d7, own Postgres 18: PASS, run 20261205T122207-e75133",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The same check against the API from gh/main 5cfc6826ff67's sources on its own migrated database (run 20261205T122207-acfe14): FAIL, create with start_url ftp://example.com/ -> 400 body: Unrecognized key start_url."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "88c59c34d0d7087551e1fdde0c9e0898a72fa12d",
+      "result": "pass",
+      "detail": "startUrl.ts START_URL_SCRIPT from 88c59c34d run by exec in 10 Dev browser guests (main's image, managed US proxy, 2026-12-05): 10 of 10 answered ok and each start tab held https://github.com/login when a new CDP client read it 2 s after the step exited.",
+      "source": "measure.ts in the session scratchpad: POST /v1/browsers, POST /v1/sandboxes/:id/exec, then Target.getTargets over cdp_url, on https://api-dev.platinum.dev"
+    },
+    {
+      "kind": "ci",
+      "commit": "7b62c5fce80ca104c3f7c4866ecdb6bc7f33c000",
+      "result": "pass",
+      "detail": "Local at this commit (bun 1.4.2): 41 API files (the PR's own, their importers, every guard and audit-coverage) 345 pass 0 fail 1 skip; web 687 pass 0 fail, eslint 0 errors, tsc clean; giga oracle tests 7 OK.",
+      "source": "apps/api scripts/test-files.sh 4-wide on a cloned migrated database; apps/web bun test test, eslint app components, tsc --noEmit; python3 -m unittest test_browsers_start_url test_web_browser_create"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the heavy dynamic check browsers.start_url_guarded_save on the lane",
+      "why": "It needs browser hosts running this branch's API: the lane runs it once it takes the PR, and the pre-prod gate on every release. browsers.start_url_contract (no browser) ran against this head's API instead."
+    },
+    {
+      "what": "start_url through the create's own step on a deployed build",
+      "why": "Dev runs main, so the step ran by the public exec route, which adds a round trip (p50 122.5 ms) the create's internal step does not make."
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "Not run from this session; the gate runs when the release train takes the PR."
+    }
+  ],
+  "rollback": "Revert this PR on main and promote the revert: start_url, require_origins and min_cookies become unknown keys again (400), nothing was stored for them, and there is no migration.",
+  "links": [
+    "apps/api/src/browsers/startUrl.ts",
+    "apps/api/src/browsers/profiles.ts",
+    "docs/browsers.md",
+    "docs/browsers-profiles.md",
+    "verify/giga/checks_browsers_start_url.py"
+  ]
+}

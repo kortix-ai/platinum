@@ -1,0 +1,58 @@
+{
+  "scope": "Correctness only, never the timing objective. Execute verbatim source AST statements and production Drizzle expressions; not the whole control loop.",
+  "path": "/Users/vukasinkubet/dev/platinum-purge-parent-fk/apps/api/src/reconciler.ts",
+  "fragments": [
+    {
+      "name": "NEVER_HELD_DATA_SQL",
+      "source": "const NEVER_HELD_DATA_SQL = sql`(started_at IS NULL AND backup_s3_key IS NULL AND archive_s3_key IS NULL AND snap_refs_rootfs_key IS NULL)`;",
+      "line": 743
+    },
+    {
+      "name": "FAILED_START_KEEP_DAYS",
+      "source": "const FAILED_START_KEEP_DAYS = 30;",
+      "line": 772
+    },
+    {
+      "name": "FAILED_START_KEEP_MAX",
+      "source": "const FAILED_START_KEEP_MAX = 200;",
+      "line": 773
+    },
+    {
+      "name": "failedStartTTL",
+      "source": "const failedStartTTL = Math.max(1, parseInt(process.env.PT_FAILED_START_TTL_HOURS ?? '24'));",
+      "line": 2033
+    },
+    {
+      "name": "reapedFailedStart",
+      "source": "const reapedFailedStart = await db.execute(sql`\n      DELETE FROM ${sandboxes}\n       WHERE state = 'failed-start'\n         AND ${NEVER_HELD_DATA_SQL}\n         AND COALESCE(deleted_at, stopped_at, created_at) < NOW() - (${failedStartTTL} || ' hours')::INTERVAL\n       RETURNING id\n    `);",
+      "line": 2065
+    },
+    {
+      "name": "reapedWithData",
+      "source": "const reapedWithData = await db.execute(sql`\n      DELETE FROM ${sandboxes}\n       WHERE id IN (\n         SELECT id FROM ${sandboxes} s\n          WHERE s.state = 'failed-start' AND NOT ${NEVER_HELD_DATA_SQL}\n            AND (COALESCE(s.deleted_at, s.stopped_at, s.created_at) < NOW() - (${FAILED_START_KEEP_DAYS} || ' days')::INTERVAL\n                 OR s.id NOT IN (\n                   SELECT id FROM ${sandboxes}\n                    WHERE state = 'failed-start' AND NOT ${NEVER_HELD_DATA_SQL}\n                    ORDER BY COALESCE(deleted_at, stopped_at, created_at) DESC\n                    LIMIT ${FAILED_START_KEEP_MAX}))\n       )\n       RETURNING id, org_id, backup_s3_key, archive_s3_key, snap_refs_rootfs_key\n    `) as any[];",
+      "line": 2084
+    }
+  ],
+  "queries": [
+    {
+      "sql": "\n      DELETE FROM \"sandboxes\"\n       WHERE state = 'failed-start'\n         AND (started_at IS NULL AND backup_s3_key IS NULL AND archive_s3_key IS NULL AND snap_refs_rootfs_key IS NULL)\n         AND COALESCE(deleted_at, stopped_at, created_at) < NOW() - ($1 || ' hours')::INTERVAL\n       RETURNING id\n    ",
+      "params": [
+        24
+      ],
+      "typings": [
+        "none"
+      ]
+    },
+    {
+      "sql": "\n      DELETE FROM \"sandboxes\"\n       WHERE id IN (\n         SELECT id FROM \"sandboxes\" s\n          WHERE s.state = 'failed-start' AND NOT (started_at IS NULL AND backup_s3_key IS NULL AND archive_s3_key IS NULL AND snap_refs_rootfs_key IS NULL)\n            AND (COALESCE(s.deleted_at, s.stopped_at, s.created_at) < NOW() - ($1 || ' days')::INTERVAL\n                 OR s.id NOT IN (\n                   SELECT id FROM \"sandboxes\"\n                    WHERE state = 'failed-start' AND NOT (started_at IS NULL AND backup_s3_key IS NULL AND archive_s3_key IS NULL AND snap_refs_rootfs_key IS NULL)\n                    ORDER BY COALESCE(deleted_at, stopped_at, created_at) DESC\n                    LIMIT $2))\n       )\n       RETURNING id, org_id, backup_s3_key, archive_s3_key, snap_refs_rootfs_key\n    ",
+      "params": [
+        30,
+        200
+      ],
+      "typings": [
+        "none",
+        "none"
+      ]
+    }
+  ]
+}

@@ -82,6 +82,21 @@ dbTest('scope-transition anchor: fresh enfSince restarts the grace clock (no ins
   expect(await state()).toBe('running');               // grace re-anchored, not reaped
 });
 
+// A postpaid org's negative balance is money owed: debt of any age stops nothing.
+dbTest('postpaid org: never stopped, however long it has been negative', async () => {
+  await reset(24 * 21);
+  await pg!`UPDATE bauth_organization SET metadata = COALESCE(metadata, '{}'::jsonb) || '{"postpaid": true}'::jsonb
+            WHERE id = ${ORG}`;
+  try {
+    await reapNegativeBalances(FLAGS());
+    expect(await state()).toBe('running');
+  } finally {
+    await pg!`UPDATE bauth_organization SET metadata = metadata - 'postpaid' WHERE id = ${ORG}`;
+  }
+  await reapNegativeBalances(FLAGS());
+  expect(await state()).toBe('stopping');   // the same debt on a prepaid org is reaped
+});
+
 dbTest('flag off: inert regardless of debt age', async () => {
   await reset(24 * 21);
   await reapNegativeBalances(FLAGS({ enforced: false }));

@@ -1,0 +1,98 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "anonymous-control-prefault",
+  "pr": 3206,
+  "commit": "fc3a34f0504ad4dfa1856c3c8dadbc14977d168d",
+  "claim": "Parallel anonymous control-page population reduced guest readiness by 2.7% across three paired twin runs with eager locking retained.",
+  "metrics": [
+    {
+      "name": "create_phase_wait_guest_ready_ms",
+      "unit": "ms",
+      "before": 409,
+      "after": 396,
+      "n_before": 24,
+      "n_after": 24,
+      "where": "bench",
+      "source": "TWIN_EPOCH=parity5 /workspace/bin/measure solo:24 guest; 20261110T082055-d8af426dbfbc-10551 / 20261110T083110-fc3a34f0504a-24640"
+    },
+    {
+      "name": "create_phase_host_excl_materialize_ms",
+      "unit": "ms",
+      "before": 430,
+      "after": 419,
+      "n_before": 24,
+      "n_after": 24,
+      "where": "bench",
+      "source": "bench result 20261110T082055-d8af426dbfbc-10551; bench result 20261110T083110-fc3a34f0504a-24640"
+    },
+    {
+      "name": "resume_cold_load_ms",
+      "unit": "ms",
+      "before": 130,
+      "after": 112,
+      "n_before": 6,
+      "n_after": 6,
+      "where": "bench",
+      "source": "measure resume:6,resume_cold_load:6 guest; 20261110T091124-d8af426dbfbc-9892 / 20261110T091944-fc3a34f0504a-2184"
+    }
+  ],
+  "tests": [
+    {
+      "id": "TestAnonymousControlPopulationJoinsAndCoversOnce",
+      "kind": "unit",
+      "command": "cd hosts/invm-agent && go test ./cmd/invm-agent -run '^TestAnonymousControlPopulationJoinsAndCoversOnce$' -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Replacing parallel workers with one serial worker failed at control_anon_prefault_test.go:78: workers not parallel; restoring helper passed."
+    },
+    {
+      "id": "TestAnonymousPopulationPreservesContentsAndPermissions",
+      "kind": "unit",
+      "command": "cd hosts/invm-agent && go test -race ./cmd/invm-agent -run 'TestAnonymous|TestAgentMemoryLock|TestMainLocks'",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_guest_control_memory.py::guest.control_memory_locked_across_resume",
+      "kind": "giga",
+      "command": "bench giga-request guest.control_memory_locked_across_resume 991248de0aaf1c1167d387336a7ff38da5742c5a",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "fc3a34f0504ad4dfa1856c3c8dadbc14977d168d",
+      "detail": "Three interleaved solo guest pairs kept at readiness gain 2.7% \u00b11.1%, create host held and failures zero. Candidate cold-load and warm resume each verified 6/6 with zero failures.",
+      "source": "climb g-reduce-create-guest-boot-2/x6; bench result 20261110T083110-fc3a34f0504a-24640; bench detail 20261110T091944-fc3a34f0504a-2184",
+      "result": "pass"
+    },
+    {
+      "kind": "giga",
+      "commit": "991248de0aaf1c1167d387336a7ff38da5742c5a",
+      "detail": "Development PASS validates the committed dynamic test and existing baseline locked-memory contract only; Development runs main, not this candidate.",
+      "source": "bench giga-status guest.control_memory_locked_across_resume 991248de0aaf: PASS 10.5s; giga run 20261110T090943-e200cf",
+      "result": "pass"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Candidate deployment on Development and release preprod gate",
+      "why": "No candidate deployment performed. Candidate measured on isolated twin; release lane CI remains required before merge."
+    },
+    {
+      "what": "Paired candidate VmLck/VmRSS overhead and realistic large working-set cold resume",
+      "why": "Dynamic residency check ran on Development main only. Population bounded at 128MiB; unchanged eager mlock still populates current mappings. Twin cold-load probe lacks customer working sets."
+    },
+    {
+      "what": "Production client latency",
+      "why": "No production access or promotion. Twin client polling noise exceeds this small readiness gain."
+    }
+  ],
+  "rollback": "Revert anonymous-prefault lever commit and rebuild/redeploy platform guest agent. Original eager Mlockall and readiness barrier remain unchanged.",
+  "links": [
+    "hosts/invm-agent/cmd/invm-agent/control_anon_prefault.go",
+    "verify/giga/checks_guest_control_memory.py"
+  ]
+}

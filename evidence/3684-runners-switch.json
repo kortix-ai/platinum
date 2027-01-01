@@ -1,0 +1,103 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "runners-switch",
+  "pr": 3684,
+  "commit": "bee7272370b0a7cbdaec34aafae24c6aa09601f6",
+  "claim": "One app_config key, runners.enabled (default on), turns Runners off: 0 of 6 probed /v1/runners routes answer, the dashboard hides it, and the webhook admits no new job.",
+  "metrics": [
+    {
+      "name": "probed /v1/runners routes that answer with the switch off",
+      "unit": "routes",
+      "before": 6,
+      "after": 0,
+      "n": 6,
+      "where": "local",
+      "source": "runners.int.test.ts probes labels, repos, installations/start, installations/callback, runs, overview. Before: the gating files reverted to origin/main, GET /v1/runners/labels -> 200. After: every probed route 404 not_found, and giga runners.switch sees the same against localhost:3197 (scratch Postgres :55491) with runners.enabled=false"
+    },
+    {
+      "name": "new runner jobs recorded from a signed queued delivery while switched off",
+      "unit": "jobs",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "runnersWebhook.int.test.ts 'switched off: ...' on scratch Postgres :55491: job 31 queued while off is not in runner_jobs and nothing is woken; reverted to origin/main it is recorded and woken"
+    },
+    {
+      "name": "seconds from PUT runners.enabled to the namespace answering 404 on one control-plane instance (no restart)",
+      "unit": "s",
+      "after": 0.1,
+      "n": 1,
+      "where": "local",
+      "source": "giga runners.switch against localhost:3197: PUT /internal/admin/config/runners.enabled false, then GET /v1/runners/labels -> 404 on the first poll; the check took 0.0-0.1 s end to end"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_runners.py::runners.switch",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=<local targets.json with meta.admin_key_file> python3 -I verify/giga/giga.py run --target local --check runners.switch (control plane on localhost:3197)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against a control plane built from origin/main on localhost:3198: FAIL, PUT /internal/admin/config/runners.enabled False -> 400 unknown config key: runners.enabled"
+    },
+    {
+      "id": "apps/api/src/api/runners.int.test.ts: switched off (runners.enabled): every route answers 404, the catalog too, configured or not",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:55491/platinum bun test src/api/runners.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the gating reverted: Expected GET /v1/runners/labels 404 not_found, Received GET /v1/runners/labels 200 undefined"
+    },
+    {
+      "id": "apps/api/src/api/runnersWebhook.int.test.ts: switched off: no new job is admitted or woken, one already recorded still closes, and GitHub sees no error",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:55491/platinum bun test src/api/runnersWebhook.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the gating reverted: the queued delivery is recorded and answered with job 31 instead of ignored 'runners are switched off'"
+    },
+    {
+      "id": "apps/web/test/dashboard-feature-gates.test.ts: runnersEnabled is the switch every runner route 404s behind",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/dashboard-feature-gates.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on origin/main auth.ts serves runnersEnabled: runnerAppConfigured() alone, so the assertion on runnersOn() && runnerAppConfigured() fails"
+    },
+    {
+      "id": "verify/giga/test_runners_switch.py",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_runners_switch",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "bee7272370b0a7cbdaec34aafae24c6aa09601f6",
+      "result": "pass",
+      "detail": "all 7 runners.* checks pass with the switch on and again with it off (off contract) against localhost:3197; /v1/auth/me runnersEnabled false while off; api tsc exit 0, web typecheck exit 0; runners.int, runnersWebhook.int, runnersHistory.int 24/24",
+      "source": "giga.py run --target local --match runners. (twice, runners.enabled true then false); cd apps/api && bunx tsc --noEmit -p .; cd apps/web && bun run typecheck; bun test the three runner int files"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the controller loop idling while off",
+      "why": "the runner controller is not on main (draft PR 3436); on main nothing starts runner VMs, and wakeRunners now reaches no listener while off. The controller must check runnersOn() each pass when it lands"
+    },
+    {
+      "what": "time to take effect across several control-plane instances",
+      "why": "measured on one local instance only; other instances pick the value up at their config refresh, about 20 s"
+    },
+    {
+      "what": "pre-prod gate run",
+      "why": "default is on, so a deploy changes no behaviour; the switch is exercised by the giga check on the lane"
+    }
+  ],
+  "rollback": "git revert of the PR; no schema change. Operationally: set runners.enabled back to true on the admin config page",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3681"
+  ]
+}

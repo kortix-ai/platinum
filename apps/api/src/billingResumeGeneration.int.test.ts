@@ -6,7 +6,7 @@ import { expect, afterAll, afterEach, beforeAll, beforeEach } from 'bun:test';
 import type postgres from 'postgres';
 import { dbTest, intPg, DB_READY } from './test/integration';
 import { makeOrg, makeTemplate, makeSandbox, cleanupOrg } from './test/factories';
-import { sampleUptime } from './billing';
+import { sampleUptime, billingReadDb } from './billing';
 import { db } from './db/client';
 import { K, loadConfig, setConfig } from './config';
 
@@ -66,10 +66,13 @@ dbTest('a sampler snapshot from before a disabled-to-events round trip cannot cl
                                       FROM billing_events WHERE sandbox_id = ${sandboxId}` as any[];
 
     // Intercept exactly our candidate query after it has produced the snapshot,
-    // then complete the round trip before the sampler reaches its claim.
-    const dbAny = db as any;
+    // then complete the round trip before the sampler reaches its claim. The
+    // candidate scan reads on the sampler's own client (billing.ts
+    // billingReadDb); the claim it races against stays on `db`.
+    const readDb = billingReadDb();
+    const dbAny = readDb as any;
     const originalExecute = dbAny.execute;
-    const execute = originalExecute.bind(db);
+    const execute = originalExecute.bind(readDb);
     let intercepted = false;
     let candidateOwedMs: number | null = null;
     try {
@@ -78,8 +81,10 @@ dbTest('a sampler snapshot from before a disabled-to-events round trip cannot cl
         if (!intercepted && Array.isArray(result)
           && result.some((row: any) => row?.id === sandboxId && row?.anchor_txt === before.anchor_txt)) {
           const candidate = result.find((row: any) => row?.id === sandboxId && row?.anchor_txt === before.anchor_txt);
-          const floor = Math.max(new Date(candidate.anchor_ts).getTime(), new Date(candidate.resume_txt).getTime());
-          candidateOwedMs = new Date(candidate.sampled_at).getTime() - floor;
+          // Statement-wide values (resume epoch, now()) ride on the first row only.
+          const head = result[0] as any;
+          const floor = Math.max(new Date(candidate.anchor_txt).getTime(), new Date(head.resume_txt).getTime());
+          candidateOwedMs = new Date(head.sampled_at).getTime() - floor;
           intercepted = true;
           await setConfig(K.BILLING_WRITE_MODE, 'disabled', 'billing-resume-generation-test');
           await setConfig(K.BILLING_WRITE_MODE, 'events', 'billing-resume-generation-test');

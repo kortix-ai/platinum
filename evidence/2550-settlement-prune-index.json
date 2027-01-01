@@ -1,0 +1,149 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "settlement-prune-index",
+ "pr": 2550,
+ "commit": "a4e3e0a0e7d93ff7a76c15b1df3f57f9efaa28f9",
+ "claim": "Settlement retention walks created_at behind a new index instead of a full scan of the 1.17 GB outbox per batch (prod 07:02: four 11-20 s scans at once).",
+ "metrics": [
+  {
+   "name": "prod: concurrent full scans of billing_settlement_outbox in one retention run",
+   "unit": "scans",
+   "before": 4,
+   "after": null,
+   "n": 4,
+   "where": "prod",
+   "window": "2026-11-03T07:02:15Z/2026-11-03T07:02:48Z",
+   "source": "read-only pg_stat_activity sampler (regress/q-locks.sql, \\watch 1) on pt-cp: pids 328839 (20.3 s), 328926 (12.3 s), 328662 (13.1 s), 328914 (11.1 s); journal '[db.hedge] SELECT key FROM billing_settlement_outbox ... re-sent read answered after 18038ms'; '[billing] settlement retention: pruned 1655'"
+  },
+  {
+   "name": "prod: billing_settlement_outbox size",
+   "unit": "rows",
+   "before": 3840331,
+   "after": null,
+   "n": 1,
+   "where": "prod",
+   "source": "read-only: pg_class.reltuples 3,840,331, heap 1167 MB, total 2332 MB; EXPLAIN of the old read = Seq Scan"
+  },
+  {
+   "name": "local: buffers for one 1,000-row retention batch, 1.2M rows",
+   "unit": "buffers",
+   "before": 20692,
+   "after": 25,
+   "n": 1200000,
+   "where": "local",
+   "source": "scratchpad scanbench/outbox-ab.sql in one rolled-back transaction on Postgres 16: Parallel Seq Scan 114 ms -> Index Scan on billing_settlement_outbox_created_idx 0.23 ms"
+  },
+  {
+   "name": "local: buffers when nothing is past the horizon, 1.2M rows",
+   "unit": "buffers",
+   "before": 20698,
+   "after": 3,
+   "n": 1200000,
+   "where": "local",
+   "source": "scratchpad scanbench/outbox-ab.sql, 40-day horizon: the old read scans the whole table to return 0 rows"
+  }
+ ],
+ "tests": [
+  {
+   "id": "src/billingSettlementPruneIndex.test.ts: the retention read walks created_at oldest first, which the new index holds",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/billingSettlementPruneIndex.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the old pruneShippedSettlements read: 0 pass, 1 fail"
+  },
+  {
+   "id": "src/billingSettlementShip.int.test.ts: retention prunes old shipped rows and their claims, never a pending row",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/billingSettlementShip.int.test.ts (Postgres 16, both migration lanes): 6 pass",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "pass either way: the same rows are pruned, which is the point"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "preprod-gate",
+   "commit": "a4e3e0a0e7d93ff7a76c15b1df3f57f9efaa28f9",
+   "run_id": "a4e3e0a0e7d9-20261103T072555Z",
+   "verdict": "PASS",
+   "reference": "a355e059b989-20261103T043504Z",
+   "giga": "5a7f32487f34",
+   "tests": {
+    "pass": 213,
+    "fail": 0,
+    "not_run": 0,
+    "skipped": 1,
+    "total": 214,
+    "tiers": {
+     "light": {
+      "checks": 142,
+      "pass": 142,
+      "fail": 0,
+      "skip": 0
+     },
+     "heavy": {
+      "checks": 68,
+      "pass": 67,
+      "fail": 0,
+      "skip": 1
+     },
+     "destructive": {
+      "checks": 4,
+      "pass": 4,
+      "fail": 0,
+      "skip": 0
+     }
+    }
+   },
+   "latency_p50_ms": {
+    "client.create": {
+     "candidate": 1180,
+     "reference": 1179,
+     "state": "steady"
+    },
+    "client.start": {
+     "candidate": 116,
+     "reference": 117,
+     "state": "steady"
+    },
+    "client.stop": {
+     "candidate": 372,
+     "reference": 361,
+     "state": "steady"
+    },
+    "host.create": {
+     "candidate": 1169,
+     "reference": 1169,
+     "state": "steady"
+    },
+    "host.start": {
+     "candidate": 101,
+     "reference": 102,
+     "state": "steady"
+    },
+    "boot.waitGuestReady": {
+     "candidate": 1108,
+     "reference": 1108,
+     "state": "steady"
+    }
+   },
+   "detail": "213/214 dynamic tests pass, 0 fail, 0 not run; 6/6 latency steps steady or better against a355e059b989-20261103T043504Z",
+   "source": "research_notes/autoeng-loop/preprod/preprod-gate.sh a4e3e0a0e7 (bench CP: /var/lib/giga/preprod/a4e3e0a0e7d9-20261103T072555Z/metrics.json)"
+  },
+  {
+   "kind": "ci",
+   "commit": "a4e3e0a0e7d93ff7a76c15b1df3f57f9efaa28f9",
+   "result": "pass",
+   "detail": "billingSettlementShip.int 6/6 and the new guard on this head; lint-migrations clean (217 files)",
+   "source": "cd apps/api && bun test src/billingSettlementShip.int.test.ts src/billingSettlementPruneIndex.test.ts && bun src/db/lint-migrations.ts"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "prod effect",
+   "why": "needs merge, the hand-lane index at deploy, and promotion; then the 02-past-the-hour sampler window shows no outbox scan over 2 s"
+  }
+ ],
+ "rollback": "Revert the commit on main; the index is expand-only and can stay."
+}

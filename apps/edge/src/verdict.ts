@@ -1,3 +1,5 @@
+import { isPlatformSetCookie } from './platformCookies';
+
 // THE EDGE'S OWN VERDICTS ARE MARKED.
 //
 // A response the edge generates itself — no such sandbox, port not exposed,
@@ -29,9 +31,18 @@ export function isEdgeOnlyResponseHeader(lowerName: string): boolean {
   return lowerName === EDGE_VERDICT_HEADER || lowerName === EDGE_SERVED_HEADER;
 }
 
-/** Copy one guest header only when it cannot impersonate an edge protocol fact. */
+/**
+ * Copy one guest header only when it cannot impersonate an edge protocol fact,
+ * and never a Set-Cookie that names a platform cookie: a guest answering
+ * `Set-Cookie: __Secure-pt.session_token=…; Domain=.platinum.dev` would plant
+ * (or expire) the dashboard's session from a preview (platformCookies.ts).
+ * Every other Set-Cookie passes, so an app's hundreds of cookies still arrive.
+ */
 export function appendGuestResponseHeader(headers: Headers, name: string, value: string): void {
-  if (!isEdgeOnlyResponseHeader(name.toLowerCase())) headers.append(name, value);
+  const lower = name.toLowerCase();
+  if (isEdgeOnlyResponseHeader(lower)) return;
+  if (lower === 'set-cookie' && isPlatformSetCookie(value)) return;
+  headers.append(name, value);
 }
 
 /** Stamp the proof after guest-controlled headers have been removed. */

@@ -1,0 +1,47 @@
+-- Partial index on sandboxes.internal_ip for the guest-IP conflict lookup.
+--
+-- hostsHoldingGuestIp() (src/guestIpPlacement.ts) answers "which hosts already
+-- claim this guest IP?" on every stateful cross-host re-placement (drain,
+-- rebalance, a /start or /resume whose host is dead or refused, an archived
+-- box's unarchive relocation). Its query is
+--
+--     SELECT DISTINCT host_id FROM sandboxes
+--      WHERE internal_ip = $1 AND id <> $2 AND deleted_at IS NULL
+--        AND host_id IS NOT NULL AND state IN (<guest-ip-claiming states>)
+--
+-- The claiming-state set is 85% 'archived' on prod, so `state` is not selective
+-- and no existing index covered `internal_ip` at all. The planner fell back to a
+-- Parallel Seq Scan of the whole non-deleted sandboxes heap (prod 2026-10-14:
+-- cost 27439, ~98k rows, 25k shared buffers / ~200 MB touched per call). Cached
+-- that is ~73 ms, but the control-plane DB is disk-I/O-bound and pg_stat_activity
+-- caught this exact query sitting in AioIoCompletion for 9.5 s — one of the
+-- shared-pool scanners whose DataFileRead I/O inflates sandbox.create's
+-- pre-commit time (create pickup p90 ~12 s while stop/start/backup are ~0.05 s).
+--
+-- internal_ip is highly selective (at most a few dozen rows share one address),
+-- so an index on it turns the scan into a bounded index lookup. HypoPG on prod:
+-- Parallel Seq Scan cost 27439 -> Index Scan cost 5.68; estimated index size
+-- ~5.5 MB. Expand-only and result-identical: the planner reads the same rows,
+-- just via the index. host_id is the second key so the DISTINCT host_id can be
+-- served largely from the index. Partial on (deleted_at IS NULL AND internal_ip
+-- IS NOT NULL) — the only rows the query ever reads — keeps it small and cheap
+-- to maintain (internal_ip is written once at placement and cleared on
+-- re-address/delete, so the churn is low).
+--
+-- Lives in apps/api/migrations/ (the hand-applied lane, psql outside any
+-- transaction) because sandboxes is a HOT table (src/db/lint-migrations.ts): a
+-- plain CREATE INDEX inside the transactional drizzle migrator holds a
+-- write-blocking lock for the whole build, and CONCURRENTLY is illegal inside a
+-- transaction (25001). IDEMPOTENT + expand-only; safe to re-run.
+--
+-- OPERATIONAL NOTE: an interrupted CREATE INDEX CONCURRENTLY can leave an
+-- INVALID index that a later `IF NOT EXISTS` silently skips. Before/after
+-- deploy, check and recover:
+--   SELECT indexrelid::regclass FROM pg_index WHERE NOT indisvalid;
+--   -- if sandboxes_internal_ip_idx is listed:
+--   DROP INDEX CONCURRENTLY IF EXISTS sandboxes_internal_ip_idx;
+--   -- then re-run this file.
+
+CREATE INDEX CONCURRENTLY IF NOT EXISTS sandboxes_internal_ip_idx
+    ON sandboxes (internal_ip, host_id)
+ WHERE deleted_at IS NULL AND internal_ip IS NOT NULL;

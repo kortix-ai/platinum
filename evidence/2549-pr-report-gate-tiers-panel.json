@@ -1,0 +1,55 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "pr-report-gate-tiers-panel",
+ "pr": 2549,
+ "commit": "73142703e461c4aa30fc56a96d289159abff7cf6",
+ "claim": "The PR report draws the pre-prod gate's dynamic tests per tier (pass bars, checks line); every gated evidence file on main gets the panel, none did before.",
+ "metrics": [
+  {
+   "name": "gated evidence files on main whose report draws a per-tier dynamic-test panel",
+   "unit": "files",
+   "before": 0,
+   "after": 5,
+   "n": 5,
+   "where": "local",
+   "source": "python3: pr_report.tiers_chart(g) for each preprod-gate eval in evidence/[0-9]*.json at 16a4a098a (14 files, 5 with a gate eval); the 16a4a098a renderer has no tier panel"
+  },
+  {
+   "name": "mermaid panels in the #2547 report (jobs, effect, gate latency, + tiers)",
+   "unit": "panels",
+   "before": 3,
+   "after": 4,
+   "n": 1,
+   "where": "local",
+   "source": "python3 evidence/pr_report.py --repo kortix-ai/platinum --pr 2547 (no --post): light 142/142, heavy 67/68, destructive 4/4"
+  }
+ ],
+ "tests": [
+  {
+   "id": "evidence/pr_report_test.py: the gate panel draws its dynamic tests per tier",
+   "kind": "unit",
+   "command": "python3 -m unittest evidence/pr_report_test.py (23 pass)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the 16a4a098a pr_report.py: 3 failures and 1 error (no tiers_chart; panel counts 2 and 3 instead of 3 and 4)"
+  },
+  {
+   "id": "evidence/pr_report_test.py: a gate without tiers draws no tier panel; a failing tier says so",
+   "kind": "unit",
+   "command": "python3 -m unittest evidence/pr_report_test.py",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "AttributeError: module 'pr_report' has no attribute 'tiers_chart'"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "73142703e461c4aa30fc56a96d289159abff7cf6",
+   "result": "pass",
+   "detail": "rendered the live #2547 report locally: title 'Pre-prod gate dynamic tests per tier (213/214 pass; 1 skip; bars pass, line checks)', bar [142, 67, 4], line [142, 68, 4]",
+   "source": "python3 evidence/pr_report.py --repo kortix-ai/platinum --pr 2547"
+  }
+ ],
+ "rollback": "Revert the commit; the report goes back to three panels."
+}

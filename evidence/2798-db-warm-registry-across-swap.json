@@ -1,0 +1,83 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "db-warm-registry-across-swap",
+ "pr": 2798,
+ "commit": "e1fd45038da3bb282b74e42c646398433f786953",
+ "claim": "A swapped control plane seeds warm-on-open from the previous process's registry: a rare transaction on the first connection takes 2.2-2.5 round trips, not 16.6-17.3.",
+ "metrics": [
+  {
+   "name": "local: rare 7-statement transaction on the pool's first connection",
+   "unit": "round trips",
+   "before": 16.8,
+   "after": 2.2,
+   "n": 3,
+   "where": "local",
+   "window": "2026-11-05T07:05Z/2026-11-05T07:16Z",
+   "source": "warmOnOpen.int.test.ts delay proxy (30 ms per server reply): empty registry 16.8/17.3/16.6, seeded 2.2/2.2/2.5"
+  },
+  {
+   "name": "prod: statements warmed by the new process's first connections at a CP swap",
+   "unit": "count",
+   "before": 2,
+   "n": 15,
+   "where": "prod",
+   "window": "2026-11-05T07:03Z/2026-11-05T07:06Z",
+   "source": "[db.warm] pid 1345644 at 07:03:47: eligible=1-2 sent=1-2 on 15 connections; the outgoing process sent 64 (eligible 257-289)"
+  },
+  {
+   "name": "prod: [create-timing] total p50, all orgs, the 5 min after a CP swap",
+   "unit": "ms",
+   "before": 360,
+   "n": 12,
+   "where": "prod",
+   "window": "2026-11-05T07:00Z/2026-11-05T07:10Z",
+   "source": "5-min buckets: 165-175 ms before the 07:03:52 swap, 360 in the swap bucket; the 06:17 swap 373-404 for ~15 min"
+  }
+ ],
+ "tests": [
+  {
+   "id": "warmOnOpen.int.test.ts::a client seeded from another client's registry runs the rare transaction warm on its first connection",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/db/warmOnOpen.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "main has no seedWarm/warmEntries; the same client unseeded takes 16.6-17.3 round trips (> 10 asserted for the empty arm)"
+  },
+  {
+   "id": "warmOnOpen.test.ts::a seeded entry must be one the driver could have built",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/db/warmOnOpen.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "no seedWarm on main"
+  },
+  {
+   "id": "warmOnOpen.test.ts::a written registry seeds an armed pool in a new process; old, foreign or broken files seed nothing",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/db/warmOnOpen.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "no writeWarmSnapshot/seedWarmFromSnapshot on main"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "e1fd45038da3bb282b74e42c646398433f786953",
+   "result": "pass",
+   "detail": "warmOnOpen.int 12/12 (3 runs), warmOnOpen.test 10/10, tsc --noEmit clean",
+   "source": "local bun 1.4.2 against a throwaway postgres:16 with both migration lanes"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test: none is possible as a giga check",
+   "why": "the effect exists only across a control-plane process swap, which a check against a running API cannot cause. It is measured on each deploy: the new process logs '[db.warm] seeded N statement(s)', its first connections' eligible= counts, and the [create-timing] p50 of the swap bucket."
+  },
+  {
+   "what": "prod swap-bucket create p50 after this ships",
+   "why": "measured on the first prod deploy that carries it"
+  }
+ ],
+ "rollback": "Revert the PR, or set PT_DB_WARM_SNAPSHOT='' in /etc/platinum.env: a new process starts with an empty registry again, as before."
+}

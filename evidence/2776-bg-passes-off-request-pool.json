@@ -1,0 +1,83 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "bg-passes-off-request-pool",
+ "pr": 2776,
+ "commit": "d70af9cc64c56277a73473a8a0cb6201a28b98ab",
+ "claim": "The template follow pass reads only templates it can copy (no query when none); the deprecated-template purge runs hourly on the control pool, off the request pool.",
+ "metrics": [
+  {
+   "name": "prod: follow-pass [db.background.slow] lines (send to answer, includes queueing), 24 h",
+   "unit": "count",
+   "before": 72,
+   "n": 72,
+   "where": "prod",
+   "window": "2026-11-04T01:25Z/2026-11-05T01:25Z",
+   "source": "[db.background.slow] lines for 'SELECT t.id, t.manifest_s3_key, t.manifest_s3_bucket, t.region FROM templates t': p50 1,848 ms, max 7,909 ms"
+  },
+  {
+   "name": "prod: purge [db.background.slow] lines (send to answer, includes queueing), 24 h",
+   "unit": "count",
+   "before": 36,
+   "n": 36,
+   "where": "prod",
+   "window": "2026-11-04T01:25Z/2026-11-05T01:25Z",
+   "source": "[db.background.slow] lines for 'DELETE FROM templates t WHERE t.state = 'deprecated'': p50 1,607 ms, max 6,440 ms; 2,009 deprecated templates, all referenced, 0 deleted; [db.silent] 00:26 caught the backend itself 6,090 ms into a pass in IO/DataFileRead with 7-8 user reads hedged behind it"
+  },
+  {
+   "name": "prod: follow-pass query, warm, buffers touched",
+   "unit": "blocks",
+   "before": 8722,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-05T01:30Z/2026-11-05T01:40Z",
+   "source": "read-only EXPLAIN (ANALYZE, BUFFERS) of the statement caught in pg_stat_activity, custom and generic plan: 11-20 ms, shared hit=8,719-8,722, 5 rows (us-east templates EU cannot copy)"
+  },
+  {
+   "name": "prod: deprecated-template purge as a SELECT",
+   "unit": "ms",
+   "before": 162,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-05T01:20Z/2026-11-05T01:30Z",
+   "source": "read-only EXPLAIN (ANALYZE, BUFFERS): nested loop anti join, 2,009 index-only probes of sbx_template_id_idx, shared hit=6,340 read=254, 0 rows"
+  }
+ ],
+ "tests": [
+  {
+   "id": "deprecatedTemplatePurge.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/deprecatedTemplatePurge.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on dbGlobal with no hourly gate: the waiting DELETE's application_name is the request pool's platinum-cp-PID, not platinum-cp-ctl-PID, and a second call inside the hour deletes again"
+  },
+  {
+   "id": "templateResidency.follow.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/templateResidency.follow.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "21 newer templates in a bucket with no credentials fill LIMIT 20 and are requested while the copyable template is not; with no peer credentials the pass still requests a template"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "d70af9cc64c56277a73473a8a0cb6201a28b98ab",
+   "result": "pass",
+   "detail": "deprecatedTemplatePurge.int 2/2, templateResidency.follow.int 3/3 (old behaviour 0/5), templateResidency.test 35/35, 7 reconciler-reading unit suites 104/104, tsc --noEmit clean",
+   "source": "local bun 1.4.2 against a throwaway postgres:16 with both migration lanes"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "prod [db.background.slow] count for both statements after the deploy",
+   "why": "measured once live: expected 0 follow lines on EU (no query) and at most 24 purge passes a day, none on the request pool"
+  },
+  {
+   "what": "dynamic test (giga) for either pass",
+   "why": "background passes with no API surface; the int tests drive both passes and read the pool from pg_stat_activity"
+  }
+ ],
+ "rollback": "Revert the PR: both passes run on the request pool at their old cadence again."
+}

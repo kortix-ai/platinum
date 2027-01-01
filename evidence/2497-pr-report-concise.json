@@ -1,0 +1,48 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "pr-report-concise",
+  "pr": 2497,
+  "commit": "6d07785c56507bd929059f379c5d8cb6f75eb193",
+  "claim": "The PR report fits one screen: headline, claim, one 3-column table and the panel visible; the old layout showed 9 sections unfolded.",
+  "metrics": [
+    {
+      "name": "report sections shown unfolded (PR 2486's report)",
+      "unit": "sections",
+      "before": 9,
+      "after": 4,
+      "n": 1,
+      "where": "ci",
+      "source": "python3 evidence/pr_report.py --repo kortix-ai/platinum --pr 2486 on 49b2c2381642 (before) and on this commit (after): headings and tables above the first details fold"
+    }
+  ],
+  "tests": [
+    {
+      "id": "evidence/pr_report_test.py: RenderTests.test_all_green_fits_one_screen",
+      "kind": "unit",
+      "command": "python3 -m unittest discover -s evidence -p '*_test.py'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on the 49b2c2381642 renderer the headline and the one-row table it asserts do not exist"
+    },
+    {
+      "id": "evidence/pr_report_test.py and check_test.py (33 pass)",
+      "kind": "unit",
+      "command": "python3 -m unittest discover -s evidence -p '*_test.py'",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "6d07785c56507bd929059f379c5d8cb6f75eb193",
+      "result": "pass",
+      "detail": "rendered PR 2486's live data: 4 sections visible above 2 folds, with the gate PASS row and both charts",
+      "source": "python3 evidence/pr_report.py --repo kortix-ai/platinum --pr 2486 (printed, not posted)"
+    }
+  ],
+  "rollback": "git revert this PR's commit: the report goes back to every section unfolded",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/2497"
+  ]
+}

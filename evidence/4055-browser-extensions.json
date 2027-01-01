@@ -1,0 +1,205 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-extensions",
+  "pr": 4055,
+  "commit": "4e0e2216903ec5449128e9d105f62f8eb852b383",
+  "claim": "Orgs upload Chrome extensions (CRX or zip, MV3, up to 10 MiB) and attach up to 5 at browser create; restricted or sealed browsers refuse 5 cookie-reading classes.",
+  "rollback": "Revert this PR on main. Migration 0230 is expand-only (a new global table and a nullable browsers column) and may stay; browsers created with extensions keep their guest copy until deleted.",
+  "metrics": [
+    {
+      "name": "extensions a browser can load at create",
+      "unit": "count",
+      "before": 0,
+      "after": 5,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptfeat1750ext mise exec bun@1.4.2 -- bun test src/api/browserExtensions.int.test.ts: create with extensions at this commit; with api/browsers.ts and browsers/service.ts from gh/main 1 pass, 6 fail"
+    },
+    {
+      "name": "runs with '*' blocked by policy in which a command-line unpacked extension loaded",
+      "unit": "count",
+      "after": 0,
+      "n": 7,
+      "where": "local",
+      "source": "Chrome for Testing 159.0.8154.6, private mount namespace over /etc/opt (sudo unshare -m): 7 runs with '*' blocked (ExtensionInstallBlocklist and/or ExtensionSettings, the ID allowed by name in 5, a wrong ID in 1, none in 1, ExtensionDeveloperModeSettings 0 in 1): content script mark null in all 7; present with '*' allowed and the Web Store update URL blocked. src/browsers/extensions.e2e.test.ts reproduces both halves"
+    },
+    {
+      "name": "giga browsers.extensions on Dev without the change",
+      "unit": "pass",
+      "before": 0,
+      "n": 1,
+      "where": "dev",
+      "source": "python3 verify/giga/giga.py run --target dev --check browsers.extensions against Dev at git:674ef5d81dc9: FAIL 'upload of a manifest_version 3 zip -> 404', run 20261204T190601-e0afff"
+    },
+    {
+      "name": "longest API-thread stall while a 9.7 MiB extension zip (34 MiB unpacked) is read and packed",
+      "unit": "ms",
+      "before": 30057,
+      "after": 29,
+      "n": 2,
+      "where": "local",
+      "source": "bun scratch stall.ts (setInterval 1 ms gap monitor around readZip + packFiles): old way gzip level 9 on the thread 30057 ms; new way 29 and 16 ms (0.70 s and 0.63 s in all), at ff636a249"
+    },
+    {
+      "name": "API-thread time to parse a CRX3 header of 80,000 empty repeated fields (156 KiB)",
+      "unit": "ms",
+      "before": 9282,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && N=80000 NODE_ENV=test mise exec bun@1.4.2 -- bun crx160.ts (the second review's probe: parseExtension of a CRX3 whose header is N x [0x12,0x00]) at c090bde65 and at this commit; 20 KiB took 215 ms and 78 KiB 2402 ms before, 1 ms each after. extensions.test.ts H1 tests reproduce it"
+    },
+    {
+      "name": "longest API-thread stall parsing an extension with a 35 MiB messages.json",
+      "unit": "ms",
+      "before": 2362,
+      "after": 10,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && NODE_ENV=test mise exec bun@1.4.2 -- bun locales.ts (the second review's probe: parseExtension of a 3.49 MiB zip, a 5 ms interval timer measuring the longest gap) at c090bde65 and at this commit"
+    },
+    {
+      "name": "review vectors reading chrome.storage.local from a restricted client with console_events",
+      "unit": "count",
+      "before": 3,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/extensions.e2e.test.ts -t M2 (Chrome for Testing 159.0.8154.6) with c090bde65's cdp-filter.cjs (console argument, uncaught error and forged object id each read ext-secret-42) and this commit's (none); a full-access client reads it all three ways in both"
+    },
+    {
+      "name": "old-page context ids naming the extension's world after a cross-site navigation",
+      "unit": "count",
+      "before": 4,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "same e2e file, the test without console_events: 12 worlds made on one site, then a site with 4 frames, ids 1..20 named with Runtime and Page off; with c090bde65's filter ids 6, 7, 10 and 12 read ext-secret-42"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/extensions.e2e.test.ts",
+      "kind": "e2e",
+      "command": "cd apps/api && PT_TEST_CHROME=/opt/pt/ms-playwright/chromium-1255/chrome-linux64/chrome mise exec bun@1.4.2 -- bun test src/browsers/extensions.e2e.test.ts (11 pass, 0 fail; Chrome for Testing 159; PT_TEST_PLAYWRIGHT set)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Block-'*' policy alone (#4018): content script never runs; our file restores it. With accb255eb's guest code (old filter and policy, name shims): 2 pass, 4 fail (H2 hidden worlds, H2 extension pages blocked, L8 load check twice)."
+    },
+    {
+      "id": "apps/api/src/api/browserExtensions.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/ptfeat1750ext mise exec bun@1.4.2 -- bun test src/api/browserExtensions.int.test.ts (14 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With api/browsers.ts and browsers/service.ts from gh/main: 1 pass, 6 fail (the store route is not mounted and create refuses `extensions` as an unknown key). Review fixes: with accb255eb's route, service and guest step, 8 pass, 3 fail (L8 load check, M5 one upload per org, the install sequence with its check)."
+    },
+    {
+      "id": "apps/api/src/browsers/extensions.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/extensions.test.ts (26 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On gh/main the modules it tests (browsers/extensions.ts, extensionsGuest.ts) do not exist: the file does not load. Review fixes: with accb255eb's extensions.ts and extensionsGuest.ts, 15 pass, 4 fail (H1/M3 allowlist, L7, L8 update_url, H2 policy); the M5 stall test fails with a 7.8 s stall."
+    },
+    {
+      "id": "verify/giga/checks_browser_extensions.py::browsers.extensions",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target dev --check browsers.extensions (and the PR head on the bench lane)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against Dev at gh/main 674ef5d81 (run 20261204T190601-e0afff): FAIL, the upload answers 404 no such route. The offline oracle verify/giga/test_browser_extensions.py (5 passed) fails a target without the store, one whose content script does not run, and one whose plain browser has extension files."
+    },
+    {
+      "id": "apps/api/src/browsers/guest/cdp-filter.extensions.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/guest/cdp-filter.extensions.test.ts (8 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With accb255eb's cdp-filter.cjs: 0 pass, 2 fail (the extension world is announced and an unknown context id is forwarded)."
+    },
+    {
+      "id": "apps/api/src/browsers/extensions.e2e.test.ts (second review: the four M2 tests)",
+      "kind": "e2e",
+      "command": "cd apps/api && PT_TEST_PLAYWRIGHT=/home/dev/.cache/pt-dash-e2e/node_modules/playwright-core (1.65.1) mise exec bun@1.4.2 -- bun test src/browsers/extensions.e2e.test.ts -t M2 (4 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With c090bde65's cdp-filter.cjs: 0 pass, 4 fail. A content script's console argument, its uncaught error and forged object ids read chrome.storage.local; old context ids 6, 7, 10 and 12 named its world on the next site; Playwright's pageerror got its TypeError; the protocol check found no object-id checks."
+    },
+    {
+      "id": "apps/api/src/api/browserExtensions.int.test.ts (second review: L4)",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/pt4055ext_1796419209 mise exec bun@1.4.2 -- bun test src/api/browserExtensions.int.test.ts -t L4 (1 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With c090bde65's route: 0 pass, 1 fail. Another organization's upload got 429 extension_upload_busy while four slow bodies held every node slot."
+    },
+    {
+      "id": "apps/api/src/browsers/extensions.test.ts (second review: H1, M3, L5)",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/extensions.test.ts -t 'second review' (5 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With c090bde65's header parsing the ~1 MiB header test hung until killed at 60 s, the field-cap test failed after 24.9 s, the 17-proof test failed; with its localization the messages.json test failed. L5 passes on this commit merged with #4018 and fails once #4018's screenPolicy list gains an entry."
+    },
+    {
+      "id": "apps/api/src/browsers/guest/cdp-filter.extensions.test.ts (second review: M2)",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/guest/cdp-filter.extensions.test.ts (6 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With c090bde65's cdp-filter.cjs: 1 pass, 5 fail. Content-script console and error events passed, unknown object ids went on, destroyed and cleared contexts stayed nameable, context ids were taken with Runtime and Page off."
+    },
+    {
+      "id": "apps/api/src/api/browserExtensions.int.test.ts (third review: R3 refusal)",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/pt4055r3_1796421185 mise exec bun@1.4.2 -- bun test src/api/browserExtensions.int.test.ts -t R3 (1 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the refusal taken out (worlds ignored, scripting and declarativeContent back on the allowlist): 0 pass, 1 fail. The review's race.ts extension (a document_start content script in the default world) was attached to a restricted browser."
+    },
+    {
+      "id": "apps/api/src/browsers/extensions.e2e.test.ts (third review: R3)",
+      "kind": "e2e",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/extensions.e2e.test.ts -t R3 (1 pass, 0 fail; Chrome for Testing 159)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the refusal taken out: 0 pass, 1 fail (the race.ts extension had no blocker). With it, a MAIN-world variant behind the restricted filter: the review's race, 8 runs with and without console_events, landed in site B's renderer and found only the page (0 extension hits)."
+    },
+    {
+      "id": "apps/api/src/browsers/guest/cdp-filter.extensions.test.ts (third review: handed objects)",
+      "kind": "unit",
+      "command": "cd apps/api && mise exec bun@1.4.2 -- bun test src/browsers/guest/cdp-filter.extensions.test.ts -t R3 (2 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With 394402211's cdp-filter.cjs: 0 pass, 2 fail. 2,001 entries were kept after 200 cleared renderers (wanted 1), and a handle used every 4,000 objects was pushed out by 20,000 newer ones like an unused one (eviction by insertion order)."
+    },
+    {
+      "id": "apps/api/src/api/browserExtensions.int.test.ts (the upload's audit row) and apps/api/src/api/audit-coverage.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55433/pt4055r4_1796423214 mise exec bun@1.4.2 -- bun test src/api/browserExtensions.int.test.ts -t 'audit row' (1 pass) and bun test src/api/audit-coverage.test.ts (7 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With 130fa1f29's route: the audit test 0 pass, 1 fail (the 429 wrote no row, refusals carried no code), and audit-coverage 6 pass, 1 fail: browserExtensions.ts:POST:/ audits only through a helper the scanner cannot see (CI run 47435162838)."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "674ef5d81dc9",
+      "result": "pass",
+      "detail": "Before side on Dev: POST /v1/browsers/extensions is not a route (404), so the new check fails there as designed; the check runs end to end against the live API with the Dev key and browsers on.",
+      "source": "python3 verify/giga/giga.py run --target dev --check browsers.extensions, 2026-12-04 19:06 UTC"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "create wall time with an extension attached on a deployed build",
+      "why": "This branch is not deployed; the lane's browsers.extensions run records browser_create_with_extension. The design adds one in-guest exec and one Chromium restart (about a second) only to creates with extensions."
+    },
+    {
+      "what": "pre-prod gate on this head",
+      "why": "Runs on the bench lane for this PR head; not run from this box."
+    }
+  ]
+}

@@ -1,0 +1,131 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "network-policy-firewall",
+  "pr": 3878,
+  "commit": "ed9c451b7f292aa2535268d8785425ccc6513ace",
+  "claim": "A sandbox's network policy can be set while it is stopped, its refused egress is listed by the API, and under default-deny DNS answers only allow-listed names (0 of 3 refused names left the box).",
+  "metrics": [
+    {
+      "name": "bypass-matrix rows that hold on a live sandbox",
+      "unit": "rows",
+      "before": 15,
+      "n_before": 18,
+      "where_before": "dev",
+      "source": "GIGA_TARGETS=targets.json (dev entry of verify/giga/targets.example.json) python3 verify/giga/giga.py run --target dev --check network.bypass_matrix on main 61f8eb7 (run 20261130T014802-67c0d6): rows 10 (DNS tunnel), 17 (stopped-box update 409) and 18 (blocked log 404) fail"
+    },
+    {
+      "name": "DNS queries for refused names answered with data",
+      "unit": "queries",
+      "before": 2,
+      "n_before": 2,
+      "where_before": "dev",
+      "after": 0,
+      "n_after": 3,
+      "where_after": "local",
+      "source": "before: bypass_matrix row 10 on dev main (A www.google.com NOERROR with 8 addresses; TXT for a random 20-hex label under example.com answered via 1.1.1.1). after: TestDefaultDenyDatapathInANetns, a guest netns on a veth TAP behind applyEgressPolicyToTap: A www.google.com via 8.8.8.8/UDP and 9.9.9.9/TCP and TXT tunnel name via 1.1.1.1 all REFUSED by the host resolver"
+    },
+    {
+      "name": "dropped firewall packets listed by the blocked-connections read",
+      "unit": "packets",
+      "before": 0,
+      "n_before": 1,
+      "where_before": "dev",
+      "after": 3,
+      "n_after": 3,
+      "where_after": "local",
+      "source": "before: GET /v1/sandboxes/:id/network/blocked on dev main answers 404 (bypass_matrix row 18). after: TestDefaultDenyDatapathInANetns sends 3 UDP packets to 162.159.200.1:123 from the guest netns; blockedReport lists 162.159.200.1/123/udp via firewall count 3 (NFLOG group 4210)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_network_bypass.py::network.bypass_matrix",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check network.bypass_matrix on this head's PR lane (Benchmaxxer / dynamic); the gate holds the merge until it passes",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on dev main 61f8eb7, run 20261130T014802-67c0d6: 15 of 18 rows hold; row 10 gets NOERROR for a refused name, row 17 gets 409 sandbox_not_running, row 18 gets 404 (row 19, domains-only DNS, was added after)"
+    },
+    {
+      "id": "apps/api/src/api/sandboxes.network-pending.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres:pt@127.0.0.1:55441/platinum bun run db:migrate && bun test src/api/sandboxes.network-pending.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the state condition removed from the stopped-sandbox store, 16 pass and 1 fails: a claim holding the row lock wins (the store answered 200 pending instead of a retryable 409)"
+    },
+    {
+      "id": "hosts/host-agent/internal/egresspolicy/policy_test.go::TestFilterRulesOrderIsTheSemantics",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./internal/egresspolicy/ -run 'TestFilterRulesOrderIsTheSemantics|TestAllowedAddressPicksOnlyAnExplicitAllow'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the default-deny DNS change reverted in policy.go: got 7 rules including ip daddr 8.8.8.8/32 udp dport 53 accept, want 5; and a default-deny policy resolves guest-chosen names on the host"
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/egressblocked_test.go::TestDefaultDenyDatapathInANetns",
+      "kind": "integration",
+      "command": "cd hosts/host-agent && go test -c -o ha.test ./cmd/host-agent/ && sudo unshare -n env PATH=$PATH PT_NFLOG_E2E=1 ./ha.test -test.run '^TestDefaultDenyDatapathInANetns$'",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/egressblocked_test.go::TestDropLogEndToEndInANetns",
+      "kind": "integration",
+      "command": "cd hosts/host-agent && sudo unshare -n env PATH=$PATH PT_NFLOG_E2E=1 ./ha.test -test.run '^TestDropLogEndToEndInANetns$'",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/l2iso_test.go::TestEnsureAntispoofExemptsOnlyTheUncoveredPort",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test ./cmd/host-agent/ -run 'Antispoof|RestrictivePolicyIsRefused'",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages/sdk-ts/test/network-blocked.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/network-blocked.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages/cli/test/sandbox-network.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/sandbox-network.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "ed9c451b7f292aa2535268d8785425ccc6513ace",
+      "result": "pass",
+      "detail": "the go (hosts/host-agent) job on this commit: every host-agent package test, including the egress, DNS, blocked-log and anti-spoof tests",
+      "source": "https://github.com/kortix-ai/platinum/actions/runs/46340248868/job/141590286531"
+    },
+    {
+      "kind": "ci",
+      "commit": "ed9c451b7f292aa2535268d8785425ccc6513ace",
+      "result": "pass",
+      "detail": "the api-int job on this commit: sandboxes.network-pending.int.test.ts and every other integration suite against a migrated Postgres",
+      "source": "https://github.com/kortix-ai/platinum/actions/runs/46340248868/job/141590286058"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the bypass matrix against this head on a live host",
+      "why": "the branch is not deployed to Development; the PR lane runs network.bypass_matrix on this head (Benchmaxxer / dynamic)"
+    },
+    {
+      "what": "pre-prod gate run",
+      "why": "the gate runs at the next staging promotion; until then the PR lane runs the dynamic test"
+    },
+    {
+      "what": "IPv4 source spoofing from a guest against the exempt set",
+      "why": "needs a host with an unbound bridge port; the exempt set is proven by unit tests and nft --check as root"
+    }
+  ],
+  "rollback": "git revert of the merge commit. No migration: a stopped sandbox's policy stays in sandboxes.metadata.network (applied_at null) and the next start replays it on either version; hosts drop the DNS redirect, log rules and exempt set on their next apply"
+}

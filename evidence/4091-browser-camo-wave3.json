@@ -1,0 +1,222 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "browser-camo-wave3",
+ "pr": 4091,
+ "commit": "93d577f1446a159756aa2311ea76085947783352",
+ "claim": "Behind browsers.camo_wave3 / camoWave3 (off = main byte for byte): CreepJS lies 204 to 0 on 4/4 Dev browsers, headless and headful",
+ "metrics": [
+  {
+   "name": "Flag A/B/C: CreepJS lies on Dev (headless 2, headful 2), off vs on",
+   "unit": "lies",
+   "before": 204,
+   "after": 0,
+   "n": 4,
+   "where": "dev",
+   "source": "node ab4.ts out/w3f1058 w3f1058 L-HL (and W-HL, L-HF, W-HF) (~/.cache/camo-wave3/ab4): per Dev browser, managed US exit, phase A Dev as built, B this commit's guest files with no PT_BROWSER_CAMO (flag off), C chromium-camo3.flags with PT_BROWSER_CAMO=3 and the wave-3 draw (flag on); proxy and Chromium restarted between phases; L-HL, W-HL, L-HF, W-HF; every browser deleted, 0 left with the run tag. Off: 204 lies and puppeteer-extra on 4/4, as main; on: 0 lies, no extension on 4/4"
+  },
+  {
+   "name": "Flag off reads as main on Dev: detector verdicts equal to Dev as built",
+   "unit": "browsers",
+   "before": 4,
+   "after": 4,
+   "n": 4,
+   "where": "dev",
+   "source": "node ab4.ts out/w3f1058 w3f1058 L-HL (and W-HL, L-HF, W-HF), ~/.cache/camo-wave3/ab4: phase B (this commit's guest, no PT_BROWSER_CAMO) equals phase A (Dev as built) on CreepJS, sannysoft, pixelscan, fingerprint.com, browserscan, fingerprint-scan score, rebrowser flags, popup, audio, scrollbar, WebMCP globals, WebGL limit, cores and heap in all 4 cells; brotector crash mode is noisy (L-HF 3/3 main, 1/3 off)"
+  },
+  {
+   "name": "fingerprint-scan.com bot score, Linux fingerprint, flag on vs main",
+   "unit": "score/100",
+   "before": 99,
+   "after": 79,
+   "n": 2,
+   "where": "dev",
+   "source": "node ab4.ts out/w3f1058 w3f1058 L-HL (and W-HL, L-HF, W-HF) (~/.cache/camo-wave3/ab4): per Dev browser, managed US exit, phase A Dev as built, B this commit's guest files with no PT_BROWSER_CAMO (flag off), C chromium-camo3.flags with PT_BROWSER_CAMO=3 and the wave-3 draw (flag on); proxy and Chromium restarted between phases; L-HL, W-HL, L-HF, W-HF; every browser deleted, 0 left with the run tag. L-HL 99 -> 79, L-HF 99 -> 74 (Hardware/OS +36 -> +16); Windows fingerprints 100 in every phase (platformMismatch stays)"
+  },
+  {
+   "name": "CreepJS lies (window.Fingerprint.lies.totalLies) on Dev browsers, managed US residential exit",
+   "unit": "lies",
+   "before": 204,
+   "after": 0,
+   "n": 4,
+   "where": "dev",
+   "source": "node ab3.ts out/ab3b w3b L-HL (and W-HL, L-HF, W-HF) (A/B in one browser each: Dev's guest, then this commit's stealth.cjs and chromium.flags from image.ts guestFiles, proxy and Chromium restarted). The verify/stealth creepjs check with creepjsFingerprint read 204 on 4/4 before and 0 on 4/4 after; extension puppeteer-extra 4/4 before, none 4/4 after"
+  },
+  {
+   "name": "CreepJS lies, real CreepJS bundle served locally, Chrome for Testing 155 with the guest's switches and proxy",
+   "unit": "lies",
+   "before": 204,
+   "after": 0,
+   "n_before": 1,
+   "n_after": 2,
+   "where": "local",
+   "source": "bun localcreep.ts with the proxy directory and platform (CreepJS docs/ at abrahamjuliot/creepjs 10aa6724): gh/main's stealth.cjs gave 204 and puppeteer-extra (linux); the shipped minified stealth.cjs of this commit gave 0 and no extension on linux and windows"
+  },
+  {
+   "name": "brotector default (crash) mode, page loads whose renderer crashed",
+   "unit": "loads",
+   "before": 10,
+   "after": 0,
+   "n": 12,
+   "where": "dev",
+   "source": "ab3.ts brotectorCrash, 3 loads of https://ttlns.github.io/brotector/ per browser on 4 browsers: before 2/3, 2/3, 3/3, 3/3; after 0/3 on each"
+  },
+  {
+   "name": "rebrowser bot-detector flags popupBlocking, ipcFloodingProtection and storagePartitioning raised per browser",
+   "unit": "flags",
+   "before": 3,
+   "after": 0,
+   "n": 3,
+   "where": "dev",
+   "source": "ab3.ts reads #detections-json on https://bot-detector.rebrowser.net/ (ratings > 0) on L-HL, L-HF, W-HL; the fourth browser's page gave no detections in either phase"
+  },
+  {
+   "name": "page-visible switch reads with no gesture (popup, unmuted audio, headless scrollbar, WebMCP globals)",
+   "unit": "reads",
+   "before": 4,
+   "after": 0,
+   "n": 4,
+   "where": "dev",
+   "source": "ab3.ts page init script on https://example.org/ and probe.js globals on L-HL: before popup opened, audio played, scrollbar 0, ModelContext and WebMCPEvent present; after popup blocked, NotAllowedError, scrollbar 15, no globals (headful browsers: scrollbar 15 in both phases)"
+  },
+  {
+   "name": "hardwareConcurrency, highest over the 4 Dev browsers (the guest has 2 vCPUs)",
+   "unit": "threads",
+   "before": 16,
+   "after": 4,
+   "n": 4,
+   "where": "dev",
+   "source": "ab3.ts probe.js: navigator.hardwareConcurrency before 8, 8, 16, 8; after 4, 4, 4, 4; cores.eff from 1 to 8 blob workers running the same loop; 2 to 8 timed workers finish 1.6 to 2.1 times one worker's work in both phases"
+  },
+  {
+   "name": "performance.memory.jsHeapSizeLimit of a deviceMemory-8 browser (L-HL)",
+   "unit": "bytes",
+   "before": 1034944512,
+   "after": 4200595456,
+   "n": 1,
+   "where": "dev",
+   "source": "ab3.ts probe.js performance.memory.jsHeapSizeLimit; after = fingerprint.ts heapLimitFor of the drawn memory, which reproduces Chrome 155's 4395630592 on a 33288936 kB machine (bun test src/browsers/fingerprint.test.ts)"
+  },
+  {
+   "name": "WebGL MAX_TEXTURE_SIZE reported under a real GPU's name",
+   "unit": "px",
+   "before": 8192,
+   "after": 16384,
+   "n": 4,
+   "where": "dev",
+   "source": "ab3.ts probe.js getParameter: after, Windows MAX_VIEWPORT_DIMS 32767, point size [1, 1024], 33 extensions (ASTC, ETC, ETC1 hidden); Linux viewport 16384, point [1, 255], line [1, 7.375]; mediump float precision 23 everywhere (before 10)"
+  },
+  {
+   "name": "creepjs scorecard check (verify/stealth) on the 4 Dev browsers",
+   "unit": "passes",
+   "before": 0,
+   "after": 4,
+   "n": 4,
+   "where": "dev",
+   "source": "ab3.ts visit() with CHECKS creepjs (PASS: 0% headless, 0% stealth, 0 lies, no extension); gh/main's parseCreepjs scored a 204-lie, puppeteer-extra page PASS because it read a lies (N) line the page no longer prints"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/browsers/guest/stealth-lies.test.ts::wave 3 off: the init script is the one every browser had before, byte for byte",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/guest/stealth-lies.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With the unflagged wave-3 stealth.cjs (d0570ef5b) the file's start no longer equals gh/main's (digest 1e88cb216af08f59) and the shipped script differs from main's minified one"
+  },
+  {
+   "id": "apps/api/src/browsers/image.test.ts::wave 3 off: Chromium gets the switches it had before, byte for byte; on: the same less six",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/image.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With d0570ef5b's image.ts the off list's digest is not gh/main's 448f8b345d62d081 and there is no chromium-camo3.flags"
+  },
+  {
+   "id": "apps/api/src/browsers/restrictedCdp.int.test.ts::camouflage wave 3: off by default; an org grant puts it in the create's env with the wave-3 draw",
+   "kind": "integration",
+   "command": "cd apps/api && createdb w3pr4091_X && DATABASE_URL=postgres://postgres@127.0.0.1:55433/w3pr4091_X bun run db:migrate && bun test src/browsers/restrictedCdp.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "Before the flag no create carried PT_BROWSER_CAMO and every draw was the wave-3 one"
+  },
+  {
+   "id": "apps/api/src/browsers/guest/stealth-lies.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/guest/stealth-lies.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with gh/main's stealth.cjs: 0 pass, 3 fail, CreepJS lies 'failed object toString error' on every probed function; with image.ts not restoring use strict: the shipped script injected twice fails"
+  },
+  {
+   "id": "apps/api/src/browsers/guest/camouflage.e2e.test.ts",
+   "kind": "e2e",
+   "command": "cd apps/api && PT_TEST_CHROME=$HOME/.cache/camo-wave3/cft155/chrome-linux64/chrome (Chrome for Testing 155.0.8059.84) bun test src/browsers/guest/camouflage.e2e.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with gh/main's stealth.cjs and image.ts: 0 pass, 7 fail (CreepJS lies in a page, WebGL limits per GPU family, popup opened, audio played, scrollbar 0, history 299, third-party storage unpartitioned)"
+  },
+  {
+   "id": "verify/giga/checks_browsers_camouflage.py::browsers.camouflage_page",
+   "kind": "giga",
+   "command": "python3 giga_flow.py patched (scratch harness): the check's own probe() and problems() against a Dev browser (brw_01M91SWY7K9BAGB1V12T7FAZ0V) whose guest was replaced by this commit's stealth.cjs, chromium.flags and fingerprint fields, as the A/B did; Dev runs gh/main's template, where the registered check skips by design. On the lane it runs at this head",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the same flow on a Dev browser with gh/main's guest (brw_01M91SWKNV1QCFD6EZSEBGMXZ7): FAIL, toString frame 'at data:text/html,...', 9 lies, scrollbar 0, popup opened, audio played, WebMCPEvent present, MAX_TEXTURE_SIZE 8192, mediump 10 bits, 8 cores"
+  },
+  {
+   "id": "verify/stealth/scorecard.test.ts",
+   "kind": "unit",
+   "command": "bun test verify/stealth/scorecard.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with gh/main's checks.ts the file does not load (creepjsFingerprint is not exported), and its parseCreepjs returns PASS for a page with 204 lies and extension puppeteer-extra"
+  },
+  {
+   "id": "apps/api/src/browsers/webglProfile.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/webglProfile.test.ts",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/browsers/fingerprint.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/fingerprint.test.ts",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "93d577f1446a159756aa2311ea76085947783352",
+   "result": "pass",
+   "detail": "Flag A/B/C on 4 Dev browsers (Linux and Windows fingerprints, headless and headful, managed US exit): flag off read as Dev as built on every detector; flag on: CreepJS 204 lies and puppeteer-extra to 0 and none, rebrowser's popupBlocking/ipcFloodingProtection/storagePartitioning cleared, brotector crash 0/3 per browser, popup and unmuted audio blocked without a gesture, Playwright evaluate still opens and plays",
+   "source": "node ab4.ts out/w3f1058 w3f1058 L-HL (and W-HL, L-HF, W-HF) (~/.cache/camo-wave3/ab4): per Dev browser, managed US exit, phase A Dev as built, B this commit's guest files with no PT_BROWSER_CAMO (flag off), C chromium-camo3.flags with PT_BROWSER_CAMO=3 and the wave-3 draw (flag on); proxy and Chromium restarted between phases; L-HL, W-HL, L-HF, W-HF; every browser deleted, 0 left with the run tag"
+  },
+  {
+   "kind": "live-dev",
+   "commit": "d0570ef5b85c84e9adfaab77c208370265903e82",
+   "detail": "A/B on 4 Dev browsers (Linux and Windows, headless and headful, managed US residential exit): CreepJS 204 lies and puppeteer-extra to 0 and none, rebrowser's three switch flags cleared, brotector crashes 10/12 to 0/12; Playwright window.open from page.evaluate opened a popup, audio played from evaluate, viewport screenshots kept their size; every browser deleted, 0 left with the run tag",
+   "source": "node ab3.ts out/ab3b w3b L-HL, W-HL, L-HF, W-HF (raw data kept under ~/.cache/camo-wave3/ab/out/ab3b)",
+   "result": "pass"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate on this head",
+   "why": "not run by this change's author; the live-dev A/B is the eval"
+  },
+  {
+   "what": "fingerprint.com and pixelscan verdicts",
+   "why": "unchanged by design: chromium_automation is #3977, the timezone verdicts are #3956, the Windows tampering and VM verdicts stay (rendering, ActiveText)"
+  }
+ ],
+ "rollback": "Revert the PR. The template name follows the recipe, so the revert also brings back the previous template (it is rebuilt on deploy).",
+ "links": [
+  "reports/Browser camouflage on Dev 2026-12-04.md",
+  "apps/api/src/browsers/webglProfile.ts",
+  "https://github.com/kortix-ai/platinum/pull/4091"
+ ]
+}

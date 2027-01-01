@@ -1,7 +1,7 @@
 import { createHash } from 'node:crypto';
 import { CompatError } from './sandboxService';
 
-export type PageCursor = { offset: number; fingerprint: string };
+type PageCursor = { offset: number; fingerprint: string };
 
 export function paginationFingerprint(value: unknown): string {
   return createHash('sha256').update(JSON.stringify(value)).digest('base64url').slice(0, 16);

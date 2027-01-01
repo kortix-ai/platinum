@@ -29,7 +29,9 @@ beforeAll(async () => {
   orgId = await makeOrg(pg);
   hostId = await makeHost(pg, { state: 'ready' });
   const { volStorageFingerprint, volS3 } = await import('./s3');
-  await pg`UPDATE hosts SET vol_v = 1, vol_config_fingerprint = ${volStorageFingerprint(volS3()!.cfg)} WHERE id = ${hostId}`;
+  // A new volume is format 2: its gateway must read chunked blocks.
+  await pg`UPDATE hosts SET vol_v = 1, vol_config_fingerprint = ${volStorageFingerprint(volS3()!.cfg)},
+             metadata = COALESCE(metadata, '{}'::jsonb) || '{"volChunkV": 2}'::jsonb WHERE id = ${hostId}`;
   // Every gateway candidate's object store has the empty image a create copies.
   const { volLimits } = await import('../config');
   const size = volLimits(orgId).volMaxGiB;

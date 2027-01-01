@@ -1,0 +1,162 @@
+/* The component layer on the Platinum palette.
+ *
+ * The components in components/base/*.tsx use semantic colour names: bg-background, text-muted-foreground, border-input…
+ * Each name maps straight onto a Platinum --ui-* token. `inline` makes every utility read the --ui-* token on the element
+ * itself, so each theme scope (dashboard dark/light, sign-in, site pages, landing) recolours them by setting --ui-* the
+ * way it already does (components/ui/ui.css). Never point these at Tailwind's palette steps (--color-red-700…): the light
+ * scopes invert that ramp, so a palette step turns pastel on white. test/base-guards.test.ts holds both rules. */
+@theme inline {
+  --color-background: var(--ui-page);
+  --color-foreground: var(--ui-body);
+  --color-card: var(--ui-surface);
+  --color-card-foreground: var(--ui-body);
+  --color-popover: var(--ui-surface);
+  --color-popover-foreground: var(--ui-body);
+  --color-primary: var(--ui-head);
+  --color-primary-foreground: var(--ui-page);
+  --color-secondary: var(--ui-raised);
+  --color-secondary-foreground: var(--ui-head);
+  --color-muted: var(--ui-raised);
+  --color-muted-foreground: var(--ui-muted);
+  --color-accent: var(--ui-raised);
+  --color-accent-foreground: var(--ui-head);
+  --color-destructive: var(--ui-danger);
+  --color-destructive-foreground: var(--ui-danger);
+  --color-info: var(--ui-info);
+  --color-info-foreground: var(--ui-info);
+  --color-success: var(--ui-ok);
+  --color-success-foreground: var(--ui-ok);
+  --color-warning: var(--ui-warn);
+  --color-warning-foreground: var(--ui-warn);
+  --color-border: var(--ui-hair);
+  --color-input: var(--ui-ctl);
+  --color-ring: var(--ui-accent);
+  --color-sidebar: var(--ui-surface);
+  --color-sidebar-foreground: var(--ui-body);
+  --color-sidebar-primary: var(--ui-head);
+  --color-sidebar-primary-foreground: var(--ui-page);
+  --color-sidebar-accent: var(--ui-raised);
+  --color-sidebar-accent-foreground: var(--ui-head);
+  --color-sidebar-border: var(--ui-hair);
+  --color-sidebar-ring: var(--ui-accent);
+
+  --font-heading: var(--font-sans);
+
+  --animate-caret-blink: 1s ease-out infinite caret-blink;
+  --animate-skeleton: skeleton 2s -1s infinite linear;
+  --animate-toast-success-odd: toast-success-odd 0.32s cubic-bezier(0.5, 1, 0.89, 1);
+  --animate-toast-success-even: toast-success-even 0.32s cubic-bezier(0.5, 1, 0.89, 1);
+  --animate-toast-error-odd: toast-error-odd 0.28s cubic-bezier(0.5, 1, 0.89, 1);
+  --animate-toast-error-even: toast-error-even 0.28s cubic-bezier(0.5, 1, 0.89, 1);
+}
+
+/* Layer order. A popup (menu, select, combobox, popover) opens above a dialog, a tooltip above a popup, a toast above
+ * everything. The legacy layers sit below: dialogs 85/86, the command palette 100/101. */
+:root {
+  --z-dialog: 86;
+  --z-popup: 200;
+  --z-tooltip: 210;
+  --z-toast: 220;
+}
+
+/* Keyboard focus is the input focus style everywhere: the border turns accent with a 3px accent halo. */
+@utility focus-ring {
+  &:focus-visible {
+    outline: none;
+    border-color: var(--ui-accent);
+    box-shadow: 0 0 0 3px var(--ui-ring);
+  }
+  &:focus-visible[aria-invalid='true'] {
+    border-color: var(--ui-danger);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--ui-danger) 15%, transparent);
+  }
+  @media (forced-colors: active) {
+    &:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+  }
+}
+/* The same ring on a wrapper whose inner control has focus (input group, number field, slider thumb). */
+@utility focus-within-ring {
+  &:has(:focus-visible) {
+    border-color: var(--ui-accent);
+    box-shadow: 0 0 0 3px var(--ui-ring);
+  }
+  &:has(:focus-visible[aria-invalid='true']) {
+    border-color: var(--ui-danger);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--ui-danger) 15%, transparent);
+  }
+  @media (forced-colors: active) {
+    &:has(:focus-visible) { outline: 2px solid Highlight; outline-offset: 2px; }
+  }
+}
+
+@keyframes caret-blink { 0%, 70%, to { opacity: 1; } 20%, 50% { opacity: 0; } }
+@keyframes skeleton { to { background-position: -200% 0; } }
+@keyframes toast-success-odd { 0% { scale: 1; } 30% { scale: 1.025; } 60% { scale: 0.99; } 100% { scale: 1; } }
+@keyframes toast-success-even { 0% { scale: 1; } 30% { scale: 1.025; } 60% { scale: 0.99; } 100% { scale: 1; } }
+@keyframes toast-error-odd { 0% { translate: 0 0; } 25% { translate: -3px 0; } 50% { translate: 3px 0; } 75% { translate: -3px 0; } 100% { translate: 0 0; } }
+@keyframes toast-error-even { 0% { translate: 0 0; } 25% { translate: -3px 0; } 50% { translate: 3px 0; } 75% { translate: -3px 0; } 100% { translate: 0 0; } }
+
+/* The loader's step (components/base/spinner.tsx): one cell bright, the others dim, in turn. */
+@keyframes base-step { 0% { opacity: 1; } 33.333% { opacity: .28; } }
+
+/* The skeleton breathes (components/base/skeleton.tsx). */
+@keyframes base-pulse { 50% { opacity: .55; } }
+
+/* These components draw `border` with no colour and expect a global border colour. Only these components
+ * (data-slot) get it, in the base layer, so a border utility still wins and the rest of the site keeps its own. */
+@layer base {
+  [data-slot] { border-color: var(--ui-hair); }
+}
+
+/* Focus for a borderless inline control (a link): a 1px accent edge and the 3px halo, outside the box. */
+@utility focus-halo {
+  &:focus-visible { outline: none; box-shadow: 0 0 0 1px var(--ui-accent), 0 0 0 4px var(--ui-ring); }
+  @media (forced-colors: active) {
+    &:focus-visible { outline: 2px solid Highlight; outline-offset: 2px; }
+  }
+}
+
+/* ── The Platinum floating layer: menus, select and combobox lists, popovers ─────────────────────────────────────
+ * The surface with a soft shadow and a 1px ring, never a border (a floating layer never pairs a border with a
+ * shadow). Obel Mono 13px. */
+@utility pt-layer {
+  box-sizing: border-box;
+  background: var(--ui-surface);
+  color: var(--ui-body);
+  box-shadow: var(--shadow-md), 0 0 0 1px var(--shadow-ring-color);
+  font-family: var(--ui-mono, var(--font-mono));
+  font-size: 13px;
+  outline: none;
+}
+/* Enter: a 220ms fade that slides 4px in from the side it opens on. Exit: 140ms, the same way out. Reduced motion
+ * keeps the fade and drops the slide. The start and end are marked with data-starting-style / data-ending-style. */
+@utility pt-pop-motion {
+  --pt-dx: 0px;
+  --pt-dy: 4px;
+  transition: opacity 220ms cubic-bezier(.2, .7, .2, 1), translate 220ms cubic-bezier(.2, .7, .2, 1);
+  &[data-side='bottom'] { --pt-dy: -4px; }
+  &[data-side='left'], &[data-side='inline-start'] { --pt-dx: 4px; --pt-dy: 0px; }
+  &[data-side='right'], &[data-side='inline-end'] { --pt-dx: -4px; --pt-dy: 0px; }
+  &[data-starting-style], &[data-ending-style] { opacity: 0; translate: var(--pt-dx) var(--pt-dy); }
+  &[data-ending-style] { transition-duration: 140ms; }
+  &[data-instant] { transition-duration: 0ms; }
+  @media (prefers-reduced-motion: reduce) {
+    &[data-starting-style], &[data-ending-style] { translate: none; }
+  }
+}
+/* A row in a list or menu: 36px, raised and ink when highlighted. */
+@utility pt-option {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 36px;
+  padding: 0 10px;
+  color: var(--ui-body);
+  cursor: pointer;
+  outline: none;
+  user-select: none;
+  &[data-highlighted] { background: var(--ui-raised); color: var(--ui-head); }
+  &[data-disabled] { opacity: .45; cursor: not-allowed; }
+  & svg { width: 16px; height: 16px; flex-shrink: 0; }
+}

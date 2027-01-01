@@ -79,7 +79,7 @@ export function resolveMeteringSource(raw: unknown): MeteringSource {
   return availableMeteringSources().includes(s as MeteringSource) ? (s as MeteringSource) : 'native';
 }
 
-export type MeteringSourceStatus = {
+type MeteringSourceStatus = {
   /** What is in effect. */
   source: MeteringSource;
   /** What the switch will accept. */

@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -93,6 +95,36 @@ func TestExec_TimeoutWithDetachedHolderStillReturns(t *testing.T) {
 	}
 	if r.ExitCode != -1 {
 		t.Fatalf("exit=%d, want -1 on timeout", r.ExitCode)
+	}
+}
+
+// A detached server that logs to its inherited stdout must outlive the reply.
+// The first fix for the hang above closed the pipe's read end after the drain
+// grace, so the server's first write after the reply raised SIGPIPE and killed
+// it: a banner, then a silent death 10–60 s later (prod, 2026-10-18).
+func TestExec_DetachedProcessSurvivesWritingAfterTheReply(t *testing.T) {
+	dir := t.TempDir()
+	alive := filepath.Join(dir, "alive")
+	r, ok := execWithin(t, 15*time.Second, []string{"sh", "-c",
+		"setsid sh -c 'sleep 4; echo late; echo late >&2; touch " + alive + "' & sleep 1; echo started"}, 30000)
+	if !ok {
+		t.Fatal("doExec HUNG")
+	}
+	if !r.OK || !strings.Contains(r.Stdout, "started") {
+		t.Fatalf("want ok with the command's stdout, got %+v", r)
+	}
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		if _, err := os.Stat(alive); err == nil {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the detached process died writing to its inherited stdout after the reply (SIGPIPE)")
+		}
+		time.Sleep(50 * time.Millisecond)
+	}
+	if strings.Contains(r.Stdout, "late") || strings.Contains(r.Stderr, "late") {
+		t.Fatalf("output written after the reply leaked into it: %+v", r)
 	}
 }
 

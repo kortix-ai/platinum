@@ -26,7 +26,8 @@ mock.module('../db/client', () => ({
   db: {
     select: () => selectChain,
     insert: () => ({
-      values: () => ({ onConflictDoNothing: async () => undefined }),
+      // .returning(): the fork route reads whether its insert wrote the row (snapshot.created).
+      values: () => ({ onConflictDoNothing: () => Object.assign(Promise.resolve(undefined), { returning: async () => [] }) }),
     }),
     update: () => ({ set: () => ({ where: async () => undefined }) }),
     execute: async () => [],

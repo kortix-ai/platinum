@@ -1,0 +1,83 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "promo-anti-farm",
+ "pr": 2873,
+ "commit": "b4aac7c9f82e51fcf29561e1992e59b7f04e9c9f",
+ "claim": "Promo claims refuse 10,143 disposable mail domains and stop at 30 claims per offer per hour (live config), so a scripted farm cannot drain a printed code in minutes.",
+ "metrics": [
+  {
+   "name": "claims accepted from a verified yopmail.com address on a live public code",
+   "unit": "claims",
+   "before": 1,
+   "after": 0,
+   "n": 1,
+   "where": "local",
+   "source": "promotionClaim.int.test.ts 'a verified throwaway inbox is refused' against postgres:16 with both lanes; before = the same test with this PR's promotions.ts reverted (redeemed), after = this commit (email_not_eligible, balance 0)"
+  },
+  {
+   "name": "claims accepted in one hour across a group's 2 codes, 4 attempts, limit 2",
+   "unit": "claims",
+   "before": 4,
+   "after": 2,
+   "n": 4,
+   "where": "local",
+   "source": "promotionClaim.int.test.ts 'the velocity breaker stops a group' with promotions.max_claims_per_hour=2; before = this PR's promotions.ts reverted (no breaker, 4 distinct people all claim), after = this commit (claims 3 and 4 refused busy)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "promotionClaim.int.test.ts::a verified throwaway inbox is refused before the code is read, and nothing moves",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/promotionClaim.int.test.ts (postgres:16 with both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with this PR's promotions.ts reverted the yopmail.com user redeems: refusal() returned ok, wanted email_not_eligible"
+  },
+  {
+   "id": "promotionClaim.int.test.ts::the velocity breaker stops a group past its hourly limit, across its codes; a private code stays uniform",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/promotionClaim.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with this PR's promotions.ts reverted the third claim returns ok, wanted busy"
+  },
+  {
+   "id": "promotionClaim.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/promotionClaim.test.ts",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "config.policy.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/config.policy.test.ts",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "b4aac7c9f82e51fcf29561e1992e59b7f04e9c9f",
+   "result": "pass",
+   "detail": "local: promotionClaim.int 11/11, promotions.int 12/12, promotionClaim unit 8/8, config.policy 18/18, api and web tsc clean",
+   "source": "local bun 1.3.14 + postgres:16 (pt-pg16-promo, both migration lanes)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test of the disposable-mail refusal and the breaker on a live API",
+   "why": "both need a verified account on a billing-live target, which only prod is (Dev and the lane have promotions off), and tripping the breaker on prod would pause a real offer; the integration tests drive the real redeem transaction on Postgres"
+  },
+  {
+   "what": "pre-prod gate run on this commit",
+   "why": "billing path only; it runs in the next staging gate before any prod promotion"
+  }
+ ],
+ "rollback": "Revert the squash commit. To turn the breaker off without a deploy: PUT promotions.max_claims_per_hour = 0.",
+ "links": [
+  "apps/api/src/promoAbuse.ts",
+  "apps/api/src/data/disposableEmailDomains.ts"
+ ]
+}

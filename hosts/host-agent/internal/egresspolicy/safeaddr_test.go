@@ -128,3 +128,23 @@ func TestBlockedRangesCoverNetguardAlwaysOn(t *testing.T) {
 		}
 	}
 }
+
+// The proxy dials as the host: a tailnet/CGNAT address would arrive with the
+// host's tailnet identity, which no sandbox has. Refused whatever DNS the
+// tenant points an allow-listed name at.
+func TestCheckDialableRefusesTheTailnet(t *testing.T) {
+	for _, s := range []string{
+		"100.64.0.1", "100.101.102.103", "100.127.255.254", "::ffff:100.100.100.100",
+		"fd7a:115c:a1e0::1", "fd7a:115c:a1e0:ab12::42",
+		"0.0.0.1",
+	} {
+		if err := CheckDialable(netip.MustParseAddr(s)); err == nil {
+			t.Errorf("%s should be refused", s)
+		}
+	}
+	for _, s := range []string{"100.63.255.255", "100.128.0.1", "fd00::1", "fd7a:115c:a1e1::1"} {
+		if err := CheckDialable(netip.MustParseAddr(s)); err != nil {
+			t.Errorf("%s should be dialable: %v", s, err)
+		}
+	}
+}

@@ -1,0 +1,129 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "docs-seo",
+ "pr": 3593,
+ "commit": "adfa45802b8013d5585d02e52fa978fe8929d6af",
+ "claim": "Search engines get dated docs: sitemap lastmod on 53 URLs (0 before), BreadcrumbList + TechArticle on every docs page (0 before), compare titles 63/77 to 58/61 chars.",
+ "metrics": [
+  {
+   "name": "sitemap URLs that carry a lastmod date",
+   "unit": "urls",
+   "before": 0,
+   "after": 53,
+   "n_before": 204,
+   "n_after": 224,
+   "where_before": "prod",
+   "where_after": "local",
+   "source": "curl -s https://www.platinum.dev/sitemap.xml, counting lastmod elements: 0 of 204 url entries, 2026-11-18; after: next start of adfa45802 built with NEXT_PUBLIC_API_ORIGIN=https://api-dev.platinum.dev, curl -s http://127.0.0.1:3917/sitemap.xml: 53 of 224 (all 49 guides and the 4 marketing URLs, 29 distinct dates, none in the future; the 171 API reference URLs carry none)"
+  },
+  {
+   "name": "docs guides whose HTML carries BreadcrumbList + TechArticle JSON-LD",
+   "unit": "pages",
+   "before": 0,
+   "after": 49,
+   "n": 49,
+   "where_before": "prod",
+   "where_after": "local",
+   "source": "every non-API /docs URL of the sitemap fetched from www.platinum.dev and from the local next start, counting script type=application/ld+json; after, each one parses to a BreadcrumbList and a TechArticle whose dateModified equals the URL's sitemap lastmod and its visible Last updated time element. The 171 API reference pages carry the same pair, without a date"
+  },
+  {
+   "name": "title length of /docs/compare/e2b-alternative",
+   "unit": "characters",
+   "before": 63,
+   "after": 58,
+   "n": 1,
+   "where_before": "prod",
+   "where_after": "local",
+   "source": "title element of the page: 'E2B alternatives for persistent agent sandboxes — Platinum Docs' on www.platinum.dev; 'E2B alternatives for persistent agent sandboxes — Platinum' on the local next start"
+  },
+  {
+   "name": "title length of /docs/compare/daytona-alternative",
+   "unit": "characters",
+   "before": 77,
+   "after": 61,
+   "n": 1,
+   "where_before": "prod",
+   "where_after": "local",
+   "source": "title element: own title (61 characters on its own) + ' — Platinum Docs' on www.platinum.dev; the own title alone, words unchanged, on the local next start"
+  },
+  {
+   "name": "docs guides whose title is over 60 characters",
+   "unit": "pages",
+   "before": 2,
+   "after": 1,
+   "n": 49,
+   "where_before": "prod",
+   "where_after": "local",
+   "source": "title element of every non-API /docs sitemap URL, www.platinum.dev vs the local next start; the one left is the Daytona page, whose own title is 61 characters"
+  },
+  {
+   "name": "API reference pages whose title is over 60 characters",
+   "unit": "pages",
+   "before": 12,
+   "after": 1,
+   "n": 171,
+   "where": "local",
+   "source": "local next start against api-dev: served title element of all 171 /docs/api pages (after) vs the old formula, own h1 text + ' — Platinum Docs' (before); the one left is an 80-character operation summary; every title starts with its page's own h1"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_web_docs_seo.py::web.docs_seo",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 -I giga.py run --target lanesim --check web.docs_seo: lanesim (api http://127.0.0.1:9) has no public web, so the check builds and serves this checkout; --target prodweb (api https://api.platinum.dev) reads platinum.dev",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "against platinum.dev (run 20261118T193627-b8000f) the check fails: 49 of 49 docs guides have no lastmod, the compare title is 63 characters with a suffix, and the page has no JSON-LD (types [])"
+  },
+  {
+   "id": "apps/web/test/docs-seo.test.tsx",
+   "kind": "unit",
+   "command": "cd apps/web && bun test test/docs-seo.test.tsx (9 pass): a fixture git repo with commits at known dates, a depth-2 shallow clone, and no repository",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main 565007c3b with only this test added: 0 pass, 1 fail (scripts/docs-lastmod.mjs absent); with the new helpers copied in but main's sitemap.ts, docs page.tsx, sync-docs.mjs and docs.css: 4 pass, 5 fail"
+  },
+  {
+   "id": "verify/giga/test_web_docs_seo.py",
+   "kind": "unit",
+   "command": "cd verify/giga && python3 -m pytest -q test_web_docs_seo.py (10 pass)",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "adfa45802b8013d5585d02e52fa978fe8929d6af",
+   "result": "pass",
+   "detail": "lanesim run 20261118T193838-9147c6 at this commit: web.docs_seo PASS (224 sitemap URLs, 53 with lastmod, compare title 58 characters); prodweb run 20261118T193627-b8000f on platinum.dev: FAIL (0 lastmod)",
+   "source": "verify/giga/giga.py on the PTXP box, worktree feat/docs-seo-lastmod; the local build ran with the coding agent's env vars unset, as on the lane, because Next 16.4.1 stops a build under a detected agent to show an upgrade notice"
+  },
+  {
+   "kind": "ci",
+   "commit": "adfa45802b8013d5585d02e52fa978fe8929d6af",
+   "result": "pass",
+   "detail": "apps/web: bun test test 452 pass 0 fail; bun run typecheck 1 error, the known test/docs-md-rewrites.test.ts bun:test import on main (fixed by #3586); bun run lint 0 errors; bun run build pass",
+   "source": "worktree feat/docs-seo-lastmod on the PTXP box, bun 1.4.3, NEXT_PUBLIC_API_ORIGIN=https://api-dev.platinum.dev"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "lastmod and dateModified on the 171 API reference pages",
+   "why": "they are generated from the live OpenAPI spec and have no source file whose commit dates them; Google uses lastmod only when it is accurate, so they carry none rather than a guessed date"
+  },
+  {
+   "what": "Google's reading of the change (Search Console title rewrites, rich result eligibility)",
+   "why": "it needs the change on www.platinum.dev and a recrawl; after promotion, web.docs_seo on prodweb is the live check"
+  }
+ ],
+ "rollback": "revert this PR on main and promote: the sitemap loses lastmod, docs pages lose the JSON-LD and the Last updated line, titles return to own title + ' — Platinum Docs'.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/3593",
+  "https://developers.google.com/search/docs/crawling-indexing/sitemaps/build-sitemap",
+  "https://developers.google.com/search/docs/appearance/structured-data/article",
+  "https://developers.google.com/search/docs/appearance/structured-data/breadcrumb",
+  "https://developers.google.com/search/docs/appearance/title-link",
+  "https://developers.google.com/search/docs/appearance/publication-dates"
+ ]
+}

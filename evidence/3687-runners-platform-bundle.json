@@ -1,0 +1,140 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "runners-platform-bundle",
+  "pr": 3687,
+  "commit": "24a6726f40eb2f6ba5634ddc55efb76e58c8fb60",
+  "claim": "Runners gains job logs, alerting, a catalog price equal to what billing charges, a history importer, sticky disks and a debug shell, and an operator view with abuse limits.",
+  "metrics": [
+    {
+      "name": "per-minute price the catalog quotes for a 2 vCPU runner",
+      "unit": "USD/min",
+      "before": 0.0016,
+      "after": 0.002556,
+      "n": 1,
+      "where": "local",
+      "source": "GET /v1/runners/labels on localhost:3093: before from main's build (labels.ts VCPU_MINUTE_USD 0.0008 x 2), after from this branch with disk metered; after equals billingFinalize buildRows for 60 s of a 2 vCPU, 8 GiB, 30 GB sandbox"
+    },
+    {
+      "name": "alert-cron probes that read runner tables",
+      "unit": "probes",
+      "before": 0,
+      "after": 5,
+      "n": 1,
+      "where": "local",
+      "source": "apps/api/scripts/alert-cron.ts gather(): runner_queue_stuck, runner_spawn_failed, runner_vm_leaked, runner_webhooks_silent, and the runner keys added to CHECK_KEYS; counted in the file"
+    },
+    {
+      "name": "runner giga checks passing against the local control plane",
+      "unit": "checks",
+      "after": 8,
+      "n": 1,
+      "where": "local",
+      "source": "the check function driven against a local control plane (localhost:3093, this branch, scratch Postgres seeded with 1,278 jobs) with the seeded org's API key: python3 -I verify/giga/giga.py run --target local --match runners.,admin.runners_view: 8 pass; runners.job_logs answered 502 because the demo's GitHub App id is fake (GitHub refused the JWT) and runners.debug_shell found no sandbox behind the seeded VMs; both pass quietly where runners are unconfigured"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_runners.py::runners.label_catalog",
+      "kind": "giga",
+      "command": "the check function driven against a local control plane (localhost:3093, this branch, scratch Postgres seeded with 1,278 jobs) with the seeded org's API key: python3 -I verify/giga/giga.py run --target local --match runners.,admin.runners_view",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against main the 2 vCPU price is 0.0016, not the meter's cpu + memory + disk for that size, and there is no billing_note"
+    },
+    {
+      "id": "verify/giga/checks_runners.py::admin.runners_view",
+      "kind": "giga",
+      "command": "the check function driven against a local control plane (localhost:3093, this branch, scratch Postgres seeded with 1,278 jobs) with the seeded org's API key: python3 -I verify/giga/giga.py run --target local --match runners.,admin.runners_view (admin token: the dev default)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "/internal/admin/runners/* does not exist on main: 404"
+    },
+    {
+      "id": "verify/giga/checks_runners_sticky_shell.py::runners.sticky_disks",
+      "kind": "giga",
+      "command": "the check function driven against a local control plane (localhost:3093, this branch, scratch Postgres seeded with 1,278 jobs) with the seeded org's API key: python3 -I verify/giga/giga.py run --target local --match runners.,admin.runners_view",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "/v1/runners/sticky-disks does not exist on main"
+    },
+    {
+      "id": "apps/api/src/api/runnersLogs.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test ./src/api/runnersLogs.int.test.ts on a fresh migrated Postgres 16 (platinum_bundle_a): 5/5",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "GET /v1/runners/jobs/:id/logs does not exist on main"
+    },
+    {
+      "id": "apps/api/src/runners/sticky.int.test.ts",
+      "kind": "integration",
+      "command": "same database: 10/10",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "runners/sticky.ts does not exist on main"
+    },
+    {
+      "id": "apps/api/src/api/adminRunners.int.test.ts",
+      "kind": "integration",
+      "command": "same database: 5/5",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the admin runners routes do not exist on main"
+    },
+    {
+      "id": "apps/api/src/api/runnersAbuse.int.test.ts",
+      "kind": "integration",
+      "command": "same database: 6/6",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "fork PR jobs on public repos are recorded on main"
+    },
+    {
+      "id": "apps/api/src/runners/billing.int.test.ts",
+      "kind": "integration",
+      "command": "same database: 3/3",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on main the catalog price is 63% of what the sampler bills"
+    },
+    {
+      "id": "apps/api/scripts/alert-cron.runners.int.test.ts",
+      "kind": "integration",
+      "command": "same database: 10/10",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the runner probes do not exist on main"
+    },
+    {
+      "id": "apps/api/scripts/runners-import.int.test.ts",
+      "kind": "integration",
+      "command": "same database: 2/2",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the importer does not exist on main"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "24a6726f40eb2f6ba5634ddc55efb76e58c8fb60",
+      "result": "pass",
+      "detail": "fresh database migrated 193 entries through 0201, journal clean, db:gen no changes, migration lint clean (286); api typecheck exit 0; runners, history, webhook, logs, admin, abuse, sticky, billing, labels, detector, importer and alert-cron suites all pass; web typecheck exit 0, web tests 517/517, eslint clean",
+      "source": "cd apps/api && bun src/db/migrate.ts && bun src/db/assert-journal-applied.ts && bun run db:gen && bun src/db/lint-migrations.ts && bunx tsc --noEmit -p . && bun test per file; cd apps/web && bun run typecheck && bun test test"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "job logs from a real GitHub App, a debug shell and a sticky disk on a real runner VM",
+      "why": "no deployment has a runner GitHub App yet and the controller (#3436) is still a draft; covered with GitHub faked at fetch and a fake volume layer"
+    },
+    {
+      "what": "the history import against the real source database",
+      "why": "run as a dry run at cutover; covered by a two-database integration test"
+    }
+  ],
+  "rollback": "git revert of the PR; migrations 0200 and 0201 only add tables and columns, and the index file only adds indexes",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3687"
+  ]
+}

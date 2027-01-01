@@ -1,100 +1,60 @@
-'use client';
+// /contact: talk to us, inside the site's shared header and footer (app/_site/site-chrome.tsx). Two direct choices
+// first, as on the /cm card page the owner signed off on: book a 20-minute call (the owner's Cal.com page, tagged
+// utm_source=site) or email hello@platinum.dev. The inquiry form (POST /v1/contact) follows below them on one card for
+// anyone who would rather write, built from the components/ui fields. The page is static:
+// the booking link is built on the server at build time (CM_BOOKING_URL, else the owner's page from cm-links.ts).
 
-// /contact — generic inquiry form, platinum-styled (landing tokens). Posts to
-// the API's public POST /v1/contact (same-origin /v1 proxy → Mailtrap house
-// email). Deliberately JUST the form — no cal.com booking panel (removed per
-// user; re-add only if asked). The sandbox-provider question feeds the
-// migration pitch: we subsidize migration costs and take over existing
-// contracts.
-
-import { useState } from 'react';
-import PtLogo from '@/components/pt-logo';
 import '../_landing/landing.css';
+import '@/components/ui/ui.css';
+import '../cm/[id]/cm.css';
+import '../_landing/grid.css';
+import './contact.css';
+import { SiteShell } from '../_site/site-chrome';
+import { CM_EMAIL, bookingUrl } from '@/lib/cm-links';
+import ContactForm from './contact-form';
+import Row from '../_landing/row';
 
-const PROVIDERS = ['No provider yet', 'E2B', 'Daytona', 'Modal', 'AWS', 'Vercel', 'Fly.io', 'Other'];
-
-const FIELD: React.CSSProperties = {
-  width: '100%',
-  background: 'var(--pt-900)',
-  border: '1px solid var(--pt-800)',
-  color: 'var(--pt-200)',
-  fontSize: 14,
-  padding: '10px 12px',
-  outline: 'none',
+export const metadata = {
+  title: 'Contact',   // layout.tsx template: "Contact — Platinum"
+  description: 'Book a 20-minute call with the Platinum team, email us, or send a note.',
+  alternates: { canonical: '/contact' },
 };
 
 export default function ContactPage() {
-  const [form, setForm] = useState({ name: '', company: '', email: '', provider: '', message: '' });
-  const [state, setState] = useState<'idle' | 'sending' | 'sent' | 'error'>('idle');
-
-  const set = (k: keyof typeof form) => (e: React.ChangeEvent<HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement>) =>
-    setForm((f) => ({ ...f, [k]: e.target.value }));
-
-  const submit = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setState('sending');
-    try {
-      const res = await fetch('/v1/contact', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(form),
-      });
-      setState(res.ok ? 'sent' : 'error');
-    } catch {
-      setState('error');
-    }
-  };
-
+  const booking = bookingUrl({ utm_source: 'site', utm_content: 'contact' });
+  const mailto = `mailto:${CM_EMAIL}?subject=${encodeURIComponent('Platinum')}`;
   return (
-    <div className="landing-root" style={{ minHeight: '100vh' }}>
-      <header className="flex items-center justify-between px-6 sm:px-10" style={{ height: 60, borderBottom: '1px solid var(--pt-800)' }}>
-        <a href="/" style={{ color: 'var(--pt-100)' }}><PtLogo /></a>
-        <a href="/docs" className="text-[12px] uppercase" style={{ color: 'var(--pt-400)', letterSpacing: '0.16em' }}>Docs</a>
-      </header>
-
-      <main className="px-6 sm:px-10 lg:px-14 py-14" style={{ maxWidth: 760, margin: '0 auto' }}>
-        <div className="pt-band"><span className="pt-label">Contact</span></div>
-        <h1 className="text-[28px] sm:text-[36px] leading-[1.1] mb-4" style={{ color: 'var(--pt-100)', letterSpacing: '-0.015em' }}>
-          Talk to us.
-        </h1>
-        <p className="text-[15px] leading-relaxed mb-12" style={{ color: 'var(--pt-300)', maxWidth: 640 }}>
-          Already on another sandbox provider? <strong style={{ color: 'var(--pt-100)', fontWeight: 500 }}>We subsidize
-          all migration costs and take over your existing contract</strong> when you move to Platinum.
-        </p>
-
-        <form onSubmit={submit} className="space-y-4" style={{ maxWidth: 460 }}>
-          <input style={FIELD} placeholder="Your name" value={form.name} onChange={set('name')} aria-label="Your name" />
-          <input style={FIELD} placeholder="Company name" value={form.company} onChange={set('company')} aria-label="Company name" />
-          <input style={FIELD} placeholder="name@company.com" type="email" required value={form.email} onChange={set('email')} aria-label="Email" />
-          <div>
-            <label className="block text-[11px] uppercase mb-2" style={{ color: 'var(--pt-400)', letterSpacing: '0.16em' }}>
-              Do you use a sandbox provider today?
-            </label>
-            <select style={{ ...FIELD, appearance: 'none' }} value={form.provider} onChange={set('provider')} aria-label="Current sandbox provider">
-              <option value="" disabled>Select…</option>
-              {PROVIDERS.map((p) => <option key={p} value={p}>{p}</option>)}
-            </select>
+    <SiteShell current="contact" className="pt-ct" grid>
+      {/* the landing's cell grid (grid.css): the choices in one cell, the form in the other */}
+      <Row bare>
+        <div className="pt-ct-cells">
+          <div className="pl-cell pt-ct-main">
+            <h1 className="pt-hero-h1 pt-ct-h1">Talk to us.</h1>
+            <p className="pt-ct-lead">
+              Already on another sandbox provider?{' '}
+              <strong>We subsidize all migration costs and take over your existing contract</strong>{' '}
+              when you move to Platinum.
+            </p>
+            <div className="pt-cm-actions">
+              {booking ? (
+                <a data-ct-choice="book" className="pt-cm-act primary" href={booking}>
+                  <span className="pt-cm-act-t">Book a 20-min call</span><span className="pt-ct-act-arrow" aria-hidden>→</span>
+                  <span className="pt-cm-act-s">Google Meet · 20 min</span>
+                </a>
+              ) : null}
+              <a data-ct-choice="email" className={booking ? 'pt-cm-act' : 'pt-cm-act primary'} href={mailto}>
+                <span className="pt-cm-act-t">Email us</span><span className="pt-ct-act-arrow" aria-hidden>→</span>
+                <span className="pt-cm-act-s">{CM_EMAIL}</span>
+              </a>
+            </div>
           </div>
-          <textarea
-            style={{ ...FIELD, minHeight: 120, resize: 'vertical' }}
-            placeholder="Tell us about your project and requirements…"
-            value={form.message}
-            onChange={set('message')}
-            aria-label="Message"
-          />
-          <div className="flex items-center gap-4">
-            <button type="submit" className="pt-btn-primary" disabled={state === 'sending'} style={{ minWidth: 110 }}>
-              {state === 'sending' ? 'Sending…' : state === 'sent' ? '✓ Sent' : 'Send'}
-            </button>
-            {state === 'sent' && <span className="text-[12.5px]" style={{ color: 'var(--pt-400)' }}>We&apos;ll get back within a day.</span>}
-            {state === 'error' && <span className="text-[12.5px]" style={{ color: 'var(--pt-400)' }}>Something failed — email hello@platinum.dev instead.</span>}
-          </div>
-          <p className="text-[11px] leading-relaxed" style={{ color: 'var(--pt-500)' }}>
-            By submitting, you agree to our <a href="/terms" style={{ color: 'var(--pt-400)', textDecoration: 'underline' }}>Terms of Service</a> and{' '}
-            <a href="/privacy" style={{ color: 'var(--pt-400)', textDecoration: 'underline' }}>Privacy Policy</a>.
-          </p>
-        </form>
-      </main>
-    </div>
+          <section className="pl-cell pt-ct-write" aria-labelledby="pt-ct-write">
+            <h2 id="pt-ct-write" className="pt-ct-h2">Talk to our team</h2>
+            <p className="pt-ct-help">Fill out the form and we&apos;ll reply within a day, from {CM_EMAIL}.</p>
+            <ContactForm />
+          </section>
+        </div>
+      </Row>
+    </SiteShell>
   );
 }

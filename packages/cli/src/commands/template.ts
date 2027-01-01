@@ -2,6 +2,7 @@ import { defineCommand } from 'citty';
 import { GLOBAL_ARGS, handler, note, spinner } from '../util';
 import { render, paint, type Column } from '../output';
 import { CliError, type Ctx } from '../context';
+import { resolveTemplateId } from '../resolve';
 
 const st = (s: string) => s === 'ready' ? paint.green(s) : /fail/.test(s) ? paint.red(s) : paint.yellow(s);
 const COLS: Column[] = [
@@ -14,12 +15,55 @@ const COLS: Column[] = [
 const list = defineCommand({
   meta: { name: 'list', description: 'List templates.' },
   args: { ...GLOBAL_ARGS },
-  run: handler(async (ctx) => render(await ctx.client.get('/v1/templates'), ctx.output, COLS)),
+  run: handler(async (ctx) => {
+    const r = await ctx.client.get('/v1/templates');
+    render((Array.isArray(r) ? r : (r?.rows ?? [])).map(publicTemplate), ctx.output, COLS);
+  }),
 });
+/** The user-facing view of a template. The API row also carries build and
+ *  storage internals (host paths, host ids, object-store bucket and keys,
+ *  content hashes, build recipe and logs); none of that is printed. */
+export function publicTemplate(t: any): Record<string, unknown> {
+  const pick = (...keys: string[]) => { for (const k of keys) if (t?.[k] !== undefined) return t[k]; return null; };
+  return {
+    id: pick('id'),
+    name: pick('name'),
+    version: pick('version'),
+    state: pick('state'),
+    region: pick('region'),
+    image: pick('image'),
+    entrypoint: pick('entrypoint'),
+    default_cpu: pick('defaultCpu', 'default_cpu'),
+    default_ram_mb: pick('defaultRamMb', 'default_ram_mb'),
+    default_disk_gb: pick('defaultDiskGb', 'default_disk_gb'),
+    size_bytes: pick('totalSizeBytes', 'total_size_bytes'),
+    created_at: pick('createdAt', 'created_at'),
+  };
+}
+
+const LOG_TAIL_LINES = 40;
+
+/** The API's build log, null when there is none (or it is not yours to read). */
+function buildLogs(t: any): string | null {
+  const logs = String(t?.buildLogs ?? t?.build_logs ?? '').trim();
+  return logs || null;
+}
+
+function logTail(logs: string): string {
+  return logs.split('\n').slice(-LOG_TAIL_LINES).join('\n');
+}
+
 const get = defineCommand({
-  meta: { name: 'get', description: 'Show one template.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
-  run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/templates/${args.id}`), ctx.output)),
+  meta: { name: 'get', description: 'Show one template (by id or name), with its build logs.' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'Template id or name' } },
+  run: handler(async (ctx, args) => {
+    const id = await resolveTemplateId(ctx, args.id);
+    const t = await ctx.client.get(`/v1/templates/${id}`);
+    const logs = buildLogs(t);
+    if (ctx.output === 'json' || ctx.output === 'yaml') return render({ ...publicTemplate(t), build_logs: logs }, ctx.output);
+    render(publicTemplate(t), ctx.output);
+    if (logs) process.stdout.write(`\nbuild logs (last ${LOG_TAIL_LINES} lines):\n${logTail(logs)}\n`);
+  }, { resourceIds: false }),
 });
 
 async function waitReady(ctx: Ctx, id: string, timeoutMs: number): Promise<any> {
@@ -29,7 +73,10 @@ async function waitReady(ctx: Ctx, id: string, timeoutMs: number): Promise<any> 
     for (;;) {
       const t = await ctx.client.get(`/v1/templates/${id}`);
       if (t.state === 'ready') return t;
-      if (/fail|error/.test(String(t.state))) throw new CliError(`template ${id} build ${t.state}`, 'check the build logs in the dashboard');
+      if (/fail|error/.test(String(t.state))) {
+        const logs = buildLogs(t);
+        throw new CliError(`template ${id} build ${t.state}${logs ? `:\n${logTail(logs)}` : ''}`, `pt template get ${id}`);
+      }
       if (Date.now() > deadline) throw new CliError(`timed out waiting for ${id} to build (last: ${t.state})`, 'raise --timeout');
       sp.update(`building ${id}  (${t.state})`);
       await new Promise((r) => setTimeout(r, 3000));
@@ -88,9 +135,9 @@ const build = defineCommand({
     if (args.wait && r.id && r.state !== 'ready') {
       const ready = await waitReady(ctx, r.id, Number(args.timeout || 1800) * 1000);
       note(ctx, paint.green('✓') + ` ${ready.name} is ${st('ready')}`);
-      return render(ready, ctx.output);
+      return render(publicTemplate(ready), ctx.output);
     }
-    render(r, ctx.output);
+    render({ ...publicTemplate(r), ...(r?.existing ? { existing: true } : {}) }, ctx.output);
   }),
 });
 
@@ -114,14 +161,18 @@ const update = defineCommand({
     if (args.disk) body.default_disk_gb = Number(args.disk);
     if (args.entrypoint) body.entrypoint = args.entrypoint;
     if (!Object.keys(body).length) throw new CliError('nothing to update', 'pass --version, --cpu, --ram, --disk, or --entrypoint');
-    render(await ctx.client.patch(`/v1/templates/${args.id}`, body), ctx.output);
+    render(publicTemplate(await ctx.client.patch(`/v1/templates/${args.id}`, body)), ctx.output);
   }),
 });
 
 const rm = defineCommand({
-  meta: { name: 'rm', description: 'Delete a template.' },
-  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
-  run: handler(async (ctx, args) => { await ctx.client.del(`/v1/templates/${args.id}`); note(ctx, paint.green('✓') + ` deleted ${args.id}`); }),
+  meta: { name: 'rm', description: 'Delete a template (by id or name).' },
+  args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true, description: 'Template id or name' } },
+  run: handler(async (ctx, args) => {
+    const id = await resolveTemplateId(ctx, args.id);
+    await ctx.client.del(`/v1/templates/${id}`);
+    note(ctx, paint.green('✓') + ` deleted ${args.id}${id !== args.id ? ` (${id})` : ''}`);
+  }, { resourceIds: false }),
 });
 
 export const templateCommand = defineCommand({

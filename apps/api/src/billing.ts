@@ -17,11 +17,16 @@ import { flushRequestUsage } from './requestMeter';
 // GET /v1/billing/usage  returns roll-ups for the caller's org.
 
 import { db } from './db/client';
+import { billingReadDb } from './billingReadDb';
 import { billingEvents, sandboxes } from './db/schema';
-import { usagePeriod, usageWindow, usageSeries } from './usageSource';
+import { usagePeriod, usageWindow, usageSeries, usageMicros, USAGE_DIVISORS } from './usageSource';
+import { HOUR_MS, rollupCoverage } from './adminRollups';
 import { sql } from 'drizzle-orm';
+export { billingReadDb };
 import { ulid } from 'ulid';
 import { cfgNumber, cfgBool, billingSinks, configLoaded, K, lockBillingConfig } from './config';
+import { gpuPriceVersions } from './gpuPricing';
+import { gpuTypeOf } from './gpuModels';
 import { useCredits } from './credits';
 import { ledgerDedupReady } from './billingGuard';
 import type { GateFlags } from './billingGate';
@@ -33,8 +38,15 @@ import { expireStaleOrders } from './billingOrders';
 import { isComputeState, debitEnabledFor, writerBoundaryMs } from './billingFinalize';
 import { closeOpenSegments } from './billingSegmentWriter';
 import { noteSampleCycle } from './billingSamplerCounters';
+import { noteBillingSamplerHere, refreshBillingCycleGaugesIfDue } from './billingCycleGauges';
 import { sampleVolumeBilling } from './volumeMetering';
-export { SAMPLE_BATCH, SAMPLE_MAX_BATCHES, SAMPLE_CEILING } from './billingSamplerCounters';
+import { sampleEgressBilling, pruneEgressMetering } from './egressMetering';
+import { pruneResidentialSessions } from './residentialGrants';
+import { sampleSnapshotBilling } from './snapshotMetering';
+import { measureWorkerStorage, WORKER_STORAGE_MEASURE_MS } from './workerStorageMeter';
+import { catchUpHostCommandCosts } from './internalCosts';
+import { volumePeriodSpend, volumeWindowSpend, volumeSeriesSpend, volumeUsageKey, type VolumeSpend } from './volumeMeteringUsage';
+import { appsOfSandboxes } from './apps/charges';
 
 // Per-unit prices (micro-dollars) are runtime config now — see src/config.ts
 // REGISTRY pricing.* (defaults: cpu 9 µ$/vCPU-s, ram 3 µ$/GiB-s, storage 72
@@ -73,7 +85,8 @@ const SPEND_LIMIT_REFRESH_JITTER_MS = 12_000;
  *
  * This pass is refresh-only (notify:false) — no emails, no alerted_mask writes,
  * no period rollover — so running it everywhere adds no duplicate side effects.
- * It no-ops on the leader, whose full sweep already refreshes the same caches.
+ * It runs on the leader too (server.ts passes () => false): the sampler that
+ * also refreshes these caches runs on the REGION leader, elected separately.
  *
  * The leadership predicate is INJECTED rather than imported: leader.ts pulls in
  * the dedicated control pool (sqlControl), and importing it here would drag that
@@ -90,12 +103,11 @@ export function startSpendLimitRefresher(
 ): void {
   if (refresherStarted) return;
   refresherStarted = true;
-  console.log(`[spend-limits] gate refresher starting (cycle=${SPEND_LIMIT_REFRESH_MS / 1000}s, followers only)`);
+  console.log(`[spend-limits] gate refresher starting (cycle=${SPEND_LIMIT_REFRESH_MS / 1000}s)`);
   (async () => {
     while (true) {
-      // The leader already refreshes its own cache as a side effect of the full
-      // sweep in startBillingSampler, so skip there rather than run the same two
-      // aggregates twice on the busiest process in the fleet.
+      // Skipped only where the caller says this process's own sweep already
+      // refreshes the caches. server.ts never does (see the doc comment).
       if (!isLeader()) {
         try { await evaluateSpendLimits(undefined, { notify: false, ex: scanPool }); }
         catch (e: any) { console.warn(`[spend-limits] refresh err: ${e.message}`); }
@@ -107,9 +119,16 @@ export function startSpendLimitRefresher(
   })();
 }
 
+const METER_SWEEP_MS = 10 * 60_000;
+let lastMeterSweepAt = 0;
+let lastInternalCostsAt = 0;
+let lastWorkerStorageAt = 0;
+let workerStorageRunning = false;
+
 export function startBillingSampler(): void {
   if (started) return;
   started = true;
+  noteBillingSamplerHere();
   const boot = billingSinks();
   console.log(boot.metering
     ? `[billing] uptime sampler starting (cycle=60s, mode=${boot.mode})`
@@ -157,6 +176,43 @@ export function startBillingSampler(): void {
         // Volumes keep their own interval ledger (behind flags.bill_volumes), so
         // this neither reads nor writes usage_events.
         try { await sampleVolumeBilling(); } catch (e: any) { console.warn(`[billing] volume-metering err: ${e.message}`); }
+        // Egress and user snapshots settle every 10 minutes, not every cycle:
+        // each settlement is a billing_events row, and per-minute rows for a
+        // byte counter or a stored snapshot would only multiply the table.
+        if (Date.now() - lastMeterSweepAt >= METER_SWEEP_MS) {
+          lastMeterSweepAt = Date.now();
+          try { await sampleEgressBilling(); } catch (e: any) { console.warn(`[billing] egress-metering err: ${e.message}`); }
+          try { await pruneEgressMetering(); } catch (e: any) { console.warn(`[billing] egress-prune err: ${e.message}`); }
+          // Residential profile-session records (residentialGrants.ts) idle for 30 days: region_state, like the meter.
+          try { await pruneResidentialSessions(); } catch (e: any) { console.warn(`[billing] residential-session prune err: ${e.message}`); }
+          try { await sampleSnapshotBilling(); } catch (e: any) { console.warn(`[billing] snapshot-metering err: ${e.message}`); }
+        }
+        // Worker object storage: listing the bucket can take minutes, so it
+        // runs beside the loop, one at a time. Each measurement bills from its
+        // own time on (workerStorageMeter.ts).
+        if (!workerStorageRunning && Date.now() - lastWorkerStorageAt >= WORKER_STORAGE_MEASURE_MS) {
+          lastWorkerStorageAt = Date.now();
+          workerStorageRunning = true;
+          void measureWorkerStorage()
+            .then((r) => console.log(`[billing] worker storage measured: orgs=${r.orgs} folders=${r.folders} bytes=${r.bytes} gone=${r.gone} failed=${r.failedOrgs.length} uploads=${r.uploads.seen} upload_bytes=${r.uploads.bytes} uploads_aborted=${r.uploads.aborted}${r.uploads.failed ? ` uploads_failed=${r.uploads.failed}` : ''}${r.uploads.listFailed ? ' uploads_unlisted' : ''}${r.skipped ? ` skipped=${r.skipped}` : ''}`))
+            .catch((e: any) => console.warn(`[billing] worker-storage-metering err: ${e?.message ?? e}`))
+            .finally(() => { workerStorageRunning = false; });
+        }
+      }
+      // The two /metrics billing gauges too slow to compute per scrape, read
+      // after a cycle's settlement has landed (billingCycleGauges.ts), at most
+      // every GAUGES_REFRESH_MS and on the billing loops' own read client, never
+      // a request connection (a ~22 s read there, every cycle, on 2026-12-07).
+      // Beside the loop, not awaited: a slow read must never delay the next settlement.
+      void refreshBillingCycleGaugesIfDue(billingReadDb());
+      // Absorbed work per org (internalCosts.ts): not metering, so it runs in
+      // every billing mode.
+      if (Date.now() - lastInternalCostsAt >= METER_SWEEP_MS) {
+        lastInternalCostsAt = Date.now();
+        try {
+          const r = await catchUpHostCommandCosts();
+          if (r.behind) console.log(`[billing] internal-costs behind: through=${r.through} after ${r.steps} steps (${r.commands} commands)`);
+        } catch (e: any) { console.warn(`[billing] internal-costs err: ${e.message}`); }
       }
       try { await sampleHostSpend(); } catch (e: any) { console.warn(`[billing] host-spend err: ${e.message}`); }
       // Everything below is ACCOUNT work on global tables — top-ups, spend
@@ -277,50 +333,6 @@ export async function emitCreate(orgId: string, sandboxId: string, userId: strin
   });
 }
 
-// The delete/stop flush used to live here (emitDelete -> emitUptimeRow, plus an
-// emitStorageRow that never had a caller). It is gone: interval metering is now a
-// single fenced primitive in billingFinalize.ts, shared by the sampler, the stop
-// flush and the terminal flush. Keeping a second flush path was how the two
-// diverged in the first place — that one re-read sandbox state AFTER the handler
-// had already overwritten it, so every delete billed to now().
-
-// Shared credit-debit for a computed µ$ amount, applied IN the transaction that
-// wrote the metering rows. It used to run afterwards, in its own transaction,
-// swallowing its errors: the watermark had already advanced, so a failure there
-// meant usage recorded with no debit and no way to reclaim it. Now a failed
-// debit rolls the whole batch back and the seconds are re-billed next cycle.
-//
-// Enforcement scoping is the caller's job (debitEnabledFor, resolved BEFORE the
-// transaction opens) — the same allowlist + internal-org scoping the spend gate
-// and the reaper honor. Without the org-level check, a pilot rollout
-// (allowlist=[org_x]) would silently drain the purchased balances of every
-// OUT-of-scope org each sampler cycle, while their dashboard shows
-// enforced=false and no banner.
-//
-// `meta` lands verbatim in credit_ledger.metadata. `idempotencyKey` names the
-// interval being paid for, so a replay collapses to one ledger row instead of
-// charging the customer twice. Per-sandbox cost attribution still lives in
-// billing_events.sandbox_id / user_id, which is what the usage readers and the
-// spend limits read.
-//
-// Returns whether the debit APPLIED. false means this exact key was already in
-// the ledger, so no money moved and the caller must not add it to
-// debited_micros either — see useCredits' own doc for what that column being
-// wrong costs.
-async function debitCredits(
-  tx: { execute: (q: any) => Promise<any> },
-  orgId: string, micros: number, meta: Record<string, unknown>, idempotencyKey: string,
-): Promise<boolean> {
-  if (!(Math.round(micros) > 0)) return false;
-  const res = await useCredits({
-    orgId, amountMicros: micros, idempotencyKey, description: 'sandbox usage', metadata: meta, tx,
-  });
-  if (!res.applied) {
-    console.warn(`[billing] debit already applied, not charging again org=${orgId} key=${idempotencyKey} ` +
-                 `micros=${Math.round(micros)} (the ledger row exists; debited_micros is NOT advanced)`);
-  }
-  return res.applied;
-}
 
 // ── Uptime sampler ───────────────────────────────────────────────────────
 // The sampler bills REAL elapsed seconds, not a hard-coded 60. The "last
@@ -343,10 +355,11 @@ import { deltaFor, deltasByPeriod, periodDeltas, periodStartMs, numLit, lit, ZER
 import { planSegments, settlementsFromRows,
          type SegmentPlan, type OpenSegment } from './billingSegments';
 import { applySegmentPlans } from './billingSegmentWriter';
-import { MAX_SAMPLE_SECS, MAX_ARREARS_SECS_DEFAULT, computeSampleSecs, num,
-         boundedSecs, meterBaseMs, applyArrearsBound, settledThroughMs, anchorSubMs, parkedFloorMs,
-         meterCpuSecs, meterRamGibSecs, meterStorageGibSecs,
-         meterCpuMicros, meterRamMicros, meterStorageMicros } from './billingMeter';
+import { MAX_SAMPLE_SECS, MAX_ARREARS_SECS_DEFAULT, catchUpCapSecs, num,
+         boundedSecs, meterBaseMs, applyArrearsBound, computeSettledThroughMs, anchorSubMs, parkedFloorMs,
+         settlementTruncated,
+         meterCpuSecs, meterRamGibSecs, meterStorageGibSecs, meterGpu, gpuPriceSpan,
+         meterCpuMicros, meterRamMicros, meterStorageMicros, storagePriceFor, archivedSettleSecs } from './billingMeter';
 
 // Keyset page size and a hard loop stop, so one pathological cycle can neither
 // blow the server-side statement timeout nor spin forever.
@@ -361,8 +374,6 @@ import { MAX_SAMPLE_SECS, MAX_ARREARS_SECS_DEFAULT, computeSampleSecs, num,
 // Now defined in billingSamplerCounters.ts so alert-cron can read the ceiling
 // without importing the sampler. Re-exported for the existing call sites here.
 import { SAMPLE_BATCH, SAMPLE_MAX_BATCHES } from './billingSamplerCounters';
-
-export type { SamplePrices } from './billingMeter';
 import type { SamplePrices } from './billingMeter';
 
 // ── THE SCAN CURSOR, AND WHY IT IS PERSISTED ──────────────────────────────
@@ -390,7 +401,31 @@ import type { SamplePrices } from './billingMeter';
 // removes. The key is deliberately NOT in the config REGISTRY: it is runtime
 // state, not an operator setting, and loadConfig ignores unknown keys. Same
 // pattern alert-cron uses for alert.last_delivered and the fleet-breach streak.
-export type SettlementClaim = {
+/**
+ * The API runner VMs (metadata runner=api) among `ids`: one primary-key
+ * lookup. Empty for none, so a region with no runners pays one trivial
+ * statement per settlement chunk.
+ */
+async function apiRunnerIdsOf(ids: string[]): Promise<Set<string>> {
+  if (!ids.length) return new Set();
+  const rows = await billingReadDb().execute(sql`
+    SELECT id FROM ${sandboxes} WHERE id IN (${sql.join(ids.map((i) => sql`${i}`), sql`,`)})
+       AND metadata->>'runner' = 'api'`) as unknown as Array<{ id: string }>;
+  return new Set(rows.map((r) => r.id));
+}
+
+/**
+ * A cycle debit's API runner share: `runnerMicros` maps each runner VM it paid
+ * for to the µ$ of it, rounded as the debit is (billingSettlementShip.ts).
+ * Only runner VMs are listed, so an ordinary org's debit carries nothing more.
+ */
+export function runnerShare(runners: Map<string, number>): { runnerMicros?: Record<string, number> } {
+  const out: Record<string, number> = {};
+  for (const [id, m] of runners) { const r = Math.round(m); if (r > 0) out[id] = r; }
+  return Object.keys(out).length ? { runnerMicros: out } : {};
+}
+
+type SettlementClaim = {
   id: string; observed: string; storageObserved: string; next: string; nextStorage: string;
   orgId: string; openVer: number; needsResumeFence: boolean;
 };
@@ -479,6 +514,8 @@ export type SampleCandidate = {
   cpu: number | null;
   ramMb: number | null;
   diskGb: number | null;
+  gpus?: number | null;
+  gpuModel?: string | null;
   /** billed_through: everything before this is billed for COMPUTE. */
   anchorMs: number | null;
   /** storage_billed_through: tracked separately, since a stopped rootfs accrues. */
@@ -494,16 +531,18 @@ export type SampleCandidate = {
   storageAnchorSubMs?: 0 | 1;
 };
 
-export type SampleRow = {
+type SampleRow = {
   orgId: string;
   sandboxId: string;
   userId: string | null;
-  sizeClass: 'cpu' | 'ram_gib' | 'storage';
+  sizeClass: 'cpu' | 'ram_gib' | 'gpu' | 'storage';
   storageTier: string | null;
   quantity: number;
   unitPriceMicros: number;
   /** µ$ this row is worth, using the SAME scaling every reader applies. */
   micros: number;
+  /** On a GPU sandbox's gpu row, or its cpu row while they are not priced (billingMeter.ts meterGpu). */
+  gpuSecs?: number;
   /**
    * The instant this row is settled THROUGH, and therefore its `ts`.
    *
@@ -582,13 +621,25 @@ export function buildSampleRows(
   storageSecs: number;
   computeFromMs: number;
   storageFromMs: number;
+  /**
+   * Whether each resource's settlement was TRUNCATED: the arrears bound wrote
+   * part of it off, or the cap left a remainder for the next cycle. Only a
+   * truncated settlement is isolated in its own segment (billingSegments
+   * isolates). `capped` is the catch-up counter and says nothing about this:
+   * a 960 s settlement that billed all 960 s is capped and not truncated.
+   */
+  computeTruncated: boolean;
+  storageTruncated: boolean;
+  /** The per-GB-hour price this candidate's storage rows carry (archived differs). */
+  storagePrice: number;
 } {
-  const { sampledAtMs, prices, billStorage } = opts;
+  const { sampledAtMs, billStorage } = opts;
   const maxArrearsSecs = opts.maxArrearsSecs ?? MAX_ARREARS_SECS_DEFAULT;
   const rows: SampleRow[] = [];
   let capped = false;
   let forgivenSecs = 0;
   let computeSecs = 0, storageSecs = 0;
+  let computeTruncated = false, storageTruncated = false;
   // THE BASE COMES FROM THE METER, not from a second expression written here.
   // These two used to be spelled out again, one line apart from the
   // computeSampleSecs calls below that derive the seconds from the same rule —
@@ -606,10 +657,16 @@ export function buildSampleRows(
   const sb = applyArrearsBound(rawStorageFromMs, sampledAtMs, maxArrearsSecs);
   const computeFromMs = cb.baseMs;
   const storageFromMs = sb.baseMs;
+  // Compute stops at a GPU price change; the next cycle settles the rest at the new price.
+  const { prices, endMs: computeEndMs } = gpuPriceSpan(c, opts.prices, computeFromMs, sampledAtMs);
+  // The arrears bound above already cut the base to within maxArrearsSecs, so
+  // this cap lets one settlement retire the whole remaining debt.
+  const capSecs = catchUpCapSecs(maxArrearsSecs);
   // Reported even for a resource this cycle does not bill: the write-off is a
   // property of how far behind the watermark is, not of what was metered.
   let computeToMs = sampledAtMs, storageToMs = sampledAtMs;
   const common = { orgId: c.orgId, sandboxId: c.id, userId: c.userId ?? null };
+  const storagePrice = storagePriceFor(c.state, prices);
 
   // 'stopping' bills compute too: the guest is alive until the host confirms, and
   // prod has had rows wedged there for ~11h. This MUST agree with
@@ -617,25 +674,28 @@ export function buildSampleRows(
   // about who owns those seconds.
   if (isComputeState(c.state)) {
     forgivenSecs += cb.forgivenSecs;
-    const secs = boundedSecs(computeFromMs, sampledAtMs);
+    const secs = boundedSecs(computeFromMs, computeEndMs, capSecs);
     if (secs >= MAX_SAMPLE_SECS) capped = true;
+    computeTruncated = cb.forgivenSecs > 0 || settlementTruncated(computeFromMs, computeEndMs, secs);
     computeSecs = secs;
     // The sub-millisecond correction applies only when the base is still the
     // stored watermark. Once the arrears bound has moved it, the base is derived
     // from the sample instant and is exact.
-    computeToMs = settledThroughMs(computeFromMs, secs, sampledAtMs,
+    computeToMs = computeSettledThroughMs(computeFromMs, secs, computeEndMs,
       cb.forgivenSecs > 0 ? 0 : (c.anchorSubMs ?? 0));
     if (secs > 0) {
+      const gpu = meterGpu(secs, c, prices);
       const cpuQty = meterCpuSecs(secs, c);
       if (cpuQty > 0) {
         rows.push({ ...common, sizeClass: 'cpu', storageTier: null, quantity: cpuQty,
-                    unitPriceMicros: prices.cpu, micros: meterCpuMicros(cpuQty, prices), tsMs: computeToMs });
+                    unitPriceMicros: prices.cpu, micros: meterCpuMicros(cpuQty, prices), tsMs: computeToMs, ...gpu.onCpuRow });
       }
       const ramQty = meterRamGibSecs(secs, c);
       if (ramQty > 0) {
         rows.push({ ...common, sizeClass: 'ram_gib', storageTier: null, quantity: ramQty,
                     unitPriceMicros: prices.ram, micros: meterRamMicros(ramQty, prices), tsMs: computeToMs });
       }
+      for (const r of gpu.rows) rows.push({ ...common, ...r, tsMs: computeToMs });
     }
   }
 
@@ -645,30 +705,41 @@ export function buildSampleRows(
     // because no compute row is built then, so the compute watermark never moves.
     // Steady state was a 15x over-bill on stopped storage.
     forgivenSecs += sb.forgivenSecs;
-    const secs = boundedSecs(storageFromMs, sampledAtMs);
+    const secs = boundedSecs(storageFromMs, sampledAtMs, capSecs);
     if (secs >= MAX_SAMPLE_SECS) capped = true;
+    storageTruncated = sb.forgivenSecs > 0 || settlementTruncated(storageFromMs, sampledAtMs, secs);
     storageSecs = secs;
-    storageToMs = settledThroughMs(storageFromMs, secs, sampledAtMs,
+    // Advanced by exactly the seconds billed, like compute: settling through the
+    // sample instant stepped over the 0-999 ms floor() remainder every cycle
+    // (~0.8% of all storage seconds). The remainder rolls into the next cycle.
+    storageToMs = computeSettledThroughMs(storageFromMs, secs, sampledAtMs,
       sb.forgivenSecs > 0 ? 0 : (c.storageAnchorSubMs ?? 0));
     const qty = meterStorageGibSecs(secs, c);   // GiB-SECONDS
     if (qty > 0) {
       // µ$ = GiB-seconds × per-GiB-HOUR price ÷ 3600 (the readers' scaling).
-      rows.push({ ...common, sizeClass: 'storage', storageTier: 'local-nvme', quantity: qty,
-                  unitPriceMicros: prices.storage, micros: meterStorageMicros(qty, prices), tsMs: storageToMs });
+      rows.push({ ...common, sizeClass: 'storage', storageTier: c.state === 'archived' ? 'archive' : 'local-nvme',
+                  quantity: qty, unitPriceMicros: storagePrice,
+                  micros: meterStorageMicros(qty, { ...prices, storage: storagePrice }), tsMs: storageToMs });
     }
   }
 
   return {
     rows: rows.filter((r) => Number.isFinite(r.quantity) && r.quantity > 0),
     capped, forgivenSecs, computeSecs, storageSecs,
-    computeFromMs, storageFromMs, computeToMs, storageToMs,
+    computeFromMs, storageFromMs, computeToMs, storageToMs, storagePrice,
+    computeTruncated, storageTruncated,
   };
 }
 
 /**
  * The open segments the candidate query read back, as the planner wants them.
  *
- * Timestamps arrive as ISO text out of json_build_object and are truncated to
+ * Each segment is a POSITIONAL json array, in the order segJoin in sampleUptime
+ * builds it. It used to be a json_build_object, whose key names
+ * were ~130 of the ~270 bytes every candidate carried across PlanetScale's
+ * egress meter, ~10,000 candidates a minute. The values are the same.
+ *
+ * Timestamps arrive as ISO text out of json_build_array and are truncated to
  * milliseconds here, which is deliberate and must stay symmetric: the writer
  * stores settled_through from a JS Date, so the value round-trips exactly, and
  * the planner's continuity test (settled_through === this settlement's base) is
@@ -676,25 +747,33 @@ export function buildSampleRows(
  * value against a millisecond one and every cycle looks like a discontinuity —
  * which would close and reopen a segment every minute and reinstate exactly the
  * per-minute row growth this table removes.
+ *
+ * Exported for the candidate-read test only.
  */
-function parseOpenSegments(raw: unknown): OpenSegment[] {
+export function parseOpenSegments(raw: unknown): OpenSegment[] {
   if (raw == null) return [];
   const arr = typeof raw === 'string' ? JSON.parse(raw) : raw;
   if (!Array.isArray(arr)) return [];
   const out: OpenSegment[] = [];
   for (const g of arr) {
-    if (!g || (g.kind !== 'compute' && g.kind !== 'storage')) continue;
+    if (!Array.isArray(g)) continue;
+    const [id, kind, cpu, ramMb, diskGb, cpuPrice, ramPrice, storagePrice, periodStart, settledThrough,
+      gpus, gpuModel, gpuPrice] = g;
+    if (kind !== 'compute' && kind !== 'storage') continue;
     out.push({
-      id: String(g.id),
-      kind: g.kind,
-      cpu: g.cpu == null ? null : Number(g.cpu),
-      ramMb: g.ram_mb == null ? null : Number(g.ram_mb),
-      diskGb: g.disk_gb == null ? null : Number(g.disk_gb),
-      cpuPriceMicros: g.cpu_price == null ? null : Number(g.cpu_price),
-      ramPriceMicros: g.ram_price == null ? null : Number(g.ram_price),
-      storagePriceMicros: g.storage_price == null ? null : Number(g.storage_price),
-      periodStartMs: new Date(g.period_start).getTime(),
-      settledThroughMs: new Date(g.settled_through).getTime(),
+      id: String(id),
+      kind,
+      cpu: cpu == null ? null : Number(cpu),
+      ramMb: ramMb == null ? null : Number(ramMb),
+      diskGb: diskGb == null ? null : Number(diskGb),
+      cpuPriceMicros: cpuPrice == null ? null : Number(cpuPrice),
+      ramPriceMicros: ramPrice == null ? null : Number(ramPrice),
+      storagePriceMicros: storagePrice == null ? null : Number(storagePrice),
+      periodStartMs: new Date(periodStart).getTime(),
+      settledThroughMs: new Date(settledThrough).getTime(),
+      gpus: Number(gpus ?? 0),
+      gpuModel: gpuModel ?? null,
+      gpuPriceMicros: gpuPrice == null ? null : Number(gpuPrice),
     });
   }
   return out;
@@ -726,6 +805,15 @@ export async function sampleUptime(
   // their rootfs.ext4 still occupies host NVMe (standby storage).
   // Flag OFF == prior behavior exactly: running sandboxes, cpu+ram only.
   const billStorage = cfgBool(K.BILL_STORAGE);
+  // A sandbox that boots from a root volume (vol/rootVolume.ts) keeps its disk
+  // in that volume, which the volume meter already bills by stored bytes; its
+  // disk_gb is not billed a second time. The live root mount is the marker: it
+  // is written by the create itself and lasts until the sandbox is deleted.
+  // Its storage is still SETTLED, at zero: the storage watermark advances every
+  // cycle exactly as if the disk were billed, so the oldest-unsettled gauges
+  // keep watching it and nothing is owed if the mount ever goes away.
+  const rootVolumeSbx = sql`EXISTS (SELECT 1 FROM volume_mounts m
+                                     WHERE m.sandbox_id = s.id AND m.mount_path = '/' AND m.unmounted_at IS NULL)`;
   // Prices read ONCE per cycle: a mid-cycle price change applies next cycle,
   // same as before. Rounded because quantity/unit_price_micros are bigint
   // columns and a fractional price would abort the whole insert.
@@ -734,11 +822,15 @@ export async function sampleUptime(
     ram: Math.round(cfgNumber(K.RAM_PRICE)),
     storage: Math.round(cfgNumber(K.STORAGE_PRICE)),
     requests: Math.round(cfgNumber(K.REQUESTS_PRICE)),
+    archivedStorage: Math.round(cfgNumber(K.ARCHIVED_STORAGE_PRICE)),
+    gpuVersions: gpuPriceVersions(),
   };
   // Read ONCE per cycle, like the prices and for the same reason: a knob that
   // decides whether a customer is charged for an interval must not change
   // between two sandboxes of the same cycle.
   const maxArrearsSecs = Math.max(0, Math.round(cfgNumber(K.MAX_ARREARS_SECS)));
+  // The archived cadence follows from it (an integer: it is inlined in SQL).
+  const archivedSecs = archivedSettleSecs(maxArrearsSecs);
   // Read once per cycle, beside the prices: how many orgs one settlement
   // transaction may hold a credit_accounts lock for. See settlementChunks.
   const settleOrgsPerTx = Math.max(0, Math.round(cfgNumber(K.SETTLE_ORGS_PER_TX)));
@@ -792,18 +884,20 @@ export async function sampleUptime(
   //
   // The partial unique index (sandbox_id, bill_state) WHERE ended_at IS NULL is
   // what makes the LATERAL an index scan of at most two rows.
+  //
+  // Positional, not keyed: parseOpenSegments reads the elements in exactly this
+  // order. Key names were half of every candidate's segment bytes.
   const segJoin = sinks.accumulators ? sql`
         LEFT JOIN LATERAL (
-          SELECT json_agg(json_build_object(
-                   'id', g.id, 'kind', g.bill_state,
-                   'cpu', g.cpu, 'ram_mb', g.ram_mb, 'disk_gb', g.disk_gb,
-                   'cpu_price', g.cpu_price_micros, 'ram_price', g.ram_price_micros,
-                   'storage_price', g.storage_price_micros,
-                   'period_start', g.period_start, 'settled_through', g.settled_through)) AS segs
+          SELECT json_agg(json_build_array(
+                   g.id, g.bill_state, g.cpu, g.ram_mb, g.disk_gb,
+                   g.cpu_price_micros, g.ram_price_micros, g.storage_price_micros,
+                   g.period_start, g.settled_through, g.gpus, g.gpu_model, g.gpu_price_micros)) AS segs
             FROM billing_usage_segments g
            WHERE g.sandbox_id = s.id AND g.ended_at IS NULL
         ) seg ON true` : sql``;
-  const segRead = sinks.accumulators ? sql`seg.segs AS open_segs,` : sql``;
+  const segRead = sinks.accumulators ? sql`,
+             seg.segs AS open_segs` : sql``;
   // THE BOUNDARY IS READ FROM THE DATABASE, NOT FROM THE CONFIG CACHE.
   //
   // The cache is refreshed on a timer, and loadConfig SWALLOWS a failed refresh
@@ -821,8 +915,16 @@ export async function sampleUptime(
   // a stale boundary reports a consistent older split, which is wrong-ish; a
   // writer with one corrupts the record.
   const segBoundary = sinks.accumulators
-    ? sql`(SELECT value #>> '{}' FROM app_config WHERE key = ${K.COMPACT_READ_FROM}) AS boundary_txt,`
+    ? sql`,
+                      (SELECT value #>> '{}' FROM app_config WHERE key = ${K.COMPACT_READ_FROM}) AS boundary_txt`
     : sql``;
+  // The GPUs of the candidates that have any, { id: [gpus, model] }, or null. In the candidate read and so in its snapshot: read
+  // after it, a DELETE in between took a sandbox's last GPU interval with it. On the statement's one row and not a
+  // column of each candidate, whose walk stays an index-only scan. The EXISTS does not depend on the row, so a fleet
+  // without GPUs looks at `hosts` once and at no sandbox.
+  const gpuCounts = sql`(SELECT json_object_agg(gpu_s.id, json_build_array(gpu_s.gpus, gpu_s.gpu_model)) FROM c JOIN ${sandboxes} gpu_s ON gpu_s.id = c.id
+                          WHERE c.state IN ('running', 'stopping') AND gpu_s.gpus > 0
+                            AND EXISTS (SELECT 1 FROM hosts WHERE gpu_total > 0 OR gpu_allocated > 0 OR jsonb_typeof(metadata->'gpus') = 'array'))`;
   // NO METERING AT ALL. Not "meter but do not persist" — nothing runs: no
   // watermark moves, no credit is debited, no row is written. While billing is
   // not live, a per-minute accounting loop over usage nobody is charged for is
@@ -845,34 +947,55 @@ export async function sampleUptime(
     // it is the SAME anchor the stop and delete flushes advance — one source of
     // truth, so a flush and a sample can never bill overlapping intervals.
     // finalized_at excludes sandboxes that have been closed out for good.
-    const found = await db.execute(sql`
-      SELECT s.id, s.org_id, s.created_by, s.cpu, s.ram_mb, s.disk_gb, s.state,
+    //
+    // EVERY BYTE HERE CROSSES PLANETSCALE'S EGRESS METER ($0.06/GB, Frankfurt ->
+    // Paris), ~10,000 candidates a minute. Prod 2026-11-05 this read was ~725 KB
+    // per 1,000-row batch, the largest single source; 442 KB now, for the same
+    // values:
+    //   - each watermark is read ONCE, as the exact text the CAS fences on. It
+    //     was also read as timestamptz, which reaches here as that same text
+    //     (drizzle's postgres-js driver passes timestamps through unparsed);
+    //   - the statement-wide values (now(), mode, resume epoch, boundary) are
+    //     joined to the FIRST row only: still one statement, so still one
+    //     snapshot and one now(), but sent once instead of once per row.
+    //   - open segments are positional (see segJoin).
+    const found = await billingReadDb().execute(sql`
+      WITH c AS (
+      SELECT s.id, s.org_id, s.created_by, s.cpu, s.ram_mb,
+             CASE WHEN ${rootVolumeSbx} THEN 0 ELSE s.disk_gb END AS disk_gb, s.state,
+             ${rootVolumeSbx} AS root_volume,
              s.started_at, s.created_at, s.billable_since,
-             w.billed_through         AS anchor_ts,
-             w.storage_billed_through AS storage_anchor_ts,
              -- Exact text renderings for the compare-and-swap. Postgres keeps
              -- MICROSECOND precision while a JS Date truncates to milliseconds, so
              -- fencing on a round-tripped Date silently never matches and every
              -- interval is dropped as a lost race. Comparing the DB's own text back
-             -- to itself is exact by construction.
+             -- to itself is exact by construction. The arithmetic parses the same
+             -- text (anchorMs below).
              w.billed_through::text         AS anchor_txt,
              w.storage_billed_through::text AS storage_anchor_txt,
              -- The staged-bucket fence. Read here so the claim can require that
              -- the open bucket is still the one this settlement reasoned about;
              -- a segment close moves open_* WITHOUT moving billed_through, so
              -- billed_through alone stops being a sufficient fence.
-             w.open_ver               AS open_ver,
-             ${segRead}${segBoundary}
-             (SELECT value #>> '{}' FROM app_config WHERE key = ${K.BILLING_WRITE_MODE}) AS mode_txt,
-             (SELECT value #>> '{}' FROM app_config WHERE key = ${K.BILLING_RESUME_AT}) AS resume_txt,
-             now()                    AS sampled_at
+             w.open_ver               AS open_ver${segRead}
         FROM ${sandboxes} s
         JOIN sandbox_billing_watermark w
           ON w.sandbox_id = s.id AND w.finalized_at IS NULL
         ${segJoin}
-       WHERE s.state ${billStorage ? sql`IN ('running', 'stopping', 'stopped')` : sql`IN ('running', 'stopping')`}
+       WHERE s.state ${billStorage ? sql`IN ('running', 'stopping', 'stopped', 'archived')` : sql`IN ('running', 'stopping')`}
+         -- An archived box is settled every archivedSettleSecs (hourly by
+         -- default), not every cycle: there are far more of them and nothing
+         -- about them changes.
+         AND (s.state <> 'archived'
+              OR COALESCE(w.storage_billed_through, w.billed_through)
+                   <= now() - ${sql.raw(`interval '${archivedSecs} seconds'`)})
          AND s.deleted_at IS NULL
          AND (s.metadata->>'pool')::text IS DISTINCT FROM 'true'
+         -- A browser's sandbox until the browser is handed out (billingHold.ts): its hand-out
+         -- moves the watermark to that instant, and a create that fails bills nothing of its start.
+         -- On the watermark, not the sandbox: the walk stays an index-only scan of
+         -- sandboxes_billable_cover_idx (hotPathIndexes.int.test.ts).
+         AND w.held IS NOT TRUE
          -- A SHAPE THAT CAN METER NOTHING IS NOT A CANDIDATE.
          --
          -- cpu=0, ram_mb=0, disk_gb=0 rows are filtered out again a few lines
@@ -892,6 +1015,15 @@ export async function sampleUptime(
          AND s.id > ${cursor}${only?.orgId ? sql` AND s.org_id = ${only.orgId}` : sql``}${only?.sandboxId ? sql` AND s.id = ${only.sandboxId}` : sql``}
        ORDER BY s.id
        LIMIT ${sampleBatch}
+      )
+      SELECT c.*, h.*
+        FROM c
+        LEFT JOIN (SELECT now() AS sampled_at,
+                          (SELECT value #>> '{}' FROM app_config WHERE key = ${K.BILLING_WRITE_MODE}) AS mode_txt,
+                          (SELECT value #>> '{}' FROM app_config WHERE key = ${K.BILLING_RESUME_AT}) AS resume_txt,
+                          ${gpuCounts} AS gpu_counts${segBoundary}) h
+          ON c.id = (SELECT min(id) FROM c)
+       ORDER BY c.id
     `) as any[];
     if (found.length === 0) {
       // The cursor sits past the last id — the previous cycle ended exactly on a
@@ -934,6 +1066,13 @@ export async function sampleUptime(
       console.error('[billing] refusing to settle: billing.resume_at is invalid; watermark is untouched');
       break;
     }
+    // The statement's now(), carried by the first row only and the same instant
+    // for every candidate of the batch (one statement, one transaction).
+    const sampledAtMs = new Date(found[0]?.sampled_at).getTime();
+    if (!Number.isFinite(sampledAtMs)) {
+      console.error('[billing] refusing to settle: the candidate read carried no sample instant; watermark is untouched');
+      break;
+    }
     // Resolved from the ONE cycle snapshot, before the per-sandbox loop, so a
     // legal mode transition cannot be observed twice within one batch.
     const accWrite = sinks.accumulators;
@@ -944,13 +1083,15 @@ export async function sampleUptime(
     const rowsBySandbox = new Map<string, SampleRow[]>();
     // Everything the segment planner needs about this settlement, kept per
     // sandbox so it can be replayed for the WINNERS only, after the claim.
+    const gpus = (found[0]?.gpu_counts ?? {}) as Record<string, [number, string | null]>;
     const segCtx = new Map<string, {
       open: OpenSegment[];
       built: ReturnType<typeof buildSampleRows>;
       billable: { compute: boolean; storage: boolean };
-      shape: { cpu: number | null; ramMb: number | null; diskGb: number | null };
+      shape: { cpu: number | null; ramMb: number | null; diskGb: number | null; gpus: number; gpuModel: string | null };
     }>();
     for (const r of found) {
+      const [gpuCount, gpuModel] = gpus[r.id] ?? [0, null];
       // `raw` is already a millisecond instant here (see anchorMsCeil at the
       // call site); this only applies the persisted resume epoch as a floor.
       //
@@ -970,12 +1111,12 @@ export async function sampleUptime(
         orgId: r.org_id,
         userId: r.created_by ?? null,
         state: r.state,
-        cpu: r.cpu, ramMb: r.ram_mb, diskGb: r.disk_gb,
+        cpu: r.cpu, ramMb: r.ram_mb, diskGb: r.disk_gb, gpus: gpuCount, gpuModel,
         // The persisted resume epoch floors the arithmetic only.  The CAS below
         // deliberately retains the original DB anchor text: replacing it here
         // would make every claim miss forever.
-        anchorMs: floor(r.anchor_ts == null ? null : new Date(r.anchor_ts).getTime()),
-        storageAnchorMs: floor(r.storage_anchor_ts == null ? null : new Date(r.storage_anchor_ts).getTime()),
+        anchorMs: floor(r.anchor_txt == null ? null : new Date(r.anchor_txt).getTime()),
+        storageAnchorMs: floor(r.storage_anchor_txt == null ? null : new Date(r.storage_anchor_txt).getTime()),
         // The sub-millisecond the driver truncated off the stored watermark. It
         // corrects the END of a capped settlement, never the base — see
         // anchorSubMs for why that distinction is the whole fix.
@@ -983,7 +1124,7 @@ export async function sampleUptime(
         storageAnchorSubMs: anchorSubMs(r.storage_anchor_txt ?? r.anchor_txt),
         createdAtMs: new Date(r.created_at).getTime(),
         startedAtMs: r.started_at ? new Date(r.started_at).getTime() : null,
-      }, { sampledAtMs: new Date(r.sampled_at).getTime(), prices, billStorage, maxArrearsSecs });
+      }, { sampledAtMs, prices, billStorage, maxArrearsSecs });
       if (built.capped) capped++;
       if (built.forgivenSecs > 0) {
         // NAMED, not aggregated away. This is the only place the system destroys
@@ -997,7 +1138,11 @@ export async function sampleUptime(
           + 'These seconds are NOT billed and will never be. This bounds catch-up after a settlement '
           + 'outage; if it is firing in steady state, settlement is broken, not slow.');
       }
-      if (built.rows.length === 0) { zeroSecs++; continue; }
+      // A root-volume sandbox's storage settles at zero (see rootVolumeSbx): no
+      // row, but the storage watermark still advances, so a stopped one with
+      // nothing else to bill is still claimed.
+      const settleStorageAtZero = billStorage && r.root_volume === true;
+      if (built.rows.length === 0 && !settleStorageAtZero) { zeroSecs++; continue; }
       rowsBySandbox.set(r.id, built.rows);
       if (accWrite) {
         segCtx.set(r.id, {
@@ -1012,7 +1157,7 @@ export async function sampleUptime(
             compute: isComputeState(r.state),
             storage: billStorage && num(r.disk_gb) > 0,
           },
-          shape: { cpu: r.cpu, ramMb: r.ram_mb, diskGb: r.disk_gb },
+          shape: { cpu: r.cpu, ramMb: r.ram_mb, diskGb: r.disk_gb, gpus: gpuCount, gpuModel },
         });
       }
       // THE WATERMARK ADVANCES TO WHAT WAS BILLED, NOT TO WHEN WE LOOKED.
@@ -1035,7 +1180,7 @@ export async function sampleUptime(
       // Compute advances only when compute was billed; storage only when storage
       // was billed. A running box bills both, a stopped box (bill_storage on)
       // bills storage alone, so the two watermarks legitimately diverge.
-      const billedCompute = built.rows.some((x) => x.sizeClass === 'cpu' || x.sizeClass === 'ram_gib');
+      const billedCompute = built.rows.some((x) => x.sizeClass !== 'storage');
       const billedStorage = built.rows.some((x) => x.sizeClass === 'storage');
       // The storage watermark we READ, under the same COALESCE the SET uses. It
       // has to be part of the CAS: for a stopped box nothing compute-side was
@@ -1050,10 +1195,10 @@ export async function sampleUptime(
         observed,
         storageObserved,
         next: billedCompute ? computeIso : observed,
-        nextStorage: billedStorage ? storageIso : storageObserved,
+        nextStorage: (billedStorage || settleStorageAtZero) ? storageIso : storageObserved,
         openVer: Number(r.open_ver ?? 0),
         needsResumeFence: resumeMs != null && (
-          new Date(r.anchor_ts).getTime() < resumeMs || new Date(r.storage_anchor_ts ?? r.anchor_ts).getTime() < resumeMs),
+          new Date(r.anchor_txt).getTime() < resumeMs || new Date(r.storage_anchor_txt ?? r.anchor_txt).getTime() < resumeMs),
       });
     }
 
@@ -1127,11 +1272,23 @@ export async function sampleUptime(
       // roughly 7% at the default of 16 — and it is only paid when there is
       // more than one chunk to make.
       for (const claims of settlementChunks(allClaims, settleOrgsPerTx)) {
+      // Which of this chunk's charged sandboxes are API runner VMs (metadata
+      // runner=api): their share of each cycle debit is recorded on it, for the
+      // free runner minutes (runners/allowance.ts). Looked up by primary key,
+      // once per chunk and before its transaction, for enforced orgs only: the
+      // candidate scan above stays index-only (it never reads metadata).
+      let runnerIds: Set<string>;
+      try { runnerIds = await apiRunnerIdsOf(claims.filter((c) => enforced.get(c.orgId)).map((c) => c.id)); }
+      catch (e: any) {
+        // Nothing is claimed yet: these sandboxes are billed next cycle, as a failed chunk's are.
+        console.warn(`[billing] runner lookup err (${claims.length} sandboxes deferred, nothing billed or charged): ${e.message}`);
+        continue;
+      }
       const pending: SampleRow[] = [];
       // Keyed by (org, period), not org: one batch can settle usage that ended
       // in two different months, and each month is its own accrual row and its
       // own ledger debit.
-      const batchOwed = new Map<string, { orgId: string; periodMs: number; micros: number; boxes: number }>();
+      const batchOwed = new Map<string, { orgId: string; periodMs: number; micros: number; boxes: number; runners: Map<string, number> }>();
       let claimedIds: string[] = [];
       let batchDebited = 0;
       let batchKeys: string[] = [];
@@ -1267,8 +1424,10 @@ export async function sampleUptime(
           const winners = new Set(claimedIds);
           const toWrite: SampleRow[] = [];
           for (const id of winners) toWrite.push(...(rowsBySandbox.get(id) ?? []));
-          if (toWrite.length === 0) return;
-          if (rowWrite) await tx.insert(billingEvents).values(toWrite.map((r) => ({
+          // A winner can carry no rows: a root-volume sandbox settling its
+          // storage at zero. It still gets its segment plan and resume fence
+          // below; only the insert needs something to write.
+          if (rowWrite && toWrite.length > 0) await tx.insert(billingEvents).values(toWrite.map((r) => ({
             id: `bill_${ulid()}`,
             orgId: r.orgId,
             sandboxId: r.sandboxId,
@@ -1278,6 +1437,7 @@ export async function sampleUptime(
             storageTier: r.storageTier,
             quantity: r.quantity,
             unitPriceMicros: r.unitPriceMicros,
+            gpuSecs: r.gpuSecs,
             // The END of the interval this row covers, which is the sample
             // instant unless the clamp fired. Readers already treat ts that
             // way; cutoverUncoveredRows asserts it outright by requiring a
@@ -1324,9 +1484,11 @@ export async function sampleUptime(
                   // settlement continues from or the planner reads a gap.
                   computeToMs: ctx.built.computeToMs,
                   storageToMs: ctx.built.storageToMs,
+                  computeTruncated: ctx.built.computeTruncated,
+                  storageTruncated: ctx.built.storageTruncated,
                   toMs: sampledAt.getTime(),
                   shape: ctx.shape,
-                  prices: { cpu: prices.cpu, ram: prices.ram, storage: prices.storage },
+                  prices: { cpu: prices.cpu, ram: prices.ram, storage: ctx.built.storagePrice },
                 }),
                 billable: ctx.billable,
                 newOpenVer: wonVer.get(id) ?? 0,
@@ -1365,11 +1527,12 @@ export async function sampleUptime(
             for (const row of rowsBySandbox.get(c.id) ?? []) {
               const periodMs = periodOf(row.tsMs);
               const k = `${c.orgId} ${periodMs}`;
-              const agg = batchOwed.get(k) ?? { orgId: c.orgId, periodMs, micros: 0, boxes: 0 };
+              const agg = batchOwed.get(k) ?? { orgId: c.orgId, periodMs, micros: 0, boxes: 0, runners: new Map<string, number>() };
               // Counted once per (sandbox, period), matching what `boxes`
               // reports: how many sandboxes this debit is paying for.
               if (!seen.has(periodMs)) { agg.boxes++; seen.add(periodMs); }
               agg.micros += row.micros;
+              if (runnerIds.has(c.id)) agg.runners.set(c.id, (agg.runners.get(c.id) ?? 0) + row.micros);
               batchOwed.set(k, agg);
             }
           }
@@ -1418,7 +1581,7 @@ export async function sampleUptime(
             owedRows.push({
               key: `cycle:${orgId}:${sampledAt.toISOString()}:b${batches}:p${periodStart}`,
               kind: 'sampler', target: 'debit', orgId, periodStart, micros: agg.micros, bumpDebited: accWrite,
-              metadata: { sampledSandboxes: agg.boxes, source: 'sampler', period: periodStart },
+              metadata: { sampledSandboxes: agg.boxes, source: 'sampler', period: periodStart, ...runnerShare(agg.runners) },
             });
           }
           batchKeys = await recordSettlementRows(tx, owedRows);
@@ -1524,11 +1687,11 @@ export async function getOrgUsage(orgId: string, sinceMs?: number, ex: { execute
       event_type,
       size_class,
       SUM(quantity) AS units,
-      -- storage rows store GiB-seconds × per-GiB-HOUR price, so /3600 → µ$.
-      SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
-               ELSE quantity * unit_price_micros END) AS micros_total,
+      -- storage rows store GiB-seconds × per-GiB-HOUR price, so /3600 → µ$
+      -- (usageMicros carries every class's divisor).
+      SUM(${usageMicros()}) AS micros_total,
       COUNT(*)::int AS rows
-    FROM ${usageWindow(since)} usage_events
+    FROM ${usageWindow(since, null, orgId)} usage_events
     WHERE org_id = ${orgId}
     GROUP BY event_type, size_class
     ORDER BY event_type, size_class
@@ -1539,8 +1702,103 @@ export async function getOrgUsage(orgId: string, sinceMs?: number, ex: { execute
     out.by_event[k] = { units: Number(r.units ?? 0), micros: Number(r.micros_total ?? 0), rows: r.rows };
     out.total_micros += Number(r.micros_total ?? 0);
   }
+  addVolumeSpend(out, await volumeWindowSpend(orgId, since.getTime(), ex));
   out.total_usd = out.total_micros / 1_000_000;
   return out;
+}
+
+// The rollup is final for an hour once the forward rebuild has stopped
+// re-writing it: adminRollups.ts redoes the last 2 hours every 30 minutes.
+export const USAGE_ROLLUP_SETTLE_MS = 3 * HOUR_MS;
+// Below this many rollup hours the raw read is cheap anyway.
+const USAGE_ROLLUP_MIN_SPAN_MS = 6 * HOUR_MS;
+
+/** This org's usage rows in [fromMs, toMs) (toMs null: up to now), grouped as getOrgUsage reports them. */
+async function rawUsageRows(orgId: string, fromMs: number, toMs: number | null, ex: { execute: (q: any) => Promise<any> }) {
+  return await ex.execute(sql`
+    SELECT event_type, size_class, SUM(quantity) AS units, SUM(${usageMicros()}) AS micros_total, COUNT(*)::int AS rows
+      FROM ${usageWindow(new Date(fromMs), toMs == null ? null : new Date(toMs), orgId)} usage_events
+     WHERE org_id = ${orgId}
+     GROUP BY event_type, size_class`) as Array<{ event_type: string; size_class: string | null; units: unknown; micros_total: unknown; rows: number }>;
+}
+
+/**
+ * getOrgUsage for GET /v1/billing/usage: the whole settled hours come from the
+ * hourly usage rollup, only the edges are read raw.
+ *
+ * Prod 2026-11-19: an org that calls the inference proxy has one raw
+ * billing_events row per request (inference rows are never compacted; only
+ * uptime goes to segments). org …KSF had 46,795 of them in 30 days, and every
+ * dashboard load re-aggregated all of them: 10-18 s per GET /v1/billing/usage.
+ *
+ * admin_usage_hourly (adminRollups.ts) is built by usageSeries(…, 'hour'), the
+ * same apportioned reader as usageWindow, so its whole hours add up to the
+ * window read (adminRollups.int.test.ts proves the sum on raw events and on a
+ * segment spanning hours). The read is three parts that tile [since, now):
+ * raw [since, lo), rollup [lo, hi) and raw [hi, now), with lo the first whole
+ * hour the rollup covers and hi the last hour it no longer re-writes. Without
+ * coverage, or with fewer than six such hours, it is getOrgUsage itself.
+ *
+ * Same answer, same shape. `rows` counts the records read raw (an operator
+ * number the customer view never shows); `rollup` names the hours served from
+ * the rollup. Only this route reads it: limits and the follower gate keep the
+ * raw read.
+ */
+export async function getOrgUsageFromRollup(orgId: string, sinceMs?: number,
+                                            ex: { execute: (q: any) => Promise<any> } = db, nowMs = Date.now()): Promise<any> {
+  const since = sinceMs ? sinceMs : nowMs - 30 * 24 * 60 * 60 * 1000;   // default 30d, as getOrgUsage
+  const cov = await rollupCoverage(ex as any, 'usage').catch(() => null);
+  const ceilHour = (ms: number) => Math.ceil(ms / HOUR_MS) * HOUR_MS;
+  const floorHour = (ms: number) => Math.floor(ms / HOUR_MS) * HOUR_MS;
+  const lo = cov ? Math.max(ceilHour(since), ceilHour(cov.from)) : NaN;
+  const hi = cov ? Math.min(floorHour(cov.to), floorHour(nowMs) - USAGE_ROLLUP_SETTLE_MS) : NaN;
+  if (!cov || !(hi - lo >= USAGE_ROLLUP_MIN_SPAN_MS)) return getOrgUsage(orgId, sinceMs, ex);
+
+  const out: any = { since: new Date(since).toISOString(), by_event: {}, total_micros: 0,
+                     rollup: { from: new Date(lo).toISOString(), to: new Date(hi).toISOString() } };
+  const add = (type: string, cls: string | null, units: unknown, micros: unknown, rows: number) => {
+    const k = `${type}/${cls || '-'}`;
+    const e = out.by_event[k] ?? (out.by_event[k] = { units: 0, micros: 0, rows: 0 });
+    e.units += Number(units ?? 0);
+    e.micros += Number(micros ?? 0);
+    e.rows += rows;
+    out.total_micros += Number(micros ?? 0);
+  };
+  for (const r of await rawUsageRows(orgId, since, lo, ex)) add(r.event_type, r.size_class, r.units, r.micros_total, r.rows);
+  const rolled = await ex.execute(sql`
+    SELECT event_type, size_class, SUM(quantity) AS units, SUM(micros) AS micros_total
+      FROM admin_usage_hourly
+     WHERE org_id = ${orgId} AND bucket >= ${new Date(lo).toISOString()}::timestamptz AND bucket < ${new Date(hi).toISOString()}::timestamptz
+     GROUP BY event_type, size_class`) as Array<{ event_type: string; size_class: string; units: unknown; micros_total: unknown }>;
+  for (const r of rolled) add(r.event_type, r.size_class, r.units, r.micros_total, 0);
+  for (const r of await rawUsageRows(orgId, hi, null, ex)) add(r.event_type, r.size_class, r.units, r.micros_total, r.rows);
+  addVolumeSpend(out, await volumeWindowSpend(orgId, since, ex));
+  out.total_usd = out.total_micros / 1_000_000;
+  return out;
+}
+
+/**
+ * Sandboxes this org created since `sinceMs`, deleted ones included. Counted
+ * from the sandboxes table: no billing event is written per create, so the
+ * roll-up's by_event never carried one and the dashboard's count was always 0.
+ * Rows are hard-deleted about 30 days after a soft delete, so a window longer
+ * than that can undercount sandboxes deleted early in it.
+ */
+export async function countSandboxesCreated(orgId: string, sinceMs: number, ex: { execute: (q: any) => Promise<any> } = db): Promise<number> {
+  const [r] = await ex.execute(sql`
+    SELECT count(*)::int AS n FROM ${sandboxes}
+     WHERE org_id = ${orgId} AND created_at >= ${new Date(sinceMs).toISOString()}::timestamptz`) as any[];
+  return Number(r?.n ?? 0);
+}
+
+// Volumes keep their own receipts (volumeMetering.ts) and never write
+// usage_events, so the org readers add them as their own resource lines:
+// `units` is GiB-hours, `rows` is receipt-days.
+function addVolumeSpend(out: { by_event: Record<string, any>; total_micros: number }, spend: VolumeSpend[]): void {
+  for (const v of spend) {
+    out.by_event[volumeUsageKey(v.resource_kind)] = { units: v.gib_hours, micros: v.micros, rows: v.days };
+    out.total_micros += v.micros;
+  }
 }
 
 // EXACT period-to-date usage — the enforcement/invoice counterpart of
@@ -1555,11 +1813,11 @@ export async function getOrgPeriodUsage(orgId: string, periodStartMs: number, ex
       event_type,
       size_class,
       SUM(quantity) AS units,
-      -- storage rows store GiB-seconds × per-GiB-HOUR price, so /3600 → µ$.
-      SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
-               ELSE quantity * unit_price_micros END) AS micros_total,
+      -- storage rows store GiB-seconds × per-GiB-HOUR price, so /3600 → µ$
+      -- (usageMicros carries every class's divisor).
+      SUM(${usageMicros()}) AS micros_total,
       COUNT(*)::int AS rows
-    FROM ${usagePeriod(since)} usage_events
+    FROM ${usagePeriod(since, orgId)} usage_events
     WHERE org_id = ${orgId}
     GROUP BY event_type, size_class
     ORDER BY event_type, size_class
@@ -1570,6 +1828,7 @@ export async function getOrgPeriodUsage(orgId: string, periodStartMs: number, ex
     out.by_event[k] = { units: Number(r.units ?? 0), micros: Number(r.micros_total ?? 0), rows: r.rows };
     out.total_micros += Number(r.micros_total ?? 0);
   }
+  addVolumeSpend(out, await volumePeriodSpend(orgId, periodStartMs, ex));
   out.total_usd = out.total_micros / 1_000_000;
   return out;
 }
@@ -1581,11 +1840,8 @@ export async function getOrgPeriodUsage(orgId: string, periodStartMs: number, ex
 export async function getUserSpendMicros(orgId: string, userId: string, sinceMs: number, ex: { execute: (q: any) => Promise<any> } = db): Promise<number> {
   const since = new Date(sinceMs);
   const rows = await ex.execute(sql`
-    SELECT COALESCE(SUM(
-      CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
-           ELSE quantity * unit_price_micros END
-    ), 0) AS micros
-    FROM ${usagePeriod(since)} usage_events
+    SELECT COALESCE(SUM(${usageMicros()}), 0) AS micros
+    FROM ${usagePeriod(since, orgId)} usage_events
     WHERE org_id = ${orgId}
       AND user_id = ${userId}
   `);
@@ -1597,8 +1853,18 @@ export async function getUserSpendMicros(orgId: string, userId: string, sinceMs:
 // writes every 60s — no new collection, no host overhead. cpu-seconds are
 // vCPU-seconds (quantity = seconds × vcpu); the ram_mb rows were stored ÷10
 // (see emitUptimeRow's bigint workaround) so we ×10 to recover MB-seconds.
+//
+// The residential proxy is a sandbox's own charge too (egressMetering.ts,
+// sandbox.residential_proxy, priced per GiB), and for a browser on the managed
+// proxy it is most of what the sandbox costs: on Dev 2026-12-05 a browser that
+// pulled 30 MB billed $0.0116 of compute and $0.224 of proxy. Both per-sandbox
+// views used to leave it out, so that browser read $0.0117 per sandbox while the
+// org total carried the $0.224. Egress (sandbox.egress, $0.04/GiB) stays out: one
+// row per sandbox-hour with traffic is most of an org's raw rows (297k in 30
+// days on the largest org, 2026-12-05) for a small share of the money.
+const PER_SANDBOX_EVENT_TYPES = sql`('sandbox.uptime', 'sandbox.requests', 'sandbox.residential_proxy')`;
 
-export type SandboxUsage = {
+type SandboxUsage = {
   since: string;
   cpu_seconds: number;     // vCPU-seconds
   ram_mb_seconds: number;  // MB-seconds
@@ -1606,8 +1872,11 @@ export type SandboxUsage = {
   ram_gb_hours: number;    // GB-hours
   storage_gb_hours: number; // GiB-hours of disk (0 unless flags.bill_storage on)
   requests: number;         // external requests through the sandbox proxy (src/requestMeter.ts)
+  gpu_seconds: number;      // whole-GPU seconds, priced or not (billingMeter.ts meterGpu)
+  gpu_hours: number;        // the same, in GPU-hours
+  residential_bytes: number; // bytes through the residential proxy, both directions (egressMetering.ts)
   cost_usd: number;
-  cost_breakdown_usd: { cpu: number; ram: number; storage: number; requests: number };
+  cost_breakdown_usd: { cpu: number; ram: number; storage: number; requests: number; residential: number; gpu: number };
 };
 
 // Single-sandbox roll-up. Caller MUST org-scope the sandbox first (so a leaked
@@ -1618,15 +1887,18 @@ export async function getSandboxUsage(orgId: string, sandboxId: string, sinceMs?
   const rows = await db.execute(sql`
     SELECT size_class,
            COALESCE(SUM(quantity), 0)                     AS units,
-           COALESCE(SUM(quantity * unit_price_micros), 0) AS micros
+           COALESCE(SUM(quantity * unit_price_micros), 0) AS micros,
+           COALESCE(SUM(gpu_secs), 0)                     AS gpu_secs
       FROM ${usageWindow(since)} usage_events
      WHERE org_id = ${orgId}
        AND sandbox_id = ${sandboxId}
-       AND event_type IN ('sandbox.uptime', 'sandbox.requests')
+       AND event_type IN ${PER_SANDBOX_EVENT_TYPES}
      GROUP BY size_class
   `);
   let cpuSec = 0, ramMbSec = 0, cpuMicros = 0, ramMicros = 0, storGibSec = 0, storMicros = 0, requests = 0, reqMicros = 0;
+  let resiBytes = 0, resiMicros = 0, gpuSec = 0, gpuMicros = 0;
   for (const r of (rows as any[])) {
+    gpuSec += Number(r.gpu_secs);
     if (r.size_class === 'cpu')     { cpuSec = Number(r.units); cpuMicros = Number(r.micros); }
     // RAM: accumulate both the legacy MB-second rows (×10) and the new
     // GiB-second rows (×1024) into MB-seconds; cost (micros) sums either way.
@@ -1634,7 +1906,11 @@ export async function getSandboxUsage(orgId: string, sandboxId: string, sinceMs?
     if (r.size_class === 'ram_gib') { ramMbSec += Number(r.units) * 1024; ramMicros += Number(r.micros); }
     // storage: quantity is GiB-seconds, price is per GiB-HOUR → micros is ×3600.
     if (r.size_class === 'storage') { storGibSec = Number(r.units); storMicros = Number(r.micros) / 3600; }
+    // gpu: quantity is GPU-seconds (gpu_secs has them, with the unpriced ones), price is per GPU-HOUR.
+    if (r.size_class === 'gpu') gpuMicros = Number(r.micros) / USAGE_DIVISORS.gpu;
     if (r.size_class === 'requests') { requests = Number(r.units); reqMicros = Number(r.micros); }
+    // residential: quantity is bytes, price is per GiB.
+    if (r.size_class === 'residential_bytes') { resiBytes = Number(r.units); resiMicros = Number(r.micros) / USAGE_DIVISORS.residential_bytes; }
   }
   return {
     since: since.toISOString(),
@@ -1644,12 +1920,17 @@ export async function getSandboxUsage(orgId: string, sandboxId: string, sinceMs?
     ram_gb_hours: +(ramMbSec / 1024 / 3600).toFixed(4),
     storage_gb_hours: +(storGibSec / 3600).toFixed(4),
     requests,
-    cost_usd: +((cpuMicros + ramMicros + storMicros + reqMicros) / 1_000_000).toFixed(6),
+    gpu_seconds: Math.round(gpuSec),
+    gpu_hours: +(gpuSec / 3600).toFixed(4),
+    residential_bytes: resiBytes,
+    cost_usd: +((cpuMicros + ramMicros + storMicros + reqMicros + resiMicros + gpuMicros) / 1_000_000).toFixed(6),
     cost_breakdown_usd: {
       cpu: +(cpuMicros / 1_000_000).toFixed(6),
       ram: +(ramMicros / 1_000_000).toFixed(6),
       storage: +(storMicros / 1_000_000).toFixed(6),
       requests: +(reqMicros / 1_000_000).toFixed(6),
+      residential: +(resiMicros / 1_000_000).toFixed(6),
+      gpu: +(gpuMicros / 1_000_000).toFixed(6),
     },
   };
 }
@@ -1657,7 +1938,7 @@ export async function getSandboxUsage(orgId: string, sandboxId: string, sinceMs?
 // Org-wide breakdown grouped BY sandbox (the thing getOrgUsage never did) —
 // "which of my sandboxes cost what". Ordered by spend, capped so a noisy org
 // can't return 10k rows. Uses bill_sbx_ts_idx (sandbox_id, ts).
-export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limit = 200): Promise<any> {
+export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limit = 200, ex: { execute: (q: any) => Promise<any> } = db): Promise<any> {
   const since = sinceMs ? new Date(sinceMs) : new Date(Date.now() - 30 * 24 * 60 * 60 * 1000);
   const lim = Math.min(Math.max(1, limit), 1000);
   // Read one extra group so callers can say that a bounded response is partial
@@ -1668,35 +1949,69 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
   // rows ~30d after soft-delete while these usage rows stay for audit, so
   // s.name is NULL for long-gone sandboxes (the client falls back to the id).
   // org_id exists on BOTH tables, so it must be qualified (be.org_id).
-  const rows = await db.execute(sql`
+  //
+  // A runner VM (runners/, the CI runners) is an ordinary sandbox of the org,
+  // billed like any other; its runner_vms row (keyed by sandbox id, written by
+  // the runner controller, never deleted) marks it, so its row carries the
+  // label and repository it ran for, and `runners` totals every runner VM in
+  // the window, past the row limit too. An app's VM likewise carries the app it
+  // is for (apps/charges.ts).
+  const rows = await ex.execute(sql`
     SELECT be.sandbox_id,
            s.name AS sandbox_name,
+           s.gpu_model,
+           rv.label AS runner_label,
+           rv.repo AS runner_repo,
            COALESCE(SUM(CASE WHEN be.size_class = 'cpu' THEN be.quantity END), 0) AS cpu_seconds,
            COALESCE(SUM(CASE WHEN be.size_class = 'requests' THEN be.quantity END), 0) AS requests,
+           COALESCE(SUM(be.gpu_secs), 0) AS gpu_seconds,
+           COALESCE(SUM(CASE WHEN be.size_class = 'gpu' THEN ${usageMicros('be')} END), 0) AS gpu_micros,
            COALESCE(SUM(CASE WHEN be.size_class = 'ram_mb'  THEN be.quantity * 10
                              WHEN be.size_class = 'ram_gib' THEN be.quantity * 1024 END), 0) AS ram_mb_seconds,
-           COALESCE(SUM(CASE WHEN be.size_class = 'storage' THEN be.quantity * be.unit_price_micros / 3600.0
-                             ELSE be.quantity * be.unit_price_micros END), 0)              AS micros
+           COALESCE(SUM(CASE WHEN be.event_type = 'sandbox.uptime' AND be.size_class = 'storage' THEN be.quantity / 3600.0 END), 0) AS disk_gib_hours,
+           COALESCE(SUM(CASE WHEN be.event_type = 'sandbox.residential_proxy' THEN be.quantity END), 0) AS residential_bytes,
+           COALESCE(SUM(${usageMicros('be')}), 0)                                         AS micros
       FROM ${usageWindow(since)} be
       LEFT JOIN ${sandboxes} s ON be.sandbox_id = s.id
+      LEFT JOIN runner_vms rv ON rv.sandbox_id = be.sandbox_id AND rv.org_id = be.org_id
      WHERE be.org_id = ${orgId}
        AND be.sandbox_id IS NOT NULL
-       AND be.event_type IN ('sandbox.uptime', 'sandbox.requests')
-     GROUP BY be.sandbox_id, s.name
+       AND be.event_type IN ${PER_SANDBOX_EVENT_TYPES}
+     GROUP BY be.sandbox_id, s.name, s.gpu_model, rv.label, rv.repo
      ORDER BY micros DESC
      LIMIT ${lim + 1}
   `);
+  const [runners] = await ex.execute(sql`
+    SELECT count(DISTINCT be.sandbox_id)::int AS sandboxes, COALESCE(SUM(${usageMicros('be')}), 0) AS micros
+      FROM ${usageWindow(since)} be
+      JOIN runner_vms rv ON rv.sandbox_id = be.sandbox_id AND rv.org_id = be.org_id
+     WHERE be.org_id = ${orgId}
+       AND be.event_type IN ('sandbox.uptime', 'sandbox.requests')
+  `) as any[];
   const truncated = (rows as any[]).length > lim;
+  const shown = (rows as any[]).slice(0, lim);
+  const byApp = await appsOfSandboxes(orgId, shown.map((r) => r.sandbox_id), ex);
   return {
     since: since.toISOString(),
     truncated,
-    by_sandbox: (rows as any[]).slice(0, lim).map((r) => ({
+    runners: { sandboxes: Number(runners?.sandboxes ?? 0), cost_usd: +(Number(runners?.micros ?? 0) / 1_000_000).toFixed(6) },
+    by_sandbox: shown.map((r) => ({
       sandbox_id: r.sandbox_id,
       sandbox_name: r.sandbox_name ?? null,
+      runner: r.runner_label ? { label: r.runner_label, repo: r.runner_repo } : null,
+      app: byApp.get(r.sandbox_id) ?? null,
       cpu_seconds: Number(r.cpu_seconds),
       requests: Number(r.requests ?? 0),
+      gpu_seconds: Math.round(Number(r.gpu_seconds)),
+      gpu_hours: +(Number(r.gpu_seconds) / 3600).toFixed(4),
+      // The model it was last placed on, by the name a create asks for it with.
+      // One that ran on several has the hours of all of them under this one.
+      gpu_model: r.gpu_model ? gpuTypeOf(r.gpu_model) : null,
+      gpu_cost_usd: +(Number(r.gpu_micros) / 1_000_000).toFixed(6), // part of cost_usd
       cpu_hours: +(Number(r.cpu_seconds) / 3600).toFixed(4),
       ram_gb_hours: +(Number(r.ram_mb_seconds) / 1024 / 3600).toFixed(4),
+      disk_gb_hours: +Number(r.disk_gib_hours ?? 0).toFixed(4),
+      residential_bytes: Number(r.residential_bytes ?? 0),
       cost_usd: +(Number(r.micros) / 1_000_000).toFixed(6),
     })),
   };
@@ -1707,7 +2022,9 @@ export async function getOrgUsageBySandbox(orgId: string, sinceMs?: number, limi
 // whitelisted to 'hour' | 'day' — NEVER interpolate raw user input into
 // date_trunc. Returns one point per non-empty bucket (ascending); the client
 // zero-fills gaps so idle hours/days still render on the chart.
-export async function getOrgUsageSeries(orgId: string, sinceMs: number | undefined, bucket: 'hour' | 'day'): Promise<any> {
+// gpu_seconds has the GPU time that had no price too. It is null for a bucket
+// with a rollup hour built before the rollup kept it, which is not read raw.
+export async function getOrgUsageSeries(orgId: string, sinceMs: number | undefined, bucket: 'hour' | 'day', ex: { execute: (q: any) => Promise<any> } = db): Promise<any> {
   const b: 'hour' | 'day' = bucket === 'hour' ? 'hour' : 'day';
   const defaultWindowMs = b === 'hour' ? 24 * 60 * 60 * 1000 : 30 * 24 * 60 * 60 * 1000;
   const since = sinceMs ? new Date(sinceMs) : new Date(Date.now() - defaultWindowMs);
@@ -1715,7 +2032,14 @@ export async function getOrgUsageSeries(orgId: string, sinceMs: number | undefin
   // timezone (prod runs Asia/Kolkata) and emit non-UTC day boundaries the
   // UTC-aligned client gap-fill can't match — so truncate `ts AT TIME ZONE
   // 'UTC'` and hand back a clean ...T..:00:00Z string, bucket-tz-agnostic.
-  const rows = await db.execute(sql`
+  // Whole settled hours come from the hourly rollup, only the edges are read
+  // raw: the same split getOrgUsageFromRollup uses for the totals. A raw read
+  // of 30 days apportions every storage segment of every archived sandbox per
+  // bucket, which on an org with hundreds of them ran long enough that the
+  // chart sat on its loading state.
+  const nowMs = Date.now();
+  const sinceMs0 = since.getTime();
+  const raw = (fromMs: number, toMs: number) => ex.execute(sql`
     SELECT to_char(date_trunc(${b}, ts AT TIME ZONE 'UTC'), 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS bucket,
            COALESCE(SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'cpu' THEN quantity END), 0) AS cpu_seconds,
            -- ram_gib rows store GiB-seconds directly; legacy ram_mb rows store
@@ -1723,23 +2047,61 @@ export async function getOrgUsageSeries(orgId: string, sinceMs: number | undefin
            COALESCE(SUM(CASE WHEN size_class = 'ram_gib' THEN quantity
                              WHEN size_class = 'ram_mb'  THEN quantity * 10 / 1024.0 END), 0) AS ram_gib_seconds,
            COALESCE(SUM(CASE WHEN event_type = 'sandbox.requests' THEN quantity END), 0) AS requests,
+           COALESCE(SUM(gpu_secs), 0) AS gpu_seconds,
            -- cost: storage rows are GiB-seconds × per-GiB-HOUR price → /3600 → µ$.
-           COALESCE(SUM(CASE WHEN size_class = 'storage' THEN quantity * unit_price_micros / 3600.0
-                             ELSE quantity * unit_price_micros END), 0) AS micros
-      FROM ${usageSeries(since, Date.now(), b)} usage_events
+           COALESCE(SUM(${usageMicros()}), 0) AS micros
+      FROM ${usageSeries(fromMs, toMs, b)} usage_events
      WHERE org_id = ${orgId}
-     GROUP BY 1
-     ORDER BY 1
-  `);
-  return {
-    since: since.toISOString(),
-    bucket: b,
-    points: (rows as any[]).map((r) => ({
-      bucket: new Date(r.bucket).toISOString(),
+     GROUP BY 1`) as Promise<any[]>;
+  const cov = await rollupCoverage(ex as any, 'usage').catch(() => null);
+  const lo = cov ? Math.max(Math.ceil(sinceMs0 / HOUR_MS) * HOUR_MS, Math.ceil(cov.from / HOUR_MS) * HOUR_MS) : NaN;
+  const hi = cov ? Math.min(Math.floor(cov.to / HOUR_MS) * HOUR_MS, Math.floor(nowMs / HOUR_MS) * HOUR_MS - USAGE_ROLLUP_SETTLE_MS) : NaN;
+  let rows: any[];
+  if (!cov || !(hi - lo >= USAGE_ROLLUP_MIN_SPAN_MS)) {
+    rows = await raw(sinceMs0, nowMs);
+  } else {
+    const rolled = await ex.execute(sql`
+      SELECT to_char(date_trunc(${b}, bucket AT TIME ZONE 'UTC'), 'YYYY-MM-DD"T"HH24:MI:SS"Z"') AS bucket,
+             COALESCE(SUM(CASE WHEN event_type = 'sandbox.uptime' AND size_class = 'cpu' THEN quantity END), 0) AS cpu_seconds,
+             COALESCE(SUM(CASE WHEN size_class = 'ram_gib' THEN quantity
+                               WHEN size_class = 'ram_mb'  THEN quantity * 10 / 1024.0 END), 0) AS ram_gib_seconds,
+             COALESCE(SUM(CASE WHEN event_type = 'sandbox.requests' THEN quantity END), 0) AS requests,
+             CASE WHEN count(*) = count(gpu_seconds) THEN SUM(gpu_seconds) END AS gpu_seconds,
+             COALESCE(SUM(micros), 0) AS micros
+        FROM admin_usage_hourly
+       WHERE org_id = ${orgId} AND bucket >= ${new Date(lo).toISOString()}::timestamptz AND bucket < ${new Date(hi).toISOString()}::timestamptz
+       GROUP BY 1`) as any[];
+    // A day bucket can hold raw edge hours and rollup hours: sum them per bucket.
+    const merged = new Map<string, any>();
+    for (const r of [...(await raw(sinceMs0, lo)), ...rolled, ...(await raw(hi, nowMs))]) {
+      const m = merged.get(r.bucket) ?? merged.set(r.bucket, { bucket: r.bucket, cpu_seconds: 0, ram_gib_seconds: 0, requests: 0, gpu_seconds: 0, micros: 0 }).get(r.bucket);
+      m.cpu_seconds += Number(r.cpu_seconds ?? 0);
+      m.ram_gib_seconds += Number(r.ram_gib_seconds ?? 0);
+      m.requests += Number(r.requests ?? 0);
+      m.gpu_seconds = m.gpu_seconds === null || r.gpu_seconds === null ? null : m.gpu_seconds + Number(r.gpu_seconds);
+      m.micros += Number(r.micros ?? 0);
+    }
+    rows = [...merged.values()];
+  }
+  // Volume cost joins the cost line only; it has no cpu/ram/request shape.
+  const vols = await volumeSeriesSpend(orgId, since.getTime(), b, ex);
+  const points = (rows as any[]).map((r) => {
+    const bucketIso = new Date(r.bucket).toISOString();
+    const micros = Number(r.micros ?? 0) + (vols.get(bucketIso) ?? 0);
+    vols.delete(bucketIso);
+    return {
+      bucket: bucketIso,
       cpu_seconds: Number(r.cpu_seconds ?? 0),
       ram_gib_seconds: +Number(r.ram_gib_seconds ?? 0).toFixed(2),
       requests: Number(r.requests ?? 0),
-      cost_usd: +(Number(r.micros ?? 0) / 1_000_000).toFixed(6),
-    })),
-  };
+      gpu_seconds: r.gpu_seconds === null ? null : +Number(r.gpu_seconds).toFixed(2),
+      gpu_hours: r.gpu_seconds === null ? null : +(Number(r.gpu_seconds) / 3600).toFixed(4),
+      cost_usd: +(micros / 1_000_000).toFixed(6),
+    };
+  });
+  for (const [bucketIso, micros] of vols) {
+    points.push({ bucket: bucketIso, cpu_seconds: 0, ram_gib_seconds: 0, requests: 0, gpu_seconds: 0, gpu_hours: 0, cost_usd: +(micros / 1_000_000).toFixed(6) });
+  }
+  points.sort((x, y) => x.bucket.localeCompare(y.bucket));
+  return { since: since.toISOString(), bucket: b, points };
 }

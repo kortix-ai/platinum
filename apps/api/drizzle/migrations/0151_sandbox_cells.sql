@@ -1,0 +1,3 @@
+-- Metadata records sandboxes_cells_idx; the hot-table index is built
+-- CONCURRENTLY outside this transaction by
+-- migrations/2026-10-23-sandboxes-cells-index.sql.

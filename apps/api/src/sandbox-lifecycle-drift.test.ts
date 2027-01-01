@@ -37,6 +37,13 @@ test('#1 /start triggers unarchive on archive_s3_key + a snap-untrustworthy stat
     "needsUnarchive must include both 'archived' and 'failed-start' states").toBe(true);
   expect(seg.includes('if (needsUnarchive) {'),
     'the unarchive branch must be gated on needsUnarchive').toBe(true);
+  // The one other way in: a DISK-ONLY archive (archiveMemoryDrop.ts), tarball or
+  // not, in the same two states, and only while its refs are current (the
+  // payload builder is the freshness gate). Only sandbox.unarchive restores it.
+  expect(/const diskOnlyArchive = \(sbx\.state === 'archived' \|\| sbx\.state === 'failed-start'\)\s*&& unarchiveSnapRefsPayloadFor\(sbx as any\)\?\.diskOnly === true;/.test(seg),
+    'the disk-only arm must require the same states and current disk-only refs').toBe(true);
+  expect(/const needsUnarchive =\s*!!sbx\.archiveS3Key[\s\S]{0,120}\|\| diskOnlyArchive;/.test(seg),
+    'needsUnarchive takes the disk-only arm beside the tarball one').toBe(true);
 });
 
 test('#1 /start still prefers the original host + chains a start after unarchive', () => {
@@ -45,7 +52,8 @@ test('#1 /start still prefers the original host + chains a start after unarchive
   expect(seg.includes('const origAlive'), 'keeps original-host preference').toBe(true);
   // chains start: enqueues sandbox.unarchive, then a sandbox.start after.
   const un = seg.indexOf("op: 'sandbox.unarchive'");
-  const st = seg.indexOf("op: 'sandbox.start'");
+  // prepareStart is defined above this; the hand-off is what must come after.
+  const st = seg.indexOf('preparedStart.insertStartIfClaim(');
   expect(un, 'unarchive is enqueued').toBeGreaterThan(-1);
   expect(st, 'start is enqueued').toBeGreaterThan(-1);
   expect(un < st, 'unarchive must be enqueued BEFORE the chained start').toBe(true);
@@ -94,7 +102,7 @@ test('#2 reconciler converges tombstones without archiving failed resumes', () =
   // deleted_at set + ANY non-'deleted' state → deleted. Must cover stranded
   // transitional states too (e.g. a deleted box stuck 'archiving'), so the rule
   // is state<>'deleted', not a fixed live-state list.
-  expect(/SET state = 'deleted'[\s\S]*deleted_at IS NOT NULL[\s\S]*state <> 'deleted'/.test(seg),
+  expect(/deleted_at IS NOT NULL[\s\S]*state <> 'deleted'[\s\S]*SET state = 'deleted'/.test(seg),
     "converges deleted_at + any non-'deleted' state → deleted").toBe(true);
   // Any unfinished same-sandbox command still owns on-disk state. Publishing a
   // second delete beside a live backup/create only recreates the destructive

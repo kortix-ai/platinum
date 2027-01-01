@@ -70,6 +70,7 @@ func (d *Daemon) requeueMetaFlush() {
 	ents, _ := os.ReadDir(filepath.Join(d.cfg.DataDir, "metapending"))
 	for _, e := range ents {
 		if id, ok := strings.CutSuffix(e.Name(), ".json"); ok && validID(id) == nil {
+			d.metaStale.Store(id, true)
 			d.queueMetaFlush(id)
 		}
 	}
@@ -143,6 +144,16 @@ func (d *Daemon) flushMeta(commitID string) error {
 	if d.cfg.Objects == nil {
 		return ErrStoreDisabled
 	}
+	if _, stale := d.metaStale.Load(commitID); stale {
+		if keep, err := d.staleMetaRecorded(ctx, p); err != nil {
+			return err
+		} else if !keep {
+			d.dropMetaPending(commitID)
+			d.metaStale.Delete(commitID)
+			return nil
+		}
+		d.metaStale.Delete(commitID)
+	}
 	if err := d.uploadMeta(ctx, p.OrgID, p.VolumeID, p.CommitID, p.Meta); err != nil {
 		return err
 	}
@@ -162,6 +173,40 @@ func (d *Daemon) flushMeta(commitID string) error {
 	}
 	d.dropMetaPending(commitID)
 	return nil
+}
+
+// staleMetaRecorded reports whether metadata an earlier process left is the
+// commit's as recorded. A try saves it before it submits, so the try may
+// never have landed, or a later try (of another build, after a hand-off)
+// may have landed other bytes: image.json and index.bin are at the commit's
+// own keys, and these must never go over the recorded ones. Flushed only
+// when the commit is recorded with this image and (when it carries one) this
+// index; a control plane that cannot say keeps the flush as before.
+func (d *Daemon) staleMetaRecorded(ctx context.Context, p metaPending) (bool, error) {
+	lc, ok := d.cfg.CP.(CommitLookupCP)
+	if !ok {
+		return true, nil
+	}
+	lctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	ref, err := lc.LookupCommit(lctx, p.VolumeID, "", p.CommitID, false)
+	if err != nil {
+		if cpCannotLookUp(err) {
+			return true, nil
+		}
+		return false, fmt.Errorf("look up commit: %w", err)
+	}
+	if ref == nil {
+		log.Printf("[vold] metadata of %s: the commit was never recorded; dropped", p.CommitID)
+		return false, nil
+	}
+	for _, o := range p.Meta {
+		if o.Kind == MetaImage && o.Sha != ref.ImageSha || o.Kind == MetaIndex && o.Sha != ref.IndexSha {
+			log.Printf("[vold] metadata of %s: its %s %s is not the recorded one; dropped (the control plane flushes what it holds)", p.CommitID, o.Kind, o.Sha)
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 // ---- readers ----

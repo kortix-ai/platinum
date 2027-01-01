@@ -1,0 +1,123 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-image-v2",
+  "pr": 3688,
+  "commit": "2e57b933e8157a880e959f9c94f8c62b12ac1244",
+  "claim": "Browsers run the new browser image with only Chromium and a CDP proxy: cold start to first CDP answer 1958 ms to 491 ms, idle memory 408 to 194 MiB, nothing but :3000 reachable.",
+  "metrics": [
+    {
+      "name": "container start to first CDP answer through :3000 (the control plane's readiness probe run in the guest)",
+      "unit": "ms",
+      "before": 1958,
+      "after": 491,
+      "n": 5,
+      "where": "local",
+      "source": "Docker on dev host em-trusting-jang (x86_64), --cpus 2 --memory 2g --shm-size 2g, previous image with the previous supervisor and env from origin/main vs the pinned new image with this commit's supervisor, alternated, fresh container per run, 2026-11-22; before 1636-2398, after 416-518."
+    },
+    {
+      "name": "browser memory 30 s after CDP first answers, cgroup memory.current",
+      "unit": "MiB",
+      "before": 408,
+      "after": 194,
+      "n": 5,
+      "where": "local",
+      "source": "Same runs as the first metric, read before any page was opened; before 404-412, after 193-194."
+    },
+    {
+      "name": "in-guest page_load_heavy_ms, the browsers.lifecycle script run by docker exec",
+      "unit": "ms",
+      "before": 220,
+      "after": 101,
+      "n": 5,
+      "where": "local",
+      "source": "Same runs as the first metric, the exact _page_speed_cmd() of this commit, one median of 3 loads per container; before 182-248, after 81-119."
+    },
+    {
+      "name": "in-guest screenshot_ms, 1280x720 PNG, the browsers.lifecycle script",
+      "unit": "ms",
+      "before": 79,
+      "after": 75,
+      "n": 5,
+      "where": "local",
+      "source": "Same runs as the third metric; before 67-83, after 63-84."
+    },
+    {
+      "name": "TCP listeners on a non-loopback address in the guest",
+      "unit": "count",
+      "before": 5,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "The browsers.fence in-guest probe (_fence_cmd) by docker exec: the pinned image with its own entrypoint listened on 10001, 10002, 9222, 9224, 9225 (10001 ran id as uid 0 for an unauthenticated POST); with this commit's supervisor only 3000. 2026-11-22."
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_browser_fence.py::browsers.fence",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check browsers.fence (its in-guest probe run by docker exec against the pinned image; the lane run is in not_measured)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "In a container of the pinned image with its own entrypoint the probe found 10001, 10002, 9222, 9224 and 9225 open on the guest address, and the system bundle held 1 certificate issued by the image's proxy CA; with this change only 3000 was open, the CA count was 0, and a page in the browser was refused on 3000 and 9222."
+    },
+    {
+      "id": "verify/giga/checks_browsers.py::browsers.profiles",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check browsers.profiles (profileGuest load and capture run by docker exec against the new image: 1 cookie and 1 origin round-tripped)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers.py::browsers.memory_pressure",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check browsers.memory_pressure (its _MEM_PROCS read by docker exec: one browser process, one proxy, every renderer at oom_score_adj 300)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers.py::browsers.recovers_when_stuck",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check browsers.recovers_when_stuck (SIGSTOP by docker exec: proxy back in 33 s, Chromium in 36 s, Chromium stopped right after a restart in 61 s)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/browsers/image.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/image.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "2e57b933e8157a880e959f9c94f8c62b12ac1244",
+      "result": "pass",
+      "detail": "Five alternated cold starts of each image on 2 CPU / 2 GB in Docker: first CDP answer 1958 to 491 ms, memory 408 to 194 MiB, heavy page 220 to 101 ms. A 31203 px full-page capture at deviceScaleFactor 2 was refused by Chromium in 0.8 s and CDP answered right after.",
+      "source": "Docker on em-trusting-jang, scripts in the session scratchpad (bench.sh, fence.sh, shot.js), 2026-11-22"
+    },
+    {
+      "kind": "bench",
+      "commit": "ac39c671e3a2a74d03cba8c158abd30528704ebc",
+      "result": "pass",
+      "detail": "A certificate for 127.0.0.2 signed with the image's /etc/envoy/certs/proxy.key loaded in Chromium with HOME=/home/kernel (title 'signed') and was refused with this change's HOME (net::ERR_CERT_AUTHORITY_INVALID); after the boot-time removal the bundle went from 121 to 120 certificates. A stopped proxy was replaced in 35 s with Chromium's pid unchanged.",
+      "source": "Docker on em-trusting-jang, mitm.sh and the browsers.fence probes in the session scratchpad, 2026-11-22"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "browser create, its phases, browsers.fence, browsers.lifecycle, mcp.browser_tools and every other browser check in a micro-VM on the load lane",
+      "why": "The numbers above come from Docker on a dev host. The Benchmaxxer / dynamic lane run of this PR's head gives the first in-guest values, including the edge side of the fence."
+    },
+    {
+      "what": "Chromium's own sandbox in our guest",
+      "why": "--no-sandbox stays. Docker blocks user namespaces, so whether the guest allows them is first read by browsers.fence (unprivileged_userns) on the lane."
+    },
+    {
+      "what": "Chromium's idle traffic to Google",
+      "why": "With --disable-background-networking and --disable-component-update it still held a connection to port 5228 (GCM, registration answered DEPRECATED_ENDPOINT) and 5 to Google hosts on 443 after 90 s idle in Docker; not traced further."
+    }
+  ],
+  "rollback": "Revert the PR. The template name carries the recipe, so the previous image's template (still in the database) serves creates again; browsers made from the new template keep running until deleted."
+}

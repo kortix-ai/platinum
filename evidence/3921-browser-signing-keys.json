@@ -1,0 +1,142 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-signing-keys",
+  "pr": 3921,
+  "commit": "32f30124ef81c9a3c349cb3c65ed2facb9419ac8",
+  "claim": "An organization's browsers sign Web Bot Auth requests under its own Ed25519 key; its directory lists only its keys, 2 of 2 proven, 3 of 3 after a rotation.",
+  "metrics": [
+    {
+      "name": "giga browsers.signing_keys passing against a local API",
+      "unit": "checks",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=$scratch/localapi/targets.json python3 -I giga.py run --target local --check browsers.signing_keys, the API from bun src/server.ts on a throwaway Postgres 18 with every migration applied. Before: run 20261202T192020-3fe6b3 against an API with apps/api/src/browsers/webBotAuth.ts, service.ts and apps/api/src/api/browsers.ts checked out at gh/main 552b38f6a and the new signingKeys module kept: FAIL, signing-keys still 404. After: run 20261202T192222-14d24f against the API at 32f30124e: PASS."
+    },
+    {
+      "name": "keys the organization's own hosted directory lists, each proven by its Ed25519 signature",
+      "unit": "keys",
+      "before": 0,
+      "after": 2,
+      "n": 1,
+      "where": "local",
+      "source": "Run 20261202T192222-14d24f metrics: directory keys=2 proven=2 with content-type application/http-message-signatures-directory+json, after_rotate keys=3 proven=3, proofs verified in pure Python (RFC 8032 vectors pass in verify/giga/test_browsers_signing_keys.py). Before: no per-org directory or org key exists at gh/main 552b38f6a; the reverted run never got a key created."
+    },
+    {
+      "name": "new apps/api tests failing with the change's wiring reverted",
+      "unit": "tests",
+      "before": 6,
+      "after": 0,
+      "n": 14,
+      "where": "local",
+      "source": "cd apps/api && bun test src/browsers/signingKeys.test.ts and DATABASE_URL=postgres://postgres@127.0.0.1:55432/platinum_signing_keys bun test src/api/browserSigningKeys.int.test.ts. Before (with apps/api/src/browsers/webBotAuth.ts, service.ts and apps/api/src/api/browsers.ts checked out at gh/main 552b38f6a and the new signingKeys module kept): unit 2 of 9 fail, integration 4 of 5 fail. After at 32f30124e: 9 of 9 and 5 of 5 pass."
+    },
+    {
+      "name": "non-Ed25519 key kinds an upload refuses with 400 unsupported_key_type",
+      "unit": "key kinds",
+      "after": 8,
+      "n": 8,
+      "where": "local",
+      "source": "cd apps/api && bun test src/browsers/signingKeys.test.ts, test 'every other kind of key is refused': RSA PEM, EC P-256 PEM, X25519 PEM, Ed448 JWK, RSA JWK, EC JWK, X25519 JWK and a symmetric JWK, none echoed in the message."
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/api/browserSigningKeys.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://postgres@127.0.0.1:55432/platinum_signing_keys bun test src/api/browserSigningKeys.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With apps/api/src/browsers/webBotAuth.ts, service.ts and apps/api/src/api/browsers.ts checked out at gh/main 552b38f6a and the new signingKeys module kept: 1 pass, 4 fail. POST /v1/browsers/signing-keys matched no route and answered plain-text 404, so create, directory, sign and rotate all failed."
+    },
+    {
+      "id": "apps/api/src/browsers/signingKeys.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/browsers/signingKeys.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the wiring reverted: 7 pass, 2 fail. Signature-Agent was \"https://api.platinum.dev\" where the org key's directory URL was expected, and the org directory carried max-age=3600 where 300 was expected."
+    },
+    {
+      "id": "verify/giga/checks_browsers_signing_keys.py::browsers.signing_keys",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=$scratch/localapi/targets.json python3 -I giga.py run --target local --check browsers.signing_keys, the API from bun src/server.ts on a throwaway Postgres 18 with every migration applied: PASS, run 20261202T192222-14d24f at 32f30124e",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The same check against an API with the wiring reverted, run 20261202T192020-3fe6b3: FAIL, /v1/browsers/signing-keys still answers 404 with browsers switched on."
+    },
+    {
+      "id": "verify/giga/test_browsers_signing_keys.py",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_browsers_signing_keys",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/browsers/webBotAuth.test.ts and apps/api/src/api/browsers.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/browsers/webBotAuth.test.ts; DATABASE_URL=postgres://postgres@127.0.0.1:55432/platinum_signing_keys bun test src/api/browsers.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages/sdk-ts/test/unit.test.ts, packages/sdk-py/tests/test_unit.py, packages/cli/test/browser-signing-key.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/unit.test.ts; cd packages/sdk-py && python -m pytest tests/test_unit.py; cd packages/cli && bun test test/browser-signing-key.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "32f30124ef81c9a3c349cb3c65ed2facb9419ac8",
+      "result": "pass",
+      "detail": "browsers.signing_keys PASS on a local API at this commit (run 20261202T192222-14d24f): generated and uploaded keys never returned a private key, an EC key got 400 unsupported_key_type, the hosted directory listed 2 keys of this org, all proven, and 3 of 3 after a rotation.",
+      "source": "cd verify/giga && GIGA_TARGETS=$scratch/localapi/targets.json python3 -I giga.py run --target local --check browsers.signing_keys, the API from bun src/server.ts on a throwaway Postgres 18 with every migration applied"
+    },
+    {
+      "kind": "ci",
+      "commit": "32f30124ef81c9a3c349cb3c65ed2facb9419ac8",
+      "result": "pass",
+      "detail": "Local at this commit: tsc clean in apps/api, packages/sdk-ts and packages/cli; emit-openapi --check; db:gen reports no drift; migration 0219 applied and re-applied on Postgres 18; sdk-ts 106, sdk-py 156, CLI 8 tests pass; SDK parity 137 of 137. apps/api unit suite 746 of 748 files pass; the 2 vol sweep files time out at their own 120 s and 600 s limits and import only src/vol.",
+      "source": "bunx tsc --noEmit -p .; bun scripts/emit-openapi.ts --check; bun run db:gen; bun run db:migrate; find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | bash scripts/test-files.sh out 8; bash verify/sdk-parity.sh"
+    },
+    {
+      "kind": "ci",
+      "commit": "32f30124ef81c9a3c349cb3c65ed2facb9419ac8",
+      "result": "pass",
+      "detail": "git merge-tree of gh/main 552b38f6a with #3900 #3902 #3903 #3904 #3905 #3907 #3908 #3911 #3880 #3913 and this branch: clean in both orders; with #3899 only _journal.json, with #3912 _journal.json and 2 generated files. On that tree plus #3912 (journal resolved, codegen regenerated): tenancy 7, regioncreate 4, regions 7, crossRegionProxy.browsers 10, orphans 4, browsers.int 27 pass.",
+      "source": "git merge-tree --write-tree chained with git commit-tree; bun test per file on the merged tree against a fresh database migrated through 0218 and 0219"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "giga browsers.web_bot_auth_own_key (heavy) on the lane",
+      "why": "It creates a browser and verifies its page request in the guest, which needs a browser host and template; no host runs locally. The lane runs it on the PR head once ready-for-test is on."
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "Not run from this session; the gate runs on bench/main when the lane takes the PR."
+    },
+    {
+      "what": "live-dev eval on api-dev.platinum.dev",
+      "why": "The PR is not merged, so Development still serves main."
+    },
+    {
+      "what": "sign latency from a region other than the home one",
+      "why": "An org key is read through dbGlobal, one home round trip per browser and key per 30 s cache window; not timed across regions."
+    },
+    {
+      "what": "registration of an org directory with Cloudflare",
+      "why": "No call to Cloudflare was made; the header shape is checked against its published rules by a test verifier."
+    }
+  ],
+  "rollback": "Revert the commit. Migration 0219 is expand-only (a new global table and two nullable browsers columns), so the old code runs against it; browsers bound to an org key then sign with no key and send requests unsigned.",
+  "links": [
+    "https://developers.cloudflare.com/bots/reference/bot-verification/web-bot-auth/",
+    "https://datatracker.ietf.org/doc/draft-ietf-webbotauth-httpsig-protocol/",
+    "reports/Platinum Browsers vs managed platforms.md"
+  ]
+}

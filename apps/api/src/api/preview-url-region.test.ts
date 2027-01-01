@@ -24,7 +24,7 @@
 // switch: the same sandbox served on both shapes.
 
 import { describe, test, expect, beforeEach } from 'bun:test';
-import { publicRegionForDatacenter, isPublicRegion } from '../regions';
+import { previewHostname, previewRegionLabel } from '../previewHost';
 
 // sandboxProxy captures SBX_DOMAIN from the environment at MODULE LOAD, and
 // matchSandboxHost returns null for everything when it is empty. Set it before
@@ -52,12 +52,11 @@ beforeEach(() => {
   __resetSbxDomainForTests();
 });
 
-/** Exactly the construction exposePorts performs. */
+/** The construction exposePorts performs, on a regional control plane
+ *  (PT_REGION set, as every hosted control plane runs). */
 function previewHost(port: number, sbxId: string, datacenter: string | null): string {
   const shortId = sbxId.replace(/^sbx_/, '').toLowerCase();
-  const resolved = publicRegionForDatacenter(datacenter ?? null);
-  const pub = resolved && isPublicRegion(resolved) ? resolved : null;
-  return `${port}-${shortId}${pub ? `.${pub}` : ''}.sbx.platinum.dev`;
+  return previewHostname(port, shortId, previewRegionLabel(datacenter, 'eu-west'), 'sbx.platinum.dev', '127.0.0.1');
 }
 
 const SBX = 'sbx_01KZ420J99G3AJYVT1HP0KKYSS';

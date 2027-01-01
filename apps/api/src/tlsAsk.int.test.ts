@@ -1,4 +1,5 @@
 import { test, expect, beforeAll, afterAll } from 'bun:test';
+import { ulid } from 'ulid';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 process.env.PT_SBX_DOMAIN = 'sbx-test.example';
@@ -19,9 +20,11 @@ beforeAll(async () => {
   pg = intPg();
   orgId = await makeOrg(pg);
   templateId = await makeTemplate(pg);
-  // A real id shape: the proxy's hostname grammar is [a-z0-9]+, and the factory's
-  // default `sbx_test_…` carries an underscore that would never appear in a URL.
-  sbxId = await makeSandbox(pg, { orgId, templateId }, { state: 'stopped', id: 'sbx_01' + Date.now().toString(36).toUpperCase() + 'TLSASK' });
+  // A real id: a preview host's id must be a ULID (sandboxProxy isSandboxShortId),
+  // and the factory's default `sbx_test_…` is not one.
+  sbxId = await makeSandbox(pg, { orgId, templateId }, { state: 'stopped', id: `sbx_${ulid()}` });
+  // A certificate is only for a port the sandbox exposes (sandboxProxy tlsPortServable).
+  await pg`UPDATE sandboxes SET exposed_ports = ${pg.json([8080, 3000])} WHERE id = ${sbxId}`;
 });
 afterAll(async () => {
   if (!pg) return;
@@ -36,6 +39,12 @@ dbTest('a preview hostname of an existing sandbox is allowed, with or without th
   expect(await ask(`8080-${short}.eu-west.sbx-test.example`)).toBe(200);
   expect(await ask(`3000-${short}.sbx-test.example`)).toBe(200);
   expect(await ask(`8080-${short.toUpperCase()}.us-east.sbx-test.example`)).toBe(200);
+});
+
+dbTest('a port the sandbox does not expose is refused', async () => {
+  const short = sbxId.replace(/^sbx_/, '').toLowerCase();
+  expect(await ask(`8081-${short}.eu-west.sbx-test.example`)).toBe(403);
+  expect(await ask(`1-${short}.sbx-test.example`)).toBe(403);
 });
 
 dbTest('a hostname of a sandbox that does not exist is refused', async () => {

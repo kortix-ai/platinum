@@ -1,307 +1,269 @@
 ---
 icon: Box
 title: Sandboxes
-description: "Create, list, rename, stop, start, resize, archive, and delete sandboxes."
+sidebarTitle: "Create & manage"
+description: Create, find, rename, configure and delete sandboxes, the isolated microVMs that run your code.
 ---
 
-A sandbox is one isolated microVM, created from a [template](templates.md). Use sandboxes to run untrusted code, agents, or full dev workloads. Manage them in the [dashboard](https://platinum.dev/dashboard#sandboxes) or via the API ([reference](/docs/api)).
+A sandbox is an isolated microVM created from a [template](templates.md). Use it to run untrusted code, agents, or a full development workload.
 
-Sandboxes are persistent by default. `stop` keeps the disk and the spec, and `start` brings the sandbox back. A sandbox is removed only when you delete it, or automatically for `ephemeral` sandboxes. See [Lifecycle](#lifecycle).
+Manage sandboxes in the **Sandboxes** tab of the [dashboard](https://www.platinum.dev/dashboard#sandboxes). A sandbox keeps its disk until you delete it, or until a [cleanup timer](sandboxes-auto-stop.md) deletes it.
 
-## Create
+## Run your first sandbox
 
 ```ts
 import { Platinum } from "@platinum-dev/sdk";
 
 const client = new Platinum({ url: process.env.PT_API_URL!, token: process.env.PT_TOKEN! });
-const sbx = await client.sandboxes.create(
-  { template: "pt-base", cpu: 2, ram_mb: 1024 },
-  { waitForRunning: true },
-);
-```
 
+const sbx = await client.sandboxes.create({ template: "pt-base" }, { waitForRunning: true });
+console.log((await sbx.exec("uname -m")).stdout);
+await sbx.delete();
+```
 ```python
 import os
 from platinum import Platinum
 
 client = Platinum(token=os.environ["PT_TOKEN"], api_url=os.environ["PT_API_URL"])
-sbx = client.sandboxes.create(template="pt-base", cpu=2, ram_mb=1024,
+
+sbx = client.sandboxes.create(template="pt-base", wait_for_running=True)
+print(sbx.exec("uname -m").stdout)
+sbx.delete()
+```
+```bash
+SBX=$(pt sandbox create -t pt-base -q)
+pt sandbox exec $SBX "uname -m"
+pt sandbox rm $SBX
+```
+```curl
+SBX=$(curl -sS -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"template":"pt-base"}' | jq -r .id)
+
+curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/exec" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"cmd":"uname -m"}'
+
+curl -sS -X DELETE "$PT_API_URL/v1/sandboxes/$SBX" -H "Authorization: Bearer $PT_TOKEN"
+```
+
+The sandbox boots, runs one command, and is deleted. The [Quickstart](quickstart.md) adds stop and start.
+
+## Pick what to do with an idle sandbox
+
+| | Stop | Archive | Delete |
+|---|---|---|---|
+| Memory and processes | kept | kept | gone |
+| Disk | kept on its host | moved to cold storage | gone |
+| Billed | disk | disk, at the archived rate | nothing |
+| Back with | `start` | `start` | cannot come back |
+
+Stop a sandbox you will use again soon. Archive one you will not need for days. Delete one you are done with. See [Stop, start & archive](sandboxes-lifecycle.md).
+
+## Create a sandbox
+
+In the dashboard:
+
+1. Open the **Sandboxes** tab.
+2. Click **New sandbox**.
+3. Set a **Name** and pick a **Template**.
+4. Click **Create sandbox**.
+
+Create a sandbox by template name. With no `template`, Platinum uses the default template, `pt-base`.
+
+```ts
+const sbx = await client.sandboxes.create(
+  { template: "pt-base", name: "agent-1", cpu: 2, ram_mb: 1024 },
+  { waitForRunning: true },
+);
+```
+```python
+sbx = client.sandboxes.create(template="pt-base", name="agent-1", cpu=2, ram_mb=1024,
                               wait_for_running=True)
 ```
-
 ```bash
-pt sandbox create -t pt-base --cpu 2 --ram 1024
+pt sandbox create -t pt-base --name agent-1 --cpu 2 --ram 1024
 ```
-
 ```curl
 curl -sS -X POST "$PT_API_URL/v1/sandboxes?wait_for_state=running" \
   -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
-  -d '{"template":"pt-base","cpu":2,"ram_mb":1024}'
+  -d '{"template":"pt-base","name":"agent-1","cpu":2,"ram_mb":1024}'
+# {"id":"sbx_…","name":"agent-1","state":"running","region":"eu-west","api_url":"https://api.platinum.dev",…}
 ```
 
-Common create fields:
+The size comes from the template unless you set it. A waited create returns once the sandbox is `running`. Without a wait, it returns at once, while the sandbox is still `provisioning`.
 
 | Field | Default | What it does |
 |---|---|---|
-| `template` | `pt-base` | Template to boot from. Or pass `image` for an inline [build](declarative-builder.md). Set one, not both. |
-| `type` | `persistent` | `persistent` never auto-stops. `ephemeral` applies the auto-lifecycle defaults. See [Retention](#retention). |
-| `cpu` · `ram_mb` · `disk_gb` | template defaults | Resource shape. Template minimums are enforced. |
-| `env` | `{}` | Environment variables set in the sandbox at boot. Anything running in the sandbox can read them — for a credential, use a [secret](secrets.md) instead. |
-| `expose` | — | Ports to publish in the create call. See [Networking](networking.md). |
-| `volumes` | — | Persistent volumes to mount, keyed by guest path. See [Volumes](volumes.md). |
-| `region` | template's, else any | Placement. See [Regions](regions.md). |
-| `runtime` | `microvm` | Execution backend. See [Runtimes](runtimes.md). |
-| `metadata` | `{}` | Arbitrary JSON (≤ 16 KiB), echoed back on reads. |
+| `template` | `pt-base` | The template to boot. Pass `image` instead to build one inline: see [Templates](templates.md). |
+| `name` | none | A label, unique among the organization's live sandboxes. |
+| `cpu` · `ram_mb` · `disk_gb` | the template's | The size. It cannot be below the template's own size. |
+| `env` | `{}` | Environment variables. Code in the sandbox can read them: use a [secret](secrets.md) for a credential. |
+| `region` | the template's, else the region of the API that serves the call | Where the sandbox runs. See [Regions](regions.md). |
+| `parent_id` | none | Creates the sandbox as a child. See [Parent & child sandboxes](sandboxes-children.md). |
+| `auto_stop_minutes` · `auto_archive_days` · `auto_delete_days` | `0` · `7` · `0` | Cleanup timers. See [Auto-stop & cleanup](sandboxes-auto-stop.md). |
+| `ttl_seconds` | none | A hard lifetime, 60 to 86,400. The sandbox is deleted at its end. See [Auto-stop & cleanup](sandboxes-auto-stop.md#delete-a-sandbox-after-a-fixed-time). |
+| `metadata` | `{}` | Your own JSON, returned on reads. |
 
-The create body also accepts `ssh_keys` ([Terminal](terminal.md)) and `gpus`. Full options, with types and validation rules, are in the reference for your surface:
+The create also takes `expose` ([Networking](networking.md)), `volumes` ([Volumes](volumes.md)), `secrets` ([Secrets](secrets.md)) and `ssh_keys` ([Terminal](terminal.md)). Every field is in the [API reference](/docs/api).
 
-- TypeScript: [`sandboxes.create` options](sdk/typescript.md#create-options)
-- Python: [`sandboxes.create` kwargs](sdk/python.md#sandboxes)
-- Raw HTTP: [`POST /v1/sandboxes`](/docs/api)
+## Find a sandbox
 
-## Lifecycle
-
-| State | What it means |
-|---|---|
-| `pending` | The create request is accepted and the sandbox is queued. The first boot has not started. |
-| `provisioning` | The sandbox boots for the first time. It becomes `running` on success, or `failed-start` on failure. |
-| `starting` | A stopped sandbox comes back up. It becomes `running` when it is reachable. |
-| `resuming` | The sandbox boots from a snapshot after `restore`, `clone`, or `fork`. Snapshots hold disk only, so processes do not carry over. |
-| `unarchiving` | An archived sandbox returns from cold storage before it starts. |
-| `restoring` | The sandbox cold-boots from a filesystem backup. This also runs automatically after a host is lost. |
-| `running` | The sandbox is live. It accepts commands, code execution, and file operations. Snapshots start from this state. |
-| `stopping` | The sandbox shuts down and writes its state to disk. It becomes `stopped`. |
-| `stopped` | The sandbox is frozen to disk. The filesystem is preserved, and `start` brings it back. |
-| `archiving` | The stopped sandbox's disk moves to cold storage. It becomes `archived`. |
-| `archived` | The disk is in cold storage and the local disk is freed. `start` restores the sandbox. |
-| `failed-start` | The sandbox did not come up. If it ran before, `start` retries it. |
-| `deleted` | The sandbox and its disk are torn down. This state is final; the record remains for the [audit log](audit.md). |
-
-Only `running` bills compute. `stopped` bills local storage. `archived` bills nothing. See [Billing](billing.md).
-
-### Retention
-
-`type` sets when a sandbox auto-stops, auto-archives, and auto-deletes:
-
-| `type` | idle → stop | stopped → archive | stopped → delete |
-|---|---|---|---|
-| `persistent` | never | 7 days | never |
-| `ephemeral` | 15 min | 7 days | 30 days |
-
-These are defaults. Pass `auto_stop_minutes`, `auto_archive_days`, or `auto_delete_days` at create to override one. `0` disables that timer.
-
-## List
+List sandboxes by state, or get one by id.
 
 ```ts
-const { rows } = await client.sandboxes.list({ state: "running", limit: 100 });
-for await (const s of client.sandboxes.iterate({ state: "running" })) { /* auto-paginate */ }
+const { rows, total, has_more } = await client.sandboxes.list({ state: "running", limit: 100 });
+for await (const s of client.sandboxes.iterate({ state: "running" })) console.log(s.id);
+const s = await client.sandboxes.get("sbx_01K…");
+const handle = await client.sandboxes.connect("sbx_01K…");
 ```
-
 ```python
-rows = client.sandboxes.list(state="running", limit=100)["rows"]
+page = client.sandboxes.list(state="running", limit=100)   # {"rows", "total", "has_more"}
 for s in client.sandboxes.iter(state="running"):
-    ...
+    print(s["id"])
+s = client.sandboxes.get("sbx_01K…")
+handle = client.sandboxes.connect("sbx_01K…")
 ```
-
 ```bash
 pt sandbox list --state running --limit 100
-```
-
-```curl
-curl "$PT_API_URL/v1/sandboxes?state=running&limit=100" -H "Authorization: Bearer $PT_TOKEN"
-```
-
-Query params: `state`, `limit` (default 50, max 200), `offset`, and `paginated=true`. Results are org-scoped.
-
-## Parent and child sandboxes
-
-A sandbox can be the child of another sandbox. Set `parent_id` at create time. A sandbox without a `parent_id` is a top-level sandbox.
-
-Use this to group related sandboxes. An agent working inside a sandbox can create child sandboxes and manage only those.
-
-```ts
-const child = await client.sandboxes.create({ template: "pt-base", parent_id: parent.id });
-const kids = await client.sandboxes.children(parent.id);
-```
-
-```python
-child = client.sandboxes.create(template="pt-base", parent_id=parent["id"])
-kids = client.sandboxes.children(parent["id"])
-```
-
-```bash
-pt sandbox create -t pt-base --parent sbx_01K…
-pt sandbox children sbx_01K…
-```
-
-```curl
-curl -X POST "$PT_API_URL/v1/sandboxes" -H "Authorization: Bearer $PT_TOKEN" \
-  -H 'Content-Type: application/json' -d '{"template":"pt-base","parent_id":"sbx_01K…"}'
-curl "$PT_API_URL/v1/sandboxes/$SBX/children" -H "Authorization: Bearer $PT_TOKEN"
-```
-
-The parent must be running and in the same organization. A missing parent returns 404.
-
-`parent_id` is set once at create. You cannot move a sandbox to a different parent.
-
-List sandboxes by position in the tree with `parent_id`:
-
-```ts
-const children = await client.sandboxes.list({ parent_id: parent.id });
-const roots = await client.sandboxes.list({ rootsOnly: true });
-```
-
-```python
-children = client.sandboxes.list(parent_id=parent["id"])["rows"]
-roots = client.sandboxes.list(roots_only=True)["rows"]
-```
-
-```bash
-pt sandbox list --parent sbx_01K…
-pt sandbox list --roots
-```
-
-```curl
-curl "$PT_API_URL/v1/sandboxes?parent_id=$SBX" -H "Authorization: Bearer $PT_TOKEN"
-curl "$PT_API_URL/v1/sandboxes?parent_id=none" -H "Authorization: Bearer $PT_TOKEN"
-```
-
-The default list is unchanged. Without `parent_id` you get every sandbox in the organization.
-
-**Warning:** delete children before the parent. Deleting a parent that still has live children returns 409. The response names the blocking children.
-
-Deleting a sandbox never deletes its children.
-
-## Get
-
-```ts
-const s = await client.sandboxes.get("sbx_01K…");
-const sbx = await client.sandboxes.connect("sbx_01K…");
-```
-
-```python
-s = client.sandboxes.get("sbx_01K…")
-sbx = client.sandboxes.connect("sbx_01K…")
-```
-
-```bash
 pt sandbox get sbx_01K…
 ```
-
 ```curl
-curl "$PT_API_URL/v1/sandboxes/$SBX" -H "Authorization: Bearer $PT_TOKEN"
+curl -sS "$PT_API_URL/v1/sandboxes?state=running&limit=100&paginated=true" \
+  -H "Authorization: Bearer $PT_TOKEN"
+curl -sS "$PT_API_URL/v1/sandboxes?name=agent-1&paginated=true" -H "Authorization: Bearer $PT_TOKEN"
+curl -sS "$PT_API_URL/v1/sandboxes/sbx_01K…" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-`get` returns the record; `connect` returns a handle for further calls. Live metrics and billed usage are separate endpoints: `GET /v1/sandboxes/:id/metrics` and `GET /v1/sandboxes/:id/usage`.
+The list is newest first. In the API, `name` returns only sandboxes with exactly that name, and upper and lower case differ. A name is unique in one region, so an organization that uses two regions can get two. `connect` returns a handle to call methods on.
 
-## Rename
+## Rename a sandbox
 
-Pass `null` (Python: `None`) to clear the name.
+Rename a sandbox by passing a new name. Pass `null` (Python: `None`) to clear it.
 
 ```ts
-await sbx.rename("ci-runner-2");
+await sbx.rename("agent-2");
 ```
-
 ```python
-sbx.rename("ci-runner-2")
+sbx.rename("agent-2")
 ```
-
 ```bash
-pt sandbox rename $SBX ci-runner-2
-# clear the name:
+pt sandbox rename $SBX agent-2
 pt sandbox rename $SBX --clear
 ```
-
 ```curl
-curl -X PATCH "$PT_API_URL/v1/sandboxes/$SBX" -H "Authorization: Bearer $PT_TOKEN" \
-  -H "Content-Type: application/json" -d '{"name":"ci-runner-2"}'
+curl -sS -X PATCH "$PT_API_URL/v1/sandboxes/$SBX" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"name":"agent-2"}'
 ```
 
-## Stop and start
+## Change environment variables
 
-`stop` saves memory where it can, so `start` resumes with processes intact. `start` also unarchives an `archived` sandbox first.
+Change variables by passing a map. A `null` value removes that key. Keys you leave out stay as they are.
 
 ```ts
-await sbx.stop({ waitForStopped: true });
-await sbx.start({ waitForRunning: true });
+await sbx.setEnv({ API_TOKEN: "new-value", OLD_KEY: null });
+// { id: "sbx_…", env_var_keys: ["API_TOKEN"], applies: "next_exec", … }
 ```
-
 ```python
-sbx.stop(wait_for_stopped=True)
-sbx.start(wait_for_running=True)
+sbx.set_env({"API_TOKEN": "new-value", "OLD_KEY": None})
 ```
-
 ```bash
-pt sandbox stop sbx_01K…
-pt sandbox start sbx_01K…
+# no CLI command: use the cURL tab
 ```
-
 ```curl
-curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/stop?wait_for_state=stopped" -H "Authorization: Bearer $PT_TOKEN"
-curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/start?wait_for_state=running" -H "Authorization: Bearer $PT_TOKEN"
+curl -sS -X PATCH "$PT_API_URL/v1/sandboxes/$SBX/env" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"env":{"API_TOKEN":"new-value","OLD_KEY":null}}'
 ```
 
-## Resize
+The next `exec`, `run-code` or process sees the change, removals included. Processes that already run keep the old values until the next cold boot. So do services started at boot and terminal shells.
 
-Resize a `stopped` sandbox only. `disk_gb` can only grow. The resize cold-boots the sandbox: the disk survives, in-memory state does not.
+## Delete a sandbox
 
-```ts
-await sbx.resize({ cpu: 4, ram_mb: 8192, disk_gb: 8 });
-```
+> **Warning:** A delete removes the sandbox, its disk and its snapshots. You cannot undo it.
 
-```python
-sbx.resize(cpu=4, ram_mb=8192, disk_gb=8)
-```
-
-```bash
-pt sandbox resize sbx_01K… --cpu 4 --ram 8192 --disk 8
-```
-
-```curl
-curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/resize" -H "Authorization: Bearer $PT_TOKEN" \
-  -H "Content-Type: application/json" -d '{"cpu":4,"ram_mb":8192,"disk_gb":8}'
-```
-
-## Archive
-
-Archive a `stopped` sandbox only. Archiving moves the disk to cold storage and frees the local disk. An `archived` sandbox bills nothing. `start` restores it; there is no separate unarchive endpoint.
-
-```ts
-await sbx.archive();
-```
-
-```python
-sbx.archive()
-```
-
-```bash
-pt sandbox archive $SBX
-```
-
-```curl
-curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/archive" -H "Authorization: Bearer $PT_TOKEN"
-```
-
-## Delete
-
-Delete removes the sandbox and its disk. The call returns immediately and tears down in the background.
+In the dashboard, open the sandbox's menu and click **Delete**.
 
 ```ts
 await sbx.delete();
 ```
-
 ```python
 sbx.delete()
 ```
-
 ```bash
-pt sandbox rm sbx_01K…
+pt sandbox rm $SBX
 ```
-
 ```curl
-curl -X DELETE "$PT_API_URL/v1/sandboxes/$SBX" -H "Authorization: Bearer $PT_TOKEN"
+curl -sS -X DELETE "$PT_API_URL/v1/sandboxes/$SBX" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-## Snapshot and fork
+The call returns at once and the teardown finishes in the background. Delete a sandbox's children first.
 
-A running sandbox also supports snapshot, restore, clone, fork, and off-host backup. See [Snapshots](snapshots.md).
+## Limits
+
+| Limit | Value |
+|---|---|
+| vCPU per sandbox | 1 to 16, and at most your tier's limit |
+| Memory per sandbox | 256 MB to 32,768 MB, and at most your tier's limit |
+| Disk per sandbox | 1 GB to 100 GB, and at most your tier's limit |
+| `name` | 1 to 63 characters: letters, digits, spaces, `.`, `_` and `-`, starting with a letter or digit |
+| `metadata` | 16 KiB as JSON |
+| One environment variable | 128 KiB as `KEY=VALUE` |
+| All environment variables, on a change | 256 KiB |
+| List page | 50 by default, 200 at most |
+
+Your tier also caps how much your organization runs at once. See [Sandbox limits](billing.md#sandbox-limits).
+
+## Errors
+
+A failed call changes nothing. To retry a create whose answer was lost without creating a second sandbox, send an `Idempotency-Key`: see [Retries and idempotency](idempotency.md).
+
+| Status | `code` | Fix |
+|---|---|---|
+| `400` | `spec_over_tier_cap` | Ask for less `cpu`, `ram_mb` or `disk_gb`. The body names the `field` and its `cap`. |
+| `400` | `spec_below_minimum` | Ask for more. The body names the `minimum`. |
+| `400` | `env_var_too_large` | One variable is over 128 KiB. |
+| `403` | `region_not_enabled` | Pick a region your organization can use. |
+| `404` | `sandbox_not_found` | No live sandbox of your organization has that id. |
+| `404` | `parent_not_found` | Use a live sandbox of your organization as `parent_id`. |
+| `409` | `name_taken` | Pick another `name`, or delete the sandbox that has it. |
+| `409` | `sandbox_has_children` | Delete the children first. |
+| `413` | `env_too_large` | All variables together are over 256 KiB. |
+| `429` | `pool_exceeded` | Stop or delete sandboxes. Running sandboxes count against your organization's total. |
+
+```ts
+import { PlatinumError } from "@platinum-dev/sdk";
+
+try {
+  await client.sandboxes.create({ template: "pt-base", name: "agent-1" });
+} catch (e) {
+  if (e instanceof PlatinumError && e.code === "name_taken") console.log("pick another name");
+  else throw e;
+}
+```
+```python
+from platinum import PlatinumError
+
+try:
+    client.sandboxes.create(template="pt-base", name="agent-1")
+except PlatinumError as e:
+    if e.code != "name_taken":
+        raise
+    print("pick another name")
+```
+```bash
+pt sandbox create -t pt-base --name agent-1
+# ✗ (409) name 'agent-1' is already in use by another active sandbox in this org [name_taken]
+# the command exits with status 1
+```
+```curl
+curl -sS -X POST "$PT_API_URL/v1/sandboxes" \
+  -H "Authorization: Bearer $PT_TOKEN" -H "Content-Type: application/json" \
+  -d '{"template":"pt-base","name":"agent-1"}'
+# {"error":"name 'agent-1' is already in use by another active sandbox in this org","code":"name_taken","name":"agent-1"}
+```
+
+## Billing
+
+A running sandbox bills its vCPU, memory and disk. A stopped sandbox bills only its disk, and `archived` bills disk at half the rate. A deleted sandbox bills nothing. See [Billing](billing.md#sandboxes) for rates.

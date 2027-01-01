@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"syscall"
 	"testing"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
@@ -74,5 +75,31 @@ func TestStoreOutageIsUnavailable(t *testing.T) {
 	_, err := dnsDownStore{volimg.NewMemStore()}.GetFile(context.Background(), "k")
 	if st := statusOf(fmt.Errorf("volimg: load x/index.bin: %w", err)); st != 503 {
 		t.Fatalf("status = %d, want 503", st)
+	}
+}
+
+// An error from the image (a name taken, a bad checksum) is the job's own:
+// read as an outage it was never charged, and the job held its volume's FIFO
+// for hours. The network failing is still an outage.
+func TestImageErrorsAreTheJobsNotAnOutage(t *testing.T) {
+	img := fmt.Errorf("move x: %w", &volimg.VolfsError{Errno: syscall.EEXIST, Op: "rename", Msg: "Ext2 file already exists"})
+	for _, tc := range []struct {
+		name string
+		err  error
+		want bool
+	}{
+		{"pt-volfs EEXIST", img, false},
+		{"bare EIO", fmt.Errorf("read: %w", syscall.EIO), false},
+		{"connection reset", &net.OpError{Op: "read", Err: syscall.ECONNRESET}, true},
+		{"bare ECONNREFUSED", fmt.Errorf("dial: %w", syscall.ECONNREFUSED), true},
+		{"deadline", context.DeadlineExceeded, true},
+	} {
+		if got := transientErr(tc.err); got != tc.want {
+			t.Errorf("%s: transientErr = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+	var ae *Error
+	if err := jobFailed("vj_1", img); !errors.As(err, &ae) || ae.Code != "merge_job_failed" {
+		t.Fatalf("jobFailed(image error) = %v, want merge_job_failed blaming the job", err)
 	}
 }

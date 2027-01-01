@@ -1,0 +1,8 @@
+[Unit]
+Description=giga eval prod user journey hourly at :37 (clear of the :02/:17/:32/:47 pulses)
+[Timer]
+OnCalendar=*:37
+RandomizedDelaySec=30
+Persistent=false
+[Install]
+WantedBy=timers.target

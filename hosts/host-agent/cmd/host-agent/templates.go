@@ -29,8 +29,10 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/cas"
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/chunkclass"
 )
 
 // redactSecrets best-effort masks credentials that podman / docker / git
@@ -52,8 +54,11 @@ var redactionPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)(aws_secret_access_key\s*[:=]\s*)[^\s"']+`),
 	regexp.MustCompile(`(?i)(api[_-]?key\s*[:=]\s*)[^\s"']+`),
 	regexp.MustCompile(`(?i)(password\s*[:=]\s*)[^\s"']+`),
-	regexp.MustCompile(`gh[opsu]_[A-Za-z0-9]{30,}`),  // GitHub PATs
-	regexp.MustCompile(`xox[abp]-[A-Za-z0-9-]{20,}`), // Slack tokens
+	// GitHub tokens. An App's installation token is ghs_<app id>_<JWT>, so dots,
+	// dashes and underscores are part of it.
+	regexp.MustCompile(`gh[opsu]_[A-Za-z0-9._-]{30,}`),
+	regexp.MustCompile(`xox[abp]-[A-Za-z0-9-]{20,}`),                                  // Slack tokens
+	regexp.MustCompile(`(` + regexp.QuoteMeta(stepScopeLabel) + `"?[=:]"?)[a-f0-9]+`), // build_step_scope.go
 }
 
 func redactSecrets(s string) string {
@@ -232,6 +237,7 @@ func maybeChunkUpload(ctx context.Context, templateID, rootfsPath string) map[st
 	manifest, err := cas.ChunkAndUpload(uctx, s3Client, rootfsPath, templateID, cas.UploadOptions{
 		LowerIOPriority:           ioprioSetIdleSelf,
 		ProducerEncodedChunkCache: regionalProducerCache(),
+		Class:                     chunkclass.Template,
 	})
 	stopHB()
 	if err != nil {
@@ -285,7 +291,11 @@ func sizeFlags(sizeMb, maxSizeMb int) []string {
 	return f
 }
 
-func buildTemplateFromImage(templateID, templateName, image, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+// buildTemplateFromImage makes a template of an image it pulls. With a store of its own
+// the image is pulled into that, and no other build finds it. loginOf is the command
+// whose login the pull needs, or "" (registry_login.go).
+func buildTemplateFromImage(ctx context.Context, templateID, templateName, image, entrypoint, loginOf string, store *buildStore, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+	defer store.end()
 	// Runtime brick-guard: heal the canonical guest-kernel modules dir before
 	// the build shells out. If it can't, refuse loudly here rather than let
 	// template-from-docker.sh ship (or the script's own guard hard-fail with a
@@ -297,7 +307,10 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 	// script materializes the ext4 from it). Prune it — and any other unused build
 	// images — as soon as we're done so the image store can't accumulate and fill
 	// the disk (the 2026-07-07 root-disk-full outage). Best-effort, non-fatal.
-	defer prunePodmanImages()
+	// One in the build's own store goes with that.
+	if store == nil {
+		defer prunePodmanImages()
+	}
 	scriptCandidates := []string{
 		os.Getenv("PT_TEMPLATE_BUILDER"),
 		"/home/ubuntu/platinum/infra/scripts/template-from-docker.sh",
@@ -318,8 +331,18 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 	}
 	// Serialize against the host build-concurrency cap so a burst of builds can't
 	// form an I/O storm that starves co-resident guest boots (see buildio.go).
-	acquireBuildSlot()
+	asking, asked := cancellableWait(ctx, templateID)
+	defer asked()
+	acquireBuildSlot(templateID)
 	defer releaseBuildSlot()
+	if err := store.make(maxSizeMb); err != nil {
+		return err.Error(), err
+	}
+	if loginOf != "" {
+		if err := pullWithLogin(asking, templateID, loginOf, image, store, buildLogSink(templateID)); err != nil {
+			return err.Error(), err
+		}
+	}
 	// Invoke via `bash <script>` so we don't depend on a +x bit. Also wrap with
 	// sudo if we aren't root — Cloud Hypervisor + podman + chroot all need privs.
 	// nice/ionice the whole build tree to the idle I/O class so its disk I/O can
@@ -328,12 +351,17 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 	if entrypoint != "" {
 		args = append(args, "--entrypoint", entrypoint)
 	}
-	args = maybeSudo(args)
-	log.Printf("[host-agent] template-build: %s template=%s image=%s", script, templateName, image)
+	if store != nil {
+		args = append(args, builderRootlessArgs(store)...)
+	}
+	if loginOf != "" {
+		args = append(args, "--skip-pull")
+	}
+	args = maybeSudo(append(args, builderUsernsArgs()...))
+	log.Printf("[host-agent] template-build: %s template=%s image=%q", script, templateName, image)
 	cmd := lowPrioBuildCommand(args...)
-	// INVM_AGENT path is normally root-only (/var/platinum/data/builds/...). Forward
-	// the env var so the script picks up a custom location if set.
-	cmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
+	// INVM_AGENT path is normally root-only (/var/platinum/data/builds/...); the
+	// build env (buildenv.go) forwards it so the script picks up a custom location.
 	// Stream output live + register the pgroup under templateID so it can be cancelled.
 	out, err := runLowPrioBuildTemplate(templateID, buildLogSink(templateID), cmd)
 	logs := redactSecrets(string(out))
@@ -374,7 +402,7 @@ func kernelModuleProfileFromSteps(steps []map[string]any) (string, error) {
 	return profile, nil
 }
 
-func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[string]any, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+func buildTemplateFromSpec(templateID, cacheScope, name, baseImage string, steps []map[string]any, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	if err := ensureGuestModulesForBuild(); err != nil {
 		return err.Error(), err
 	}
@@ -384,9 +412,9 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	// slot is released — the prune skips itself while any slot is held.
 	defer prunePodmanImages()
 	// Bound concurrent builds so a storm can't saturate the disk (buildio.go).
-	acquireBuildSlot()
+	acquireBuildSlot(templateID)
 	defer releaseBuildSlot()
-	work, err := os.MkdirTemp("", "aec-build-*")
+	work, err := buildWorkDir("aec-build-*")
 	if err != nil {
 		return "", err
 	}
@@ -400,7 +428,7 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 	if err != nil {
 		return dockerfile, err
 	}
-	return finishSpecBuild(templateID, name, dockerfile, work, entrypoint, kernelModuleProfile, sizeMb, maxSizeMb, rootfsPath)
+	return finishSpecBuild(templateID, cacheScope, name, dockerfile, work, entrypoint, kernelModuleProfile, sizeMb, maxSizeMb, rootfsPath)
 }
 
 // specToDockerfile renders a build spec into a Containerfile, writing any
@@ -413,9 +441,34 @@ func buildTemplateFromSpec(templateID, name, baseImage string, steps []map[strin
 func specToDockerfile(baseImage string, steps []map[string]any, entrypoint, ctxDir string) (string, error) {
 	work := ctxDir
 	var df strings.Builder
+	if err := specLineField(-1, "base image", baseImage); err != nil {
+		return "", err
+	}
 	df.WriteString("FROM " + baseImage + "\n")
 	for i, st := range steps {
 		op, _ := st["op"].(string)
+		// Each value below is written into a Containerfile line as it is. A line
+		// break in one would add instructions the step list never had (the API
+		// refuses them first: templateSpecSteps.ts).
+		var field, value string
+		switch op {
+		case "env":
+			field, value = "env key", str(st["key"])
+		case "workdir":
+			field, value = "workdir path", str(st["path"])
+		case "user":
+			field, value = "user", str(st["user"])
+		case "copy":
+			field, value = "copy dst", str(st["dst"])
+			if err := specLineField(i, "copy mode", str(st["mode"])); err != nil {
+				return df.String(), err
+			}
+		case "pip", "npm", "apt":
+			field, value = op+" package", strings.Join(asStringSlice(st["packages"]), " ")
+		}
+		if err := specLineField(i, field, value); err != nil {
+			return df.String(), err
+		}
 		switch op {
 		case "env":
 			df.WriteString(fmt.Sprintf("ENV %s=%q\n", str(st["key"]), str(st["value"])))
@@ -450,6 +503,13 @@ func specToDockerfile(baseImage string, steps []map[string]any, entrypoint, ctxD
 				}
 				df.WriteString("RUN <<'" + tag + "'\n" + cmd + "\n" + tag + "\n")
 			} else {
+				// Written after "RUN ", a leading "--" is a RUN flag
+				// (--mount=..., --network=...), which a step has no business
+				// passing. The heredoc form above is a script body; no flags.
+				if strings.HasPrefix(strings.TrimLeftFunc(cmd, unicode.IsSpace), "--") {
+					return df.String(), fmt.Errorf("%s: step %d run: a single-line cmd starting with \"--\" "+
+						"would be read as RUN flags; start it with the command", containerfileRefusedPrefix, i)
+				}
 				df.WriteString("RUN " + cmd + "\n")
 			}
 		case "pip":
@@ -513,10 +573,25 @@ func specToDockerfile(baseImage string, steps []map[string]any, entrypoint, ctxD
 	return dockerfile, nil
 }
 
+// specLineField refuses a spec value that specToDockerfile would write into a
+// Containerfile line with a line break in it. step < 0 is the spec itself. The
+// prefix is the Containerfile guard's (containerfile_guard.go): the input is
+// the tenant's, and it fails the same way on every host.
+func specLineField(step int, field, value string) error {
+	if !strings.ContainsAny(value, "\r\n") {
+		return nil
+	}
+	where := field
+	if step >= 0 {
+		where = fmt.Sprintf("step %d %s", step, field)
+	}
+	return fmt.Errorf("%s: %s: a line break would add lines to the Containerfile", containerfileRefusedPrefix, where)
+}
+
 // finishSpecBuild runs podman against the rendered context and hands the image
 // to template-from-docker.sh.
-func finishSpecBuild(templateID, name, dockerfile, work, entrypoint, kernelModuleProfile string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
-	localTag := "aec-build/" + name + ":" + ulidShort()
+func finishSpecBuild(templateID, cacheScope, name, dockerfile, work, entrypoint, kernelModuleProfile string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+	localTag := localBuildTag(name)
 	log.Printf("[host-agent] spec-build: podman build -t %s (workdir %s)", localTag, work)
 	// --network=host: a build only needs outbound internet (apt/pip/npm), never an
 	// isolated netns. Routing RUN steps through the host net skips netavark's
@@ -526,19 +601,23 @@ func finishSpecBuild(templateID, name, dockerfile, work, entrypoint, kernelModul
 	// Idle-class I/O (see lowPrioBuildCommand): podman's layer extraction + overlay
 	// writes must not starve a co-resident guest boot's disk I/O.
 	ensurePodmanShortNames() // short-name FROM must resolve; see registries.go
-	args := maybeSudo(append([]string{"podman", "build", "--network=host"}, append(podmanCgroupParentArgs(), "-t", localTag, "--no-cache=false", work)...))
+	// Rootful, or pt-builder's rootless podman (build_rootless.go).
+	// The Containerfile guard runs here, on the file specToDockerfile wrote.
+	bprefix, bdone, perr := podmanBuildArgv(templateID, cacheScope, work, filepath.Join(work, "Dockerfile"), nil)
+	if perr != nil {
+		return dockerfile, perr
+	}
+	args := maybeSudo(append(bprefix, "-t", localTag, work))
 	sink := buildLogSink(templateID)
 	bcmd := lowPrioBuildCommand(args...)
 	bout, berr := runLowPrioBuildTemplate(templateID, sink, bcmd)
+	bdone()
 	logs := redactSecrets(dockerfile + "\n\n---- podman build ----\n" + string(bout))
 	if berr != nil {
 		if len(logs) > 32*1024 {
 			logs = logs[len(logs)-32*1024:]
 		}
-		if d := buildFailureDetail(logs); d != "" {
-			return logs, fmt.Errorf("podman build: %w — %s", berr, d)
-		}
-		return logs, fmt.Errorf("podman build: %w", berr)
+		return logs, podmanBuildError(berr, logs)
 	}
 
 	// Hand off to template-from-docker.sh. Re-uses every code path: extract,
@@ -566,9 +645,8 @@ func finishSpecBuild(templateID, name, dockerfile, work, entrypoint, kernelModul
 	if entrypoint != "" {
 		sargs = append(sargs, "--entrypoint", entrypoint)
 	}
-	sargs = maybeSudo(sargs)
+	sargs = maybeSudo(append(append(sargs, builderUsernsArgs()...), builderRootlessArgs(nil)...))
 	scmd := lowPrioBuildCommand(sargs...) // idle I/O class → never starves a guest boot
-	scmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
 	sout, serr := runLowPrioBuildTemplate(templateID, sink, scmd)
 	logs += "\n---- template-from-docker.sh ----\n" + redactSecrets(string(sout))
 	if len(logs) > 32*1024 {
@@ -590,23 +668,29 @@ func finishSpecBuild(templateID, name, dockerfile, work, entrypoint, kernelModul
 // This is the build-from-Dockerfile path: the caller (e.g. Kortix) ships a
 // Dockerfile + files (incl. large baked binaries) we can't express as inline
 // steps. Build output is redacted + tail-trimmed like the other build fns.
-func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Key, dockerfile, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+func buildTemplateFromContext(ctx context.Context, templateID, cacheScope, name, contextS3Key, dockerfile, entrypoint string, railpack *railpackBuild, store *buildStore, env buildEnv, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	// Prune the just-built aec-build/* image (+ any other unused images) once the
 	// build finishes — the store must not accumulate (2026-07-07 root-disk-full).
 	// This is the kortix-default base build path. Deferred BEFORE the slot
 	// acquire (LIFO) so the prune runs after our own slot is released — the
 	// prune skips itself while any slot is held.
-	defer prunePodmanImages()
+	if store == nil {
+		defer prunePodmanImages()
+	}
 	// Bound concurrent builds so a storm can't saturate the disk (buildio.go).
-	acquireBuildSlot()
+	acquireBuildSlot(templateID)
 	defer releaseBuildSlot()
+	defer store.end()
+	if err := store.make(maxSizeMb); err != nil {
+		return err.Error(), err
+	}
 	if s3Client == nil {
 		return "", fmt.Errorf("S3 not configured on this host")
 	}
 	if err := ensureGuestModulesForBuild(); err != nil {
 		return err.Error(), err
 	}
-	work, err := os.MkdirTemp("", "aec-ctx-*")
+	work, err := store.workDir("aec-ctx-*")
 	if err != nil {
 		return "", err
 	}
@@ -628,7 +712,11 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	sink := buildLogSink(templateID)
 	// Idle-class I/O: extracting a large build context (baked binaries) is heavy
 	// disk write that must not starve a co-resident guest boot (lowPrioBuildCommand).
-	if out, err := runLowPrioBuildTemplate(templateID, sink, lowPrioBuildCommand("tar", "-xzf", tarPath, "-C", ctxDir)); err != nil {
+	// The gunzip runs here, capped at the org's template size (decompresscap.go),
+	// and feeds tar's stdin: one pass, as `tar -xzf` was, but never past the cap.
+	if out, err := extractContextCapped(tarPath, ctxDir, contextInflateLimit(maxSizeMb), func(cmd *exec.Cmd) ([]byte, error) {
+		return runLowPrioBuildTemplate(templateID, sink, cmd)
+	}); err != nil {
 		return string(out), fmt.Errorf("extract build context: %w: %s", err, out)
 	}
 
@@ -636,11 +724,26 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	if df == "" {
 		df = "Dockerfile"
 	}
+	// LM1: the Dockerfile must be a file INSIDE the extracted context — not a
+	// `..` escape, not a symlink the tarball carries to a host path (buildpath.go).
+	dfPath, err := resolveBuildPath(ctxDir, df, "dockerfile")
+	if err != nil {
+		return err.Error(), err
+	}
+	if err := missingDockerfile(dfPath, df, "the uploaded context"); err != nil {
+		if railpack != nil { // an app's folder (build_railpack.go)
+			return bakeWithRailpack(railpack, store, templateID, name, work, ctxDir, "", env, sizeMb, maxSizeMb, rootfsPath, "", sink)
+		}
+		return err.Error(), err
+	}
+	if err := requireDockerfileFile(dfPath); err != nil {
+		return err.Error(), err
+	}
 
 	// buildah 1.33 (podman 4.9.3, newest on noble) cannot parse Dockerfile
 	// heredocs; expand them into real context files first. No-op when the
 	// Dockerfile has none. See heredoc.go.
-	if n, e := expandHeredocs(filepath.Join(ctxDir, df), ctxDir); e != nil {
+	if n, e := expandHeredocs(dfPath, ctxDir); e != nil {
 		return "", fmt.Errorf("dockerfile heredoc: %w", e)
 	} else if n {
 		log.Printf("[host-agent] context-build: expanded Dockerfile heredocs for %s", templateID)
@@ -648,23 +751,31 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	}
 
 	// 3. podman build.
-	localTag := "aec-build/" + name + ":" + ulidShort()
+	localTag := localBuildTag(name)
 	log.Printf("[host-agent] context-build: podman build -t %s -f %s (ctx %s)", localTag, df, ctxDir)
 	// host net — see spec-build (avoids netavark chain race). idle I/O class via
 	// lowPrioBuildCommand → the build's disk I/O never starves a guest boot.
 	ensurePodmanShortNames() // short-name FROM must resolve; see registries.go
-	bargs := maybeSudo(append([]string{"podman", "build", "--network=host"}, append(podmanCgroupParentArgs(), "-t", localTag, "-f", filepath.Join(ctxDir, df), ctxDir)...))
+	// Rootful, or pt-builder's rootless podman (build_rootless.go).
+	secrets, err := env.apply(dfPath, work, sink)
+	if err != nil {
+		return err.Error(), err
+	}
+	// The Containerfile guard runs here, on dfPath after heredoc expansion and build variables.
+	bprefix, bdone, perr := podmanBuildArgv(templateID, cacheScope, work, dfPath, store)
+	if perr != nil {
+		return perr.Error(), perr
+	}
+	bargs := maybeSudo(append(append(bprefix, secrets...), "-t", localTag, ctxDir))
 	bcmd := lowPrioBuildCommand(bargs...)
 	bout, berr := runLowPrioBuildTemplate(templateID, sink, bcmd)
+	bdone()
 	logs := redactSecrets("---- podman build ----\n" + string(bout))
 	if berr != nil {
 		if len(logs) > 32*1024 {
 			logs = logs[len(logs)-32*1024:]
 		}
-		if d := buildFailureDetail(logs); d != "" {
-			return logs, fmt.Errorf("podman build: %w — %s", berr, d)
-		}
-		return logs, fmt.Errorf("podman build: %w", berr)
+		return logs, podmanBuildError(berr, logs)
 	}
 
 	// 4. Hand the built image to template-from-docker.sh (--skip-pull) — same
@@ -691,9 +802,8 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	if entrypoint != "" {
 		sargs = append(sargs, "--entrypoint", entrypoint)
 	}
-	sargs = maybeSudo(sargs)
+	sargs = maybeSudo(append(append(sargs, builderUsernsArgs()...), builderRootlessArgs(store)...))
 	scmd := lowPrioBuildCommand(sargs...) // idle I/O class → never starves a guest boot
-	scmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
 	sout, serr := runLowPrioBuildTemplate(templateID, sink, scmd)
 	logs += "\n---- template-from-docker.sh ----\n" + redactSecrets(string(sout))
 	if len(logs) > 32*1024 {
@@ -708,30 +818,96 @@ func buildTemplateFromContext(ctx context.Context, templateID, name, contextS3Ke
 	return logs, nil
 }
 
+// gitTokenConfigEnv is the environment that makes git send `token` as
+// x-access-token basic auth to repo's origin only (http.<origin>/.extraHeader),
+// without the token ever being in argv or a config file. ok is false when repo
+// is not an http(s) URL (the token is then not sent anywhere).
+func gitTokenConfigEnv(repo, token string) ([]string, bool) {
+	u, err := url.Parse(repo)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" {
+		return nil, false
+	}
+	origin := u.Scheme + "://" + u.Host + "/"
+	cred := base64.StdEncoding.EncodeToString([]byte("x-access-token:" + token))
+	return []string{
+		"GIT_CONFIG_COUNT=1",
+		"GIT_CONFIG_KEY_0=http." + origin + ".extraHeader",
+		"GIT_CONFIG_VALUE_0=Authorization: Basic " + cred,
+	}, true
+}
+
+var gitCommit = regexp.MustCompile(`^[0-9a-f]{40}$`)
+
+// gitSourceCommands puts the source of a git build in dir, shallow. With a
+// commit it is exactly that commit, whatever the branch holds by now; without
+// one, the tip of ref, or of the default branch when ref is empty.
+func gitSourceCommands(repo, ref, commit, dir string) [][]string {
+	if !gitCommit.MatchString(commit) {
+		clone := []string{"git", "clone", "--depth", "1", "--single-branch"}
+		if ref != "" {
+			clone = append(clone, "--branch", ref)
+		}
+		return [][]string{append(clone, "--", repo, dir)}
+	}
+	return [][]string{
+		{"git", "init", "--quiet", "--", dir},
+		{"git", "-C", dir, "remote", "add", "--", "origin", repo},
+		{"git", "-C", dir, "fetch", "--depth", "1", "origin", commit},
+		{"git", "-C", dir, "checkout", "--quiet", "--detach", commit},
+	}
+}
+
+// missingDockerfile refuses a Dockerfile that is not where the caller said. The
+// prefix files it as the tenant's input (containerfileRefusedPrefix): it fails
+// the same on every host, so it is neither retried nor paged.
+func missingDockerfile(dfPath, name, where string) error {
+	if _, err := os.Stat(dfPath); !os.IsNotExist(err) {
+		return nil
+	}
+	return fmt.Errorf("%s: there is no %s in %s", containerfileRefusedPrefix, strconv.Quote(name), where)
+}
+
 // buildTemplateFromGit clones a PUBLIC git repo and builds it into a template.
 // It mirrors buildTemplateFromContext, but the build context is a shallow clone
 // instead of an S3 tarball, and when the repo has no Dockerfile it falls back to
-// nixpacks (framework auto-detect → generated Dockerfile). Everything from the
-// podman build onward is identical to from-context. No S3 needed to BUILD (the
+// nixpacks (framework auto-detect → generated Dockerfile), or for an app to
+// Railpack (build_railpack.go). Everything from the podman build onward is identical to from-context. No S3 needed to BUILD (the
 // CAS chunk-upload afterwards still needs S3, same as every other build path).
-func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subdir, dockerfile, token string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, repo, ref, commit, subdir, dockerfile string, repoTok repoToken, railpack *railpackBuild, store *buildStore, env buildEnv, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+	if railpack != nil && (dockerfile == railpackFence || dockerfile == railpackTrialFence) {
+		dockerfile = ""
+	}
 	// Prune after our own slot release (LIFO) — see buildTemplateFromContext.
-	defer prunePodmanImages()
-	acquireBuildSlot()
+	if store == nil {
+		defer prunePodmanImages()
+	}
+	asking, asked := cancellableWait(ctx, templateID)
+	defer asked()
+	acquireBuildSlot(templateID)
 	defer releaseBuildSlot()
+	defer store.end()
+	if err := store.make(maxSizeMb); err != nil {
+		return err.Error(), err
+	}
 	if err := ensureGuestModulesForBuild(); err != nil {
 		return err.Error(), err
 	}
-	work, err := os.MkdirTemp("", "aec-git-*")
+	token, err := repoTok.get(asking, templateID)
+	if err != nil {
+		return err.Error(), err
+	}
+	work, err := store.workDir("aec-git-*")
 	if err != nil {
 		return "", err
 	}
 	defer os.RemoveAll(work)
 
-	// PRIVATE repos: inject the token as an x-access-token basic-auth user into
-	// the clone URL. cloneURL carries the secret and must NEVER be logged; we log
-	// only the original `repo`. redact() also scrubs the raw token from git output.
-	cloneURL := repo
+	// PRIVATE repos: the token rides an http.extraHeader scoped to the repo's
+	// origin, passed in the environment (GIT_CONFIG_COUNT/KEY/VALUE, git >= 2.31).
+	// Never argv (/proc/<pid>/cmdline is world-readable on the host, including to
+	// an escaped build and every per-VM CH uid) and never .git/config (it would
+	// land in the build context and the image). The clone URL stays `repo`, so
+	// nothing to scrub afterwards. redact() still scrubs the raw token from output.
 	redact := func(s string) string {
 		s = redactSecrets(s)
 		if token != "" {
@@ -739,41 +915,34 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 		}
 		return s
 	}
+	cloneEnv := []string{"GIT_TERMINAL_PROMPT=0"}
 	if token != "" {
-		if u, perr := url.Parse(repo); perr == nil && (u.Scheme == "https" || u.Scheme == "http") {
-			u.User = url.UserPassword("x-access-token", token)
-			cloneURL = u.String()
+		if hdr, ok := gitTokenConfigEnv(repo, token); ok {
+			cloneEnv = append(cloneEnv, hdr...)
 		}
 	}
 
-	// 1. Shallow single-branch clone. ref empty → the repo's default branch.
 	repoDir := filepath.Join(work, "repo")
-	cloneArgs := []string{"git", "clone", "--depth", "1", "--single-branch"}
-	if ref != "" {
-		cloneArgs = append(cloneArgs, "--branch", ref)
-	}
-	cloneArgs = append(cloneArgs, cloneURL, repoDir)
 	sink := buildLogSink(templateID)
-	// GIT_TERMINAL_PROMPT=0: never hang waiting for credentials on a private repo.
-	ccmd := lowPrioBuildCommand(cloneArgs...)
-	ccmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0")
-	cout, cerr := runLowPrioBuildTemplate(templateID, sink, ccmd)
-	logs := redact("---- git clone (" + repo + ") ----\n" + string(cout))
-	if cerr != nil {
-		return logs, fmt.Errorf("git clone failed (private repo without/with a bad token, or ref missing): %w", cerr)
-	}
-	if token != "" {
-		// Scrub the token from the clone's stored remote so it can't leak into the
-		// build context / image (.git/config would otherwise embed the authed URL).
-		_, _ = runLowPrioBuild(lowPrioBuildCommand("git", "-C", repoDir, "remote", "set-url", "origin", repo))
+	logs := redact("---- git clone (" + repo + ") ----\n") // a token can be in the URL itself
+	for _, args := range gitSourceCommands(repo, ref, commit, repoDir) {
+		ccmd := lowPrioBuildCommand(args...)
+		ccmd.Env = append(ccmd.Env, cloneEnv...)
+		cout, cerr := runLowPrioBuildTemplate(templateID, sink, ccmd)
+		logs += redact(string(cout))
+		if cerr != nil {
+			return logs, fmt.Errorf("git clone failed (private repo without/with a bad token, or ref missing): %w", cerr)
+		}
 	}
 
-	// Build context = repo root, or a subdir for monorepos. Guard against ../ escape.
+	// Build context = repo root, or a subdir for monorepos. Guard against an
+	// escape, lexical (../) or through a symlink the repo itself ships
+	// (buildpath.go): the lexical check alone let a committed symlink through.
 	appDir := repoDir
 	if subdir != "" {
-		appDir = filepath.Join(repoDir, subdir)
-		if rel, rerr := filepath.Rel(repoDir, appDir); rerr != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-			return logs, fmt.Errorf("subdir escapes repo: %s", subdir)
+		var rerr error
+		if appDir, rerr = resolveBuildPath(repoDir, subdir, "subdir"); rerr != nil {
+			return logs, fmt.Errorf("subdir escapes repo: %w", rerr)
 		}
 		if st, serr := os.Stat(appDir); serr != nil || !st.IsDir() {
 			return logs, fmt.Errorf("subdir not found in repo: %s", subdir)
@@ -786,32 +955,76 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 	if df == "" {
 		df = "Dockerfile"
 	}
-	dfPath := filepath.Join(appDir, df)
+	// LM1: relative to the subdir as before (so `../../Dockerfile` from a
+	// monorepo package still reaches the repo root), but it must land inside
+	// the clone, and not through a symlink to a host path.
+	dfPath, derr := resolveBuildPath(repoDir, filepath.Join(subdir, df), "dockerfile")
+	if derr != nil {
+		return logs, derr
+	}
 	// A repo-provided Dockerfile in a monorepo SUBDIR almost always references
 	// paths from the REPO ROOT (e.g. `COPY apps/web/.next/standalone ./`, `COPY
 	// LICENSE /`), the way `docker build -f apps/web/Dockerfile .` works. So a
 	// repo Dockerfile builds with the repo ROOT as context; only nixpacks (which
 	// scopes to the app dir + emits .nixpacks/ there) builds from the subdir.
 	buildCtx := repoDir
+	// Asked for by name and not there: say so. Detecting a framework instead
+	// built something else than what was asked, or failed about nixpacks.
+	if dockerfile != "" {
+		if err := missingDockerfile(dfPath, filepath.Join(subdir, dockerfile), "the repository"); err != nil {
+			return logs, err
+		}
+	}
 	if _, serr := os.Stat(dfPath); serr != nil {
+		// An app's: Railpack builds it or nothing does (build_railpack.go).
+		if railpack != nil {
+			return bakeWithRailpack(railpack, store, templateID, name, work, repoDir, subdir, env, sizeMb, maxSizeMb, rootfsPath, logs, sink)
+		}
 		nixpacks, nerr := exec.LookPath("nixpacks")
 		if nerr != nil {
 			return logs, fmt.Errorf("no %s found in the repo and nixpacks is not installed on this host", df)
 		}
 		// --out writes .nixpacks/Dockerfile + assets without building (podman does
-		// the actual build below, so no docker/podman conflict).
+		// the actual build below, so no docker/podman conflict). nixpacks runs as
+		// root and writes into the tenant's clone: a committed `.nixpacks` symlink
+		// (to /etc/cron.d, /root/.ssh, …) would send those writes onto the host.
+		// Remove whatever the repo ships under that name first (RemoveAll on a
+		// symlink removes the link, never its target), and resolve the output
+		// path afterwards so nothing outside the clone is ever read or rewritten.
+		if err := os.RemoveAll(filepath.Join(appDir, ".nixpacks")); err != nil {
+			return logs, fmt.Errorf("nixpacks: clear .nixpacks: %w", err)
+		}
 		nout, nxerr := runLowPrioBuildTemplate(templateID, sink, lowPrioBuildCommand(nixpacks, "build", appDir, "--out", appDir))
 		logs += "\n---- nixpacks (framework detect) ----\n" + redactSecrets(string(nout))
 		if nxerr != nil {
 			return logs, fmt.Errorf("nixpacks generate: %w", nxerr)
 		}
-		dfPath = filepath.Join(appDir, ".nixpacks", "Dockerfile")
+		// appDir is resolved (resolveBuildPath) when a subdir was given; compare
+		// against the resolved clone root so the relative path stays inside it.
+		realRepo, rerr := filepath.EvalSymlinks(repoDir)
+		if rerr != nil {
+			return logs, fmt.Errorf("nixpacks output: %w", rerr)
+		}
+		realApp, rerr := filepath.EvalSymlinks(appDir)
+		if rerr != nil {
+			return logs, fmt.Errorf("nixpacks output: %w", rerr)
+		}
+		rel, rerr := filepath.Rel(realRepo, filepath.Join(realApp, ".nixpacks", "Dockerfile"))
+		if rerr != nil {
+			return logs, fmt.Errorf("nixpacks output: %w", rerr)
+		}
+		if dfPath, rerr = resolveBuildPath(repoDir, rel, "nixpacks dockerfile"); rerr != nil {
+			return logs, rerr
+		}
 		buildCtx = appDir
-		if _, e := os.Stat(dfPath); e != nil {
+		if st, e := os.Lstat(dfPath); e != nil || !st.Mode().IsRegular() {
 			return logs, fmt.Errorf("nixpacks produced no Dockerfile")
 		}
 	}
 
+	if err := requireDockerfileFile(dfPath); err != nil {
+		return logs, err
+	}
 	// Same heredoc expansion as the context build — a cloned repo's Dockerfile
 	// is just as likely to use them. See heredoc.go.
 	if n, e := expandHeredocs(dfPath, buildCtx); e != nil {
@@ -822,23 +1035,51 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 	}
 
 	// 3. podman build — context per the note above (repo root for a Dockerfile).
-	localTag := "aec-build/" + name + ":" + ulidShort()
+	localTag := localBuildTag(name)
 	log.Printf("[host-agent] git-build: podman build -t %s -f %s (ctx %s)", localTag, dfPath, buildCtx)
 	ensurePodmanShortNames() // short-name FROM must resolve; see registries.go
-	bargs := maybeSudo(append([]string{"podman", "build", "--network=host"}, append(podmanCgroupParentArgs(), "-t", localTag, "-f", dfPath, buildCtx)...))
+	// Rootful, or pt-builder's rootless podman (build_rootless.go).
+	secrets, err := env.apply(dfPath, work, sink)
+	if err != nil {
+		return logs, err
+	}
+	// The Containerfile guard runs here, on dfPath after heredoc expansion and build variables.
+	bprefix, bdone, perr := podmanBuildArgv(templateID, cacheScope, work, dfPath, store)
+	if perr != nil {
+		return logs, perr
+	}
+	bargs := maybeSudo(append(append(bprefix, secrets...), "-t", localTag, buildCtx))
 	bout, berr := runLowPrioBuildTemplate(templateID, sink, lowPrioBuildCommand(bargs...))
+	bdone()
 	logs += "\n---- podman build ----\n" + redactSecrets(string(bout))
 	if berr != nil {
 		if len(logs) > 32*1024 {
 			logs = logs[len(logs)-32*1024:]
 		}
-		if d := buildFailureDetail(logs); d != "" {
-			return logs, fmt.Errorf("podman build: %w — %s", berr, d)
-		}
-		return logs, fmt.Errorf("podman build: %w", berr)
+		return logs, podmanBuildError(berr, logs)
 	}
 
-	// 4. Hand the built image to template-from-docker.sh (--skip-pull).
+	return bakeGitImage(store, templateID, localTag, name, sizeMb, maxSizeMb, rootfsPath, logs, sink)
+}
+
+// bakeWithRailpack is the rest of the build of an app at dir/subdir that has no
+// Dockerfile. logs is the build's log so far.
+func bakeWithRailpack(railpack *railpackBuild, store *buildStore, templateID, name, work, dir, subdir string, env buildEnv, sizeMb, maxSizeMb int, rootfsPath, logs string, sink func([]byte)) (string, error) {
+	tag := localBuildTag(name)
+	rlogs, err := buildWithRailpack(railpack, templateID, work, dir, subdir, tag, env, store, sink)
+	logs += rlogs
+	if err != nil {
+		if len(logs) > 32*1024 {
+			logs = logs[len(logs)-32*1024:]
+		}
+		return logs, err
+	}
+	return bakeGitImage(store, templateID, tag, name, sizeMb, maxSizeMb, rootfsPath, logs, sink)
+}
+
+// bakeGitImage hands the image a git build or Railpack made to template-from-docker.sh
+// (--skip-pull). logs is the build's log so far.
+func bakeGitImage(store *buildStore, templateID, localTag, name string, sizeMb, maxSizeMb int, rootfsPath, logs string, sink func([]byte)) (string, error) {
 	scriptCandidates := []string{
 		os.Getenv("PT_TEMPLATE_BUILDER"),
 		"/home/ubuntu/platinum/infra/scripts/template-from-docker.sh",
@@ -857,9 +1098,8 @@ func buildTemplateFromGit(ctx context.Context, templateID, name, repo, ref, subd
 	if script == "" {
 		return logs, fmt.Errorf("template-from-docker.sh not found (set PT_TEMPLATE_BUILDER)")
 	}
-	sargs := maybeSudo(append([]string{"bash", script, localTag, name}, append(sizeFlags(sizeMb, maxSizeMb), "--skip-pull")...))
+	sargs := maybeSudo(append([]string{"bash", script, localTag, name}, append(append(append(sizeFlags(sizeMb, maxSizeMb), "--skip-pull"), builderUsernsArgs()...), builderRootlessArgs(store)...)...))
 	scmd := lowPrioBuildCommand(sargs...)
-	scmd.Env = append(os.Environ(), "INVM_AGENT="+os.Getenv("INVM_AGENT"))
 	sout, serr := runLowPrioBuildTemplate(templateID, sink, scmd)
 	logs += "\n---- template-from-docker.sh ----\n" + redactSecrets(string(sout))
 	if len(logs) > 32*1024 {

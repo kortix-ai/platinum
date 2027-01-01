@@ -9,7 +9,7 @@
 //
 // So: run them against a real database, read back the rows they wrote, and hold
 // the payload to the agent's own struct.
-import { test, expect, beforeAll, afterAll } from 'bun:test';
+import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';

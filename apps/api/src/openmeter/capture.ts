@@ -12,7 +12,7 @@ import { buildUsageEvent, USAGE_CONTRACT_VERSION, usageUnit, type UsageEventInpu
 
 /** What capture should do for one settlement, decided BEFORE the transaction
  *  opens and frozen for its whole lifetime including retries. */
-export type CaptureMode = 'off' | 'capture' | 'shed';
+type CaptureMode = 'off' | 'capture' | 'shed';
 
 // ---------------------------------------------------------------------------
 // Backlog ceiling
@@ -72,10 +72,6 @@ export function setBacklogEstimate(pending: number, at: number = Date.now()): vo
 
 export function backlogShedding(): boolean { return shedding; }
 export function backlogPending(): number | null { return backlogEstimate; }
-/** When this process last sampled, epoch ms; 0 when it never has. Exposed so
- *  the diagnostics can show a sampler that has stopped, which is the failure
- *  that makes the ceiling silently stop applying in THIS process. */
-export function backlogSampledAtMs(): number { return backlogSampledAt; }
 /** Age of this process's own sample, or null when it has never taken one. */
 export function backlogSampleAgeMs(now: number = Date.now()): number | null {
   return backlogSampledAt === 0 ? null : Math.max(0, now - backlogSampledAt);
@@ -94,7 +90,7 @@ export function captureMode(): CaptureMode {
   return shedding ? 'shed' : 'capture';
 }
 
-export type CaptureInput = Omit<UsageEventInput, 'meter'> & { meter?: UsageMeter };
+type CaptureInput = Omit<UsageEventInput, 'meter'> & { meter?: UsageMeter };
 
 /** Record one settled usage delta, inside the caller's transaction.
  *

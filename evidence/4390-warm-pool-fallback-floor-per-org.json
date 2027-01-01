@@ -1,0 +1,88 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "warm-pool-fallback-floor-per-org",
+  "pr": 4390,
+  "commit": "7ad2f57c9b23ac5de0d9788105d95e905ab55197",
+  "claim": "An org's own warm-pool floor (0-64) keeps that many pooled browsers per bucket off its preferred hosts: 3 of 6 with floor 3 (1 before), and 6 fills at once keep floor 2 exactly (6 before).",
+  "metrics": [
+    {
+      "name": "fills of a 6-browser bucket off the preferred host, org floor 3 over global 1, one at a time",
+      "unit": "fills",
+      "before": 1,
+      "after": 3,
+      "n": 6,
+      "where": "local",
+      "source": "cd apps/api && bun test ./src/browsers/preferHosts.int.test.ts -t \"own floor\" (bun 1.4.2, Postgres 16.16, in a disposable 4 vCPU Dev sandbox, 2026-12-09): the wantsFloorFill decisions of fills 1-6. on a fresh clone of the migrated test database. Before = main dbffec37c with this PR's test file only: [true, false, false, false, false, false]; after = commit 7ad2f57c9: [true, true, true, false, false, false]"
+    },
+    {
+      "name": "fills that kept the floor among 6 fills of one bucket started at once, none placed yet, the org's floor 2",
+      "unit": "fills",
+      "before": 6,
+      "after": 2,
+      "n": 6,
+      "where": "local",
+      "source": "cd apps/api && bun test ./src/browsers/preferHosts.int.test.ts -t \"fills started together\" (bun 1.4.2, Postgres 16.16, disposable Dev sandbox, 2026-12-09): six filling rows, Promise.all of wantsFloorFill. Before = main dbffec37c and this branch with only the concurrency fix reverted: 6 (Expected: 2, Received: 6); after = commit 7ad2f57c9: 2"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/browsers/preferHosts.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test ./src/browsers/preferHosts.int.test.ts on a fresh clone of the migrated test database (bun 1.4.2, Postgres 16.16, disposable Dev sandbox): 9 pass, 0 fail. Per-org floor 3 over global 1, claims P,P,P,R,R then refills R,R,P,P,P, org 0 and 64, unset falls back, 6 fills at once, a floor fill with no room elsewhere lands on P",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "main dbffec37c with this file: 7 pass, 2 fail. The org's floor 3 was ignored (decisions [true, false, false, false, false, false]) and six fills at once all kept floor 2 (Received: 6). With only the concurrency fix reverted: 8 pass, 1 fail, the same 6 instead of 2"
+    },
+    {
+      "id": "apps/api/src/browsers/fallbackFloor.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test ./src/browsers/fallbackFloor.test.ts (bun 1.4.2): 3 pass, 0 fail. The resolver (own, else global, clamp at 64, 0 is off), the global key's max of 64, and the stored-map and admin PATCH validation",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "main dbffec37c with this file: 1 fail, SyntaxError: Export named 'browserWarmPoolFallbackFloorFor' not found in module config.ts"
+    },
+    {
+      "id": "apps/api warm-pool and config neighbours",
+      "kind": "integration",
+      "command": "cd apps/api && bun test, one file per process (bun 1.4.2, Postgres 16.16): browserWarmPoolSize 4/0, config.validate 34/0, configWriters.lint 3/0, warmPool 26/0, warmPool.guard 3/0, poolCapacity.int 5/0, warmPool.int 10/0, keeper.int 5/0, idle.int 6/0, region.int 3/0, route.int 5/0, fastClaim.int 15/0, claimSpeed.int 2/0, kortixShape.int 5/0, viewportFit.int 3/0; bunx tsc --noEmit exit 0",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_browsers_prefer_hosts.py::browsers.warm_pool_fallback_floor",
+      "kind": "giga",
+      "command": "Ran here: cd verify/giga && python3 -m unittest test_browsers_fallback_floor test_serial_pool (3 and 24 pass; the check registers, heavy, serial). The live check, python3 giga.py run --target lane --only browsers.warm_pool_fallback_floor, runs on the lane at the pre-prod gate",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "7ad2f57c9b23ac5de0d9788105d95e905ab55197",
+      "result": "pass",
+      "detail": "CI-equivalent run of the touched and neighbouring suites on this exact commit in a disposable Dev sandbox, not on a developer machine: tsc clean, 2 new test files and 15 neighbouring API files with 0 fail, 3 giga unit modules with 0 fail",
+      "source": "git archive of 7ad2f57c9 into a 4 vCPU Dev sandbox (Debian 13, Postgres 16.16, bun 1.4.2); bun run db:migrate plus migrations/*.sql; each file in its own bun process on a fresh clone of the migrated database; the commands in tests[]"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "live run of browsers.warm_pool_fallback_floor on the lane (floor 2 of a bucket of 4, 2 hosts)",
+      "why": "The lane runs only the pre-prod gate since 2026-12-06, on staging's head after merge; no lane run of this head was made"
+    },
+    {
+      "what": "the pooled-browser split on Dev before and after",
+      "why": "The change reaches Dev only on merge. The own Dev org's warm-pool grant and preferred hosts were changed by another run between two reads about 25 minutes apart (2026-12-09, before 23:40 UTC), so a before run would have changed a live experiment's settings"
+    },
+    {
+      "what": "burst latency on Prod us-east with an org's floor set",
+      "why": "Needs the merge, a release and an operator setting the org's browserWarmPoolFallbackFloor; this PR makes no Production write"
+    }
+  ],
+  "rollback": "PATCH /internal/admin/org-overrides/:orgId {\"unset\":[\"browserWarmPoolFallbackFloor\"]}: the global browsers.warm_pool_fallback_floor applies again after the next config refresh (about 20 s). No migration. Revert the commit to remove the code.",
+  "links": [
+    "apps/api/src/browsers/preferHosts.ts",
+    "apps/api/src/config.ts",
+    "verify/giga/checks_browsers_prefer_hosts.py"
+  ]
+}

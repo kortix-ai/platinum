@@ -8,9 +8,19 @@
 // original is line-for-line readable. Convert to JSX during the redesign pass.
 
 import { PlatinumSelect } from '@/components/platinum-select';
+import { InlineError } from '@/components/inline-error';
+import { BusyLabel } from '@/components/busy-label';
+import { AddIcon } from '@/components/add-icon';
+import { NumberField, reportInvalidFields } from '@/components/ui/number-input';
+import { Button } from '@/components/ui/button';
+import { Input, Textarea } from '@/components/ui/field';
+import { X } from '@phosphor-icons/react';
+import { envPairsFrom, mergeEnvPairs, parseDotenv } from '@/lib/dotenv';
 import React, { useState, useEffect } from 'react';
 import { PaneTabs } from '@/components/pane-tabs';
 import { useIsMobile } from '@/lib/use-is-mobile';
+import { ComputeSwitch, GpuPicker, HourTotal } from '@/components/gpu-picker';
+import { cudaTemplates, GPU_IMAGE_MIN, gpuOffer, gpuPicked, gpuSizeMax, gpuSizeProblem, gpuSuggestion, hourUsd, isGpuImage, type GpuCapacity, type GpuPick, type GpuQuota, type Size } from '@/lib/gpu-offer';
 import { buildMountMap, suggestMountPath, VOL_MAX_MOUNTS, type MountRow } from '@/lib/volumes';
 const h = React.createElement as any;
 
@@ -28,12 +38,6 @@ interface Template {
   default_ram_mb?: number;
   defaultDiskGb?: number;
   default_disk_gb?: number;
-}
-
-interface Region {
-  region: string;
-  label?: string;
-  gpuAvailable?: boolean;
 }
 
 // One volume, as GET /v1/volumes lists it. Mount path, read-only and subdir
@@ -58,7 +62,16 @@ interface Secret {
 // overridden, otherwise the object form carrying only what differs.
 type SecretEntry = string | { secret: string; alias?: string; header?: string };
 
-export interface RuntimeOption { key: string; label?: string; status?: string; description?: string }
+// One runtime, as GET /v1/runtimes lists it. `stage` labels an available one
+// ('beta'); `capabilities` decide which fields this form offers for it.
+export interface RuntimeOption {
+  key: string;
+  label?: string;
+  status?: string;
+  stage?: string;
+  description?: string;
+  capabilities?: { volumes?: boolean; gpu?: boolean; snapshot?: boolean };
+}
 
 export interface SpawnSandboxModalProps {
   /** GET /v1/runtimes. Optional: a caller that does not pass it gets a microVM, which is the default anyway. */
@@ -68,11 +81,16 @@ export interface SpawnSandboxModalProps {
   onCreated?: (sandbox: any) => void;
   apiPost: ApiPost;
   templates?: Template[];
-  regions?: Region[];
   secrets?: Secret[];
   gpuEnabled?: boolean;
+  /** GET /v1/gpu/capacity: undefined while it loads, null when it could not be read. */
+  gpuCapacity?: GpuCapacity | null;
+  /** The org's GPU limit and its per-sandbox caps (GET /v1/auth/orgs/quota): undefined while it loads, null when unknown. */
+  gpuQuota?: GpuQuota | null;
+  /** The deployment offers network.residential_proxy (GET /v1/auth/me features). */
+  residentialProxyEnabled?: boolean;
   templatesLoaded?: boolean;  // false while the caller's /v1/templates fetch is in flight
-  /** GET /v1/volumes. The Volumes block renders only when volumesEnabled (me.features.volV1Enabled). */
+  /** GET /v1/volumes. The Volumes block renders only when volumesEnabled (me.features.volumes). */
   volumes?: VolumeOption[];
   volumesEnabled?: boolean;
 }
@@ -120,15 +138,16 @@ function Modal({ title, subtitle, onClose, children, footer, wide, panel }: any)
   );
 }
 
-// One standard control across the whole panel so every field lines up: same
-// height (h-9 = 36px) and text size for name, template, resources, region,
-// lifecycle and env inputs. `inputCls` is the height-less base so multi-line
-// textareas can reuse it with their own rows; `fieldCls` is the single-line
-// input/select; `numericCls` right-aligns numbers; `areaCls` is for textareas.
+// "No template": the API boots its default image (defaultTemplate.ts), which
+// every org can use. Always offered, and chosen when the org has no template.
+const DEFAULT_TPL = '__platinum_default__';
+const DEFAULT_SPEC = { cpu: 1, ramMb: 512, diskGb: 2 };   // defaultImageSpec() in apps/api
+const CELL_RUNNER = /(^|__)pt-celld$/;
+
+// Text fields and textareas are the components/ui Input/Textarea (36px). `fieldCls` is the matching look for the
+// PlatinumSelect triggers, which take a className instead.
 const inputCls   = 'w-full bg-black border border-zinc-800 hover:border-zinc-700 focus:border-zinc-300 px-3 text-[13px] outline-none focus:ring-1 focus:ring-zinc-200/30';
 const fieldCls   = inputCls + ' h-9';
-const numericCls = fieldCls + ' text-right font-mono';
-const areaCls    = inputCls + ' py-2 font-mono';
 const labelCls   = 'text-[11px] uppercase tracking-wider text-zinc-500';
 const hintCls    = 'text-[10px] text-zinc-600 leading-snug';
 // The warning tone of the same hint. A SEPARATE class rather than
@@ -150,30 +169,41 @@ export function SpawnSandboxModal({
   onCreated,
   apiPost,
   templates = [],
-  regions = [],
   secrets = [],
   gpuEnabled = false,
+  gpuCapacity,
+  gpuQuota,
+  residentialProxyEnabled = false,
   templatesLoaded = true,
   volumes = [],
   volumesEnabled = false,
 }: SpawnSandboxModalProps) {
-  const ready = (templates || []).filter(t => t.state === 'ready');
+  // The microVM template list. A cell's runner template (pt-celld; an org's
+  // inline build is <org>__pt-celld) only runs cells, and on prod it was the
+  // ONE shared template a new org saw — so it was preselected for every first
+  // microVM. It never belongs here: a cell picks its runner by itself.
+  const ready = (templates || []).filter(t => t.state === 'ready' && !CELL_RUNNER.test(t.name));
+  // Nor is a GPU image preselected for a CPU sandbox: it is big, and holds nothing that one uses.
   const initialTpl = (
     ready.find(t => t.name === 'kortix-computer') ??
     ready.find(t => t.name === 'pt-base') ??
-    ready[0]
-  )?.name ?? '';
+    ready.find(t => !isGpuImage(t.name))
+  )?.name ?? DEFAULT_TPL;
 
   const [name, setName] = useState('');
   const [tpl,  setTpl]  = useState<string>(initialTpl);
-  const [region, setRegion] = useState(''); // empty keeps the existing template/default placement
   const [runtime, setRuntime] = useState<string>('microvm');
   // A cell's Worker: its folder under the org prefix (workers/<name>). Only meaningful for runtime 'cell'.
   const [worker, setWorker] = useState<string>('');
   const [cpu,  setCpu]  = useState<number | string>(1);
   const [ram,  setRam]  = useState<number | string>(256);
   const [disk, setDisk] = useState<number | string>(2);
-  const [gpus, setGpus] = useState<number | string>(0);
+  // GPU mode has a form of its own, so the CPU one above is as it was left: which model and how many were asked for
+  // (gpuPicked says what of it can be had), the image, and the size that was chosen, field by field.
+  const [gpuMode, setGpuMode] = useState(false);
+  const [gpuPick, setGpuPick] = useState<GpuPick>({ type: null, count: 1 });
+  const [gpuTpl,  setGpuTpl]  = useState<string>(DEFAULT_TPL);
+  const [gpuEdit, setGpuEdit] = useState<Partial<Record<keyof Size, number | string>>>({});
   // Attached org secrets. Both overrides start empty and stay empty for the
   // common attach — the placeholder shows the default instead of pre-filling it,
   // so an untouched row is provably untouched and never lands on the wire.
@@ -183,6 +213,10 @@ export function SpawnSandboxModal({
   // changes it behind the user's back. Restricted mode is an explicit hardening
   // choice and the secret destinations become its managed exceptions.
   const [openEgress, setOpenEgress] = useState(true);
+  // Residential exit: web traffic (:80/:443) leaves through a residential IP.
+  // `resiCountry` is an ISO alpha-2 code, '' = any country.
+  const [residential, setResidential] = useState(false);
+  const [resiCountry, setResiCountry] = useState('');
   // Volume mounts: one row per mount. The same volume may be mounted twice
   // (say a read-only root and a read/write subdir), so rows are keyed by index.
   const [mounts, setMounts] = useState<MountRow[]>([]);
@@ -198,6 +232,8 @@ export function SpawnSandboxModal({
   // mode. We sync one into the other only on toggle so neither view loses input.
   const [envPairs, setEnvPairs] = useState<{ key: string; value: string }[]>([{ key: '', value: '' }]);
   const [envMode,  setEnvMode]  = useState<'table' | 'raw'>('table');
+  // What the last .env paste did ("2 added"), shown beside Add variable.
+  const [envNote,  setEnvNote]  = useState('');
 
   // Lifecycle — three independent thresholds that fully describe how the box
   // moves through its stages (no separate "type" axis; that was just a preset).
@@ -213,14 +249,56 @@ export function SpawnSandboxModal({
 
   const [busy, setBusy] = useState(false);
   const [err,  setErr]  = useState('');
+  // The create was refused for credit (402 insufficient_credits): the way on is
+  // Billing, where credit is added and a pending signup trial is offered.
+  const [noCredit, setNoCredit] = useState(false);
+
+  // Only runtimes a sandbox can be created with. A planned one has no backend
+  // yet (create answers 501), so offering it offers an error.
+  const runtimeOptions = runtimes.filter(r => r.status !== 'planned');
+  const rt = runtimeOptions.find(r => r.key === runtime);
+  // A cell's runner is managed: the API picks its template and sizes it from
+  // that template, so the form asks for neither.
+  const managed = runtime === 'cell';
+  // Fields follow the runtime's capabilities. An API that predates them keeps every field.
+  const canVolumes = rt?.capabilities?.volumes  !== false;
+  const canGpu     = rt?.capabilities?.gpu      !== false;
+  const canArchive = rt?.capabilities?.snapshot !== false;   // archiving stores a snapshot
+  const canPickGpu = gpuEnabled && canGpu && !managed;
+  const onGpu      = canPickGpu && gpuMode;
+  const gpuChoices = gpuOffer(gpuCapacity, gpuQuota);
+  const gpu        = onGpu ? gpuPicked(gpuChoices, gpuPick) : null;
+  const gpus       = gpu?.count ?? 0;
+  const cuda       = cudaTemplates(ready);
+  const bootTpl    = onGpu ? (cuda.some(t => t.name === gpuTpl) ? gpuTpl : DEFAULT_TPL) : tpl;
+  const tplRegion  = ready.find(t => t.name === bootTpl)?.region;
+  const specOf = (t: Template): Size => ({
+    cpu:    t.defaultCpu    ?? t.default_cpu     ?? 1,
+    ramMb:  t.defaultRamMb  ?? t.default_ram_mb  ?? 256,
+    diskGb: t.defaultDiskGb ?? t.default_disk_gb ?? 2,
+  });
+  // GPU mode names no image unless one was picked: the API boots the one its release is pinned to, which only it knows.
+  // Nor does it send a size nobody chose: the sandbox gets the image's own, so that is the one on screen.
+  const gpuImage = onGpu ? cuda.find(t => t.name === bootTpl) : undefined;
+  const gpuMin = gpuImage ? specOf(gpuImage) : GPU_IMAGE_MIN;
+  const gpuMax = gpuSizeMax(gpuQuota?.perSandbox);
+  const size: Record<keyof Size, number | string> = gpu ? { ...gpuMin, ...gpuEdit } : { cpu, ramMb: ram, diskGb: disk };
+  const spec: Size = { cpu: Number(size.cpu), ramMb: Number(size.ramMb), diskGb: Number(size.diskGb) };
+  const setSize = (key: keyof Size, v: number | string) =>
+    onGpu ? setGpuEdit(e => ({ ...e, [key]: v })) : ({ cpu: setCpu, ramMb: setRam, diskGb: setDisk })[key](v);
+  const sizeProblem = gpu ? gpuSizeProblem(spec, gpuMin, gpuMax) : '';
+  const suggested = gpuSuggestion(gpus, gpuMin, gpuMax);
+  const suggestion = gpu && !sizeProblem && (Object.keys(suggested) as (keyof Size)[]).some(k => spec[k] < suggested[k]) ? suggested : null;
+  const sizeText = (s: Record<keyof Size, number | string>) => `${s.cpu} vCPU · ${+(Number(s.ramMb) / 1024).toFixed(1)} GiB RAM · ${s.diskGb} GiB disk`;
+  // A size chosen for two GPUs says nothing about four.
+  const pickGpu = (pick: GpuPick) => { if (pick.count !== gpus) setGpuEdit({}); setGpuPick(pick); };
 
   // Snap CPU/RAM/disk to chosen template defaults whenever it changes.
   useEffect(() => {
     const t = ready.find(x => x.name === tpl);
-    if (!t) return;
-    setCpu (t.defaultCpu     ?? t.default_cpu      ?? 1);
-    setRam (t.defaultRamMb   ?? t.default_ram_mb   ?? 256);
-    setDisk(t.defaultDiskGb  ?? t.default_disk_gb  ?? 2);
+    if (!t && tpl !== DEFAULT_TPL) return;
+    const own = t ? specOf(t) : DEFAULT_SPEC;
+    setCpu(own.cpu); setRam(own.ramMb); setDisk(own.diskGb);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [tpl, ready.length]);
 
@@ -231,7 +309,7 @@ export function SpawnSandboxModal({
   // (disabled: busy || !tpl) so the click silently no-ops. Re-sync to a valid
   // default once templates load, without clobbering an explicit user pick.
   useEffect(() => {
-    if (ready.length && !ready.some(t => t.name === tpl)) setTpl(initialTpl);
+    if (tpl !== DEFAULT_TPL && !ready.some(t => t.name === tpl)) setTpl(initialTpl);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [ready.length]);
 
@@ -239,11 +317,12 @@ export function SpawnSandboxModal({
   // first paint, so a stale err (from a prior failed spawn) would flash for one
   // frame when reopening. Clearing on close means the next open paints clean.
   // Secrets reset with it: a credential left checked from a previous open would
-  // be attached to the next sandbox without anyone asking for it.
+  // be attached to the next sandbox without anyone asking for it. So does GPU
+  // mode: the next sandbox never gets a GPU nobody asked for.
   useEffect(() => {
     if (!open) {
+      setGpuMode(false); setGpuPick({ type: null, count: 1 }); setGpuTpl(DEFAULT_TPL); setGpuEdit({});
       setErr(''); setName(''); setSecretSel([]); setOpenEgress(true); setMounts([]);
-      setRegion('');
     }
   }, [open]);
 
@@ -310,6 +389,29 @@ export function SpawnSandboxModal({
     setEnvPairs(ps => ps.map((p, idx) => idx === i ? { ...p, [field]: val } : p));
   const pairsToObj = (ps: { key: string; value: string }[]) =>
     Object.fromEntries(ps.filter(p => p.key.trim()).map(p => [p.key.trim(), p.value]));
+  // Pasting a .env block (KEY=value lines) into any row fills the table instead of one field (lib/dotenv.ts).
+  // Into a key field, any KEY=value text is read; into a value field only a multi-line paste, so pasting a single
+  // value that happens to contain "=" (a URL, a base64 token) still pastes as typed.
+  // `clear`: the row typed as KEY=value becomes the pairs, so it is emptied first and the first pair takes its place.
+  const spreadEnv = (i: number, pasted: { key: string; value: string }[], clear = false) => {
+    const base = clear ? envPairs.map((p, j) => (j === i ? { ...p, key: '', value: '' } : p)) : envPairs;
+    const { rows, added, updated } = mergeEnvPairs(base, i, pasted);
+    setEnvPairs(rows);
+    setEnvNote([added && `${added} added`, updated && `${updated} updated`].filter(Boolean).join(', '));
+  };
+  const pasteEnv =(i: number, field: 'key' | 'value') => (e: React.ClipboardEvent<HTMLInputElement>) => {
+    const pasted = envPairsFrom(e.clipboardData.getData('text'), field);
+    if (!pasted) return;
+    e.preventDefault();
+    spreadEnv(i, pasted);
+  };
+  // A key typed as KEY=value (or A=1 B=2) spreads the same way once Enter is pressed or the field is left.
+  const settleEnvKey = (i: number) => { const pasted = envPairsFrom(envPairs[i]?.key || '', 'key'); if (pasted) spreadEnv(i, pasted, true); };
+  const dupKeys = (() => {
+    const seen = new Set<string>(), dup = new Set<string>();
+    for (const p of envPairs) { const k = p.key.trim(); if (!k) continue; if (seen.has(k)) dup.add(k); seen.add(k); }
+    return dup;
+  })();
   const switchEnvMode = () => {
     if (envMode === 'table') {
       const obj = pairsToObj(envPairs);
@@ -322,32 +424,45 @@ export function SpawnSandboxModal({
           const pairs = Object.entries(obj).map(([k, v]) => ({ key: k, value: typeof v === 'string' ? v : JSON.stringify(v) }));
           setEnvPairs(pairs.length ? pairs : [{ key: '', value: '' }]);
         }
-      } catch { /* raw was invalid JSON — keep the table rows we had */ }
+      } catch {
+        // Not JSON: a pasted .env block is read as one; anything else keeps the table rows we had.
+        const pairs = parseDotenv(envRaw);
+        if (pairs) setEnvPairs([...pairs, { key: '', value: '' }]);
+      }
       setEnvMode('table');
     }
   };
 
   const submit = async () => {
+    if (onGpu && (!gpu || sizeProblem)) return;   // Enter in the name field comes here past the disabled button
+    // Create is a button, not a form submit: refuse a field the browser would (a RAM value off its step, a CPU over
+    // the max) the way a form would, instead of sending it.
+    if (reportInvalidFields(document.querySelector('[role="dialog"]'))) return;
     setErr('');
+    setNoCredit(false);
     let env: any, metadata: any;
     if (envMode === 'table') {
       const obj = pairsToObj(envPairs);
       env = Object.keys(obj).length ? obj : undefined;
     } else {
       try { env = envRaw.trim() ? JSON.parse(envRaw) : undefined; }
-      catch { setErr('env: invalid JSON (use {"KEY":"value"})'); return; }
+      catch {
+        // A .env block is accepted here too.
+        const pairs = parseDotenv(envRaw);
+        if (!pairs) { setErr('Env: use JSON ({"KEY": "value"}) or KEY=value lines'); return; }
+        env = Object.fromEntries(pairs.map(p => [p.key, p.value]));
+      }
     }
     try { metadata = metadataRaw.trim() ? JSON.parse(metadataRaw) : undefined; }
     catch { setErr('metadata: invalid JSON'); return; }
 
-    if (mountPlan.error) { setErr(mountPlan.error); return; }
-    if (region && !regions.some(r => r.region === region)) { setErr('Selected region is no longer available. Choose another region.'); return; }
+    if (canVolumes && mountPlan.error) { setErr(mountPlan.error); return; }
 
     setBusy(true);
     try {
       const body = {
-        template: tpl,
-        ...(region ? { region } : {}),
+        // A sandbox runs where its template is: there is no region to send.
+        ...(managed || bootTpl === DEFAULT_TPL ? {} : { template: bootTpl }),
         // Omitted for the default so a request from this modal is byte-identical
         // to one from before runtimes existed; the API defaults to microvm.
         ...(runtime && runtime !== 'microvm' ? { runtime } : {}),
@@ -355,21 +470,24 @@ export function SpawnSandboxModal({
         // Optional display name — omit when blank so the API leaves it unset
         // (the id is shown instead). Trimmed; the API re-validates + dedupes.
         ...(name.trim() ? { name: name.trim() } : {}),
-        cpu:    Number(cpu),
-        ram_mb: Number(ram),
-        disk_gb: Number(disk),
+        ...(managed ? {} : onGpu ? {
+          ...(gpuEdit.cpu    != null ? { cpu: spec.cpu }         : {}),
+          ...(gpuEdit.ramMb  != null ? { ram_mb: spec.ramMb }    : {}),
+          ...(gpuEdit.diskGb != null ? { disk_gb: spec.diskGb }  : {}),
+        } : { cpu: spec.cpu, ram_mb: spec.ramMb, disk_gb: spec.diskGb }),
         auto_stop_minutes: Number(autoStopMin)    || 0,
-        auto_archive_days: Number(autoArchiveDay) || 0,
+        auto_archive_days: canArchive ? Number(autoArchiveDay) || 0 : 0,
         auto_delete_days:  Number(autoDeleteDay)  || 0,
         ...(secretSel.length ? { secrets: secretSel.map(toEntry) } : {}),
         // Map shape: { "/data": { volume, read_only, subdir } }.
-        ...(mountPlan.map ? { volumes: mountPlan.map } : {}),
+        ...(canVolumes && mountPlan.map ? { volumes: mountPlan.map } : {}),
         // A secret must never choose the sandbox's network posture implicitly.
         // With no secrets, omit the ordinary open default unless the user chose
         // Restricted. With secrets, send the explicit choice so the request is
         // unambiguous and the server can compose the credential routes onto it.
         ...((secretSel.length || !openEgress) ? { allow_internet_access: openEgress } : {}),
-        ...(gpuEnabled && Number(gpus) > 0 ? { gpus: Number(gpus) } : {}),
+        ...(!managed && residential ? { network: { residential_proxy: resiCountry.trim() ? { country: resiCountry.trim().toLowerCase() } : true } } : {}),
+        ...(gpu ? { gpus, ...(gpu.line.type ? { gpu_type: gpu.line.type } : {}) } : {}),
         ...(env      ? { env } : {}),
         ...(metadata ? { metadata } : {}),
       };
@@ -378,6 +496,7 @@ export function SpawnSandboxModal({
       onClose?.();
     } catch (e: any) {
       setErr(e?.message ? String(e.message) : String(e));
+      setNoCredit(e?.body?.code === 'insufficient_credits');
     } finally {
       setBusy(false);
     }
@@ -392,12 +511,35 @@ export function SpawnSandboxModal({
     // out of line with its neighbours.
     h('label', { className: 'flex flex-col gap-1 justify-end' },
       h('span', { className: subLabelCls }, label),
-      h('input', {
-        type: 'number', min: 0, max, value,
+      h(NumberField, {
+        min: 0, max, value,
         onChange: (e: any) => setValue(Math.max(0, Math.min(max, parseInt(e.target.value) || 0))),
-        className: numericCls,
       }),
     );
+
+  const sizeFields = !managed && h('div', { className: canPickGpu ? 'gpu-sizes' : 'grid gap-2 grid-cols-3' },
+    h('label', { className: 'flex flex-col gap-1' },
+      h('span', { className: labelCls }, 'CPU · cores'),
+      h(NumberField, {
+        min: gpu ? gpuMin.cpu : 1, max: gpu ? gpuMax.cpu : 16, value: size.cpu,
+        onChange: (e: any) => setSize('cpu', e.target.value),
+      }),
+    ),
+    h('label', { className: 'flex flex-col gap-1' },
+      h('span', { className: labelCls }, 'RAM · MiB'),
+      h(NumberField, {
+        min: gpu ? gpuMin.ramMb : 64, max: gpu ? gpuMax.ramMb : 32768, step: 256, value: size.ramMb,
+        onChange: (e: any) => setSize('ramMb', e.target.value),
+      }),
+    ),
+    h('label', { className: 'flex flex-col gap-1' },
+      h('span', { className: labelCls }, 'Disk · GiB'),
+      h(NumberField, {
+        min: gpu ? gpuMin.diskGb : 1, max: gpu ? gpuMax.diskGb : 100, value: size.diskGb,
+        onChange: (e: any) => setSize('diskGb', e.target.value),
+      }),
+    ),
+  );
 
   return h(Modal, {
     title: 'New sandbox',
@@ -405,20 +547,20 @@ export function SpawnSandboxModal({
     onClose: () => !busy && onClose?.(),
     panel: true,
     footer: h(React.Fragment, null,
-      h('button', {
-        type: 'button',
+      canPickGpu && (!onGpu || gpu) && h(HourTotal, {
+        base: hourUsd(spec), gpu: gpu ? gpu.line.usdHour : { min: 0, max: 0 }, gpus,
+      }),
+      h(Button, {
+        variant: 'secondary',
         onClick: onClose,
         disabled: busy,
-        className: 'h-9 px-3 text-[12px] text-zinc-400 hover:text-zinc-200 disabled:opacity-50',
       }, 'Cancel'),
-      // Primary = white-on-dark (the house primary), not purple. Purple stays a
-      // rare accent, never the main action.
-      h('button', {
-        type: 'button',
+      // A dialog's main action is the accent button, the same in every dialog.
+      h(Button, {
+        variant: 'accent',
         onClick: submit,
-        disabled: busy || !tpl || !!mountPlan.error,
-        className: 'h-9 px-4 text-[12px] bg-zinc-100 text-zinc-950 font-medium hover:bg-white disabled:opacity-50 disabled:cursor-not-allowed',
-      }, busy ? 'creating…' : 'Create sandbox'),
+        disabled: busy || (onGpu && (!gpu || !!sizeProblem)) || (!managed && !tpl) || (canVolumes && !!mountPlan.error),
+      }, h(BusyLabel, { busy, idle: 'Create sandbox', working: 'creating…' })),
     ),
   },
     // Mobile: one strip over one column — Configure · Env variables · Metadata.
@@ -428,129 +570,110 @@ export function SpawnSandboxModal({
       onSelect: (id: any) => { setMtab(id); if (id !== 'config') setRightTab(id); },
     }),
 
-    // LEFT pane — the core config (Name · Template · Lifecycle · Resources ·
-    // Region). Scrolls independently; on mobile it's the Configure tab.
+    // LEFT pane — the core config (Name · Runtime · Template or Worker ·
+    // Lifecycle · Resources · Network). Scrolls independently; on mobile it's the Configure tab.
     (!mobile || mtab === 'config') && h('div', { className: (mobile ? 'flex-1 min-h-0' : 'w-full md:w-[400px] md:shrink-0 md:border-r border-zinc-900') + ' overflow-y-auto p-5 flex flex-col gap-4' },
 
       // Error banner — pinned at the top so a spawn failure (e.g. the usage-limit
       // 402) is visible immediately, not hidden below the fold past the form.
-      err && h('div', {
-        className: 'border border-red-900/60 bg-red-950/20 text-red-300 text-[11px] px-3 py-2',
-      }, err),
+      h(InlineError, {
+        msg: err, busy, alert: true, className: '',
+      },
+        noCredit && h('a', {
+          href: '#billing', onClick: () => onClose?.(),
+          className: 'ml-2 underline underline-offset-2 whitespace-nowrap',
+        }, 'Open Billing'),
+      ),
 
       // ── 0. Name (optional) ───────────────────────────────────────────────
       h('label', { className: 'flex flex-col gap-1' },
         h('span', { className: labelCls }, 'Name'),
-        h('input', {
+        h(Input, {
           type: 'text',
           value: name,
           onChange: (e: any) => setName(e.target.value),
           placeholder: 'my-sandbox',
           maxLength: 63,
           autoComplete: 'off', spellCheck: false,
-          className: fieldCls,
-          onKeyDown: (e: any) => { if (e.key === 'Enter' && tpl && !busy) submit(); },
+          className: 'w-full',
+          onKeyDown: (e: any) => { if (e.key === 'Enter' && (managed || tpl) && !busy) submit(); },
         }),
         h('span', { className: hintCls },
           'Optional — must be unique among your active sandboxes.'),
       ),
 
-      // ── 1. Template ──────────────────────────────────────────────────────
-      h('label', { className: 'flex flex-col gap-1' },
-        h('span', { className: labelCls }, 'Template'),
-        h(PlatinumSelect, {
-          value: tpl,
-          onChange: (e: any) => setTpl(e.target.value),
-          disabled: ready.length === 0,
-          className: fieldCls,
-        },
-          ready.length === 0
-            ? h('option', { value: '' }, templatesLoaded ? 'no templates in this organization' : 'loading templates…')
-            // Name only — the region lives in its own field below, so repeating
-            // it here just pushed these long ppwarm-<uuid> names past the edge.
-            : ready.map(t => h('option', { key: t.id, value: t.name }, t.name)),
-        ),
-        (templatesLoaded && ready.length === 0) && h('span', { className: hintWarnCls },
-          'None available here — build one in the Templates tab, or switch organization.'),
-      ),
-
-      // ── 1b. Runtime — only when there is a choice to make ─────────────────
-      // Every runtime the registry lists is offered, including ones marked
-      // planned: the API answers 501 with the reason, and that answer is more
-      // useful than a picker that hides what exists. The description rides in
-      // the title so the reason is one hover away.
-      (runtimes && runtimes.length > 1) ? h('label', { className: 'flex flex-col gap-1' },
+      // ── 1. Runtime — only when there is a choice to make ─────────────────
+      // Planned runtimes are left out (see runtimeOptions). The description
+      // rides in the title, so it is one hover away.
+      (runtimeOptions.length > 1) ? h('label', { className: 'flex flex-col gap-1' },
         h('span', { className: labelCls }, 'Runtime'),
         h(PlatinumSelect, {
           value: runtime,
           onChange: (e: any) => setRuntime(e.target.value),
           className: fieldCls,
-          title: runtimes.find(r => r.key === runtime)?.description ?? '',
+          title: rt?.description ?? '',
         },
-          runtimes.map(r => h('option', { key: r.key, value: r.key, title: r.description || '' },
-            (r.label || r.key) + (r.status && r.status !== 'available' ? ` (${r.status})` : ''))),
+          runtimeOptions.map(r => h('option', { key: r.key, value: r.key, title: r.description || '' },
+            (r.label || r.key) + (r.stage ? ` (${r.stage})` : r.status && r.status !== 'available' ? ` (${r.status})` : ''))),
         ),
-      ) : null,
-      // ── 1c. Worker — only for a cell: the folder it boots from ───────────
-      runtime === 'cell' ? h('label', { className: 'flex flex-col gap-1' },
-        h('span', { className: labelCls }, 'Worker'),
-        h('input', {
-          value: worker, onChange: (e: any) => setWorker(e.target.value),
-          placeholder: 'pi-agent — one plain segment, [a-z0-9-]', spellCheck: false,
-          className: fieldCls,
-          title: 'The Worker this cell serves: its own deploy/, cells/ and fleet/ under workers/<name>. Empty = the org root (one Worker per org).',
-        }),
+        managed && h('span', { className: hintCls }, 'Platinum runs and sizes the cell’s runner.'),
       ) : null,
 
-      // ── 2. Lifecycle — three numeric thresholds (minutes / days / days), same
-      //     control shape as Resources. 0 = never.
+      // CPU or GPU, for an org with GPU access: what follows is the form for that choice.
+      canPickGpu && h(ComputeSwitch, { gpu: gpuMode, onChange: setGpuMode }),
+
+      // ── 2. Template — what a microVM boots, and where it runs ────────────
+      !managed && h('label', { className: 'flex flex-col gap-1' },
+        h('span', { className: labelCls }, 'Template'),
+        h(PlatinumSelect, {
+          value: bootTpl,
+          onChange: (e: any) => { if (onGpu) { setGpuTpl(e.target.value); setGpuEdit({}); } else setTpl(e.target.value); },
+          className: fieldCls,
+        },
+          h('option', { key: DEFAULT_TPL, value: DEFAULT_TPL }, onGpu ? 'Platinum GPU image' : 'Platinum default image'),
+          // Name only: long ppwarm-<uuid> names already reach the edge. The
+          // region shows under the field instead.
+          ...(onGpu ? cuda : ready).map(t => h('option', { key: t.id, value: t.name }, t.name)),
+        ),
+        bootTpl === DEFAULT_TPL
+          ? h('span', { className: hintCls }, onGpu
+              ? 'PyTorch with the NVIDIA driver, ready to use.'
+              : 'A general-purpose Linux image. Build your own in Templates.')
+          : tplRegion && h('span', { className: hintCls }, `Runs in ${tplRegion}, the template’s region.`),
+      ),
+
+      // ── 2. Worker — a cell's folder: workers/<name> ─────────────────────
+      managed && h('label', { className: 'flex flex-col gap-1' },
+        h('span', { className: labelCls }, 'Worker'),
+        h(Input, {
+          value: worker, onChange: (e: any) => setWorker(e.target.value),
+          placeholder: 'pi-agent — one plain segment, [a-z0-9-]', spellCheck: false,
+          className: 'w-full',
+          title: 'The Worker this cell serves: its own deploy/, cells/ and fleet/ under workers/<name>. Empty = the org root (one Worker per org).',
+        }),
+      ),
+
+      // ── 3. Lifecycle — numeric thresholds (minutes / days / days), same
+      //     control shape as Resources. 0 = never. Archiving stores a snapshot,
+      //     so a runtime without snapshots (a cell) has no archive step.
       h('div', { className: 'flex flex-col gap-2' },
         h('span', { className: labelCls }, 'Lifecycle'),
-        h('div', { className: 'grid grid-cols-3 gap-2' },
+        h('div', { className: 'grid gap-2 ' + (canArchive ? 'grid-cols-3' : 'grid-cols-2') },
           lifeField('Auto-stop · min',    autoStopMin,    setAutoStopMin,    43200),
-          lifeField('Auto-archive · days', autoArchiveDay, setAutoArchiveDay, 30),
+          canArchive && lifeField('Auto-archive · days', autoArchiveDay, setAutoArchiveDay, 30),
           lifeField('Auto-delete · days',  autoDeleteDay,  setAutoDeleteDay,  365),
         ),
         h('span', { className: hintCls }, '0 = never'),
       ),
 
-      // ── 3. Resources ─────────────────────────────────────────────────────
-      h('div', { className: 'grid gap-2 grid-cols-' + (gpuEnabled ? '4' : '3') },
-        h('label', { className: 'flex flex-col gap-1' },
-          h('span', { className: labelCls }, 'CPU · cores'),
-          h('input', {
-            type: 'number', min: 1, max: 64, value: cpu,
-            onChange: (e: any) => setCpu(e.target.value),
-            className: numericCls,
-          }),
-        ),
-        h('label', { className: 'flex flex-col gap-1' },
-          h('span', { className: labelCls }, 'RAM · MiB'),
-          h('input', {
-            type: 'number', min: 64, max: 32768, step: 256, value: ram,
-            onChange: (e: any) => setRam(e.target.value),
-            className: numericCls,
-          }),
-        ),
-        h('label', { className: 'flex flex-col gap-1' },
-          h('span', { className: labelCls }, 'Disk · GiB'),
-          h('input', {
-            type: 'number', min: 1, max: 100, value: disk,
-            onChange: (e: any) => setDisk(e.target.value),
-            className: numericCls,
-          }),
-        ),
-        gpuEnabled && h('label', { className: 'flex flex-col gap-1' },
-          h('span', { className: labelCls }, 'GPUs'),
-          h('input', {
-            type: 'number', min: 0, max: 8, value: gpus,
-            onChange: (e: any) => setGpus(e.target.value),
-            className: numericCls,
-          }),
-        ),
-      ),
+      // ── 4. Resources — a microVM's size (a cell's runner is sized for it) ──
+      onGpu ? h(GpuPicker, {
+        offer: gpuChoices, picked: gpu, onPick: pickGpu, problem: sizeProblem,
+        size: sizeText(size),
+        suggestion: suggestion && { size: sizeText(suggestion), use: () => setGpuEdit({ ...suggestion }) },
+      }, sizeFields) : sizeFields,
 
-      // ── 4. Network access ──────────────────────────────────────────────
+      // ── 5. Network access ──────────────────────────────────────────────
       // This is deliberately separate from Secrets below. A credential route
       // controls where Platinum may authenticate; this control decides where
       // the sandbox may connect at all.
@@ -596,18 +719,50 @@ export function SpawnSandboxModal({
           'Credentials stay on their routes. Their data doesn’t.'),
       ),
 
-      (regions.length > 1 || !!region) && h('label', { className: 'flex flex-col gap-1.5' },
-        h('span', { className: labelCls }, 'Region'),
-        h(PlatinumSelect, {
-          value: region, onChange: (e: { target: { value: string } }) => setRegion(e.target.value), className: fieldCls,
-          'aria-label': 'Sandbox region',
-        }, h('option', { value: '' }, 'Template default'),
-        ...regions.map(r => h('option', { key: r.region, value: r.region }, r.label || r.region))),
-        h('span', { className: hintCls }, 'The template must be available in the selected region.'),
+      !managed && residentialProxyEnabled && h('div', { className: 'flex flex-col gap-1.5' },
+        h('span', { className: labelCls }, 'Exit IP'),
+        h('div', {
+          role: 'group',
+          'aria-label': 'Exit IP address',
+          className: 'grid grid-cols-2 border border-zinc-800 p-1 gap-1 bg-black/20',
+        },
+          h('button', {
+            type: 'button',
+            'aria-pressed': !residential,
+            onClick: () => setResidential(false),
+            className: 'h-9 px-3 text-left text-[12px] border transition-colors ' +
+              (!residential
+                ? 'border-zinc-600 bg-zinc-900 text-zinc-100'
+                : 'border-transparent text-zinc-500 hover:text-zinc-300'),
+          }, 'Datacenter'),
+          h('button', {
+            type: 'button',
+            'aria-pressed': residential,
+            onClick: () => setResidential(true),
+            className: 'h-9 px-3 text-left text-[12px] border transition-colors ' +
+              (residential
+                ? 'border-zinc-600 bg-zinc-900 text-zinc-100'
+                : 'border-transparent text-zinc-500 hover:text-zinc-300'),
+          }, 'Residential'),
+        ),
+        residential && h('label', { className: 'flex items-center gap-2' },
+          h('span', { className: subLabelCls }, 'Country'),
+          h(Input, {
+            value: resiCountry, placeholder: 'any', maxLength: 2, spellCheck: false,
+            'aria-label': 'Exit country (ISO code)',
+            onChange: (e: { target: { value: string } }) => setResiCountry(e.target.value.replace(/[^a-zA-Z]/g, '').toLowerCase()),
+            className: 'w-16 text-center',
+          }),
+          h('span', { className: hintCls }, 'ISO code such as us or de'),
+        ),
+        h('span', { className: hintCls },
+          residential
+            ? 'Web traffic leaves through a residential IP, one per sandbox. UDP other than DNS is blocked. Billed per GiB.'
+            : 'Traffic leaves from the host’s datacenter address.'),
       ),
 
-      // ── Volumes (only when the org has the feature and at least one volume) ──
-      volumesEnabled && volumes.length > 0 && h('div', { className: 'flex flex-col gap-1.5' },
+      // ── 6. Volumes (the feature, at least one volume, and a runtime that mounts) ──
+      canVolumes && volumesEnabled && volumes.length > 0 && h('div', { className: 'flex flex-col gap-1.5' },
         h('div', { className: 'flex items-center justify-between' },
           h('span', { className: labelCls }, mounts.length ? `Volumes (${mounts.length} of ${VOL_MAX_MOUNTS})` : 'Volumes'),
           mounts.length < VOL_MAX_MOUNTS && h('button', {
@@ -629,21 +784,21 @@ export function SpawnSandboxModal({
                 className: 'h-9 w-12 shrink-0 text-[11px] font-mono border transition-colors ' +
                   (m.readOnly ? 'border-sky-900/70 bg-sky-950/20 text-sky-200' : 'border-zinc-800 text-zinc-400 hover:text-zinc-200'),
               }, m.readOnly ? 'RO' : 'RW'),
-              h('button', {
-                type: 'button', onClick: () => removeMount(i), 'aria-label': `remove mount ${i + 1}`,
-                className: 'h-9 w-8 shrink-0 text-zinc-500 hover:text-zinc-200 text-[15px]',
+              h(Button, {
+                variant: 'ghost', size: 'sm', icon: true, onClick: () => removeMount(i), 'aria-label': `remove mount ${i + 1}`,
+                className: 'shrink-0',
               }, '×'),
             ),
             h('div', { className: 'grid grid-cols-2 gap-1.5' },
-              h('input', {
+              h(Input, {
                 value: m.mountPath, onChange: (e: any) => updateMount(i, { mountPath: e.target.value }),
                 placeholder: '/data', spellCheck: false, autoComplete: 'off',
-                className: fieldCls + ' font-mono', 'aria-label': `mount path for mount ${i + 1}`,
+                className: 'w-full', 'aria-label': `mount path for mount ${i + 1}`,
               }),
-              h('input', {
+              h(Input, {
                 value: m.subdir, onChange: (e: any) => updateMount(i, { subdir: e.target.value }),
                 placeholder: 'subdir (optional)', title: 'A folder inside the volume to mount instead of all of it', spellCheck: false, autoComplete: 'off',
-                className: fieldCls + ' font-mono', 'aria-label': `subdir for mount ${i + 1}`,
+                className: 'w-full', 'aria-label': `subdir for mount ${i + 1}`,
               }),
             ),
           )),
@@ -656,7 +811,7 @@ export function SpawnSandboxModal({
                 : 'Writes reach the volume when the sandbox commits: every few seconds, on sync, and on stop. A missing subdir is created.'),
       ),
 
-      // ── 5. Secrets (only when the org has any) ──────────────────────────
+      // ── 7. Secrets (only when the org has any) ──────────────────────────
       // An org credential the sandbox SPENDS but never HOLDS: the host's egress
       // proxy writes it into the request header on the way out. Nothing about it
       // reaches the guest, which is why a row offers a header and not a value.
@@ -691,12 +846,12 @@ export function SpawnSandboxModal({
               // names more than one — with a single name there is no choice to
               // make and the control would be noise.
               sel && h('div', { className: 'px-3 pb-2 pt-0.5 flex items-center gap-2' },
-                h('input', {
+                h(Input, {
                   value: sel.alias,
                   onChange: (e: any) => updateSecret(s.id, 'alias', e.target.value),
                   placeholder: s.name, spellCheck: false, autoComplete: 'off',
                   'aria-label': `alias for ${s.name}`,
-                  className: fieldCls + ' font-mono flex-1 h-8',
+                  className: 'w-full flex-1',
                 }),
                 hdrs.length > 1 && h(PlatinumSelect, {
                   value: sel.header || hdrs[0],
@@ -742,51 +897,64 @@ export function SpawnSandboxModal({
       }),
       h('div', { className: 'flex-1 overflow-y-auto p-5' },
         rightTab === 'env'
-          ? h('div', { className: 'flex flex-col gap-2' },
-              h('div', { className: 'flex items-center justify-between' },
-                h('span', { className: labelCls }, 'Env variables'),
-                h('button', {
-                  type: 'button', onClick: switchEnvMode,
-                  className: 'text-[10px] text-zinc-600 hover:text-zinc-300',
-                }, envMode === 'table' ? 'edit as JSON' : 'edit as table'),
+          ? h('div', { className: 'flex flex-col gap-3' },
+              // One line of guidance and the mode switch. The tab above already names the section.
+              h('div', { className: 'flex items-center justify-between gap-3' },
+                h('span', { className: 'text-[12px] text-zinc-500' },
+                  envMode === 'table' ? 'Set at boot. Paste a .env block into any field to add them all.' : 'JSON object or KEY=value lines.'),
+                h(Button, {
+                  variant: 'ghost', size: 'sm', onClick: switchEnvMode,
+                  className: 'shrink-0',
+                }, envMode === 'table' ? 'Edit as text' : 'Edit as table'),
               ),
               envMode === 'table'
-                ? h('div', { className: 'flex flex-col gap-1.5' },
-                    envPairs.map((p, i) => h('div', { key: i, className: 'flex items-center gap-1.5' },
-                      h('input', {
-                        value: p.key, onChange: (e: any) => updatePair(i, 'key', e.target.value),
-                        placeholder: 'KEY', spellCheck: false, autoComplete: 'off', autoCapitalize: 'off',
-                        className: fieldCls + ' font-mono flex-1',
-                      }),
-                      h('input', {
-                        value: p.value, onChange: (e: any) => updatePair(i, 'value', e.target.value),
-                        placeholder: 'value', spellCheck: false, autoComplete: 'off',
-                        className: fieldCls + ' font-mono flex-1',
-                      }),
-                      h('button', {
-                        type: 'button', onClick: () => removePair(i),
-                        className: 'btn-ghost text-zinc-600 hover:text-zinc-300 px-1.5 text-[15px] leading-none shrink-0',
-                        'aria-label': 'remove variable', title: 'remove',
-                      }, '×'),
-                    )),
-                    h('button', {
-                      type: 'button', onClick: addPair,
-                      className: 'text-[11px] text-zinc-500 hover:text-zinc-300 self-start',
-                    }, '+ add variable'),
-                    h('span', { className: hintCls }, 'Injected into the sandbox environment at boot.'),
+                ? h('div', { className: 'flex flex-col gap-2' },
+                    envPairs.map((p, i) => {
+                      const dup = !!p.key.trim() && dupKeys.has(p.key.trim());
+                      return h('div', { key: i, className: 'flex items-center gap-2' },
+                        h(Input, {
+                          value: p.key, onChange: (e: any) => updatePair(i, 'key', e.target.value),
+                          onPaste: pasteEnv(i, 'key'), onBlur: () => settleEnvKey(i),
+                          onKeyDown: (e: any) => { if (e.key === 'Enter') { e.preventDefault(); settleEnvKey(i); } },
+                          placeholder: 'KEY', spellCheck: false, autoComplete: 'off', autoCapitalize: 'off',
+                          'aria-label': `Variable ${i + 1} name`, 'aria-invalid': dup || undefined,
+                          title: dup ? 'Repeated key: the last one wins' : undefined,
+                          className: 'w-full flex-1 min-w-0',
+                        }),
+                        h(Input, {
+                          value: p.value, onChange: (e: any) => updatePair(i, 'value', e.target.value),
+                          onPaste: pasteEnv(i, 'value'),
+                          placeholder: 'value', spellCheck: false, autoComplete: 'off',
+                          'aria-label': `Variable ${i + 1} value`,
+                          className: 'w-full flex-[1.4] min-w-0',
+                        }),
+                        h(Button, {
+                          variant: 'ghost', size: 'sm', icon: true, onClick: () => removePair(i),
+                          className: 'shrink-0',
+                          'aria-label': `Remove variable ${i + 1}`, title: 'Remove',
+                        }, h(X, { size: 14, 'aria-hidden': true })),
+                      );
+                    }),
+                    h('div', { className: 'flex items-center gap-3 pt-1' },
+                      h(Button, { variant: 'secondary', onClick: addPair }, h(AddIcon), 'Add variable'),
+                      // Says what a paste did, politely, so the rows appearing is not a surprise.
+                      h('span', { className: 'text-[12px] text-zinc-500', role: 'status' }, envNote),
+                    ),
+                    dupKeys.size > 0 && h('span', { className: 'text-[12px] text-amber-400' },
+                      'Repeated keys are highlighted. The last one wins.'),
                   )
-                : h('textarea', {
+                : h(Textarea, {
                     value: envRaw, onChange: (e: any) => setEnvRaw(e.target.value),
-                    placeholder: '{"OPENAI_API_KEY": "sk-…"}',
-                    rows: 14, className: areaCls,
+                    placeholder: 'OPENAI_API_KEY=sk-…\nDEBUG=1',
+                    rows: 14, spellCheck: false, className: 'w-full',
                   }),
             )
           : h('div', { className: 'flex flex-col gap-1.5' },
               h('span', { className: labelCls }, 'Metadata · JSON'),
-              h('textarea', {
+              h(Textarea, {
                 value: metadataRaw, onChange: (e: any) => setMetadataRaw(e.target.value),
                 placeholder: '{"runId": "…"}',
-                rows: 14, className: areaCls,
+                rows: 14, className: 'w-full',
               }),
               h('span', { className: hintCls }, 'Arbitrary JSON stored on the sandbox — returned by the API and shown in its detail panel.'),
             ),

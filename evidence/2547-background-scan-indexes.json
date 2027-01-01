@@ -1,0 +1,194 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "background-scan-indexes",
+ "pr": 2547,
+ "commit": "f3b2862b7ccf937b83d0ded763c5ac19418a5d70",
+ "claim": "The internal-costs rollup (cancelled at 30 s every cycle since 11-02 14:22) steps an hour behind a finished_at index; prewarm's pool probe reads 338 buffers, not 23,178.",
+ "metrics": [
+  {
+   "name": "prod: rollup attempts cancelled at the statement timeout",
+   "unit": "attempts",
+   "before": 52,
+   "after": null,
+   "n": 52,
+   "where": "prod",
+   "window": "2026-11-01T00:00Z/2026-11-03T06:00Z",
+   "source": "ssh pt-cp journalctl -u 'platinum-control-plane@*' --since 2026-11-01 | grep -ci 'internal-costs err' (52; first 2026-11-02 20:54:36, every ~11 min since); region_state internal_costs.host_commands = 2026-10-31 22:35:20, updated 2026-11-02 14:22:48 (read-only psql)"
+  },
+  {
+   "name": "prod: one-day rollup read (the old step), read-only EXPLAIN ANALYZE",
+   "unit": "s",
+   "before": 25,
+   "after": null,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-03T06:00Z/2026-11-03T06:30Z",
+   "source": "scratchpad regress/q-rollup.sql on pt-cp (SET default_transaction_read_only = on; statement_timeout 25s): cancelled at 25 s, did not finish"
+  },
+  {
+   "name": "prod: one-hour window (the new step), read-only EXPLAIN ANALYZE, warm",
+   "unit": "ms",
+   "before": null,
+   "after": 57.071,
+   "n": 2422,
+   "where": "prod",
+   "window": "2026-11-03T06:30Z/2026-11-03T06:45Z",
+   "source": "scratchpad regress/q-roll1h.sql on pt-cp: host_commands created 2026-10-31 22:35-23:35 joined to sandboxes and volumes, 2,422 rows; first (cold) run 4,166 buffer reads"
+  },
+  {
+   "name": "local: rollup window buffers, 232k host_commands at prod's rate, without vs with host_commands_finished_idx",
+   "unit": "buffers",
+   "before": 13648,
+   "after": 1992,
+   "n": 232000,
+   "where": "local",
+   "source": "scratchpad scanbench/rollup-ab.sql in one rolled-back transaction on Postgres 16 (pt-pg16-int): Parallel Seq Scan 13,648 shared hits, 31.3 ms -> Index Scan on host_commands_finished_idx 1,992, 0.96 ms"
+  },
+  {
+   "name": "prod: prewarm pass buffer reads spent in the dedicated-pool probe",
+   "unit": "buffers",
+   "before": 2119,
+   "after": null,
+   "n": 2199,
+   "where": "prod",
+   "window": "2026-11-03T06:00Z/2026-11-03T06:30Z",
+   "source": "scratchpad regress/q-prewarm2.sql on pt-cp (read-only EXPLAIN ANALYZE of the prewarm candidate query): SubPlan on sandboxes_template_created_idx, 57 loops, Rows Removed by Filter 126, read=2119 of the pass's read=2199; 1,441 ms"
+  },
+  {
+   "name": "local: dedicated-pool probe buffers, 60 templates, without vs with sandboxes_template_created_pool_idx",
+   "unit": "buffers",
+   "before": 23178,
+   "after": 338,
+   "n": 60,
+   "where": "local",
+   "source": "scratchpad scanbench/pool-ab.sql in one rolled-back transaction on Postgres 16: Index Scan + Filter (126 removed per probe) 61.6 ms -> Index Only Scan, placed_pool in Index Cond, 0 heap fetches, 3.7 ms"
+  }
+ ],
+ "tests": [
+  {
+   "id": "src/internalCosts.int.test.ts: a step rolls at most an hour of finish time; catch-up is capped and reports it is behind",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/internalCosts.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with MAX_WINDOW set back to 1 day: behind false and commands 1 on the first step (Expected behind true, commands 0)"
+  },
+  {
+   "id": "src/internalCosts.int.test.ts: a derivation re-enqueued every 45 s for 5 h shows up against its org",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/internalCosts.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with MAX_WINDOW set back to 1 day the 7-day backfill finished in 7 steps: Expected >= 168, Received 7"
+  },
+  {
+   "id": "src/internalCostsIndex.test.ts: a rollup step is at most an hour; the window filters on finished_at, which the new index holds",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/internalCostsIndex.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with MAX_WINDOW set back to 1 day: 'a rollup step is at most an hour of finish time' fails"
+  },
+  {
+   "id": "src/templatePrewarmIndex.test.ts: the dedicated-pool probe filters on the columns sandboxes_template_created_pool_idx holds",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/templatePrewarmIndex.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "without the migration file the read throws ENOENT"
+  },
+  {
+   "id": "templatePrewarm*.int + poolFence.background.int + db/lint-migrations",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/templatePrewarm*.int.test.ts src/poolFence.background.int.test.ts src/db/lint-migrations.test.ts",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "pass either way: they guard the prewarm behaviour and the hand-lane rules (48 + 11 + 17)"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "preprod-gate",
+   "commit": "f3b2862b7ccf937b83d0ded763c5ac19418a5d70",
+   "run_id": "f3b2862b7ccf-20261103T061304Z",
+   "verdict": "PASS",
+   "reference": "a355e059b989-20261103T043504Z",
+   "giga": "5a7f32487f34",
+   "tests": {
+    "pass": 213,
+    "fail": 0,
+    "not_run": 0,
+    "skipped": 1,
+    "total": 214,
+    "tiers": {
+     "light": {
+      "checks": 142,
+      "pass": 142,
+      "fail": 0,
+      "skip": 0
+     },
+     "heavy": {
+      "checks": 68,
+      "pass": 67,
+      "fail": 0,
+      "skip": 1
+     },
+     "destructive": {
+      "checks": 4,
+      "pass": 4,
+      "fail": 0,
+      "skip": 0
+     }
+    }
+   },
+   "latency_p50_ms": {
+    "client.create": {
+     "candidate": 1168,
+     "reference": 1179,
+     "state": "steady"
+    },
+    "client.start": {
+     "candidate": 114,
+     "reference": 117,
+     "state": "steady"
+    },
+    "client.stop": {
+     "candidate": 394,
+     "reference": 361,
+     "state": "steady"
+    },
+    "host.create": {
+     "candidate": 1157,
+     "reference": 1169,
+     "state": "steady"
+    },
+    "host.start": {
+     "candidate": 99,
+     "reference": 102,
+     "state": "steady"
+    },
+    "boot.waitGuestReady": {
+     "candidate": 1102,
+     "reference": 1108,
+     "state": "steady"
+    }
+   },
+   "detail": "213/214 dynamic tests pass, 0 fail, 0 not run; 6/6 latency steps steady or better against a355e059b989-20261103T043504Z",
+   "source": "research_notes/autoeng-loop/preprod/preprod-gate.sh f3b2862b7ccf937b83d0ded763c5ac19418a5d70 (bench CP: /var/lib/giga/preprod/f3b2862b7ccf-20261103T061304Z/metrics.json)"
+  },
+  {
+   "kind": "ci",
+   "commit": "f3b2862b7ccf937b83d0ded763c5ac19418a5d70",
+   "result": "pass",
+   "detail": "local run of the api unit suite on this head: every failure also fails on the unmodified base or passes on rerun (filesWatch, vol/files, invmAgent.session; tcpIngress 1 of 2); internalCosts.int 4/4, templatePrewarm*.int 48/48",
+   "source": "cd apps/api && find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | PT_SKIP_INT_TESTS=1 bash scripts/test-files.sh $SCRATCH/api-unit-bg3 6; the four files rerun on the base with the change removed"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "prod effect",
+   "why": "needs merge, the hand-lane migrations at deploy, and promotion; then: 0 'internal-costs err' lines, the cursor within one cycle of now, and the prewarm query's buffers in a read-only EXPLAIN"
+  }
+ ],
+ "rollback": "Revert the commit on main. The two indexes are expand-only and harmless to keep; drop them CONCURRENTLY in a later contract migration if wanted."
+}

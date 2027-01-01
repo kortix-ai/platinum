@@ -1,0 +1,83 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "runners-host-bundle",
+  "pr": 3689,
+  "commit": "600725d5bc8a092fa091bf67c42ca71a26371e46",
+  "claim": "Runner VMs boot from a Platinum-built Ubuntu 24.04 runner template, and a host-side actions/cache service serves a job only its own org and repository's cache.",
+  "metrics": [
+    {
+      "name": "Ubuntu 24.04 x64 runner templates ready on the dev deployment",
+      "unit": "templates",
+      "before": 0,
+      "after": 1,
+      "n": 1,
+      "where": "dev",
+      "source": "dev rig control plane :3592: platinum-runner-2404-2.338.0-22.23.3-d217b811 (tpl_01M819AXC6Y9GNBAGDW3X8V66S) built by apps/api/scripts/runner-images.ts; readyRunnerTemplates() against the rig database returns 2404 -> that template"
+    },
+    {
+      "name": "cross-tenant blob URL replays that succeeded",
+      "unit": "requests",
+      "after": 0,
+      "n": 500,
+      "where": "local",
+      "source": "apps/runner-cache test suite: 500 attempts with other repo, other org, other sandbox, forged, expired and guessed URLs"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_runners.py::runners.image_boots",
+      "kind": "giga",
+      "command": "the check run against the dev rig control plane :3592: boots a sandbox from the newest ready 24.04 runner template and checks /opt/ci/image.json, config.sh --version 2.338.0, docker/buildx/compose/git-lfs/node/go/java/python/gh, the Node tool cache, and run-job.sh refusing empty stdin (15.1 s); sandbox deleted after",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "no runner template exists on main's dev deployment: the check skips"
+    },
+    {
+      "id": "apps/runner-cache (bun test)",
+      "kind": "integration",
+      "command": "cd apps/runner-cache && bun test: 83/83 (conformance with the real @actions/cache under Node, the ported protocol suite, cross-org and replay tests)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "apps/runner-cache does not exist on main"
+    },
+    {
+      "id": "apps/api/src/runners/cacheBinding.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test ./src/runners/cacheBinding.int.test.ts on a fresh migrated Postgres 16: 10/10",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the binding route does not exist on main"
+    },
+    {
+      "id": "apps/api/src/runners/images/recipe.test.ts, run-job.test.ts",
+      "kind": "unit",
+      "command": "bun test both files: 2/2 and 2/2",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the recipe does not exist on main"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "600725d5bc8a092fa091bf67c42ca71a26371e46",
+      "result": "pass",
+      "detail": "api typecheck exit 0; runner image tests 4/4; cacheBinding.int 10/10; hostConfinement 58/58; runner-cache 83/83 (one flaky failure in one of three runs) and its typecheck; infra/ci 127/127; install-runner-cache test passes",
+      "source": "cd apps/api && bunx tsc --noEmit -p . && bun test per file; cd apps/runner-cache && bun test && bunx tsc --noEmit -p .; bun test infra/ci; bash infra/test/install-runner-cache.test.sh"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a real job's actions/cache save and restore on a runner VM",
+      "why": "upstream actions/runner ignores a custom results URL; the cache is unused until the runner image carries a build that honours it"
+    },
+    {
+      "what": "Ubuntu 22.04 and arm64 runner templates",
+      "why": "22.04 is defined but not built yet; no Platinum host runs arm64"
+    }
+  ],
+  "rollback": "git revert of the PR; no migration, and the cache service is not enabled on any host",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3689"
+  ]
+}

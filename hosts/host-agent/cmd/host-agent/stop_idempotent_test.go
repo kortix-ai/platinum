@@ -1,7 +1,6 @@
 package main
 
 import (
-	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
@@ -40,8 +39,8 @@ func TestStopIdempotentNotRunning(t *testing.T) {
 }
 
 // TestStopWedgedForceKillsAndTerminalizes proves the wedged-CH branch: a jaildir
-// with an api.sock present but an unresponsive CH (ch-remote can't talk to it,
-// even after retries) is a GENUINELY wedged VM. The old behavior returned a hard
+// whose hypervisor runs but does not answer (ch-remote can't talk to it, even
+// after retries) is a GENUINELY wedged VM. The old behavior returned a hard
 // error and left the box stuck-unstoppable (relying on a CP backstop that just
 // re-enqueued the same failing stop — the observed sbx_01KX3PPS wedge). The new
 // behavior FORCE-TERMINATES: SIGKILL the CH, release its tap/ip, keep the disk,
@@ -49,34 +48,26 @@ func TestStopIdempotentNotRunning(t *testing.T) {
 // The end state is NOT stuck-unstoppable and NOT the already-stopped sentinel,
 // and the box's leaked IP slot is reclaimed.
 func TestStopWedgedForceKillsAndTerminalizes(t *testing.T) {
-	prev := dataRoot
-	dataRoot = t.TempDir()
-	defer func() { dataRoot = prev }()
-
+	withPool(t, t.TempDir())
 	id := "sbx_wedged_test"
 	jail := filepath.Join(dataRoot, "vms", id)
-	if err := os.MkdirAll(filepath.Join(jail, "stop-snap"), 0o755); err != nil {
+	if err := os.MkdirAll(jail, 0o755); err != nil {
 		t.Fatalf("mkdir jail: %v", err)
 	}
-	// Create a bare api.sock FILE (not a live listening socket) so os.Stat finds
-	// it but ch-remote fails on every retry → the wedged-CH force-kill branch.
+	// A bare api.sock FILE (not a live listening socket): os.Stat finds it, and
+	// ch-remote fails on every retry → the wedged-CH force-kill branch.
 	if err := os.WriteFile(filepath.Join(jail, "api.sock"), []byte{}, 0o600); err != nil {
 		t.Fatalf("write api.sock: %v", err)
 	}
-	// A prior stop-meta records the tap+ip this wedged CH holds. findCHPidForSock
-	// finds no real CH (the socket is a plain file), so the force-kill helper falls
-	// back to this meta to reclaim the network slot — the exact leak we must avoid.
+	// The address it holds stands in its own argv; the look at the agent's start
+	// reserved it.
 	const ip = "10.42.7.9"
 	ipIdx := (7 << 8) | 9
-	mb, _ := json.Marshal(stopSnapMeta{IP: ip, Tap: "pt-tap-777", Mac: "02:42:00:00:07:09"})
-	if err := os.WriteFile(filepath.Join(jail, "stop-snap", "stop-meta.json"), mb, 0o644); err != nil {
-		t.Fatalf("write stop-meta: %v", err)
-	}
-	// Simulate the leaked IP slot the wedged box is holding.
+	pid := startJailCH(t, jail, jailCHArgs(ip)...)
 	ipMu.Lock()
 	usedIPs[ipIdx] = true
+	liveHeldIP[ipIdx] = struct{}{}
 	ipMu.Unlock()
-	defer func() { ipMu.Lock(); delete(usedIPs, ipIdx); ipMu.Unlock() }()
 
 	err := pauseAndSave(id)
 	if err != nil {
@@ -86,6 +77,9 @@ func TestStopWedgedForceKillsAndTerminalizes(t *testing.T) {
 	// case; a wedged VM took a real force-kill.
 	if errors.Is(err, errAlreadyStopped) {
 		t.Fatalf("a wedged VM (api.sock present) must not resolve via the already-stopped sentinel")
+	}
+	if !processGone(pid) {
+		t.Fatalf("the wedged hypervisor still runs")
 	}
 	// The leaked IP slot must be reclaimed — no stuck resources.
 	ipMu.Lock()
@@ -104,47 +98,35 @@ func TestStopWedgedForceKillsAndTerminalizes(t *testing.T) {
 // TestStopTransientRecoveryRetries proves the retry loop that fixes the observed
 // transient-under-load failure (sbx_01KX3PPS): a single ch-remote info returning
 // exit 1 must not immediately declare the box unstoppable. This asserts the
-// retry+backoff scaffolding is present in pauseAndSave (3 attempts, ~750ms) so a
+// retry+backoff scaffolding is present in vmToStop (3 attempts, ~750ms) so a
 // transient probe failure gets a real chance to recover before any force-kill.
 func TestStopTransientRecoveryRetries(t *testing.T) {
 	src, err := os.ReadFile("pause.go")
 	if err != nil {
 		t.Fatalf("read pause.go: %v", err)
 	}
-	body := string(src)
-	i := strings.Index(body, "func pauseAndSave(")
-	if i < 0 {
-		t.Fatalf("pauseAndSave not found")
-	}
-	// Slice the whole function rather than a fixed byte window: the window was
-	// 4000 bytes, and a few added comment lines were enough to push the
-	// force-kill call out of it, which would have let this guard pass on code
-	// that no longer force-kills at all.
-	seg := body[i:]
-	if j := strings.Index(seg[1:], "\nfunc "); j >= 0 {
-		seg = seg[:j+1]
-	}
+	seg := funcBody(t, string(src), "func vmToStop(")
 	if !strings.Contains(seg, "attempt <= 3") {
-		t.Fatalf("pauseAndSave recovery must retry (3 attempts) before declaring a box unstoppable")
+		t.Fatalf("a stop's recovery must retry (3 attempts) before declaring a box unstoppable")
 	}
 	if !strings.Contains(seg, "time.Sleep(750 * time.Millisecond)") {
-		t.Fatalf("pauseAndSave retry must back off (~750ms) between attempts")
+		t.Fatalf("a stop's retry must back off (~750ms) between attempts")
 	}
-	if !strings.Contains(seg, "forceKillWedgedCHFromDisk(sandboxID)") {
-		t.Fatalf("pauseAndSave must force-terminate (not hard-error) a genuinely wedged CH after retries")
+	if !strings.Contains(seg, "endVM(sandboxID, true,") {
+		t.Fatalf("a stop must force-terminate (not hard-error) a genuinely wedged CH after retries")
 	}
 	// ...but "force-terminate, don't hard-error" holds only when the kill
 	// actually killed it. A hypervisor that outlives SIGKILL leaves the VM
 	// RUNNING, and reporting 'stopped' there is what frees a live VM's address
 	// into the pool. The force-kill's error must be propagated, not discarded.
-	if !strings.Contains(seg, "return killErr") {
-		t.Fatalf("pauseAndSave must return the force-kill's error when the hypervisor survived SIGKILL, " +
+	if !strings.Contains(seg, "return nil, kerr") {
+		t.Fatalf("a stop must return the force-kill's error when the hypervisor survived SIGKILL, " +
 			"instead of reporting a stop that did not happen")
 	}
 	// The genuinely-gone (no api.sock) path must still be the idempotent sentinel,
 	// not a force-kill — guard we didn't regress the errAlreadyStopped no-op.
 	if !strings.Contains(seg, "errAlreadyStopped") {
-		t.Fatalf("pauseAndSave must keep the already-stopped sentinel for a truly-gone box")
+		t.Fatalf("a stop must keep the already-stopped sentinel for a truly-gone box")
 	}
 }
 
@@ -213,7 +195,7 @@ func TestStopOwnershipRevalidatedAfterUploadLock(t *testing.T) {
 	pauseAt := strings.Index(body, "func pauseAndSave(")
 	mutateAt := -1
 	if pauseAt >= 0 {
-		if i := strings.Index(body[pauseAt:], `os.RemoveAll(snapDir)`); i >= 0 {
+		if i := strings.Index(body[pauseAt:], `trashStopSnapDir(sandboxID, snapDir)`); i >= 0 {
 			mutateAt = pauseAt + i
 		}
 	}

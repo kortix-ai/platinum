@@ -1,0 +1,11 @@
+[Unit]
+Description=Platinum volume block sweep failure alert
+# Triggered by platinum-vol-sweep.service's OnFailure= when a run enters the
+# failed state. Same helper and env files as platinum-cas-gc-alert.service.
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/platinum.env
+EnvironmentFile=-/etc/platinum/alert.env
+EnvironmentFile=-/etc/platinum/host.env
+ExecStart=/bin/sh /opt/platinum/infra/scripts/onfailure-alert.sh platinum-vol-sweep

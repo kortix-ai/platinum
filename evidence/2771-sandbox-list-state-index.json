@@ -1,0 +1,66 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "sandbox-list-state-index",
+ "pr": 2771,
+ "commit": "1a3170c37ce082024af2832408bedb7cb3cea650",
+ "claim": "A state-filtered GET /v1/sandboxes page walks an (org_id, state, created_at DESC, id DESC) index in list order; a list of 5 s or more logs its parameters.",
+ "metrics": [
+  {
+   "name": "prod: id page of org ETZ3FV, state=archived LIMIT 200 OFFSET 10000",
+   "unit": "ms",
+   "before": 1806,
+   "n": 1,
+   "where": "prod",
+   "window": "2026-11-05T00:37Z",
+   "source": "read-only EXPLAIN (ANALYZE, BUFFERS): Bitmap Heap Scan of 51,736 rows / 28,094 heap blocks (27,404 read), top-N sort of 10,200 rows; the unfiltered page at offset 40,000 is an index-only scan, 206 ms"
+  },
+  {
+   "name": "prod: Kortix GET /v1/sandboxes over 4 s, 7 h",
+   "unit": "count",
+   "before": 21,
+   "n": 463,
+   "where": "prod",
+   "window": "2026-11-04T17:45Z/2026-11-05T00:45Z",
+   "source": "pt-cp journal [req] lines (read-only): bursts 23:28-23:31 and 00:31-00:33, two 503s at the 30 s statement timeout (57014) at 23:31:25 and 00:31:25"
+  },
+  {
+   "name": "local: page buffers, state=archived LIMIT 200 OFFSET 5000 (20,000 archived rows)",
+   "unit": "blocks",
+   "before": 634,
+   "after": 112,
+   "n": 1,
+   "where": "local",
+   "source": "sandboxListStateIndex.int.test.ts generic plan with EXPLAIN (ANALYZE, BUFFERS): without the index sandboxes_org_live_count_idx bitmap + sort; with it an index-only range of sandboxes_org_state_created_idx"
+  }
+ ],
+ "tests": [
+  {
+   "id": "sandboxListStateIndex.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/sandboxListStateIndex.int.test.ts (Postgres 16, the real migration applied)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with the index dropped the deep archived page plans through sandboxes_org_live_count_idx and touches 634 page buffers (bound 300): 2 of 4 fail"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "1a3170c37ce082024af2832408bedb7cb3cea650",
+   "result": "pass",
+   "detail": "sandboxListStateIndex.int 4/4 (2/4 fail without the index), tsc --noEmit clean, migration lint clean (239 files)",
+   "source": "local bun test against pt-pg16-int (Postgres 16), Bun 1.3.14"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "prod state=archived page time and [list-slow] lines after the index is built",
+   "why": "the hand lane builds it CONCURRENTLY at deploy; measured on prod then"
+  },
+  {
+   "what": "dynamic test (giga) for a deep state-filtered list",
+   "why": "lane orgs hold hundreds of sandboxes, so a state-filtered page is fast with or without the index; the change is a plan change, proven by the generic-plan test"
+  }
+ ],
+ "rollback": "Revert the PR (the [list-slow] line goes); DROP INDEX CONCURRENTLY sandboxes_org_state_created_idx to reclaim its space."
+}

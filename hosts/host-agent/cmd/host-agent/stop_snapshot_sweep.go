@@ -116,7 +116,7 @@ func reportSnapshotStateQuarantined(jailDir, broken, reason string, size int64) 
 	req.Header.Set("Authorization", "Bearer "+bearerToken())
 	req.Header.Set("Content-Type", "application/json")
 	go func() {
-		resp, err := (&http.Client{Timeout: 30 * time.Second}).Do(req)
+		resp, err := (&http.Client{Transport: cpTransport, Timeout: 30 * time.Second}).Do(req)
 		if err != nil {
 			log.Printf("[host-agent] sandbox %s: could not report quarantined snapshot state: %v", sandboxID, err)
 			return

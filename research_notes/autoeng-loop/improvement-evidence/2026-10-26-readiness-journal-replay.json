@@ -1,0 +1,26 @@
+{
+  "exit": 0,
+  "stdout": "{\"journal_bytes\": 161120, \"journal_sha256\": \"74c53b096a5bdf08e72d082f58934ceada75404a9fc0dbf1000269dd1bf0900c\", \"record_classes\": {\"PASS\": 34, \"UNQUALIFIED\": 9}, \"records\": 43, \"references\": 206, \"unique_evidence_files\": 68}\n",
+  "stderr": "",
+  "unchanged_prefix": {
+    "records": 42,
+    "bytes": 157349,
+    "sha256": "cd70663a5d8d1b70f741e236cc098235902623bd1b00723a5b32907fd26092b9",
+    "byte_for_byte_unchanged": true
+  },
+  "journal": {
+    "records": 43,
+    "bytes": 161120,
+    "sha256": "74c53b096a5bdf08e72d082f58934ceada75404a9fc0dbf1000269dd1bf0900c"
+  },
+  "archive_integrity": {
+    "archive_sha256": "792c667206a2f15c01927e29540d093df9cf73c73299ec9858b7d3be0ee6285d",
+    "archive_bytes": 194432,
+    "members_replayed": 26,
+    "source_production_files_match_actual_HTTP_fingerprints": true,
+    "before_HTTP": 202,
+    "after_HTTP": 200,
+    "qualification": "archive integrity and exact scoped source binding, not a second experiment or global performance claim"
+  },
+  "scope": "scoped historical events and references, not43independent wins or all-live certification"
+}

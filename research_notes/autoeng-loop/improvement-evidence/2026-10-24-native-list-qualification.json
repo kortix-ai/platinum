@@ -1,0 +1,336 @@
+{
+  "classification": "UNQUALIFIED_NO_PRODUCT_CODE_SHIPPED",
+  "comparisons": {
+    "local_30s_corrected_same_source": {
+      "all_six_sustained_native_windows_qualified": true,
+      "optimization_credit": false,
+      "precision": [
+        {
+          "condition": "quiet",
+          "epoch_values_ns": [
+            "18749445",
+            "19981252"
+          ],
+          "guard": "max * 100 <= min * 102",
+          "metric": "primary_scheduled_p95_ns",
+          "within_two_percent": false
+        },
+        {
+          "condition": "same",
+          "epoch_values_ns": [
+            "17882496",
+            "58345579"
+          ],
+          "guard": "max * 100 <= min * 102",
+          "metric": "primary_scheduled_p95_ns",
+          "within_two_percent": false
+        },
+        {
+          "condition": "same",
+          "epoch_values_ns": [
+            "8439121",
+            "17269733"
+          ],
+          "guard": "max * 100 <= min * 102",
+          "metric": "writer_scheduled_p95_ns",
+          "within_two_percent": false
+        },
+        {
+          "condition": "foreign",
+          "epoch_values_ns": [
+            "22392853",
+            "20511833"
+          ],
+          "guard": "max * 100 <= min * 102",
+          "metric": "primary_scheduled_p95_ns",
+          "within_two_percent": false
+        },
+        {
+          "condition": "foreign",
+          "epoch_values_ns": [
+            "8681190",
+            "8655609"
+          ],
+          "guard": "max * 100 <= min * 102",
+          "metric": "writer_scheduled_p95_ns",
+          "within_two_percent": true
+        }
+      ],
+      "retries": 0,
+      "scope": "Identical-source two-epoch 30s native request calibration after a previously retained unscored5s compatibility smoke; no guest/fleet/full-bank proof. Original disqualified V1 remains unchanged.",
+      "statistical_win": false,
+      "status": "PRECISION_NOT_QUALIFIED"
+    },
+    "local_30s_initial_collector": {
+      "fix": "New fail-fast CLI/output/warmup identity preflight rejects actual old plan before any native process, accepts corrected new plan.",
+      "reason": "Composite epoch/condition supplied as CLI epoch duplicated the condition in output filename. Original PA061C1-quiet-quiet remains unchanged. No complete comparison or score.",
+      "retained_compatibility": "Separate unscored5s500HTTP/100write smoke passed; not pooled into30s data.",
+      "retry_or_rescore": false,
+      "status": "INVALID_COLLECTOR_IDENTITY"
+    },
+    "local_5s_same_source": {
+      "all_six_native_windows_qualified": true,
+      "optimization_credit": false,
+      "precision": [
+        {
+          "condition": "quiet",
+          "epoch_values_ns": [
+            "16625510",
+            "16638891"
+          ],
+          "guard": "max * 100 <= min * 102",
+          "metric": "primary_scheduled_p95_ns",
+          "within_two_percent": true
+        },
+        {
+          "condition": "same",
+          "epoch_values_ns": [
+            "41511470",
+            "19810577"
+          ],
+          "guard": "max * 100 <= min * 102",
+          "metric": "primary_scheduled_p95_ns",
+          "within_two_percent": false
+        },
+        {
+          "condition": "same",
+          "epoch_values_ns": [
+            "12007839",
+            "7764404"
+          ],
+          "guard": "max * 100 <= min * 102",
+          "metric": "writer_scheduled_p95_ns",
+          "within_two_percent": false
+        },
+        {
+          "condition": "foreign",
+          "epoch_values_ns": [
+            "16816836",
+            "18766907"
+          ],
+          "guard": "max * 100 <= min * 102",
+          "metric": "primary_scheduled_p95_ns",
+          "within_two_percent": false
+        },
+        {
+          "condition": "foreign",
+          "epoch_values_ns": [
+            "7807281",
+            "7219894"
+          ],
+          "guard": "max * 100 <= min * 102",
+          "metric": "writer_scheduled_p95_ns",
+          "within_two_percent": false
+        }
+      ],
+      "retries": 0,
+      "scope": "Identical-source two-epoch local native request calibration only; no guest/fleet/full-bank proof. Original disqualified V1 remains unchanged.",
+      "statistical_win": false,
+      "status": "PRECISION_NOT_QUALIFIED"
+    },
+    "v1": {
+      "baseline_writer_same_p95_ns": "7513703",
+      "candidate_route_sha256": "39a89683dca45b6d992d1fe3721b8ed1de55353816332e6b80b282642bb0beae",
+      "candidate_writer_same_p95_ns": "7785997",
+      "completed_windows": [
+        "A1-quiet",
+        "A1-same",
+        "A1-foreign",
+        "B1-quiet",
+        "B1-same"
+      ],
+      "guard": "candidate*100<=reference*102",
+      "guard_passed": false,
+      "not_executed": [
+        "B1-foreign",
+        "A2",
+        "B2"
+      ],
+      "optimization_credit": false,
+      "primary_score": null,
+      "source_removed": true,
+      "status": "DISQUALIFIED_FIRST_WRITER_GUARD_FAILURE"
+    }
+  },
+  "native_linux": {
+    "resources": "Parent3CPU4GiB on shared4CPU8GiB bench host; childrenPG/API2CPU2GiB,driver1CPU2GiB. No external network/ports/proxy inheritance; existing twinlock and release-priority/deadline guards.",
+    "retries_or_rescores": 0,
+    "runtime": "Nativex86_64 Podman4.9.3, immutable Bun1.4.2/PG16.15; complete184schema and same fixture.",
+    "setup_a": {
+      "actual_cause": "Image temporary Unix-socket PostgreSQL passed socket readiness, then stopped before final TCP service; first migration failed while shutting down.",
+      "fix": "ActualTCP127.0.0.1 readiness, same deadline/no migration retries.",
+      "native_api_results": 0,
+      "owned_cleanup_returncodes": [
+        0,
+        0
+      ],
+      "status": "INVALID_PRECOLLECTION_READY_SOCKET_RACE"
+    },
+    "setup_b": {
+      "actual_runtime": "Bun1.4.2/linux/x64; PG16.15 (Debian16.15-1.pgdg13+2),184migrations+fixture valid.",
+      "fix": "Query native integer server_version_num and require exact160015; retain full vendor string, no wording repin or different binary.",
+      "native_api_results": 0,
+      "owned_cleanup_returncodes": [
+        0,
+        0
+      ],
+      "status": "INVALID_PRECOLLECTION_VENDOR_STRING_GATE"
+    },
+    "setup_c": {
+      "attempted_condition": "LZ061C1-quiet",
+      "finished_windows": 1,
+      "qualified_native_windows": 0,
+      "failed_window": {
+        "completed_http": 1582,
+        "dispatched_http": 1582,
+        "failure_categories": {
+          "all 3000 scheduled HTTP completed": 1,
+          "http:*:bounded-backlog": 1418,
+          "primary-*: response hard budget 1s": 1535
+        },
+        "failure_count": 2954,
+        "qualified": false,
+        "scheduled_http": "3000",
+        "score": null,
+        "unsent_http": 1418
+      },
+      "http_integrity": {
+        "body_bytes": 131054724,
+        "files": 3,
+        "records": 1668,
+        "status_counts": {
+          "200": 1665,
+          "400": 1,
+          "404": 2
+        }
+      },
+      "initial_http_observations": 32,
+      "initial_list_variants": 20,
+      "interpretation": "Client/backlog/response-budget failures invalidate measurement. No byte/oracle mismatch is inferred, no product SLA/fleet failure claimed and no load/deadline weakened.",
+      "native_state_and_audit_restored": true,
+      "not_executed": "Remaining five windows; no same-source A/A precision verdict.",
+      "owned_cleanup_returncodes": [
+        0,
+        0
+      ],
+      "status": "INVALID_DECLARED_LOAD_NOT_SUSTAINED",
+      "warmup_http_observations": 50
+    }
+  },
+  "preservation": {
+    "archive_builder_deviation": "An initial builder path-resolution step read TMPDIR; no environment payload was archived. This is not a claim of zero incidental environment lookup.",
+    "frozen_c8_after": {
+      "files": 89,
+      "sha256": "1e6070c76e2b64de9dddd853342c6439f787ff6fc8ad01a8e43d87aaf1863966"
+    },
+    "linux_supplement": {
+      "bytes": 1613492,
+      "path": "research_notes/autoeng-loop/improvement-evidence/2026-10-24-native-list-linux-evidence.tar.xz",
+      "raw_member_bytes": 171687444,
+      "sha256": "e4d394e1aa7ab8cacfbceff0dd98d3b518fcf65785efccc4197168efead98cb1",
+      "verified_members": 512
+    },
+    "local_archive": {
+      "archive_bytes": 48783716,
+      "archive_sha256": "7a75810903e5d1f859395de0d366cda1715f0690006e63840c0b12f65441bcbf",
+      "path": "research_notes/autoeng-loop/improvement-evidence/2026-10-24-native-list-local-evidence.tar.xz",
+      "raw_file_bytes": 2616854525,
+      "symlinks": false,
+      "verification": "Parent independently streamed every archived file byte through SHA256 and checked all lengths, names and file/directory types against saved manifest; no extraction or input mutation.",
+      "verified_members": 1873
+    },
+    "local_cleanup": {
+      "anonymous_volume": "188adc463457c396b1d5c9d7b1303cc2e8e97508b2e057ccce5621ec94608122",
+      "anonymous_volume_absence": {
+        "returncode": 1,
+        "stderr": "Error response from daemon: get 188adc463457c396b1d5c9d7b1303cc2e8e97508b2e057ccce5621ec94608122: no such volume\n"
+      },
+      "archive_proof": {
+        "archive_bytes": 48783716,
+        "archive_sha256": "7a75810903e5d1f859395de0d366cda1715f0690006e63840c0b12f65441bcbf",
+        "raw_file_bytes": 2616854525,
+        "symlinks": false,
+        "verification": "Parent independently streamed every archived file byte through SHA256 and checked all lengths, names and file/directory types against saved manifest; no extraction or input mutation.",
+        "verified_members": 1873
+      },
+      "commands": [
+        {
+          "argv": [
+            "docker",
+            "rm",
+            "-f",
+            "-v",
+            "native-list-bun-20261024",
+            "native-list-pg-20261024"
+          ],
+          "returncode": 0,
+          "stderr": "",
+          "stdout": "native-list-bun-20261024\nnative-list-pg-20261024\n"
+        },
+        {
+          "argv": [
+            "docker",
+            "network",
+            "rm",
+            "native-list-owned-20261024"
+          ],
+          "returncode": 0,
+          "stderr": "",
+          "stdout": "native-list-owned-20261024\n"
+        }
+      ],
+      "containers": [
+        {
+          "id": "a56aa31dafc9ed81e707d583707565b31390244bcc6f1b341c30d4763362fd88",
+          "name": "/native-list-bun-20261024"
+        },
+        {
+          "id": "39c836079f4cb4eac043a21f12f7934011acf1f699ec88646f695f06bf42865a",
+          "name": "/native-list-pg-20261024"
+        }
+      ],
+      "network_id": "b59399db24075c2a0f345e781e856218b09528283486fafae2507dc7bdd9d9b5",
+      "scope": "Only owned synthetic native-list local runtime removed after full1873member/2.616GB original-byte archive verification. Frozen C8/readers/producers, private existing worktrees and all raw/source proof remain untouched."
+    },
+    "raw_input_wrappers": "Repeated source/dependency blobs and upload.tar wrappers are not copied again; all unique producer/raw/source bytes and upload hashes are present in the two manifests."
+  },
+  "profile": {
+    "candidate_structure": "V1materialized keys diagnostic214shared hits; one read-only scalar-array diagnostic172hits/onePKscan versus50PKloops. Scalar-array product code was never implemented or shipped; no HTTP timing inference from plan snapshots.",
+    "fixture_rows": 200001,
+    "newer_foreign_live": 80000,
+    "observed_owner": "Baseline wide page plan filters80001newer foreign rows,9632shared hits; existing partial orgCreated index is present, not a missing-index diagnosis.",
+    "pool_live": 1,
+    "schema": "146drizzle+38canonicalops with native ledger index unique/valid/ready",
+    "target_live": 20000,
+    "target_tombstones": 100000
+  },
+  "qualification": {
+    "code_shipped": false,
+    "fleet_qualified": false,
+    "full_bank_qualified": false,
+    "guest_execution": false,
+    "limit": "A qualified complete reference is absent. No rejected candidate, metric optimization or deployment is accepted. Do not pool durations/environments, relabel invalid data, retry candidates to green, infer all tests from repeated requests, or rescore frozenC8.",
+    "metrics": [],
+    "performance_win": false,
+    "score": null,
+    "statistical_win": false
+  },
+  "schema": 1,
+  "source": {
+    "baseline_commit": "061c50b346d177d0c58c2c066079e8a33285f95d",
+    "current_equivalent_product_main": "8806ec97e8ba5fbdcee3d5890930d3344ead3dcd",
+    "product_trees": [
+      {
+        "path": "apps/api",
+        "git_tree_oid": "a5b3710dd5e0c58e3db437d691606ea1dbb0c1ba"
+      },
+      {
+        "path": "apps/edge",
+        "git_tree_oid": "d2f9af4b2cc4b69070055b9d6264d186a2f2f021"
+      }
+    ],
+    "request": "GET /v1/sandboxes?paginated=true&limit=50&regions=local",
+    "route_source_sha256": "bd8f066fcf8f853012fa756b90692894bc22dc9dbdd22ff8bcf4bc92bda9dbd8",
+    "scope": "Actual API sandbox route with fixture AuthCtx and native PostgreSQL/TCP, not public auth/rate-limit, guest, fleet or all-load bank proof."
+  }
+}

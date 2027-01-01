@@ -12,3 +12,5 @@ Every page follows these rules. Edits that break them get rejected.
 8. **No competitor names. No copied phrasing.** Inspired voice, original sentences.
 9. **Tables > prose. ≤3 callouts/page, Warnings only for real footguns.**
 10. **Conventions:** adjacent ts/python/bash fences (synced tabs), `client` as the SDK variable, `PT_API_URL`/`PT_TOKEN`.
+
+11. **Compare pages are the exception to rule 8.** Pages under `docs/compare/` name the products they compare, because the reader asked about them. Every rival fact links the rival's own page with the month it was checked, a 'When to pick X' section says where the rival is the better choice, and no sentence is copied from a rival.

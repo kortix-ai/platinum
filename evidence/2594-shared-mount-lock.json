@@ -1,0 +1,73 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "shared-mount-lock",
+ "pr": 2594,
+ "commit": "ae6aca8d99b6f2e64629ba6cfef9a14a893d469a",
+ "claim": "A second shared mount of one volume no longer waits for the first one's transaction: 7 ms instead of 619 ms behind a 600 ms holder; deletes and root or exclusive mounts still exclude it.",
+ "metrics": [
+  {
+   "name": "int: second shared attach wait behind a 600 ms shared attach transaction",
+   "unit": "ms",
+   "before": 618.9,
+   "after": 7.1,
+   "n": 1,
+   "where": "local",
+   "source": "sharedMountLock.int.test.ts case 1 on Postgres 16: main's rootVolume.ts Received 618.9 (Expected < 300); this commit 7.05"
+  },
+  {
+   "name": "prod: attach of one tenant's shared drive (1,349 live mounts), p50 per request",
+   "unit": "ms",
+   "before": 717,
+   "n": 161,
+   "where": "prod",
+   "window": "2026-11-03T18:00Z/2026-11-03T19:00Z",
+   "source": "pt-cp journal [req] lines (read-only), POST /v1/sandboxes/:id/volumes/%2Fdrives%2Fcompany; 145 detaches p50 430 ms and 42 creates p50 2.0 s on the same drive in that hour; after value is measured once this ships"
+  }
+ ],
+ "tests": [
+  {
+   "id": "sharedMountLock.int.test.ts: a second shared attach of the same volume does not wait for the first one's transaction",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/vol/sharedMountLock.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on main's rootVolume.ts: Expected < 300, Received 618.908 (the exclusive lock queued it)"
+  },
+  {
+   "id": "sharedMountLock.int.test.ts: a delete still waits for a shared attach; a shared attach still waits for a delete or exclusive mount",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/vol/sharedMountLock.int.test.ts",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "both exclusion cases pass on main and here: the change only lets shared holders overlap"
+  },
+  {
+   "id": "mount, volume, attach, delete and root-volume integration files (115)",
+   "kind": "integration",
+   "command": "cd apps/api && bun test, one process per file, one shared Postgres 16",
+   "result": "pass",
+   "fails_without_change": false,
+   "without_change": "723 pass; sweepInfraRetry and sweepShutdown failed only late in the shared-DB run (other files' orgs swept) and pass 7/7 twice alone, before and after sharedMountLock"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "ae6aca8d99b6f2e64629ba6cfef9a14a893d469a",
+   "result": "pass",
+   "detail": "sharedMountLock fails on main (619 ms) and passes here (7 ms); 115 mount/volume int files 723 pass",
+   "source": "cd apps/api && bun test per file"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "prod attach and create p50 on the shared drive after the change",
+   "why": "measured after it ships, from the same journal query"
+  },
+  {
+   "what": "the pre-prod gate on this head",
+   "why": "runs on the staging candidate that carries it"
+  }
+ ],
+ "rollback": "Revert the squash commit on main and promote it: the lock calls go back to exclusive."
+}

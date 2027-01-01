@@ -81,16 +81,35 @@ function remember(key: string, value: unknown): void {
  * @param ttlMs how long a computed value stays servable
  * @param fn    the expensive read; must be side-effect free
  */
-export async function cachedAnalytics<T>(key: string, ttlMs: number, fn: () => Promise<T>): Promise<T> {
+export async function cachedAnalytics<T>(key: string, ttlMs: number, fn: () => Promise<T>, opts: { staleMs?: number } = {}): Promise<T> {
   const hit = cache.get(key);
-  if (hit && Date.now() - hit.at < ttlMs) return hit.value as T;
+  const age = hit ? Date.now() - hit.at : Infinity;
+  if (hit && age < ttlMs) return hit.value as T;
 
   // Someone is already computing this exact key — join them rather than issuing
   // a second copy of the same aggregate. This is the whole point on a database
   // that is already the bottleneck.
   const running = inflight.get(key);
-  if (running) return running as Promise<T>;
 
+  // STALE-WHILE-REVALIDATE (opts.staleMs). Past its TTL but younger than
+  // staleMs, the last value answers at once and ONE background refresh
+  // recomputes it. Without this the first poll after every expiry waited the
+  // whole aggregate on a request: prod 2026-11-03, the admin panel's
+  // capacity.json counted every live sandbox by state (13.9 s cold) behind a
+  // 10 s TTL, so nearly every poll paid it, and two such reads plus
+  // top-orgs.json stalled the request pool 13:34-13:36 (GETs to 30 s).
+  if (hit && opts.staleMs !== undefined && age < opts.staleMs) {
+    if (!running) {
+      refresh(key, fn).catch((e: any) => console.warn(`[analytics] background refresh of ${key} failed: ${e?.message ?? e}`));
+    }
+    return hit.value as T;
+  }
+  if (running) return running as Promise<T>;
+  return refresh(key, fn);
+}
+
+/** Compute `key` once, remember it, and let every concurrent caller share the promise. */
+function refresh<T>(key: string, fn: () => Promise<T>): Promise<T> {
   const p = (async () => {
     try {
       const value = await fn();

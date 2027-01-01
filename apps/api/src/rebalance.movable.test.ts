@@ -45,15 +45,15 @@ import { join } from 'path';
 
 const reconciler = readFileSync(join(import.meta.dir, 'reconciler.ts'), 'utf8');
 
-/** The `movable` SELECT in rebalanceOnce, comments stripped. */
+/** The movable SELECT (rebalanceCandidates), comments stripped. */
 function movableQuery(): string {
   const code = reconciler
     .split('\n')
     .filter((l) => !l.trim().startsWith('//'))
     .join('\n');
-  const i = code.indexOf('const movable = await db.execute(');
+  const i = code.indexOf('export async function rebalanceCandidates(');
   if (i < 0) throw new Error('the rebalancer movable query is gone from reconciler.ts');
-  const end = code.indexOf('REBALANCE_MIGRATIONS_PER_CYCLE', i);
+  const end = code.indexOf('LIMIT ${limit}', i);
   if (end < 0) throw new Error('could not bound the movable query');
   return code.slice(i, end);
 }
@@ -127,7 +127,7 @@ test('rebalance failures stay non-escalating — the fix is selection, not pagin
   // repair — it would page on something with no user impact. The repair is to
   // stop selecting unmovable rows in the first place.
   const code = reconciler.split('\n').filter((l) => !l.trim().startsWith('//')).join('\n');
-  const i = code.indexOf('rebalance: ${s.id} failed (will retry)');
+  const i = code.indexOf('rebalance: ${s.id} failed (skipped for');
   expect(i).toBeGreaterThan(-1);
   const around = code.slice(Math.max(0, i - 300), i + 200);
   expect(around).toContain('console.warn');

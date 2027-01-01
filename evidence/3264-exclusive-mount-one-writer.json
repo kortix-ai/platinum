@@ -1,0 +1,137 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "exclusive-mount-one-writer",
+  "pr": 3264,
+  "commit": "d92d9adcd56202623a436bd15b73032348b2d14e",
+  "claim": "A volume mounted exclusively has one writer, with or without a root volume: a late save of an ended writer queues 0 merges (was 1) and template sandboxes may mount one.",
+  "metrics": [
+    {
+      "name": "merge jobs queued by a late save of an ended exclusive mount whose base is behind the head",
+      "unit": "jobs",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/vol/exclusiveMounts.int.test.ts -t 'late save' (bun 1.4.2, Postgres 16 throwaway db), with commits.ts from origin/main (job state pending, not superseded) and on this commit (failed, superseded)"
+    },
+    {
+      "name": "merge jobs queued by a late save of an ended root disk over a newer head",
+      "unit": "jobs",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/vol/exclusiveMounts.int.test.ts -t \"root disk's late save\" with commits.ts from origin/main and on this commit"
+    },
+    {
+      "name": "exclusive-mount integration tests passing (exclusiveMounts + exclusiveMountsRoutes)",
+      "unit": "tests",
+      "after": 35,
+      "n": 35,
+      "where": "local",
+      "source": "cd apps/api && bun test src/vol/exclusiveMounts.int.test.ts; bun test src/vol/exclusiveMountsRoutes.int.test.ts (bun 1.4.2, throwaway db migrated with db:migrate and migrations/*.sql)"
+    },
+    {
+      "name": "seconds from deleting exclusive holder A to B's create on the same volume succeeding",
+      "unit": "s",
+      "after": 1.1,
+      "n": 1,
+      "where": "bench",
+      "source": "test rig running volgap/integration at 32235b1ab482, org override exclusiveMounts: POST /v1/sandboxes A with an exclusive mount; B refused 409 volume_in_use while A exists; DELETE A; B's POST /v1/sandboxes answered 201 1.1 s after the delete"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/exclusiveMounts.int.test.ts: an ended exclusive mount's late save lands only as its own fast-forward; any other is kept as a side commit, never merged",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/exclusiveMounts.int.test.ts -t 'late save'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "commits.ts from origin/main, test kept: fails at exclusiveMounts.int.test.ts:261, Expected [\"failed\", true], Received [\"pending\", false]: the late save was queued to merge onto the newer head"
+    },
+    {
+      "id": "apps/api/src/vol/exclusiveMounts.int.test.ts: a root disk's late save after its mount ended is kept, never merged over a newer head",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/exclusiveMounts.int.test.ts -t \"root disk's late save\"",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "commits.ts from origin/main, test kept: fails at exclusiveMounts.int.test.ts:315, Expected [\"failed\", true], Received [\"pending\", false]"
+    },
+    {
+      "id": "apps/api/src/vol/exclusiveMounts.int.test.ts: a holder whose host was lost is released by the deleted-sandbox reaper, and its late save then cannot move the head",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/exclusiveMounts.int.test.ts -t 'host was lost'",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "commits.ts from origin/main, test kept: the late save threw VolConflict volume_in_use (409, checkRootWriter), the refusal vold retries for good"
+    },
+    {
+      "id": "apps/api/src/vol/exclusiveMountsRoutes.int.test.ts: template create, holder refusal and retry, snapshot/restore/clone/fork/migrate refusals, start and resume refusals",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/exclusiveMountsRoutes.int.test.ts (10 pass)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent: TestVolResumePullTargetsLeaveExclusiveMountsAlone, TestVolBootPullTargetsAreGitModeMounts",
+      "kind": "unit",
+      "command": "go test -json ./... in the go (hosts/host-agent) CI lane on Linux (run 43111030006), both PASS",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api unit lane, including src/json-builder-cast-guards.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | sort | bash scripts/test-files.sh $HOME/.cache/api-unit-run 8 (bun 1.4.2)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.exclusive_template_one_writer",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target rig --check volume.deep.exclusive_template_one_writer --parallel 1 (org override exclusiveMounts true for the run; 1 pass, 0 fail)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "8fb990815917a9cda6a66f183ebc31e10c6c4946",
+      "result": "pass",
+      "detail": "api-int (every *.int.test.ts on Postgres 16 with MinIO), codegen drift, typecheck and the Go lanes passed on the PR head before the cast fix; api-unit failed there on the JSON builder guard, fixed in a533e1702.",
+      "source": "gh pr checks 3264; https://github.com/kortix-ai/platinum/actions/runs/43111030006"
+    },
+    {
+      "kind": "giga",
+      "commit": "8fb990815917a9cda6a66f183ebc31e10c6c4946",
+      "result": "pass",
+      "detail": "volume.deep.exclusive_template_one_writer: 1 pass, 0 fail on a test rig (control plane plus two hosts, real S3) running branch volgap/integration at 32235b1ab482, which contains this PR's commits through 8fb99081 (not the later SQL cast refactor a533e170): B 409 volume_in_use while A lived, A's snapshot 409, B created and exclusive after A's delete.",
+      "source": "PATCH /internal/admin/org-overrides/$ORG {\"set\":{\"exclusiveMounts\":true}}; python3 verify/giga/giga.py run --target rig --check volume.deep.exclusive_template_one_writer --parallel 1 (check from branch head 7f95ee47, run 20261111T233925-cba8ef); exclusiveMounts unset after"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "host-loss drill on real hosts",
+      "why": "a running template sandbox losing its host while B takes the volume needs a rig build; another worker runs it on a combined rig and has not reported"
+    },
+    {
+      "what": "live-dev eval and the pre-prod gate",
+      "why": "not deployed: the owner merges and deploys"
+    },
+    {
+      "what": "a real stop and memory resume of a template sandbox with an exclusive mount on a host",
+      "why": "needs a rig host running this branch's host-agent; covered here by the integration test of the resume report and by the Go unit test only"
+    },
+    {
+      "what": "volume.deep.exclusive_template_one_writer on the load lane",
+      "why": "ran on the test rig (eval above); the lane run of the PR head is submitted by the bench on its own, and needs the org's exclusiveMounts gate on"
+    }
+  ],
+  "rollback": "Revert the PR's commits. No migration and no new flag; exclusive mounts stay behind the org's exclusiveMounts gate, off by default.",
+  "links": [
+    "docs/volumes.md",
+    "apps/api/src/vol/commits.ts",
+    "apps/api/src/vol/rootVolume.ts"
+  ]
+}

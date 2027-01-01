@@ -1,0 +1,381 @@
+/* ───────────────────────────────────────────────────────────────────────
+ * Platinum landing — the cell grid (page.tsx).
+ *
+ * The page is one column of rows. Each row is gutter · content · gutter, and every one of those is a cell: a dark
+ * card with rounded corners on a lighter ground, 1 px apart, so the ground shows between them as a seam and as a
+ * small diamond where four corners meet. Inner grids (stats, use cases, features, pricing) split a content cell the
+ * same way. The cells are the ONLY rounded thing on the page (the user's call, 2026-11-30): everything inside them,
+ * from buttons to frames to fields, keeps the brand's radius 0.
+ *
+ * Type: Inter for everything; only code keeps the mono face. Section heads are the site rule (.pt-eyebrow +
+ * .pt-section-h), with the eyebrow written "// faq". One accent, violet, marks a
+ * running sandbox and Platinum's own row. Nothing fades in on scroll;
+ * hovers change colour, never position, and a press never moves or scales a control (DESIGN_SYSTEM.md hard rules).
+ * Reduced motion turns every transition and loop off and shows the end state.
+ * ─────────────────────────────────────────────────────────────────────── */
+
+.landing-root.pl-root {
+  --pl-gap: color-mix(in srgb, var(--pt-100) 9%, var(--pt-950));
+  --pl-cell: var(--pt-950);
+  --pl-cell-2: color-mix(in srgb, var(--pt-100) 3%, var(--pt-950));
+  --pl-line: color-mix(in srgb, var(--pt-100) 10%, transparent);
+  --pl-r: 8px;
+  --pl-ease: cubic-bezier(.22, 1, .36, 1);
+  background: var(--pl-gap);
+}
+
+/* the header is a cell too: a rounded card 1px inside the ground on every side, so a 1px seam of the ground runs
+   between it and the hero (the owner's call, 2026-11-30). Sticky, and opaque, so what scrolls under it never shows
+   through the seam. Its Products sheet hangs as a cell of its own. */
+.landing-root.pl-root .pt-site-top { background: var(--pl-gap); border-bottom: 0; isolation: isolate; }
+.landing-root.pl-root .pt-site-top::before {
+  content: ''; position: absolute; inset: 1px; z-index: -1; background: var(--pl-cell); border-radius: var(--pl-r);
+}
+.landing-root.pl-root .pt-site-panel {
+  left: 1px; right: 1px; border: 0; border-radius: var(--pl-r); overflow: clip;
+  /* a 1px seam of the ground on its sides and bottom, so the open sheet reads as its own cell over the page */
+  box-shadow: 0 0 0 1px var(--pl-gap), var(--shadow-lg);
+}
+/* the current page's violet bar sits inside the header's cell, just above the seam */
+.landing-root.pl-root :is(.pt-site-link[aria-current='page'], .pt-site-link[data-current])::after { bottom: 1px; }
+
+/* ── grid ─────────────────────────────────────────────────────────────── */
+.pl-root .pl-grid { display: flex; flex-direction: column; gap: 1px; padding: 0 0 1px; background: var(--pl-gap); }
+/* One text line for the whole page: the header's. The header's content starts at max(24px, (width - 1120px) / 2);
+   a cell starts at max(7px, (width - 1216px) / 2). --pl-px is the difference, so text in any cell, at any width,
+   starts exactly under the logo: 48px on a wide screen, down to 17px where the gutters reach their 6px floor.
+   cqw is the grid's own width (no scrollbar), the same width the header's percentages see. */
+.pl-root .pl-grid { container-type: inline-size; }
+.landing-root.pl-root { --pl-px: clamp(17px, calc(50cqw - 567px), 48px); }
+.pl-root .pl-row { display: grid; grid-template-columns: minmax(6px, 1fr) minmax(0, 1216px) minmax(6px, 1fr); gap: 1px; scroll-margin-top: 61px; }
+/* below 640px the header's content starts at 28px: a 7px gutter, the 1px gap, then 20px inside the cell, so a phone
+   shows the ground around every cell and the text has room (the owner's call, 2026-11-30) */
+@media (max-width: 639px) {
+  .pl-root .pl-row { grid-template-columns: 7px minmax(0, 1fr) 7px; }
+  .landing-root.pl-root { --pl-px: 20px; }
+}
+.pl-root .pl-main { min-width: 0; display: flex; flex-direction: column; gap: 1px; }
+.pl-root .pl-gut { display: flex; }
+.pl-root .pl-gut > .pl-cell { flex: 1; }
+/* a cell clips to its own rounded edge, so nothing inside it squares off a corner */
+.landing-root.pl-root .pl-cell { background: var(--pl-cell); min-width: 0; border-radius: var(--pl-r) !important; overflow: clip; }
+/* a full-bleed row (the hero): one cell edge to edge, rounded and 1px inside the ground like the header above it */
+.pl-root .pl-row-full { background: var(--pl-cell); margin: 0 1px; border-radius: var(--pl-r); overflow: clip; }
+.pl-root :is(.pl-ucs, .pl-afs, .pl-feat-big, .pl-feat-small, .pl-price) { display: grid; gap: 1px; }
+@media (max-width: 640px) { .landing-root.pl-root { --pl-r: 6px; } }
+
+.pl-root .pl-pad { padding: clamp(36px, 5vw, 64px) var(--pl-px); }
+
+/* ── type ─────────────────────────────────────────────────────────────── */
+/* .pl-home is the landing alone (/blog and /contact share .pl-root). Inter everywhere on the landing; only code keeps the mono face (the user's call, 2026-11-30) */
+/* the logo keeps its own wordmark face, so the header is the same on every page */
+.landing-root.pl-home, .landing-root.pl-home :not(pre, code, pre *, code *, .pt-brand-link *) {
+  font-family: var(--font-inter), Inter, system-ui, sans-serif !important;
+}
+.landing-root.pl-home :is(pre, code), .landing-root.pl-home :is(pre, code) * { font-family: var(--font-mono), ui-monospace, monospace !important; }
+.landing-root.pl-root .pl-h1 { margin: 0; font-size: clamp(40px, 5.4vw, 72px); font-weight: 600; line-height: 1.02; letter-spacing: -0.035em; color: var(--pt-100); text-wrap: balance; }
+/* section heads are the site rule (landing.css .pt-eyebrow + .pt-section-h); the landing writes its eyebrows "// faq" */
+.landing-root.pl-home .pt-eyebrow::before { content: '// '; color: var(--pt-accent); }
+.landing-root.pl-root .pt-section-h { max-width: 22em; }
+.landing-root.pl-root .pl-h3 { font-family: var(--font-inter), Inter, system-ui, sans-serif; font-size: 15.5px; font-weight: 500; line-height: 1.35; letter-spacing: -0.01em; color: var(--pt-100); margin: 0; }
+.landing-root.pl-root .pl-dim { color: var(--pt-500); }
+.pl-root .pl-body { margin: 6px 0 0; font-size: 14px; line-height: 1.6; color: var(--pt-400); text-wrap: pretty; }
+.pl-root .pl-body b, .pl-root .pl-cap b, .pl-root .pl-hero-sub b { font-weight: 500; color: var(--pt-100); }
+.landing-root.pl-root .pl-mono { font-size: 12px; color: var(--pt-500); }
+
+/* section head: the heading left, its one line of context right, sharing a baseline */
+.pl-root .pl-head { display: flex; align-items: flex-end; justify-content: space-between; gap: 20px 56px; flex-wrap: wrap; padding: clamp(36px, 5vw, 64px) var(--pl-px) clamp(28px, 3.4vw, 44px); }
+.pl-root .pl-head .pl-lead { margin: 0; max-width: 42ch; font-size: 15px; line-height: 1.6; color: var(--pt-400); text-wrap: pretty; }
+
+/* ── buttons (square, mono, the landing's own) ────────────────────────── */
+.landing-root.pl-root .pl-btn { height: 44px; padding: 0 20px; font-size: 13px; }
+.landing-root.pl-root .pt-btn-secondary.pl-btn { background: var(--pl-cell); }
+
+/* ── hero: the cube on the right, the copy inset in the bottom-left ────── */
+.pl-root .pl-hero {
+  position: relative; isolation: isolate; overflow: hidden;
+  min-height: clamp(600px, calc(100svh - 62px), 900px);
+  display: flex; flex-direction: column; justify-content: flex-end;
+  padding: clamp(32px, 6vw, 80px) 0 clamp(40px, 6.5vw, 88px);
+}
+/* the copy sits in the page's content column, inset from its left edge */
+/* the two frameless bands (hero, stats) take the header's own column, so their text starts under the logo */
+.pl-root .pl-hero-in { width: 100%; max-width: 1168px; margin: 0 auto; padding: 0 24px; }
+@media (max-width: 639px) { .landing-root.pl-root :is(.pl-hero-in, .pl-stx-in) { padding-left: 28px; padding-right: 28px; } }
+.pl-root .pl-hero-canvas { position: absolute; inset: 0; z-index: -2; }
+/* a soft fall-off under the copy so the headline never sits on bright grain */
+.pl-root .pl-hero-shade {
+  position: absolute; inset: 0; z-index: -1; pointer-events: none;
+  background:
+    radial-gradient(70% 62% at 0% 100%, var(--pl-cell) 30%, transparent 72%),
+    linear-gradient(to top, var(--pl-cell) 0%, transparent 28%);
+}
+.pl-root .pl-hero-copy { max-width: 720px; }
+.pl-root .pl-hero-sub { margin: 28px 0 0; max-width: 31em; font-size: 17px; line-height: 1.6; color: var(--pt-400); text-wrap: pretty; }
+.pl-root .pl-hero-cta { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 36px; }
+
+/* ── stats: four figures, a hairline, one sentence. A full-width, frameless band; content in the page column ─ */
+.pl-root .pl-stx { padding: clamp(48px, 7vw, 96px) 0; }
+.pl-root .pl-stx-in {
+  width: 100%; max-width: 1168px; margin: 0 auto; padding: 0 24px;
+  display: flex; align-items: center; gap: clamp(28px, 4vw, 56px);
+}
+.pl-root .pl-stx-nums { flex: 1 1 auto; margin: 0; display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 24px; }
+.pl-root .pl-stx-nums > div { display: flex; flex-direction: column; gap: 8px; }
+.pl-root .pl-stx-nums dd { margin: 0; font-size: clamp(28px, 3vw, 38px); font-weight: 600; line-height: 1; letter-spacing: -0.03em; color: var(--pt-accent); }
+.pl-root .pl-stx-nums dt { font-size: 14px; line-height: 1.4; color: var(--pt-400); }
+.pl-root .pl-stx-note { flex: 0 0 min(40ch, 36%); margin: 0; padding-left: clamp(28px, 4vw, 56px); border-left: 1px solid var(--pl-line); font-size: 16px; line-height: 1.6; color: var(--pt-400); text-wrap: pretty; }
+@media (max-width: 900px) {
+  .pl-root .pl-stx-in { flex-direction: column; align-items: stretch; }
+  .pl-root .pl-stx-nums { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 28px 24px; }
+  .pl-root .pl-stx-note { flex: none; padding: 24px 0 0; border-left: 0; border-top: 1px solid var(--pl-line); }
+}
+
+/* ── quickstart: the code on the left, the live sandbox overlapping its right edge ─ */
+.pl-root .pl-demo { position: relative; padding: 0 var(--pl-px) clamp(36px, 5vw, 64px); }
+.pl-root .pl-demo-frame {
+  display: grid; grid-template-columns: minmax(0, 1fr) 352px; border: 1px solid var(--pl-line); background: var(--pl-cell);
+  mask-image: linear-gradient(to bottom, black 72%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, black 72%, transparent 100%);
+}
+.pl-root .pl-demo-code { min-width: 0; border-right: 1px dashed var(--pl-line); }
+.pl-root .pl-demo-code .pt-code { min-height: 320px; }
+.pl-root .pl-demo-result {
+  position: absolute; top: 24px; right: calc(var(--pl-px) - 8px); width: 340px; z-index: 1;
+  background: var(--pl-cell-2);
+  box-shadow: var(--shadow-xl), 0 0 0 1px var(--shadow-ring-color);
+  /* fades out at its foot, the same way the code frame beside it does */
+  mask-image: linear-gradient(to bottom, black 72%, transparent 100%);
+  -webkit-mask-image: linear-gradient(to bottom, black 72%, transparent 100%);
+}
+.pl-root .pl-win-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 16px 16px 14px; }
+.pl-root .pl-win-name { font-size: 15px; font-weight: 600; letter-spacing: -0.01em; color: var(--pt-100); }
+.pl-root .pl-win-sub { margin-top: 3px; font-size: 12.5px; color: var(--pt-500); }
+.pl-root .pl-badge {
+  display: inline-flex; align-items: center; gap: 6px; height: 24px; padding: 0 9px 0 7px; flex: none;
+  font-size: 12px; font-weight: 500; color: var(--pt-300); background: color-mix(in srgb, var(--pt-100) 7%, transparent);
+}
+.pl-root .pl-badge[data-state='running'] { color: var(--pt-accent); background: color-mix(in srgb, var(--pt-accent) 14%, transparent); }
+.pl-root .pl-badge[data-state='provisioning'] svg { animation: pl-spin .9s linear infinite; }
+@keyframes pl-spin { to { rotate: 360deg; } }
+.pl-root .pl-win-call { margin: 0 16px; padding: 10px 12px; background: var(--pl-cell); box-shadow: inset 0 0 0 1px var(--pl-line); overflow: hidden; }
+.pl-root .pl-win-call code { display: block; font-size: 12px; color: var(--pt-200); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.pl-root .pl-kv { display: grid; grid-template-columns: 88px minmax(0, 1fr); gap: 9px 12px; margin: 0; padding: 16px; font-size: 13px; }
+.pl-root .pl-kv dt { color: var(--pt-500); }
+.pl-root .pl-kv dd { margin: 0; color: var(--pt-200); overflow-wrap: anywhere; }
+.pl-root .pl-boot-steps { list-style: none; margin: 0; padding: 14px 16px; border-top: 1px solid var(--pl-line); display: grid; gap: 10px; }
+.pl-root .pl-boot-steps li { position: relative; display: grid; grid-template-columns: 96px minmax(0, 1fr) auto; gap: 8px; padding-left: 18px; font-size: 12.5px; color: var(--pt-600); transition: color .2s ease; }
+.pl-root .pl-boot-steps li::before { content: ''; position: absolute; left: 0; top: 5px; width: 7px; height: 7px; box-shadow: inset 0 0 0 1px var(--pt-600); transition: background-color .2s ease, box-shadow .2s ease; }
+.pl-root .pl-boot-steps li[data-done] { color: var(--pt-400); }
+.pl-root .pl-boot-steps li[data-done]::before { background: var(--pt-400); box-shadow: none; }
+.pl-root .pl-boot-steps li[data-done] .pl-boot-step-t { color: var(--pt-200); }
+.pl-root .pl-boot-steps li[data-now] .pl-boot-step-t { color: var(--pt-100); }
+.pl-root .pl-boot-steps li[data-now]:last-child::before { background: var(--pt-accent); }
+.pl-root .pl-win-actions { display: grid; grid-template-columns: repeat(3, 1fr); border-top: 1px solid var(--pl-line); }
+.pl-root .pl-win-actions span { display: inline-flex; align-items: center; justify-content: center; gap: 7px; height: 40px; font-size: 12.5px; color: var(--pt-400); }
+.pl-root .pl-win-actions span + span { border-left: 1px solid var(--pl-line); }
+@media (max-width: 960px) {
+  .pl-root .pl-demo-frame { grid-template-columns: 1fr; mask-image: none; -webkit-mask-image: none; }
+  .pl-root .pl-demo-code { border-right: 0; }
+  .pl-root .pl-demo-spacer { display: none; }
+  .pl-root .pl-demo-result { position: relative; top: 0; right: 0; width: auto; margin-top: 12px; mask-image: none; -webkit-mask-image: none; }
+}
+
+/* ── use cases: a stack of labels (the selected one open as a card) beside one isometric scene ─ */
+.pl-root .pl-ux { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); align-items: center; gap: 24px; padding: 0 var(--pl-px) clamp(36px, 5vw, 64px); }
+.pl-root .pl-ux-side { display: flex; align-items: center; gap: 20px; min-height: 420px; }
+.pl-root .pl-ux-list { list-style: none; margin: 0; padding: 0; display: grid; gap: 10px; justify-items: start; flex: 1 1 auto; min-width: 0; }
+.landing-root.pl-root .pl-ux-pill {
+  all: unset; box-sizing: border-box; cursor: pointer; display: inline-flex; align-items: center; gap: 10px; height: 44px; padding: 0 18px 0 14px;
+  font-size: 15px; color: var(--pt-300); box-shadow: inset 0 0 0 1px var(--pl-line); transition: color .15s ease, background-color .15s ease;
+}
+.pl-root .pl-ux-pill svg { color: var(--pt-500); flex: none; }
+@media (hover: hover) and (pointer: fine) { .landing-root.pl-root .pl-ux-pill:hover { color: var(--pt-100); background: var(--pl-cell-2); } }
+.landing-root.pl-root .pl-ux-pill:focus-visible { box-shadow: var(--pt-focus); }
+.pl-root .pl-ux-card {
+  margin: 0; max-width: 400px; padding: 22px 24px; background: var(--pl-cell-2); font-size: 15.5px; line-height: 1.6; color: var(--pt-400); text-wrap: pretty;
+  animation: pl-ux-in .22s var(--pl-ease);
+}
+.pl-root .pl-ux-card strong { font-weight: 500; color: var(--pt-100); }
+@keyframes pl-ux-in { from { opacity: 0; translate: 0 4px; } }
+
+.pl-root .pl-ux-scene { position: relative; aspect-ratio: 16 / 12; min-width: 0; }
+.landing-root.pl-root .pl-ux-piece {
+  all: unset; box-sizing: border-box; cursor: pointer; position: absolute; width: 27%; translate: -50% -50%;
+  opacity: .34; transition: opacity .25s ease;
+}
+.landing-root.pl-root .pl-ux-piece svg { position: static; display: block; width: 100%; height: auto; }
+.landing-root.pl-root .pl-ux-piece[data-on] {
+  opacity: 1;
+  --vox-edge: #8a8a95; --vox-l: #232329; --vox-r: #303038; --vox-t: #45454e;
+  --vox-edge-p: #a8a8b4; --vox-l-p: #34343c; --vox-r-p: #44444e; --vox-t-p: #5b5b66;
+}
+[data-pt-theme='light'] .landing-root.pl-root .pl-ux-piece[data-on] {
+  --vox-edge: #7c7c85; --vox-l: #dedee3; --vox-r: #d2d2d8; --vox-t: #ececf0;
+  --vox-edge-p: #52525b; --vox-l-p: #c8c8cf; --vox-r-p: #bcbcc4; --vox-t-p: #d8d8de;
+}
+/* the selected piece floats: a slow rise and fall, the only moving thing in the scene */
+.pl-root .pl-ux-piece[data-on] svg { animation: pl-ux-float 3.6s ease-in-out infinite; }
+@keyframes pl-ux-float { 0%, 100% { translate: 0 0; } 50% { translate: 0 -7px; } }
+@media (hover: hover) and (pointer: fine) { .landing-root.pl-root .pl-ux-piece:not([data-on]):hover { opacity: .6; } }
+.landing-root.pl-root .pl-ux-piece:focus-visible { box-shadow: var(--pt-focus); }
+@media (max-width: 900px) {
+  .pl-root .pl-ux { grid-template-columns: 1fr; }
+  .pl-root .pl-ux-scene { order: -1; }
+  .pl-root .pl-ux-side { min-height: 0; align-items: flex-start; }
+}
+
+/* ── a computer per agent: five cells, each a small product UI over its title and line ─ */
+.pl-root .pl-afs { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.pl-root .pl-af-wide { grid-column: span 2; }
+@media (max-width: 900px) { .pl-root .pl-afs { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 600px) { .pl-root .pl-afs { grid-template-columns: 1fr; } .pl-root .pl-af-wide { grid-column: auto; } }
+.pl-root .pl-af { padding: 28px var(--pl-px); display: flex; flex-direction: column; }
+.pl-root .pl-af-ui { height: 196px; margin-bottom: 24px; display: grid; place-items: center; }
+.pl-root .pl-af-ui > * { width: 100%; max-width: 380px; }
+.pl-root .pl-af-wide .pl-af-ui > * { max-width: 560px; }
+
+.pl-root .pl-iso { position: relative; display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; padding: 34px 12px 12px; border: 1px dashed var(--pl-line); }
+.pl-root .pl-iso-host { position: absolute; top: 10px; left: 12px; font-size: 10.5px; letter-spacing: .08em; text-transform: uppercase; color: var(--pt-500); }
+.pl-root .pl-iso-vm { display: grid; gap: 9px; padding: 12px; background: var(--pl-cell-2); border: 1px solid var(--pl-line); }
+.pl-root .pl-iso-name { font-size: 12px; color: var(--pt-100); margin-bottom: 2px; }
+.pl-root .pl-iso-row { display: flex; align-items: center; gap: 8px; font-size: 11.5px; color: var(--pt-400); }
+.pl-root .pl-iso-row i { width: 6px; height: 6px; background: var(--pt-500); flex: none; }
+
+.pl-root .pl-boot { display: grid; gap: 12px; }
+.pl-root .pl-boot-ends { display: flex; justify-content: space-between; font-size: 12px; color: var(--pt-400); }
+.pl-root .pl-boot-track { height: 8px; background: var(--pl-cell-2); box-shadow: inset 0 0 0 1px var(--pl-line); overflow: hidden; }
+.pl-root .pl-boot-fill { display: block; height: 100%; background: var(--pt-accent); transform-origin: left; transform: scaleX(0); }
+.pl-root .pl-boot-ticks { display: flex; justify-content: space-between; font-size: 10.5px; color: var(--pt-500); }
+/* the fill runs 0 → full in 0.6 s (20 % of a 3 s loop), holds, fades, and runs again */
+.pl-root .pl-af .pl-boot-fill { animation: pl-boot 3s linear infinite .4s; }
+.pl-root .pl-af .pl-boot-on { animation: pl-boot-on 3s linear infinite .4s; }
+@keyframes pl-boot { 0% { transform: scaleX(0); opacity: 1; } 20% { transform: scaleX(1); } 88% { transform: scaleX(1); opacity: 1; } 100% { transform: scaleX(1); opacity: 0; } }
+@keyframes pl-boot-on { 0%, 19.9% { color: var(--pt-400); } 20%, 100% { color: var(--pt-accent); } }
+
+.pl-root .pl-steps { list-style: none; margin: 0; padding: 0; display: grid; gap: 0; }
+.pl-root .pl-steps li { position: relative; display: grid; grid-template-columns: 74px 1fr; padding: 0 0 18px 22px; font-size: 12px; }
+.pl-root .pl-steps li:last-child { padding-bottom: 0; }
+.pl-root .pl-steps li::before { content: ''; position: absolute; left: 0; top: 4px; width: 7px; height: 7px; border: 1px solid var(--pt-600); background: var(--pl-cell); }
+.pl-root .pl-steps li:not(:last-child)::after { content: ''; position: absolute; left: 4px; top: 13px; bottom: 2px; width: 1px; background: var(--pl-line); }
+.pl-root .pl-steps-s { color: var(--pt-200); }
+.pl-root .pl-steps-n { color: var(--pt-500); }
+.pl-root .pl-steps li[data-on] .pl-steps-s { color: var(--pt-accent); }
+.pl-root .pl-steps li { opacity: 1; }
+.pl-root .pl-steps li[data-on]::before { background: var(--pt-accent); border-color: var(--pt-accent); }
+
+.pl-root .pl-fork { display: grid; gap: 8px; font-size: 12px; }
+.pl-root .pl-fork-root, .pl-root .pl-fork-row { display: flex; justify-content: space-between; align-items: center; height: 34px; padding: 0 12px; background: var(--pl-cell-2); border: 1px solid var(--pl-line); color: var(--pt-200); }
+.pl-root .pl-fork-row { position: relative; margin-left: 22px; }
+.pl-root .pl-fork-row::before { content: ''; position: absolute; left: -12px; top: -9px; bottom: 50%; width: 12px; border-left: 1px solid var(--pt-700); border-bottom: 1px solid var(--pt-700); }
+/* the trunk runs on past each fork that has another below it */
+.pl-root .pl-fork-row:not(:last-child)::after { content: ''; position: absolute; left: -12px; top: 50%; bottom: -9px; width: 0; border-left: 1px solid var(--pt-700); }
+.pl-root .pl-fork-tag { color: var(--pt-500); }
+.pl-root .pl-fork-on { color: var(--pt-accent); }
+
+/* the cells run on slow loops: one microVM in hand at a time, the stop/resume steps in turn */
+.pl-root .pl-iso-vm { animation: pl-iso 7.5s ease-in-out infinite; }
+.pl-root .pl-iso-vm:nth-of-type(2) { animation-delay: 2.5s; }
+.pl-root .pl-iso-vm:nth-of-type(3) { animation-delay: 5s; }
+@keyframes pl-iso { 0%, 30%, 100% { border-color: var(--pl-line); } 6%, 24% { border-color: var(--pt-accent); } }
+.pl-root .pl-iso-vm .pl-iso-row i { animation: pl-iso-i 7.5s ease-in-out infinite; animation-delay: inherit; }
+@keyframes pl-iso-i { 0%, 30%, 100% { background: var(--pt-500); } 6%, 24% { background: var(--pt-accent); } }
+.pl-root .pl-steps li { animation: pl-step 6s ease-in-out infinite; }
+.pl-root .pl-steps li:nth-child(2) { animation-delay: 2s; }
+.pl-root .pl-steps li:nth-child(3) { animation-delay: 4s; }
+@keyframes pl-step { 0%, 36%, 100% { opacity: .45; } 5%, 30% { opacity: 1; } }
+
+.pl-root .pl-scale { display: grid; grid-template-columns: repeat(16, minmax(0, 1fr)); gap: 4px; }
+.pl-root .pl-scale i { aspect-ratio: 1; background: var(--pl-cell-2); box-shadow: inset 0 0 0 1px var(--pl-line); }
+.pl-root .pl-scale i[data-on] { background: var(--pt-700); box-shadow: none; }
+.pl-root .pl-scale i[data-blink] { animation: pl-host 4.2s steps(1, end) infinite var(--b, 0s); }
+@keyframes pl-host { 0%, 100% { background: var(--pt-accent); box-shadow: none; } 50% { background: var(--pl-cell-2); } }
+
+/* ── storage (two panels over four small ones) ────────────────────────── */
+.pl-root .pl-feat-big { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.pl-root .pl-feat-small { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+@media (max-width: 860px) { .pl-root .pl-feat-big { grid-template-columns: 1fr; } .pl-root .pl-feat-small { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+@media (max-width: 520px) { .pl-root .pl-feat-small { grid-template-columns: 1fr; } }
+.pl-root .pl-feat { padding: clamp(28px, 3.4vw, 40px) var(--pl-px); display: flex; flex-direction: column; gap: 28px; }
+.pl-root .pl-feat .pl-body { font-size: 14.5px; max-width: 46ch; }
+.pl-root .pl-feat-ui { margin-top: auto; border: 1px solid var(--pl-line); background: var(--pl-cell-2); }
+.pl-root .pl-feat-ui-head { display: flex; align-items: center; justify-content: space-between; height: 38px; padding: 0 14px; border-bottom: 1px solid var(--pl-line); }
+.pl-root .pl-rows { list-style: none; margin: 0; padding: 0; }
+.pl-root .pl-rows li { display: grid; grid-template-columns: 20px minmax(0, 1fr) auto; align-items: center; gap: 10px; height: 42px; padding: 0 14px; border-top: 1px solid var(--pl-line); font-size: 13px; color: var(--pt-300); }
+.pl-root .pl-rows li:first-child { border-top: 0; }
+.landing-root.pl-root .pl-rows .pl-mono { letter-spacing: .02em; text-transform: none; font-size: 12px; }
+.pl-root .pl-rows .pl-on { color: var(--pt-accent); }
+.pl-root .pl-rows .pl-off { color: var(--pt-600); text-decoration: line-through; text-decoration-color: var(--pt-700); }
+.pl-root .pl-tick { width: 7px; height: 7px; border: 1px solid var(--pt-600); justify-self: center; }
+.pl-root .pl-tick-on { background: var(--pt-accent); border-color: var(--pt-accent); }
+.pl-root .pl-small { padding: 24px var(--pl-px); display: flex; flex-direction: column; gap: 8px; }
+.pl-root .pl-small-t { display: inline-flex; align-items: center; gap: 10px; font-size: 14px; font-weight: 500; color: var(--pt-100); }
+.pl-root .pl-small-t svg { color: var(--pt-400); flex: none; }
+.pl-root .pl-small .pl-body { margin: 0; font-size: 13.5px; }
+
+/* ── pricing: the spec and fleet in one cell, the comparison in the other ─ */
+.pl-root .pl-price { grid-template-columns: minmax(0, 5fr) minmax(0, 8fr); }
+@media (max-width: 980px) { .pl-root .pl-price { grid-template-columns: 1fr; } }
+.pl-root .pl-price-in { padding: clamp(28px, 3vw, 40px) var(--pl-px); display: flex; flex-direction: column; gap: 32px; }
+.pl-root .pl-price-group { display: grid; gap: 26px; }
+.pl-root .pl-price-group .pt-seg { flex: 1; }
+.pl-root .pl-price-rates { margin-top: auto; padding-top: 22px; border-top: 1px solid var(--pl-line); line-height: 1.7; }
+.pl-root .pl-price-out { padding: clamp(28px, 3vw, 40px) var(--pl-px); display: flex; flex-direction: column; justify-content: center; }
+
+/* ── faq ──────────────────────────────────────────────────────────────── */
+.pl-root .pl-faq { display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 7fr); gap: 32px 56px; align-items: start; }
+@media (max-width: 900px) { .pl-root .pl-faq { grid-template-columns: 1fr; } }
+
+/* ── the CTA row carries the hero's stream across all three of its cells; the copy sits above it ─ */
+.pl-root .pl-row-wave { position: relative; isolation: isolate; }
+.pl-root .pl-wave-canvas { position: absolute; inset: 0; z-index: 1; pointer-events: none; }
+.pl-root .pl-row-wave .pl-cta > * { position: relative; z-index: 3; }
+/* a soft veil of the cell's own colour behind the copy, so the waves never run through the words */
+.pl-root .pl-row-wave .pl-cta { position: relative; }
+.pl-root .pl-row-wave .pl-cta::before {
+  content: ''; position: absolute; z-index: 2; left: 50%; top: 50%; translate: -50% -50%; width: min(640px, 92%); height: 78%;
+  background: radial-gradient(closest-side, var(--pl-cell) 0%, color-mix(in srgb, var(--pl-cell) 82%, transparent) 55%, transparent 100%);
+  pointer-events: none;
+}
+
+/* ── closing call to action: one quiet cell ───────────────────────────── */
+/* the CTA reads in Inter on every page it is used, as on the landing */
+.landing-root.pl-root .pl-cta, .landing-root.pl-root .pl-cta * { font-family: var(--font-inter), Inter, system-ui, sans-serif !important; }
+/* the CTA's eyebrow always carries the landing's '// ', on every page it is used */
+.landing-root.pl-root .pl-cta .pt-eyebrow::before { content: '// '; color: var(--pt-accent); }
+.pl-root .pl-cta { padding: clamp(64px, 9vw, 120px) var(--pl-px); display: flex; flex-direction: column; align-items: center; text-align: center; }
+.landing-root.pl-root .pl-cta .pt-section-h { max-width: 16em; }
+.pl-root .pl-cta p { margin: 18px 0 0; max-width: 40ch; font-size: 15.5px; line-height: 1.6; color: var(--pt-400); text-wrap: balance; }
+.pl-root .pl-cta-btns { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; margin-top: 32px; }
+
+/* ── footer, inside its cell ──────────────────────────────────────────── */
+.landing-root.pl-root .pl-row-foot .pt-site-foot { border-top: 0; }
+/* its contents sit on the same text line as every section (the cell's own padding), with equal space above and
+   below, and the logo on the column headings' line */
+.landing-root.pl-root .pl-row-foot :is(.pt-site-foot-in, .pt-site-foot-base) { max-width: none; padding-left: var(--pl-px); padding-right: var(--pl-px); }
+.landing-root.pl-root .pl-row-foot .pt-site-foot-in { padding-top: clamp(40px, 5vw, 64px); padding-bottom: clamp(40px, 5vw, 64px); }
+.landing-root.pl-root .pl-row-foot .pt-site-foot-brand > :first-child { display: flex; align-items: center; height: 20px; }
+.landing-root.pl-root .pl-row-foot .pt-site-foot-row { border-top-color: var(--pl-gap); }
+
+@media (prefers-reduced-motion: reduce) {
+  .pl-root *, .pl-root *::before, .pl-root *::after { transition: none !important; animation: none !important; }
+  .pl-root .pl-boot-fill { transform: none; }
+  .pl-root .pl-boot-on { color: var(--pt-accent); }
+}
+
+/* hero: one bare mark inside "for … AI agents." that swaps its agent mark every 4 s (agent-cycle.tsx) */
+.landing-root.pl-root .pl-agent {
+  position: relative; display: inline-block; overflow: hidden; vertical-align: -0.06em;
+  width: 0.8em; height: 0.8em;
+}
+.landing-root.pl-root .pl-agent img {
+  position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain;
+  opacity: 0; filter: blur(4px); transform: translateY(60%);
+  transition: transform 450ms cubic-bezier(0.23, 1, 0.32, 1), opacity 300ms ease, filter 300ms ease;
+}
+.landing-root.pl-root .pl-agent img[data-state='on'] { opacity: 1; filter: none; transform: none; }
+.landing-root.pl-root .pl-agent img[data-state='out'] { transform: translateY(-60%); transition-duration: 350ms, 250ms, 250ms; }
+/* reduced motion: the marks cross-fade in place */
+@media (prefers-reduced-motion: reduce) {
+  .landing-root.pl-root .pl-agent img, .landing-root.pl-root .pl-agent img[data-state='out'] { transform: none; filter: none; transition: opacity 300ms ease; }
+}

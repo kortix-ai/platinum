@@ -16,7 +16,7 @@
 // down what it must NEVER silence.
 
 import { test, expect, describe } from 'bun:test';
-import { isBenignCommandFailure, isDeferredDeleteFailure, isVanishedJailResume } from './buildRetry';
+import { isBenignCommandFailure, isDeferredDeleteFailure, isRequeuedMergeConflict, isVanishedJailResume, isVolOpOfEndedSandbox } from './buildRetry';
 
 describe('benign command failures', () => {
   test('the prod message is classified benign', () => {
@@ -29,10 +29,12 @@ describe('benign command failures', () => {
   });
 
   test('a delete deferral is severity-only, never the no-retry benign class', () => {
-    const deferred = 'sandbox.delete deferred: another command is still executing on sbx_x';
-    expect(isDeferredDeleteFailure('sandbox.delete', deferred)).toBe(true);
-    expect(isBenignCommandFailure('sandbox.delete', deferred)).toBe(false);
-    expect(isDeferredDeleteFailure('sandbox.backup', deferred)).toBe(false);
+    for (const why of ['another command is still executing on sbx_x', 'its VM has not ended: sandbox sbx_x: ...']) {
+      const deferred = `sandbox.delete deferred: ${why}`;
+      expect(isDeferredDeleteFailure('sandbox.delete', deferred), why).toBe(true);
+      expect(isBenignCommandFailure('sandbox.delete', deferred), why).toBe(false);
+      expect(isDeferredDeleteFailure('sandbox.backup', deferred), why).toBe(false);
+    }
   });
 
   test('a volume refusal the user was told about is benign (prod 2026-09-25)', () => {
@@ -41,6 +43,28 @@ describe('benign command failures', () => {
     expect(isBenignCommandFailure('volume.unmount', 'volume_busy: there are open files preventing the operation')).toBe(true);
     expect(isBenignCommandFailure('volume.commit', 'read_only_mount: mount is read-only')).toBe(true);
     expect(isBenignCommandFailure('volume.mount', 'template_lacks_volume_support: guest agent lacks vol1')).toBe(true);
+    expect(isBenignCommandFailure('sandbox.create', 'template_lacks_volume_support: guest agent lacks vol1')).toBe(true);
+  });
+
+  test('a share attach to a guest agent from before shared volumes is benign (prod 2026-11-29)', () => {
+    expect(isBenignCommandFailure('volume.share.attach', 'template_lacks_shared_volume_support: the guest agent has no vol_share_mount')).toBe(true);
+    // A host before the code: the guest's raw answer.
+    expect(isBenignCommandFailure('volume.share.attach', 'guest vol_share_mount: unknown op: vol_share_mount ')).toBe(true);
+    expect(isBenignCommandFailure('volume.share.attach', 'guest vol_share_mount: mount_failed nope')).toBe(false);
+  });
+
+  test('a mount path the caller chose and the guest refused is benign (prod 2026-10-09)', () => {
+    expect(isBenignCommandFailure('volume.mount',
+      'mount_path_in_use: /drives/me overlaps volume pvahxrgg6fwsnj-1 mounted at /drives/me')).toBe(true);
+    expect(isBenignCommandFailure('volume.mount', 'mount_path_not_directory: /etc/hosts is a file')).toBe(true);
+    expect(isBenignCommandFailure('volume.mount', 'mount_path_invalid: path must be absolute')).toBe(true);
+  });
+
+  test('a sub_path folder over the cap is benign (prod 2026-11-01)', () => {
+    expect(isBenignCommandFailure('volume.gateway.subimage',
+      'sub_path_too_large: the subdirectory is larger than a sub_path mount allows')).toBe(true);
+    expect(isBenignCommandFailure('volume.gateway.subimage',
+      'volgw: subimage a/b: read block: s3 503')).toBe(false);
   });
 
   // ── everything below MUST still page ──────────────────────────────────────
@@ -49,6 +73,10 @@ describe('benign command failures', () => {
     expect(isBenignCommandFailure('volume.commit', 'commit_failed: upload blocks: s3 503')).toBe(false);
     expect(isBenignCommandFailure('volume.pull', 'commit_failed: head moved and merge failed')).toBe(false);
     expect(isBenignCommandFailure('sandbox.create', 'volume_busy: there are open files preventing the operation')).toBe(false);
+    expect(isBenignCommandFailure('sandbox.start', 'template_lacks_volume_support: guest agent lacks vol1')).toBe(false);
+    expect(isBenignCommandFailure('volume.mount', 'attach disk: vm.add-disk: 500 Internal Server Error')).toBe(false);
+    expect(isBenignCommandFailure('volume.mount', 'guest mount: mount: /dev/vdc: can\'t read superblock')).toBe(false);
+    expect(isBenignCommandFailure('sandbox.create', 'mount_path_in_use: /data overlaps volume v-1 mounted at /data')).toBe(false);
   });
 
   test('a real backup failure is NOT silenced', () => {
@@ -184,5 +212,40 @@ describe('a start that failed on a vanished jail path', () => {
       + '/var/platinum/data/vms/sbx_01KZ7JEQNHNNZ3D0NGPN7R1NTD/rootfs.ext4';
     expect(isBenignCommandFailure('sandbox.create', CREATE)).toBe(true);
     expect(isBenignCommandFailure('sandbox.fork', CREATE)).toBe(true);
+  });
+});
+
+// A drive sync (or pull, commit, attach) for a sandbox deleted or stopped
+// before the host answered. prod 2026-10-02: a sandbox deleted a minute after
+// create paged "mount ... is not live" for the sync its drive was sent.
+describe('a volume op whose sandbox ended', () => {
+  const running = { state: 'running', deletedAt: null };
+  test('is benign once the sandbox is deleted, stopped or gone', () => {
+    expect(isVolOpOfEndedSandbox('volume.sync', { state: 'running', deletedAt: new Date() })).toBe(true);
+    expect(isVolOpOfEndedSandbox('volume.sync', { state: 'stopped', deletedAt: null })).toBe(true);
+    expect(isVolOpOfEndedSandbox('volume.pull', null)).toBe(true);
+    expect(isBenignCommandFailure('volume.commit', 'mount_gone: the mount was detached or its sandbox stopped while the operation waited')).toBe(true);
+  });
+  test('is still a failure while the sandbox runs, and a detach always is', () => {
+    expect(isVolOpOfEndedSandbox('volume.sync', running)).toBe(false);
+    expect(isVolOpOfEndedSandbox('volume.unmount', { state: 'stopped', deletedAt: null })).toBe(false);
+    expect(isVolOpOfEndedSandbox('volume.sync', undefined)).toBe(false);
+    expect(isBenignCommandFailure('volume.sync', 'commit_failed: s3: put block: 503')).toBe(false);
+  });
+});
+
+describe('a merge that lost the race for head', () => {
+  // prod 2026-10-02 11:39, verbatim: the CP had already requeued the jobs.
+  const paged = 'volgw: merge complete: status=409 body={"error":"the head moved while the merge ran; the jobs were requeued","code":"conflict","details":{"head_commit_id":"c_1"}}';
+
+  test('is a deferral, not a page', () => {
+    expect(isRequeuedMergeConflict('volume.gateway.merge', paged)).toBe(true);
+  });
+
+  test('every other merge failure still pages', () => {
+    expect(isRequeuedMergeConflict('volume.gateway.merge', 'volgw: merge complete: status=500 body={"error":"internal"}')).toBe(false);
+    expect(isRequeuedMergeConflict('volume.gateway.merge', 'volgw: merge: chunk sha mismatch')).toBe(false);
+    expect(isRequeuedMergeConflict('volume.gateway.merge', null)).toBe(false);
+    expect(isRequeuedMergeConflict('volume.sync', paged)).toBe(false);
   });
 });

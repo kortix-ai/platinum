@@ -86,3 +86,13 @@ test('a failed resize_boot reverts to stopped at the prior size (recoverable, no
   expect(HOSTS.includes('resize_prev'), 'handler must read resize_prev to revert the size').toBe(true);
   expect(/u\.state = 'stopped'/.test(HOSTS), 'failed resize must become stopped (recoverable), not stay failed-start').toBe(true);
 });
+
+// A live grow refused because the root filesystem's journal was too small
+// (diskGrow.unsupported) tells the caller to stop and resize. That cold boot
+// gives the filesystem a journal that can grow online (host-agent
+// rootfs_journal.go), so it must also forget the refusal; otherwise /resize on
+// the running box keeps answering 409 and auto-grow skips it for good.
+test('a stopped /resize forgets a refused live grow', () => {
+  const h = resizeHandler();
+  expect(/- 'diskGrow'\) \|\| jsonb_build_object\(\s*'resize_prev'/.test(h), 'the cold-boot resize must drop metadata.diskGrow').toBe(true);
+});

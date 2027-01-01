@@ -143,6 +143,11 @@ describe('DELETE /v1/cluster/hosts/:id', () => {
     // The claim that matters: the decommissioned box's credential is dead, so
     // its next /register cannot re-create the host row.
     expect(await authenticate(key.token, 'internal')).toBeNull();
+    // And dead on every OTHER control-plane process too: the revoke wrote the
+    // row they poll in the same transaction (authInvalidation.ts).
+    const told = await pg`SELECT 1 FROM auth_invalidations WHERE cache_key = ${'apikey:' + key.prefix}`;
+    expect(told.length).toBe(1);
+    await pg`DELETE FROM auth_invalidations WHERE cache_key = ${'apikey:' + key.prefix}`;
   });
 
   dbTest('the revoke is durable, not just cache-deep', async () => {
@@ -313,5 +318,30 @@ describe('DELETE /v1/cluster/hosts/:id', () => {
     // Second delete: the row is gone, so there is nothing to remove.
     const again = await del(hostId, orgId);
     expect(again.status).toBe(404);
+  });
+
+  // Security re-review of #4309: the delete answered before its DNS record was removed, so an
+  // operator could not tell a host whose name still pointed at its released address.
+  dbTest('a host with a direct-routing name: the answer waits for its DNS removal and says how it went', async () => {
+    const orgId = await org();
+    const plain = await host();
+    expect(await (await del(plain, orgId)).json()).toMatchObject({ ok: true, direct_dns: 'none' });
+    // A host id with a usable direct label (apps/edge/src/directRouting.ts directHostLabel).
+    const named = await makeHost(pg, { id: `host_01kdel${process.pid.toString(36)}${Date.now().toString(36)}`, state: 'ready' });
+    made.hosts.push(named);
+    const key = `edge.direct.cert.${named}`;
+    await pg`INSERT INTO region_state (key, value, updated_by, updated_at) VALUES (${key}, ${pg.json({ name: '*.x.h.direct-int.example', status: 'issued', spki: 'x', ip: '203.0.113.9', started_at: new Date().toISOString(), orders: [] } as any)}, 'test', now())`;
+    const saved = process.env.PT_DIRECT_SUFFIX;
+    delete process.env.PT_DIRECT_SUFFIX;
+    try {
+      // No DNS configuration here: the record cannot be removed, so the row stays for the reconciler.
+      const res = await del(named, orgId);
+      expect(res.status).toBe(200);
+      expect(await res.json()).toMatchObject({ ok: true, id: named, direct_dns: 'kept' });
+      expect((await pg`SELECT 1 FROM region_state WHERE key = ${key}`).length).toBe(1);
+    } finally {
+      if (saved !== undefined) process.env.PT_DIRECT_SUFFIX = saved;
+      await pg`DELETE FROM region_state WHERE key = ${key}`;
+    }
   });
 });

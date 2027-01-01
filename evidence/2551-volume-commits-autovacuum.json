@@ -1,0 +1,76 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "volume-commits-autovacuum",
+ "pr": 2551,
+ "commit": "b6bd41d3420b59505108c76e978bbb4088abffcf",
+ "claim": "Every hourly retention pass ended in a request-pool stall (4 of 4 on 11-03): its index-only reads hit the heap on a half-stale visibility map. volume_commits now vacuums at 2%.",
+ "metrics": [
+  {
+   "name": "prod: retention pass ends that coincide with a GET stall over 20 s",
+   "unit": "passes",
+   "before": 4,
+   "after": null,
+   "n": 4,
+   "where": "prod",
+   "window": "2026-11-03T04:00Z/2026-11-03T07:35Z",
+   "source": "journalctl -u 'platinum-control-plane@*' (read-only): '[vol] retention: N of M volume(s) skipped' at 04:15:29, 05:17:54, 06:22:52, 07:27:54; GET /v1/sandboxes/:id >5 s per minute from regress/tick-scan.py: 04:14 max 41,495, 05:17 max 28,452, 06:22 max 23,360, 07:27 max 30,034 ms"
+  },
+  {
+   "name": "prod: volume_commits pages marked all-visible",
+   "unit": "%",
+   "before": 51.9,
+   "after": null,
+   "n": 134278,
+   "where": "prod",
+   "source": "read-only pg_class.relallvisible 69,699 / relpages 134,278; pg_stat_user_tables n_dead_tup 225,084, last_autovacuum 2026-11-02 23:57"
+  },
+  {
+   "name": "prod: retention read of a 36,009-commit volume",
+   "unit": "ms",
+   "before": 8447,
+   "after": null,
+   "n": 36009,
+   "where": "prod",
+   "source": "read-only EXPLAIN (ANALYZE, BUFFERS) of retainVolume's select for vol_01M5YXAY7SE9D6V82S6XN1F9JM: Index Only Scan, Heap Fetches 27,150, 19,724 buffers read"
+  },
+  {
+   "name": "local: heap fetches for one volume's retention read, 1.44M rows, a quarter expired, before vs after a vacuum",
+   "unit": "fetches",
+   "before": 45000,
+   "after": 0,
+   "n": 36000,
+   "where": "local",
+   "source": "scratchpad scanbench/vc-ab.sql in a scratch database on Postgres 16: 4,503 -> 425 buffers, 69.6 -> 6.8 ms"
+  }
+ ],
+ "tests": [
+  {
+   "id": "src/vol/volumeCommitsVacuum.int.test.ts: the migrated volume_commits wakes autovacuum at 2% dead or 1% inserted rows",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/vol/volumeCommitsVacuum.int.test.ts (Postgres 16, both migration lanes)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "before the migration is applied: Expected <= 0.01, Received NaN (no reloptions on volume_commits)"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "b6bd41d3420b59505108c76e978bbb4088abffcf",
+   "result": "pass",
+   "detail": "the migration applies twice cleanly on Postgres 16 (idempotent); lint-migrations clean (217 files); the int test passes after it",
+   "source": "psql -v ON_ERROR_STOP=1 -f migrations/2026-11-03-volume-commits-autovacuum.sql (x2); bun src/db/lint-migrations.ts; bun test src/vol/volumeCommitsVacuum.int.test.ts"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the pre-prod gate",
+   "why": "the change is a catalogue setting the lane's synthetic load does not age into a stale visibility map; the gate cannot see it"
+  },
+  {
+   "what": "prod effect",
+   "why": "needs merge and promotion; then relallvisible/relpages on volume_commits, the retention log's skipped count, and GET stalls at the next pass's end"
+  }
+ ],
+ "rollback": "ALTER TABLE volume_commits RESET (autovacuum_vacuum_scale_factor, autovacuum_vacuum_threshold, autovacuum_vacuum_insert_scale_factor, autovacuum_vacuum_insert_threshold) in a new hand-lane migration."
+}

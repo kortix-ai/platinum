@@ -105,6 +105,29 @@ mock.module('../invmAgent', () => ({
   procKill: stub('procKill'),
   procResize: stub('procResize'),
   procWait: stub('procWait'),
+  // A start that never left for the guest: the real mark is private to invmAgent.ts.
+  rpcRequestNotSent: (e: any) => e?.notSent === true,
+}));
+
+// The process start keys (procIdempotency.ts), in memory: what the route does
+// with each answer is under test here; the table itself in procIdempotency.int.test.ts.
+const idemRows = new Map<string, { hash: string; handle: string | null; pid: number | null; pty: boolean }>();
+mock.module('../procIdempotency', () => ({
+  claimProcKey: async (sbx: string, actor: string, key: string, hash: string) => {
+    const k = `${sbx}|${actor}|${key}`;
+    const row = idemRows.get(k);
+    if (!row) { idemRows.set(k, { hash, handle: null, pid: null, pty: false }); return { kind: 'fresh' }; }
+    if (row.hash !== hash) return { kind: 'mismatch' };
+    if (row.handle == null) return { kind: 'pending' };
+    return { kind: 'replay', handle: row.handle, pid: row.pid, pty: row.pty };
+  },
+  recordProcStart: async (sbx: string, actor: string, key: string, r: { handle: string; pid: number | null; pty: boolean }) => {
+    Object.assign(idemRows.get(`${sbx}|${actor}|${key}`)!, r);
+  },
+  releaseProcKey: async (sbx: string, actor: string, key: string) => {
+    const k = `${sbx}|${actor}|${key}`;
+    if (idemRows.get(k)?.handle == null) idemRows.delete(k);
+  },
 }));
 
 const { sandboxesRoute } = await import('./sandboxes');
@@ -175,6 +198,67 @@ test('a failed fork is the caller’s 400, not a bad gateway', async () => {
   const r = await req('POST', `/${ID}/processes`, { cmd: ['/bin/nope'] });
   expect(r.status).toBe(400);
   expect((await jsonOf(r)).code).toBe('process_start_failed');
+});
+
+// ── 1b. start with an Idempotency-Key ─────────────────────────────────────────
+
+const keyed = (body: any, key = 'stage-key-0001') => {
+  currentAuth = { role: 'org', orgId: ORG, userId: 'usr_a', apiKeyId: 'key_a' };
+  return app.request(`/${ID}/processes`, {
+    method: 'POST', headers: { 'content-type': 'application/json', 'idempotency-key': key }, body: JSON.stringify(body),
+  });
+};
+
+test('a keyed start retried after a lost answer gets the original handle; the process starts once', async () => {
+  replies.procStart = { ok: true, handle: 'p_00112233445566b0', pid: 11 };
+  const a = await keyed({ cmd: ['bash', '-c', 'make test'] });
+  expect(a.status).toBe(201);
+  expect(await jsonOf(a)).toEqual({ handle: 'p_00112233445566b0', pid: 11, pty: false, replayed: false, idempotency_key: 'stage-key-0001' });
+  const b = await keyed({ cmd: ['bash', '-c', 'make test'] });
+  expect(b.status).toBe(200);
+  expect(await jsonOf(b)).toEqual({ handle: 'p_00112233445566b0', pid: 11, pty: false, replayed: true, idempotency_key: 'stage-key-0001' });
+  expect(nth('procStart')).toBe(1);
+});
+
+test('the same key for a different process is refused, and starts nothing', async () => {
+  replies.procStart = { ok: true, handle: 'p_00112233445566b1', pid: 12 };
+  expect((await keyed({ cmd: ['true'] })).status).toBe(201);
+  const r = await keyed({ cmd: ['false'] });
+  expect(r.status).toBe(422);
+  expect((await jsonOf(r)).code).toBe('idempotency_key_reused');
+  expect(nth('procStart')).toBe(1);
+});
+
+test('a keyed start whose guest answer was lost: a retry is 409 in progress, never a second process', async () => {
+  replies.procStart = new Error('vsock: connection reset');
+  const a = await keyed({ cmd: ['make'] });
+  expect(a.status).toBeGreaterThanOrEqual(500);
+  replies.procStart = { ok: true, handle: 'p_00112233445566b2', pid: 13 };
+  const b = await keyed({ cmd: ['make'] });
+  expect(b.status).toBe(409);
+  expect((await jsonOf(b)).code).toBe('idempotency_in_progress');
+  expect(nth('procStart')).toBe(1);
+});
+
+test('a keyed start that never reached the guest releases its key: a retry starts it', async () => {
+  replies.procStart = (n: number) => (n === 0 ? Object.assign(new Error('dial vsock: connection refused'), { notSent: true }) : { ok: true, handle: 'p_00112233445566b4', pid: 15 });
+  expect((await keyed({ cmd: ['make'] })).status).toBe(502);
+  expect((await keyed({ cmd: ['make'] })).status).toBe(201);
+  expect(nth('procStart')).toBe(2);
+});
+
+test('a keyed start the guest refused outright never ran: the same key may start it', async () => {
+  replies.procStart = (n: number) => (n === 0 ? { ok: false, error: 'fork/exec /bin/x: no such file or directory' } : { ok: true, handle: 'p_00112233445566b3', pid: 14 });
+  expect((await keyed({ cmd: ['/bin/x'] })).status).toBe(400);
+  expect((await keyed({ cmd: ['/bin/x'] })).status).toBe(201);
+  expect(nth('procStart')).toBe(2);
+});
+
+test('an invalid Idempotency-Key is a 400 before any start', async () => {
+  const r = await keyed({ cmd: ['true'] }, 'short');
+  expect(r.status).toBe(400);
+  expect((await jsonOf(r)).code).toBe('idempotency_key_invalid');
+  expect(nth('procStart')).toBe(0);
 });
 
 // ── 2. list ─────────────────────────────────────────────────────────────────
@@ -272,6 +356,35 @@ test('POST /stdin base64-encodes the body for the guest and reports the write', 
   expect(close).toBe(false);
 });
 
+test('a per-sandbox stdin flood is refused by the sandbox RPC bucket, with a code', async () => {
+  // Process I/O no longer draws from the org write budget (writeLimit.ts), so this
+  // per-sandbox bucket is now the one that answers a single-sandbox flood. It used
+  // to answer a bare {error} with no code; SDKs could not tell it from any 429.
+  process.env.PT_SBX_RPC_RATE = '1';
+  process.env.PT_SBX_RPC_BURST = '3';
+  try {
+    replies.procStdin = { ok: true, written: 1 };
+    const codes: number[] = [];
+    let refusal: any = null, retryAfter: string | null = null;
+    for (let i = 0; i < 5; i++) {
+      const r = await req('POST', `/${ID}/processes/p_00112233445566aa/stdin`, { data: 'x' });
+      codes.push(r.status);
+      if (r.status === 429 && !refusal) { refusal = await jsonOf(r); retryAfter = r.headers.get('retry-after'); }
+    }
+    expect(codes.filter((c) => c === 200).length).toBe(3);
+    expect(codes.filter((c) => c === 429).length).toBe(2);
+    expect(refusal.code).toBe('rate_limited');
+    expect(refusal.bucket).toBe('sandbox_rpc');
+    expect(refusal.limit_per_s).toBe(1);
+    expect(Number(retryAfter)).toBeGreaterThanOrEqual(1);
+    // a refused write never reached the guest
+    expect(nth('procStdin')).toBe(3);
+  } finally {
+    delete process.env.PT_SBX_RPC_RATE;
+    delete process.env.PT_SBX_RPC_BURST;
+  }
+});
+
 test('POST /signal accepts a name and forwards the number; group stays the guest’s default', async () => {
   replies.procSignal = { ok: true };
   const r = await req('POST', `/${ID}/processes/p_00112233445566aa/signal`, { signal: 'SIGTERM' });
@@ -287,6 +400,26 @@ test('signalling an exited process is a 409, not a 500', async () => {
   const r = await req('POST', `/${ID}/processes/p_00112233445566aa/signal`, { signal: 15 });
   expect(r.status).toBe(409);
   expect((await jsonOf(r)).code).toBe('process_not_running');
+});
+
+test('stdin to an exited process is a 409 process_not_running, not a 502 the edge replaces', async () => {
+  // procmgr.go returns the write error verbatim; an exited reader means EPIPE.
+  replies.procStdin = { ok: false, error: 'write |1: broken pipe', written: 0 };
+  const r = await req('POST', `/${ID}/processes/p_00112233445566aa/stdin`, { data: 'hi\n' });
+  expect(r.status).toBe(409);
+  const body = await jsonOf(r);
+  expect(body.code).toBe('process_not_running');
+  expect(body.written).toBe(0);
+  expect(String(body.message ?? body.error)).toContain('broken pipe');
+});
+
+test('a stdin write the process is not reading is a 409 stdin_not_read with the bytes written', async () => {
+  replies.procStdin = { ok: false, error: 'stdin write timed out after 10s: the process is not reading its input', written: 65536 };
+  const r = await req('POST', `/${ID}/processes/p_00112233445566aa/stdin`, { data: 'x'.repeat(70000) });
+  expect(r.status).toBe(409);
+  const body = await jsonOf(r);
+  expect(body.code).toBe('stdin_not_read');
+  expect(body.written).toBe(65536);
 });
 
 test('resize on a non-PTY process is a 409 that says why', async () => {
@@ -413,6 +546,86 @@ test('a guest that stops answering ends the stream instead of hammering it', asy
   expect(text).toContain('lost contact with the in-VM agent');
   // Bounded: it gave up after the failure budget rather than retrying forever.
   expect(nth('procLogs')).toBeLessThanOrEqual(7);
+});
+
+// ── 6b. SSE throughput: the tail must outrun the guest ring ─────────────────
+//
+// giga L7 (twin 2026-10-17): 16 streams writing 1 MB/s each delivered 38.5 of
+// 60 MB; the rest was evicted from the guest's 256 KiB ring before the tail read
+// it. The tail read 64 KiB per 100 ms, a ceiling of ~640 KB/s per stream.
+
+/** The guest's proc_logs over a process writing `bytesPerS` for `seconds`, with
+ *  the guest ring's exact semantics (procmgr.go procRing): the writer never
+ *  blocks, only the newest `ring` bytes are retained, and a read from an evicted
+ *  offset reports the hole as `dropped`. The writer is caught up lazily on each
+ *  read, which leaves the ring in the same state as a writer on a timer. */
+function guestFirehose(bytesPerS: number, seconds: number, opts: { ring?: number; rpcMs?: number } = {}) {
+  const ring = opts.ring ?? 256 * 1024;
+  const lines: string[] = [];
+  for (let i = 0; i * 100 < bytesPerS * seconds; i++) lines.push(`${String(i).padStart(10, '0')} ${'x'.repeat(79)} firehose\n`);
+  const source = Buffer.from(lines.join(''));
+  const t0 = Date.now();
+  return {
+    source,
+    procLogs: async () => {
+      const { offset = 0, limit = 65536 } = calls[calls.length - 1].args[2] ?? {};
+      await Bun.sleep(opts.rpcMs ?? 5);
+      const written = Math.min(source.length, Math.floor(((Date.now() - t0) / 1000) * bytesPerS));
+      const earliest = Math.max(0, written - ring);
+      const from = Math.max(offset, earliest);
+      const to = Math.min(written, from + limit);
+      return logs({
+        stdout: source.subarray(from, to), stdout_offset: to,
+        stdout_dropped: offset < earliest ? earliest - offset : 0,
+        running: written < source.length, drained: to === source.length,
+      });
+    },
+  };
+}
+
+/** Every stdout frame of an SSE body: the bytes in order, and the holes. */
+function sseStdout(text: string) {
+  let bytes = '';
+  let dropped = 0;
+  let frames = 0;
+  for (const block of text.split('\n\n')) {
+    if (!block.includes('event: stdout')) continue;
+    const data = block.split('\n').find((l) => l.startsWith('data: '));
+    const d = JSON.parse(data!.slice(6));
+    bytes += d.data;
+    dropped += d.dropped ?? 0;
+    frames++;
+  }
+  return { bytes, dropped, frames };
+}
+
+test('a process writing 1 MB/s streams every byte: the tail keeps up with the guest ring', async () => {
+  const g = guestFirehose(1_000_000, 1.5);
+  replies.procLogs = g.procLogs;
+  const r = await req('GET', `/${ID}/processes/p_00112233445566aa/stream`);
+  expect(r.status).toBe(200);
+  const out = sseStdout(await r.text());
+  // Before the fix: ~0.3 MB of the 1.5 MB was evicted, reported as dropped.
+  expect(out.dropped).toBe(0);
+  expect(out.bytes.length).toBe(g.source.length);
+  expect(out.bytes === g.source.toString()).toBe(true);
+  // ...and the price is a few more reads, not a tight loop: ~13/s at 1 MB/s,
+  // never more than the 25 ms floor allows.
+  expect(nth('procLogs')).toBeLessThanOrEqual(Math.ceil(1.5 * 1000 / 25) + 2);
+});
+
+test('a reader that fell behind catches up in one read, not 64 KiB at a time', async () => {
+  // 200 KiB already waiting when the stream opens (a client reconnecting from
+  // offset 0, or a burst): one read takes it all.
+  const g = guestFirehose(200 * 1024 * 10, 0.1, { rpcMs: 0 });
+  await Bun.sleep(120);
+  replies.procLogs = g.procLogs;
+  const r = await req('GET', `/${ID}/processes/p_00112233445566aa/stream`);
+  const out = sseStdout(await r.text());
+  expect(out.dropped).toBe(0);
+  expect(out.bytes.length).toBe(g.source.length);
+  expect(out.frames).toBe(1);
+  expect(calls.find((c) => c.op === 'procLogs')!.args[2].limit).toBeGreaterThanOrEqual(1024 * 1024);
 });
 
 // ── 7. auth / ownership / lifecycle ─────────────────────────────────────────

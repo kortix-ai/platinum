@@ -76,7 +76,7 @@ async function rows(org: string, n: number, tag: string) {
   await db.execute(sql`
     INSERT INTO billing_events (id, org_id, sandbox_id, event_type, size_class, quantity, unit_price_micros, ts)
     SELECT ${tag} || g::text, ${org}, 'sbx_wsd_sweep', 'sandbox.uptime', 'cpu', 60, 100,
-           ${startIso}::timestamptz + (g * interval '1 second')
+           ${startIso}::timestamptz + (g * interval '100 milliseconds')
       FROM generate_series(1, ${n}) g
      ON CONFLICT (id) DO NOTHING`);
 }
@@ -118,23 +118,39 @@ dbTest('per-org cost tracks that org month-to-date rows, and only that', async (
   await fixture();
   // One heavy tenant, two light ones. If the read were a fleet-wide scan the
   // three would cost the same; the whole point is that they do not.
-  await rows(ORGS[0], 20_000, 'wsd_hv_');
+  await rows(ORGS[0], 100_000, 'wsd_hv_');
   await rows(ORGS[1], 200, 'wsd_lt_b_');
   await rows(ORGS[2], 200, 'wsd_lt_c_');
   await db.execute(sql`ANALYZE billing_events`);
 
-  await evaluateSpendLimits(ORGS, { notify: false });
-  const s = spendSweepStats()!;
   // The slowest organization is the one with the rows. Stated as an ordering
   // rather than a threshold so it does not become a timing-flaky assertion on a
-  // loaded machine.
+  // loaded machine, and over three sweeps, not one: 20,000 indexed rows cost
+  // ~12 ms against a light org's ~2 ms on an idle machine, so a single hiccup on a light org's read
+  // flipped the order (Dev deploy of 9361b6129, 2026-11-09: org_wsd_sweep_c).
+  // A sweep counts only if the heavy org is the slowest AND costs at least twice
+  // the median. A fleet scan costs every org the same: ordering alone would let
+  // it through 7 times in 27 (slowest by chance in 2 of 3 sweeps of 3 orgs), the
+  // 2x margin holds it to noise doubling the heavy org's read twice.
+  // 100,000 heavy rows, not 20,000 (2026-11-17, Dev host roll 44056906740): on a loaded CI runner every
+  // read carries a fixed overhead, and the light orgs' 2 ms reads took 13-28 ms. The heavy org was the
+  // slowest in all three sweeps (40, 41, 31 ms) but under twice the median in two, so a correct index
+  // read failed. Five times the rows keeps the heavy read several times the overhead; a fleet scan
+  // still costs every org the same and still fails. Rows are 100 ms apart so they stay inside the month.
+  let heavySlowest = 0;
+  const seen: string[] = [];
+  for (let i = 0; i < 3; i++) {
+    await evaluateSpendLimits(ORGS, { notify: false });
+    const s = spendSweepStats()!;
+    seen.push(`${s.slowestOrgId}=${s.slowestOrgMs}ms/median ${s.medianMs}ms`);
+    if (s.slowestOrgId === ORGS[0] && s.slowestOrgMs >= 2 * s.medianMs) heavySlowest++;
+  }
   expect(
-    s.slowestOrgId,
-    'the expensive organization must be the one carrying the month-to-date rows — ' +
-    'if every org costs the same, the org predicate is not reaching the index and this is a fleet scan',
-  ).toBe(ORGS[0]);
-  expect(s.slowestOrgMs).toBeGreaterThanOrEqual(s.medianMs);
-  console.log(`[f15] heavy=${s.slowestOrgMs}ms median(light)=${s.medianMs}ms`);
+    heavySlowest,
+    'the expensive organization must be the one carrying the month-to-date rows, at twice the median, in most sweeps — ' +
+    `if every org costs the same, the org predicate is not reaching the index and this is a fleet scan (${seen.join('; ')})`,
+  ).toBeGreaterThanOrEqual(2);
+  console.log(`[f15] heavy slowest at >=2x the median in ${heavySlowest}/3 sweeps: ${seen.join('; ')}`);
 });
 
 dbTest('the alarm budget is derived from the gate max age, not picked', async () => {

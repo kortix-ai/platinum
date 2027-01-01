@@ -1,4 +1,4 @@
-// PATCH /v1/auth/orgs/invites/:id and GET /v1/auth/orgs/invites/received/count,
+// PATCH /v1/auth/orgs/invites/:id and GET /v1/auth/orgs/invites/received(/count),
 // against a REAL Postgres.
 //
 // Editing a pending invite exists so a wrong role can be corrected without
@@ -34,11 +34,11 @@ async function org(): Promise<string> {
   return id;
 }
 
-async function user(): Promise<{ id: string; email: string }> {
+async function user(verified = true): Promise<{ id: string; email: string }> {
   const id = uniq('usr_inv');
   const email = `${id}@example.test`;
   await pg`INSERT INTO bauth_user (id, name, email, email_verified, created_at, updated_at)
-           VALUES (${id}, 'Invite Test', ${email}, true, now(), now())`;
+           VALUES (${id}, 'Invite Test', ${email}, ${verified}, now(), now())`;
   users.push(id);
   return { id, email };
 }
@@ -215,6 +215,18 @@ describe('GET /v1/auth/orgs/invites/received/count', () => {
     expect(status).toBe(200);
     expect(body.count).toBe(2);
     expect((await list(auth)).length).toBe(body.count);
+  });
+
+  // Password signup never proves the address and an invited email may sign up,
+  // so listing by email alone handed the accept code to whoever registered it.
+  dbTest('an unverified address sees no invites', async () => {
+    const home = await org();
+    const a = await org();
+    const me = await user(false);
+    await invite(a, { email: me.email });
+    const auth = { orgId: home, userId: me.id, orgRole: 'member' as const };
+    expect((await count(auth)).body.count).toBe(0);
+    expect(await list(auth)).toEqual([]);
   });
 
   dbTest('a credential with no user is refused', async () => {

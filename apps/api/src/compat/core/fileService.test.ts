@@ -165,6 +165,21 @@ describe('fileService replaceInFiles', () => {
   });
 });
 
+describe('fileService replaceInFiles: a failed sed', () => {
+  it('is ok:false carrying sed\'s output, not a thrown request failure', async () => {
+    // Native answers a failed sed as 422 replace_failed. For the toolbox that is
+    // one file's result, so it must not throw like a gone sandbox would.
+    respond = () => ({ status: 422, body: { ok: false, code: 'replace_failed', error: 'replace failed: sed: bad', stdout: 'sed: bad\n', stderr: '' } });
+    const r = await fs.replaceInFiles(auth, 'x', { path: '/w/a.txt', find: '(', replace: 'x' });
+    expect(r).toEqual({ ok: false, stdout: 'sed: bad\n', stderr: '' });
+  });
+
+  it('any other error status still throws with its code', async () => {
+    respond = () => ({ status: 404, body: { error: 'sandbox not found', code: 'sandbox_not_found' } });
+    await expect(fs.replaceInFiles(auth, 'x', { path: '/w/a.txt', find: 'a', replace: 'b' })).rejects.toMatchObject({ status: 404, code: 'sandbox_not_found' });
+  });
+});
+
 describe('fileService move (exec shim)', () => {
   it('single-quotes both operands and ends option parsing', async () => {
     respond = execResult({});

@@ -229,12 +229,12 @@ const expiredAfterSweep: Scenario = {
         AND created_at < ${t0}::timestamptz + interval '10 days'`;
       return n === 0;
     }, 900_000, 5000);
-    const gc0 = await ctx.admin.http.json('POST', '/internal/admin/vol/gc/run', { body: { org_id: 'org_rt_retention_only' }, timeoutMs: 600_000 });
+    const gc0 = await ctx.admin.http.json('POST', '/internal/admin/vol/gc/run', { body: { wait: true, org_id: 'org_rt_retention_only' }, timeoutMs: 600_000 });
     ctx.log(`   retention: ${JSON.stringify(gc0.retention)}`);
     const expired = await db()`SELECT id FROM volume_commits WHERE volume_id = ${v.id} AND expired_at IS NOT NULL AND purged_at IS NULL`;
     ctx.check(ids.every((id) => expired.some((e: any) => e.id === id)), `the three commits expired (${expired.length} expired)`);
     const now = Date.now();
-    const gc1 = await ctx.admin.http.json('POST', '/internal/admin/vol/gc/run', { body: { org_id: ctx.rig.orgId, retention: false, now_ms: now + 3 * DAY }, timeoutMs: 1_800_000 });
+    const gc1 = await ctx.admin.http.json('POST', '/internal/admin/vol/gc/run', { body: { wait: true, org_id: ctx.rig.orgId, retention: false, now_ms: now + 3 * DAY }, timeoutMs: 1_800_000 });
     ctx.log(`   sweep at +3 d: ${JSON.stringify(gc1.sweeps).slice(0, 400)}`);
     ctx.check(gc1.sweeps?.[0]?.ran === true, 'the sweep ran to the end');
     const kept = await Promise.all(shas.map(async (ss) => (await Promise.all(ss.map(present))).filter(Boolean).length));
@@ -255,7 +255,7 @@ const expiredAfterSweep: Scenario = {
     await check('after the claim');
     // A later sweep, past the trash window: live objects stay, nothing a
     // retained commit reaches is deleted.
-    const gc2 = await ctx.admin.http.json('POST', '/internal/admin/vol/gc/run', { body: { org_id: ctx.rig.orgId, retention: false, now_ms: now + 6 * DAY }, timeoutMs: 1_800_000 });
+    const gc2 = await ctx.admin.http.json('POST', '/internal/admin/vol/gc/run', { body: { wait: true, org_id: ctx.rig.orgId, retention: false, now_ms: now + 6 * DAY }, timeoutMs: 1_800_000 });
     ctx.log(`   sweep at +6 d: ${JSON.stringify(gc2.sweeps).slice(0, 400)}`);
     ctx.check(gc2.sweeps?.[0]?.ran === true, 'the second sweep ran to the end');
     await check('after a sweep past the trash window');

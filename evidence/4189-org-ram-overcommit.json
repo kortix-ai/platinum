@@ -1,0 +1,125 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "org-ram-overcommit",
+ "pr": 4189,
+ "commit": "6a95888ca041d3ce29b0580fecb267ee0272b8f8",
+ "claim": "An org with ramOvercommit F (1-2, unset by default) places creates past a host's sellable RAM: 100 of 100 16 GB creates at once instead of 62; unset, placement SQL is byte-identical.",
+ "metrics": [
+  {
+   "name": "creates placed of 100 at once, 16,384 MB each, on 6 hosts with 1,040 GiB free sellable RAM, ramOvercommit 1.5",
+   "unit": "creates",
+   "before": 62,
+   "after": 100,
+   "n": 3,
+   "where": "local",
+   "source": "cd $W/apps/api && git show BASE:apps/api/src/scheduler.ts > src/__mainref_scheduler.ts && W=$W DATABASE_URL=<local Postgres 18, migrated> bun ~/dev/sbx-bench/measure/org_ram_overcommit_burst.ts [--scheduler base] --factor 1.5: the real placement statement, each create in its own transaction, all 100 at once. 6 hosts of 377 GiB at ratio 1.3, free sellable 300/250/200/150/100/40 GiB. BASE = cdb7be240f44; before = the base (62, 62, 62: 38 refused for RAM, factor ignored), after = 6a95888ca041 (100, 100, 100). ~/dev/sbx-bench/runs/org-ram-overcommit-burst.jsonl"
+  },
+  {
+   "name": "creates placed of the same burst with the setting unset on this branch",
+   "unit": "creates",
+   "before": 62,
+   "after": 62,
+   "n": 3,
+   "where": "local",
+   "source": "the same command with --factor 1 on this branch: 62, 62, 62, none past a host's sellable line, as on the base"
+  },
+  {
+   "name": "RAM booked past a host's sellable line after the burst, ramOvercommit 1.5, largest host",
+   "unit": "MB",
+   "after": 167936,
+   "n": 3,
+   "where": "local",
+   "source": "the same runs, past_sellable_mb per host (allocated minus ram_total_mb x 1.3): largest 102400, 167936, 124928 MB on 386,048 MB hosts; every sandbox booked at its full 16,384 MB (booked 1,638,400 MB for 100)"
+  },
+  {
+   "name": "placement statements that differ from the base's with no factor (absent, null, 1 or out of range)",
+   "unit": "statements",
+   "after": 0,
+   "n": 79450,
+   "where": "local",
+   "source": "cd $W/apps/api && git show BASE:apps/api/src/scheduler.ts > src/__mainref_scheduler.ts && W=$W PT_SKIP_INT_TESTS=1 bun ~/dev/sbx-bench/measure/org_ram_overcommit_offismain.ts <seed 1|2|3>: reserveHostStatements (plain and terminal form), reserveHost through a stub (plain and burst-spread pick) and placementExclusions, text and params, 200 requests x 10 factor values x polling off/on per seed. Control: factor 1.5, 2,698 of 2,698 allocation statements differ. ~/dev/sbx-bench/runs/org-ram-overcommit-offismain.jsonl"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/api/sandboxes.orgRamOvercommit.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=<local Postgres 18, migrated> bun test src/api/sandboxes.orgRamOvercommit.int.test.ts (bun 1.4.2): 6 pass. POST /v1/sandboxes on a host with sellable room for one 600 MB box: in-transaction, early reservation, terminal create and burst-spread pick",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "scheduler.ts and api/sandboxes.ts as on the base: 4 of 6 fail, the ramOvercommit-2 org got [201, 503] on every create path, wanted [201, 201, 503]; with the builder not passing the factor (mutation) the same 4 fail"
+  },
+  {
+   "id": "apps/api/src/scheduler.orgRamOvercommit.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=<local Postgres 18, migrated> bun test src/scheduler.orgRamOvercommit.int.test.ts: 9 pass (schedule in and out of a transaction, reserveHost, burst-spread pick, 12 at once, memory gates, diagnosis)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "base scheduler.ts: 6 of 9 fail (factor 2: Expected the host, Received null; diagnosis Expected 13107.2, Received 6553.6). Re-check without the factor (mutation): 5 fail, the second factor-2 create refused by the UPDATE"
+  },
+  {
+   "id": "apps/api/src/scheduler.orgRamOvercommit.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/scheduler.orgRamOvercommit.test.ts: 6 pass, 8,208 expect() calls (no factor renders today's statements byte for byte over 400 seeded requests; a factor adds exactly 2 terms to allocationStatement, 1 to the ranking read)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "base: SyntaxError, export ramOvercommitOf not found. Factor SQL always empty (mutation): 3 fail; re-check without it: 2 fail; create path builder without it: the source guard fails"
+  },
+  {
+   "id": "apps/api/src/orgRamOvercommit.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/orgRamOvercommit.test.ts: 6 pass (absent, bounds, junk, tier, kill switch, PATCH range)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "base: orgRamOvercommit does not exist (import fails). Resolver without the bounds (mutation): 'out of bounds or junk is 1' fails"
+  },
+  {
+   "id": "verify/giga/checks_capacity_overcommit.py::capacity.org_ram_overcommit",
+   "kind": "giga",
+   "command": "Run by the pre-prod gate on the load lane (serial, heavy, operator key): fleet share lifted for the run, ballast under the roomiest host's room, a create one step past it refused while unset, placed and running with ramOvercommit 2, all put back. Not run when committed; verify/giga/test_capacity_overcommit.py: 8 pass on a loopback control plane",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api scheduler, config, create-path and capacity suites",
+   "kind": "integration",
+   "command": "cd apps/api && bunx tsc --noEmit -p . (clean); each file alone against local Postgres 18: 42 files (every scheduler*.test.ts and *.int.test.ts, config*, hostHealthGate, hostPools, publicCapacity, statusPlaceable, sandboxes burstSpread / delete-releases-capacity / pinned-recompute), 0 fail",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "6a95888ca041d3ce29b0580fecb267ee0272b8f8",
+   "result": "pass",
+   "detail": "the CI-equivalent api suites for this change on this commit locally: tsc clean, 42 test files pass file by file, bun 1.4.2 and Postgres 18; bun test infra/ci 132 pass; evidence and infra/ci unittests pass",
+   "source": "the commands in tests[] on the PTXP box"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the pre-prod gate and a live-dev eval on this head",
+   "why": "the setting is unset for every org by default, so a deploy changes no placement; the gate runs on staging's head after merge, with this PR's giga check"
+  },
+  {
+   "what": "the giga check on the lane before merge",
+   "why": "the lane gates releases, not PRs; capacity.org_ram_overcommit first runs in the pre-prod gate on staging's head"
+  },
+  {
+   "what": "the effect on prod's general pool",
+   "why": "measured once an operator enables the setting for the benchmark org after this reaches prod"
+  },
+  {
+   "what": "real host memory under an overcommitted burst",
+   "why": "not run on a host; the measured gates (host_ram_refuse_pct 90, vm_slice_refuse_pct) refuse placement on any host past them, for every create"
+  }
+ ],
+ "rollback": "Unset for the org: PATCH /internal/admin/org-overrides/ORG_ID {\"unset\":[\"ramOvercommit\"]}; for every org at once: flags.org_ram_overcommit false. Or revert the PR: no schema, no migration, bookings are the full ram_mb either way.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4189",
+  "apps/api/src/scheduler.ts",
+  "apps/api/src/config.ts",
+  "verify/giga/checks_capacity_overcommit.py"
+ ]
+}

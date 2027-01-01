@@ -38,10 +38,10 @@ import (
 	"encoding/base64"
 	"encoding/pem"
 	"fmt"
+	"io"
 	"log"
 	"math/big"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -246,7 +246,7 @@ func prepareCAInOverlay(overlayPath, jailDir string, ca *sandboxCA) (map[string]
 	if err := replaceFileInExt4(overlayPath, guestCAPath, certStage, 0o100644); err != nil {
 		return nil, fmt.Errorf("inject guest CA: %w", err)
 	}
-	if got, err := ext4FileSize(overlayPath, guestCAPath); err != nil || got != int64(len(ca.pemCert)) {
+	if got, err := ext4FileSizeWithin(overlayPath, guestCAPath, guestCADebugfsTimeout); err != nil || got != int64(len(ca.pemCert)) {
 		return nil, fmt.Errorf("verify guest CA: size=%d want=%d err=%v", got, len(ca.pemCert), err)
 	}
 
@@ -256,23 +256,16 @@ func prepareCAInOverlay(overlayPath, jailDir string, ca *sandboxCA) (map[string]
 	bundleStage := filepath.Join(jailDir, "egress-ca.bundle")
 	defer os.Remove(bundleStage)
 	var source string
+	var base []byte
 	for _, candidate := range []string{
 		"/etc/ssl/certs/ca-certificates.crt",
 		"/etc/pki/tls/certs/ca-bundle.crt",
 		"/etc/ssl/cert.pem",
 	} {
 		_ = os.Remove(bundleStage)
-		cmd := exec.Command("debugfs", "-R", "dump "+candidate+" "+bundleStage, overlayPath)
-		if out, err := cmd.CombinedOutput(); err == nil {
-			if fi, statErr := os.Stat(bundleStage); statErr == nil && fi.Size() > 0 {
-				if candidateBytes, readErr := os.ReadFile(bundleStage); readErr == nil &&
-					bytes.Contains(candidateBytes, []byte("-----BEGIN CERTIFICATE-----")) {
-					source = candidate
-					break
-				}
-			}
-		} else {
-			_ = out // debugfs diagnostics are noisy for expected missing candidates
+		if b, ok := dumpGuestCABundle(overlayPath, candidate, bundleStage, ca.sandboxID); ok {
+			source, base = candidate, b
+			break
 		}
 	}
 	// NO BUNDLE IN THE IMAGE IS NOT A FAILURE.
@@ -292,16 +285,10 @@ func prepareCAInOverlay(overlayPath, jailDir string, ca *sandboxCA) (map[string]
 	// difference between the guest's HTTPS working and the sandbox not booting.
 	//
 	// An image WITH a bundle keeps the old behaviour exactly: its roots first,
-	// ours appended behind the marker.
-	var base []byte
+	// ours appended behind the marker. A bundle over guestCABundleMax is
+	// treated as no bundle (dumpGuestCABundle).
 	if source == "" {
 		source = "(none — image ships no CA bundle)"
-	} else {
-		b, err := os.ReadFile(bundleStage)
-		if err != nil {
-			return nil, fmt.Errorf("read staged guest CA bundle: %w", err)
-		}
-		base = b
 	}
 	combined := bytes.NewBuffer(combineCABundle(base, ca.pemCert))
 	if err := os.WriteFile(bundleStage, combined.Bytes(), 0o644); err != nil {
@@ -310,7 +297,7 @@ func prepareCAInOverlay(overlayPath, jailDir string, ca *sandboxCA) (map[string]
 	if err := replaceFileInExt4(overlayPath, guestCABundlePath, bundleStage, 0o100644); err != nil {
 		return nil, fmt.Errorf("inject combined guest CA bundle: %w", err)
 	}
-	if got, err := ext4FileSize(overlayPath, guestCABundlePath); err != nil || got != int64(combined.Len()) {
+	if got, err := ext4FileSizeWithin(overlayPath, guestCABundlePath, guestCADebugfsTimeout); err != nil || got != int64(combined.Len()) {
 		return nil, fmt.Errorf("verify combined guest CA bundle: size=%d want=%d err=%v", got, combined.Len(), err)
 	}
 
@@ -324,6 +311,75 @@ func prepareCAInOverlay(overlayPath, jailDir string, ca *sandboxCA) (map[string]
 		"SSL_CERT_FILE":       guestCABundlePath,
 		"CURL_CA_BUNDLE":      guestCABundlePath,
 	}, nil
+}
+
+// guestCABundleMax is the largest image CA bundle copied out of a guest's
+// rootfs. A real one is 200-300 KiB (Debian/Ubuntu ca-certificates, RHEL's
+// ca-bundle.crt). The file is the guest's to write: root in the VM can make
+// /etc/ssl/certs/ca-certificates.crt gigabytes long, or a sparse terabyte,
+// and then stop and start. debugfs dump wrote all of it onto the host data
+// disk and os.ReadFile then read all of it into the agent, on every cold boot
+// and on every retry of one: a disk filled, or an agent killed for memory,
+// by one tenant.
+const guestCABundleMax = 4 << 20
+
+// guestCADebugfsTimeout bounds each debugfs run over the guest's image here.
+// They take milliseconds; one that runs longer is parsing an image built to
+// make it, and it would hold the sandbox's start for as long as it ran.
+const guestCADebugfsTimeout = 20 * time.Second
+
+// dumpGuestCABundle copies one candidate CA bundle out of the image to stage
+// and returns its bytes, or false when the candidate is not a usable bundle.
+//
+// Its size is read from the inode BEFORE anything is copied, and one over
+// guestCABundleMax is refused without a dump. A refused bundle is a missing
+// bundle, exactly: the next candidate is tried, and with none the guest
+// trusts our CA alone (see NO BUNDLE IN THE IMAGE below). The read of the
+// staged copy is capped as well, so a dump larger than the size stat reported
+// is refused too, never read whole.
+func dumpGuestCABundle(overlayPath, candidate, stage, sandboxID string) ([]byte, bool) {
+	size, err := ext4FileSizeWithin(overlayPath, candidate, guestCADebugfsTimeout)
+	if err != nil || size <= 0 {
+		return nil, false // absent (debugfs prints no Size), or empty
+	}
+	if size > guestCABundleMax {
+		log.Printf("[egress-ca] %s: %s in the image is %d bytes, over the %d byte cap; not copied (treated as absent)",
+			sandboxID, candidate, size, guestCABundleMax)
+		return nil, false
+	}
+	dump := guestFS(overlayPath, "debugfs", "-R", "dump "+candidate+" "+stage, overlayPath).readOnly()
+	dump.Writes = []string{stage} // guestfs_jail.go: the one host file it may write
+	dump.Timeout = guestCADebugfsTimeout
+	if _, err := dump.combinedOutput(); err != nil {
+		return nil, false // debugfs diagnostics are noisy for expected missing candidates
+	}
+	b, err := readFileCapped(stage, guestCABundleMax)
+	if err != nil {
+		log.Printf("[egress-ca] %s: staged %s: %v (treated as absent)", sandboxID, candidate, err)
+		return nil, false
+	}
+	if len(b) == 0 || !bytes.Contains(b, []byte("-----BEGIN CERTIFICATE-----")) {
+		return nil, false
+	}
+	return b, true
+}
+
+// readFileCapped reads path whole, or fails without reading more than limit+1
+// bytes of it.
+func readFileCapped(path string, limit int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, fmt.Errorf("larger than %d bytes", limit)
+	}
+	return b, nil
 }
 
 func caPreparedForBoot(sandboxID string, ca *sandboxCA) bool {
@@ -403,17 +459,82 @@ func (ca *sandboxCA) leafFor(host string) (*tls.Certificate, error) {
 // the runtimes that carry their own bundle and ignore the system store
 // entirely — Node and Python/requests being the two that matter in practice.
 func installCAInGuest(sandboxID string, ca *sandboxCA) error {
-	b64 := base64.StdEncoding.EncodeToString(ca.pemCert)
-	script := `set -e
+	if bootsFromVolume(sandboxID) {
+		// A volume root keeps the authority in the agent's tmpfs, never on
+		// the disk every commit and fork carries (bootenv.go).
+		if err := runEnv(sandboxID, runEnvRequest{CACert: string(ca.pemCert)}); err != nil {
+			return fmt.Errorf("install CA in guest: %w", err)
+		}
+		if err := recordGuestCAReady(sandboxID, ca); err != nil {
+			return fmt.Errorf("record installed guest CA: %w", err)
+		}
+		log.Printf("[egress-ca] %s: run trust updated over vsock", sandboxID)
+		return nil
+	}
+	script := guestCAInstallScript(base64.StdEncoding.EncodeToString(ca.pemCert))
+	out, err := guestExec(sandboxID, []string{"sh", "-c", guestPathPrefix + script}, 20*time.Second)
+	if err != nil {
+		return fmt.Errorf("install CA in guest: %w", err)
+	}
+	if err := recordGuestCAReady(sandboxID, ca); err != nil {
+		return fmt.Errorf("record installed guest CA: %w", err)
+	}
+	log.Printf("[egress-ca] %s: trust store updated (%v)", sandboxID, out)
+	return nil
+}
+
+// guestCAInstallScript installs the authority into a RUNNING guest.
+//
+// Three places, because clients find their trust in three different ways:
+//
+//  1. The system store, which clients that use OpenSSL's defaults read with no
+//     environment at all (Python's ssl/urllib, curl, wget, git). Debian, Ubuntu
+//     and Alpine's update-ca-certificates only adds what is staged in
+//     /usr/local/share/ca-certificates/ — this script used to call it WITHOUT
+//     staging the certificate, so the hashed directory OpenSSL searches
+//     (capath, <subject-hash>.N) never received it. An image whose OpenSSL has a
+//     capath but no default bundle file — mcr.microsoft.com/devcontainers/
+//     universal, the Kortix template the bench twin mirrors — then rejected the
+//     proxy for every such client (giga secrets.binding_injects_on_egress,
+//     2026-10-16). Where no tool exists, the hash link is made directly.
+//  2. The distro bundle FILE, appended behind caMarker, for clients that read it.
+//  3. A stable copy of that bundle at guestCABundlePath, which the environment
+//     variables point at — the same path the create-time install uses, so a
+//     sandbox's trust settings do not depend on how its secret was bound. The
+//     in-VM agent gives every new command these variables from /etc/pt-env as it
+//     is now (invm-agent hosttrust.go); Node and Python requests read only them.
+func guestCAInstallScript(b64 string) string {
+	return `set -e
 mkdir -p /usr/local/share/ca-certificates /etc/ssl/certs
 printf '%s' '` + b64 + `' | base64 -d > ` + guestCAPath + `
 chmod 0644 ` + guestCAPath + `
 if command -v update-ca-certificates >/dev/null 2>&1; then
+  cp ` + guestCAPath + ` /usr/local/share/ca-certificates/pt-egress.crt
   update-ca-certificates >/dev/null 2>&1 || true
 elif command -v update-ca-trust >/dev/null 2>&1; then
   mkdir -p /etc/pki/ca-trust/source/anchors
   cp ` + guestCAPath + ` /etc/pki/ca-trust/source/anchors/pt-egress.crt
   update-ca-trust extract >/dev/null 2>&1 || true
+fi
+# OpenSSL's hashed directory finds a CA only as <subject-hash>.N. Done here as
+# well for images whose trust tool did not run or does not exist.
+if command -v openssl >/dev/null 2>&1; then
+  h=$(openssl x509 -hash -noout -in ` + guestCAPath + ` 2>/dev/null || true)
+  if [ -n "$h" ]; then
+    for d in /etc/ssl/certs /usr/lib/ssl/certs; do
+      [ -d "$d" ] || continue
+      i=0
+      while [ "$i" -lt 10 ]; do
+        f="$d/$h.$i"
+        if [ -e "$f" ]; then
+          cmp -s "$f" ` + guestCAPath + ` && break
+        else
+          ln -s ` + guestCAPath + ` "$f" && break
+        fi
+        i=$((i+1))
+      done
+    done
+  fi
 fi
 BUNDLE=""
 for b in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
@@ -426,27 +547,22 @@ fi
 if ! grep -qF '` + caMarker + `' "$BUNDLE" 2>/dev/null; then
   { printf '\n%s\n' '` + caMarker + `'; cat ` + guestCAPath + `; } >> "$BUNDLE"
 fi
+# The stable copy the environment points at (see above). Fatal when it fails:
+# variables pointing at a missing bundle break every TLS client that reads them.
+cp "$BUNDLE" ` + guestCABundlePath + `.pt
+chmod 0644 ` + guestCABundlePath + `.pt
+mv -f ` + guestCABundlePath + `.pt ` + guestCABundlePath + `
 # Runtimes that ship their own trust store and ignore the system one.
 for f in /etc/pt-env /etc/environment; do
   [ -f "$f" ] || : > "$f"
   sed -i '/^NODE_EXTRA_CA_CERTS=/d;/^REQUESTS_CA_BUNDLE=/d;/^SSL_CERT_FILE=/d;/^CURL_CA_BUNDLE=/d' "$f" 2>/dev/null || true
   printf 'NODE_EXTRA_CA_CERTS=%s\nREQUESTS_CA_BUNDLE=%s\nSSL_CERT_FILE=%s\nCURL_CA_BUNDLE=%s\n' \
-    '` + guestCAPath + `' "$BUNDLE" "$BUNDLE" "$BUNDLE" >> "$f"
+    '` + guestCAPath + `' '` + guestCABundlePath + `' '` + guestCABundlePath + `' '` + guestCABundlePath + `' >> "$f"
 done
 mkdir -p /etc/profile.d
 printf 'export NODE_EXTRA_CA_CERTS=%s\nexport REQUESTS_CA_BUNDLE=%s\nexport SSL_CERT_FILE=%s\nexport CURL_CA_BUNDLE=%s\n' \
-  '` + guestCAPath + `' "$BUNDLE" "$BUNDLE" "$BUNDLE" > /etc/profile.d/pt-egress-ca.sh
+  '` + guestCAPath + `' '` + guestCABundlePath + `' '` + guestCABundlePath + `' '` + guestCABundlePath + `' > /etc/profile.d/pt-egress-ca.sh
 printf 'ok %s' "$BUNDLE"`
-
-	out, err := guestExec(sandboxID, []string{"sh", "-lc", script}, 20*time.Second)
-	if err != nil {
-		return fmt.Errorf("install CA in guest: %w", err)
-	}
-	if err := recordGuestCAReady(sandboxID, ca); err != nil {
-		return fmt.Errorf("record installed guest CA: %w", err)
-	}
-	log.Printf("[egress-ca] %s: trust store updated (%v)", sandboxID, out)
-	return nil
 }
 
 // removeCAFromGuest revokes the trust when a policy stops needing it. Without
@@ -454,9 +570,21 @@ printf 'ok %s' "$BUNDLE"`
 // authority whose key is still on the host — a capability with no remaining
 // purpose, which is the definition of one that should not exist.
 func removeCAFromGuest(sandboxID string) {
+	if bootsFromVolume(sandboxID) {
+		if err := runEnv(sandboxID, runEnvRequest{ClearCA: true}); err != nil {
+			log.Printf("[egress-ca] %s: WARN could not remove CA from guest: %v", sandboxID, err)
+		}
+		return
+	}
 	script := `set +e
 rm -f ` + guestCAPath + ` /etc/pki/ca-trust/source/anchors/pt-egress.crt /etc/profile.d/pt-egress-ca.sh
 rm -f /usr/local/share/ca-certificates/pt-egress.crt
+for d in /etc/ssl/certs /usr/lib/ssl/certs; do
+  [ -d "$d" ] || continue
+  for f in "$d"/*.[0-9]; do
+    [ -L "$f" ] && [ "$(readlink "$f")" = ` + guestCAPath + ` ] && rm -f "$f"
+  done
+done
 for b in /etc/ssl/certs/ca-certificates.crt /etc/pki/tls/certs/ca-bundle.crt /etc/ssl/cert.pem; do
   [ -f "$b" ] || continue
   grep -qF '` + caMarker + `' "$b" || continue
@@ -475,7 +603,7 @@ for f in /etc/pt-env /etc/environment; do
   [ -f "$f" ] && sed -i '/^NODE_EXTRA_CA_CERTS=/d;/^REQUESTS_CA_BUNDLE=/d;/^SSL_CERT_FILE=/d;/^CURL_CA_BUNDLE=/d' "$f"
 done
 printf 'ok'`
-	if _, err := guestExec(sandboxID, []string{"sh", "-lc", script}, 20*time.Second); err != nil {
+	if _, err := guestExec(sandboxID, []string{"sh", "-c", guestPathPrefix + script}, 20*time.Second); err != nil {
 		log.Printf("[egress-ca] %s: WARN could not remove CA from guest: %v", sandboxID, err)
 	}
 }

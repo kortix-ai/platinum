@@ -45,6 +45,47 @@ import { cfgString, K } from './config';
 // arithmetic at all.
 
 /**
+ * WHAT ONE PRICED UNIT IS, per size_class. A usage row's µ$ is
+ * quantity * unit_price_micros / divisor: storage rows hold GiB-seconds against
+ * a per-GiB-HOUR price, egress rows bytes against a per-GiB price, build rows
+ * seconds against a per-MINUTE price. Every other class is priced per unit.
+ * The meters that write these rows compute their settlement micros from the
+ * same table, so what a reader reports and what was accrued cannot disagree.
+ */
+export const USAGE_DIVISORS: Readonly<Record<string, number>> = {
+  storage: 3600,
+  egress_bytes: 1024 * 1024 * 1024,
+  // Bytes through the residential proxy, both directions (residentialProxy.ts).
+  residential_bytes: 1024 * 1024 * 1024,
+  // Worker object-storage bytes a PUT stores, priced per GiB (workerStorage.ts).
+  worker_storage_bytes: 1024 * 1024 * 1024,
+  // GPU-seconds against a per-GPU-HOUR price (gpuPricing.ts).
+  gpu: 3600,
+  build_seconds: 60,
+  // Named-model inference (inferenceModels.ts): tokens against a per-1M-token price.
+  input_mtok: 1_000_000,
+  cached_input_mtok: 1_000_000,
+  output_mtok: 1_000_000,
+  // Audio inference (inferenceModels.ts AUDIO_MODELS): seconds of transcribed
+  // audio against a per-HOUR price, and spoken characters against a per-1M price.
+  audio_seconds: 3600,
+  tts_mchars: 1_000_000,
+};
+
+/**
+ * The µ$ of a usage row, as SQL. THE ONE expression every reader sums, so a
+ * new priced class is right everywhere the day its divisor is added above.
+ * `alias` qualifies the columns (`be` for `be.quantity`).
+ */
+export function usageMicros(alias = ''): SQL {
+  if (!/^[a-z_]*$/.test(alias)) throw new Error(`usageMicros: bad alias ${alias}`);
+  const p = alias ? `${alias}.` : '';
+  const arms = Object.entries(USAGE_DIVISORS)
+    .map(([cls, d]) => `WHEN '${cls}' THEN ${p}quantity * ${p}unit_price_micros / ${d}.0`).join(' ');
+  return sql.raw(`(CASE ${p}size_class ${arms} ELSE ${p}quantity * ${p}unit_price_micros END)`);
+}
+
+/**
  * THE COVERAGE BOUNDARY.
  *
  * Before it, the per-minute rows are the record; from it, the segments are. It
@@ -109,15 +150,34 @@ const UNIFORM = sql`(${SPAN} > 0
 const tsLit = (v: Date | number | string): SQL =>
   sql`${typeof v === 'string' ? v : new Date(v).toISOString()}::timestamptz`;
 
-/** Raw rows, bounded above by the coverage boundary (uptime only). */
-function rawSide(from: SQL, to: SQL | null): SQL {
+/** Raw rows, bounded above by the coverage boundary (uptime only).
+ *
+ * ONE ORG'S WINDOW IS A RANGE OF (org_id, ts), when the reader is org-scoped.
+ * With the org only in the caller's outer WHERE, the planner chose between
+ * bill_org_ts_idx and billing_ts_idx on its row estimate. That estimate comes
+ * from the whole table, where one org can be 16% of the rows (prod 2026-10-31,
+ * pg_stats n_distinct 13), so it expected ~156k rows for a month in which that
+ * org had 9,747. It picked billing_ts_idx and walked EVERY org's month, 1.31M
+ * rows cold: the spend-local month-to-date read and GET /v1/billing/usage hit
+ * the 30 s statement_timeout every hour (25 s for one user request). A row
+ * comparison is a range only bill_org_ts_idx can serve, so the read touches the
+ * org's own rows whatever the estimate says: 359 ms cold for that month. */
+function rawSide(from: SQL, to: SQL | null, org?: string): SQL {
   const C = compactReadFrom();
   // A create row is never superseded by a segment, so it is never cut off at C.
   const cut = C ? sql` AND (event_type <> 'sandbox.uptime' OR ts < ${tsLit(C)})` : sql``;
+  if (org !== undefined) {
+    return sql`
+    SELECT org_id, sandbox_id, user_id, event_type, size_class,
+           quantity::numeric AS quantity, unit_price_micros, ts, storage_tier, gpu_secs::numeric AS gpu_secs
+      FROM billing_events
+     WHERE (org_id, ts) >= (${org}::text, ${from})
+       AND (org_id, ts) < (${org}::text, ${to ?? sql`'infinity'::timestamptz`})${cut}`;
+  }
   const upper = to ? sql` AND ts < ${to}` : sql``;
   return sql`
     SELECT org_id, sandbox_id, user_id, event_type, size_class,
-           quantity::numeric AS quantity, unit_price_micros, ts
+           quantity::numeric AS quantity, unit_price_micros, ts, storage_tier, gpu_secs::numeric AS gpu_secs
       FROM billing_events
      WHERE ts >= ${from}${upper}${cut}`;
 }
@@ -127,7 +187,8 @@ function requestSide(from: SQL, to: SQL | null): SQL {
   const upper = to ? sql` AND ts < ${to}` : sql``;
   return sql`
     SELECT org_id, sandbox_id, user_id, 'sandbox.requests' AS event_type,
-           'requests' AS size_class, quantity::numeric AS quantity, unit_price_micros, ts
+           'requests' AS size_class, quantity::numeric AS quantity, unit_price_micros, ts,
+           NULL::text AS storage_tier, NULL::numeric AS gpu_secs
       FROM billing_request_watermarks
      WHERE NOT rows_enabled AND ts >= ${from}${upper}`;
 }
@@ -138,6 +199,9 @@ function requestSide(from: SQL, to: SQL | null): SQL {
  * `share` is supplied by the caller because it is the only part that depends on
  * the window shape. It must be 0 for a segment that does not belong in this
  * bucket at all, and the WHERE below drops those rather than summing zeros.
+ *
+ * `gpu_secs`, in every reader's rows: the GPU-seconds of a `gpu` row, or of a cpu row while they had no price
+ * (billingMeter.ts meterGpu); null on all others. So its sum is every GPU-second once, priced or not.
  */
 function segmentSide(where: SQL, share: SQL, tsExpr: SQL): SQL {
   return sql`
@@ -146,13 +210,15 @@ function segmentSide(where: SQL, share: SQL, tsExpr: SQL): SQL {
            q.size_class,
            (q.qty::numeric * (${share})) AS quantity,
            q.price AS unit_price_micros,
-           ${tsExpr} AS ts
+           ${tsExpr} AS ts, NULL::text AS storage_tier,
+           (q.gpu_secs::numeric * (${share})) AS gpu_secs
       FROM billing_usage_segments g
       CROSS JOIN LATERAL (VALUES
-              ('cpu',     g.cpu_secs,         g.cpu_price_micros),
-              ('ram_gib', g.ram_gib_secs,     g.ram_price_micros),
-              ('storage', g.storage_gib_secs, g.storage_price_micros)
-            ) AS q(size_class, qty, price)
+              ('cpu',     g.cpu_secs,         g.cpu_price_micros, CASE WHEN g.gpu_price_micros IS NULL THEN NULLIF(g.billed_secs * g.gpus, 0) END),
+              ('ram_gib', g.ram_gib_secs,     g.ram_price_micros, NULL),
+              ('gpu',     g.billed_secs * g.gpus, g.gpu_price_micros, g.billed_secs * g.gpus),
+              ('storage', g.storage_gib_secs, g.storage_price_micros, NULL)
+            ) AS q(size_class, qty, price, gpu_secs)
      WHERE ${where} AND q.qty > 0 AND q.price IS NOT NULL AND (${share}) > 0`;
 }
 
@@ -164,7 +230,7 @@ function segmentSide(where: SQL, share: SQL, tsExpr: SQL): SQL {
  * one period and the read is a SUM over an equality — the same predicate
  * billing_usage_period_org is keyed by, so the two agree by construction.
  */
-export function usagePeriod(periodStart: Date | number | string): SQL {
+export function usagePeriod(periodStart: Date | number | string, org?: string): SQL {
   const C = compactReadFrom();
   // NORMALISED TO THE CONTAINING UTC MONTH, rather than trusted.
   //
@@ -193,7 +259,7 @@ export function usagePeriod(periodStart: Date | number | string): SQL {
   // The raw side is bounded to the SAME month, so the two halves answer the same
   // question. Without the upper bound a closed month would have counted every
   // later month's rows as well.
-  return sql`(${rawSide(from, to)} UNION ALL ${requestSide(from, to)}${segs})`;
+  return sql`(${rawSide(from, to, org)} UNION ALL ${requestSide(from, to)}${segs})`;
 }
 
 /**
@@ -210,7 +276,7 @@ export function usagePeriod(periodStart: Date | number | string): SQL {
  * close was misaligned and the segment billed more than it spans — which a
  * one-sided test would pass while apportioning at several times the true rate.
  */
-export function usageWindow(fromMs: Date | number, toMs?: Date | number | null): SQL {
+export function usageWindow(fromMs: Date | number, toMs?: Date | number | null, org?: string): SQL {
   const C = compactReadFrom();
   const from = tsLit(fromMs);
   // OMIT `to` FOR AN "UP TO NOW" READ. These readers had no upper bound at all
@@ -221,7 +287,7 @@ export function usageWindow(fromMs: Date | number, toMs?: Date | number | null):
   // exactly the "two readers disagreeing about one customer's spend" this module
   // exists to prevent. A window with a real end still passes one.
   const to = toMs == null ? null : tsLit(toMs);
-  if (!C) return sql`(${rawSide(from, to)} UNION ALL ${requestSide(from, to)})`;
+  if (!C) return sql`(${rawSide(from, to, org)} UNION ALL ${requestSide(from, to)})`;
   const hi = to ? sql`LEAST(COALESCE(g.ended_at, g.settled_through), ${to})`
                 : sql`COALESCE(g.ended_at, g.settled_through)`;
   const upperOk = to ? sql` AND COALESCE(g.ended_at, g.settled_through) < ${to}` : sql``;
@@ -232,7 +298,7 @@ export function usageWindow(fromMs: Date | number, toMs?: Date | number | null):
          ELSE 0 END`;
   const where = sql`g.settled_through >= ${tsLit(C)}${to ? sql` AND g.started_at < ${to}` : sql``}
       AND (g.ended_at >= ${from} OR (g.ended_at IS NULL AND g.settled_through >= ${from}))`;
-  return sql`(${rawSide(from, to)} UNION ALL ${requestSide(from, to)}
+  return sql`(${rawSide(from, to, org)} UNION ALL ${requestSide(from, to)}
     UNION ALL ${segmentSide(where, share, sql`COALESCE(g.ended_at, g.settled_through)`)})`;
 }
 
@@ -296,11 +362,12 @@ export function usageSeries(fromMs: Date | number, toMs: Date | number, step: 'h
            'sandbox.uptime' AS event_type, q.size_class,
            (q.qty::numeric * s.share) AS quantity,
            q.price AS unit_price_micros,
-           s.bucket_start AS ts
+           s.bucket_start AS ts, NULL::text AS storage_tier,
+           (q.gpu_secs::numeric * s.share) AS gpu_secs
       FROM (
         SELECT g.org_id, g.sandbox_id, g.user_id,
-               g.cpu_secs, g.ram_gib_secs, g.storage_gib_secs,
-               g.cpu_price_micros, g.ram_price_micros, g.storage_price_micros,
+               g.cpu_secs, g.ram_gib_secs, g.storage_gib_secs, NULLIF(g.billed_secs * g.gpus, 0) AS gpu_secs,
+               g.cpu_price_micros, g.ram_price_micros, g.storage_price_micros, g.gpu_price_micros,
                ${bstart} AS bucket_start,
                (${share}) AS share
           FROM billing_usage_segments g
@@ -317,10 +384,11 @@ export function usageSeries(fromMs: Date | number, toMs: Date | number, step: 'h
            AND ${bstart} < ${to}
       ) s
       CROSS JOIN LATERAL (VALUES
-              ('cpu',     s.cpu_secs,         s.cpu_price_micros),
-              ('ram_gib', s.ram_gib_secs,     s.ram_price_micros),
-              ('storage', s.storage_gib_secs, s.storage_price_micros)
-            ) AS q(size_class, qty, price)
+              ('cpu',     s.cpu_secs,         s.cpu_price_micros, CASE WHEN s.gpu_price_micros IS NULL THEN s.gpu_secs END),
+              ('ram_gib', s.ram_gib_secs,     s.ram_price_micros, NULL),
+              ('gpu',     s.gpu_secs,         s.gpu_price_micros, s.gpu_secs),
+              ('storage', s.storage_gib_secs, s.storage_price_micros, NULL)
+            ) AS q(size_class, qty, price, gpu_secs)
      WHERE s.share > 0 AND q.qty > 0 AND q.price IS NOT NULL`;
   return sql`(${raw} UNION ALL ${exploded})`;
 }

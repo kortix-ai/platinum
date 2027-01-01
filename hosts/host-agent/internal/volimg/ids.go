@@ -183,6 +183,13 @@ func ValidIndexPath(p string) bool {
 	return err == nil && c == p
 }
 
+// IsTransient reports a name the guest agent gives a file only while it
+// writes it atomically (".pt-repl.<hash>.<nonce>.tmp"): never user data.
+func IsTransient(p string) bool {
+	b := BaseOf(p)
+	return strings.HasPrefix(b, ".pt-repl.") && strings.HasSuffix(b, ".tmp")
+}
+
 // ParentOf returns the parent of an index path ("" for top-level entries).
 func ParentOf(p string) string {
 	if i := strings.LastIndexByte(p, '/'); i >= 0 {

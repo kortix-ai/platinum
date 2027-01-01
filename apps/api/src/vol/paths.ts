@@ -5,9 +5,12 @@ import { ulid } from 'ulid';
 
 export const VOLUME_ID_RE = /^vol_[0-9A-HJKMNP-TV-Z]{26}$/;
 export const COMMIT_ID_RE = /^vc_[0-9A-HJKMNP-TV-Z]{26}$/;
-export const MOUNT_ID_RE = /^vm_[0-9A-HJKMNP-TV-Z]{26}$/;
 const NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 const TAG_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
+
+/** Whether `v`, as a route names a volume (an id, or a name in any case), names `vol`: vol/service.ts liveVolumeWhere's rule. */
+export const namesVolume = (vol: { id: string; name: string | null }, v: string): boolean =>
+  VOLUME_ID_RE.test(v) ? vol.id === v : vol.name !== null && vol.name.toLowerCase() === v.toLowerCase();
 
 export const newVolumeId = () => `vol_${ulid()}`;
 export const newCommitId = () => `vc_${ulid()}`;
@@ -20,18 +23,40 @@ export class VolPathError extends Error {
   constructor(message: string) { super(message); this.name = 'VolPathError'; }
 }
 
-/** A user-chosen volume name. `vol_` and `tmp-` are reserved for ids and temporary volumes. */
-export function validVolumeName(name: unknown): name is string {
-  if (typeof name !== 'string' || !NAME_RE.test(name)) return false;
+export const VOLUME_NAME_RULE = 'volume names are 1-63 letters, numbers, dots, dashes or underscores, starting with a letter or number';
+
+/**
+ * Why a user-chosen volume name is refused, in words, or null when it is valid.
+ * `vol_` and `tmp-` are reserved for ids and temporary volumes; 'limits' is a
+ * route (GET /v1/volumes/limits), so a volume by that name could never be read
+ * back by name.
+ */
+export function volumeNameProblem(name: unknown): string | null {
+  if (typeof name !== 'string' || !NAME_RE.test(name)) return VOLUME_NAME_RULE;
   const lower = name.toLowerCase();
-  // 'limits' is a route (GET /v1/volumes/limits), so a volume by that name
-  // could never be read back by name.
-  return !lower.startsWith('vol_') && !lower.startsWith('tmp-') && lower !== 'limits';
+  if (lower.startsWith('vol_')) return `name "${name}" is reserved: names starting with vol_ are volume ids`;
+  if (lower.startsWith('tmp-')) return `name "${name}" is reserved: names starting with tmp- are reserved for temporary volumes`;
+  if (lower === 'limits') return '"limits" is reserved';
+  return null;
 }
 
-export function validTagName(name: unknown): name is string {
-  return typeof name === 'string' && TAG_RE.test(name) && name !== 'head';
+/** A user-chosen volume name (volumeNameProblem says why one is not). */
+export function validVolumeName(name: unknown): name is string {
+  return volumeNameProblem(name) === null;
 }
+
+/**
+ * A tag name. Refs resolve as `head` (any case), then a commit id, then a
+ * tag, so a tag spelled like either of the first two could never be read
+ * back: `head` in any case and the commit-id prefix `vc_` are refused.
+ */
+export function validTagName(name: unknown): name is string {
+  if (typeof name !== 'string' || !TAG_RE.test(name)) return false;
+  const lower = name.toLowerCase();
+  return lower !== 'head' && !lower.startsWith('vc_');
+}
+
+export const TAG_NAME_RULE = 'tag must match ^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$, must not be "head" in any case, and must not start with vc_ (the commit-id prefix)';
 
 const MAX_COMPONENT = 255;
 const MAX_PATH = 4096;
@@ -105,4 +130,22 @@ export function validateGuestMountPath(p: unknown): string {
 /** Equal or nested guest mount paths collide: one would shadow the other. */
 export function volumeMountPathsOverlap(a: string, b: string): boolean {
   return a === b || a.startsWith(`${b}/`) || b.startsWith(`${a}/`);
+}
+
+/**
+ * Two volume subtrees (sub_path form: '' for the whole volume, else relative
+ * with no leading or trailing slash) overlap when one is the other or lies
+ * inside it. A spelling that does not normalize counts as overlapping
+ * everything: callers use this to skip work, and must not skip on a guess.
+ */
+export function subPathsOverlap(a: string, b: string): boolean {
+  let x: string, y: string;
+  try {
+    x = a === '' ? '' : normalizeVolPath(a.startsWith('/') ? a : `/${a}`);
+    y = b === '' ? '' : normalizeVolPath(b.startsWith('/') ? b : `/${b}`);
+  } catch {
+    return true;
+  }
+  if (x === '' || y === '') return true;
+  return volumeMountPathsOverlap(x, y);
 }

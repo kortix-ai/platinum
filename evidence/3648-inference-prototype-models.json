@@ -1,0 +1,79 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "inference-prototype-models",
+ "pr": 3648,
+ "commit": "6c46298a25799bd770ca9a00f3e6f0e42a5c5ab9",
+ "claim": "An admin puts a private model on our own GPU box live with one config write: served 0 s after it on that node (20 s fleet-wide), not after a code change and a 10.2 min deploy.",
+ "metrics": [
+  {
+   "name": "HTTP status of registering a model on our own box (PUT /internal/admin/config/inference.prototype_models)",
+   "unit": "status",
+   "before": 400,
+   "after": 200,
+   "n": 1,
+   "where": "local",
+   "source": "curl -X PUT 127.0.0.1:3292 (control plane built from base 5aef2a38a: 400 unknown config key) and 127.0.0.1:3291 (built from this branch: 200), same body, operator token from a header file, same scratch Postgres 18 database with all 186 migrations (through 0194_runners), bun 1.4.2"
+  },
+  {
+   "name": "time from a new model being added to the router to its first served request",
+   "unit": "s",
+   "before": 612,
+   "after": 0.0,
+   "n_before": 20,
+   "n_after": 1,
+   "where_before": "dev",
+   "where_after": "local",
+   "source": "before: median wall time of the last 20 successful deploy-cp.yml runs on main (Development), gh run list --workflow deploy-cp.yml --branch main --status success --limit 20, 2026-11-19T13:08Z..2026-11-20T09:41Z (min 150 s, max 4218 s; PR review and CI time not counted). after: metric prototype_first_served_s of giga inference.prototype_model_live, run 20261120T102514-b30843 on a one-node local control plane built from this branch"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/inferencePrototype.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/inferencePrototype.test.ts (bun 1.4.2 and 1.3.14)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with inferenceModels.ts and api/inference.ts reverted to base 5aef2a38a (validator kept): 2 pass, 4 fail; the registered prototype, its fallback chain, the chat request served by the fake box and the ungranted-org 404 all fail"
+  },
+  {
+   "id": "apps/api inference and config unit suites",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/api/inference*.test.ts src/inference*.test.ts src/config*.test.ts (16 files, bun 1.4.2); tsc --noEmit -p apps/api",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_inference.py::inference.prototype_model_live",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=scratchpad/localcp/targets.json python3 verify/giga/giga.py run --target local-after --check inference.prototype_model_live, CP built from this branch (bun 1.4.2, scratch Postgres 18), box on the CP box: run 20261120T104924-963c20 PASS 75.7 s; its box commands replayed on the load lane over meta.cp_ssh: served giga-box:probe1, nothing left",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the same check against a control plane built from base 5aef2a38a: FAIL inference.prototype_models is not a config key on this API (run 20261120T102308-7fffaa)"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "6c46298a25799bd770ca9a00f3e6f0e42a5c5ab9",
+   "result": "pass",
+   "detail": "inference.prototype_model_live PASS in 75.3 s: served by the box, 404 x3 and unlisted for the ungranted org, served after the grant, 0 box requests after removal, 5 box requests in all, config and grants restored",
+   "source": "giga runs 20261120T102514-b30843 and 20261120T104924-963c20, target local-after (127.0.0.1:3291, built from this branch)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate run and a sandbox-backed box on the load lane",
+   "why": "the local control plane has no hosts or preview DNS; the PR lane and the release gate run this check with a sandbox behind a public preview URL as the box"
+  },
+  {
+   "what": "fleet-wide propagation time",
+   "why": "the local control plane is one node; other nodes read app_config every 20 s (REFRESH_MS), and the check waits 25 s before asserting on every node"
+  }
+ ],
+ "rollback": "DELETE /internal/admin/config/inference.prototype_models stops every prototype at once; then revert the PR on main and promote the revert. No migration or schema change.",
+ "links": [
+  "docs/internal/inference-router.md",
+  "apps/api/src/inferencePrototype.test.ts",
+  "verify/giga/checks_inference.py"
+ ]
+}

@@ -150,8 +150,10 @@ dbTest('an org with no caps and no usage returns an empty map, not a throw', asy
 test('the bulk aggregate mirrors billing.ts storage scaling verbatim', () => {
   const bulk = readFileSync(join(import.meta.dir, 'userSpendLimits.ts'), 'utf8');
   const billing = readFileSync(join(import.meta.dir, 'billing.ts'), 'utf8');
-  const formula = /size_class = 'storage' THEN quantity \* unit_price_micros \/ 3600\.0/;
-  expect(formula.test(bulk), 'userSpendLimits bulk aggregate must /3600 storage').toBe(true);
-  expect(formula.test(billing), 'billing.ts must still be the source of this formula').toBe(true);
+  // Both price rows through the one shared usageMicros expression (its /3600
+  // for storage is fenced in billing.storage.test.ts).
+  const formula = /SUM\(\$\{usageMicros\(\)\}\)/;
+  expect(formula.test(bulk), 'userSpendLimits bulk aggregate must price through usageMicros').toBe(true);
+  expect(formula.test(billing), 'billing.ts must price through usageMicros too').toBe(true);
   expect(bulk.includes('GROUP BY user_id'), 'the spend read must be ONE grouped aggregate').toBe(true);
 });

@@ -73,6 +73,23 @@ function isReadOnlyLink(err: unknown): boolean {
 }
 
 /**
+ * A failure the Postgres client itself raised: its own connection codes
+ * (postgres.js CONNECTION_ENDED / CLOSED / DESTROYED, CONNECT_TIMEOUT) or a
+ * SQLSTATE the server sent. Unlike isTransientDbConnectionError, never a bare
+ * runtime socket error (ECONNRESET, EPIPE, "Socket is closed"): those can come
+ * from any connection in the request, a cross-region fetch included, so they
+ * say nothing about which side of a database COMMIT a failure fell on.
+ */
+export function isPostgresClientFailure(err: unknown): boolean {
+  return anyLink(err, (e) => {
+    const x = e as { code?: unknown; name?: unknown } | null | undefined;
+    if (typeof x?.code !== 'string') return false;
+    return ['CONNECTION_ENDED', 'CONNECTION_CLOSED', 'CONNECTION_DESTROYED', 'CONNECT_TIMEOUT'].includes(x.code)
+      || (x.name === 'PostgresError' && /^[0-9A-Z]{5}$/.test(x.code));
+  });
+}
+
+/**
  * The pooled connection went away underneath us. A fresh connection succeeds,
  * so the correct answer is a retryable 503 rather than a 500 — these are reaped
  * idle connections and pooler episodes, not bugs.
@@ -81,11 +98,104 @@ export function isTransientDbConnectionError(err: unknown): boolean {
   return anyLink(err, isTransientConnectionLink);
 }
 
+// The socket was reset or broken under a statement: the runtime's own errno
+// error (`read ECONNRESET`, `write EPIPE`), with no pooler code. Prod
+// 2026-11-02 15:59:24: a connection hung ~54 s and was then reset; requests on
+// it answered 500 (GET /v1/volumes/:id, a host meta-flushed) and a pure read was
+// not re-run. The message match is anchored, like the read-only one below: the
+// phrase quoted inside another error is not this.
+const SOCKET_RESET_CODES = ['ECONNRESET', 'EPIPE'];
+const SOCKET_RESET_MESSAGE = /^(read|write) (ECONNRESET|EPIPE)\b/;
+
 function isTransientConnectionLink(err: unknown): boolean {
   const e = err as { code?: string; message?: string } | null | undefined;
   const codes = ['CONNECTION_ENDED', 'CONNECTION_CLOSED', 'CONNECTION_DESTROYED', 'CONNECT_TIMEOUT'];
-  if (e?.code && codes.includes(e.code)) return true;
-  return new RegExp(`\\b(${codes.join('|')})\\b`).test(String(e?.message ?? err ?? ''));
+  if (e?.code && (codes.includes(e.code) || SOCKET_RESET_CODES.includes(e.code))) return true;
+  const msg = String(e?.message ?? err ?? '');
+  // Bun's socket layer: a write on a connection the pooler already closed.
+  return new RegExp(`\\b(${codes.join('|')})\\b`).test(msg) || /\bSocket is closed\b/.test(msg)
+    || SOCKET_RESET_MESSAGE.test(msg.trim());
+}
+
+/**
+ * The connection died under a statement that was already sent: the socket
+ * closed (CONNECTION_ENDED/CLOSED/DESTROYED) or the server ended the session
+ * (57P01 admin_shutdown, 57P02 crash_shutdown). PlanetScale ends sessions
+ * several times an hour on a healthy database. Unlike CONNECT_TIMEOUT the
+ * statement may have run, so only a pure read is safe to re-run
+ * (readOnlyRetry.ts).
+ */
+export function isDroppedConnectionError(err: unknown): boolean {
+  return anyLink(err, isDroppedConnectionLink);
+}
+
+function isDroppedConnectionLink(err: unknown): boolean {
+  const e = err as { code?: string } | null | undefined;
+  // A reset socket (ECONNRESET, EPIPE) is the same: the statement may have run.
+  return ['CONNECTION_ENDED', 'CONNECTION_CLOSED', 'CONNECTION_DESTROYED', '57P01', '57P02', ...SOCKET_RESET_CODES]
+    .includes(String(e?.code ?? ''));
+}
+
+/**
+ * How old the dropped connection was and how long since the server last spoke
+ * on it, as ` age_s=N idle_s=N` (empty when the error carries none). The patched
+ * driver stamps connAgeMs/connIdleMs on a connection-level error; logged with a
+ * drop, they show whether the proxy ends connections at a max age or an idle
+ * timeout.
+ */
+export function connectionAgeFields(err: unknown): string {
+  for (const link of causeChain(err)) {
+    const e = link as { connAgeMs?: unknown; connIdleMs?: unknown } | null | undefined;
+    if (typeof e?.connAgeMs === 'number' && typeof e?.connIdleMs === 'number') {
+      return ` age_s=${(e.connAgeMs / 1000).toFixed(1)} idle_s=${(e.connIdleMs / 1000).toFixed(1)}`;
+    }
+  }
+  return '';
+}
+
+/**
+ * The connection was never established: postgres.js gave up opening it after
+ * connect_timeout. Its connect timer runs only until the server's first
+ * ReadyForQuery, and on expiry it fails just the query that triggered the
+ * connect, which had not been sent. So the statement never reached the server
+ * and re-running it is safe whatever it is, a write included.
+ *
+ * The message fallback applies only to an error with no code of its own: a
+ * server error (which carries a SQLSTATE) that merely quotes the word did reach
+ * the server.
+ */
+export function isConnectTimeoutError(err: unknown): boolean {
+  return anyLink(err, (link) => {
+    const e = link as { code?: unknown; message?: unknown } | null | undefined;
+    if (e?.code === 'CONNECT_TIMEOUT') return true;
+    return e?.code == null && /\bCONNECT_TIMEOUT\b/.test(String(e?.message ?? ''));
+  });
+}
+
+/**
+ * The connection died before the statement reached a backend that could run
+ * it. Our postgres.js patch (patches/postgres@3.4.9.patch, unsent()) marks the
+ * error `unsent: true` only when that is certain: the statement's bytes were
+ * never handed to the socket, or the server had already ended the session
+ * (a FATAL) and this was not the statement it was running. Nothing ran, so a
+ * re-run is safe whatever the statement is, a write included.
+ */
+export function isUnsentStatementError(err: unknown): boolean {
+  return anyLink(err, (link) => (link as { unsent?: unknown } | null | undefined)?.unsent === true);
+}
+
+/**
+ * A statement the global database's breaker gave up on after a connection had
+ * taken it (db/breaker.ts deadlineError): it was cancelled, but it may have been
+ * applied first. Not transient and not retryable: a caller that re-sent it could
+ * apply it twice.
+ */
+export function isDbOutcomeUnknownError(err: unknown): boolean {
+  return anyLink(err, isOutcomeUnknownLink);
+}
+
+function isOutcomeUnknownLink(err: unknown): boolean {
+  return (err as { ptOutcomeUnknown?: unknown } | null | undefined)?.ptOutcomeUnknown === true;
 }
 
 /**
@@ -102,6 +212,7 @@ export function infraFingerprint(err: unknown): string | null {
   // the outermost infrastructure fault rather than the deepest one, so a
   // connection drop wrapped by a read-only complaint still groups by the drop.
   for (const link of causeChain(err)) {
+    if (isOutcomeUnknownLink(link)) return 'db-outcome-unknown';
     if (isAuthAdapterUnavailable(link)) return 'db-unavailable';
     if (isReadOnlyLink(link)) return 'db-read-only';
     if (isTransientConnectionLink(link)) return 'db-connection-transient';

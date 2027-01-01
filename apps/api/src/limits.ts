@@ -20,10 +20,28 @@ function byteEnv(name: string, def: number): number {
 
 export const MAX_REQUEST_BODY_BYTES = byteEnv('PT_MAX_REQUEST_BODY_BYTES', 128 * 1024 * 1024);
 
+// Bun.serve's own cap (server.ts): the largest body a route exempt from
+// MAX_REQUEST_BODY_BYTES takes, a shared volume's file PUT, which streams to
+// the volume and is bounded by the volume's size. Every other route is held to
+// MAX_REQUEST_BODY_BYTES at ingress (requestBodyCap.ts).
+export const STREAMED_BODY_MAX_BYTES = Math.max(MAX_REQUEST_BODY_BYTES, byteEnv('PT_MAX_STREAMED_BODY_BYTES', 1024 ** 4));
+
 // Bun.serve idleTimeout (server.ts). A connection that reads or writes nothing
 // for this long is closed, so every route-level receive idle limit must sit
 // below it or it can never answer (see fileUploadSpool.ts).
 export const SERVER_IDLE_TIMEOUT_S = 60;
+
+// The Keep-Alive hint on every Bun response (automationPolicy.ts): how long a
+// client may keep an idle HTTP/1.1 connection to this server. Node's fetch
+// keeps one only 4 s without a hint, so a client calling every 5 s or more
+// reconnected each time. Below SERVER_IDLE_TIMEOUT_S, so Bun never closes a
+// connection a client still trusts. Caddy drops it (hop-by-hop) and sends its
+// own on the public API names (infra/caddy/install-api-keepalive.sh).
+// A per-request server.timeout() (responseStream.ts setServerRequestTimeout)
+// outlives its request and becomes the connection's idle timeout: a healthy
+// response must never leave it below this hint (today 85, 150 or 255 s; 1 s
+// only after a failed stream, whose connection the client drops anyway).
+export const KEEP_ALIVE_HINT_S = SERVER_IDLE_TIMEOUT_S - 10;
 
 // Per-request cap for a single ranged file read (GET /v1/sandboxes/:id/files with
 // offset/limit). A ranged read exists to fetch a small window cheaply, so the cap

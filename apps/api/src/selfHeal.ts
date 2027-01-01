@@ -264,7 +264,7 @@ export const OOM_IMMINENT_FRACTION = 0.8;
  * 30 seconds were a quarter of the runway a drain at that rate has. A single
  * sample over the line, with a projection this short, is already the signal.
  */
-export const HANDOVER_LEAD_MS = 3 * 60_000;
+const HANDOVER_LEAD_MS = 3 * 60_000;
 
 // Set once this instance's own handover client was terminated by the unit stop
 // (exit 143): the peer is serving and we are draining. A draining instance is
@@ -274,7 +274,6 @@ export const HANDOVER_LEAD_MS = 3 * 60_000;
 // this instance decides after that point can help; it is on the way out.
 let tookUsDown = false;
 export function handoverTookUsDown(): boolean { return tookUsDown; }
-export function _resetHandoverTookUsDownForTests(): void { tookUsDown = false; }
 
 export interface HandoverState {
   /**
@@ -566,7 +565,7 @@ export async function saveState(state: HandoverState, path = STATE_PATH): Promis
  * SIGKILL (137) is deliberately NOT success: the only thing that SIGKILLs our
  * cgroup is the OOM killer, and then this code never runs anyway.
  */
-export type HandoverLaunchOutcome = 'completed' | 'took-us-down' | 'failed';
+type HandoverLaunchOutcome = 'completed' | 'took-us-down' | 'failed';
 // 143 is 128 + 15: the shell convention for "terminated by signal 15", which is
 // what Bun's `exited` resolved to on prod 2026-09-15 for the client killed by
 // our own unit stop. Deliberately the NUMBER and not the signal's name: the

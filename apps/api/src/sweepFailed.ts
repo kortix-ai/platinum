@@ -68,16 +68,20 @@ export async function sweepFailedSandboxes(
     SELECT id, org_id FROM sandboxes
      WHERE state = 'failed-start' AND deleted_at IS NULL
        AND ${orgFilter}
-       AND ${RESTORABLE}
+       AND (${RESTORABLE} OR archive_s3_key IS NOT NULL)
   `);
 
   // DESTROY(sweep-failed-start): guarded by `AND NOT RESTORABLE` — this is the
-  // 2026-08-01 fix. See destruction.ts.
+  // 2026-08-01 fix. See destruction.ts. A row holding an archive tarball is kept
+  // too: /start unarchives a failed-start row that has one (api/sandboxes.ts
+  // needsUnarchive), and storageLeakReap.ts reaps the backup of an archived box
+  // that holds one, so the tarball can be its only copy.
   const sweptRows = await db.execute(sql`
     UPDATE sandboxes SET deleted_at = NOW(), state = 'deleted'
      WHERE state = 'failed-start' AND deleted_at IS NULL
        AND ${orgFilter}
        AND NOT ${RESTORABLE}
+       AND archive_s3_key IS NULL
     RETURNING id
   `);
 
@@ -87,7 +91,7 @@ export async function sweepFailedSandboxes(
     kept: rows(keptRows).map((r) => ({
       id: r.id as string,
       org_id: r.org_id as string,
-      reason: 'restorable — from a completed backup (POST /v1/sandboxes/:id/restore-from-backup) or from its stop-snapshot in the CAS (POST /v1/sandboxes/:id/start); or DELETE it explicitly',
+      reason: 'restorable — from a completed backup (POST /v1/sandboxes/:id/restore-from-backup), or from its stop-snapshot in the CAS or its archive tarball (POST /v1/sandboxes/:id/start); or DELETE it explicitly',
     })),
   };
 }

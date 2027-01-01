@@ -7,13 +7,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"os/exec"
+	"strconv"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/kortix-ai/platinum/hosts/host-agent/internal/procspawn"
 )
 
 // DefaultHelper is where the installer puts pt-volfs.
@@ -128,6 +133,41 @@ type VolfsOptions struct {
 	// CPUSeconds caps the helper's CPU time (RLIMIT_CPU); 0 leaves it
 	// unbounded. The journal it replays is guest-written.
 	CPUSeconds uint64
+	// ReplayMarks asks a ReplayJournal for marks: the replay starts at
+	// ReplayFrom when the log still has it, and Volfs.ReplayOut says where
+	// it ended (JournalMark). A helper too old for marks replays the whole
+	// log and leaves ReplayOut nil.
+	ReplayMarks bool
+	ReplayFrom  *JournalMark
+}
+
+// JournalMark is where a journal replay ended, for the next replay of the
+// same journal to start there instead of at the guest's log tail (pt-volfs
+// struct jinc). It belongs to the image the replay was committed in: Carry
+// names every fs block that replay left a logged version of, with that
+// version's transaction, and the next replay takes back each one the whole
+// log would still replay from that image.
+type JournalMark struct {
+	UUID  [16]byte
+	Seq   uint32 // the first transaction not replayed
+	Block uint32 // the journal block it starts at
+	Carry []JournalCarry
+}
+
+// JournalCarry is one block a mark carries.
+type JournalCarry struct {
+	Block uint64
+	Seq   uint32
+}
+
+// ReplayOutcome is what a replay with marks did.
+type ReplayOutcome struct {
+	// FromMark: the replay started at ReplayFrom; otherwise it replayed
+	// the whole log and Eligible is empty.
+	FromMark        bool
+	TailSeq, EndSeq uint32
+	Next            *JournalMark // nil: the next replay replays the whole log
+	Eligible        []uint64     // ReplayFrom's carry the whole log would still replay
 }
 
 // sizedIO is an ImageIO that knows its size: every frame the helper sends is
@@ -138,17 +178,31 @@ type sizedIO interface {
 
 // Volfs is one running pt-volfs helper bound to one image.
 type Volfs struct {
-	cmd    *exec.Cmd
-	in     io.WriteCloser
-	out    *bufio.Reader
-	sock   *os.File
-	img    ImageIO
-	mu     sync.Mutex
-	ioErr  error
-	ioMu   sync.Mutex
-	done   chan struct{}
+	cmd   *exec.Cmd
+	in    io.WriteCloser
+	out   *bufio.Reader
+	sock  *os.File
+	img   ImageIO
+	mu    sync.Mutex
+	ioErr error
+	ioMu  sync.Mutex
+	done  chan struct{}
+	// stderr keeps the tail of what the helper wrote there, for the error
+	// a dead helper fails its call with.
+	stderr *stderrTail
+	// killed is why the host killed the helper (its context ended, or Kill),
+	// if it did so while the helper still ran.
+	killed   error
+	waitOnce sync.Once
+	waitErr  error
+	// settle: the helper (version < 2) replies before its image writes are
+	// in, so every mutating call ends with a flush, whose final image frame
+	// the host answers only after applying the ones before it.
+	settle bool
 	Info   FSOpenInfo
 	Replay uint32 // journal blocks replayed at start
+	// ReplayOut: what a replay with marks did (VolfsOptions.ReplayMarks).
+	ReplayOut *ReplayOutcome
 }
 
 const (
@@ -172,6 +226,33 @@ const (
 	opReplay   = 18
 )
 
+// helperAcksWrites is the first helper version that settles a command's
+// image writes before replying to it.
+const helperAcksWrites = 2
+
+var helperVersions sync.Map // path|size|mtime -> int
+
+// helperVersion is the helper's protocol version from --version ("pt-volfs N
+// (...)"), 0 when it cannot be read. Cached per binary on disk, so a helper
+// replaced under a running agent is asked again.
+func helperVersion(path string) int {
+	st, err := os.Stat(path)
+	if err != nil {
+		return 0
+	}
+	key := fmt.Sprintf("%s|%d|%d", path, st.Size(), st.ModTime().UnixNano())
+	if n, ok := helperVersions.Load(key); ok {
+		return n.(int)
+	}
+	out, _ := exec.Command(path, "--version").Output()
+	n := 0
+	if f := strings.Fields(string(out)); len(f) >= 2 && f[0] == "pt-volfs" {
+		n, _ = strconv.Atoi(f[1])
+	}
+	helperVersions.Store(key, n)
+	return n
+}
+
 // StartVolfs runs the helper against img. The helper runs as nobody when the
 // agent is root, with no environment, no inherited fds beyond its three
 // pipes and the image socket, and it installs its own seccomp filter.
@@ -179,6 +260,23 @@ func StartVolfs(ctx context.Context, opts VolfsOptions, img ImageIO) (*Volfs, er
 	helper := opts.Helper
 	if helper == "" {
 		helper = DefaultHelper
+	}
+	// A read-write open (the files gateway's: a file write, an upload, a
+	// merge) is refused before the helper writes anything to an image the
+	// host cannot write (FilesRefusal). A superblock that cannot be read is
+	// an error, not an image without features.
+	if opts.RW {
+		sb := make([]byte, 1024)
+		if n, err := img.ReadAt(sb, 1024); n < len(sb) {
+			if err == nil {
+				err = io.ErrUnexpectedEOF
+			}
+			return nil, fmt.Errorf("volfs: read the superblock (%d of %d bytes): %w", n, len(sb), err)
+		}
+		if err := FilesRefusal(Ext4Unsupported(sb)); err != nil {
+			log.Printf("[volfs] refused a read-write open: %v", err)
+			return nil, fmt.Errorf("volfs: %w", err)
+		}
 	}
 	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
 	if err != nil {
@@ -190,7 +288,8 @@ func StartVolfs(ctx context.Context, opts VolfsOptions, img ImageIO) (*Volfs, er
 	cmd.Env = []string{}
 	cmd.Dir = "/"
 	cmd.ExtraFiles = []*os.File{theirs}
-	cmd.Stderr = os.Stderr
+	tail := &stderrTail{w: os.Stderr}
+	cmd.Stderr = tail
 	cmd.SysProcAttr = &syscall.SysProcAttr{Pdeathsig: syscall.SIGKILL, Setpgid: true}
 	if os.Geteuid() == 0 {
 		cmd.SysProcAttr.Credential = &syscall.Credential{Uid: 65534, Gid: 65534, Groups: []uint32{}}
@@ -207,7 +306,7 @@ func StartVolfs(ctx context.Context, opts VolfsOptions, img ImageIO) (*Volfs, er
 		theirs.Close()
 		return nil, err
 	}
-	if err := cmd.Start(); err != nil {
+	if err := procspawn.Start(ctx, cmd); err != nil {
 		mine.Close()
 		theirs.Close()
 		return nil, fmt.Errorf("volfs: start %s: %w", helper, err)
@@ -218,22 +317,40 @@ func StartVolfs(ctx context.Context, opts VolfsOptions, img ImageIO) (*Volfs, er
 	if opts.CPUSeconds > 0 {
 		_ = unix.Prlimit(cmd.Process.Pid, unix.RLIMIT_CPU, &unix.Rlimit{Cur: opts.CPUSeconds, Max: opts.CPUSeconds + 1}, nil)
 	}
-	v := &Volfs{cmd: cmd, in: stdin, out: bufio.NewReaderSize(stdout, 256<<10), sock: mine, img: img, done: make(chan struct{})}
+	v := &Volfs{cmd: cmd, in: stdin, out: bufio.NewReaderSize(stdout, 256<<10), sock: mine, img: img, done: make(chan struct{}),
+		stderr: tail, settle: opts.RW && helperVersion(helper) < helperAcksWrites}
 	go v.serveImage()
 	go func() {
 		select {
 		case <-ctx.Done():
+			v.markKilled(context.Cause(ctx))
 			_ = cmd.Process.Kill()
 		case <-v.done:
 		}
 	}()
 	if opts.ReplayJournal {
-		resp, err := v.call(opReplay, nil)
+		var payload []byte
+		if opts.ReplayMarks {
+			payload = encodeReplayMark(opts.ReplayFrom)
+		}
+		resp, err := v.call(opReplay, payload)
 		if err != nil {
 			v.Kill()
 			return nil, err
 		}
+		if len(resp) < 4 {
+			v.Kill()
+			return nil, errors.New("volfs: short REPLAY reply")
+		}
 		v.Replay = binary.LittleEndian.Uint32(resp)
+		if opts.ReplayMarks && len(resp) > 4 {
+			out, err := decodeReplayOutcome(resp[4:])
+			if err != nil {
+				v.Kill()
+				return nil, err
+			}
+			v.ReplayOut = out
+		}
 	}
 	rw := byte(0)
 	if opts.RW {
@@ -257,6 +374,32 @@ func StartVolfs(ctx context.Context, opts VolfsOptions, img ImageIO) (*Volfs, er
 		return nil, errors.New("volfs: short OPEN reply")
 	}
 	return v, nil
+}
+
+// stderrTail forwards the helper's stderr and keeps its last bytes.
+type stderrTail struct {
+	w   io.Writer
+	mu  sync.Mutex
+	buf []byte
+}
+
+const stderrTailMax = 2048
+
+func (t *stderrTail) Write(p []byte) (int, error) {
+	_, _ = t.w.Write(p)
+	t.mu.Lock()
+	t.buf = append(t.buf, p...)
+	if n := len(t.buf); n > stderrTailMax {
+		t.buf = append(t.buf[:0], t.buf[n-stderrTailMax:]...)
+	}
+	t.mu.Unlock()
+	return len(p), nil
+}
+
+func (t *stderrTail) String() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return strings.TrimSpace(string(t.buf))
 }
 
 // serveImage answers the helper's image frames. The helper parses a
@@ -356,9 +499,29 @@ var opNames = map[byte]string{opOpen: "open", opStat: "stat", opIGetN: "igetn", 
 	opMknod: "mknod", opSetAttr: "setattr", opRemove: "remove", opRename: "rename", opStatFS: "statfs",
 	opFlush: "flush", opFsck: "fsck", opClose: "close", opReplay: "replay"}
 
+// mutates: the ops whose image writes the host can race with its own.
+func mutates(op byte) bool {
+	switch op {
+	case opMkdir, opCreate, opSymlink, opMknod, opSetAttr, opRemove, opRename:
+		return true
+	}
+	return false
+}
+
 func (v *Volfs) call(op byte, payload []byte) ([]byte, error) {
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	body, err := v.callLocked(op, payload)
+	if v.settle && mutates(op) {
+		// Even after a failed op: a remove can fail after freeing blocks.
+		if _, ferr := v.callLocked(opFlush, nil); ferr != nil && err == nil {
+			return nil, ferr
+		}
+	}
+	return body, err
+}
+
+func (v *Volfs) callLocked(op byte, payload []byte) ([]byte, error) {
 	frame := make([]byte, 5, 5+len(payload))
 	binary.LittleEndian.PutUint32(frame, uint32(1+len(payload)))
 	frame[4] = op
@@ -389,19 +552,90 @@ func (v *Volfs) call(op byte, payload []byte) ([]byte, error) {
 	return body, nil
 }
 
+// deadErr says how the helper ended: the pipe error alone ("broken pipe",
+// EOF) names neither the signal nor what the helper last wrote.
 func (v *Volfs) deadErr(op byte, err error) error {
+	// Killed because its run's context ended: that, not the broken pipe the
+	// kill left, is why the call failed (a merge past its deadline read as
+	// "helper gone: write |1: broken pipe"). The cause stays in the chain.
+	if cause := v.killedBy(); cause != nil && cause != errKilled {
+		return fmt.Errorf("volfs %s: helper stopped by the host: %w (%v)", opNames[op], cause, err)
+	}
+	if why := v.exitReason(); why != "" {
+		err = fmt.Errorf("%s (%w)", why, err)
+	}
 	if ioe := v.getIOErr(); ioe != nil {
 		return fmt.Errorf("volfs %s: helper gone (%v) after image error: %w", opNames[op], err, ioe)
 	}
 	return fmt.Errorf("volfs %s: helper gone: %w", opNames[op], err)
 }
 
+// exitReason reaps the helper (waiting briefly: its pipes close as it exits)
+// and describes its end, or returns "" while it still runs.
+func (v *Volfs) exitReason() string {
+	ch := make(chan error, 1)
+	go func() { ch <- v.wait() }()
+	var werr error
+	select {
+	case werr = <-ch:
+	case <-time.After(2 * time.Second):
+		return ""
+	}
+	why := "exited"
+	if werr != nil {
+		why = werr.Error() // "signal: killed", "exit status 1"
+	}
+	v.ioMu.Lock()
+	killed := v.killed
+	v.ioMu.Unlock()
+	if killed != nil {
+		why += " by the host: " + killed.Error()
+	}
+	if s := v.stderr.String(); s != "" {
+		why += "; stderr: " + strconv.Quote(s)
+	}
+	return why
+}
+
+// wait reaps the helper once; every caller sees the same result.
+func (v *Volfs) wait() error {
+	v.waitOnce.Do(func() { v.waitErr = v.cmd.Wait() })
+	return v.waitErr
+}
+
+// killedBy is why the host killed the helper, or nil if it did not.
+func (v *Volfs) killedBy() error {
+	v.ioMu.Lock()
+	defer v.ioMu.Unlock()
+	return v.killed
+}
+
+// errKilled is the reason a Kill call records.
+var errKilled = errors.New("Kill")
+
+// markKilled records why the host is about to kill the helper, unless it has
+// already exited on its own: a crash the caller then cancels over must still
+// read as the crash.
+func (v *Volfs) markKilled(why error) {
+	var si unix.Siginfo
+	err := unix.Waitid(unix.P_PID, v.cmd.Process.Pid, &si, unix.WEXITED|unix.WNOHANG|unix.WNOWAIT, nil)
+	if err != nil || si.Signo != 0 { // reaped (ECHILD), or a zombie (SIGCHLD)
+		return
+	}
+	v.ioMu.Lock()
+	if v.killed == nil {
+		v.killed = why
+	}
+	v.ioMu.Unlock()
+}
+
 // Kill stops the helper without flushing.
 func (v *Volfs) Kill() {
+	v.markKilled(errKilled)
 	_ = v.cmd.Process.Kill()
 	_ = v.in.Close()
 	_ = v.sock.Close()
-	_ = v.cmd.Wait()
+	_ = v.wait()
 }
 
 // Close flushes (when RW) and stops the helper.
@@ -409,7 +643,7 @@ func (v *Volfs) Close() error {
 	_, err := v.call(opClose, nil)
 	_ = v.in.Close()
 	done := make(chan error, 1)
-	go func() { done <- v.cmd.Wait() }()
+	go func() { done <- v.wait() }()
 	select {
 	case werr := <-done:
 		if err == nil && werr != nil {
@@ -470,8 +704,58 @@ func (v *Volfs) Stat(path string) (*Entry, error) {
 	return decodeEntry(resp)
 }
 
-// IGetN reads many inodes; unallocated ones come back nil.
+// IGetN reads many inodes; unallocated ones come back nil. An inode named
+// more than once (a directory's hard links of one file) is read once
+// (igetOnce).
 func (v *Volfs) IGetN(inos []uint32) ([]*Entry, error) {
+	return igetOnce(inos, v.igetN)
+}
+
+// igetOnce answers inos with get, asking it for each inode once: pt-volfs
+// writes an inode's whole extent list into the reply every time the request
+// names it, so a directory of 65k links to one 25k-extent file was a 39 GB
+// reply for one 600 KB list. Every link gets an Entry of its own (the caller
+// sets its Path); they share the one extent list, which nothing writes to
+// after the decode.
+func igetOnce(inos []uint32, get func([]uint32) ([]*Entry, error)) ([]*Entry, error) {
+	pos := make(map[uint32]int, len(inos))
+	uniq := make([]uint32, 0, len(inos))
+	for _, i := range inos {
+		if _, ok := pos[i]; !ok {
+			pos[i] = len(uniq)
+			uniq = append(uniq, i)
+		}
+	}
+	if len(uniq) == len(inos) {
+		return get(inos)
+	}
+	got, err := get(uniq)
+	if err != nil {
+		return nil, err
+	}
+	if len(got) != len(uniq) {
+		return nil, errors.New("volfs: malformed IGETN reply")
+	}
+	used := make([]bool, len(uniq))
+	out := make([]*Entry, len(inos))
+	for k, i := range inos {
+		j := pos[i]
+		e := got[j]
+		if e == nil {
+			continue
+		}
+		if !used[j] {
+			used[j], out[k] = true, e
+			continue
+		}
+		c := *e
+		out[k] = &c
+	}
+	return out, nil
+}
+
+// igetN is the IGETN call itself, in batches the helper takes.
+func (v *Volfs) igetN(inos []uint32) ([]*Entry, error) {
 	out := make([]*Entry, 0, len(inos))
 	for len(inos) > 0 {
 		n := min(len(inos), 65536)
@@ -669,4 +953,59 @@ func (v *Volfs) Flush() error {
 func (v *Volfs) Fsck() error {
 	_, err := v.call(opFsck, nil)
 	return err
+}
+
+// encodeReplayMark is REPLAY's payload asking for marks (from may be nil).
+func encodeReplayMark(from *JournalMark) []byte {
+	if from == nil {
+		return []byte{0}
+	}
+	b := make([]byte, 0, 1+16+12+12*len(from.Carry))
+	b = append(b, 1)
+	b = append(b, from.UUID[:]...)
+	b = binary.LittleEndian.AppendUint32(b, from.Seq)
+	b = binary.LittleEndian.AppendUint32(b, from.Block)
+	b = binary.LittleEndian.AppendUint32(b, uint32(len(from.Carry)))
+	for _, c := range from.Carry {
+		b = binary.LittleEndian.AppendUint64(b, c.Block)
+		b = binary.LittleEndian.AppendUint32(b, c.Seq)
+	}
+	return b
+}
+
+// decodeReplayOutcome reads REPLAY's reply past its count.
+func decodeReplayOutcome(b []byte) (*ReplayOutcome, error) {
+	r := &reader{b: b}
+	flags := r.take(1)
+	out := &ReplayOutcome{TailSeq: r.u32(), EndSeq: r.u32()}
+	if r.err || len(flags) != 1 {
+		return nil, errors.New("volfs: short REPLAY mark")
+	}
+	out.FromMark = flags[0]&1 != 0
+	if flags[0]&2 != 0 {
+		mk := &JournalMark{}
+		copy(mk.UUID[:], r.take(16))
+		mk.Seq, mk.Block = r.u32(), r.u32()
+		n := r.u32()
+		if r.err || uint64(n)*12 > uint64(len(r.b)) {
+			return nil, errors.New("volfs: bad REPLAY mark")
+		}
+		mk.Carry = make([]JournalCarry, n)
+		for i := range mk.Carry {
+			mk.Carry[i] = JournalCarry{Block: r.u64(), Seq: r.u32()}
+		}
+		out.Next = mk
+	}
+	m := r.u32()
+	if r.err || uint64(m)*8 != uint64(len(r.b)) {
+		return nil, errors.New("volfs: bad REPLAY carry")
+	}
+	out.Eligible = make([]uint64, m)
+	for i := range out.Eligible {
+		out.Eligible[i] = r.u64()
+	}
+	if r.err {
+		return nil, errors.New("volfs: short REPLAY carry")
+	}
+	return out, nil
 }

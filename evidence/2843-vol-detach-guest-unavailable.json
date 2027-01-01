@@ -1,0 +1,66 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "vol-detach-guest-unavailable",
+ "pr": 2843,
+ "commit": "f9e0a19aeafa612e28dcf4b6d085530be2511061",
+ "claim": "A detach whose guest unmount gets no answer leaves the mount mounted and retryable instead of parking it unflushed for good.",
+ "metrics": [
+  {
+   "name": "int: detach retries the host received after a guest that did not answer",
+   "unit": "retries",
+   "before": 0,
+   "after": 1,
+   "n": 1,
+   "where": "local",
+   "window": "2026-11-05T16:20Z/2026-11-05T16:32Z",
+   "source": "volumes.detachGuest.int.test.ts: the host answered commit_failed (main's host) vs guest_unavailable (this PR) for the same guest failure; volume.unmount commands after the second detach"
+  },
+  {
+   "name": "prod: Kortix detach answers 503 on a mount parked unflushed (before only)",
+   "unit": "requests",
+   "before": 6,
+   "n": 6,
+   "where": "prod",
+   "window": "2026-11-05T15:47Z/2026-11-05T15:53Z",
+   "source": "CP journal: DELETE /v1/sandboxes/sbx_01M4R6KD.../volumes/%2Fdrives%2Fme 503 x6; mount vm_01M6P4HC... unflushed since 15:47:04; host_commands result commit_failed with 'guest vsock unreachable'"
+  }
+ ],
+ "tests": [
+  {
+   "id": "vol_detach_guest_unreachable_test.go::TestVolDetachTheGuestDoesNotAnswerIsARefusalNotAFailedCommit",
+   "kind": "unit",
+   "command": "cd hosts/host-agent && go test ./cmd/host-agent/ -run TestVolDetachTheGuestDoesNotAnswer",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "main's volCmdUnmount answered code commit_failed for a guest that dropped the unmount"
+  },
+  {
+   "id": "volumes.detachGuest.int.test.ts::a detach the guest did not answer stays mounted, and the retry sends it again and goes through",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/api/volumes.detachGuest.int.test.ts (Postgres 16)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "main's detach route answered code commit_failed for guest_unavailable"
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "f9e0a19aeafa612e28dcf4b6d085530be2511061",
+   "result": "pass",
+   "detail": "Go detach suite 5/5 + vet; volumes.detachGuest int 2/2, volumes.attach int 5/5; tsc clean",
+   "source": "golang:1.26 container; local bun 1.4.2 + postgres:16"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "dynamic test: none is possible as a giga check",
+   "why": "it needs a guest whose agent does not answer one vsock request at the moment a detach runs; the Go test drives exactly that against the real volCmdUnmount and the int test runs the CP route end to end"
+  },
+  {
+   "what": "prod after-number",
+   "why": "one such failure in 7 days of prod; after deploy, count volume.unmount results by code (guest_unavailable vs commit_failed) and unflushed rows whose command was a detach"
+  }
+ ],
+ "rollback": "Revert the PR: a detach the guest does not answer parks the mount unflushed again."
+}

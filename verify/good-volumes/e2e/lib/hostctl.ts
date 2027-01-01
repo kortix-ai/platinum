@@ -134,7 +134,8 @@ class Ssh implements HostCtl {
     // The ublk server lives in the volume daemon: SIGKILL it and the kernel
     // quiesces the devices until the supervisor's next daemon recovers them.
     await ssh(h, `set -e
-      pid=$(fuser /var/platinum/data/vol/vold.lock 2>/dev/null | tr -d ' ' || true)
+      pid=$(fuser /run/platinum/vol/vold.lock 2>/dev/null | tr -d ' ' || true)
+      [ -n "$pid" ] || pid=$(fuser /var/platinum/data/vol/vold.lock 2>/dev/null | tr -d ' ' || true)
       [ -n "$pid" ] || pid=$(pgrep -f -- '[_]_vold' | head -1)
       [ -n "$pid" ] || { echo "no volume daemon" >&2; exit 1; }
       kill -9 $pid`);

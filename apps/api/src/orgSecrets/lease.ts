@@ -26,7 +26,9 @@
 // walks every denial path and asserts they are indistinguishable.
 
 import { canonicalAllow, canonicalHeaders } from './crypto';
-import type { SecretOnEcho } from './crypto';
+import type { SecretMode, SecretOnEcho } from './crypto';
+import { isChatgptProvider, PROVIDERS } from '../agentProfiles/catalog';
+import { chatgptSignInEnabled } from '../config';
 
 /** The ONLY reason string a denied item ever carries. See header. */
 export const LEASE_DENY_REASON = 'not-entitled';
@@ -85,7 +87,7 @@ export type HostGateRow = {
 
 /** The columns any capability decision needs, and nothing else. Every gate —
  *  placement, bind, lease — takes exactly this. */
-export type HostCapabilityRow = { secretPolicyV: number | null };
+type HostCapabilityRow = { secretPolicyV: number | null };
 
 // ---------------------------------------------------------------------------
 // Host capability — can this host DELIVER a credential at all?
@@ -103,6 +105,22 @@ export type HostCapabilityRow = { secretPolicyV: number | null };
 // verdict. Hosts must understand rule-only overlays on default-open policies;
 // selecting a v1 host would accept the sandbox and then refuse to arm it.
 export const SECRETS_WIRE_VERSION = 2;
+
+/**
+ * The delivery version a host must advertise to carry a PLACEHOLDER-mode
+ * binding (org_secrets.mode = 'placeholder').
+ *
+ * v3 hosts understand a policy rule's `substitute` header names and the lease's
+ * per-binding `mode`, and resolve a placeholder the guest wrote
+ * (egresssecrets.go, substituteGuestRequest). A v2 binary drops a
+ * substitute-only rule and then rejects the policy's proxy flag — the whole
+ * policy, so every later start of the sandbox fails — which is why this is a
+ * floor of its own rather than a bump of SECRETS_WIRE_VERSION: header-mode
+ * sandboxes keep placing on every v2+ host while the fleet rolls, and only the
+ * new mode waits for it. Mirrors `secretsWireVersion` in secretlease.go, which
+ * TestWireVersionMatchesTheControlPlane pins.
+ */
+export const SECRETS_PLACEHOLDER_WIRE_VERSION = 3;
 
 /** The one code every "this host cannot carry a credential" refusal answers. */
 export const SECRETS_UNSUPPORTED_HOST = 'secrets_unsupported_host';
@@ -153,6 +171,20 @@ export function hostSupportsSecrets(host: HostCapabilityRow | null | undefined):
   return hostSecretsWireV(host) >= SECRETS_WIRE_VERSION;
 }
 
+/** The delivery version a sandbox's bindings need from its host: 0 with none,
+ *  the placeholder floor if any binding is placeholder mode, else the header
+ *  floor. One function so every placement path (create, start, resume, move,
+ *  bind) asks the same question. */
+export function requiredSecretsWireV(modes: readonly (SecretMode | null | undefined)[]): number {
+  if (modes.length === 0) return 0;
+  return modes.some((m) => m === 'placeholder') ? SECRETS_PLACEHOLDER_WIRE_VERSION : SECRETS_WIRE_VERSION;
+}
+
+/** May a sandbox whose bindings need `required` live on this host? */
+export function hostCarriesSecretsAt(host: HostCapabilityRow | null | undefined, required: number): boolean {
+  return required <= 0 || hostSecretsWireV(host) >= required;
+}
+
 export type SandboxRow = {
   id: string;
   hostId: string | null;
@@ -170,6 +202,9 @@ export type BindingRow = {
   envName: string;
   placeholder: string;
   revokedAt: Date | null;
+  /** Set on a fallback key: the env name it stands in for, and its order. */
+  fallbackFor?: string | null;
+  fallbackRank?: number | null;
 };
 
 export type SecretRow = {
@@ -179,11 +214,16 @@ export type SecretRow = {
   allow: string[];
   headers: string[];
   onEcho: SecretOnEcho;
+  /** Absent reads as 'header' (a row fetched by a caller that predates it). */
+  mode?: SecretMode;
   deletedAt: Date | null;
 };
 
 /** What actually gets sealed, per sandbox. The credential values live ONLY here. */
-export type LeasePayload = {
+/** The env names a ChatGPT login is bound under, and nothing else a profile holds. */
+const CHATGPT_ENVS = new Set(PROVIDERS.filter((p) => isChatgptProvider(p.id)).map((p) => p.env));
+
+type LeasePayload = {
   sandboxId: string;
   epoch: number;
   bindings: Array<{
@@ -195,6 +235,15 @@ export type LeasePayload = {
     allow: string[];
     headers: string[];
     onEcho: SecretOnEcho;
+    /** Sent only for placeholder mode; a host reads its absence as 'header'. */
+    mode?: SecretMode;
+    /** A fallback key: the placeholder it stands in for, and its order. A host
+     *  that predates it arms the binding and never uses it. */
+    fallbackFor?: string;
+    fallbackRank?: number;
+    /** A ChatGPT login: the host answers 426 to a WebSocket handshake on its
+     *  hosts, so Codex uses HTTPS at once (egressproxy.go). */
+    refuseWebsocket?: true;
     value: string;
   }>;
 };
@@ -240,7 +289,7 @@ export type PlannedItem =
 // Host-level gate
 // ---------------------------------------------------------------------------
 
-export type HostGateDenial = {
+type HostGateDenial = {
   status: 403 | 423 | 503;
   error: string;
   /** Machine-readable reason, where one exists. Only the capability refusal has
@@ -337,7 +386,7 @@ export function sandboxEntitled(hostId: string, sbx: SandboxRow | undefined, sus
   if (sbx.deletedAt !== null) return false;                 // soft-deleted
   if (sbx.hostId !== hostId) return false;                  // placed elsewhere (or nowhere)
   if (!LEASEABLE_SANDBOX_STATES.has(sbx.state)) return false;
-  if (suspendedOrgs.has(sbx.orgId)) return false;           // org frozen
+  if (suspendedOrgs.has(sbx.orgId)) return false;           // org frozen or deleted (api/hosts.ts)
   return true;
 }
 
@@ -419,9 +468,15 @@ export function planLease(input: PlanInput): PlannedItem[] {
     }
 
     const payload: LeasePayload = { sandboxId: rawId, epoch, bindings: [] };
-    for (const b of input.bindings.get(rawId) ?? []) {
+    const rows = input.bindings.get(rawId) ?? [];
+    for (const b of rows) {
       const secret = input.secrets.get(b.secretId);
       if (!bindingEntitled(b, secret, sandbox)) continue;
+      // A fallback with nothing to stand in for is not worth handing out.
+      const first = b.fallbackFor
+        ? rows.find((r) => r.envName === b.fallbackFor && !r.fallbackFor && bindingEntitled(r, input.secrets.get(r.secretId), sandbox))
+        : undefined;
+      if (b.fallbackFor && !first) continue;
       const s = secret as SecretRow;
       const value = input.open(s, b);
       if (value === null) continue;
@@ -454,6 +509,11 @@ export function planLease(input: PlanInput): PlannedItem[] {
         allow: canonicalAllow(s.allow),
         headers: canonicalHeaders(s.headers),
         onEcho: s.onEcho,
+        // Omitted for header mode so a header-mode payload stays byte-identical
+        // to what every host has always parsed.
+        ...(s.mode === 'placeholder' ? { mode: 'placeholder' as const } : {}),
+        ...(first ? { fallbackFor: first.placeholder, fallbackRank: b.fallbackRank ?? 0 } : {}),
+        ...(s.mode === 'placeholder' && CHATGPT_ENVS.has(b.fallbackFor ?? b.envName) && chatgptSignInEnabled(b.orgId) ? { refuseWebsocket: true as const } : {}),
         value,
       });
     }

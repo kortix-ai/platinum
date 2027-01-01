@@ -1,0 +1,121 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "snapshot-restore-one-trip",
+ "pr": 4471,
+ "commit": "cde9c0b7c1df20434436fd16a7a6b8d4d795622a",
+ "claim": "With hosts.complete_pipelined_clone on, the host's running report of a create from a snapshot commits in 1 database round trip instead of 4, so a waited from-snapshot answers 3 round trips sooner.",
+ "metrics": [
+  {
+   "name": "Dev from-snapshot restore, client POST ?wait_for_state=running (before; 1 vCPU / 512 MB snapshot, host 62.210.94.136)",
+   "unit": "ms p50",
+   "before": 1368,
+   "n": 10,
+   "where": "dev",
+   "source": "python3 -I restore_bench.py --n 10 (POST /v1/sandboxes/from-snapshot?wait_for_state=running, then GET, then DELETE, 1 s apart; Dev key from ~/.config/pt-climb/dev.key)"
+  },
+  {
+   "name": "Dev restore stage: guest cold boot until its vsock answers (host-agent guestReadyPoll firstAnswer)",
+   "unit": "ms p50",
+   "before": 1090,
+   "n": 10,
+   "where": "dev",
+   "source": "journalctl -u platinum-host-agent on 62.210.94.136: the '[perf] sbx_... guestReadyPoll dials= firstAnswer= ready=' line of each of the 10 restores"
+  },
+  {
+   "name": "Dev restore stage: control plane admission until the host's claim ([poll-timing] minus request start)",
+   "unit": "ms p50",
+   "before": 22,
+   "n": 10,
+   "where": "dev",
+   "source": "journalctl -u platinum-control-plane@green on the Dev CP: '[req] POST /v1/sandboxes/from-snapshot 201 Nms' and '[poll-timing] ... ops=clone:1 sbx=sbx_...' for each of the 10 restores"
+  },
+  {
+   "name": "prod clone: host receipt to clone hygiene done (cold boot of the snapshot's disk)",
+   "unit": "ms p50",
+   "before": 380,
+   "n": 6,
+   "where": "prod",
+   "source": "read-only: journalctl -u platinum-host-agent --since -24h on node-1, op=sandbox.clone ... guestReadyPoll ... clone-hygiene"
+  },
+  {
+   "name": "sequential DB round trips from the host's report of a from-snapshot to the waiting request's answer",
+   "unit": "round trips",
+   "before": 4,
+   "after": 1,
+   "n": 3,
+   "where": "local",
+   "source": "cd apps/api && CPRT_ONLY=from_snapshot_wait CPRT_APP_CONFIG='{\"flags.spawn_fewer_round_trips\": true, \"hosts.complete_pipelined\": true, \"hosts.complete_pipelined_clone\": true}' bash scripts/cp-roundtrips.sh (from_snapshot_wait_complete_db_rt; 4 without hosts.complete_pipelined_clone, prod's setting today)"
+  },
+  {
+   "name": "sequential DB round trips from a from-snapshot's request to its clone command being visible to the host (unchanged)",
+   "unit": "round trips",
+   "before": 6,
+   "after": 6,
+   "n": 3,
+   "where": "local",
+   "source": "cd apps/api && CPRT_ONLY=from_snapshot_wait CPRT_APP_CONFIG='{\"flags.spawn_fewer_round_trips\": true}' bash scripts/cp-roundtrips.sh (from_snapshot_wait_pre_enqueue_db_rt; 13 without spawnFewerRoundTrips)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/api/hosts.complete-one-trip.int.test.ts: clone twin flag off/on identical; clone 4 -> 1 round trips; POST /from-snapshot end to end: off 4, complete_pipelined alone 4, + clone setting 1 (plain and two-flight insert), switched off after noting 4",
+   "kind": "integration",
+   "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:32782/platinum_test NODE_ENV=test bun test ./src/api/hosts.complete-one-trip.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "BOOT_HINT_OPS, ONE_TRIP_COMPLETE_OPS and the noteBoot call reverted: 3 of 33 fail (clone twin fell back, clone round trips 4 not 1, from-snapshot boot hint null with 4 round trips); the completion's re-read of the clone setting reverted: the from-snapshot test fails (switched_off committed in 1 trip)"
+  },
+  {
+   "id": "apps/api/src/completePipelinedFlag.test.ts: clone noted as a boot op; hosts.complete_pipelined_clone off by default, needs completePipelined, per-org override both ways, patchable",
+   "kind": "unit",
+   "command": "cd apps/api && bun test ./src/completePipelinedFlag.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "BOOT_HINT_OPS reverted: the four-boot-ops test fails (the clone's command id is not noted)"
+  },
+  {
+   "id": "verify/giga/test_snapshot_restore.py: the giga check puts the org's settings back (also after a lost PATCH answer) and removes a snapshot a failure left",
+   "kind": "unit",
+   "command": "cd verify/giga && python3 -m unittest test_snapshot_restore.py",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_snapshot_restore.py::snapshot.from_snapshot_running",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=targets.json (dev: api-dev.platinum.dev, key_file ~/.config/pt-climb/dev.key) python3 verify/giga/giga.py run --target dev --check snapshot.from_snapshot_running",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "cde9c0b7c1df20434436fd16a7a6b8d4d795622a",
+   "result": "pass",
+   "detail": "snapshot.from_snapshot_running on Development (main, the org's default completion path; this PR's check file): 201 running, GET running, first exec reads the pre-snapshot file, twice from one snapshot; run 20261211T201841-35647c, 4.8 s, from_snapshot_running_ms=1110",
+   "source": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target dev --check snapshot.from_snapshot_running"
+  },
+  {
+   "kind": "ci",
+   "commit": "cde9c0b7c1df20434436fd16a7a6b8d4d795622a",
+   "result": "pass",
+   "detail": "local CI-equivalent runs on this commit against a fresh migrated postgres:16: hosts.complete-one-trip.int (33), completePipelinedFlag (8), sandboxes.durable-snapshots.int (16), sandboxes.memory-clone.int (8), sandboxes.fewer-round-trips.int (11), every other test file naming sandbox.clone, bootOrgHint or restoreSnapshot, the host route unit tests, config.validate; tsc --noEmit 0; all 159 verify/giga test modules (1,501 tests)",
+   "source": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:32782/platinum_test NODE_ENV=test bun test ./src/api/hosts.complete-one-trip.int.test.ts ./src/completePipelinedFlag.test.ts"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "the release gate runs on staging's head with every merged change; this PR is admitted on CI and gated with the next release"
+  },
+  {
+   "what": "prod restore latency with the flag on",
+   "why": "off by default and Production is read-only for this change; after the release an operator turns completePipelinedClone on for one org and reads [restore-timing] wait plus the client p50"
+  }
+ ],
+ "rollback": "unset hosts.complete_pipelined_clone / the org's completePipelinedClone (the ordinary completion is unchanged), or git revert the PR; no migration",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4471"
+ ]
+}

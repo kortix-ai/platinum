@@ -4,7 +4,7 @@
 //   GET  /v1/billing/account        balance + auto-topup + customer presence
 //   GET  /v1/billing/credit-packs   purchasable packs (from admin config)
 //   POST /v1/billing/checkout       { pack_id } → Stripe hosted Checkout URL
-//   GET  /v1/billing/ledger         recent credit ledger rows
+//   GET  /v1/billing/ledger         credit ledger rows (?limit, ?offset, ?type=a,b)
 //   GET  /v1/billing/invoices       Stripe invoices for this org (PDF + hosted links)
 //   GET  /v1/billing/charges        every payment attempt, including the failed ones
 //   POST /v1/billing/auto-topup     { enabled, threshold_usd, target_usd }
@@ -15,35 +15,40 @@
 // pre-auth route (see src/api/stripeWebhook.ts + its mount in server.ts) — it
 // can't live here because everything under /v1/* requires auth.
 
+import { configuredPublicAppOrigin } from '../publicUrl';
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { db } from '../db/client';
 import { billingCustomers } from '../db/schema';
 import { sql } from 'drizzle-orm';
-import { cfgBool, cfgJson, cfgNumber } from '../config';
+import { billingMode, browserAccountsEnabled, cfgBool, cfgJson, cfgNumber } from '../config';
 import { K } from '../config';
-import { billingEnforcedFor } from '../billingGate';
+import { billingEnforcedFor, orgIsPostpaid } from '../billingGate';
 import { isDashboardOrigin } from '../dashboardOrigins';
 import { billingConfigured, getStripe } from '../stripe';
-import { getAccount, getLedger, setAutoTopup, setAutoTopupPaymentMethod } from '../credits';
-import { getOrgUsage, getOrgUsageBySandbox, getOrgUsageSeries } from '../billing';
+import { getAccount, getLedger, isAutoTopupHold, setAutoTopup, setAutoTopupPaymentMethod, type LedgerType } from '../credits';
+import { getOrgUsageFromRollup, getOrgUsageBySandbox, getOrgUsageSeries, countSandboxesCreated } from '../billing';
+import { usageReadDb } from '../usageReadDb';
 import { getVolumeUsage } from '../volumeMeteringUsage';
-import { getUsageLimits, setUsageLimits, refreshOrgOverLimit } from '../spendLimits';
+import { getUsageLimits, setUsageLimits, refreshOrgOverLimit, otherRegionsUsageMicros } from '../spendLimits';
 import { getUserLimit, getUserLimitsBulk, setUserLimit, refreshUserOverLimit, sumOtherUserLimitMicros, sumUserLimitMicros } from '../userSpendLimits';
 import { attachSession, createOrder, getOrderBySession, listOrders, validateQuote } from '../billingOrders';
-import { listInvoices, type InvoiceStatus } from '../billingInvoices';
+import { getInvoice, listInvoices, upsertInvoice, type InvoiceStatus } from '../billingInvoices';
 import { listOrgCharges } from '../orgCharges';
 import {
   cardPublic, claimCardFromSetupSession, detachPaymentMethod, getPaymentMethod, getPaymentMethodById,
   listPaymentMethods, listPaymentMethodsPage, setDefaultPaymentMethod, syncPaymentMethodsFromStripe,
 } from '../paymentMethods';
-import { recoverAutoTopup, topupBoundsUsd } from '../autoTopup';
+import { autoTopupStatus, recoverAutoTopup, topupBoundsUsd } from '../autoTopup';
 import { getTierStatus } from '../tierUpgrade';
 import { err } from '../apiError';
 import { audit } from '../audit';
-import { rateAllow, clientIpFromHeaders } from '../rateLimit';
+import { rateAllow, clientIp, rateIpKey } from '../rateLimit';
 import { ulid } from 'ulid';
 import type { AuthCtx } from '../auth';
+import { refuseOAuth } from './_helpers';
+import { CREDIT_MEMO, orgCustomFields, purchaseLine } from '../billingDocText';
+import { BALANCE_LINE, monthKey, monthOf, nextMonth, parseMonth } from '../usageInvoiceLines';
 
 // Upper bound (USD) for any spend cap/alert we accept. Keeps a fat-fingered
 // value from overflowing the bigint µ$ column ($1B × 1e6 = 1e15, well within int8).
@@ -104,6 +109,9 @@ export function finiteInt(
 }
 
 const LEDGER_LIMIT = { min: 1, max: 500 } as const;
+// The only values ?type= may filter the ledger on. Kept here, not exported from
+// credits.ts, so suites that mock that module need nothing new.
+const LEDGER_TYPES = new Set<LedgerType>(['purchase', 'usage', 'grant', 'refund', 'dispute', 'topup', 'admin_adjustment', 'promotion']);
 /** Stripe's invoice statuses — the only values ?status= may filter on. */
 const INVOICE_STATUSES = new Set(['draft', 'open', 'paid', 'void', 'uncollectible']);
 // A `since_ms` past now() would only ever select an empty window; clamping there
@@ -122,10 +130,39 @@ function upstreamFail(c: any, where: string, e: any) {
     { reference: ref });
 }
 
-// Find-or-create the org's Stripe customer, persisting the mapping.
+// Where Stripe sends receipts and invoices: the person buying, else the org's
+// owner (an API-key call made without a user). Both callers used to create the
+// customer with no email at all, so no purchase or auto top-up ever produced a
+// receipt anyone received.
+async function billingEmail(orgId: string, userId?: string): Promise<string | undefined> {
+  try {
+    const rows = await db.execute(sql`
+      SELECT email, 0 AS pref FROM bauth_user WHERE id = ${userId ?? ''}
+      UNION ALL
+      SELECT u.email, 1 AS pref FROM bauth_member m JOIN bauth_user u ON u.id = m.user_id
+       WHERE m.organization_id = ${orgId} AND m.role = 'owner'
+      ORDER BY pref LIMIT 1`) as any[];
+    return typeof rows[0]?.email === 'string' && rows[0].email.includes('@') ? rows[0].email : undefined;
+  } catch {
+    return undefined;   // a receipt address is never a reason to refuse a payment
+  }
+}
+
+// Find-or-create the org's Stripe customer, persisting the mapping. A customer
+// made before it had an email gets one the next time its org pays or adds a card.
 async function getOrCreateStripeCustomer(orgId: string, email?: string): Promise<string> {
   const [row] = await db.select().from(billingCustomers).where(sql`${billingCustomers.orgId} = ${orgId}`).limit(1);
-  if (row) return row.stripeCustomerId;
+  if (row) {
+    if (email && !row.email) {
+      try {
+        await getStripe().customers.update(row.stripeCustomerId, { email });
+        await db.execute(sql`UPDATE billing_customers SET email = ${email} WHERE org_id = ${orgId} AND email IS NULL`);
+      } catch (e: any) {
+        console.warn(`[billing] customer email backfill failed org=${orgId}: ${e?.message ?? e}`);
+      }
+    }
+    return row.stripeCustomerId;
+  }
   const customer = await getStripe().customers.create({ metadata: { org_id: orgId }, email });
   await db.execute(sql`
     INSERT INTO billing_customers (org_id, stripe_customer_id, email, created_at)
@@ -147,7 +184,8 @@ async function getOrCreateStripeCustomer(orgId: string, email?: string): Promise
 // allowlist gate matters — a redirect target taken from an unvetted Origin header
 // is an open redirect with a Stripe session id attached to it.
 function appOrigin(c: any): string {
-  if (process.env.PT_PUBLIC_APP_ORIGIN) return process.env.PT_PUBLIC_APP_ORIGIN;
+  const configured = configuredPublicAppOrigin();
+  if (configured) return configured;
   const hdr = c.req.header('origin') || '';
   if (hdr && isDashboardOrigin(hdr)) return hdr;
   const ref = c.req.header('referer') || '';
@@ -211,18 +249,85 @@ function redactForRole(body: any, auth: AuthCtx): any {
   return body;
 }
 
+
+// Deployment-level auto top-up state, next to the org's own settings.
+//   available        — automatic charging is live here. False means saved
+//                      settings are kept but no card is charged yet, and the
+//                      dashboard must not describe top-ups as active.
+//   daily_cap_usd    — the most auto top-up charges in any rolling 24h (null = no cap).
+//   charged_24h_usd  — how much of that the org has used.
+//   paused_until     — set while the cap is used up: charging resumes by itself then.
+//
+// Fail-soft: the account view also carries the balance and credit packs every
+// member reads, so a failed status lookup omits these four fields instead of
+// failing the whole response.
+async function statusFields(orgId: string) {
+  try {
+    const s = await autoTopupStatus(orgId);
+    return {
+      available: s.available,
+      daily_cap_usd: s.dailyCapUsd,
+      charged_24h_usd: s.charged24hUsd,
+      paused_until: s.capPausedUntil,
+    };
+  } catch (e: any) {
+    console.warn(`[billing] auto top-up status failed for ${orgId}: ${e?.message ?? e}`);
+    return {};
+  }
+}
+// The signup trial still owed to a personal org: it is granted when the
+// owner's email verifies, once per mailbox (grantTrialCredits). A mailbox that
+// already had its trial on another account still reads as owed here; verifying
+// then grants nothing, which the ledger decides, not this hint.
+export async function pendingTrialUsd(orgId: string): Promise<number> {
+  try {
+    const usd = cfgNumber(K.TRIAL_CREDIT_USD);
+    if (!(usd > 0)) return 0;
+    const rows = await db.execute(sql`
+      SELECT (o.metadata->>'personal') = 'true' AS personal,
+             EXISTS (SELECT 1 FROM credit_ledger l WHERE l.stripe_event_id = ${`trial:${orgId}`}) AS granted
+        FROM bauth_organization o WHERE o.id = ${orgId}`) as any[];
+    return rows[0]?.personal === true && rows[0]?.granted === false ? usd : 0;
+  } catch {
+    return 0;   // a hint, never a reason for /account to fail
+  }
+}
+
+// Methods that only read. Every other method on this router changes money or
+// policy: cards, checkout, auto-topup, spend limits, promo redemption.
+const BILLING_READ_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
 export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
+
+  // An OAuth app's token never changes billing. A `*` grant comes from a consent
+  // screen any anonymously registered client can show (oauth.ts), and with an
+  // owner's consent canManageBilling() let it buy credits on the saved card,
+  // switch auto-topup on, lift the spend limits and remove cards. Refused by
+  // METHOD here rather than route by route, so a mutation added later is covered
+  // too; reads stay open to it exactly as before. No MCP tool calls billing.
+  .use('*', async (c, next) => {
+    if (!BILLING_READ_METHODS.has(c.req.method)) {
+      const no = refuseOAuth(c as any, 'changing billing');
+      if (no) return no;
+    }
+    await next();
+  })
 
   .get('/account', async (c) => {
     const auth = c.get('auth');
     const acct = await getAccount(auth.orgId);
+    const trialOnVerifyUsd = await pendingTrialUsd(auth.orgId);
     const [cust] = await db.select().from(billingCustomers).where(sql`${billingCustomers.orgId} = ${auth.orgId}`).limit(1);
     // enforced + low_balance_warn_usd drive the dashboard's low-credit banner.
     // enforced is PER-ORG truth (flag + allowlist scope + internal bypass) so
     // the banner never threatens consequences that don't apply to this org.
-    const enforced = await billingEnforcedFor(auth.orgId);
+    // A postpaid org is debited but never blocked or stopped, so it is not
+    // "enforced" here: its negative balance is an amount due, not a countdown.
+    const [enforcedFor, postpaid] = await Promise.all([billingEnforcedFor(auth.orgId), orgIsPostpaid(auth.orgId)]);
+    const enforced = enforcedFor && !postpaid;
     const cards = await listPaymentMethods(auth.orgId);
     const bounds = topupBoundsUsd();
+    const status = await statusFields(auth.orgId);
     // The card auto top-up is actually pointed at, and only while it is still
     // chargeable: a detached row would render as a working funding source in the
     // UI when the next sweep is going to suspend on it.
@@ -245,6 +350,7 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           ? { brand: atCard.brand, last4: atCard.last4, exp_month: atCard.expMonth, exp_year: atCard.expYear }
           : null,
         suspended_reason: acct.autoTopupSuspendedReason ?? null,
+        ...status,
         min_usd: bounds.min_usd,
         max_usd: bounds.max_usd,
         min_gap_usd: bounds.min_gap_usd,
@@ -257,7 +363,19 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       negative_since: acct.negativeSince ? new Date(acct.negativeSince).toISOString() : null,
       grace_minutes: cfgNumber(K.NEGATIVE_GRACE_MINUTES),
       enforced,
+      // Debited like any customer, but a negative balance is money owed: no
+      // 402 at $0 and no stop after the grace window (billingGate.ts).
+      postpaid,
       low_balance_warn_usd: cfgNumber(K.LOW_BALANCE_WARN_USD),
+      // Deployment-level: false means usage is metered but no wallet is debited,
+      // so the dashboard must not present the 30-day figure as money spent.
+      billing_live: billingMode() === 'live',
+      // Same gate as POST /promotions/redeem, so the redeem link only shows
+      // where a code can actually be redeemed.
+      promotions_available: cfgBool(K.PROMOTIONS),
+      // What verifying the owner's email still grants this org: the signup trial,
+      // while it waits (auth/index.ts). 0 once granted, or for a non-personal org.
+      trial_on_verify_usd: trialOnVerifyUsd,
     });
   })
 
@@ -303,7 +421,7 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return err(c, 429, 'rate_limited', 'too many card attempts — try again shortly');
     }
     try {
-      const customerId = await getOrCreateStripeCustomer(auth.orgId);
+      const customerId = await getOrCreateStripeCustomer(auth.orgId, await billingEmail(auth.orgId, auth.userId));
       const origin = appOrigin(c);
       const session = await getStripe().checkout.sessions.create({
         mode: 'setup',
@@ -514,6 +632,105 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     });
   })
 
+  // GET /v1/billing/invoices/:id/pdf — the invoice PDF, fresh from Stripe.
+  //
+  // The mirror's pdf_url cannot be handed out as-is: Stripe's invoice_pdf link
+  // goes stale (prod, 2026-12: a stored link six weeks old served the hosted
+  // page's 745-byte HTML instead of the PDF, while a fresh retrieve gave a
+  // working one). So the dashboard links here, and this asks Stripe for the
+  // current link and redirects to it. Cookie auth rides the same-origin
+  // navigation, so a plain <a href> works.
+  //
+  // The org check comes FIRST: the id arrives in a URL, and getInvoice() only
+  // finds invoices filed under the caller's org, so one org can never pull
+  // another's document through this route.
+  .get('/invoices/:id/pdf', async (c) => {
+    const auth = c.get('auth');
+    if (!canManageBilling(auth)) return err(c, 403, 'forbidden', 'owner/admin only');
+    const id = c.req.param('id');
+    if (!/^in_[A-Za-z0-9]{1,255}$/.test(id)) return err(c, 404, 'not_found', 'invoice not found');
+    const row = await getInvoice(auth.orgId, id);
+    if (!row) return err(c, 404, 'not_found', 'invoice not found');
+    // One Stripe read per click. Bounded per org so a scripted loop cannot spend
+    // the account-wide Stripe rate budget the webhook and checkouts share.
+    if (!rateAllow(`invpdf:${auth.orgId}`, 1, 10)) {
+      return err(c, 429, 'rate_limited', 'too many invoice downloads, try again shortly');
+    }
+    if (!billingConfigured()) return err(c, 503, 'billing_unavailable', 'billing is not configured');
+    let fresh: any;
+    try {
+      fresh = await getStripe().invoices.retrieve(id);
+    } catch (e: any) {
+      console.warn(`[invoices] pdf link for ${id} could not be read from Stripe: ${e?.message ?? e}`);
+      return err(c, 502, 'upstream_error', 'the invoice could not be fetched from the payment provider, try again shortly');
+    }
+    // Keep the mirror's links current while we hold a fresh copy. Paperwork only:
+    // a failed write must not fail the download.
+    try { await upsertInvoice(fresh, { orgId: auth.orgId }); } catch (e: any) {
+      console.warn(`[invoices] mirror refresh for ${id} failed: ${e?.message ?? e}`);
+    }
+    const url = [fresh?.invoice_pdf, fresh?.hosted_invoice_url]
+      .find((u) => typeof u === 'string' && u.startsWith('https://'));
+    if (!url) return err(c, 404, 'not_found', 'this invoice has no document yet');
+    return c.redirect(url, 302);
+  })
+
+  // GET /v1/billing/usage-statement?month=YYYY-MM — what this org's credit
+  // balance was charged for in one month, as the lines of a usage statement:
+  // one line per resource with its quantity, small ones folded into "Other
+  // usage", and the balance line that brings the total to $0 (usageInvoices.ts).
+  //
+  // This region is read live; other regions come from the shares their leaders
+  // record after the month closes, so a month in progress (or an org not opted
+  // in to statements) may be `complete: false`. Read-only: no Stripe call, no
+  // write. Owner/admin, like every other org-money read here. The month-long
+  // exact read costs real IO on a big org, hence the per-org throttle and the
+  // twelve-month bound.
+  .get('/usage-statement', async (c) => {
+    const auth = c.get('auth');
+    if (!canManageBilling(auth)) return err(c, 403, 'forbidden', 'owner/admin only');
+    const now = monthOf(Date.now());
+    const raw = c.req.query('month');
+    const monthMs = raw === undefined ? now : parseMonth(raw);
+    if (monthMs == null) return err(c, 400, 'bad_request', 'month must be "YYYY-MM"');
+    if (monthMs > now) return err(c, 400, 'bad_request', 'month is in the future');
+    if (monthMs < Date.UTC(new Date(now).getUTCFullYear(), new Date(now).getUTCMonth() - 12, 1)) {
+      return err(c, 400, 'bad_request', 'month is more than twelve months ago');
+    }
+    if (!rateAllow(`usage-stmt:${auth.orgId}`, 1 / 10, 3)) {
+      return err(c, 429, 'rate_limited', 'too many usage statement reads, try again shortly');
+    }
+    // Loaded on use, like ../billingEvents: the route suites stub ../billing and
+    // friends partially, and a static import would fail them at load.
+    const { chargedInFull, chargedMicros, issuedStatement, previewStatement, STATEMENT_DELAY_MS } = await import('../usageInvoices');
+    const [p, issued, charged] = await Promise.all([
+      previewStatement(auth.orgId, monthMs, { live: true, ex: usageReadDb() }),
+      issuedStatement(auth.orgId, monthMs),
+      chargedMicros(auth.orgId, monthMs),
+    ]);
+    // The balance line says the usage was charged. A CLOSED month metered but
+    // not (or only partly) debited, such as one before billing was enforced,
+    // shows the usage without it, and what the ledger did charge. A month still
+    // running keeps it: its debits settle after the usage is read live, so the
+    // ledger trails it by design, and the month is not complete anyway.
+    const closed = Date.now() >= nextMonth(monthMs) + STATEMENT_DELAY_MS;
+    const inFull = chargedInFull(charged, p);
+    const lines = !closed || inFull ? p.lines : p.lines.filter((l) => l.description !== BALANCE_LINE);
+    return c.json({
+      month: monthKey(monthMs),
+      // The month is closed, settled, every region's share is in and the
+      // balance was charged for it: these lines are its final word. Never true
+      // for a month still running.
+      complete: p.complete && inFull && closed,
+      usage_usd: p.usage_cents / 100,
+      charged_usd: charged / 1e6,
+      lines: lines.map((l) => ({ description: l.description, amount_cents: l.amount_cents, amount_usd: l.amount_cents / 100 })),
+      // The Stripe statement raised for this month, once there is one.
+      invoice_id: issued?.invoice_id ?? null,
+      invoice_number: issued?.number ?? null,
+    });
+  })
+
   // ── charges ────────────────────────────────────────────────────────────
   // Every payment attempt on this org INCLUDING the failures — which is the half
   // that did not exist anywhere in the product before. A declined auto top-up
@@ -586,9 +803,9 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (body.pack_id) {
       const pack = packs().find((p) => p.id === body.pack_id);
       if (!pack) return err(c, 400, 'bad_request', `unknown credit pack '${body.pack_id}'`);
-      label = `Platinum credits — ${pack.id} ($${pack.usd})`;
       usd = pack.usd;
       creditMicros = packCreditMicros(pack);
+      label = purchaseLine({ packId: pack.id, creditUsd: creditMicros / 1_000_000 });
       metaPackId = pack.id;
       snapshot = { ...pack };
     } else {
@@ -600,7 +817,7 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
       // Round to whole cents so the Stripe charge and the credit match exactly.
       usd = Math.round(amt * 100) / 100;
-      label = `Platinum credits — custom ($${usd})`;
+      label = purchaseLine({ custom: true });
       creditMicros = Math.round(usd * 1_000_000);
       metaPackId = 'custom';
       snapshot = { id: 'custom', usd, source: 'custom_amount' };
@@ -628,7 +845,7 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     let url: string | null;
     let orderId: string;
     try {
-      const customerId = await getOrCreateStripeCustomer(auth.orgId);
+      const customerId = await getOrCreateStripeCustomer(auth.orgId, await billingEmail(auth.orgId, auth.userId));
       // FREEZE THE QUOTE FIRST. The webhook grants `quoted_credit_micros` from
       // this row, never a number re-derived from config at delivery time: an admin
       // editing bonus_pct between the redirect and the webhook would otherwise
@@ -684,7 +901,11 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           invoice_creation: {
             enabled: true,
             invoice_data: {
-              description: label,
+              // The memo says what the credit pays for; the line item (label)
+              // says which purchase it was. Organization ID is the handle a
+              // customer quotes to support.
+              description: CREDIT_MEMO,
+              custom_fields: orgCustomFields(auth.orgId),
               metadata: {
                 org_id: auth.orgId, order_id: order.id, pack_id: metaPackId, source: 'purchase',
               },
@@ -736,7 +957,16 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Math.min(Math.max(1, NaN), 500) === NaN and then Postgres as `LIMIT NaN`,
     // which is a 22P02 → 500 on a member-readable endpoint.
     const limit = finiteInt(c.req.query('limit'), { ...LEDGER_LIMIT, fallback: undefined });
-    return c.json({ ledger: await getLedger(auth.orgId, limit) });
+    const offset = finiteInt(c.req.query('offset'), { min: 0, max: 100_000, fallback: 0 })!;
+    // Comma list; unknown values are dropped rather than 400'd, so a filter the
+    // server does not know yet widens the result instead of breaking the page.
+    const types = String(c.req.query('type') ?? '').split(',')
+      .map((t) => t.trim()).filter((t): t is LedgerType => LEDGER_TYPES.has(t as LedgerType));
+    // One extra row answers "is there a next page" without a COUNT over what
+    // can be a very long per-org history.
+    const pageSize = limit ?? 50;
+    const rows = await getLedger(auth.orgId, pageSize + 1, { offset, types });
+    return c.json({ ledger: rows.slice(0, pageSize), has_more: rows.length > pageSize, offset, limit: pageSize });
   })
 
   // ── checkout-session status ────────────────────────────────────────────
@@ -777,15 +1007,17 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       return err(c, 429, 'rate_limited', 'too many status checks — slow down');
     }
 
-    // 1) Ledger first — no Stripe call once granted. Time-bounded so the scan
-    // rides the org/created_at index (a pending checkout is never older than
-    // Stripe's 24h session + 72h retry ladder; 7d is generous).
+    // 1) Ledger first — no Stripe call once granted. However old the grant is:
+    // a paid session never stops being paid, so a time bound here made an old
+    // purchase read 'processing' for good and raise a false grant_delayed below.
+    // The partial index on metadata->>'checkout_session' finds the row
+    // (migrations/2026-09-09-credit-ledger-purchase-session-index.sql). No LIMIT:
+    // with one, the planner may walk all purchases by date instead of using it.
     const [row] = await db.execute(sql`
       SELECT amount_micros, created_at FROM credit_ledger
        WHERE org_id = ${auth.orgId} AND type = 'purchase'
          AND metadata->>'checkout_session' = ${id}
-         AND created_at > now() - interval '7 days'
-       ORDER BY created_at DESC LIMIT 1
+       ORDER BY created_at DESC
     `) as any[];
     if (row) {
       return c.json({
@@ -808,7 +1040,9 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }
     let s: any;
     try {
-      s = await getStripe().checkout.sessions.retrieve(id, {}, { timeout: 5000, maxNetworkRetries: 0 });
+      s = await getStripe().checkout.sessions.retrieve(
+        id, { expand: ['payment_intent'] }, { timeout: 5000, maxNetworkRetries: 0 },
+      );
     } catch (e: any) {
       if (e?.code === 'resource_missing') {
         // Negative-cache it. Every bogus `cs_…` used to be an uncached upstream
@@ -848,7 +1082,13 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // rotated signing secret, broken endpoint. Audit it (deduped hourly per
       // session by the WHERE NOT EXISTS) so an operator sees it before the
       // customer does.
-      const paidAgeS = Math.floor(Date.now() / 1000) - Number(s.created ?? 0);
+      // Measured from the PAYMENT, not from when checkout opened: a customer who
+      // spent ten minutes on the checkout page used to raise this alert on the
+      // first poll after paying, before the webhook could possibly have landed.
+      // Checkout creates the PaymentIntent when the customer pays.
+      const paidAt = Number(typeof s.payment_intent === 'object' && s.payment_intent?.created
+        ? s.payment_intent.created : s.created ?? 0);
+      const paidAgeS = Math.floor(Date.now() / 1000) - paidAt;
       if (paidAgeS > 600) {
         await db.execute(sql`
           INSERT INTO audit_events (id, org_id, action, resource_type, resource_id, metadata, actor_type, status, created_at)
@@ -985,11 +1225,30 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       }
     }
 
+    // An operator's or a chargeback's HOLD is not the customer's to lift: turning
+    // auto top-up back on here used to clear it, and the next sweep charged.
+    if (body.enabled && acct.autoTopupSuspendedAt && isAutoTopupHold(acct.autoTopupSuspendedReason)) {
+      return err(c, 409, 'auto_topup_on_hold', String(acct.autoTopupSuspendedReason).startsWith('dispute:')
+        ? 'A payment on this account was disputed, so automatic top-ups are on hold. Contact support to turn them back on.'
+        : 'Automatic top-ups are on hold for this account. Contact support to turn them back on.');
+    }
     await setAutoTopup(auth.orgId, body.enabled, thresholdMicros, amountMicros);
     // An explicit enable is the customer saying "I fixed it" — clear the circuit
     // breaker and release any attempt stuck in requires_action, which would
-    // otherwise hold the org's one in-flight slot forever.
-    if (body.enabled && acct.autoTopupSuspendedAt) await recoverAutoTopup(auth.orgId);
+    // otherwise hold the org's one in-flight slot forever. The check above read
+    // the account before this; a hold that landed since is refused in SQL, and a
+    // stuck charge Stripe would not let us close keeps the breaker tripped.
+    if (body.enabled && acct.autoTopupSuspendedAt) {
+      const rec = await recoverAutoTopup(auth.orgId);
+      if (!rec.cleared && rec.reason === 'hold') {
+        return err(c, 409, 'auto_topup_on_hold',
+          'Automatic top-ups are on hold for this account. Contact support to turn them back on.');
+      }
+      if (!rec.cleared) {
+        return err(c, 502, 'upstream_error',
+          'Could not cancel the previous top-up charge with the payment processor. Try again in a minute.');
+      }
+    }
 
     const after = await getAccount(auth.orgId);
     const card = after.autoTopupPaymentMethodId
@@ -1013,6 +1272,7 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           ? { brand: card.brand, last4: card.last4, exp_month: card.expMonth, exp_year: card.expYear }
           : null,
         suspended_reason: after.autoTopupSuspendedReason ?? null,
+        ...(await statusFields(auth.orgId)),
         min_usd: bounds.min_usd,
         max_usd: bounds.max_usd,
         min_gap_usd: bounds.min_gap_usd,
@@ -1026,11 +1286,13 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // metered spend so the dashboard can render the gauge against the limit.
   .get('/limits', async (c) => {
     const auth = c.get('auth');
-    const l = await getUsageLimits(auth.orgId);
     // Also surface the CALLER's own per-user cap + spend so the Billing tab can
     // show a member their personal usage read-only. Only when we know the user
-    // (sessions / user-minted keys); null otherwise.
-    const mine = auth.userId ? await getUserLimit(auth.orgId, auth.userId) : null;
+    // (sessions / user-minted keys); null otherwise. Both read at once.
+    const [l, mine] = await Promise.all([
+      getUsageLimits(auth.orgId),
+      auth.userId ? getUserLimit(auth.orgId, auth.userId) : Promise.resolve(null),
+    ]);
     return c.json({
       usage_limit_usd: l.usageLimitMicros == null ? null : l.usageLimitMicros / 1_000_000,
       usage_alert_usd: l.usageAlertMicros == null ? null : l.usageAlertMicros / 1_000_000,
@@ -1054,59 +1316,75 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       usage_limit_usd: z.number().positive().max(MAX_LIMIT_USD).nullable().optional(),
       usage_alert_usd: z.number().nonnegative().max(MAX_LIMIT_USD).nullable().optional(),
     }).parse(await c.req.json());
-    // `undefined` means "leave unchanged"; `null` means "clear". Read current
-    // values so a PUT touching only one field doesn't wipe the other.
+    // `undefined` means "leave unchanged"; `null` means "clear". The unchanged
+    // field is read from the row UNDER the lock below: read before it, a
+    // limit-only PUT racing an alert-only PUT wrote the other field back from a
+    // stale copy and one of the two changes vanished (reproduced 40/40).
     const cur = await getUsageLimits(auth.orgId);
-    const limitMicros = body.usage_limit_usd === undefined
-      ? cur.usageLimitMicros
-      : (body.usage_limit_usd === null ? null : Math.round(body.usage_limit_usd * 1_000_000));
-    let alertMicros = body.usage_alert_usd === undefined
-      ? cur.usageAlertMicros
-      : (body.usage_alert_usd === null ? null : Math.round(body.usage_alert_usd * 1_000_000));
-    // The soft alert has to sit BELOW the hard limit or it is dead config: the
-    // spend gate 402s every spend-increasing request once spend reaches the hard
-    // limit, so spend can never climb to an alert at or above it and the one
-    // informational alert email never fires. (The 50/80/90/100%-of-limit
-    // threshold emails are a separate mechanism and still fire — this is only
-    // about the soft alert.) A cleared limit (null) means no limit, so there is
-    // no invariant to hold.
-    let alertClamped = false;
-    if (limitMicros != null && alertMicros != null && alertMicros >= limitMicros) {
-      if (body.usage_alert_usd !== undefined) {
-        // The caller named this alert in THIS request: refuse, rather than
-        // accept a value that can never do anything and say nothing about it.
-        return err(c, 400, 'bad_request',
-          `usage_alert_usd ($${(alertMicros / 1_000_000).toFixed(2)}) must be below usage_limit_usd ` +
-          `($${(limitMicros / 1_000_000).toFixed(2)}) — spend-increasing requests are blocked at the hard ` +
-          'limit, so an alert at or above it can never fire');
+    const resolveLimits = (stored: { limit: number | null; alert: number | null }) => {
+      const limitMicros = body.usage_limit_usd === undefined
+        ? stored.limit
+        : (body.usage_limit_usd === null ? null : Math.round(body.usage_limit_usd * 1_000_000));
+      let alertMicros = body.usage_alert_usd === undefined
+        ? stored.alert
+        : (body.usage_alert_usd === null ? null : Math.round(body.usage_alert_usd * 1_000_000));
+      // The soft alert has to sit BELOW the hard limit or it is dead config: the
+      // spend gate 402s every spend-increasing request once spend reaches the hard
+      // limit, so spend can never climb to an alert at or above it and the one
+      // informational alert email never fires. (The 50/80/90/100%-of-limit
+      // threshold emails are a separate mechanism and still fire — this is only
+      // about the soft alert.) A cleared limit (null) means no limit, so there is
+      // no invariant to hold.
+      let alertClamped = false;
+      if (limitMicros != null && alertMicros != null && alertMicros >= limitMicros) {
+        if (body.usage_alert_usd !== undefined) {
+          // The caller named this alert in THIS request: refuse, rather than
+          // accept a value that can never do anything and say nothing about it.
+          return { error: 
+            `usage_alert_usd ($${(alertMicros / 1_000_000).toFixed(2)}) must be below usage_limit_usd ` +
+            `($${(limitMicros / 1_000_000).toFixed(2)}) — spend-increasing requests are blocked at the hard ` +
+            'limit, so an alert at or above it can never fire' };
+        }
+        // The caller changed only the limit; the offending alert is the STORED one
+        // they never mentioned (a limit moved either way can leave it stranded).
+        // Failing the limit change over it would block the more important edit, so
+        // clamp instead. 90% of the new limit is the highest
+        // of the existing 50/80/90/100% threshold steps that is still strictly
+        // below the limit, so the alert keeps firing ahead of the block and lands
+        // where the customer already gets a warning.
+        alertMicros = Math.floor(limitMicros * 0.9);
+        alertClamped = true;
       }
-      // The caller changed only the limit; the offending alert is the STORED one
-      // they never mentioned (a limit moved either way can leave it stranded).
-      // Failing the limit change over it would block the more important edit, so
-      // clamp instead. 90% of the new limit is the highest
-      // of the existing 50/80/90/100% threshold steps that is still strictly
-      // below the limit, so the alert keeps firing ahead of the block and lands
-      // where the customer already gets a warning.
-      alertMicros = Math.floor(limitMicros * 0.9);
-      alertClamped = true;
-    }
+      return { limitMicros, alertMicros, alertClamped };
+    };
     // Per-member caps are allocated against this org cap. Don't let the org cap
     // drop below what's already handed out — that would silently violate the
     // Σ(member caps) ≤ org cap invariant the per-user endpoint enforces.
     // Same advisory lock the per-member endpoint takes, so lowering the org cap
     // and allocating against it are mutually exclusive rather than interleaved.
-    const conflict = await db.transaction(async (tx) => {
+    const outcome = await db.transaction(async (tx) => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'spend-caps:' + auth.orgId}))`);
-      if (limitMicros != null) {
+      const [row] = await tx.execute(sql`
+        SELECT usage_limit_micros, usage_alert_micros FROM credit_accounts WHERE org_id = ${auth.orgId}
+      `) as any[];
+      const r = resolveLimits({
+        // A stored 0 means "no limit" (effectiveHardLimit), inlined like below.
+        limit: Number(row?.usage_limit_micros) > 0 ? Number(row.usage_limit_micros) : null,
+        alert: row?.usage_alert_micros == null ? null : Number(row.usage_alert_micros),
+      });
+      if ('error' in r) return { error: r.error as string };
+      if (r.limitMicros != null) {
         const allocated = await sumUserLimitMicros(auth.orgId, tx as any);
-        if (allocated > limitMicros) {
-          return `org limit below allocated per-member caps — $${(allocated / 1_000_000).toFixed(2)} is already allocated; raise members' caps down first`;
+        if (allocated > r.limitMicros) {
+          return { error: `org limit below allocated per-member caps — $${(allocated / 1_000_000).toFixed(2)} is already allocated; raise members' caps down first` };
         }
       }
-      await setUsageLimits(auth.orgId, limitMicros, alertMicros, tx as any);
-      return null;
+      await setUsageLimits(auth.orgId, r.limitMicros, r.alertMicros, tx as any);
+      return r;
     });
-    if (conflict) return err(c, 400, 'bad_request', conflict);
+    if ('error' in outcome) return err(c, 400, 'bad_request', String(outcome.error));
+    const { limitMicros, alertMicros, alertClamped } = outcome;
+
     // Refresh the gate outside the transaction, for the same reason as above.
     await refreshOrgOverLimit(auth.orgId);
     // Named action: "who changed this org's spend limit, and to what" is a
@@ -1258,37 +1536,70 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Anti-enumeration throttle: per-org AND per-IP, ~5/min each. A genuine user
     // redeems once; a scanner trips this fast. (In-memory per process; that is
     // fine for a throttle, it is not a hard security boundary.)
-    // clientIpFromHeaders, NOT a raw x-forwarded-for read: the raw header is
-    // fully attacker-controlled, so rotating it reset this bucket every request
-    // and the throttle may as well not have existed. The helper prefers the
-    // x-pt-peer-ip the server stamps from the real TCP peer. Behind a reverse
-    // proxy the chain is still client-supplied (see rateLimit.ts:211) — which is
-    // why the actual farming defence is the (promotion, user) unique, not this.
-    const ip = clientIpFromHeaders(c.req.raw.headers) || 'noip';
+    // clientIp, NOT a raw x-forwarded-for read: the raw header is fully
+    // attacker-controlled, so rotating it reset this bucket every request and
+    // the throttle may as well not have existed. clientIp trusts a forwarded
+    // hop only from a known proxy layer (rateLimit.ts). A caller with many real
+    // addresses still rotates it, which is why the actual farming defence is
+    // the (promotion, user) unique, not this.
+    const ip = rateIpKey(clientIp(c.req.raw.headers)) || 'noip';
     if (!rateAllow(`promo:org:${auth.orgId}`, 5 / 60, 5) || !rateAllow(`promo:ip:${ip}`, 5 / 60, 5)) {
       return err(c, 429, 'rate_limited', 'too many attempts — try again shortly');
     }
     const body = z.object({ code: z.string().trim().min(1).max(64) }).safeParse(await c.req.json().catch(() => ({})));
     if (!body.success) return err(c, 400, 'bad_request', 'a code is required');
 
-    const { redeemPromotion, PromotionUnavailableError, BillingNotReadyError } = await import('../promotions');
+    const { redeemPromotion, PromotionUnavailableError, PromotionRefusedError, BillingNotReadyError } = await import('../promotions');
+    // A PERSON redeems: the one-per-person guards key on the user and their
+    // verified mailbox. A credential with no user behind it (an old org API key)
+    // would redeem with actor NULL, which those uniques do not bind, so one
+    // person could farm a code across every org they create. Platform admins
+    // keep the system path.
+    if (auth.role !== 'admin' && !auth.userId) {
+      return err(c, 403, 'sign_in_required', new PromotionRefusedError('sign_in_required').message);
+    }
     try {
       const res = await redeemPromotion({ code: body.data.code, orgId: auth.orgId, actorUserId: auth.userId ?? null });
+      // Re-read the org's tier on the way out. A claimer who never deposited is a
+      // free org, whatever tier it held before t1 needed a deposit (reclaim lowers it).
+      void import('../tierUpgrade').then((m) => m.maybeEvaluateOrg(auth.orgId)).catch(() => {});
       void audit(c, 'promotion.redeemed', {
         resourceType: 'promotion', resourceId: res.promotionCode,
-        metadata: { code: res.promotionCode, campaign: res.campaignName, credit_usd: res.creditMicros / 1_000_000 },
+        metadata: { code: res.promotionCode, campaign: res.campaignName, credit_usd: res.creditMicros / 1_000_000,
+                    expires_at: res.expiresAt?.toISOString() ?? null },
       });
       return c.json({
         ok: true,
         credit_usd: res.creditMicros / 1_000_000,
         balance_usd: res.balanceMicros / 1_000_000,
         campaign_name: res.campaignName,
+        expires_at: res.expiresAt?.toISOString() ?? null,
       });
     } catch (e: any) {
       if (e instanceof BillingNotReadyError) return err(c, 503, 'billing_not_ready', e.message);
+      if (e instanceof PromotionRefusedError) {
+        const status = e.code === 'busy' ? 429
+          : (e.code === 'email_unverified' || e.code === 'email_not_eligible' || e.code === 'sign_in_required') ? 403 : 409;
+        return err(c, status, e.code, e.message);
+      }
       if (e instanceof PromotionUnavailableError) return err(c, 400, 'promotion_unavailable', e.message);
       throw e;
     }
+  })
+
+  // Has the caller already claimed this printed offer (promotions.ts
+  // promotionClaimStatus)? The claim page asks before it draws the Claim button.
+  // Public codes only: any other code is the preview's 404, so this finds
+  // nothing the signed-out preview does not already show. Any member may ask:
+  // it reads only their own org, user and mailbox.
+  .get('/promotions/:code/claim-status', async (c) => {
+    const auth = c.get('auth');
+    if (!cfgBool(K.PROMOTIONS)) return err(c, 404, 'not_found', 'not found');
+    const { promotionClaimStatus } = await import('../promotions');
+    const s = await promotionClaimStatus({ code: c.req.param('code'), orgId: auth.orgId, userId: auth.userId ?? null });
+    if (!s) return err(c, 404, 'not_found', 'not found');
+    c.header('cache-control', 'no-store');
+    return c.json(s);
   })
 
   .get('/promotions/redemptions', async (c) => {
@@ -1313,19 +1624,71 @@ export const billingRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
   .get('/usage', async (c) => {
     const auth = c.get('auth');
+    const series = c.req.query('series');
     // `?since_ms=9999999999999999` used to reach `new Date(ms).toISOString()` and
     // throw `RangeError: Invalid time value` → 500. Clamped to [0, now].
-    const since = finiteInt(c.req.query('since_ms'), { ...sinceBounds(), fallback: undefined });
+    // And not older than 93 days for ?series=hour, 400 days otherwise: since_ms=1
+    // read an org's whole usage history (hourly: one point per hour of it).
+    // Clamped silently; 0 and absent still mean the reader's default window.
+    // The dashboard asks for at most 30 days.
+    const sinceRaw = finiteInt(c.req.query('since_ms'), { ...sinceBounds(), fallback: undefined });
+    const sinceFloor = Date.now() - (series === 'hour' ? 93 : 400) * 86_400_000;
+    const since = sinceRaw ? Math.max(sinceRaw, sinceFloor) : sinceRaw;
     const orgId = auth.role === 'admin' && c.req.query('org_id') ? c.req.query('org_id')! : auth.orgId;
-    const series = c.req.query('series');
     if (series === 'hour' || series === 'day') {
-      return c.json(await getOrgUsageSeries(orgId, since, series));
+      return c.json(await getOrgUsageSeries(orgId, since, series, usageReadDb()));
     }
     if (c.req.query('group') === 'sandbox') {
       const limit = finiteInt(c.req.query('limit'), { min: 1, max: 1000, fallback: undefined });
-      return c.json(await getOrgUsageBySandbox(orgId, since, limit));
+      return c.json(await getOrgUsageBySandbox(orgId, since, limit, usageReadDb()));
     }
-    return c.json(await getOrgUsage(orgId, since));
+    // The roll-up reads this region's database. Money settled in another region
+    // is only in the global period rows, so it is added as its own line rather
+    // than dropped (see otherRegionsUsageMicros for what it can and cannot cover).
+    // Whole settled hours from the hourly rollup, edges raw (getOrgUsageFromRollup).
+    const usage = await getOrgUsageFromRollup(orgId, since, usageReadDb());
+    usage.sandboxes_created = await countSandboxesCreated(orgId, Date.parse(usage.since), usageReadDb());
+    // On this route's own client like every other read here: it is an exact
+    // month-to-date aggregate per period, seconds of IO for a heavy org.
+    const other = await otherRegionsUsageMicros(orgId, Date.parse(usage.since), usageReadDb());
+    if (other > 0) {
+      usage.by_event['other_regions/-'] = { units: 0, micros: other, rows: 0 };
+      usage.total_micros += other;
+      usage.total_usd = usage.total_micros / 1_000_000;
+    }
+    return c.json(usage);
+  })
+
+  // GET /v1/billing/events?event_type=&limit=&cursor=
+  //
+  // This org's charges, oldest first, one row per settlement, so a consumer
+  // that re-bills its own customers (an org fronting many users) reads every
+  // charge exactly once: it stores the `cursor` of the last event it processed
+  // and resumes from it. `next_cursor` is null at the end of what is available.
+  // Events younger than two minutes are held back: a settlement stamps `ts`
+  // inside its transaction, so a later-committing one could otherwise appear
+  // behind a cursor that has already passed it.
+  .get('/events', async (c) => {
+    const auth = c.get('auth');
+    const eventType = c.req.query('event_type');
+    if (eventType !== undefined && !/^[a-z_.]{1,64}$/.test(eventType)) {
+      return err(c, 400, 'invalid_event_type', 'event_type must be an event type such as sandbox.residential_proxy');
+    }
+    const limit = finiteInt(c.req.query('limit'), { min: 1, max: 500, fallback: 100 })!;
+    const { decodeEventCursor, listBillingEvents } = await import('../billingEvents');
+    const raw = c.req.query('cursor');
+    const after = raw ? decodeEventCursor(raw) : null;
+    if (raw && !after) return err(c, 400, 'invalid_cursor', 'cursor is not one this endpoint returned');
+    // include=app: each event names the app its sandbox is a VM of.
+    // include=browser: each event names the browser its sandbox runs. Browser profile accounts
+    // (limits.org_overrides[org].browserAccounts); refused without the grant.
+    const include = (c.req.queries('include') ?? []).flatMap((s) => s.split(','));
+    if (include.some((s) => s !== 'app' && s !== 'browser')) return err(c, 400, 'bad_request', 'include takes app, browser');
+    const browser = include.includes('browser');
+    if (browser && !browserAccountsEnabled(auth.orgId, auth.role === 'admin')) {
+      return err(c, 403, 'browser_accounts_not_enabled', 'include=browser is not enabled for this organization');
+    }
+    return c.json(await listBillingEvents(auth.orgId, { eventType, limit, after, browser, app: include.includes('app') }));
   })
 
   // ── Automatic tier upgrades ─────────────────────────────────────────────

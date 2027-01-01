@@ -1,0 +1,17 @@
+--- a/drivers/clocksource/acpi_pm.c
++++ b/drivers/clocksource/acpi_pm.c
+@@ -181,8 +181,12 @@
+ 	if (!pmtmr_ioport)
+ 		return -ENODEV;
+ 
+-	/* "verify" this timing source: */
+-	for (j = 0; j < ACPI_PM_MONOTONICITY_CHECKS; j++) {
++	/*
++	 * "verify" this timing source. Platinum guest kernel: acpi_pm_good
++	 * already says the timer is trusted, and the check busy-waits
++	 * udelay(100 * j) for 4.5 ms of every boot.
++	 */
++	for (j = 0; j < ACPI_PM_MONOTONICITY_CHECKS && !acpi_pm_good; j++) {
+ 		udelay(100 * j);
+ 		value1 = clocksource_acpi_pm.read(&clocksource_acpi_pm);
+ 		for (i = 0; i < ACPI_PM_READ_CHECKS; i++) {

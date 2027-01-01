@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"runtime"
 	"strconv"
 	"sync"
 	"unsafe"
@@ -66,7 +67,11 @@ var (
 
 func encoder() *zstd.Encoder {
 	encOnce.Do(func() {
-		e, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderConcurrency(1), zstd.WithLowerEncoderMem(true))
+		// One encoder per CPU: EncodeAll takes one from a pool of this size,
+		// and a fast ack writes a commit's blocks to the L2 in parallel. With
+		// one, every L2 write of the host queued on a single core (about
+		// 1.5 s for a 300 MB commit, on its ack path).
+		e, err := zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest), zstd.WithEncoderConcurrency(runtime.GOMAXPROCS(0)), zstd.WithLowerEncoderMem(true))
 		if err != nil {
 			panic(err)
 		}
@@ -86,11 +91,35 @@ func decoder() *zstd.Decoder {
 	return dec
 }
 
-// EncodeEnvelope wraps raw bytes in the zstd envelope.
+// EncodeEnvelope wraps raw bytes in the zstd envelope, or returns them bare
+// when compression does not pay (random or already compressed data: a
+// sample says so before the whole block is compressed). Bare bytes that
+// start with the envelope magic are always wrapped: every reader
+// (DecodeVerify, the cache node's check) takes an unwrapped object for raw
+// bytes.
 func EncodeEnvelope(raw []byte) []byte {
+	framed := bytes.HasPrefix(raw, envelopeMagic[:])
+	if !framed && incompressible(raw) {
+		return raw
+	}
 	out := make([]byte, 0, 4+len(raw)/2)
 	out = append(out, envelopeMagic[:]...)
-	return encoder().EncodeAll(raw, out)
+	out = encoder().EncodeAll(raw, out)
+	if !framed && len(out) >= len(raw) {
+		return raw
+	}
+	return out
+}
+
+// incompressible samples 32 KiB from the middle of a block and reports
+// whether zstd saves under 3% on it.
+func incompressible(raw []byte) bool {
+	const sample = 32 << 10
+	if len(raw) < 4*sample {
+		return false
+	}
+	mid := raw[len(raw)/2-sample/2 : len(raw)/2+sample/2]
+	return len(encoder().EncodeAll(mid, make([]byte, 0, sample))) > sample*97/100
 }
 
 // DecodeEnvelope reverses EncodeEnvelope and passes raw v1 blobs through.
@@ -108,6 +137,13 @@ func DecodeEnvelope(blob []byte) ([]byte, error) {
 // DecodeVerify decodes a stored object and checks it hashes to want.
 func DecodeVerify(want string, blob []byte) ([]byte, error) {
 	raw, err := DecodeEnvelope(blob)
+	if err != nil || sum(raw).String() != want {
+		// A raw block that starts with the envelope magic, stored bare before
+		// writers wrapped such blocks, is still those bytes.
+		if sum(blob).String() == want {
+			return blob, nil
+		}
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -224,106 +260,4 @@ func ParseImageDesc(b []byte) (*ImageDesc, error) {
 		return nil, fmt.Errorf("image.json: %d segments for %d blocks", len(d.Segments), nb)
 	}
 	return &d, nil
-}
-
-// ImageMap is a loaded image: one sha per 1 MiB block (zero = hole) plus the
-// descriptor fields that carry forward into the next commit.
-type ImageMap struct {
-	SizeBytes int64
-	FS        ImageFS
-	Blocks    []Sha
-	segShas   []*string // the segment shas the blocks came from
-}
-
-// NBlocks is the number of 1 MiB blocks.
-func (m *ImageMap) NBlocks() int64 { return int64(len(m.Blocks)) }
-
-// Clone copies the map (copy-on-write base for a commit).
-func (m *ImageMap) Clone() *ImageMap {
-	c := &ImageMap{SizeBytes: m.SizeBytes, FS: m.FS, Blocks: make([]Sha, len(m.Blocks)), segShas: make([]*string, len(m.segShas))}
-	copy(c.Blocks, m.Blocks)
-	copy(c.segShas, m.segShas)
-	return c
-}
-
-// EmptyImage is an all-hole image of size bytes.
-func EmptyImage(size int64) *ImageMap {
-	nb := (size + BlockSize - 1) / BlockSize
-	return &ImageMap{SizeBytes: nb * BlockSize, FS: ImageFS{Type: "ext4", BlockSize: 4096}, Blocks: make([]Sha, nb), segShas: make([]*string, (nb+SegmentBlocks-1)/SegmentBlocks)}
-}
-
-// Describe rebuilds the descriptor for m, re-encoding only the segments in
-// dirtySegs (and any whose sha is not known locally). It returns the segment
-// bodies to upload keyed by segment index.
-func (m *ImageMap) Describe(dirtySegs map[int]bool) (*ImageDesc, map[int][]byte) {
-	nb := int64(len(m.Blocks))
-	nseg := int((nb + SegmentBlocks - 1) / SegmentBlocks)
-	d := &ImageDesc{V: 1, BlockSize: BlockSize, SizeBytes: m.SizeBytes, SegmentBlocks: SegmentBlocks, Segments: make([]*string, nseg), FS: m.FS}
-	if d.FS.Type == "" {
-		d.FS = ImageFS{Type: "ext4", BlockSize: 4096}
-	}
-	bodies := map[int][]byte{}
-	for s := 0; s < nseg; s++ {
-		lo := int64(s) * SegmentBlocks
-		hi := min(lo+SegmentBlocks, nb)
-		nonZero := false
-		for _, b := range m.Blocks[lo:hi] {
-			if !b.IsZero() {
-				nonZero = true
-				d.NonZeroBlocks++
-			}
-		}
-		if !dirtySegs[s] && s < len(m.segShas) && (m.segShas[s] != nil || !nonZero) {
-			d.Segments[s] = m.segShas[s]
-			continue
-		}
-		if !nonZero {
-			d.Segments[s] = nil
-			continue
-		}
-		body := EncodeSegment(m.Blocks[lo:hi])
-		h := sum(body).String()
-		d.Segments[s] = &h
-		bodies[s] = body
-	}
-	return d, bodies
-}
-
-// adoptSegments records the segment shas a descriptor names, so the next
-// Describe can reuse the untouched ones.
-func (m *ImageMap) adoptSegments(d *ImageDesc) {
-	m.segShas = append(m.segShas[:0], d.Segments...)
-}
-
-// marshalBlocks and unmarshalBlocks are the local base.bin format: the raw
-// sha array, preceded by the image size.
-func (m *ImageMap) marshal() []byte {
-	b := make([]byte, 8+32*len(m.Blocks))
-	binary.LittleEndian.PutUint64(b, uint64(m.SizeBytes))
-	for i, s := range m.Blocks {
-		copy(b[8+32*i:], s[:])
-	}
-	return b
-}
-
-func unmarshalImageMap(b []byte, d *ImageDesc) (*ImageMap, error) {
-	if len(b) < 8 {
-		return nil, errors.New("base.bin: short")
-	}
-	size := int64(binary.LittleEndian.Uint64(b))
-	nb := size / BlockSize
-	if size <= 0 || size%BlockSize != 0 || int64(len(b)) != 8+32*nb {
-		return nil, fmt.Errorf("base.bin: size %d len %d", size, len(b))
-	}
-	m := &ImageMap{SizeBytes: size, Blocks: make([]Sha, nb)}
-	for i := range m.Blocks {
-		copy(m.Blocks[i][:], b[8+32*i:])
-	}
-	if d != nil {
-		m.FS = d.FS
-		m.adoptSegments(d)
-	} else {
-		m.segShas = make([]*string, (nb+SegmentBlocks-1)/SegmentBlocks)
-	}
-	return m, nil
 }

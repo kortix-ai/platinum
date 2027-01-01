@@ -1,0 +1,68 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "create-expose-in-insert",
+ "pr": 4455,
+ "commit": "43b6c2aaf3f5120fddb51b44d996b82127c0a034",
+ "claim": "A create that waits for running with http expose answers 1 database round trip after the host's report instead of 5: 4 fewer, about 38 ms at Prod us-east's 9.5 ms a round trip.",
+ "metrics": [
+  {
+   "name": "sequential DB round trips from the host's running report to the answer, waited create with 3 http exposures",
+   "unit": "round trips",
+   "before": 5,
+   "after": 1,
+   "n": 4,
+   "where": "local",
+   "source": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55437/platinum_test NODE_ENV=test bun test ./src/api/sandboxes.create-expose-insert.int.test.ts (every DB reply held 10 ms, test/roundTrips.ts; [expose-insert] log line, wait by body and by query, run on main and on this commit)"
+  },
+  {
+   "name": "sequential DB round trips of the whole waited create with 3 http exposures (the same create without expose: 11)",
+   "unit": "round trips",
+   "before": 15,
+   "after": 11,
+   "n": 4,
+   "where": "local",
+   "source": "cd apps/api && bun test ./src/api/sandboxes.create-expose-insert.int.test.ts ([expose-insert] log line)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/api/sandboxes.create-expose-insert.int.test.ts: no round trip after the report for http exposures; the same row and answer as a POST /:id/expose twin; no expose without a wait; tcp and over-cap take the old path; a 202 keeps the exposure",
+   "kind": "integration",
+   "command": "cd apps/api && bun test ./src/api/sandboxes.create-expose-insert.int.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "apps/api/src/api/sandboxes.ts from gh/main: 3 of 8 tests fail; 5 round trips after the report where 1 is expected (wait by body and by query), and the 202 create left no exposure on the row"
+  },
+  {
+   "id": "verify/giga/checks_deep_network.py::network.expose_at_create_survives_stop_and_wakes",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py list registers it (network, heavy). Live it creates a sandbox with wait and expose [8150 public, 8151 private], asserts the create's exposed URLs and token, and reaches both through the edge, before and after stop and a token wake; it runs at the pre-prod gate",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "43b6c2aaf3f5120fddb51b44d996b82127c0a034",
+   "result": "pass",
+   "detail": "Local CI-equivalent runs, one process per file, at most 5 files a run, on a migrated throwaway Postgres 16: the new file (8 tests) and 19 expose, create, completion, pool, tcp, browser and route integration suites plus 10 create source guards pass; tsc --noEmit clean",
+   "source": "cd apps/api && printf '%s\\n' src/expose.unchanged.int.test.ts src/expose.race.int.test.ts src/expose.publicflip.int.test.ts src/expose.cap.int.test.ts src/expose.egress.int.test.ts | bash scripts/test-files.sh /tmp/out 1 (and four more batches listed in the PR body)"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "a live run of network.expose_at_create_survives_stop_and_wakes and the browser checks with this change, and the pre-prod gate on this head",
+   "why": "this change was made without touching Dev, Staging or Prod; the release gate runs these checks on staging's head with every merged change before promote-prod"
+  },
+  {
+   "what": "the Prod effect on POST /v1/sandboxes and POST /v1/browsers latency",
+   "why": "needs the release; read after it from the [create-timing] and [browser-timing] lines in us-east"
+  }
+ ],
+ "rollback": "git revert the PR; no flag, no migration. A tcp or over-cap list, or a create that does not wait, already takes the old path",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4455",
+  "apps/api/src/api/sandboxes.create-expose-insert.int.test.ts"
+ ]
+}

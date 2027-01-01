@@ -1,0 +1,16 @@
+{
+  "label": "B2",
+  "protocol": "isolated-file-copy-local-windows-v3",
+  "samples": 20,
+  "writes": 800,
+  "deleteP95Ms": 254.00297300000238,
+  "writeP95Ms": 11.938177000003634,
+  "oracleFailures": 0,
+  "early": 0,
+  "late": 0,
+  "completionLate": 0,
+  "fixedBarrierSchedulePass": true,
+  "cleanup": 20,
+  "maxDispatchLagMs": 12.815807999999379,
+  "admitted": true
+}

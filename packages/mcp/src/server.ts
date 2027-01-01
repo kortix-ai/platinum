@@ -23,6 +23,7 @@ import { z } from 'zod';
 import {
   Platinum, Sandbox, PlatinumError, ConflictError, NotFoundError, VolumeMountSpec,
   type CommitResult, type Volume,
+  VOLUME_CONVERT_TARGETS,
 } from '@platinum-dev/sdk';
 export { Platinum };
 import { toolErrorMessage, isSandboxNotFound } from './errors.js';
@@ -30,6 +31,15 @@ import { capBytes, capList, capStrings, truncationNote, utf8Window, MAX_TEXT_BYT
 import {
   DefaultSandboxManager, DEFAULT_TAG, EPHEMERAL_ARCHIVE_DAYS, EPHEMERAL_DELETE_DAYS,
 } from './defaultSandbox.js';
+import { registerBrowserTools } from './browserTools.js';
+import { registerRunnerTools } from './runnerTools.js';
+import { registerAppTools } from './appTools.js';
+import { registerAppDomainTools } from './appDomainTools.js';
+import { BrowserPool, defaultBrowserPool } from './browserPool.js';
+export { BrowserPool };
+import { ALL_TOOLSETS, DEFAULT_TOOLSETS, toolsetOf, type Toolset } from './toolsets.js';
+export { ALL_TOOLSETS, DEFAULT_TOOLSETS, toolsetOf, type Toolset };
+export type { CdpRoute } from './browserPool.js';
 
 export const VERSION = '0.3.0';
 
@@ -37,12 +47,14 @@ export const VERSION = '0.3.0';
  *  set is never REGISTERED — the model never sees it (prompt-injection
  *  blast-radius reduction; defense-in-depth, not the security boundary — the
  *  control plane's scope gate remains the real enforcement). */
-export type Permission = 'read' | 'exec' | 'write' | 'manage';
-export const ALL_PERMISSIONS: Permission[] = ['read', 'exec', 'write', 'manage'];
-/** Fresh-install default: everything EXCEPT manage. `manage` (sandbox
+export type Permission = 'read' | 'exec' | 'write' | 'manage' | 'solve';
+export const ALL_PERMISSIONS: Permission[] = ['read', 'exec', 'write', 'manage', 'solve'];
+/** Fresh-install default: everything EXCEPT manage and solve. `manage` (sandbox
  *  create/delete/expose and, later, egress) is opt-in — a bare `pt mcp start`
  *  can read, run, and write files but cannot create, delete, or publish
- *  infrastructure until the operator grants it (--permissions read,exec,write,manage). */
+ *  infrastructure until the operator grants it (--permissions read,exec,write,manage).
+ *  `solve` (browser_captcha_solve) is opt-in too: solving a CAPTCHA can break a
+ *  site's terms, so it is never on unless the operator asks for it. */
 export const DEFAULT_PERMISSIONS: Permission[] = ['read', 'exec', 'write'];
 
 /** Every registered tool that resolves + acts on a specific sandbox id (via
@@ -59,7 +71,7 @@ export const SANDBOX_BOUND_TOOLS: string[] = [
 
 export interface BuildServerOpts {
   /** Template for the auto-created default sandbox. Unset → resolve a usable
-   *  one at create time (a ready pt-base, else the first ready template). */
+   *  one at create time (a ready pt-base, else the first ready template that is not a GPU one). */
   defaultTemplate?: string;
   /** auto_stop_minutes for the auto-created default sandbox (default: 15). */
   autoStopMinutes?: number;
@@ -68,9 +80,9 @@ export interface BuildServerOpts {
    *  box that disappears is a prescriptive error, not a silent replacement. */
   pinnedSandboxId?: string;
   /** Which tool groups to register (default: DEFAULT_PERMISSIONS = read,exec,
-   *  write — NOT manage). read = list/read/search; exec = run_command/run_code
+   *  write — NOT manage or solve). read = list/read/search; exec = run_command/run_code
    *  (may auto-create the default sandbox); write = fs_write; manage =
-   *  sandbox_create/delete/expose (opt-in). */
+   *  sandbox_create/delete/expose (opt-in); solve = browser_captcha_solve (opt-in). */
   permissions?: Permission[];
   /** HARD scope: every sandbox-bound tool is locked to this id. Implies pin.
    *  An explicit foreign sandbox_id is rejected BEFORE any SDK call;
@@ -80,6 +92,14 @@ export interface BuildServerOpts {
   /** Allow sandbox_expose with public:true (default false → private tokenized
    *  URLs only). */
   allowPublicExpose?: boolean;
+  /** Where the browser tools keep their CDP connections. Default: one pool per
+   *  process, shared by every server built in it; entries are keyed by the
+   *  client's API URL + key, so callers never share a connection. */
+  browserPool?: BrowserPool;
+  /** Which product areas' tools to register (toolsets.ts). Default:
+   *  DEFAULT_TOOLSETS, every area but apps. Orthogonal to `permissions`: a tool needs its group granted AND its
+   *  area chosen. */
+  toolsets?: Toolset[];
 }
 
 /** Wrap fetch so every control-plane call is attributable to the MCP surface
@@ -102,6 +122,30 @@ type ToolResult = {
 };
 
 const text = (t: string): TextContent => ({ type: 'text', text: t });
+
+const volumeLabel = (type?: string) =>
+  type === 'sharedfs' || type === 'shared' ? 'Drive' : type === 'block' ? 'Disk' : type ?? 'Volume';
+
+/** How a Disk mount stays in step with other writers. Tool
+ *  descriptions reuse it. */
+const VOLUME_SYNC_NOTE =
+  "A Disk (type block) syncs on its own, "
+  + "committing every few seconds and taking in other sandboxes' commits within seconds, even under a running program; "
+  + 'when two writers change the same file, both versions are kept (one under a "(conflict …)" name). '
+  + 'A volume made before with sync_mode "git" changes only when you pull (sandbox_volume_pull) until it is converted.';
+
+/** No volume is mounted at the path a sandbox_volume_* call named. */
+class MountMissing extends Error {
+  constructor(sandboxId: string, path: string, mounted: string[]) {
+    super(`No volume is mounted at ${path} in sandbox ${sandboxId} (the sandbox exists). `
+      + (mounted.length ? `Its mounts: ${mounted.join(', ')}.` : 'It has no volume mounts.'));
+  }
+}
+
+/** Bytes of one volume_read window. */
+const VOLUME_READ_MAX = MAX_TEXT_BYTES;
+/** volume_write's content cap, in UTF-8 bytes (not characters). */
+const VOLUME_WRITE_MAX = 1_048_576;
 
 function errResult(e: unknown, ctx?: { sandboxId?: string }): ToolResult {
   return { content: [text(`Error: ${toolErrorMessage(e, ctx)}`)], isError: true };
@@ -257,14 +301,36 @@ function idlePhrase(minutes: number, approx = false): string {
     : 'auto-stop disabled (stopped only by the platform idle cap, ~7d fully idle)';
 }
 
+/** How many array elements and object keys the SDK walks in ONE tool call
+ *  before it refuses the call (GHSA-46jr-4wx8-v453). Field schemas bound each
+ *  value, but a schema such as the env map's "≤ 64 keys" refine only runs after
+ *  zod has walked every key, so a request inside the body cap could still make
+ *  the server validate millions of entries. The largest legitimate input is a
+ *  few hundred (≤ 100 delete ids, ≤ 64 cidrs, ≤ 64 env vars, small maps). */
+export const MAX_TOOL_INPUT_ELEMENTS = 10_000;
+
 export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpServer {
-  const server = new McpServer({ name: 'platinum-mcp', version: VERSION });
+  const server = new McpServer(
+    { name: 'platinum-mcp', version: VERSION },
+    { maxToolInputElements: MAX_TOOL_INPUT_ELEMENTS },
+  );
   const defaults = new DefaultSandboxManager(client, {
     template: opts.defaultTemplate,
     autoStopMinutes: opts.autoStopMinutes,
   });
   const perms = new Set<Permission>(opts.permissions ?? DEFAULT_PERMISSIONS);
   const enabled = (p: Permission) => perms.has(p);
+  // Toolsets filter at the one place every tool passes through, this server's
+  // registerTool (browserTools.ts registers through it too), so no tool can be
+  // added outside an area. A tool outside the chosen areas is never registered;
+  // nothing reads registerTool's handle, so a skipped one returns an inert stub.
+  {
+    const areas = new Set<Toolset>(opts.toolsets ?? DEFAULT_TOOLSETS);
+    const register = server.registerTool.bind(server) as (...args: unknown[]) => unknown;
+    const skipped = { enabled: false, enable() {}, disable() {}, remove() {}, update() {} };
+    server.registerTool = ((name: string, ...rest: unknown[]) =>
+      areas.has(toolsetOf(name)) ? register(name, ...rest) : skipped) as typeof server.registerTool;
+  }
   // Hard confinement (--confine-sandbox) implies the soft pin at the same id.
   const confined = opts.confinedSandboxId;
   const pinned = confined ?? opts.pinnedSandboxId;
@@ -371,18 +437,26 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
           + `create a fresh sandbox with sandbox_create and continue there.`);
         let st;
         try { st = await sbx.refresh(); } catch (refreshErr) { throw resumeFailed(refreshErr); }
-        const down = st.state === 'stopped' || st.state === 'archived';
+        // stopping/archiving are on their way down: let them settle, then start.
+        const settling = st.state === 'stopping' || st.state === 'archiving';
+        const down = settling || st.state === 'stopped' || st.state === 'archived';
         if (down && !allowStart) {
           throw new Error(`Sandbox ${id} is stopped. Read tools do not start sandboxes `
             + `(read-only). Start it by running a command (run_command/run_code), then retry the read.`);
         }
         try {
           if (down) {
+            if (settling) {
+              // Waiting for running would never succeed: the box is heading to
+              // stopped/archived. Wait for that, then bring it back up.
+              await sbx.waitState(st.state === 'stopping' ? 'stopped' : 'archived', { timeoutMs: 60_000 });
+            }
             // Genuinely down — start it (unarchives if needed).
             await sbx.start({ waitForRunning: true, waitTimeoutMs: 60_000 });
           } else if (st.state !== 'running') {
             // Transitional (starting/resuming/…): a slow boot, not a stopped box.
-            // start() would 409 here; just wait for it to come up.
+            // A start is already in flight; waiting is cheaper than another call
+            // (POST /start now joins it, it no longer 409s).
             await sbx.waitRunning({ timeoutMs: 60_000 });
           }
         } catch (resumeErr) { throw resumeFailed(resumeErr); }
@@ -469,8 +543,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'Every result names the sandbox it ran on. Background processes are killed when the command '
       + 'returns — daemonize with setsid if something must keep running. On timeout you get PARTIAL '
       + 'output back. stdout and stderr share one ~50 KB output budget, with the cut clearly marked. '
-      + 'The default pt-base template is busybox-based (sh, nc, wget — no python/git); '
-      + 'use template_list + sandbox_create for richer images.',
+      + 'The default pt-base template is Debian with Python 3.12, pip and bash (no git, node, curl or wget: '
+      + 'apt-get installs them), or use template_list + sandbox_create for richer images.',
     inputSchema: {
       sandbox_id: stableIdSchema.optional().describe('Sandbox id, as returned by sandbox_create, sandbox_list, or echoed in every run_command result. Omit to reuse the tagged default sandbox (auto-created on first use).'),
       command: z.string().min(1).max(262_144).describe('Shell command line, run via sh -c (max 256 KiB — for a bigger script, write it with fs_write and run `sh /path`).'),
@@ -502,8 +576,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       'Run a code snippet in a Platinum sandbox (python | node | bash | sh). Same sandbox handling '
       + 'as run_command: sandbox_id optional (reuse-or-create the ephemeral default, auto-resume when '
       + 'stopped), capped + signposted output, partial output on timeout. The interpreter must exist '
-      + 'in the guest image — the default pt-base template is busybox-based (sh only); pick a '
-      + 'python/node template via template_list + sandbox_create for those languages.',
+      + 'in the guest image — the default pt-base template has python, bash and sh (no node); '
+      + 'install node with apt-get or pick a template via template_list + sandbox_create.',
     inputSchema: {
       sandbox_id: stableIdSchema.optional().describe('Sandbox id, as returned by sandbox_create, sandbox_list, or echoed in every run_code result. Omit to reuse the tagged default sandbox (auto-created on first use).'),
       code: z.string().min(1).max(1_048_576).describe('Source code, up to 1 MiB.'),
@@ -589,7 +663,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
           },
         };
       }
-      // utf8: RANGED read of [offset, offset+limit) PLUS 3 bytes of lookahead. The
+      // utf8: RANGED read of [offset, offset+limit) PLUS 6 bytes of lookahead (up
+      // to 3 skipped when the offset lands mid-character, 3 to finish the last). The
       // lookahead lets utf8Window tell a limit-split (a multibyte char straddling
       // `limit`, with more file after it) from true EOF (the file itself ends
       // mid-sequence): a real split leaves bytes past `limit` in the window so `end`
@@ -598,7 +673,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       // U+FFFD) and paging by next_offset stays byte-exact; the ONLY place a
       // replacement char survives is a file that itself ends mid-sequence.
       const { id: ranOn, value } = await withRecovery(id, wasExplicit, false, notes,
-        (sbx) => sbx.files.readRange(path, { offset, length: limit + 3 }));
+        (sbx) => sbx.files.readRange(path, { offset, length: limit + 6 }));
       const { data, totalBytes: total } = value;
       // utf8Window operates on the LOCAL window (data starts at file byte `offset`);
       // map its [start, end) back to FILE coordinates for the markers/next_offset.
@@ -962,15 +1037,24 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       type: z.enum(['persistent', 'ephemeral']).default('ephemeral')
         .describe('Lifecycle shorthand, expanded client-side into the auto-archive/auto-delete windows below. '
           + "'ephemeral' self-deletes; 'persistent' never does and is yours to delete."),
-      cpu: z.number().int().min(1).max(16).default(1),
+      cpu: z.number().int().min(1).max(64).default(1).describe('vCPUs: at most 16, or up to 64 (within the plan) with gpus'),
       // Default 512: the pt-base template rejects less (template minimum).
-      ram_mb: z.number().int().min(128).max(32_768).default(512),
-      disk_gb: z.number().int().min(1).max(100).default(2),
+      ram_mb: z.number().int().min(128).max(262_144).default(512).describe("RAM MB: at most 32768, or up to 65536 (within the plan) for a sandbox whose root disk is a volume, or up to 262144 with gpus"),
+      disk_gb: z.number().int().min(1).max(1000).default(2).describe("Disk GB: at most 100, or up to 1000 (within the plan) for a sandbox whose root disk is a volume"),
+      gpus: z.number().int().min(0).max(8).optional().describe('Whole GPUs to attach; only for organizations with GPU access.'),
+      gpu_type: z.string().min(1).max(32).optional()
+        .describe("With gpus: the GPU model, e.g. 'h100', 'l40s', 'rtx-4090', or a PCI id like '10de:2330'. Omit for any. An unavailable one errors and lists the valid types."),
       env: z.record(z.string().max(128), z.string().max(4096))
         .refine((o) => Object.keys(o).length <= 64, 'at most 64 env vars')
         .optional().describe('Env vars set in the guest (≤64 vars; key ≤128, value ≤4096 chars).'),
       language: z.enum(['python', 'bash', 'node', 'sh']).optional().describe('Default language for run_code.'),
       auto_stop_minutes: z.number().int().min(0).default(15).describe('Auto-stop after N idle minutes. 0 disables.'),
+      pool: z.string().min(1).max(64).regex(/^[a-z0-9-]+$/, 'pool name').optional()
+        .describe("Host pool to place on (e.g. 'fast'); omit for the general fleet. Falls back to the general fleet when the pool is full."),
+      ssh_keys: z.array(z.string().min(1).max(16_384)).max(16).optional()
+        .describe('OpenSSH public keys written to /root/.ssh/authorized_keys.'),
+      ttl_seconds: z.number().int().min(60).max(86_400).optional()
+        .describe('Hard lifetime: the sandbox is DELETED (not stopped) this many seconds after creation.'),
       // Attaching a credential at create is the same authority secret_bind
       // needs, and sandbox_create is already `manage`, so this adds no reach a
       // granted session did not have. It just does it in one call, before the
@@ -995,18 +1079,22 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
           volume: z.string().min(1).max(63).describe('Volume name or id, from volume_list.'),
           read_only: z.boolean().default(false),
           subdir: z.string().max(1024).optional().describe('Mount only this subdirectory (created if missing).'),
+          required: z.boolean().default(true).describe('false: the create never fails for this mount. When it cannot be mounted the sandbox starts without it and the mount is held (state "pending" or "failed" with a code); the platform attaches it once it can.'),
         }),
       ).refine((o) => Object.keys(o).length <= 8, 'at most 8 mounts').optional().describe(
         'Volumes to mount before boot, keyed by guest mount path, e.g. {"/data": {"volume": "data"}}. '
-        + 'Each mount is a private working copy: writes become visible to others after a commit '
-        + "(automatic every few seconds, or sandbox_volume_commit), and the mount sees others' commits "
-        + 'after sandbox_volume_pull.'),
+        + VOLUME_SYNC_NOTE),
     },
     outputSchema: {
       sandbox_id: z.string(), name: z.string().nullable(), state: z.string(), type: z.string(),
       template: z.string(), auto_stop_minutes: z.number().int(), region: z.string().nullable(),
+      expires_at: z.string().nullable().optional().describe('Only with ttl_seconds: when the sandbox is deleted.'),
       secrets: z.array(z.object({ alias: z.string(), state: z.string() })).optional()
         .describe('Only when secrets were attached: what landed, and whether the datapath carries it yet.'),
+      mounts: z.array(z.object({
+        mount_path: z.string(), volume: z.string(), read_only: z.boolean(), subdir: z.string(), state: z.string(),
+        code: z.string().nullable().optional().describe('Why an optional mount is not mounted yet (held "pending" or "failed"); null otherwise.'),
+      })).optional().describe('Only when volumes were requested: each mount and its state.'),
     },
     // Not destructive (creates, doesn't mutate/destroy) but spends money and
     // provisions real infra reachable beyond this process.
@@ -1022,11 +1110,17 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         cpu: a.cpu, ram_mb: a.ram_mb, disk_gb: a.disk_gb,
         env: a.env, language: a.language, auto_stop_minutes: a.auto_stop_minutes,
         ...LIFECYCLE[a.type],
+        ...(a.gpus ? { gpus: a.gpus } : {}),
+        ...(a.gpu_type ? { gpu_type: a.gpu_type } : {}),
+        ...(a.pool ? { pool: a.pool } : {}),
+        ...(a.ssh_keys ? { ssh_keys: a.ssh_keys } : {}),
+        ...(a.ttl_seconds !== undefined ? { ttl_seconds: a.ttl_seconds } : {}),
         secrets: a.secrets,
         volumes: a.volumes
           ? Object.fromEntries(Object.entries(a.volumes).map(([p, m]) => {
               let spec = new VolumeMountSpec(m.volume);
               if (m.subdir) spec = spec.subdir(m.subdir);
+              if (m.required === false) spec = spec.optional();
               return [p, m.read_only ? spec.readOnly() : spec];
             }))
           : undefined,
@@ -1036,7 +1130,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       const lifecycle = a.type === 'ephemeral'
         ? `ephemeral: ${idle}, archives ${EPHEMERAL_ARCHIVE_DAYS}d after it stops, self-deletes ${EPHEMERAL_DELETE_DAYS}d after it stops`
         : `persistent: ${idle}, archives to S3 once stopped past your org's retention window `
-          + '(resumes transparently on next use), never auto-deletes — delete it when done';
+          + '(resumes transparently on next use), '
+          + (a.ttl_seconds !== undefined ? 'deleted at its hard lifetime below' : 'never auto-deletes — delete it when done');
       const region = st.region ?? a.region ?? null;
       // Attached credentials are reported back by ALIAS and STATE, never by
       // value (there is none to report). Best effort: the box exists either
@@ -1048,8 +1143,21 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
           .then((s) => s.secrets.map((x) => ({ alias: x.alias, state: x.state })))
           .catch(() => undefined);
       }
+      // Mounts are read back the same way: best effort, the box exists either way.
+      let mounts: Array<{ mount_path: string; volume: string; read_only: boolean; subdir: string; state: string; code?: string | null }> | undefined;
+      if (a.volumes && Object.keys(a.volumes).length) {
+        mounts = await new Sandbox(client, sbx.id).volumes.list()
+          .then((ms) => ms.map((m) => ({ mount_path: m.mount_path, volume: m.volume_name || m.volume_id, read_only: !!m.read_only, subdir: m.subdir || '/', state: m.state, ...(m.code ? { code: m.code } : {}) })))
+          .catch(() => undefined);
+      }
       const lines = [`created sandbox ${sbx.id} (${st.state}) from template ${a.template}${region ? ` in ${region}` : ''}`,
         `[${lifecycle}]`];
+      const expiresAt = a.ttl_seconds !== undefined ? (st.expires_at ?? null) : undefined;
+      if (a.ttl_seconds !== undefined) lines.push(`[hard lifetime: deleted at ${expiresAt ?? `${a.ttl_seconds}s after creation`}]`);
+      if (a.pool && st.placedPool && st.placedPool !== a.pool) lines.push(`[pool ${a.pool} was full: placed on ${st.placedPool}]`);
+      if (mounts?.length) {
+        lines.push(`[volumes: ${mounts.map((m) => `${m.volume}${m.subdir !== '/' ? `:${m.subdir}` : ''} at ${m.mount_path}${m.read_only ? ' (ro)' : ''} ${m.state}${m.code ? ` (${m.code})` : ''}`).join(', ')}]`);
+      }
       if (attached?.length) {
         lines.push(`[secrets: ${attached.map((x) => `${x.alias}=${x.state}`).join(', ')} — the guest holds none of them; `
           + `'arming' means the host has not leased them yet, retry the request rather than reconfiguring]`);
@@ -1059,7 +1167,9 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         structuredContent: {
           sandbox_id: sbx.id, name: st.name ?? null, state: st.state, type: a.type,
           template: a.template, auto_stop_minutes: a.auto_stop_minutes, region,
+          ...(expiresAt !== undefined ? { expires_at: expiresAt } : {}),
           ...(attached ? { secrets: attached } : {}),
+          ...(mounts ? { mounts } : {}),
         },
       };
     } catch (e) {
@@ -1194,9 +1304,11 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   if (enabled('manage')) server.registerTool('sandbox_expose', {
     title: 'Expose port',
     description:
-      'Expose a TCP port from a sandbox through the edge proxy and get back the FULL preview URL, '
+      'Expose a port from a sandbox through the edge proxy and get back the FULL preview URL, '
       + 'ready to open. Default is a private tokenized URL; public=true makes it accessible without '
       + 'the token (anyone with the link). ttl_seconds bounds how long a private URL stays valid. '
+      + 'protocol="tcp" is for a service that does not speak HTTP (a game server, a database, SSH): '
+      + 'it returns host and public_port for a raw TCP client, and is always public. '
       + 'The service must be listening on that port inside the sandbox first (and remember: '
       + 'processes started by run_command die when the command returns — use setsid).',
     inputSchema: {
@@ -1204,13 +1316,17 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       port: z.number().int().min(1).max(65_535),
       public: z.boolean().default(false),
       ttl_seconds: z.number().int().min(1).max(2_592_000).optional(),
+      protocol: z.enum(['http', 'tcp']).default('http'),
     },
     outputSchema: {
       sandbox_id: z.string(), url: z.string(), port: z.number().int(), public: z.boolean(),
+      protocol: z.enum(['http', 'tcp']).optional(), host: z.string().optional(), public_port: z.number().int().optional(),
     },
     // Publishes a port to the internet through the edge proxy.
     annotations: { openWorldHint: true },
-  }, async ({ sandbox_id, port, public: isPublic, ttl_seconds }) => {
+  }, async ({ sandbox_id, port, public: requestedPublic, ttl_seconds, protocol }) => {
+    // A tcp exposure is public by construction, so it passes the same gate.
+    const isPublic = requestedPublic || protocol === 'tcp';
     const notes: string[] = [];
     try {
       // Confinement gate FIRST (rejects a foreign id before any SDK call and
@@ -1225,11 +1341,16 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         };
       }
       const { value: r } = await withRecovery(id, wasExplicit, true, notes, (sbx) =>
-        sbx.expose(port, { public: isPublic, ttlSeconds: ttl_seconds }));
+        sbx.expose(port, protocol === 'tcp' ? { protocol } : { public: isPublic, ttlSeconds: ttl_seconds }));
       const head = notes.map((n) => `[${n}]`);
       return {
-        content: [text([...head, `port ${port} exposed${isPublic ? ' (PUBLIC)' : ' (private, tokenized URL)'}: ${r.url}`].join('\n'))],
-        structuredContent: { sandbox_id: id, url: r.url, port: r.port, public: r.public },
+        content: [text([...head, r.protocol === 'tcp'
+          ? `port ${port} exposed as raw TCP (PUBLIC): connect to ${r.host}:${r.public_port}`
+          : `port ${port} exposed${isPublic ? ' (PUBLIC)' : ' (private, tokenized URL)'}: ${r.url}`].join('\n'))],
+        structuredContent: {
+          sandbox_id: id, url: r.url, port: r.port, public: r.public,
+          ...(r.protocol === 'tcp' ? { protocol: 'tcp' as const, host: r.host, public_port: r.public_port } : {}),
+        },
       };
     } catch (e) {
       return toolError(e, sandbox_id);
@@ -1320,7 +1441,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
       + 'block_all cuts ALL outbound; allow_only permits outbound ONLY to the listed CIDRs and blocks '
       + 'everything else; block blocks the listed CIDRs while leaving everything else reachable; '
       + 'allow_all clears the policy (all outbound permitted — the default). CIDRs are IPv4, e.g. '
-      + '10.0.0.0/8.',
+      + '10.0.0.0/8. Every action replaces the whole policy: it also drops domain and header rules and '
+      + 'turns off a residential proxy.',
     inputSchema: {
       sandbox_id: stableIdSchema.describe('Sandbox to apply the policy to.'),
       policy: z.discriminatedUnion('action', [
@@ -1784,8 +1906,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   // writable with no sandbox running. Under --confine-sandbox none of them are
   // registered (they reach storage outside the confined box); the two
   // sandbox_volume_* tools stay, since they only touch the confined box's own
-  // mounts. Bulk bytes are deliberately not an MCP concern: volume_read is
-  // capped at 1 MiB of text, and large data moves with `pt vol cp`.
+  // mounts. Bulk bytes are deliberately not an MCP concern: volume_read pages
+  // through a file 50 KB at a time, and large data moves with `pt vol cp`.
   const canVolumeRegister = (p: Permission) => enabled(p) && !confined;
   const volumeRef = z.string().min(1).max(63).describe('Volume name or id (vol_…), from volume_list.');
   const volPath = z.string().min(1).max(4096).regex(/^\//, 'absolute path').describe('Absolute path inside the volume, e.g. /data/a.txt.');
@@ -1812,7 +1934,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   };
   const openVol = (v: string): Promise<Volume> => client.volumes.get(v);
   const volLine = (v: Volume) =>
-    `${v.name.padEnd(24)} ${v.id}  ${v.fileCount ?? '?'} files  ${v.logicalBytes ?? '?'} B  mounts:${v.liveMounts ?? 0}  head:${v.headCommitId}`;
+    `${v.name.padEnd(24)} ${v.id}  ${volumeLabel(v.type)}  ${v.fileCount ?? '?'} files  ${v.logicalBytes ?? '?'} B  mounts:${v.liveMounts ?? 0}  head:${v.headCommitId}`;
 
   if (canVolumeRegister('read')) server.registerTool('volume_list', {
     title: 'List volumes',
@@ -1822,7 +1944,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     inputSchema: { limit: z.number().int().min(1).max(200).default(50) },
     outputSchema: {
       volumes: z.array(z.object({
-        id: z.string(), name: z.string(), head_commit_id: z.string().nullable(),
+        id: z.string(), name: z.string(), head_commit_id: z.string().nullable(), sync_mode: z.string(),
         file_count: z.number().nullable(), logical_bytes: z.number().nullable(), live_mounts: z.number().nullable(),
       })),
       next_cursor: z.string().nullable(),
@@ -1832,7 +1954,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     try {
       const page = await client.volumes.list({ limit });
       const volumes = page.volumes.map((v) => ({
-        id: v.id, name: v.name, head_commit_id: v.headCommitId ?? null,
+        id: v.id, name: v.name, head_commit_id: v.headCommitId ?? null, sync_mode: v.syncMode,
         file_count: v.fileCount ?? null, logical_bytes: v.logicalBytes ?? null, live_mounts: v.liveMounts ?? null,
       }));
       const lines = page.volumes.map(volLine);
@@ -1843,14 +1965,21 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
 
   if (canVolumeRegister('manage')) server.registerTool('volume_create', {
     title: 'Create volume',
-    description: 'Create an empty named volume. Fails with volume_exists if the name is taken.',
-    inputSchema: { name: z.string().min(1).max(63).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, 'letters, digits, . _ -') },
-    outputSchema: { id: z.string(), name: z.string() },
+    description: 'Create an empty named volume. Fails with volume_exists if the name is taken. Defaults to a Drive where available, otherwise a Disk. ' + VOLUME_SYNC_NOTE,
+    inputSchema: {
+      name: z.string().min(1).max(63).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/, 'letters, digits, . _ -'),
+      type: z.enum(['sharedfs', 'block']).optional().describe('sharedfs for a Drive (one live filesystem) or block for a Disk (a synced copy per mount).'),
+      sync_mode: z.enum(['drive', 'git']).optional().describe('Deprecated alias for type block (Disk).'),
+    },
+    outputSchema: { id: z.string(), name: z.string(), type: z.string(), sync_mode: z.string() },
     annotations: { destructiveHint: false, openWorldHint: true },
-  }, async ({ name }) => {
+  }, async ({ name, type, sync_mode }) => {
+    if (sync_mode && type === 'sharedfs') return errText('sync_mode cannot be combined with type sharedfs');
+    const volumeType = sync_mode ? 'block' : type;
     try {
-      const v = await client.volumes.create(name);
-      return { content: [text(`created volume ${v.name} (${v.id})`)], structuredContent: { id: v.id, name: v.name } };
+      const v = await client.volumes.create(name, { ...(volumeType ? { type: volumeType } : {}) });
+      const how = volumeLabel(v.type);
+      return { content: [text(`created volume ${v.name} (${v.id}, ${how})`)], structuredContent: { id: v.id, name: v.name, type: v.type, sync_mode: v.syncMode } };
     } catch (e) { return errResult(e); }
   });
 
@@ -1864,35 +1993,56 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     annotations: { destructiveHint: true, openWorldHint: true },
   }, async ({ volume, missing_ok }) => {
     try {
-      await client.volumes.delete(volume, { missingOk: missing_ok });
+      await client.volumes.delete(volume);
       return { content: [text(`deleted volume ${volume}`)], structuredContent: { volume, deleted: true } };
-    } catch (e) { return errResult(e); }
+    } catch (e) {
+      // missing_ok makes a missing volume a success, but not a deletion.
+      if (missing_ok && e instanceof PlatinumError && e.code === 'volume_not_found') {
+        return { content: [text(`volume ${volume} does not exist; nothing was deleted`)], structuredContent: { volume, deleted: false } };
+      }
+      return errResult(e);
+    }
   });
 
   if (canVolumeRegister('read')) server.registerTool('volume_ls', {
     title: 'List volume files',
-    description: 'List a directory in a volume (no sandbox needed). `at` reads an older commit or tag.',
+    description:
+      'List a directory in a volume (no sandbox needed), one page at a time. `at` reads an older commit or tag. '
+      + 'When next_cursor is set, call again with cursor=next_cursor and at=commit_id to read the rest of the same version.',
     inputSchema: {
       volume: volumeRef,
       path: volPath.default('/'),
       recursive: z.boolean().default(false),
       at: refSchema.optional(),
+      limit: z.number().int().min(1).max(1000).default(500).describe('Entries per page.'),
+      cursor: z.string().min(1).max(4096).optional().describe('next_cursor from the previous page.'),
     },
     outputSchema: {
       entries: z.array(z.object({ path: z.string(), type: z.string(), size: z.number(), mtime: z.number() })),
-      shown: z.number().int(), total: z.number().int(),
+      next_cursor: z.string().nullable(), commit_id: z.string(),
     },
     annotations: { readOnlyHint: true, idempotentHint: true },
-  }, async ({ volume, path, recursive, at }) => {
+  }, async ({ volume, path, recursive, at, limit, cursor }) => {
     try {
       const v = await openVol(volume);
-      const all = await v.files.list(path, { recursive, at });
-      const capped = capList(all, 500);
-      const lines = capped.items.map((e) => `${e.type === 'dir' ? 'd' : e.type === 'symlink' ? 'l' : '-'} ${String(e.type === 'dir' ? '' : e.size).padStart(12)}  ${e.path}`);
-      if (capped.truncated) lines.unshift(`[showing 500 of ${capped.total} entries — list a narrower path]`);
+      const page = await v.files.listPage(path, { recursive, at, limit, cursor });
+      const line = (e: { type: string; size: number; path: string }) =>
+        `${e.type === 'dir' ? 'd' : e.type === 'symlink' ? 'l' : e.type === 'file' ? '-' : '?'} ${String(e.type === 'dir' ? '' : e.size).padStart(12)}  ${e.path}`;
+      // Stay inside the text budget. The cursor is the last path shown, so a
+      // page cut short here resumes exactly where it stopped.
+      const entries: typeof page.entries = [];
+      const lines: string[] = [];
+      let bytes = 0;
+      for (const e of page.entries) {
+        const l = line(e);
+        if (entries.length && bytes + l.length + 1 > MAX_TEXT_BYTES) break;
+        entries.push(e); lines.push(l); bytes += l.length + 1;
+      }
+      const nextCursor = entries.length < page.entries.length ? entries[entries.length - 1].path : page.nextCursor;
+      if (nextCursor) lines.push(`[more entries: call volume_ls again with cursor="${nextCursor}" and at="${page.commitId}"]`);
       return {
-        content: [text(lines.length ? lines.join('\n') : `(empty: ${volume}:${path})`)],
-        structuredContent: { entries: capped.items, shown: capped.items.length, total: capped.total },
+        content: [text(entries.length ? lines.join('\n') : `(empty: ${volume}:${path})`)],
+        structuredContent: { entries, next_cursor: nextCursor, commit_id: page.commitId },
       };
     } catch (e) { return errResult(e); }
   });
@@ -1900,29 +2050,67 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
   if (canVolumeRegister('read')) server.registerTool('volume_read', {
     title: 'Read volume file',
     description:
-      'Read a UTF-8 text file from a volume (no sandbox needed). Refuses files over 1 MiB and binary '
-      + 'files — move those with `pt vol cp NAME:/path ./local`. `at` reads an older commit or tag.',
-    inputSchema: { volume: volumeRef, path: volPath, at: refSchema.optional() },
-    outputSchema: { path: z.string(), size: z.number(), content: z.string(), commit_id: z.string().nullable() },
+      `Read a file from a volume (no sandbox needed), at most ${VOLUME_READ_MAX} bytes per call from \`offset\`; `
+      + 'when next_offset is set, call again with offset=next_offset to read on. UTF-8 text comes back as text; '
+      + 'anything else (NUL bytes, invalid UTF-8) comes back base64-encoded with encoding: "base64". '
+      + '`at` reads an older commit or tag. Move large files with `pt vol cp NAME:/path ./local`.',
+    inputSchema: {
+      volume: volumeRef, path: volPath, at: refSchema.optional(),
+      offset: z.number().int().min(0).default(0).describe('Byte offset to start at.'),
+      length: z.number().int().min(1).max(VOLUME_READ_MAX).default(VOLUME_READ_MAX).describe('Bytes to read.'),
+    },
+    outputSchema: {
+      path: z.string(), size: z.number(), offset: z.number(), next_offset: z.number().nullable(),
+      encoding: z.enum(['utf-8', 'base64']), content: z.string(), commit_id: z.string().nullable(),
+    },
     annotations: { readOnlyHint: true, idempotentHint: true },
-  }, async ({ volume, path, at }) => {
+  }, async ({ volume, path, at, offset, length }) => {
     try {
       const v = await openVol(volume);
       const st = await v.files.stat(path, { at });
       if (st.type !== 'file') return errText(`${volume}:${path} is a ${st.type}, not a file — use volume_ls for directories.`);
-      if (st.size > 1_048_576) {
-        return errText(`${volume}:${path} is ${st.size} bytes; volume_read returns at most 1 MiB of text. `
-          + `Copy it out with \`pt vol cp ${volume}:${path} ./\`, or mount the volume and read a slice with run_command.`);
+      // Every window reads the commit the stat saw, so size and bytes agree.
+      const pin = st.commit_id ?? at;
+      const start = Math.min(offset, st.size);
+      // 6 extra bytes: up to 3 of a character the offset lands inside (skipped),
+      // and up to 3 more to finish the window's last character.
+      const want = Math.min(length + 6, st.size - start);
+      const buf = want > 0 ? await v.files.readBytes(path, { at: pin, range: { offset: start, length: want } }) : new Uint8Array(0);
+      // Text when the window is NUL-free UTF-8 (a character split by the window
+      // edge is left for the neighbouring window, and one wider than `length`
+      // is taken whole); base64 otherwise. Only the window itself is judged,
+      // never the lookahead past it.
+      const w = utf8Window(buf, 0, length);
+      let content = '';
+      let binary = start === 0 && w.startAdjusted;
+      if (!binary) {
+        const win = buf.subarray(w.start, w.end);
+        binary = win.includes(0);
+        if (!binary) {
+          try { content = new TextDecoder('utf-8', { fatal: true }).decode(win); } catch { binary = true; }
+        }
       }
-      // Read the commit the stat saw, so size check and bytes agree.
-      const bytes = await v.files.readBytes(path, { at: st.commit_id ?? at });
-      let content: string;
-      try { content = new TextDecoder('utf-8', { fatal: true }).decode(bytes); }
-      catch { return errText(`${volume}:${path} is not UTF-8 text (binary). Copy it out with \`pt vol cp ${volume}:${path} ./\`.`); }
-      const capped = capBytes(content, MAX_TEXT_BYTES);
+      let body: Uint8Array; let from: number; let end: number;
+      if (binary) {
+        body = buf.subarray(0, Math.min(length, buf.length));
+        from = start;
+        end = start + body.length;
+        content = Buffer.from(body).toString('base64');
+      } else {
+        body = buf.subarray(w.start, w.end);
+        from = start + w.start;
+        end = start + w.end;
+      }
+      const next = end < st.size ? end : null;
+      const lines = [content];
+      if (binary) lines.unshift(`[binary: ${body.length} bytes from offset ${from}, base64-encoded]`);
+      else if (from !== offset && from < st.size) lines.unshift(`[offset ${offset} was mid-character; text starts at byte ${from}]`);
+      if (next !== null) lines.push(`\n[${st.size - end} more bytes: call volume_read with offset=${next}]`);
       return {
-        content: [text(capped.text + truncationNote(capped, 'mount the volume and read a slice with run_command'))],
-        structuredContent: { path, size: st.size, content: capped.text, commit_id: st.commit_id ?? null },
+        content: [text(lines.join('\n'))],
+        structuredContent: {
+          path, size: st.size, offset: from, next_offset: next, encoding: binary ? 'base64' : 'utf-8', content, commit_id: st.commit_id ?? null,
+        },
       };
     } catch (e) { return errResult(e); }
   });
@@ -1931,17 +2119,30 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     title: 'Write volume file',
     description:
       'Write a text file into a volume as one commit (no sandbox needed). Missing parent directories are '
-      + 'created. Running sandboxes see it after their next pull. overwrite=false refuses an existing path.',
+      + "created. Mounted sandboxes take it in on their own in a drive-mode volume, and after their next pull in a "
+      + 'git-mode one. overwrite=false refuses an existing path; overwrite=true replaces a file, and never a directory '
+      + "(write to a path inside it instead).",
     inputSchema: {
       volume: volumeRef, path: volPath,
-      content: z.string().max(1_048_576).describe('UTF-8 text, at most 1 MiB.'),
+      content: z.string().max(VOLUME_WRITE_MAX).describe('UTF-8 text, at most 1 MiB once encoded.'),
       overwrite: z.boolean().default(true),
     },
     outputSchema: { path: z.string(), size: z.number(), ...commitShape },
     annotations: { destructiveHint: true, idempotentHint: true },
   }, async ({ volume, path, content, overwrite }) => {
+    if (path.endsWith('/')) return errText(`${path} ends in "/": volume_write needs a file path (e.g. ${path}notes.txt).`);
+    const size = new TextEncoder().encode(content).byteLength;
+    if (size > VOLUME_WRITE_MAX) {
+      return errText(`content is ${size} bytes as UTF-8; volume_write takes at most ${VOLUME_WRITE_MAX}. `
+        + `Split it, or copy the file in with \`pt vol cp ./file ${volume}:${path}\`.`);
+    }
     try {
       const v = await openVol(volume);
+      // A directory at the path would be replaced by the file: refuse that outright.
+      if (overwrite) {
+        const st = await v.files.stat(path).catch(() => null);
+        if (st?.type === 'dir') return errText(`${volume}:${path} is a directory; write to a path inside it (e.g. ${path}/notes.txt).`);
+      }
       const r = await v.files.write(path, content, { overwrite });
       return { content: [text(commitLines(`wrote ${volume}:${path} (${r.size} bytes)`, r).join('\n'))], structuredContent: { path, size: r.size, ...commitOut(r) } };
     } catch (e) { return errResult(e); }
@@ -2009,7 +2210,8 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     title: 'Restore volume version',
     description:
       "Make an earlier commit or tag the volume's head again. This is a NEW commit — the replaced head stays "
-      + 'in history, so a restore can itself be undone. Mounted sandboxes see it after sandbox_volume_pull.',
+      + 'in history, so a restore can itself be undone. Mounted sandboxes take it in on their own in a drive-mode '
+      + 'volume, and after sandbox_volume_pull in a git-mode one.',
     inputSchema: { volume: volumeRef, ref: refSchema },
     outputSchema: { volume: z.string(), head_commit_id: z.string(), restored: z.string() },
     annotations: { destructiveHint: false, openWorldHint: true },
@@ -2037,14 +2239,55 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     } catch (e) { return errResult(e); }
   });
 
+  if (canVolumeRegister('manage')) server.registerTool('volume_convert', {
+    title: 'Convert a volume',
+    description:
+      `Convert a volume, live and in place (to: ${VOLUME_CONVERT_TARGETS.join(' or ')}): the same id, name, size `
+      + 'and mount paths; running sandboxes are switched without a restart (writes under the mount path are '
+      + 'refused for a moment, never lost). It runs in the background: call again with status=true to read it. '
+      + 'dry_run=true only checks. Refused with a code: not_drive_mode (detach all mounts and wait for the platform to update the legacy sync mode), '
+      + 'own_retention (clear retention first), temporary_volume, root_disk, already_shared, already_block, '
+      + 'exclusive_mount, guest_cannot_share, host_cannot_share, too_large, block_head_gone, convert_in_progress, '
+      + 'sharedfs_unavailable. result "busy": a sandbox held the mount; run it again once that sandbox is stopped.',
+    inputSchema: {
+      volume: volumeRef,
+      to: z.enum(VOLUME_CONVERT_TARGETS).optional().describe('shared for a Drive or block for a Disk. Needed unless status=true.'),
+      dry_run: z.boolean().default(false).describe('Check only; start nothing.'),
+      status: z.boolean().default(false).describe('Read the latest conversion instead of starting one.'),
+    },
+    outputSchema: {
+      volume: z.string(), state: z.string(), result: z.string().nullable(), detail: z.string().nullable(),
+      eligible: z.boolean().optional(), type: z.string().optional(),
+    },
+    annotations: { destructiveHint: false, openWorldHint: true },
+  }, async ({ volume, to, dry_run, status }) => {
+    try {
+      if (!status && !to) return errResult(new Error(`to is needed to start a conversion: ${VOLUME_CONVERT_TARGETS.join(' or ')}`));
+      const v = await openVol(volume);
+      if (status) {
+        const r = await v.conversion();
+        const line = r.state === 'done' ? `${r.result}${r.detail && r.result !== 'converted' ? `: ${r.detail}` : ''}` : r.state;
+        return { content: [text(`${volume}: ${line} (${volumeLabel(r.type)})`)], structuredContent: { volume, state: r.state, result: r.result ?? null, detail: r.detail ?? null, ...(r.type ? { type: r.type } : {}) } };
+      }
+      if (dry_run) {
+        await v.convert(to!, { dryRun: true });
+        return { content: [text(`${volume} can be converted to ${volumeLabel(to)} (nothing started)`)], structuredContent: { volume, state: 'none', result: null, detail: null, eligible: true } };
+      }
+      const r = await v.convert(to!);
+      return { content: [text(`converting ${volume} to ${volumeLabel(to)} (${r.id}); read it with status=true`)], structuredContent: { volume, state: r.state, result: r.result ?? null, detail: r.detail ?? null } };
+    } catch (e) { return errResult(e); }
+  });
+
   const mountPathSchema = z.string().min(2).max(255).regex(/^\//, 'absolute mount path').describe('Where the volume is mounted in the sandbox, e.g. /data.');
   // Address the mount by its vm_ id: a path is a percent-encoded URL segment,
   // which the API refuses from a scoped (confined) key.
   const mountHandle = async (sandboxId: string, mountPath: string) => {
     const sbx = new Sandbox(client, sandboxId);
     const want = mountPath.replace(/\/+$/, '') || '/';
-    const m = (await sbx.volumes.list()).find((x) => x.mount_path === want);
-    return sbx.volumes.get(m?.id ?? mountPath);
+    const all = await sbx.volumes.list();
+    const m = all.find((x) => x.mount_path === want);
+    if (!m) throw new MountMissing(sandboxId, want, all.map((x) => x.mount_path));
+    return sbx.volumes.get(m.id);
   };
 
   if (enabled('write')) server.registerTool('sandbox_volume_commit', {
@@ -2052,8 +2295,9 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     description:
       "Commit a mounted volume's changes now and wait until they are durable. Mounts also commit on their "
       + 'own every few seconds and when the sandbox stops; call this when another sandbox must see the '
-      + 'writes right away. If someone else committed meanwhile, changes merge per file (last writer wins) '
-      + 'and the result lists what was replaced.',
+      + 'writes right away. If someone else committed meanwhile, changes merge per file: in a git-mode volume the '
+      + 'last writer wins and the result lists what was replaced; a drive-mode volume keeps both versions of a file '
+      + 'two writers changed.',
     inputSchema: {
       sandbox_id: stableIdSchema.optional().describe('Sandbox id. Omit to use the default sandbox.'),
       mount_path: mountPathSchema,
@@ -2070,14 +2314,14 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         content: [text([...notes.map((n) => `[${n}]`), ...commitLines(`committed ${mount_path}`, r)].join('\n'))],
         structuredContent: { sandbox_id: id, mount_path, ...commitOut(r) },
       };
-    } catch (e) { return toolError(e, id); }
+    } catch (e) { return e instanceof MountMissing ? errText(e.message) : toolError(e, id); }
   });
 
   if (enabled('write')) server.registerTool('sandbox_volume_pull', {
     title: 'Pull latest into a sandbox volume mount',
     description:
       "Commit the mount's pending changes, then switch it to the volume's latest head so the sandbox sees "
-      + 'what others committed. Fails with volume_busy (listing the processes) while any process holds a '
+      + 'what others committed (a drive-mode mount also does this on its own every few seconds). Fails with volume_busy (listing the processes) while any process holds a '
       + 'file open or has its working directory on the mount — stop them or cd out, then retry.',
     inputSchema: {
       sandbox_id: stableIdSchema.optional().describe('Sandbox id. Omit to use the default sandbox.'),
@@ -2098,8 +2342,26 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
         content: [text(lines.join('\n'))],
         structuredContent: { sandbox_id: id, mount_path, mounted_commit_id: r.mounted_commit_id, generation: r.generation },
       };
-    } catch (e) { return toolError(e, id); }
+    } catch (e) { return e instanceof MountMissing ? errText(e.message) : toolError(e, id); }
   });
+
+  // ═══ Browsers ════════════════════════════════════════════════════════════
+  // See browserTools.ts. A browser is not the confined sandbox, so none of these
+  // register under --confine-sandbox (the same rule as the volume tools).
+  if (!confined) {
+    registerBrowserTools(server, client, { can: enabled, pool: opts.browserPool ?? defaultBrowserPool });
+  }
+
+  // ═══ Runners ═════════════════════════════════════════════════════════════
+  // See runnerTools.ts. A runner VM is outside the confined sandbox too.
+  if (!confined) registerRunnerTools(server, client, { can: enabled });
+
+  // ═══ Apps ════════════════════════════════════════════════════════════════
+  // See appTools.ts. An app is outside the confined sandbox too.
+  if (!confined) {
+    registerAppTools(server, client, { can: enabled });
+    registerAppDomainTools(server, client, { can: enabled });
+  }
 
   return server;
 }

@@ -1,0 +1,56 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-release-cmd-sdk-ts",
+  "pr": 4788,
+  "commit": "d9cda8412cda4b9acef9cec368a04f37d6a14179",
+  "claim": "The TypeScript SDK changes and removes an app's release command: 3 of 3 steps on a real app, where main's SDK refused the edit after 1.",
+  "metrics": [
+    {
+      "name": "steps an app went through with the SDK: given a command, given one that fails, given none",
+      "unit": "steps",
+      "before": 1,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "apps_sdk_ts_release_cmd_steps of apps.sdk_ts_release_cmd; before is packages/sdk-ts of main c2a78e3fd on the same stack, whose create passes the field on and whose update refuses it"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_release_cmd_sdk.py::apps.sdk_ts_release_cmd",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.sdk_ts_release_cmd",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's SDK at c2a78e3fd: 1 of 3 steps, then update() threw bad_request on field options before any request was sent"
+    },
+    {
+      "id": "packages/sdk-ts/test/apps-release-cmd.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/apps-release-cmd.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's apps.ts at c2a78e3fd: 1 pass, 1 fail with ValidationError: apps.update needs at least one field to change"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "d9cda8412cda4b9acef9cec368a04f37d6a14179",
+      "result": "pass",
+      "detail": "apps.sdk_ts_release_cmd passed on real VMs, one run, 71.3 s: a release ran its command and went live, one whose command exits 7 threw an error that says the command may have run, and null took the command away. The stack was 324093072, the MCP change on top of this commit; the SDK is the same in both.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.sdk_ts_release_cmd, 2026-12-21 15:10 to 15:12 UTC"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the published npm package",
+      "why": "this is in the source; the next SDK release carries it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. Apps keep the release command they have, and the API still takes it."
+}

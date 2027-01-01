@@ -32,6 +32,10 @@ grep -qxF -- "$OLD" "$WORK/pt-init" && bad "the tmpfs line is still there" || pa
 { head -3 "$WORK/pt-init"; tail -1 "$WORK/pt-init"; } | diff -q - <(printf '#!/bin/sh\nmount -t proc proc /proc 2>/dev/null\nmkdir -p /tmp /run /var/log\nip link set lo up 2>/dev/null\n') >/dev/null \
   && pass "every other line is untouched" || bad "lines around the block changed"
 sh -n "$WORK/pt-init" && pass "the patched pt-init is valid sh" || bad "the patched pt-init does not parse"
+# The block builds /tmp in the background; an old pt-init starts invm-agent
+# without waiting for it, so the migration must wait right after the block.
+[ "$(sed -n '/^# <<< pt-tmp/{n;p;}' "$WORK/pt-init")" = 'wait "$PT_TMP_PID" 2>/dev/null' ] \
+  && pass "a migrated pt-init waits for /tmp right after the block" || bad "a migrated pt-init does not wait for the background /tmp build"
 [ "$(stat -c %a "$WORK/pt-init" 2>/dev/null || stat -f %Lp "$WORK/pt-init")" = 750 ] && pass "its mode is kept" || bad "its mode changed"
 [ -z "$(ls "$WORK" | grep -F 'pt-init.pt-tmp.')" ] && pass "no temporary file is left beside it" || bad "a temporary file was left behind"
 
@@ -53,6 +57,23 @@ printf '#!/bin/sh\n%s\n%s\n' "$OLD" "$OLD" > "$WORK/pt-init"
 before=$(cksum < "$WORK/pt-init")
 migrate >/dev/null
 [ "$(cksum < "$WORK/pt-init")" = "$before" ] && pass "an ambiguous pt-init is left alone" || bad "an ambiguous pt-init was changed"
+
+# A disk-backed /tmp from before 2026-11-04 is mounted with discard: its
+# discards reached / as punch holes while vold held / frozen. The migration
+# drops discard live (a remount keeps open files) and from pt-init.
+mkdir -p "$WORK/bin"
+printf '#!/bin/sh\necho "$*" >> "%s/mount.log"\n' "$WORK" > "$WORK/bin/mount"; chmod +x "$WORK/bin/mount"
+printf '#!/bin/sh\n# >>> pt-tmp\ntrue \\\n    && mount -t ext4 -o loop,discard,relatime,nosuid,nodev "$pt_tmp_img" /tmp \\\n    && chmod 1777 /tmp\n# <<< pt-tmp\n' > "$WORK/pt-init"
+printf '/dev/vda / ext4 rw 0 0\n/dev/loop0 /tmp ext4 rw,nosuid,nodev,relatime,discard 0 0\n' > "$WORK/mounts"
+out=$(PATH="$WORK/bin:$PATH" migrate)
+grep -qx -- '-o remount,nodiscard /tmp' "$WORK/mount.log" 2>/dev/null && grep -q 'discard dropped' <<<"$out" \
+  && pass "a /tmp mounted with discard is remounted without it, live" || bad "discard was not dropped: $out"
+grep -q 'loop,discard,relatime' "$WORK/pt-init" && bad "pt-init still mounts /tmp with discard" || pass "pt-init mounts /tmp without discard from the next boot"
+rm -f "$WORK/mount.log"
+printf '/dev/vda / ext4 rw 0 0\n/dev/loop0 /tmp ext4 rw,nosuid,nodev,relatime 0 0\n' > "$WORK/mounts"
+PATH="$WORK/bin:$PATH" migrate >/dev/null
+[ ! -e "$WORK/mount.log" ] && pass "a /tmp without discard is not remounted" || bad "a /tmp without discard was remounted"
+printf '/dev/vda / ext4 rw 0 0\n/dev/vda /tmp ext4 rw 0 0\n' > "$WORK/mounts"
 
 # The host agent runs this script after every restore and resume, from a copy
 # go:embed can reach (it cannot leave the host-agent module).

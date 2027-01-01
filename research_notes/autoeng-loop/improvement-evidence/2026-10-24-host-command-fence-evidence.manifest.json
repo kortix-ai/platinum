@@ -1,0 +1,3824 @@
+{
+  "archive": "research_notes/autoeng-loop/improvement-evidence/2026-10-24-host-command-fence-evidence.tar.xz",
+  "sha256": "5b775d44f81bfcc8099ba4fe439fe6561a5f6623eba1ddce928fc184080cd495",
+  "bytes": 10766540,
+  "memberFiles": 760,
+  "memberBytes": 65139682,
+  "allMembersVerified": true,
+  "excludedReconstructibleCaches": [
+    "load-rig/node_modules",
+    "load-rig/source",
+    "parent-final-source",
+    "parent-native-source"
+  ],
+  "excludedGeneratedPythonCaches": true,
+  "sourceBaseline": "cf382a79f7b071e4fe887af63aeb3d0804366a9e",
+  "entries": [
+    {
+      "path": "baseline-source.tar",
+      "bytes": 8683520,
+      "sha256": "d1549ce8057e9f347a40b30af5a579cfe456d13ea91a873e334981d930e7df35"
+    },
+    {
+      "path": "consumer-boundary-native-evidence.tar.xz",
+      "bytes": 13036,
+      "sha256": "c1a9d2fc026779dbcca28182638e180ac6bbf595f12c6d392934855d87dcbab8"
+    },
+    {
+      "path": "consumer-boundary-native-fixture-rationale.json",
+      "bytes": 3723,
+      "sha256": "3618272f82f762b574661c766d398c89913e64c3d4db9590671fba8eee7802ad"
+    },
+    {
+      "path": "consumer-boundary-native.ts",
+      "bytes": 10027,
+      "sha256": "c9b52579ad4ce45cceda546fd4923c5a8dbc0c02ab5bff49f9642bef7b09b3c5"
+    },
+    {
+      "path": "fence-index-controller.py",
+      "bytes": 2510,
+      "sha256": "124f8ac42263d4dd01547b29737857074502c06a05670a105a0492cb9010b541"
+    },
+    {
+      "path": "fence-index-diagnostic-evidence.tar.xz",
+      "bytes": 26348,
+      "sha256": "29defa443823ad58d2c434b9ae099274dea6694d3015bdc55203734c38f533af"
+    },
+    {
+      "path": "fence-index-diagnostic.ts",
+      "bytes": 13107,
+      "sha256": "2962404f4af6b8429acfe7f312ec31001046cde9c17118949180baa5c25b0474"
+    },
+    {
+      "path": "parent-api-fixture-assembly-invalid.json",
+      "bytes": 391,
+      "sha256": "e217cc72c4ee6224123fa39ba2c48f1d7c008a2b63451b2f3c2ceed70b1257b6"
+    },
+    {
+      "path": "parent-final-source-manifest.json",
+      "bytes": 999,
+      "sha256": "34880fe5e1b6dcaa0e3489893040f374b65874570a48287d406990a813169294"
+    },
+    {
+      "path": "parent-final-source.tar",
+      "bytes": 9256960,
+      "sha256": "29d17e76d218199036d8f170e9348c6d819c229ed5c97a4d430e602ad2e4fa32"
+    },
+    {
+      "path": "parent-fixture-assembly-invalid.json",
+      "bytes": 447,
+      "sha256": "7ddc894414d68111147ef6a214292e845a1315243e03b7bca44d5c23d457d775"
+    },
+    {
+      "path": "parent-flow-contract.json",
+      "bytes": 1328,
+      "sha256": "df41562fd95e90bc5de14630c41f82aaa9a5be48f786db0440cd508cb532c57f"
+    },
+    {
+      "path": "parent-focused-suite.json",
+      "bytes": 461,
+      "sha256": "24c7592ae85aa1090c67eee719a8521ced632b1d2df3b8452d4b1c71ab82a284"
+    },
+    {
+      "path": "parent-native-api-after-cleanup.tar",
+      "bytes": 9226240,
+      "sha256": "99211f242e164679bb6feb74278201b8fbe2e0786f4dfde8a7b4cfd853f3d261"
+    },
+    {
+      "path": "parent-native-api-final.tar",
+      "bytes": 9226240,
+      "sha256": "c500736b5aa5731e0205bda8a7e9f3fdc723885da0eec9acc1b503938fb07aa2"
+    },
+    {
+      "path": "parent-native-api.tar",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "parent-native-source.tar",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "parent-native-suite-source.tar",
+      "bytes": 9256960,
+      "sha256": "512de283f3bdb768fdf81d221e8032a3afd7111ae30c72801198ff8af4317e05"
+    },
+    {
+      "path": "parent-proposal-observation.json",
+      "bytes": 727,
+      "sha256": "fe33c157fbb572c0180ae4585435c1f7c838db2491e864b70dd0e8c6988052fe"
+    },
+    {
+      "path": "parent-reference-approval.json",
+      "bytes": 1247,
+      "sha256": "3f6122989c8d2cfacc25f915f141006aa06a0f4d5f44113f0c1f494c2091a284"
+    },
+    {
+      "path": "parent-runtime-cleanup.json",
+      "bytes": 2120,
+      "sha256": "0633e64d344d3d5092778b7c668a34af65c44511a3fb416e90c2da9b516ca558"
+    },
+    {
+      "path": "run-consumer-boundary-native.py",
+      "bytes": 2800,
+      "sha256": "05df2ad9a46076a635fd76247d2dd7890881fe74892172d76044f87e1275da25"
+    },
+    {
+      "path": "run-parent-owning.py",
+      "bytes": 4448,
+      "sha256": "84ca80794a482ccca3e1cadcb9b0e747e47f87bbf5c7568a3cc07a1e0fca9ddf"
+    },
+    {
+      "path": "snapshot-manifest.json",
+      "bytes": 94208,
+      "sha256": "bc6ed6b4bc49115bd0735dfe872ca9b2a7798b14b2b5828fce7e7e9b1785d561"
+    },
+    {
+      "path": "consumer-boundary-native/baseline-0-pre-ack.json",
+      "bytes": 3353,
+      "sha256": "4c311bbdd52c3305759eee6cf8df517a99fb08d3fccf116e6f84441c1c01b6dc"
+    },
+    {
+      "path": "consumer-boundary-native/baseline-1-pre-ack.json",
+      "bytes": 2938,
+      "sha256": "97c6f204620433542130da66a7440fb70e0735d988da1a5bb35b49b9c4f493a7"
+    },
+    {
+      "path": "consumer-boundary-native/baseline-2-pre-ack.json",
+      "bytes": 2974,
+      "sha256": "f60c56eb47a28eee344d36456ea312b87b195ee06a850bc5824b3af21f2705e5"
+    },
+    {
+      "path": "consumer-boundary-native/capacity.json",
+      "bytes": 119,
+      "sha256": "2f01bf2b9482730c433e12a9169a9c31bcfa3b543afdbfa8b3e767a4815df5d6"
+    },
+    {
+      "path": "consumer-boundary-native/execution-receipt.json",
+      "bytes": 3215,
+      "sha256": "ecef3698ade776cbbb1b611ffb1c17a63df5636a72d70aac24748fbd165b9322"
+    },
+    {
+      "path": "consumer-boundary-native/provenance.json",
+      "bytes": 2870,
+      "sha256": "0b74de5f6d5d900eb61f0b7d5fc560e84f62ae6c687da6c3eb15bc7153912aba"
+    },
+    {
+      "path": "consumer-boundary-native/result.json",
+      "bytes": 860,
+      "sha256": "8441e01ad908aabab8faae7e6b1b50379212424ebb60049c43d6aa708d16ab3c"
+    },
+    {
+      "path": "consumer-boundary-native/wrong-host-fence-0-pre-ack.json",
+      "bytes": 2740,
+      "sha256": "6dc1ce7aec8ead22d1a32b6ab4e2dea3fe6410bc50ac214f800363e5ccabf49e"
+    },
+    {
+      "path": "consumer-boundary-native/wrong-host-fence-first-failure.json",
+      "bytes": 806,
+      "sha256": "2a0c81329ddf953e02777ba8f3d177202cf0a0603acc0f6c929991b72ca9bb7a"
+    },
+    {
+      "path": "consumer-boundary-native/wrong-host-fence-query.json",
+      "bytes": 8804,
+      "sha256": "e1b1fcb54dc286eec3672cd3b49fa0c1e59140db8218bb882230c0719fc0352b"
+    },
+    {
+      "path": "fence-index-diagnostic/consumer-boundary-design.json",
+      "bytes": 4537,
+      "sha256": "2297ebafe1e04f3b867d51fb297f39f1ffc8679f332a74e2b8e6ef28014bc2c2"
+    },
+    {
+      "path": "fence-index-diagnostic/controller-receipt.json",
+      "bytes": 403,
+      "sha256": "790ebccc23806baa916551582b04494eb3172f59124626a6ae8bafba7e7bf0ed"
+    },
+    {
+      "path": "fence-index-diagnostic/controller-resources.json",
+      "bytes": 890,
+      "sha256": "6ab06c36fada5dd0b8264d2769c8eef8f730e8772cb7bcbee67659b0cbec23ed"
+    },
+    {
+      "path": "fence-index-diagnostic/controller-stdout.jsonl",
+      "bytes": 1513,
+      "sha256": "3d61dcc3b685ea8a215dd5f58243ddf67dec1ab803f9e90129530d24c3ea7393"
+    },
+    {
+      "path": "fence-index-diagnostic/decision-report.json",
+      "bytes": 6153,
+      "sha256": "628c1b02ba638bd218dd84f8db2119c9d9ae20e511b71972a90211ff511aa1d1"
+    },
+    {
+      "path": "fence-index-diagnostic/first-failure.json",
+      "bytes": 883,
+      "sha256": "f89b9e4ab62e7c69db849028ba2a16e9d4bfa789208f31f99e9763d2ddcf1d58"
+    },
+    {
+      "path": "fence-index-diagnostic/resources.json",
+      "bytes": 890,
+      "sha256": "6ab06c36fada5dd0b8264d2769c8eef8f730e8772cb7bcbee67659b0cbec23ed"
+    },
+    {
+      "path": "fence-index-diagnostic/runtime.json",
+      "bytes": 338,
+      "sha256": "6838759334c9014fb8a36ba5aef656218b570172f33c40d12081639f4b3212f7"
+    },
+    {
+      "path": "fence-index-diagnostic/source-capture.json",
+      "bytes": 4522,
+      "sha256": "bc6629e37035ceec1e74a443f417121101602eb3f25f6adeb3555b31ee0223c1"
+    },
+    {
+      "path": "fence-index-diagnostic/attempt-2/cleanup.json",
+      "bytes": 148,
+      "sha256": "4501c2d335308668b841fe6cd2d0fb2878bded31c7c7aa7c18502568ad27b270"
+    },
+    {
+      "path": "fence-index-diagnostic/attempt-2/controller-receipt.json",
+      "bytes": 405,
+      "sha256": "e17e3ba82bea84d502b26ff640b53288c0850426626c31cad708bc37e0c7e81a"
+    },
+    {
+      "path": "fence-index-diagnostic/attempt-2/controller-resources.json",
+      "bytes": 10654,
+      "sha256": "e1b08db816e5bcd2ac60114018316c6d03435592e864020b95b6db629aee94c8"
+    },
+    {
+      "path": "fence-index-diagnostic/attempt-2/controller-stdout.jsonl",
+      "bytes": 1022,
+      "sha256": "e5fc84693871988862c80d80f26354cfb81787c88b08c8344d23e9f313004a30"
+    },
+    {
+      "path": "fence-index-diagnostic/attempt-2/q1024-h0-baseline-plan.json",
+      "bytes": 33325,
+      "sha256": "272bf294bde4684204388749472b1c2f24b35db6c99d3079fd6f114cc5b8e52e"
+    },
+    {
+      "path": "fence-index-diagnostic/attempt-2/q1024-h0-ordered-plan.json",
+      "bytes": 32096,
+      "sha256": "644db1af7233f7c9806378034b87d210d0fe9ee9abc85e1f6fc4deaf241a9b1c"
+    },
+    {
+      "path": "fence-index-diagnostic/attempt-2/q1024-h0-pair-plan.json",
+      "bytes": 32087,
+      "sha256": "04d197ae58d63ae803c27cb7918dfba705e9f2e5b5d09575a88ae17932df34ca"
+    },
+    {
+      "path": "fence-index-diagnostic/attempt-2/q32-h1024-baseline-ack-wal-plan.json",
+      "bytes": 5016,
+      "sha256": "daea346d7a71ea729b8ebbe40e4c9cf42a90bbc6359fe2ff513088bc8c7a022e"
+    },
+    {
+      "path": "fence-index-diagnostic/attempt-2/q32-h1024-baseline-claim-wal-plan.json",
+      "bytes": 34403,
+      "sha256": "c20cf407f4434aa8de4e56b9a24134006fed390b6132958db94ba73b97719274"
+    },
+    {
+      "path": "fence-index-diagnostic/attempt-2/q32-h1024-baseline-completion-wal-plan.json",
+      "bytes": 5048,
+      "sha256": "189c85c3a8fe9f7ecaa697707e80de0ec51f53a6e3f47596448dfebc14ed1788"
+    },
+    {
+      "path": "fence-index-diagnostic/attempt-2/q32-h1024-baseline-enqueue-wal-plan.json",
+      "bytes": 2332,
+      "sha256": "1ea1f73ae8ba909be911cc8c6907f7620d12c12535dd51af73d8f15ae85f4049"
+    },
+    {
+      "path": "fence-index-diagnostic/attempt-2/q32-h1024-baseline-plan.json",
+      "bytes": 34312,
+      "sha256": "75c95e0a176aaef7ab1c0cfc9d84472c75e2f26634abf684d6f5b7ca69782ec8"
+    },
+    {
+      "path": "fence-index-diagnostic/attempt-2/q32-h1024-ordered-ack-wal-plan.json",
+      "bytes": 5016,
+      "sha256": "220ac03e4d94495204a05002e9eb721a801082a696806a06efcde9d3803007dc"
+    },
+    {
+      "path": "fence-index-diagnostic/attempt-2/q32-h1024-ordered-claim-wal-plan.json",
+      "bytes": 34300,
+      "sha256": "a62e23fc1a55098b6e0c9adc323eb78f9206151892f486e30dd4a7a64094b1aa"
+    },
+    {
+      "path": "fence-index-diagnostic/attempt-2/q32-h1024-ordered-completion-wal-plan.json",
+      "bytes": 5049,
+      "sha256": "1c44ef8013e16259c17102ed36f51fdff0c6da14760023663a1960196115987d"
+    },
+    {
+      "path": "fence-index-diagnostic/attempt-2/q32-h1024-ordered-enqueue-wal-plan.json",
+      "bytes": 2330,
+      "sha256": "0508bf95480f88695a038589bbe138278915ab4985d2dc915f8bfd653ce9f035"
+    },
+    {
+      "path": "fence-index-diagnostic/attempt-2/q32-h1024-ordered-plan.json",
+      "bytes": 34290,
+      "sha256": "736a7d83c516def350258846273f599c0faf2bbeccddf0dfa97dde0d8dcbab13"
+    },
+    {
+      "path": "fence-index-diagnostic/attempt-2/q32-h1024-pair-ack-wal-plan.json",
+      "bytes": 5013,
+      "sha256": "d9c9fb5ac52a602ed62b1130cc1f694b6010e816fecacb348cf4393ef1bbf2e7"
+    },
+    {
+      "path": "fence-index-diagnostic/attempt-2/q32-h1024-pair-claim-wal-plan.json",
+      "bytes": 34304,
+      "sha256": "a072e489ef7db9bd2058698abd81ef57cbd871d18779d203f8d65ab1ff8e8b00"
+    },
+    {
+      "path": "fence-index-diagnostic/attempt-2/q32-h1024-pair-completion-wal-plan.json",
+      "bytes": 5048,
+      "sha256": "344461bffe5ec5523393a9e0bf2fd36586be837d42efcc2d0ee6e274063619fb"
+    },
+    {
+      "path": "fence-index-diagnostic/attempt-2/q32-h1024-pair-enqueue-wal-plan.json",
+      "bytes": 2334,
+      "sha256": "21e339dfcc0397bf94ef5c6031a4ab64d7f5e046a517c23e6c7fbfce2d06d3eb"
+    },
+    {
+      "path": "fence-index-diagnostic/attempt-2/q32-h1024-pair-plan.json",
+      "bytes": 34291,
+      "sha256": "0f11ab9920fb84c0e1ec94507e0f540bffb386427ec33d1f6a3a3994f10d399f"
+    },
+    {
+      "path": "fence-index-diagnostic/attempt-2/resources.json",
+      "bytes": 10654,
+      "sha256": "e1b08db816e5bcd2ac60114018316c6d03435592e864020b95b6db629aee94c8"
+    },
+    {
+      "path": "fence-index-diagnostic/attempt-2/runtime.json",
+      "bytes": 338,
+      "sha256": "6838759334c9014fb8a36ba5aef656218b570172f33c40d12081639f4b3212f7"
+    },
+    {
+      "path": "fence-index-diagnostic/attempt-2/source-capture.json",
+      "bytes": 4522,
+      "sha256": "bc6629e37035ceec1e74a443f417121101602eb3f25f6adeb3555b31ee0223c1"
+    },
+    {
+      "path": "fence-index-diagnostic/attempt-2/summary.json",
+      "bytes": 1068048,
+      "sha256": "38d33da59d9b62fa44f940d33645efee73497b441510604e4ca3df076324cd54"
+    },
+    {
+      "path": "load-rig/calibration-outcome.json",
+      "bytes": 8558,
+      "sha256": "11719437f8826dbc6ef1a68541072b9fd946573c2f4eecb1789316dd9024dfc9"
+    },
+    {
+      "path": "load-rig/controller.py",
+      "bytes": 15005,
+      "sha256": "7b56b6a779a07bf96f72a44d99f3ea859a40bf0edcaa5a3349552e7b3141e6b1"
+    },
+    {
+      "path": "load-rig/coordination.json",
+      "bytes": 919,
+      "sha256": "98eae8dc385791295e48f256bbfe24200a20a30baf8b6ca2763b07ea3195e362"
+    },
+    {
+      "path": "load-rig/freeze-receipt.json",
+      "bytes": 1708,
+      "sha256": "77b9729616df619ec61e263885ff66b41e9b55792ef024f7aa90b1dc229763c0"
+    },
+    {
+      "path": "load-rig/mutant-provenance.json",
+      "bytes": 635,
+      "sha256": "6ee85bd71169dd07984ecb71f8de8db421a59531671de2ff3bf3ce2b73d345eb"
+    },
+    {
+      "path": "load-rig/operational-source-manifest.json",
+      "bytes": 7052,
+      "sha256": "d779bc83ac07c5960042f54a7c02cecca20a73b6e1e330c1055e5247ea553581"
+    },
+    {
+      "path": "load-rig/proposal.json",
+      "bytes": 7131,
+      "sha256": "0eeacb0ad9d6107006eed829262a00d1fba8d750daa01eb4f39ba607b9fc281c"
+    },
+    {
+      "path": "load-rig/provenance.json",
+      "bytes": 936,
+      "sha256": "17565f2110a87162e3711316c39c75fb25a9e232bc39e6e4a376e8e9bdc1e161"
+    },
+    {
+      "path": "load-rig/runtime-handoff.json",
+      "bytes": 2604,
+      "sha256": "858b4e72fe4e6ef8425dbfb0f7e6e630dd69f076e84255c2be7b857afbbfb5a3"
+    },
+    {
+      "path": "load-rig/runtime-release.json",
+      "bytes": 1489,
+      "sha256": "ff99b7207c7d00cbbdb84cb32b20f565b79b9a3b20f8966e2fdde8ff678e712b"
+    },
+    {
+      "path": "load-rig/unscored-approval.json",
+      "bytes": 1073,
+      "sha256": "ea4646ac13acc98cc47dc2f5ec0fdaf49153cfc71a17ff3f0906d47a4c67fc0d"
+    },
+    {
+      "path": "load-rig/fault-control/accounting-control.py",
+      "bytes": 4215,
+      "sha256": "1b7af841a20fcbe1f8d7a3b4d3c1825bf4f1f01f2f2f7d6de0433a80f32e7f2d"
+    },
+    {
+      "path": "load-rig/fault-control/partial-raw-interruption-controller-interrupted-attempts.json",
+      "bytes": 313072,
+      "sha256": "9d19bfcdf93c94dc28ea275bced9b1ff4b1fb6da7f3adb5138b1672b43393ecf"
+    },
+    {
+      "path": "load-rig/fault-control/partial-raw-interruption-raw.jsonl",
+      "bytes": 1637,
+      "sha256": "175d1dce06e651fdd9f4114bbb7c9df973aeb2d98141f81713be624fe5ce8d2f"
+    },
+    {
+      "path": "load-rig/fault-control/result.json",
+      "bytes": 1670,
+      "sha256": "968048548d52025c6923261678f0a46a3a6f306d476b5a602d0f93e78e0c374b"
+    },
+    {
+      "path": "load-rig/mutant-source/.github/workflows/tests.yml",
+      "bytes": 27989,
+      "sha256": "ff652d7d58e2fe70305b34783249671bda3ce0d5194b07071c0c0b70276e32c7"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/bun.lock",
+      "bytes": 53753,
+      "sha256": "03ed15bb6304d9d8f2a12daede14d3efb1cf9071d961b23ba6408e74728358f3"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle.config.ts",
+      "bytes": 1235,
+      "sha256": "d91d102b55fb84e6a69277d39e3599e757fd11c7b1741d4b3aafd49edb3a6077"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/package.json",
+      "bytes": 1744,
+      "sha256": "603da6d41a054c05c451242a9cd5cf43a87f82d5fcd6ab1b2ea5470e6fa82845"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/tsconfig.json",
+      "bytes": 377,
+      "sha256": "864b38390090052a2ff0c539e5a8c120e4ea0ccfbfed7692b9b40813a268bd90"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0000_baseline.sql",
+      "bytes": 23427,
+      "sha256": "0eb5b4affb0a79b1330241937e98be2b48b601668b322b78a6ec92923e6784dc"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0001_app_config.sql",
+      "bytes": 186,
+      "sha256": "2a8db52a832f69a4bd296a377e19e16d95abaed50bbcaf08d87557a5c333c04a"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0002_host_proxy_reachable.sql",
+      "bytes": 186,
+      "sha256": "957baf3123bb47767d3bf679dfff1b3c8da5442c68d6992713529caddf8fe363"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0003_sandbox_runtime.sql",
+      "bytes": 92,
+      "sha256": "e87076e3e19bca029b18df901688685228348d24804b22cf22fc1d327f047d63"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0004_sandbox_name.sql",
+      "bytes": 503,
+      "sha256": "a5b54164ef6513b6a4a817480c52c15ed4c122a7ba910afe724d53d0bebb86d5"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0005_leader_lease.sql",
+      "bytes": 283,
+      "sha256": "821368b1d377f743fe2b494a28faa70b7979d2dbc10dd4fab0b6e5c4fe64cb1c"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0006_reconcile_drift.sql",
+      "bytes": 1073,
+      "sha256": "f2cd76492943845042e0e3212e235795def84e2238afabbe36ebfc96b1667443"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0007_noisy_catseye.sql",
+      "bytes": 2329,
+      "sha256": "de20a72e9f98ea5af5fd47e9aad32e5cd668ce68bd48c8f074aae889e6234a18"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0008_org_spend_limits.sql",
+      "bytes": 491,
+      "sha256": "1a99ddbd7c3faa5ff083a587bb824d21aa9b9b3a03084e0813d062ec42c5eb21"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0009_user_avatar.sql",
+      "bytes": 493,
+      "sha256": "7e911fb69672d71f88bb81e72aa8ee0d844b01a92ea85e3244c11856a53bb144"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0010_per_user_spend_limits.sql",
+      "bytes": 1066,
+      "sha256": "9eeb0ce904f9dc7a4a76dd5557d78ef3bd1bdadd06e52b4e3c20121ecb2aede8"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0011_audit_actor_status_source.sql",
+      "bytes": 568,
+      "sha256": "21f486d8fa7edac0c0b426bbb1410701d84cf2b3ed88c448ec5edf4003b0e27b"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0012_rename_competitor_reference.sql",
+      "bytes": 592,
+      "sha256": "c7bc200d6276d0923457c61a84544176c593b61af3eb2fedee326ce44cc36c79"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0013_template_name_per_org.sql",
+      "bytes": 1603,
+      "sha256": "265c49bbeba7e9497e6ee6c6b5d3997b7eee255e54c10fa564959426be8c8174"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0014_apps.sql",
+      "bytes": 1984,
+      "sha256": "4af2e0c5f9f5cd7ec273c728581eeb350dd5e61213ca10bd1e1701c763185463"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0015_git_connections.sql",
+      "bytes": 997,
+      "sha256": "0bc03f60c26809fe48b3908e317634603fb9178f5cb8c67987c23d777f2ff26c"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0016_apikey_expiry.sql",
+      "bytes": 323,
+      "sha256": "2b696e979ab04fd4a741606cf3b89724e3ed46eb6a53e5d635744e079746ea11"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0017_many_silvermane.sql",
+      "bytes": 514,
+      "sha256": "4c430a83e24d5f9856d8120d578aa70e947be3f61a71efe880c2ae49e3cc79a3"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0018_backfill_sandbox_region.sql",
+      "bytes": 1162,
+      "sha256": "1a2fc2a26b61619684351b95f0534de40aa0cbf8e0e86e860f105b9b578a1f97"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0019_drop_sandbox_type.sql",
+      "bytes": 1033,
+      "sha256": "0cb847ac16fb64cbd764e7fc0a29b9c6fc5c651559a1905ef8e88c5e920ca891"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0020_build_progress.sql",
+      "bytes": 675,
+      "sha256": "a009d35d38952d0518a2443cd40be0cfccfa8ceb4053fa55d726e748efa5f194"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0021_sandbox_idempotency_keys.sql",
+      "bytes": 1143,
+      "sha256": "1c768f000cf69c47c8e5b7e8da988895a124f181efd4e64363436da7629923c7"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0022_open_layla_miller.sql",
+      "bytes": 7604,
+      "sha256": "de07be0b8ea8e3b42702a574ccd76fdbd6cbd8e96166ab397543a03900c573aa"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0023_build_lifecycle_heartbeat.sql",
+      "bytes": 818,
+      "sha256": "ab87b29ef1a357f386cc22a0549b4a41ee7cf3a22fbe41e7c6f4fae73ab4865e"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0024_calm_vindicator.sql",
+      "bytes": 10703,
+      "sha256": "0ace7cafb6803bc9b43b6abb7afaf7f83c8c27a65a403b306680c24f27297236"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0025_noisy_lady_ursula.sql",
+      "bytes": 2111,
+      "sha256": "cf0c3bdeece60eb7c92f2518a98755e81a4b92b2a75d01c6f2028942c3f1000b"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0026_overconfident_khan.sql",
+      "bytes": 822,
+      "sha256": "c6b2839352514b34de9aa99d22febfa3f7e589f212ce6b6078d1b246d65c97c9"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0027_absent_thena.sql",
+      "bytes": 488,
+      "sha256": "9012ea6eaf18cfe33abc9ec2c549332bd0bc29ff998998e150fc6b511deb4035"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0028_awesome_mystique.sql",
+      "bytes": 902,
+      "sha256": "3392814912bcc1f3385391c61c3d91adcd7e9596fc26479addc460d24ee81119"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0029_mean_blackheart.sql",
+      "bytes": 323,
+      "sha256": "72550895a4920f80b23d610432bf595b054bec577cd27465721c2bf900e79b81"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0030_exotic_matthew_murdock.sql",
+      "bytes": 257,
+      "sha256": "d64bb5a7bbe7cb455fc9b2169e55b05820d00c098a343edf212a9d3a70aa128d"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0031_late_captain_britain.sql",
+      "bytes": 1545,
+      "sha256": "e12144ab40dbb7f548ebb06db6ea13a4e4c01f47eeb434125f4f7c9e9d4d1e0e"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0032_supreme_kronos.sql",
+      "bytes": 1443,
+      "sha256": "df6c67394fd82e230d446152e94c9839487c9d3052dbe7cf6eb8b40c4d18b713"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0033_ordinary_puma.sql",
+      "bytes": 575,
+      "sha256": "b5a97a96a3210c13ee64522ffdedbe8063e75515095a7e29f4b1dc39a5af5bbb"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0034_true_dorian_gray.sql",
+      "bytes": 1096,
+      "sha256": "c246c29acc94d1da2b3f751007c967f062fe813ffb16694ceb282a1f0d17e845"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0035_kind_maverick.sql",
+      "bytes": 4175,
+      "sha256": "fd2333954da54e2b18b5360bf5509e60f80fe30ac42e44def6f8988294d447d5"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0036_sticky_falcon.sql",
+      "bytes": 1485,
+      "sha256": "2bd645d33d17b473e083c75c9ae2257684c07e1fab1af0223d602c1653f4928f"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0037_amusing_lake.sql",
+      "bytes": 177,
+      "sha256": "224e2115a06c0daf52786e928f8f2d7de94a124efe7aeb0a0f20591f500ea19f"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0038_natural_sleeper.sql",
+      "bytes": 4139,
+      "sha256": "c8b406306019ebd98f6775fe2660925d099993d96b6952b9d3353c69e1a19c01"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0039_lively_blazing_skull.sql",
+      "bytes": 61,
+      "sha256": "9309e85659037556545fd452f5e128f77fc0cf74a083309bdbffbb162ed22e6e"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0040_abnormal_flatman.sql",
+      "bytes": 1758,
+      "sha256": "d17c138c52f154f0220c683819f8302b74945a2879cdf1b9210fd867883b183e"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0041_curly_punisher.sql",
+      "bytes": 72,
+      "sha256": "e32acc2f0b4a364a97ed2f34337208cffd7638b33baaaf0fb3ce855759461db3"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0042_panoramic_wilson_fisk.sql",
+      "bytes": 4490,
+      "sha256": "866c51cae223134d0a46b219a4d107c2be1b35bd014e247afc8653254234298f"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0043_eminent_photon.sql",
+      "bytes": 1796,
+      "sha256": "c5d388efcb9a1dd1750092e0be59091648300ad35fee7aa7a82fb355dff34d3a"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0044_numerous_kylun.sql",
+      "bytes": 562,
+      "sha256": "b14cd4541897875c54b001a2398bf68eb6b3fa8fc0d52634f76b3a036be95e1e"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0045_gigantic_steel_serpent.sql",
+      "bytes": 554,
+      "sha256": "ebb5d450574b42e0eb1ba961f1a4e0ce985387a2fabdcdcdb9378c23ad8faad6"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0046_hard_delete_ledger.sql",
+      "bytes": 11266,
+      "sha256": "956ff4e53d831effeb2b8e599b13ba1347d29d22b8f1b5ef3d92059fd9446785"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0047_refuse_sandbox_truncate.sql",
+      "bytes": 7750,
+      "sha256": "b1d49cf1de7c920293547ca72653d633f1a3b9c6e4803bc5ce47e6286c621efe"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0048_heal_failed_start_voided_stop_snaps.sql",
+      "bytes": 20855,
+      "sha256": "2b6071bbf9b95ed38551acfc0c54de83fbc49c648827ad912704e2be006227e1"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0049_regional_l2_cache.sql",
+      "bytes": 4075,
+      "sha256": "c2720d16eaa8e32e599d83572f7d702e450ad65b6b2a0a5aee4a35910631a095"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0050_regional_l2_cache_onboarding.sql",
+      "bytes": 1293,
+      "sha256": "7f97901779b584352bb50fce3dc59d244faf5942d1e67ad4dd130e2e6831d6bf"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0051_sandbox_lifecycle_claimed_at.sql",
+      "bytes": 314,
+      "sha256": "4d22f4a2c201ecf9353ca9065ba22fa64ed1f6d51229afdd848ff09abd8021c3"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0052_shared_volumes.sql",
+      "bytes": 4479,
+      "sha256": "aa60c5ed7c9f51b48a23042b2fd835774727d2ea97e59606c0bba72f8c093b8c"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0053_volume_name_not_null.sql",
+      "bytes": 322,
+      "sha256": "1807d0844575d58e04e8fc814085c314296ee8dee799a4c5369b73f30675d052"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0054_snapshot_volume_attachment_manifests.sql",
+      "bytes": 534,
+      "sha256": "0fc6f8b5697d6dc6046dbaf2cf6cdf6e15905e466600dd99fbdb07f70d946e61"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0055_volume_snapshots_usage.sql",
+      "bytes": 1972,
+      "sha256": "602dac69910ddbc2fbbd02fc6614e1b1b7519aca79a14490f06597a729674dec"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0056_volume_snapshot_operations.sql",
+      "bytes": 838,
+      "sha256": "9f0ef5de64da491309093391649dc0630bf8f4ebaa40243e2d2218a9faa69bfd"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0057_volume_name_default_cleanup.sql",
+      "bytes": 558,
+      "sha256": "de132cfdd277d768f59702ddcd1a1c47f26ccd6e14aace4795c8f13beef6d781"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0058_volume_snapshot_run_fencing.sql",
+      "bytes": 275,
+      "sha256": "b373f3d8d724afc39f48bbb85bb1c0add5dcfc66d22ef6dbd1571de1d4d395ea"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0059_volume_attachment_command_fencing.sql",
+      "bytes": 455,
+      "sha256": "67a1ab88b25a476001989a8dacc4d3efe39b8a9f1788bc4989ae8b27ee598fe8"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0060_shared_volume_hard_limits.sql",
+      "bytes": 2853,
+      "sha256": "5b44ef5a562bcb8d2ccf9b03363b6236607ec96c0e4f0b07bf6ba6a477f88700"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0061_shared_volume_host_capability.sql",
+      "bytes": 761,
+      "sha256": "e082eb2e39fa6980492fa0ab8bb51a3cb52b9ff81a28a81e259d091ba7b41ba1"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0062_shared_volume_storage_binding.sql",
+      "bytes": 716,
+      "sha256": "08f7d4fdc420e25d9767cebba8ece21b10abeb380ccccf5da67aec3811e8771a"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0063_local_volume_limits.sql",
+      "bytes": 4908,
+      "sha256": "ba5ce82ac2741e75ae16d6af5151f8e09d7041160f8bbd9b895e98638f9f6b4a"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0064_shared_volume_write_gateway_capability.sql",
+      "bytes": 531,
+      "sha256": "46d73c07e03bf30492f9a079b355e1f6cfffd00f1009c3e91e8d70cc773e9800"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0065_shared_volume_write_gateway_ledger.sql",
+      "bytes": 10296,
+      "sha256": "f97904357a74ec50e48cd6e30b94b274f869c1b52b13790bcb30ceab6940a503"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0066_juicefs_shared_volumes.sql",
+      "bytes": 104483,
+      "sha256": "6c9616c84f6c7d911f4d4f1d28c30b9a663d75196e2f3271db1701927372fa75"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0067_juicefs_recovery_epoch_requires_bootstrap.sql",
+      "bytes": 2479,
+      "sha256": "f4ff8f13f282a83f7dd8a48fba2b818ca5b2b86160ee82b8acad412d74ed8b90"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0068_schema_snapshot_resync.sql",
+      "bytes": 959,
+      "sha256": "9073157377684cba6179ab90787f63d535b497d8c4aa729e9bffb17dc74ba0ad"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0069_sandbox_worker.sql",
+      "bytes": 49,
+      "sha256": "2ff5e34bdb0b03082b6e21392ce495fd227bfcc288e50959ed855bdbd9bb87e4"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0070_request_watermarks.sql",
+      "bytes": 588,
+      "sha256": "4974eed9edf2db5f642b76b8d81f04af944a15533e12988ecc8410a23a676172"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0071_request_policy_identity.sql",
+      "bytes": 179,
+      "sha256": "0b93a6b3f1be054743e5050a5c03aaa3e9b63086ceeb923a8a0a80e7662cb640"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0074_compact_usage_segments.sql",
+      "bytes": 4063,
+      "sha256": "7cf8ef5c62227c036fa5853682e2814b5f59781db18829c91d04458415476f29"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0082_billing_writer_fence.sql",
+      "bytes": 9765,
+      "sha256": "5efef1cc75b65b9f435c4a3bc5f742927d158118214b3c0ff06fe58ba4c67ee1"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0083_billing_fence_enable_always.sql",
+      "bytes": 1505,
+      "sha256": "8ce41acb318f90e6ad9b4ff20f38b76d035b50dc380d71a1b44bbcd56ab2995b"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0084_billing_fence_storage_columns.sql",
+      "bytes": 235,
+      "sha256": "cf2e915faa07e951392371e0e8e72f6637289b2120063066f0af92be78348fa5"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0085_billing_fence_storage_null.sql",
+      "bytes": 3780,
+      "sha256": "04a259892fb6f01426b4913d34f1d801d4374b82d62f2fdc981dc4e87ea1ad98"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0086_usage_export_outbox.sql",
+      "bytes": 3076,
+      "sha256": "8c0f7681fd786541bc6e8748e96e5f8e26d0a9a8b7fa0e2429a7c60016f8eabd"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0087_usage_export_retention.sql",
+      "bytes": 1302,
+      "sha256": "a05ed8ae6970cef1a6c80da8cb1341698de4dc82a642f729bdb8bc11782334a4"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0088_juicefs_recovery_handoffs.sql",
+      "bytes": 2451,
+      "sha256": "96ba05209ef323f9c9617a18cd032514289e865a29314e63b61f829bca7d546a"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0089_juicefs_transport_closures.sql",
+      "bytes": 3789,
+      "sha256": "7be92673fb9e3e573a3304601efe46dd5cf81b8a3097279358db33ece1bd6fb8"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0090_juicefs_transport_closure_live_witness.sql",
+      "bytes": 903,
+      "sha256": "ba85c2854ac993af9d36b06fcd96bd372bf131ae6fbf653d8b4663514f682962"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0091_juicefs_transport_closure_freeze.sql",
+      "bytes": 488,
+      "sha256": "962be7f906ac34a615017994304d72b27f39eec9bb687492ec8b9d88c0e83f5b"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0092_juicefs_runtime_recovery_abort.sql",
+      "bytes": 563,
+      "sha256": "a65fed4c702fe1f5f7b8c9dffb4b5ef6af758af21a5a2fad2284965d51f5c6de"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0093_juicefs_transport_closure_supersede.sql",
+      "bytes": 2197,
+      "sha256": "bba3bab08a5b68d02bd893962979406582f3ab539dbdd069b9173439c99b2c4e"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0094_juicefs_recovery_participants.sql",
+      "bytes": 3746,
+      "sha256": "0b3c48fff5becc4bb22628cf0ba0cdfa8f56226015e29bd0985235da5ddf6ef1"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0095_juicefs_recovery_obligation_kinds.sql",
+      "bytes": 871,
+      "sha256": "ec323932b77591516606a016be023d608984c4456af5a42bc7ea002bc613024b"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0096_juicefs_recovery_rounds.sql",
+      "bytes": 2127,
+      "sha256": "7c46d125072adb590bf2cd091060691786494f185160a7b82598e143df7c06d2"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0097_juicefs_recovery_maintenance_gate.sql",
+      "bytes": 1071,
+      "sha256": "3c9454b7a8f0a063cc4616bc9f07e8dcd74f0660a7db6a7581a38326638f9809"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0098_juicefs_recovery_absence_evidence.sql",
+      "bytes": 10664,
+      "sha256": "305693ed617afca9ed8cf9f5ff95661674c917db62f74c0c2e55a182b80c8c0d"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0099_schema_snapshot_resync.sql",
+      "bytes": 670,
+      "sha256": "93c4a24e4b1470566b92a69f79a5340ad2b04d647ad185d723e4d28642eb49c1"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0100_juicefs_usage_batch_capability.sql",
+      "bytes": 82,
+      "sha256": "503d0a24b6a9da58abeac51c5b722aea0a8cc41e0da38cc71cb7d90eeaabca09"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0101_snap_refs_capture_token.sql",
+      "bytes": 66,
+      "sha256": "ac18f086307ae46f3125b7031f9a276cd4777c9e7594f2ebf813a66292d7905b"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0102_sandbox_billable_since.sql",
+      "bytes": 1271,
+      "sha256": "e32aaa2eb3c2f314021417db2d37203569f618c6c0a80e822e24bb72969f3b97"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0103_storage_nodes.sql",
+      "bytes": 6451,
+      "sha256": "2e316da37ab099eba4ecc7ba3407eae3b89b80102e1042d589ffb988a6aeec11"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0104_volume_product_kind.sql",
+      "bytes": 761,
+      "sha256": "bfef940c3c7a29e97a03ab526025db444eeb00d98bb0602d491e50d85d3f93ad"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0105_volume_barriers.sql",
+      "bytes": 3345,
+      "sha256": "3afd91c5cafcdd77974d569ac19b5585b470838680433e4b4aba00bddeff3f5c"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0106_node_cache_generation.sql",
+      "bytes": 1134,
+      "sha256": "2acb0b6cdd4c5a02d5bdcfa33ade0186f8892e222fb0704c014e5bf8b3d08ec6"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0107_host_cas_tier_stats.sql",
+      "bytes": 2337,
+      "sha256": "9fa6ba93a5c33116fbc22dd4dfcad121b45c92a94c7e57ac9cf2f98d8780e834"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0108_volume_metering.sql",
+      "bytes": 10810,
+      "sha256": "093d6750ab348a6b304970719d8534814fc4af1c2837c91217b050f55cd816ad"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0109_juicefs_environment_namespaces.sql",
+      "bytes": 3033,
+      "sha256": "fa696c24d61d7c93a60fd6a0f18f56934e23bb868f08e2af33731084ef57356d"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0110_multiregion_tables.sql",
+      "bytes": 2497,
+      "sha256": "c8312a9fd9ffb22eb2f3deadb31d622a2b20c72d94429095156facceddb9cbfa"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0111_vol_v1.sql",
+      "bytes": 14319,
+      "sha256": "65ae1fa459f42197cc882c2ec93302cb80dcf7abd67e87c7d2329914f13208fc"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0112_vol_v1_hardening.sql",
+      "bytes": 5048,
+      "sha256": "da00a338981b2159d5dee801371f5c77a730c7c2fa6bdffb9afa4b955def8edf"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0113_vol_v1_hardening_2.sql",
+      "bytes": 2187,
+      "sha256": "25ad449a5219b245ab33c766a0d7f0f953b054cfa98965bcb3680691765d4d84"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0114_vol_fast_commit.sql",
+      "bytes": 5769,
+      "sha256": "57f86ef80f64ed37d84efe67750b0c63fcc00363b352b55fbd69dc15ee40bd0c"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0115_host_unarchive_refs_v.sql",
+      "bytes": 77,
+      "sha256": "34ce3a3abd4f6f293c4bb8e10292de950df4d018b029f2e78e495205543be99b"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0116_vol_sync_mode.sql",
+      "bytes": 347,
+      "sha256": "bfc2d2b94f39ee6d929740a15468d44f8727e9eafe541dc6a4230e9cbedf135e"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0117_sandbox_auto_resume.sql",
+      "bytes": 449,
+      "sha256": "508a1df01d00e3ab121b4334a7776cd70f2fadd8b27e80c734925bd54b354424"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0118_topup_notice_delivery.sql",
+      "bytes": 717,
+      "sha256": "5c0a44b1800b1082a9819b37c2eb33eb063610196c0b38ef14ace012aa49a7aa"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0119_vol_drive_log.sql",
+      "bytes": 1648,
+      "sha256": "a5d071e401ca45005a9fc31a694758a0a2d1caee6257b75774a963744f1dbcff"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0120_vol_mount_pinned_commit.sql",
+      "bytes": 63,
+      "sha256": "3deae16cf3d252513043b5d800e1d2673108ffed889335cc2fd60cd4ada0269f"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0121_backfill_child_sandbox_region.sql",
+      "bytes": 900,
+      "sha256": "239a91a9b0a317bc5e6a02bc70d56b7325187e4683696384456131d3b4f9dbdb"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0122_vol_drive_log_inline.sql",
+      "bytes": 151,
+      "sha256": "fc430a597457e8c856be09a510bbcc83636e068257f04b2b6b3f4767708638d7"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0123_volumes_org_live_id_idx.sql",
+      "bytes": 384,
+      "sha256": "04260ff5c186226ac4d41ea01111f16ed11ade55cbb16e4fbf3d25b856930f8c"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0124_volume_org_usage.sql",
+      "bytes": 3640,
+      "sha256": "4a1e143628b2e67b88ba2b1eb9edfa7199085502519fdd8332ea6ed84c6ae0ad"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0125_cache_node_insight.sql",
+      "bytes": 668,
+      "sha256": "63974eaf9c301e2388c1c54fcecb0df38a8a91e01a7382c3bd3de2dfa483e4c2"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0126_l2_tier_class_cause.sql",
+      "bytes": 3733,
+      "sha256": "89834f5cceddd9b083e25c3e108597fb5f94113c8b71b933604a0a5afd6e270a"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0127_vol_swept_bytes.sql",
+      "bytes": 786,
+      "sha256": "dfa390180de4ccb00939d11ced1cc667331667dafdaffeffe00165a690ad714d"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0128_archived_billable_since.sql",
+      "bytes": 651,
+      "sha256": "d280ec6943d404edc2935263a001478901718c024965c5544ee58199d1a93a5a"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0129_period_org_volume_accrued.sql",
+      "bytes": 100,
+      "sha256": "daf9c25de6427b2dd03016e48c132a4ff1dabb37801cc428b39ef46c83260201"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0130_volume_created_by.sql",
+      "bytes": 728,
+      "sha256": "df6640b69087fc69f17d68de5ab0e4ee1cba363b8a0167a4fd3f5ea9b50c09ac"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0131_archived_tombstone_billable_since.sql",
+      "bytes": 1192,
+      "sha256": "c86a05053a51997f216d9a673b08233d5ef102ab8edd952d08a52068ad0f3ff3"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0132_request_journal.sql",
+      "bytes": 438,
+      "sha256": "997e7295975021eaf7aa31dbb7148acf2005a4573bc67d7f6117786f0d47d38a"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0133_meter_egress_builds_snapshots.sql",
+      "bytes": 1297,
+      "sha256": "e564b13cf3c500679fd155b2a83e14173b555d5b4fd119520d4a4ea0db899d9b"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0134_settlement_next_attempt.sql",
+      "bytes": 94,
+      "sha256": "80dcac74419ffcd7ba5c32d39098044e9eb5f26896cc903aa89ad6f1641d27e0"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0135_host_pools.sql",
+      "bytes": 2314,
+      "sha256": "366be428ce6981d3bdf68226ba521dbe1a4aa35c1a97d89c4074c7f2aa7da918"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0136_guest_kernel.sql",
+      "bytes": 131,
+      "sha256": "ed357b26b9bc73664f2fb04a31ee84499636c2e8d83e04e683d8cd631747b9d1"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0137_sandbox_env_derived.sql",
+      "bytes": 1408,
+      "sha256": "5d10c578a44366ad7be49421a2b29360995334b2085f86a1250f1b5160639f94"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0138_vol_drive_log_subdir.sql",
+      "bytes": 85,
+      "sha256": "359605e70351f40c0db7b9e2f82353d6a1f70188c6eac0ad404ba37d3194d74e"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0139_vol_sub_current.sql",
+      "bytes": 1166,
+      "sha256": "0b1a7042ef284350cb37c0dfec5f0ed978d4e386c6075c58cc7f64b78b5bafde"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0140_vol_node_replicas.sql",
+      "bytes": 2667,
+      "sha256": "6889e0ab5a9b48c2365b20a2fb3a4048568e042e3343a8b4d51a6681fc8f8016"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0141_volume_directory.sql",
+      "bytes": 706,
+      "sha256": "7568a9a45d3166de4be1bccea533ef86cf4ce40a7e03ad0a5d21178135aef244"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0142_sandbox_spawn_admissions.sql",
+      "bytes": 3213,
+      "sha256": "689d47aaac838b0fb41bc8e25e56baf733e4dad2376aabcd3041befa3c7c71bb"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0143_vol_seq_stream.sql",
+      "bytes": 80,
+      "sha256": "6560abbf030a6e1331c6f5f6d353514cb9a75173d40cc7a57bcdd78b36b9bdc9"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0144_vol_chunk_catalog.sql",
+      "bytes": 912,
+      "sha256": "b7ec948575a599d952e2a3e0bf87143f2d73e2d3c37852d8b9d092203cc9d38b"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0145_inference_requests.sql",
+      "bytes": 1027,
+      "sha256": "eb29672466fcc504c86cc7014e2ced1adc6a152203d365173e076f1c1cc9bd26"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0146_inference_request_phases.sql",
+      "bytes": 59,
+      "sha256": "a8e1d90d40096e05cd84df4fa608f48ecb46405a2ac67eb959d9c541af11eab8"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0147_auth_invalidations.sql",
+      "bytes": 332,
+      "sha256": "eff99effce11c66c4f8789475cff0b10a664f695aebfab5e7d1a821e5fbc5ca9"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0148_bauth_invitation_created_at.sql",
+      "bytes": 924,
+      "sha256": "4315297f94e8a5b2163dc59538b1904d879b4498451658f41ebb2e7cbe105af7"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0149_sandbox_org_live_count.sql",
+      "bytes": 183,
+      "sha256": "2f43be9bfb85e8d145a9a64db8be5d010afb7c09b462a9b1dde5ada3fd87388c"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0150_cell_states.sql",
+      "bytes": 347,
+      "sha256": "1ea5b5cf83f5c6208b4dc54acbe6bd13f0f30178f3501b51b8b010a8bc44377d"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0151_sandbox_cells.sql",
+      "bytes": 166,
+      "sha256": "498548a8770050a1ae3f74c0835e9f0e902a30d60b82fb438e496851c9916012"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0152_sandbox_worker_associations.sql",
+      "bytes": 194,
+      "sha256": "23f8b3f5be3ae3cf68886b2e0c55db64da708715b16a9137448b946b3aaa00e7"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0153_sandbox_deletion_storage_audit.sql",
+      "bytes": 1949,
+      "sha256": "929b60b03a6fa64a4f5c0d2303fbee1ee0888276ab8fd6ce3ab1201c1cd778f1"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/0154_sandbox_parent_fk.sql",
+      "bytes": 173,
+      "sha256": "30d907badec072d5cf314762046cb23df5f1a9354f1fdf0e7e743e44d284b038"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/drizzle/migrations/meta/_journal.json",
+      "bytes": 21948,
+      "sha256": "ce7212e40a00ec4cffa33547ffe07cd1d98d5c8ab56893d8a4277ad9d0e326ee"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-05-28-host-family.sql",
+      "bytes": 557,
+      "sha256": "fc48b6419844ed93763fd630efdaa5b013f44ebbc657edf86c82db7fa537b545"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-05-28-sandbox-replicas.sql",
+      "bytes": 1013,
+      "sha256": "f018e996a0ddd332cce4e2c5da26853449ea59130a8931e5467c706d85a6abd5"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-05-30-sbx-template-id-index.sql",
+      "bytes": 933,
+      "sha256": "13ee6d9f6ebd85b730455ff71f7a7e9e604bf135e7ff2dabee01945c728f9365"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-06-01-billing-events-sandbox-index.sql",
+      "bytes": 828,
+      "sha256": "174c243709fa2491a8d91c824f5b8279b2f4aaa0e01bab250d521f79e8173d66"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-06-01-status-samples.sql",
+      "bytes": 487,
+      "sha256": "59762b2b6e5893441c3d75f1dde1a985e5b68c1f3989380917d58289bcf7a73b"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-06-07-template-stateful-capture.sql",
+      "bytes": 569,
+      "sha256": "31c348ed67d47198c526e2e2f83907e398675f62068222fb0465e0289e3c882a"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-06-07-webhook-secret-enc.sql",
+      "bytes": 564,
+      "sha256": "49a8558c901f5de8866e8b16726a308eefba4b419dbf97f91c50d057f410e2fb"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-06-10-host-commands-acked-at.sql",
+      "bytes": 446,
+      "sha256": "977a643d822f106317ea985b6ef1ee75b4300f6dd4c17dd8ade4257d9b643f38"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-06-10-template-capture-env.sql",
+      "bytes": 360,
+      "sha256": "2f83b8035b2f7df88193313c53e939566c2d04072885ec7740d074c16b066780"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-06-13-template-last-used.sql",
+      "bytes": 1439,
+      "sha256": "57fd168b4119e26144bae6ffb271fd8b6ced3352b0038a30654fd56acb99ef07"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-07-23-admin-org-system-tag.sql",
+      "bytes": 3301,
+      "sha256": "b3653cf4e2c100af4f75923a4d30848980832a098ad1890ac18975a8dcaef52d"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-07-23-host-commands-live-build-index.sql",
+      "bytes": 2090,
+      "sha256": "30f0bae17988c073fac3ae1131380a6a27a5c57b60fcd00ff42b6c7c16452912"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-07-25-credit-ledger-indexes.sql",
+      "bytes": 2842,
+      "sha256": "5fd4baa62ed8b06d53caf404c22d9a260ae8d185180f24fb2b90581ec3bfa432"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-07-26-cash-delta-index.sql",
+      "bytes": 1799,
+      "sha256": "bf284aa6cd460ed1eca4f2acf2d8eaa6a55e690c961856ae41ff6512baeca732"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-07-26-sandbox-parent-index.sql",
+      "bytes": 1423,
+      "sha256": "9915cfc5328f8bdbdf1f4be52a325f80fce6bb0619fe5920d94e9f2b8d2e15b9"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-07-27-credit-ledger-payments-index.sql",
+      "bytes": 1995,
+      "sha256": "5b8a3b86ad988a6a46be019c1e32a960828f063bcc0238dd258408f83d6ed4bf"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-08-24-cas-gc-coalesce.sql",
+      "bytes": 1346,
+      "sha256": "94a30c1e2375a3f4e5111d3f243ca27e5847abfa299eebe1e61546debb7cfd3b"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-08-29-cell-peer-group-index.sql",
+      "bytes": 2387,
+      "sha256": "cfb42d65dc4f767f7146f55084d83c917687de6fc997a360e6a33838da958a5a"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-08-30-juicefs-driver-validate.sql",
+      "bytes": 4669,
+      "sha256": "e9d24b64dfcd47dc2be282285f925723e51face9c7e56482d6980c10d41d5e5c"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-09-03-sandbox-idempotency-expected.sql",
+      "bytes": 3096,
+      "sha256": "abd61326271bfc563760fb8280a8ea9329f7403006da88bf3ad3993f4c133a9d"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-09-09-credit-ledger-purchase-session-index.sql",
+      "bytes": 1387,
+      "sha256": "76efcae63e5deabd4d0a4a614fefd651822bef6294c6901aa30dc1c2037fce05"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-09-09-watermark-hot-updates.sql",
+      "bytes": 2743,
+      "sha256": "ef7f26cff33e0d725f2ece3768ec75d49445db7b6f84b93627efabc054f9c547"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-09-16-request-watermarks-time-index.sql",
+      "bytes": 1133,
+      "sha256": "171b76048ad6b5a8dcf7e50058381236822ea37fb7e779077c4ec41dd5e64dc6"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-10-08-volumes-org-live-id-index.sql",
+      "bytes": 1262,
+      "sha256": "15e64eb8cf4347946ffe9b05ce6394baa68d04b1f08c83a9882e29f1893fa320"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-10-14-sandboxes-claimed-ip-index.sql",
+      "bytes": 3136,
+      "sha256": "f0d24a739fd19ae3dfdae8568d1c03c7d6baf1937231dd043104d2cfee111fc6"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-10-14-sandboxes-internal-ip-index.sql",
+      "bytes": 2809,
+      "sha256": "ea31cecf3f9526ee8487a262bb9bc87c395ca994d1c9de681a426ce988fdedd4"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-10-14-sandboxes-lower-id-index.sql",
+      "bytes": 1889,
+      "sha256": "32108b9e59c9ba2a99a83fd3613975538fa5b995a5ab46efb0d349f8feb93138"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-10-15-sandboxes-direct-tcp-index.sql",
+      "bytes": 2157,
+      "sha256": "f2007fbdf0cff7c207d73f6dbcaacda1dc215619648611b74d117096d0a08cbb"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-10-16-sandbox-idempotency-replica-identity.sql",
+      "bytes": 1138,
+      "sha256": "01be81ee51fd040f2fe9e2ef45befa7c4db1d1a3086f077796889df6eaecd237"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-10-16-sandboxes-env-var-keys-backfill.sql",
+      "bytes": 1009,
+      "sha256": "66a03440a71b920a659e74b656a72c43df5dbc21278108b459c59f5c486338f6"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-10-16-sandboxes-live-disk-indexes.sql",
+      "bytes": 2979,
+      "sha256": "8dc486999d62b743d01c8742550ceffe6a1bbf6b7bc9cba902b0f59d19d8f9a5"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-10-18-sandboxes-org-list-index.sql",
+      "bytes": 1810,
+      "sha256": "aef5ac190300fd6828c3b1f6033bd53ff9b1754a21d227bda60fe95079cad844"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-10-22-billing-events-usage-read-indexes.sql",
+      "bytes": 2626,
+      "sha256": "9c5988bae7c109186be84db434bb98f537ba523e75d21ffc27e5c064625d1b1f"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-10-23-sandboxes-cells-index.sql",
+      "bytes": 795,
+      "sha256": "2f86bf545c0aab342ea92f5934225912b405141cd068ac340ea5902c9e49ed22"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-10-23-sandboxes-org-live-count-index.sql",
+      "bytes": 1353,
+      "sha256": "6e0c7b4a6e700ed0976b71421bcf71e53f85482f04b3fd0b5ce2e425ea517a52"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-10-23-sandboxes-worker-associations-index.sql",
+      "bytes": 1116,
+      "sha256": "ec08aef004065ae0daebe2f2fef450c406e28b0d9de77e7a75a6237ed0c5358d"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/2026-10-24-sandboxes-parent-fk-index.sql",
+      "bytes": 905,
+      "sha256": "8205cfe53552601eb156a32174756c26861dc6d8a78a3b1e93f77b2f4598daf0"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/bauth_cutover.sql",
+      "bytes": 7320,
+      "sha256": "7e335970fa375b04845e34f92077fe11d04adf663677ed3430a80cc31725f5e0"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/migrations/bauth_initial.sql",
+      "bytes": 3949,
+      "sha256": "58c4c7bf7e298b12311e12cd0344187284a49b9464ebf74504ff9e726126800d"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/patches/postgres@3.4.9.patch",
+      "bytes": 2184,
+      "sha256": "cae789485631bdbc972dc2f339a3494368b2fa1b23677ab93dc0bdb794bf381d"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/accumulatorsReadiness.ts",
+      "bytes": 18894,
+      "sha256": "9b2734f6f1f863726e9f87497863fbb7dceb60702e1d64babee9250526abecd9"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/adminCapacity.ts",
+      "bytes": 3700,
+      "sha256": "8408e28fe4194022b14bc7dbb5c8b3f419298324f48cd5415986d70715117f80"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/adminGate.ts",
+      "bytes": 5291,
+      "sha256": "9f3cdb6eca6f0f964893f59eb67d088713b94acadf304d6550b2cdba853b3f79"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/adminHostRegion.ts",
+      "bytes": 1258,
+      "sha256": "4293a11b6d798937d8af5c33ca6e05564cbffa61042095616bc070a6057bdaf2"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/adminMetrics.ts",
+      "bytes": 3686,
+      "sha256": "a2a22fdf0620faafd9b8c03db27e5ea911c60ad9a0270c15d80b29731ee17838"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/adminRegionCapacity.ts",
+      "bytes": 5701,
+      "sha256": "e514e4f60c3eb28f1c22e4834541396ba004fdfa238e1ce88e82536b5f2a4519"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/adminRegionOverview.ts",
+      "bytes": 2084,
+      "sha256": "3e6e121fa22f22cc9b85391fb23f0d21fc949f0f26730a5e63a152ccd4c2a050"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/analyticsCache.ts",
+      "bytes": 4770,
+      "sha256": "80c47ec720cac6dd1ec3b6dc90cd5620b0289841d01d3240a1f58c2b72377d6c"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/apiError.ts",
+      "bytes": 5331,
+      "sha256": "5b5f0cea64cafe5391af5831bcfaf6dfd41a6ad54a7dfceac6ab4300f8245391"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/apiOnError.ts",
+      "bytes": 10223,
+      "sha256": "a78ac7249c355b1e1c582da9b931b5b3cda00a2718dfa3f08ac07149b9340234"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/archiveTarballReap.ts",
+      "bytes": 23676,
+      "sha256": "0097b8aaba9697c2ea6021746d64906b3a71e216b34b8ee90b1cdf1c658e41b1"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/audit.ts",
+      "bytes": 17338,
+      "sha256": "330b3f00f657964cd377ec2d8883d5c602fa6591941dd90cf646b90ae77999c6"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/auditOutboxShip.ts",
+      "bytes": 5789,
+      "sha256": "acf8a3804a3c3d447ac53b8f32983692de41b35d43ed62613e17bcafa5e042c8"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/auth.ts",
+      "bytes": 40119,
+      "sha256": "db85afd13ce4c723247799d0f5310518e703b60dbaa06f00c2896a5ec1587331"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/authCache.ts",
+      "bytes": 13412,
+      "sha256": "e4daeb02ebcd4075547c58dd45f3288a5c1f1ea941679fc345346c6e8b9c7f31"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/authInvalidation.ts",
+      "bytes": 14183,
+      "sha256": "9bb7274efb395ec7c796badcd009b668e00433f4ef620459ad4bffba71dd2bf8"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/authSemaphore.ts",
+      "bytes": 6363,
+      "sha256": "a9a9c9de191ded33f1cacdba7cc4e45f31fce945ba8e5e24297ed7e6add161e9"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/autoTopup.ts",
+      "bytes": 87965,
+      "sha256": "58c563b08fc6fb981884b1f8e5df5fe0e1ad5839e24a97d9a3105859df3e8f4f"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/backends.ts",
+      "bytes": 6212,
+      "sha256": "39be1ad9db37af787b863fd838eb63bdae30c4ed6d8aaecb3e88fa40e79b2563"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/billing.ts",
+      "bytes": 103338,
+      "sha256": "125096b279e130f909e66952383cc1ded5146c9ccad038a2a8c12297f1fcd26e"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/billingAccumulator.ts",
+      "bytes": 9162,
+      "sha256": "05b5734e5ac7a19594ee52e7f8020b673752120e1936c73d93bebdb5f22393ab"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/billingArchive.ts",
+      "bytes": 37794,
+      "sha256": "e1eb6f295d7b631178ab5088dd67d77b5039c251ebcfc25cfbdaa63d6d121504"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/billingCutover.ts",
+      "bytes": 48837,
+      "sha256": "ea50ddf7b82226d91a4db1f9cfb0faf34930d4e9aab5215a5ccf6cfff152221e"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/billingFinalize.ts",
+      "bytes": 55603,
+      "sha256": "bf640024b8bedfea89799951dedb06c1b51f6d467d4122316206936d07a4e09e"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/billingGate.ts",
+      "bytes": 8514,
+      "sha256": "edf5e0945b5de3101ea36c3539ec39448e5003e4a1600933ef89301a31cfb224"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/billingGuard.ts",
+      "bytes": 6472,
+      "sha256": "408dd0135ca685c4a1da45b167694e3af236de7f891278d21d9bc7c397423d88"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/billingHealth.ts",
+      "bytes": 9731,
+      "sha256": "3d61bc0b296e56650a18c92c0069910e0d4e633797c4d282482d11bb0f9b20d7"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/billingInvoices.ts",
+      "bytes": 17093,
+      "sha256": "fa28d65e44ab4e19e38d10b8d67feb8d6c7273bbcc1f5097b887e5d5d78b0b07"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/billingLedgerGuards.ts",
+      "bytes": 10340,
+      "sha256": "4f767be2fdbc6ff2b071351c1977f734b1ca6f4b305037837b648e49873c5107"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/billingMeter.ts",
+      "bytes": 17094,
+      "sha256": "54458ec32dbadec446a1859b8f4de421a232ff608785b83d918d86dcb37100f8"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/billingNotify.ts",
+      "bytes": 27902,
+      "sha256": "198e119ad041263a0cb6b737704bcee66df7b349e4ae4c5efb93cb8905dada77"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/billingOrders.ts",
+      "bytes": 13272,
+      "sha256": "b8beb105c52d10c6d078f6ebd36c6b14d289aea591ff2d49a090f91ffecdb7df"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/billingReconcile.ts",
+      "bytes": 52230,
+      "sha256": "cbb6a385b23125127abf955b507a86c83ecf2ff8d6d9ade34d883c5a2ad57f61"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/billingSamplerCounters.ts",
+      "bytes": 4865,
+      "sha256": "fe821c1e8b735a01160679f5e83d05df4aeb9c9c453be1d8086b16538dec88c9"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/billingSegmentWriter.ts",
+      "bytes": 9636,
+      "sha256": "b2826de662dc935b7d7f6cb0f23edeb2bf2ba608bafd463ea079189fc3b3bea4"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/billingSegments.ts",
+      "bytes": 18381,
+      "sha256": "bd8fe291feddfe9a7e69477bc2cf24e8108e22d880be8eec50bd416896409867"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/billingSettlementShip.ts",
+      "bytes": 21405,
+      "sha256": "4c6c7e8f8b718974c00a63cc5209d40ab92983d04df60c2dea4db58742ff6c58"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/bodyBudget.ts",
+      "bytes": 20296,
+      "sha256": "77ff341b34fe9301f3fb927b33bcfae3e1ae05f4574da2d049dddac36d6d5ab5"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/buildMetering.ts",
+      "bytes": 6895,
+      "sha256": "fc5340daa6e5b6ef3942b09446194b2619fb3f11b797006795f2755b5ce3377b"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/buildOps.ts",
+      "bytes": 8479,
+      "sha256": "a10a5aaf3bb31606a864eda3cfd00bfd8b4b6c0d874a97610145a0ea975950dc"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/buildPaths.ts",
+      "bytes": 1968,
+      "sha256": "60a91c582b034183aca9887ddc3cfd37b7f351f67bc5bc1a7c99523db298cc03"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/buildRetry.ts",
+      "bytes": 30497,
+      "sha256": "31cc0cdb36a3e178331f6968a941ad5ab8916a401562b331a9333cf4b4489e99"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/bunRuntime.ts",
+      "bytes": 3597,
+      "sha256": "dba7dc98423e8449fad992556ca62544e298d7ab53a699771450ecd6b4e1ab1c"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/cacheConfinement.ts",
+      "bytes": 2182,
+      "sha256": "82e33f0fedce5d2f4c5a5947af4340228b23c07a82426624d048a8a2527e4b12"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/cacheGrant.ts",
+      "bytes": 8972,
+      "sha256": "c758871e98623f29ff59aeb95db11bccee8f60d74f9df29c3a2eee8fa18cb762"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/cacheLiveset.ts",
+      "bytes": 4280,
+      "sha256": "ed9a8472aabfc7921534767a11db42355b4a489ae381cb4781e40b5d884b01db"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/cacheNodeInsight.ts",
+      "bytes": 14756,
+      "sha256": "9d862e9a8ff00aa83f13c46925963564611fc0e9fabcc43878c75076624c28e0"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/cacheNodeStaleWatch.ts",
+      "bytes": 9051,
+      "sha256": "5babe22ba6d0afc54940339421347751cecfb70e5874b330f65a8fc77c651b39"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/cacheTopology.ts",
+      "bytes": 9227,
+      "sha256": "4c68fb95b7cc8c953e56864ccf4c9b0a507d704c10866285be7c6727ee999000"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/capabilityLoss.ts",
+      "bytes": 3132,
+      "sha256": "d07b37aeaf3fdb2171836dc1dbf76b2aed2a1f795d307cda21f719eb5906e8e2"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/casGC.ts",
+      "bytes": 135657,
+      "sha256": "47e67a57974562be09c395f38e2763c6a523c8156e99718c9c1a0299cc2da207"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/cellPairingWatch.ts",
+      "bytes": 6371,
+      "sha256": "baf426888a3342c45d962dae0384bf802471e3099ab01b9de67052d2dc599c1f"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/cellStates.ts",
+      "bytes": 8430,
+      "sha256": "be02239d09fb6685e01fedeae5fe7de1ae1bc3a3734313c436f3b4764cff7931"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/cellStorage.ts",
+      "bytes": 11804,
+      "sha256": "d3c204835a0d598b2e26444607c4914477177bae1f756c8ae3e7e37a72a180ff"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/claimedGuestIps.ts",
+      "bytes": 2792,
+      "sha256": "b3af5b43f238a3af193c7ccc9fc3380053a040f18466b0264029afe184a6e084"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/commandLongPoll.int.test.ts",
+      "bytes": 13961,
+      "sha256": "da5d8dc59dbed405a8009149bad8e03aaf3d80d6ca9c5b495c107316484d1057"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/commandWake.ts",
+      "bytes": 9794,
+      "sha256": "e8a7f793158c20904ea40ecbf968c61a8753b71ddfe8809019d4f432e8d13a32"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/config.ts",
+      "bytes": 217125,
+      "sha256": "ca289d0afbcc0c28307c1c4f10d8546aec59c3b6de76be470456232ded76e2ac"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/cpRegion.ts",
+      "bytes": 1279,
+      "sha256": "322f88962680cfaff4452adfbeee052fe53ef831e09a328a1b0bca39db2b1cd2"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/credits.ts",
+      "bytes": 24765,
+      "sha256": "6039afdfac400904fdd7514881c793afa6d517e5620afe93987dae2dc6a0f916"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/crossRegionProxy.ts",
+      "bytes": 21090,
+      "sha256": "49e9bf33f98dd8de5cc41207f68de88805f137d4d8624bd3865effd273b4f853"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/crypto.ts",
+      "bytes": 1139,
+      "sha256": "a19f22c65b4f273f751729241b1a09e109d1283bdd383d9d58578c73fb008c76"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/dashboardOrigins.ts",
+      "bytes": 4755,
+      "sha256": "c9c74558abc4460c6dff005f497fddc5051d08521dfff6b7d263366688f95580"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/dbErrors.ts",
+      "bytes": 8705,
+      "sha256": "c111392dc7fbe6bff39b0dba8ae6a4b1811048f795230641aef95c2b458dfdca"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/defaultTemplate.ts",
+      "bytes": 3936,
+      "sha256": "6508116c02273115d3f9ac9fdd10d2601ed73b3679ca4367656f30c893724072"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/destruction.ts",
+      "bytes": 17206,
+      "sha256": "d806374cda473131b1fdd59ab0830b61a0d1b239ae4b1b92a0340e945aea04c3"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/directTcp.ts",
+      "bytes": 5526,
+      "sha256": "c7c75766237f1a8da4ff04148e73fca98626b56114baad6cb4ec8370eb96adc1"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/diskGrow.ts",
+      "bytes": 11298,
+      "sha256": "07c1921a5ec43be18c5b77a9e12be9d6b490eed10e8107ea60ad01c1328c2c6f"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/drainArchiveBackpressure.ts",
+      "bytes": 1971,
+      "sha256": "7e3ebcfaff07eecec2d0456f8b6132b4ae1269c5f5dee01527375033d68debd9"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/drainBody.ts",
+      "bytes": 2576,
+      "sha256": "91eb43a418d0356c5a684a3965d4f12e7ae58e934f4bc5117cdebc0108d18987"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/drainTargets.ts",
+      "bytes": 2091,
+      "sha256": "49676991119b6b45e56794b31da7e4f2d263ee4b14d1500c8d753551b81a8469"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/egressMetering.ts",
+      "bytes": 13369,
+      "sha256": "0c3d180b32063e31591abcb9fc4ec6ce1a0e4e0f3fd9ff51848f97a42316c1a5"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/fileUploadSpool.ts",
+      "bytes": 34831,
+      "sha256": "92b799c311973d08145df91ff977346c71645fb7a54e9c65c0debc532de55519"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/guestContract.ts",
+      "bytes": 2970,
+      "sha256": "485500d8e18e0fffa23ecfc7d4119b4cfe49d607cd6c03a3f7357f7d5f2f2cfa"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/guestIpPlacement.ts",
+      "bytes": 5568,
+      "sha256": "6bf3231e3f7716bd04a622200525e941613e4868222c40aa1e1851b7ce7590be"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/guestKernel.ts",
+      "bytes": 4808,
+      "sha256": "d565d657b1201305694a60e86bb4d2c9c6a09e57a2552b5e6c8f0c5f209931f9"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/guestKernelVersion.ts",
+      "bytes": 2462,
+      "sha256": "9c82fde6ba5000610d7d75f6c0d6fbd760aae4abd2168f59ca01d3d82e303fbe"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/heapHolders.ts",
+      "bytes": 4790,
+      "sha256": "1c2270d093f4c8ffbc246749432fd37c4bb8c160c869ebc96e596bad60bbaa0d"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/hmac.ts",
+      "bytes": 2296,
+      "sha256": "8e33f8cd37b3cc02fb661e0cb2ca917f557bb2e6e81aed69d6cf68d0992c7195"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/hostAgentRestartRetry.ts",
+      "bytes": 11996,
+      "sha256": "f58b6c40653224041787265bb0993a1f68e99f5e49a50430a0a2630d9d482425"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/hostBootstrapAuth.ts",
+      "bytes": 4496,
+      "sha256": "4dccde5713a4024810a27896742daf1f87a80bdd9e754f19fd80b15d57e1b2c3"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/hostCasTierStats.ts",
+      "bytes": 8520,
+      "sha256": "d317f4974b40f80c29c918ff8f424e082e6900fe6beb51174583107af2311a85"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/hostCommandClaim.int.test.ts",
+      "bytes": 9819,
+      "sha256": "a4c1c8494262e8ef29b52abd4c9d55cba2316ec5aaa6f5f343edc1cb60c87e51"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/hostCommandClaim.ts",
+      "bytes": 5096,
+      "sha256": "9f57b70f95786ce00f18745ed6e183f4d3a46ca0f83e61d5494b6a3fdee7b17d"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/hostCommandPolicy.ts",
+      "bytes": 70166,
+      "sha256": "0ead4a7495d8445c6824d5945b52cb4209c99d817eade33a33d3d51094933687"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/hostCommandReaper.ts",
+      "bytes": 3220,
+      "sha256": "8a779e3058fa00ac24a6b5fd7539bbc8c7ecf1293799f445339492e022cbd97a"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/hostConfinement.ts",
+      "bytes": 9733,
+      "sha256": "16864e0a4b0c8bf21fea9ae0795ae91000d7ed66ece8c99d54cf9b94134757af"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/hostEvents.ts",
+      "bytes": 23698,
+      "sha256": "7aec8e3c1022b2c49d0dc3f745be070f08b219dded832a2a659b6a7e3c3fa980"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/hostHealth.ts",
+      "bytes": 22971,
+      "sha256": "fc7b762fe77779df915b233d3a7659a9b1e9669608b45f79f59f009ab1cf085c"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/hostHealthKinds.ts",
+      "bytes": 1557,
+      "sha256": "95352133b0ea032d88ff74919ab90020a3e6ad0cc892c4c9beac850334a7b9e5"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/hostInstallArtifact.ts",
+      "bytes": 1026,
+      "sha256": "6238a12bbfd38bb94b77735f2b657e9a970aff3e0ba5c8e73afbc89db2cd8c28"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/hostPools.ts",
+      "bytes": 5338,
+      "sha256": "a67c448fcb17db6ecdbe70e0fe3c5cf0edded0fe26f5f69fd85de05981d843e0"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/idempotency.ts",
+      "bytes": 1681,
+      "sha256": "f679eebc64307e897558ed2b01299f111f1300bcf65ef99c5bdb98e8633da0a6"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/inferenceBreaker.ts",
+      "bytes": 6814,
+      "sha256": "a420cd3025d6ea8cc37d237bd652f9c1b34dc09dcb59ebef360c77329ae1606c"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/inferenceModels.ts",
+      "bytes": 17150,
+      "sha256": "4161ed3cda58ee6558e11d925cbac8c805f3752f982e15205d398c8524683ddd"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/inferenceRequests.ts",
+      "bytes": 4452,
+      "sha256": "47466faafe979850a6e1e3aeb7434c393a1d42bc3cca9f020082b1bbbfd6de4c"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/inferenceWarm.ts",
+      "bytes": 2591,
+      "sha256": "ee192381c79cb92e440d11bed80732bf2cef750f96fa14f1fa29784aeac00449"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/inlineTemplateName.ts",
+      "bytes": 478,
+      "sha256": "26f1345b61df5729683ea0cd49f6bbb268301952cd403b371e69934a5f921c9f"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/invites.ts",
+      "bytes": 6747,
+      "sha256": "59d0855ea15d51bd99d74e9c266478e34c86b26546da5fcb68003212318a3a1c"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/invmAgent.ts",
+      "bytes": 98550,
+      "sha256": "bea121e38d6753493fe7d54b668f06cc5d55ce30149d54217c14d4b4d5279488"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/invmAgent.writedeadline.fixture.ts",
+      "bytes": 4547,
+      "sha256": "b80268d56475fa0becd7374cbd8bb1446845998c92f665155a2e54d86c4b503a"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/leader.ts",
+      "bytes": 10040,
+      "sha256": "76d31d575ec78a9fcc7b8a41b3b1edde117399b412cd92843f99b9da4b29fdb0"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/limits.ts",
+      "bytes": 1974,
+      "sha256": "8c073841c2b911ff19d8ca09e39ecf2eae4539fa8b05e73f4a10ce12f27403ef"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/mcpHttp.ts",
+      "bytes": 2280,
+      "sha256": "734ca6774fd50414b416839dd6b97575b4ea9f86494b102077097578bf5fb1ef"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/memoryAdmission.ts",
+      "bytes": 8792,
+      "sha256": "50ae2b23d0aa43439ac59781f23e9c18e5e39e928edfb2fd8de490ba4c050fdc"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/memoryWatch.ts",
+      "bytes": 61521,
+      "sha256": "806bdcc5fdadada5831b36f0dc22b58547905f90caaf42d30c56414cb74f3adf"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/meterCharge.ts",
+      "bytes": 5167,
+      "sha256": "190b26c2ae288f441da22af107c09fcd7432c4b7adc244ae817dcd4bb3dd58bc"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/migration.ts",
+      "bytes": 44495,
+      "sha256": "d087aed8664e46a56e14759b2b3b67d42013db055a89c25bebdee49175006f2d"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/oauth.ts",
+      "bytes": 13266,
+      "sha256": "c32d58f0be7ba91b6704330699d95608da0a42ef29f0a35cbb413b1d7b76d8bf"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/oauthRegisterLimit.ts",
+      "bytes": 5860,
+      "sha256": "bbcefd323519e7279aa7b69c1758ad21ecb8695d2861e49f7598b39a25808204"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/observability.ts",
+      "bytes": 10963,
+      "sha256": "2985d980eab91ed1e20e3a5a88d2bfdeecb83c7165077dbbdf8f4b861ea0a8a5"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/orgCharges.ts",
+      "bytes": 7489,
+      "sha256": "ffa11d038865e4a8ab29d39cc22954dab0a256fa855f13bd9aae377f8db4db74"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/orgMutationLimit.ts",
+      "bytes": 4230,
+      "sha256": "40718129b9f10ce7f3148e2374832d96292aa1e5b341625a129f91614cc7cd29"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/orgSuspension.ts",
+      "bytes": 4613,
+      "sha256": "ed1b2a18c4135666df6a98d3cfd9f25e30a9928e43924acc527d67de688be9a0"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/orgTombstone.ts",
+      "bytes": 2972,
+      "sha256": "823ad9ef06af0cd9e7c568d55aae7c1abcb2a83b40a74789c94a333bf04857a3"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/orphanBackups.ts",
+      "bytes": 20299,
+      "sha256": "36f52aeb2fb5433ee2426df5616ffe694990c088a913f25dd582d2a048176acd"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/paymentMethods.ts",
+      "bytes": 33133,
+      "sha256": "18f99ade9c611f6b060d64c7bb36af3b72b91e25cb213c7d84d11402d3b5d4f0"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/payments.ts",
+      "bytes": 43089,
+      "sha256": "4be0ab29b94a73790c7020a52c1b34c9cc5913dee47510e5b9a62da125e45997"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/paymentsSql.ts",
+      "bytes": 5756,
+      "sha256": "82baf463cfc8f48b0c8ce2967c6cf3ced83b92501da143eb7b2f80f3cd4d2d8a"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/peerGroups.ts",
+      "bytes": 7247,
+      "sha256": "614a469bc1b79f9b9c9209cf34231635856f1fcd54a602eacf2a9ef06ab19ada"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/peerReplicaPolicy.ts",
+      "bytes": 5966,
+      "sha256": "5ca999ed018c5ae545094d9459a8b31962b661e45188b137a1442f5cc62263f3"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/peerWake.ts",
+      "bytes": 7692,
+      "sha256": "9254ae8cdfb96f5dcf05bb4c73388124f7c20c7c27d0ad83fe7f60bfead839d1"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/policyApplyGate.ts",
+      "bytes": 3658,
+      "sha256": "ce90587a149a6beaf99e7bbbb9bfd7a41b3e3d70d73187e18cbf540931cfcc63"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/portParam.ts",
+      "bytes": 483,
+      "sha256": "3dcdac12b3e6a8afd10c46262a5fc7cb82868994c0c64529dd50a4802f656593"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/previewRevocation.ts",
+      "bytes": 1682,
+      "sha256": "19f040104e52f3d071616afcdd3c449b7278b159af1805389fbe9b512e91f42d"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/probation.ts",
+      "bytes": 23032,
+      "sha256": "72734514af6d7b8cb87f3a0f7df6bce0a086ef6e224a416d27c3ae405b939ee2"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/procIoAuditFold.ts",
+      "bytes": 2585,
+      "sha256": "c349058657c953aeb5b3d4185f9aaf63b518f568e06a2ffb2cbca2ca81529432"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/procTail.ts",
+      "bytes": 4977,
+      "sha256": "a8d4dafac1122b46fb29bd45417ac1aa3897a2bfe6f2d876e372938ef59ddd4d"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/promotions.ts",
+      "bytes": 8169,
+      "sha256": "6070cf0dbc71bf9f4265e72f7bcc5549c45aa3986af89fc117b4c7ddffbf3696"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/proxyAdmission.ts",
+      "bytes": 6552,
+      "sha256": "cf87eec60fa4e15e96c03606bc0546b7ec371e6afd3e792d665a56f4df41b7ad"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/publicCapacity.ts",
+      "bytes": 3810,
+      "sha256": "a5df77ad854cf50a21d13c3acb3650f6f6cf285731bd7c132d699144ca53eaf4"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/rateLimit.ts",
+      "bytes": 18183,
+      "sha256": "a13f8a58d0bc9d82ecb4b793e30fff06a70b2df63d2c94c435ca3f12936b9e1b"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/rebalance.ts",
+      "bytes": 11891,
+      "sha256": "703339feebfa960864683ebf4d2b52e07604f09380b27f0ac3eb928f1a357a77"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/reconciler.ts",
+      "bytes": 370925,
+      "sha256": "e1de16e4335017ec8cc45c09dfd6d6f70acb35f49e39a78a79a8655dbbdf8200"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/refunds.ts",
+      "bytes": 57307,
+      "sha256": "43470efad0b3b4bd256e8d92e9bfc154667e0a052d627221fd83073dcbd55873"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/regionFanout.ts",
+      "bytes": 12449,
+      "sha256": "fe70215b92504d76c682fe2fb2ddc484c4d5e97201084a34ae213001795000b3"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/regionHealth.ts",
+      "bytes": 8874,
+      "sha256": "4a638118919cec27de0303b3523ce18fc48c08f34f7eba1a97458da63a42f770"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/regionSql.ts",
+      "bytes": 982,
+      "sha256": "4773db3981c49f54b88aed240a25a122c50c75c79b93009e33b2075baa8b1fde"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/regionalCreate.ts",
+      "bytes": 2161,
+      "sha256": "da507dbf9f7e52f500d805baeed42cd39cf7eeafac1456705cbc1e7c19adf0f6"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/regions.ts",
+      "bytes": 10025,
+      "sha256": "a945b94d58966ca63bbdb2187b8d67e51194662539e5f8fca81bd71ce91c74bb"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/regionsDefault.ts",
+      "bytes": 2574,
+      "sha256": "02a3554b7c4ff5133bdac9eb029ed8faa43ae8b703ea4a80cba497687d1451f0"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/replicationHealth.ts",
+      "bytes": 9654,
+      "sha256": "c1760056aa41ce983d3cea49c5dfa811d41c1dff57df43f4ec181a33f85e7b36"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/requestBuffer.ts",
+      "bytes": 13136,
+      "sha256": "ce8539c69641ca1dad6c92fb38d27595e2dec7aaa38cc041fe7b5c0c2c380ec0"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/requestMeter.ts",
+      "bytes": 21365,
+      "sha256": "6d8497fcee0bb4020e896ac676984da4adc82e2319179e4e1f0cd3d32ec93bdb"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/requestSettlementDb.ts",
+      "bytes": 3575,
+      "sha256": "8684e3610865f396517d2160f78c717bda081e00e2e665798fd66371c5d14de2"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/responseStream.stall.fixture.ts",
+      "bytes": 3302,
+      "sha256": "9eb1de62dda30840348d8f03b00fb61143792ed0b7b17baec0e403d28b836683"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/responseStream.ts",
+      "bytes": 9045,
+      "sha256": "2f78bc9a144a1c6c8d19ec77093f4f5b0cdc7f5de0151a9adad45bd47d221d64"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/restoreColdFallback.ts",
+      "bytes": 3445,
+      "sha256": "324f24273f8d75d3e73bd95c24e92f45334d0712230f0ff4ae8770d136e19b12"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/runtimeGate.ts",
+      "bytes": 9203,
+      "sha256": "29f924afe00d2d668889ebe6c1534f9c412d6fab643246ae5cc7df38488c1e3b"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/runtimes.ts",
+      "bytes": 20115,
+      "sha256": "fe54183c2f2d8846808f6341121a676363556dd660faf552e0028e0ee34c00e8"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/s3.ts",
+      "bytes": 5687,
+      "sha256": "43e853d7125e73aec27fa7e5c01569c9da7592f4843c8b9461e6233f5f060ce4"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/sandboxArchiveAdmission.ts",
+      "bytes": 3527,
+      "sha256": "6d6a6b77df81387b29e0c1baae24b148b0b07bf532ab38073b93bbc01f97a783"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/sandboxEnvExec.ts",
+      "bytes": 2968,
+      "sha256": "97ef7407762b6f6a6d3c33dc17a02d6b673004562ad3c2a869e83baa582ef5d7"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/sandboxEvents.ts",
+      "bytes": 6918,
+      "sha256": "4e277a576dfaaa222e3aef030992c41d30b8d7633b497633e54f4b7a87802de2"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/sandboxIdPath.ts",
+      "bytes": 2181,
+      "sha256": "30c23d5453bba4416688a3ed9cffa3db3d11580603288b4f016eba677c30b2d1"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/sandboxLogs.ts",
+      "bytes": 5918,
+      "sha256": "99e343d85a75f9bac27f6e5fdf487ff7d676750a4dbf6e384ce27b2236dcd874"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/sandboxProxy.idle.fixture.ts",
+      "bytes": 6359,
+      "sha256": "245cfc78210269417f4e7b45f9be9478eecc33ee150887f10f90bb58046e7151"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/sandboxProxy.stall.fixture.ts",
+      "bytes": 4204,
+      "sha256": "bcdf636f831a015a603e5552c1017daf2bfe785a43ac42c05bb92b50d60f0513"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/sandboxProxy.ts",
+      "bytes": 73504,
+      "sha256": "0b7b005238da564862016ba8ca87d5896c4797959d6728adebe74e6e0fce3290"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/sandboxScope.ts",
+      "bytes": 5213,
+      "sha256": "cdbf9e7fd2da0ded889a6ca4b3c204bfbd13a537e39c6af7c1980b96ff80fcd1"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/sandboxStopAdmission.ts",
+      "bytes": 2747,
+      "sha256": "e238b813b341b6f99e2be091ab625fb8eea7bba7c28b2e379ec68f46a3433367"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/scheduler.ts",
+      "bytes": 85598,
+      "sha256": "59ba90859c8f5f8c44da60362a7b339444df92f4db31d2e82257096ec1d88273"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/schemaDrift.ts",
+      "bytes": 3342,
+      "sha256": "558acd96531362a46361f9353c0af5c79b6f915fdea289c4311595a9059ce7f9"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/scopes.ts",
+      "bytes": 18306,
+      "sha256": "d46756930d1e0d053c900fcd0fef8f514e60cea29fc1acaf9527441b2031fe1b"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/secrets.ts",
+      "bytes": 4372,
+      "sha256": "9eae0a0acac0ef8a0a19fa1ff45553634dcaf5d004ab79bfb613fa3a038e7937"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/seedBaker.ts",
+      "bytes": 53297,
+      "sha256": "93c61f72b2a65eed4b4a2011574635f888d889e2b78f7c7a2ba494361c7f5f3e"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/selfHeal.ts",
+      "bytes": 39421,
+      "sha256": "827cd3400894833fa0359096001aab707e6b23bdf3af0a0e3f58596a659f19c8"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/server.ts",
+      "bytes": 237730,
+      "sha256": "181bf3964c1f893ddf561be676a2e0ab9e0931c5a6da2e09681e283c4c9f12bc"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/sheddingBrake.ts",
+      "bytes": 10152,
+      "sha256": "b194f92ca0d4663cd695f0f434a59ade5e3e768e0622bd57b9232b0eba68a35c"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/snapRepush.ts",
+      "bytes": 6131,
+      "sha256": "54ce9aaa4753cd2a7db1d135238621dd56e9ca28425cfcab397ac8b4a0abe19f"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/snapshotMetering.ts",
+      "bytes": 6155,
+      "sha256": "ae1f44eb42f7e7a6124422d7530c33d9d696185e0f6afcf499c84651503ff92c"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/snapshotRefusal.ts",
+      "bytes": 1538,
+      "sha256": "08e3bb54a1e85224609d729c700ea82c738c63fb5f33e44b069dc2b5df3990ce"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/snapshotSig.ts",
+      "bytes": 6899,
+      "sha256": "d7b161d3a571fe2883991bddf3631f486ae5e19c90e5eb4605bfc6c5399d8693"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/socketWrite.ts",
+      "bytes": 3091,
+      "sha256": "28700e792d2559cfe45c0c5c6086c0b3f3e100435b2c6fd39caa29fe89144d63"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/spawnAdmission.ts",
+      "bytes": 6552,
+      "sha256": "ea05699798f793614574efeac4b16aab883d5eba942f27ffa1a139736a11022b"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/spawnInflightGate.ts",
+      "bytes": 6167,
+      "sha256": "6c22f458339d55970fb23b40ff895b8808a82c93ec56af7040c89228cb5aec62"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/spendGatePolicy.ts",
+      "bytes": 5840,
+      "sha256": "6e861ccb9b0d83ee3771df30061f75bd3bb5afbc9a53822dcf317130f97b4170"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/spendLimits.ts",
+      "bytes": 38073,
+      "sha256": "bdb44e5e89c864c67b4e827dbc9f9b190c66dc4053b6d8605d1029be8fe6b99a"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/stalledTcpClient.fixture.ts",
+      "bytes": 1892,
+      "sha256": "a338ffbbb6a1e32be85d88c0df430c3ed13254ee69e5f42f9ee703a5c5c7cb70"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/startAdmission.ts",
+      "bytes": 10112,
+      "sha256": "080f8619ed6c8a1f673cfd1247f2f8a136db59a442f212fdc06541d3daf9ffcc"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/startCapacityRelocation.ts",
+      "bytes": 3407,
+      "sha256": "0321712f380b51a9887a4f0fee9a150fe8dd32d0b0081626561431145eae8ff9"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/startRestore.ts",
+      "bytes": 3227,
+      "sha256": "4bca0ec9bf842bd4782a2aec98618159c2b76710e142471cc794681dbc77a845"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/status.ts",
+      "bytes": 22204,
+      "sha256": "a04c27c9e847761af2eb7c1a46830aa6a2b1fa6701ad9920e57e12827304a011"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/storageReclaim.ts",
+      "bytes": 14746,
+      "sha256": "9e298d3facbbd5c450e49b6186af1d6d6d7b887684c33e42491628d0a987d37e"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/stripe.ts",
+      "bytes": 1354,
+      "sha256": "3cdb89b74bb7a6e19c50c08c72ff3c5c6993fe77fc3b8270ef1e4f172f47e507"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/sweepFailed.ts",
+      "bytes": 4344,
+      "sha256": "86b2671cf912648f9540ada72b436a1c7b9b986698ccd4a941335b7b11c12b31"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/tcpExpose.ts",
+      "bytes": 5043,
+      "sha256": "831803db90918f89c58463ea5bcaff2f3b7c7b09034ac2d45342a2b60c09a748"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/tcpIngress.ts",
+      "bytes": 16255,
+      "sha256": "f0983a1436bfc39351a784b6dc4cd413ab1548425eb39c986126005fb20c84a1"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/templateHostPin.ts",
+      "bytes": 1737,
+      "sha256": "1c6238abf544f8a82776e20c812edb282d901d11cd2f63f41e3dd340a2b9a0ee"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/templateHot.ts",
+      "bytes": 1591,
+      "sha256": "ad051e1ea91e85b07a6801f4337a4586a4d981b04130087b352dfddbe51253d2"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/templateNames.ts",
+      "bytes": 1447,
+      "sha256": "5fa6c59645049c74d9846b9e8148b138cdbee8949c69509c6952d4664686fa6e"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/templatePins.ts",
+      "bytes": 3230,
+      "sha256": "ca193aa50efaa10014154153c4c441c8affc386e6a4ab04b613585b70eb8d2bd"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/templatePrewarm.ts",
+      "bytes": 45351,
+      "sha256": "1df27202c7804f0b87d85fb1bc21fdbcf1477891429c6c3431c15055a8f74307"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/templateResidency.ts",
+      "bytes": 34830,
+      "sha256": "54aac17187253d02367abc3bb1c3bc394e6ccc13a09ed6d6115d884b23978080"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/terminalPreflight.ts",
+      "bytes": 1816,
+      "sha256": "3fe0aa595b69c18f1fc0cdae07c4ee201579dd4ea375a2582b97dcf661fe9d3f"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/terminalUpstream.ts",
+      "bytes": 4339,
+      "sha256": "d01276d4ce9657e3afbcedd5654c8e965c49cf101dce596fc17e897fdf84bce8"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/tierUpgrade.ts",
+      "bytes": 35180,
+      "sha256": "772c303231e370fa29238d83591fd6ee1af8caa9b2b247a81f89ea21a9159800"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/tlsAsk.ts",
+      "bytes": 1207,
+      "sha256": "fde67b8f1874855bd389062296278ab82912484fb9aa350983a6f29d65f8c743"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/usageSource.ts",
+      "bytes": 19130,
+      "sha256": "e48246e7eb0dfa3e481b441aa197741a21cb0622dd0576d49794ac8206d9493f"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/userSpendLimits.ts",
+      "bytes": 24092,
+      "sha256": "c5b0b2823e660896eaaf07acda9366f4588a52dc1282d420afc34436955d7684"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/verifyEmailGate.ts",
+      "bytes": 6994,
+      "sha256": "f964cbc7adfb9fc727064b1307d1bb9817095c56341ddcf7a8cde5b778fed413"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/volumeMetering.ts",
+      "bytes": 19011,
+      "sha256": "09a5c4eb4e2f1de71c391f374df076e614abf0dad8e113de8bb65931e83d55a1"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/volumeMeteringUsage.ts",
+      "bytes": 11279,
+      "sha256": "d2e637f1995c9decadb53138059d695c25e7183677be28dcd7f396ec28bdae43"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/vsockCa.ts",
+      "bytes": 1880,
+      "sha256": "4dd5a3e644afb1e2f92cc3b63899d2fd465f402b7ead689911f68dbde800652b"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/webhookEmitter.ts",
+      "bytes": 21709,
+      "sha256": "369635a1122e80f90da7b809fb2652bb4dc0e253c0e77854f6f0160804146e89"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/webhookSecret.ts",
+      "bytes": 5608,
+      "sha256": "d091749170799254bf39f0d94f24452b94f1962beeea39acdf8a9b7caf935076"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/wedgedSandbox.ts",
+      "bytes": 3501,
+      "sha256": "756f061216050e5169742e1b37912c96d0a1ecc0dcc217fa8bcb7dd6b3ac191f"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/workerFleetHost.ts",
+      "bytes": 2591,
+      "sha256": "bff471681f96e7f7ab43d5ceb7feac66e966bdaca8d0ccab93519732728367bd"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/workerStorage.ts",
+      "bytes": 19805,
+      "sha256": "c3ca8333036ae6e6d13b057779d08689983bf992cc953f3b185dfeaec7ea8e50"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/writeGatePolicy.ts",
+      "bytes": 2303,
+      "sha256": "352267e0a8964fd11d4f0180cb0deef55b78a3edc3fe6acecff3d5dde69066fa"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/writeLimit.ts",
+      "bytes": 4897,
+      "sha256": "6cf1d1bdf3326981652990f9499149bb6d50b398a7b35326f3e18a6c439d266e"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/_helpers.ts",
+      "bytes": 6634,
+      "sha256": "0417a61e9919d6731ddd876638c1151b108d0bdd4b041ae459dba6409e14fa8b"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/admin.ts",
+      "bytes": 182695,
+      "sha256": "855c1b0c5be6f30d06dcee544c2069def79df363fd13fa8cfb23a1fe21360c2f"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/adminInference.ts",
+      "bytes": 11921,
+      "sha256": "d484d904eebd99164b2818074650b87ed1b08507a3b65ab1a598e0372e75590d"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/apps.ts",
+      "bytes": 35517,
+      "sha256": "fe812c81a9a54971aed6a8f1fb6ff5bed03872793cea58dfe37dce22cd398983"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/audit.ts",
+      "bytes": 5468,
+      "sha256": "c602be8cad5a5e3b7cfd3fe3700160102d402e1e823e08044d9a447d6cf100a4"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/auth.ts",
+      "bytes": 66905,
+      "sha256": "aab445ce3284f9863647042c2ad5da6d056377a04ef0e5e2ccf3e511bfb28bad"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/billing.ts",
+      "bytes": 76500,
+      "sha256": "08666aae0a9ae6b42a8839343a1479f938c031421474325c0d4ab73323073897"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/cacheNodeRoll.ts",
+      "bytes": 4875,
+      "sha256": "4a2dded50b16e3a38ba5ca1321c68bae53dd714656a2736bb5a6a6ed900d3959"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/cacheNodes.ts",
+      "bytes": 114183,
+      "sha256": "6bfe8f7e82082fae351468d41db76dea1adedfd2d905ed4a7e0b8236f20e592a"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/cgroupIsolation.ts",
+      "bytes": 1911,
+      "sha256": "700e60b7929851475699104e1bab6f899c8b06413d934ffbf070eb83eb4d0356"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/cluster.ts",
+      "bytes": 59006,
+      "sha256": "463a718946562ac56df1b2b8dd2da8bef771cd48bfbf314407556c3571562dcb"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/contact.ts",
+      "bytes": 3006,
+      "sha256": "317e94ab0b464ad4d891cf5e9a773d0b02563c68913558ddb2052390fae8842a"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/egressCidr.ts",
+      "bytes": 3196,
+      "sha256": "800e71877d7c005b51f0a2c759d2fa96547d9dd119f734da478c91fd5f9f81d7"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/guestFileErrors.ts",
+      "bytes": 3656,
+      "sha256": "318e7545b88c2199c774a369b936f5d0437eb3706acbb124f5925a187ab3850e"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/hosts.ts",
+      "bytes": 341218,
+      "sha256": "f5dc011dd87657b52f6b618b2136554a048cb38a0861dacdf2cdb2fad09f7cf0"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/inference.ts",
+      "bytes": 48369,
+      "sha256": "cf4a1c85d45fb25bed25a24844af0c9b1f46f286ed273ec92fe2c21133a469b2"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/network.ts",
+      "bytes": 61367,
+      "sha256": "4a6ac92bf38f2611c269fb44ba598e99204d352a8e0f7bc751626ad15cd365f3"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/paymentsAdmin.ts",
+      "bytes": 15934,
+      "sha256": "f3c4032c09eeffd1f370473998ad68c54a7ff428802fbda3608b11307541b356"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/promotionsAdmin.ts",
+      "bytes": 11422,
+      "sha256": "d808d35eb1615d1cad56b2f92b2d1575a290d50c626b4f38251bc757ccb2b089"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/providers.ts",
+      "bytes": 10090,
+      "sha256": "8aac9cf0747b989621c1dcbfbe0ab01dda07bdc8bd5a36094fa3dfccfe7eeb40"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/publicShape.ts",
+      "bytes": 1251,
+      "sha256": "23f14c5debfec40211c45cced33b8a8441237c3c61ff4a2e0825ca9f38250e56"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/sandboxAgent.ts",
+      "bytes": 19851,
+      "sha256": "475d8fe41b33d51735bf6ea8da8a7f08e800b559b9fb45a8dab70de98d9bd5d2"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/sandboxSecrets.ts",
+      "bytes": 46957,
+      "sha256": "ed1263a0aa20273c018e4a4f85d0871c02cf7b96fd7340d0a39ea0613d13dad2"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/sandboxes.ts",
+      "bytes": 542293,
+      "sha256": "bd8f066fcf8f853012fa756b90692894bc22dc9dbdd22ff8bcf4bc92bda9dbd8"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/secrets.ts",
+      "bytes": 84008,
+      "sha256": "8c7cd0b70ae76c5a9d6b33b1677fb1dba40d13ad0749f2a4d5efd654c9109595"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/sedExpr.ts",
+      "bytes": 1367,
+      "sha256": "0dc86f413539f751a9cc080cfbd1721a27355891483b5f18d00566c5696234fa"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/stripeWebhook.ts",
+      "bytes": 34629,
+      "sha256": "55f60667e83e4def4cf219ca988b57e253d4a0c8288bc34156e22bcfcb0f8319"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/templates.ts",
+      "bytes": 98988,
+      "sha256": "9c9a0f02b921f776669d6054466919a1f0435d69fe4968676c0c60bc229a63f6"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/tierAdmin.ts",
+      "bytes": 4029,
+      "sha256": "19cb47639d02435cf230fc18947d0d3e0ca66b7ab269e7fddbef345a4c0544a7"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/volumes.ts",
+      "bytes": 65236,
+      "sha256": "0836f3139e272c06d1d5597a5268d81e9624726a037d182989c6aca43877a6d2"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/webhooks.ts",
+      "bytes": 11156,
+      "sha256": "a0c654221a73349ef81099c327859c5c279366d8bad72f8381da9c580eb60334"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/workerStorage.ts",
+      "bytes": 23730,
+      "sha256": "56fbd78431aa8f33dcadf0dd3784029ea3e110b03b6420300bb121708a0c0976"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/api/workers.ts",
+      "bytes": 25125,
+      "sha256": "b0193fd85c6596e0f257bc7443f2b2d94f022ba466afaa53fd8db24aa72e6551"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/apps/github.ts",
+      "bytes": 6257,
+      "sha256": "12db4787f133439fcfee1d327281698a5a469a399cfec1b205411c89460f9f4b"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/apps/rollout.ts",
+      "bytes": 17711,
+      "sha256": "28dc33946c29e01b4ef11e292056a3d28898965a267c9eecf090ba55902e2031"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/apps/schema.ts",
+      "bytes": 6581,
+      "sha256": "e98da6451d354204bd17b20dade888e8b2fc3cf22fad681de2bdd9fc52b89f77"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/auth/dbAdapterInfra.ts",
+      "bytes": 6748,
+      "sha256": "840dafb66e9ce24d0a7a65ed576e729f3628b86ef3c4f2b01e29b080f5cf56ff"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/auth/index.ts",
+      "bytes": 55559,
+      "sha256": "8e4768fefaaa91b63f29de749b38ad3e57e04795c9d79543298856cc0d34f6b6"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/auth/sandboxOrigins.ts",
+      "bytes": 5128,
+      "sha256": "483754b49f5412b962e3d32668ea224686c661277a5daa85da85573e29f9fcc7"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/auth/schema.ts",
+      "bytes": 14610,
+      "sha256": "19c92a2155384042a8ef815430cb12dd26a02757c0ddb67aaf8977ff21c9cd7d"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/backends/cell.ts",
+      "bytes": 6633,
+      "sha256": "1f8d612b88c423032b94b9f46019f5d14d8d9f63069330e8f442db796ed9ae65"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/compat/core/auth.ts",
+      "bytes": 2287,
+      "sha256": "08571413daed33d972ae6810aa82fc69743fcc58f9007e83bf60b59c4754639a"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/compat/core/dispatch.ts",
+      "bytes": 9735,
+      "sha256": "bc223ebcb77cbe639d98c6dd0ec08e8e30f6e9a0b1fb6524957cb5616b9e6173"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/compat/core/execService.ts",
+      "bytes": 9489,
+      "sha256": "74e2a7f1ebde922e1481680ca5699afc12401216d096493d56a34f2f964ad574"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/compat/core/fileService.ts",
+      "bytes": 11638,
+      "sha256": "41af81a919dcb5a3c9d25c952f9e9205809b0a5017e06ef6c5b993458e791754"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/compat/core/pagination.ts",
+      "bytes": 1287,
+      "sha256": "d954a86ccd578ef5a967d2e1e1be038f480538c5ec81ac642bb68008e38efc54"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/compat/core/processService.ts",
+      "bytes": 20339,
+      "sha256": "71684e2e858c1b21b7eded24d3cb533c6275b678afec9b12ae23527cb7c31541"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/compat/core/sandboxService.ts",
+      "bytes": 17018,
+      "sha256": "c719c14631d8802672270a2fbc1373295aba5645d1663cf79383cf1e97e97625"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/compat/core/state.ts",
+      "bytes": 1238,
+      "sha256": "6b9aaa19f70ff7b8d0e57bea9e6ddb9dc7d7e539a2194f3fa2bb3c43cb2296fc"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/compat/core/types.ts",
+      "bytes": 3709,
+      "sha256": "480d082e4d1c7121e41ba263f281503fb2f0b45c58373492addd8ee69269746e"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/compat/core/userMetadata.ts",
+      "bytes": 2396,
+      "sha256": "970254f8036a51af0603b28b35c4c696758c8f54595ccd587f61a32ee0937c5a"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/compat/daytona/adapters.ts",
+      "bytes": 12232,
+      "sha256": "b7c0e417d44ecf73685ad29fe0c71a5edfaa560f9cd77717229c36a0dbf48c85"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/compat/daytona/config.ts",
+      "bytes": 1659,
+      "sha256": "68c952be31cf0d8884a7d3468f00f8b73665b8086eba6c0e1d329a5f49ca8dad"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/compat/daytona/router.ts",
+      "bytes": 25733,
+      "sha256": "bf0b86479946b991f017cb49360a194fa5613d422a8c11606384b2decf70254b"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/compat/daytona/sessions.ts",
+      "bytes": 25944,
+      "sha256": "3f885f2b8052881c85cf35d8c029daa6b3fc82b59d5860e8b7c650266f52d070"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/compat/daytona/toolbox.ts",
+      "bytes": 34735,
+      "sha256": "a76744a2aee67a62cde80813e1fbaacad33870b640c9540b40646306f44d1639"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/compat/e2b/accessToken.ts",
+      "bytes": 3888,
+      "sha256": "ff26fac90c867daa0c04362f29ed57e7bef45a59a18d266a580cde1037be4a3c"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/compat/e2b/controlPlane.ts",
+      "bytes": 9958,
+      "sha256": "1f91b073153ec5017f363465bb8bb0c74c3a5c4c743b2398537fb915c0b74487"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/compat/e2b/envd.ts",
+      "bytes": 38093,
+      "sha256": "eb808856104dc892eb5727ed715713a9166c195b1be49ca2c844fecd0aadfc64"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/compat/e2b/filesystem_pb.ts",
+      "bytes": 21411,
+      "sha256": "ce8064fa4c4276d0c8290bc42f4d5aa715bf9ea976737428bf60b20187844c96"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/compat/e2b/host.ts",
+      "bytes": 3005,
+      "sha256": "3812bb709c3e6e3684f712e49f10338feb304514f95dd853c58e380fb4c2d714"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/compat/e2b/map.ts",
+      "bytes": 4262,
+      "sha256": "98cf0a4b8da579d7da57b4baf49973772724487bad4091b2b8150492102c9b5b"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/compat/e2b/process_pb.ts",
+      "bytes": 23991,
+      "sha256": "5405f244bacb3f653e2df5a85de1855391b996f817b7800bc153faa4c7e959c8"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/compat/e2b/revalidate.ts",
+      "bytes": 2234,
+      "sha256": "d3a95275ce63a1e5c08cd50af4f685ebd2adb1cd2de72fae5959d7b7b1b7d9d3"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/db/assert-journal-applied.ts",
+      "bytes": 8889,
+      "sha256": "c6b248920a2119fa467fbd6259983b5220758aab4e5d4c98be8af9c6dd30c638"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/db/breaker.ts",
+      "bytes": 8566,
+      "sha256": "800fd4ea071ff7d8fa1150f10da5d9952424fa207e6f3e755012f0a4101c5f4b"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/db/client.ts",
+      "bytes": 29258,
+      "sha256": "152d428bf2171fecfd60f374d097c28a49de548ffee18139b36b35f2a54d54d8"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/db/global.ts",
+      "bytes": 5658,
+      "sha256": "58fdf0b92f5c0ca5660f50fa1e23be1ef6b598143c84dd5f537f5b860d1554c9"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/db/globalWrites.ts",
+      "bytes": 3198,
+      "sha256": "b947eb41fc1c5a4cf2d1667aed604b3d4c970ddd7823aa6f3ee02da1c5c7b7e3"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/db/lint-migrations.ts",
+      "bytes": 7666,
+      "sha256": "f7888f169acec570425f3174dd228246001107d9638b56d1e651d00e2a121b85"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/db/migrate.ts",
+      "bytes": 14180,
+      "sha256": "ba743182c574802b1b9086245ded593e1181a4882e224068e015029f76769cbc"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/db/migrateRetry.ts",
+      "bytes": 1654,
+      "sha256": "bf9894312cdfd6607e20850a83c5ea1bef9f4c5a9ecaf65db3f9fed358f65569"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/db/ownership.ts",
+      "bytes": 9086,
+      "sha256": "68b1994c1d7d717cb5f89aae6514c2e29ce36fea253548c7f827618db1137532"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/db/pgErrors.ts",
+      "bytes": 1742,
+      "sha256": "7156ccf868b29dadd044729e92f36ee090fb3500483c860915630721dcc86eed"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/db/poolSize.ts",
+      "bytes": 1652,
+      "sha256": "067f44a2f14bff0dbe3ecd9ae9ed3f2832d903dfd06a33080bc4537a115d4af2"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/db/prepare.ts",
+      "bytes": 3478,
+      "sha256": "d4dcb31039b47740ed54c5bc258825ef6ba94ca11077b868dc624238326eb915"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/db/readOnlyRetry.ts",
+      "bytes": 15128,
+      "sha256": "48fd59e5ff159ce7cba680fff6a7c73140d7e09b2a73089c235532c2b31da393"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/db/retry.ts",
+      "bytes": 1958,
+      "sha256": "9b1e9da59bba9a496bd32a08a945720119b080bb439d5b4dbd832082ced88411"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/db/schema.ts",
+      "bytes": 320521,
+      "sha256": "631376e013e9a864d6ca649bface7eb2c16300fdf8c39dd9a20dc6d5cc274f96"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/email/client.ts",
+      "bytes": 5216,
+      "sha256": "9bf2fcc2e2df31ce190d139de2963109c22dfcf28fceacfb96e7028700236f92"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/email/templates/balance.ts",
+      "bytes": 16418,
+      "sha256": "235b9b2f9387f4f8a2cf5f670301f0f414706b1ba4ed2a1ca26dfdf7fae7ff04"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/email/templates/invite.ts",
+      "bytes": 7903,
+      "sha256": "d455bb48c502e5232ae760aaf0fd15ee2ba646b7600c86a53ecca79b86e88075"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/email/templates/usageLimit.ts",
+      "bytes": 12662,
+      "sha256": "4cad1be72deffe7f0b333726871495d6b0617367fb58d1353d733c32159148fa"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/email/templates/verify.ts",
+      "bytes": 7281,
+      "sha256": "ca3a2b0b79970d4293d8336ef70149a0c4c96aedab7db31d316df7c5d5f0c12e"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/openapi/generate.ts",
+      "bytes": 9675,
+      "sha256": "cb846046500856be1942064e5d2cfa255ad5a217b588d4cf7ec84feb7a913f16"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/openapi/registry.ts",
+      "bytes": 82361,
+      "sha256": "b22332c98dba0be01de0c6cef08b5718cb3c0e0f47c54f0cdbd26a06802138df"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/openmeter/capture.ts",
+      "bytes": 8140,
+      "sha256": "f71c3e4a465cb995cc6f5456534e365a370e2fbd3c1deec15e8bf32561bfab6c"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/openmeter/contract.ts",
+      "bytes": 6825,
+      "sha256": "c7d1586856c0be7ae9feafc501e81ca400d86cbeb69c61270a2b11627099d3fe"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/openmeter/exporter.ts",
+      "bytes": 25595,
+      "sha256": "1a86af6fca21c0d341ed19dfa57175205bddadfa0e30778a248494eec8d157e0"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/openmeter/meteringSource.ts",
+      "bytes": 5769,
+      "sha256": "4edc61182910911432c131ca78df54e024363029b14a1d93f99b0a622d0a6bce"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/openmeter/reconcile.ts",
+      "bytes": 12215,
+      "sha256": "955761c868cdd6f2b108ee1fb70733acefde3b46a17fbba758c66230b5544bc1"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/openmeter/reconcileSweep.ts",
+      "bytes": 10862,
+      "sha256": "44f3fe2936db2e26ad538e2b12e39123b3842232ef2af460a34476cc30d5abea"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/openmeter/retention.ts",
+      "bytes": 14971,
+      "sha256": "d66820663e44bca6434c8c0b8c46b17152a63ea3d5417d790e013ea6f647fffc"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/openmeter/runtime.ts",
+      "bytes": 17418,
+      "sha256": "059f01a61916fa4d1dbcf73d6817cad158b246e4fa8da5ecb77080c4e59b7be5"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/orgSecrets/crypto.ts",
+      "bytes": 26500,
+      "sha256": "d5903a1b03688d5f3138198e42ad9d9ce9a35b46db0060c443e465ec58038a74"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/orgSecrets/lease.ts",
+      "bytes": 28995,
+      "sha256": "cf2c72c72c554511bbc9c25d1eed0d7bbfdad2cfca9b34b733957dbeae7facda"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/orgSecrets/placeholder.ts",
+      "bytes": 4142,
+      "sha256": "879af9c064bc4f19da9c185bb34445a5c31872ea9a657cdea28050697138ad92"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/orgSecrets/rewrap.ts",
+      "bytes": 9584,
+      "sha256": "e6ae5d47cb4b0f36addea3da74d51f92b88d990fc02f2c5dd921e4447ce55951"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/orgSecrets/schema.ts",
+      "bytes": 11933,
+      "sha256": "e6bf6d76f9eecf0c79e1f0e797177f2ac6492bf5130e592476f4f69ba88af2d2"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/orgSecrets/seal.ts",
+      "bytes": 23224,
+      "sha256": "2637222c8b63b7f5596fa14424dbc547beb3e6a3eda1bfedb810613ac65fa6ee"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/orgSecrets/sealing.ts",
+      "bytes": 19332,
+      "sha256": "747fb7dade968eb2a6771e51b9fce5a48644cde660b082ccef0a61f4eb51e11f"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/orgSecrets/testCerts.ts",
+      "bytes": 4649,
+      "sha256": "416dd82ffd27e541a7fd74273f54ce6626e49ad16638d0ac3c21c3abca7a4939"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/test/factories.ts",
+      "bytes": 11314,
+      "sha256": "819f5aef3bfd5a559b9766415bb7328a5624c957bc009377ff39a2679eddac7c"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/test/integration.ts",
+      "bytes": 10797,
+      "sha256": "31da9f52d87d818c492accd6d742c2f1fbe8ccad0cb0f2213228cfbaedec572c"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/vol/chunks.ts",
+      "bytes": 7804,
+      "sha256": "60a82c089e8a83a89ceb9470cdce1efc6065889787bcf95f4f0bae57cacdffa4"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/vol/commits.ts",
+      "bytes": 44087,
+      "sha256": "b717838b3526eb70c6e54b4b0c75696830a00865909a62ece73a6d69244962a3"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/vol/directory.ts",
+      "bytes": 7884,
+      "sha256": "01f54526fa4db0b719febd4685c0e160d0b4f9f28576f90e9756bef4e3b6bab6"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/vol/driveLog.ts",
+      "bytes": 41395,
+      "sha256": "ba88946fd1432f171ef63b351e2fde10a0917b1d15d5a9de1ed6c0d2bcab21d7"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/vol/driveSync.ts",
+      "bytes": 8790,
+      "sha256": "0eccc4fa19a009a1d3c3516e4199030041d9dd76377c24fe8d3ad434c8393429"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/vol/events.ts",
+      "bytes": 3036,
+      "sha256": "3b66ad34637bf86541f860c054a53ba1edccb77e3364d896eab36606f0ddc10d"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/vol/fastack.ts",
+      "bytes": 21463,
+      "sha256": "04866d9f6ec64582d6d7dfb806fdc400796ba582cb46ee9a4a5e52e99433b86e"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/vol/files.ts",
+      "bytes": 35937,
+      "sha256": "011faa4345a1ef3df3c8a949d2f39451f27f844e86803b7f4358b7e59ae34df9"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/vol/format.ts",
+      "bytes": 6492,
+      "sha256": "9579bd150d9d9dc182228991efdabc9ce64603e72426ba92dc2b5aa9b2f1b882"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/vol/gateway.ts",
+      "bytes": 10813,
+      "sha256": "1ef6d9e59ea3f2339d9277f2cdabaa2cb45066ac808699c86ab08d380370160f"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/vol/gc.ts",
+      "bytes": 57264,
+      "sha256": "fbb4a04d06cec70bafaa89bcf2592a4b672b4093d8d281e0976d5e00488eb09b"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/vol/grow.ts",
+      "bytes": 4908,
+      "sha256": "eecab2cf00700cb8914c5cadc225830809684e7c323378938067659450cf2101"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/vol/handoff.ts",
+      "bytes": 5531,
+      "sha256": "30078191ae3ddad6eb708baf5e925f9656444956ed90df3df24c403dafb0b3cf"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/vol/hostApi.ts",
+      "bytes": 49204,
+      "sha256": "8d360896dc177258f5a8e5103a2df399bbe437344c44abf61da238bed3756f5d"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/vol/mergeModel.ts",
+      "bytes": 6680,
+      "sha256": "00231b619e8336b9d3ffc4b0535855db958879b50b22c697158be8568e992fc9"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/vol/mergeQueue.ts",
+      "bytes": 7518,
+      "sha256": "28697a7b2c8679382adb4ee9852d2267c9ebeaf3c201a0e36daff697ef21573c"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/vol/meta.ts",
+      "bytes": 16032,
+      "sha256": "c84f69342115602fbac7f6c65fc2b39d71347413a6ea19636d5faf4f67187f63"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/vol/mounts.ts",
+      "bytes": 67224,
+      "sha256": "e86e49b42746bc3a2b86b3cbd2bfb368b73c76a5224fd95937b0248a9ff53e75"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/vol/nodeReplicas.ts",
+      "bytes": 30753,
+      "sha256": "302a6f024589e2fe66f8d3a5d5126d8f72d9d2455ff1599bfe82682927c19b30"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/vol/nodeShare.ts",
+      "bytes": 7056,
+      "sha256": "d6d1112fe0ac97984fa8408525ea018f16f35e3e714f1d3a02ca87fded41066c"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/vol/nodeShareMove.ts",
+      "bytes": 35819,
+      "sha256": "e1d03cfd2449552758686e4ab9632205ee15e72cdf126fcc8c1c41569622db43"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/vol/paths.ts",
+      "bytes": 5895,
+      "sha256": "28c5d9c30697579625399cead4f7b80db70eceabc41b7986f0dabcca8e0b440a"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/vol/prewarm.ts",
+      "bytes": 5978,
+      "sha256": "d5018b351bcaa6493d8aca0b3ebc9a9c43a0df8989466e50b86bd225a1b239ba"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/vol/rootVolume.ts",
+      "bytes": 21105,
+      "sha256": "69103b8cd22e70510d234434312c06481609057e0addbd0d026950286556169e"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/vol/s3.ts",
+      "bytes": 9965,
+      "sha256": "1953a89dc6e5b4d0ad2f6977eccc2cf7e08d8e9562840ecfe902791b70427a18"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/vol/seqPump.ts",
+      "bytes": 14187,
+      "sha256": "f369b186a7e983401a0f053204396922334906c4c4cfa7d2ef643729c9394f7f"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/vol/seqStream.ts",
+      "bytes": 16534,
+      "sha256": "fddc1dccbfbbe32dfabc90f41c1cab5258e986390b8907cedfc902d0b70783ce"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/vol/service.ts",
+      "bytes": 49393,
+      "sha256": "d28786c642d5a39b758151a215e14abebefe18e4a9062a1f9a8800219f00eebd"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/vol/sweep.ts",
+      "bytes": 43876,
+      "sha256": "fc2e037686e9f98d21d6325f352a656bd0214cda720aaca88dd310c94cab259f"
+    },
+    {
+      "path": "load-rig/mutant-source/apps/api/src/vol/validate.ts",
+      "bytes": 6213,
+      "sha256": "0c893dd1ee5952524aa70fb5ae95e54be7249e1ffce698b82fc507fdf6b52098"
+    },
+    {
+      "path": "load-rig/probes/acquisition-prior.ts",
+      "bytes": 16913,
+      "sha256": "91f2c92c83e67fe752140a2fc07fae413164d78e075d1cde957238ea7779bbaa"
+    },
+    {
+      "path": "load-rig/probes/approval.json",
+      "bytes": 773,
+      "sha256": "287892eefe5c743ef31f2b092454d8dc6bac0cfe153410750d8d0b188c8e5b67"
+    },
+    {
+      "path": "load-rig/probes/consumer-oracle.ts",
+      "bytes": 3684,
+      "sha256": "623d5d610afe2120994a37144093280fe15d679133bc1496480177c79d2ba20a"
+    },
+    {
+      "path": "load-rig/probes/dynamic.ts",
+      "bytes": 18412,
+      "sha256": "e2cec02e7a75945f36cd6ba4d7997a6787a663b99637e82c007d6ec9e60d0ac7"
+    },
+    {
+      "path": "load-rig/probes/preflight.ts",
+      "bytes": 3815,
+      "sha256": "c2f6f5ba8ba72bdb6e5ee674595c38a881c7b22e159f0386d24a920b3aeb796b"
+    },
+    {
+      "path": "load-rig/probes/preregistration.json",
+      "bytes": 14669,
+      "sha256": "436eb229102ff46a363374a0ba26a9b4029a1efdf9fea7b08e3c4957bfaf83ce"
+    },
+    {
+      "path": "load-rig/probes/probe-reused-native.ts",
+      "bytes": 14997,
+      "sha256": "844dcdb4e1b105b6f829d1e5ca648b046aa077d74896b6bedbb69f747165e39b"
+    },
+    {
+      "path": "load-rig/provenance/controller-before-kind-protocol.py",
+      "bytes": 14976,
+      "sha256": "af803ddfdc6c829a4af55381d253ebd713817895dd0b077bc972eec25bd30a12"
+    },
+    {
+      "path": "load-rig/provenance/controller-pre-freeze-review-draft.py",
+      "bytes": 14543,
+      "sha256": "89a0b0bab097ef624897a03954286eda25b0eb6f9e49b4d49fd5ba96f8fe7e2e"
+    },
+    {
+      "path": "load-rig/provenance/dynamic-before-kind-protocol.ts",
+      "bytes": 18384,
+      "sha256": "3fd58eacef991ebd49ea8b2ef55ce1d6a3d064c8c709411487db6a99b5898917"
+    },
+    {
+      "path": "load-rig/provenance/dynamic-pre-freeze-review-draft.ts",
+      "bytes": 18078,
+      "sha256": "694b1ce9ee20058b9563b35cbdf69d2abd9a6f80c5499be3cf5d328ab8564f30"
+    },
+    {
+      "path": "load-rig/provenance/freeze-before-kind-protocol.json",
+      "bytes": 1372,
+      "sha256": "4e596017501a635856fe0d4056b53797e99b72e5c9c000e9bd7e03987d4ce6ee"
+    },
+    {
+      "path": "load-rig/provenance/native-launcher-used.ts",
+      "bytes": 496,
+      "sha256": "5a8c49386d60d5fab1339f0b0a3573570fc6e128ef934913221421dcbd875c10"
+    },
+    {
+      "path": "load-rig/provenance/preregistration-before-kind-protocol.json",
+      "bytes": 13999,
+      "sha256": "5f374ad43ce751abccf950db9e5e43a69716f934752883353cb28a268ade264f"
+    },
+    {
+      "path": "load-rig/provenance/probe-final-14997.ts",
+      "bytes": 14997,
+      "sha256": "844dcdb4e1b105b6f829d1e5ca648b046aa077d74896b6bedbb69f747165e39b"
+    },
+    {
+      "path": "load-rig/provenance/probe-original-input-reconstructed-14947.ts",
+      "bytes": 14947,
+      "sha256": "b8d209c5d9ee18b30ae6b266a5dea9eabc915b6f858821cb26e524e8d646f23e"
+    },
+    {
+      "path": "load-rig/provenance/source-receipt.json",
+      "bytes": 1433,
+      "sha256": "3ee7f60f2ab88bd47d4473f23c11e9d048b287f5d7d7c2113c78cdb7a061aa90"
+    },
+    {
+      "path": "load-rig/raw/aa-00-mixed-A1-raw.jsonl",
+      "bytes": 2392109,
+      "sha256": "fea5da0f8a5c1300962432cd4c039f40637c651baf2912a9ae6ca96ff5a913fe"
+    },
+    {
+      "path": "load-rig/raw/aa-00-mixed-A1-result.json",
+      "bytes": 815165,
+      "sha256": "573ea00855f0ca466ef6798f6d4b7e93efc5a4506f623923321224083d8bdc87"
+    },
+    {
+      "path": "load-rig/raw/aa-00-mixed-A1-score.json",
+      "bytes": 751780,
+      "sha256": "6b9fe24fad478bfed26e08a86e208d5706a1b054bf4a450d3208c54e3ac68bdc"
+    },
+    {
+      "path": "load-rig/raw/aa-00-mixed-A1-stderr.txt",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "load-rig/raw/aa-00-mixed-A1-stdout.jsonl",
+      "bytes": 401,
+      "sha256": "75bb8768f216f270283c63a911fb57c92c37634120b32699c2829639af67c0ba"
+    },
+    {
+      "path": "load-rig/raw/aa-00-mixed-A1-warmup.json",
+      "bytes": 61823,
+      "sha256": "7bdd9f7bb18c1b2de85a1a50f63e22835e3d48bbe2983537752519b93a21396d"
+    },
+    {
+      "path": "load-rig/raw/aa-01-mixed-A2-controller-interrupted-attempts.json",
+      "bytes": 875094,
+      "sha256": "3f2c8660b3eafda5d9d24cd775b8c354c3dbd74ecf3ca15accdef04594a7edb9"
+    },
+    {
+      "path": "load-rig/raw/aa-01-mixed-A2-raw.jsonl",
+      "bytes": 1454287,
+      "sha256": "e4f9ed2a818b25d802f048c5365e0350e4105771902d62fc2ef06321b18ce239"
+    },
+    {
+      "path": "load-rig/raw/aa-01-mixed-A2-result.json",
+      "bytes": 701,
+      "sha256": "f586aa648fa1d9ca273f7c952495e8caf9eb9116cad537213893fcf03b2ad303"
+    },
+    {
+      "path": "load-rig/raw/aa-01-mixed-A2-score.json",
+      "bytes": 691270,
+      "sha256": "563f451323a1e54562a7f77fb8c11284307329fcba9809508ff7c1f070ad192f"
+    },
+    {
+      "path": "load-rig/raw/aa-01-mixed-A2-stderr.txt",
+      "bytes": 0,
+      "sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    {
+      "path": "load-rig/raw/aa-01-mixed-A2-stdout.jsonl",
+      "bytes": 436,
+      "sha256": "0d70838c661c5f1d36abe0f4924265ef4eda011494f745ddc3d854e636b31b95"
+    },
+    {
+      "path": "load-rig/raw/aa-01-mixed-A2-warmup.json",
+      "bytes": 61803,
+      "sha256": "cfb684adc424eff6c2be5fc208d5e2043de55084debd3c323abde13f9924ee68"
+    },
+    {
+      "path": "load-rig/raw/calibration-final.json",
+      "bytes": 1584,
+      "sha256": "16cb8c6ccd7a38a03f00a51445cccb8d69954e3bfb05c8dc636838342016a968"
+    },
+    {
+      "path": "load-rig/raw/first-failure.json",
+      "bytes": 215,
+      "sha256": "2387dfddc88a60a395dec4b6a88c0e2c92d809232908198175cbba37003f1f26"
+    },
+    {
+      "path": "load-rig/raw/preflight-native.json",
+      "bytes": 41484,
+      "sha256": "f5aefcb5fb9e7b2a7ef8764e8fd544be1881a9404bee5a70425677375604ad96"
+    },
+    {
+      "path": "load-rig/raw/unscored-fence-removed-mutant-raw.jsonl",
+      "bytes": 180481,
+      "sha256": "bd229deb2d998170c53caa37d639290a5c1b52b755a15ffb82aa2d1b682e8a1f"
+    },
+    {
+      "path": "load-rig/raw/unscored-fence-removed-mutant-result.json",
+      "bytes": 2500,
+      "sha256": "168328c49cc73c7ac26ae16423da0fbaf0250c24a84fb24a483e115d5818b58e"
+    },
+    {
+      "path": "load-rig/raw/unscored-positive-native-materialized-raw.jsonl",
+      "bytes": 767027,
+      "sha256": "20de057a7ce63f7f398841c8b655e54496ff2f921f7a3ed816e671ef2f68c39f"
+    },
+    {
+      "path": "load-rig/raw/unscored-positive-native-materialized-result.json",
+      "bytes": 5387,
+      "sha256": "6d867c1e50a82b2856881ce0e583111010ffc3dfc76f36a7845e7cdebf61ed55"
+    },
+    {
+      "path": "load-rig/raw/unscored-positive-settled-native-raw.jsonl",
+      "bytes": 766991,
+      "sha256": "b8d13b3d79e8690e0abd1f8da6785d1ddfeceac133008bf94e304a8e13930334"
+    },
+    {
+      "path": "load-rig/raw/unscored-positive-settled-native-result.json",
+      "bytes": 5375,
+      "sha256": "6a17a38ecb9bbde587d3076920d9881e016f9b668fe29f7e754418999a67277e"
+    },
+    {
+      "path": "load-rig/receipts/aa-00-mixed-A1-app-create.json",
+      "bytes": 1375,
+      "sha256": "ce40b666f7c7a389b68b93f7aef2875bcea307e5df7db6b830f590bf82dc5cc6"
+    },
+    {
+      "path": "load-rig/receipts/aa-00-mixed-A1-app-remove.json",
+      "bytes": 296,
+      "sha256": "4b7453e5dde1b8b47b5277b7e79cc93240e6cef11aa64b43b5f96a9ac6cac27f"
+    },
+    {
+      "path": "load-rig/receipts/aa-00-mixed-A1-capacity-after.json",
+      "bytes": 438,
+      "sha256": "d3c76e1293c32269e34aca3bac39a5ebdf8f9c6bc1f3374a8b83eb31d80c53ad"
+    },
+    {
+      "path": "load-rig/receipts/aa-00-mixed-A1-capacity-before.json",
+      "bytes": 439,
+      "sha256": "ec0f2f9b25291e75efb6dca78842614cccdd54b92c4dad626b63971b21b54277"
+    },
+    {
+      "path": "load-rig/receipts/aa-00-mixed-A1-native-execution.json",
+      "bytes": 295,
+      "sha256": "d836561b8b6f16805586c52ebd28d6d2fd597c25fabf1540f93979af36d14bf7"
+    },
+    {
+      "path": "load-rig/receipts/aa-00-mixed-A1-native-probe-hashes.json",
+      "bytes": 686,
+      "sha256": "e35afad4d36ce1d028b70e57abf80e58a59c44a42e435a38ba758c2460bb7f00"
+    },
+    {
+      "path": "load-rig/receipts/aa-00-mixed-A1-native-probe-materialize.json",
+      "bytes": 447,
+      "sha256": "245ae28075d50fb18b9a5ad17d955ac921d6142ec42baf1f1afd5605978fd627"
+    },
+    {
+      "path": "load-rig/receipts/aa-00-mixed-A1-native-probe-mkdir.json",
+      "bytes": 295,
+      "sha256": "182f68f886f5f1940a252c4021b00fcc42e41d9acaaf5c24c1dd8d1a146fdfc5"
+    },
+    {
+      "path": "load-rig/receipts/aa-01-mixed-A2-app-create.json",
+      "bytes": 1375,
+      "sha256": "5b6846788c4a582cafd70ade78f9cb89dff85eec9a91042f0fa636aa978a93fb"
+    },
+    {
+      "path": "load-rig/receipts/aa-01-mixed-A2-capacity-after.json",
+      "bytes": 438,
+      "sha256": "fc9c9b349367c244381323ae6d0bb10ee494f9c43ef16c6a49e8e8ffe46e3f7a"
+    },
+    {
+      "path": "load-rig/receipts/aa-01-mixed-A2-capacity-before.json",
+      "bytes": 439,
+      "sha256": "e7f605e853348d42a0722c5793ca94652ba6153ee29c5ddf3df1d82c1e7b65c2"
+    },
+    {
+      "path": "load-rig/receipts/aa-01-mixed-A2-native-execution.json",
+      "bytes": 295,
+      "sha256": "70b4107ab7a1e0d96204d8a67c899b09942937db1b42815b261033fbeed02ae8"
+    },
+    {
+      "path": "load-rig/receipts/aa-01-mixed-A2-native-probe-hashes.json",
+      "bytes": 686,
+      "sha256": "7d48c85960a2ddee4e44f8a5f331c62a92194da3a2715f1fb35323bedb9cd3ab"
+    },
+    {
+      "path": "load-rig/receipts/aa-01-mixed-A2-native-probe-materialize.json",
+      "bytes": 447,
+      "sha256": "b6a2a3bedba7f1f410418bd12288f98822c58a478e8f1b9e54b965e4d00e0ae3"
+    },
+    {
+      "path": "load-rig/receipts/aa-01-mixed-A2-native-probe-mkdir.json",
+      "bytes": 295,
+      "sha256": "cb734481013f0498ff160f842e1a534a50319f92d693f84dec579f61f8f851c1"
+    },
+    {
+      "path": "load-rig/receipts/bun-runtime.json",
+      "bytes": 689,
+      "sha256": "ded420c4c0550f1ba38ab762bd6ebc6e93f36843c3eea20b874d7f273e125580"
+    },
+    {
+      "path": "load-rig/receipts/clone-diagnostic-db-boundary.json",
+      "bytes": 466,
+      "sha256": "8d71f435769661142b10557d7d2b6d04f7a3ae37fc66fc19555e8e263c8bcb13"
+    },
+    {
+      "path": "load-rig/receipts/clone-diagnostic-db-consumer-proof.json",
+      "bytes": 472,
+      "sha256": "2db65997b48ed5d9524882ea1335a89f672192efb8a27e6a5c55a66539159d40"
+    },
+    {
+      "path": "load-rig/receipts/clone-diagnostic-db.json",
+      "bytes": 457,
+      "sha256": "265606f4a69c4aea55ebdb430cf0dfca9c01ecb429e0b6254aa05b69dca90a90"
+    },
+    {
+      "path": "load-rig/receipts/create-internal-network.json",
+      "bytes": 433,
+      "sha256": "2429c80f4e4829e24114becef9610389ed6e69c80269f9cec92c2088f22b52f6"
+    },
+    {
+      "path": "load-rig/receipts/create-postgres.json",
+      "bytes": 1109,
+      "sha256": "75f6c7142e6038684cec38ca6eeaae728f45a5d55b2075671185c84151a95f8a"
+    },
+    {
+      "path": "load-rig/receipts/daemon-native-architecture.json",
+      "bytes": 1626,
+      "sha256": "59686afd5bb10b88d6382b84cfa34899a9cc1e063e0657f10f71a4fde8cd7e45"
+    },
+    {
+      "path": "load-rig/receipts/diagnose-native-bind-size.json",
+      "bytes": 1227,
+      "sha256": "b4987c34ffa44f0f4b0e222b70c1b1c960687f298443cbdef58ab8d47da0a77c"
+    },
+    {
+      "path": "load-rig/receipts/diagnose-native-probe-parser.json",
+      "bytes": 1680,
+      "sha256": "6ad2f59d2a0d0ac05a3355f5f13c2000784b136344c6c70832910b650997201f"
+    },
+    {
+      "path": "load-rig/receipts/drop-unused-diagnostic-clone.json",
+      "bytes": 435,
+      "sha256": "e16d528a4e8804631ad532d6acd7ba378ce09b1046d1678bb89957e88562ed20"
+    },
+    {
+      "path": "load-rig/receipts/fresh-canonical-drizzle-migrate.json",
+      "bytes": 1288,
+      "sha256": "8e7dc4780186fed3af36129ef03a8c8e9db0462425956c8cd518a0fa8e91f75a"
+    },
+    {
+      "path": "load-rig/receipts/install-frozen-public-dependencies.json",
+      "bytes": 1320,
+      "sha256": "05a20511aa9eb996a00d1c73cff732c0793e71a580a08f0ec0acf60a6f61dbbc"
+    },
+    {
+      "path": "load-rig/receipts/interrupted-ledger-fault-control.json",
+      "bytes": 2239,
+      "sha256": "31d23c50c65ff226762c0f303704d7f2f8b7f5472e7ec258f73dbd179a55f417"
+    },
+    {
+      "path": "load-rig/receipts/network-isolation.json",
+      "bytes": 1305,
+      "sha256": "e2acabc5a7591c3d57f370c3265c8177ade4f8cb88216edd05908db15b22e34a"
+    },
+    {
+      "path": "load-rig/receipts/operational-00-2026-05-28-host-family.json",
+      "bytes": 646,
+      "sha256": "fbbd765ae82775276d7ced8a4bbcb777462389d9d7cde00e4e0787f5887f08ac"
+    },
+    {
+      "path": "load-rig/receipts/operational-01-2026-05-28-sandbox-replicas.json",
+      "bytes": 753,
+      "sha256": "8b39e232cc5eaa960e00e664754b82e5da3e6ea4ff4b5c72beda51ad4d3add99"
+    },
+    {
+      "path": "load-rig/receipts/operational-02-2026-05-30-sbx-template-id-index.json",
+      "bytes": 571,
+      "sha256": "7c6d7381fb1026db4249bc5e516c7f0e76d2af6f2cbf90d30971e41b8914997b"
+    },
+    {
+      "path": "load-rig/receipts/operational-03-2026-06-01-billing-events-sandbox-index.json",
+      "bytes": 574,
+      "sha256": "61aec285bfd5a1636af977a0067a596be9241a851818f581919859beb9dc911b"
+    },
+    {
+      "path": "load-rig/receipts/operational-04-2026-06-01-status-samples.json",
+      "bytes": 559,
+      "sha256": "7b18b19ec7c305165151b07d6645f4295463e143d60a1680fd7dd840abf36882"
+    },
+    {
+      "path": "load-rig/receipts/operational-05-2026-06-07-template-stateful-capture.json",
+      "bytes": 688,
+      "sha256": "d738e5af8bc9663d9c5ee9ac6e6b46cd588e128560d85c31badf997612941892"
+    },
+    {
+      "path": "load-rig/receipts/operational-06-2026-06-07-webhook-secret-enc.json",
+      "bytes": 595,
+      "sha256": "612564cec27937bdc598f47ab262b7ce7dd90bf5388791f119ceba9252648738"
+    },
+    {
+      "path": "load-rig/receipts/operational-07-2026-06-10-host-commands-acked-at.json",
+      "bytes": 588,
+      "sha256": "c5a1584224c5dc4414c5f8bc8371062ebda333d33693d2d732e49f48bbdb12ca"
+    },
+    {
+      "path": "load-rig/receipts/operational-08-2026-06-10-template-capture-env.json",
+      "bytes": 585,
+      "sha256": "51907f9ec6c67cb44a6934f2d0e66449e5122b2b5fb0c7213b4b18f6e2a94ecd"
+    },
+    {
+      "path": "load-rig/receipts/operational-09-2026-06-13-template-last-used.json",
+      "bytes": 608,
+      "sha256": "1d0ff101602e6a638a825740650d042b69faf092310c1680d1355174a38ef4b5"
+    },
+    {
+      "path": "load-rig/receipts/operational-10-2026-07-23-admin-org-system-tag.json",
+      "bytes": 513,
+      "sha256": "ec8211ea877959d019a856c5a2bea39f0fd9017e35b946d47448c9237a2d473a"
+    },
+    {
+      "path": "load-rig/receipts/operational-11-2026-07-23-host-commands-live-build-index.json",
+      "bytes": 513,
+      "sha256": "34c3959e62eb82e342b2a173ba559ea270bc60fbb9df0c295d9ac90d8e4db2d4"
+    },
+    {
+      "path": "load-rig/receipts/operational-12-2026-07-25-credit-ledger-indexes.json",
+      "bytes": 535,
+      "sha256": "5f76df838e913896e51d0967e22321df92a708c2fcea4c5cb1cd7b1e0762377d"
+    },
+    {
+      "path": "load-rig/receipts/operational-13-2026-07-26-cash-delta-index.json",
+      "bytes": 499,
+      "sha256": "7ace37102a7abbcb45802d75c0b83e663f0be9894c0297c6198877be9bdbad0b"
+    },
+    {
+      "path": "load-rig/receipts/operational-14-2026-07-26-sandbox-parent-index.json",
+      "bytes": 503,
+      "sha256": "e205778d32a1005e6011f88f9d0292a69e601243bcdd05cf8605f3e048bf8322"
+    },
+    {
+      "path": "load-rig/receipts/operational-15-2026-07-27-credit-ledger-payments-index.json",
+      "bytes": 510,
+      "sha256": "55101d96c9aac7979e704c7e78dc14dd1ff92b1237520664a5f6dadb6c4de63e"
+    },
+    {
+      "path": "load-rig/receipts/operational-16-2026-08-24-cas-gc-coalesce.json",
+      "bytes": 507,
+      "sha256": "1053611e388369de674395b6610e1e6dabce514e2304f27ec5154f2dec6ea4e4"
+    },
+    {
+      "path": "load-rig/receipts/operational-17-2026-08-29-cell-peer-group-index.json",
+      "bytes": 504,
+      "sha256": "294c002eef21af9bdf9bcf4cf9f8c5b0c3e5d46287043489a325e0cf4e2c605c"
+    },
+    {
+      "path": "load-rig/receipts/operational-18-2026-08-30-juicefs-driver-validate.json",
+      "bytes": 500,
+      "sha256": "3354463097d8d3ce19431b55cb05de2f75362f851d0258a38346c62db25521ec"
+    },
+    {
+      "path": "load-rig/receipts/operational-19-2026-09-03-sandbox-idempotency-expected.json",
+      "bytes": 510,
+      "sha256": "89309365bd406d5f8149c41d5578a57d4cbb570de48b5c5c05679aa48adb07db"
+    },
+    {
+      "path": "load-rig/receipts/operational-20-2026-09-09-credit-ledger-purchase-session-index.json",
+      "bytes": 519,
+      "sha256": "b9f07a75ac0706bdf498fc51c19c94775a8e0675eb9a5e8eebd8d83b640980f7"
+    },
+    {
+      "path": "load-rig/receipts/operational-21-2026-09-09-watermark-hot-updates.json",
+      "bytes": 529,
+      "sha256": "b9344f4dae2cc9e27690995bbeb3509aa76f1e086b8217354cb24cfede7aa274"
+    },
+    {
+      "path": "load-rig/receipts/operational-22-2026-09-16-request-watermarks-time-index.json",
+      "bytes": 511,
+      "sha256": "bd84245a88b4f985bc474622cee5e419527c93903cd6566796519dd1e0f13948"
+    },
+    {
+      "path": "load-rig/receipts/operational-23-2026-10-08-volumes-org-live-id-index.json",
+      "bytes": 507,
+      "sha256": "13db450777feb2fbabb3ca27dd0e7fbb811d673412d10441835b0a7d64749400"
+    },
+    {
+      "path": "load-rig/receipts/operational-24-2026-10-14-sandboxes-claimed-ip-index.json",
+      "bytes": 508,
+      "sha256": "ce7d73d033fcd1c9dfd53001035f965bb5d9634002fef24c37404924dc4728f0"
+    },
+    {
+      "path": "load-rig/receipts/operational-25-2026-10-14-sandboxes-internal-ip-index.json",
+      "bytes": 509,
+      "sha256": "ad1d0f07619f8eeafbffe856ac7692e6df5a853ea7e470cb0956579f58a948fa"
+    },
+    {
+      "path": "load-rig/receipts/operational-26-2026-10-14-sandboxes-lower-id-index.json",
+      "bytes": 507,
+      "sha256": "9575985403a3287f86aaafb5844bf4793fb3e03721aa5275d13835e81a58d046"
+    },
+    {
+      "path": "load-rig/receipts/operational-27-2026-10-15-sandboxes-direct-tcp-index.json",
+      "bytes": 508,
+      "sha256": "e9614c32ebb809beb04a9a64f9c838c3a9495f50784d9ff29ffdaf928b2262e9"
+    },
+    {
+      "path": "load-rig/receipts/operational-28-2026-10-16-sandbox-idempotency-replica-identity.json",
+      "bytes": 530,
+      "sha256": "bd24055ccc59ad767ca8f8c1afd597f4ac98903ed524bb6456f55f704bb7f624"
+    },
+    {
+      "path": "load-rig/receipts/operational-29-2026-10-16-sandboxes-env-var-keys-backfill.json",
+      "bytes": 509,
+      "sha256": "e127942339f8b21b9ac355ac2cf2b894cbd6a129d6c0da1f2552941f0f175a39"
+    },
+    {
+      "path": "load-rig/receipts/operational-30-2026-10-16-sandboxes-live-disk-indexes.json",
+      "bytes": 523,
+      "sha256": "79cd5fab370c6e2b4a7ef7f9b663d17430d47dddcffa6a501db521dfd79576a6"
+    },
+    {
+      "path": "load-rig/receipts/operational-31-2026-10-18-sandboxes-org-list-index.json",
+      "bytes": 506,
+      "sha256": "1b0398e7c7ef22d69664a2787a7ea9d090e4fc8169e697caedb1b287172666e8"
+    },
+    {
+      "path": "load-rig/receipts/operational-32-2026-10-22-billing-events-usage-read-indexes.json",
+      "bytes": 609,
+      "sha256": "a9c29c7bf412b5b41a20559bc76a0d1ce704438ebc989aa215150799f38fecba"
+    },
+    {
+      "path": "load-rig/receipts/operational-33-2026-10-23-sandboxes-cells-index.json",
+      "bytes": 503,
+      "sha256": "a8088c1e4d393ff0199ba7c639378baafdf2b81e5cc457f36688f2a295f55bd1"
+    },
+    {
+      "path": "load-rig/receipts/operational-34-2026-10-23-sandboxes-org-live-count-index.json",
+      "bytes": 513,
+      "sha256": "b35e2b6d09b0b25b06eeb9e4ce4453a7fc4a3bb08e63bf3c335cb2e16b8c7026"
+    },
+    {
+      "path": "load-rig/receipts/operational-35-2026-10-23-sandboxes-worker-associations-index.json",
+      "bytes": 517,
+      "sha256": "fa070752def55f38efd755209fcca1d64e16a6053086e73de78527f34cb46567"
+    },
+    {
+      "path": "load-rig/receipts/operational-36-2026-10-24-sandboxes-parent-fk-index.json",
+      "bytes": 507,
+      "sha256": "b9bf25b13ad433badfa73ed2418ca8d63765d9d984f804965d6d0b63b19f4c80"
+    },
+    {
+      "path": "load-rig/receipts/operational-37-bauth_initial.json",
+      "bytes": 1712,
+      "sha256": "9725cebdddfdad4978cf7ff53ddc9be3f172f50df437c1160ff0a7d722b8d13f"
+    },
+    {
+      "path": "load-rig/receipts/pgdata-capacity.json",
+      "bytes": 436,
+      "sha256": "2e9da9f36c4ce75c1d5eaea6cf87fde9c69a0aac5db214400d657e6b89669196"
+    },
+    {
+      "path": "load-rig/receipts/pinned-image-identities.json",
+      "bytes": 4869,
+      "sha256": "c97d6c536c93d46fb6a71d2515d650b3fe44db630d2128b3294fb4239d95e70a"
+    },
+    {
+      "path": "load-rig/receipts/postgres-ready.json",
+      "bytes": 384,
+      "sha256": "4c694d3a54990410197658f0adb31e89c6dc121680d3de867069655e2be0ccb9"
+    },
+    {
+      "path": "load-rig/receipts/preflight-native-corrected-hash.json",
+      "bytes": 1549,
+      "sha256": "715495f0d0e7ebad8af0be5a190a5ff87f2c81703d8fad3ff54d17a61605994e"
+    },
+    {
+      "path": "load-rig/receipts/preflight-native.json",
+      "bytes": 4667,
+      "sha256": "e8116cee45564a04af9425abfdba07f82054c306dd91823d2af627a1a8df591a"
+    },
+    {
+      "path": "load-rig/receipts/resource-and-isolation.json",
+      "bytes": 2925,
+      "sha256": "36bd4472d29953f66e945a8fbe7959a7992da367a6a17a037c7bf46457f0a666"
+    },
+    {
+      "path": "load-rig/receipts/stopped-window-app-remove.json",
+      "bytes": 296,
+      "sha256": "39acb521c6a74c3ff32816e223b4a0ae236b2d086e0d471c813b5581a5b10617"
+    },
+    {
+      "path": "load-rig/receipts/stopped-window-db-residue.json",
+      "bytes": 924,
+      "sha256": "7531b4908395d69cf3c5bce496b08b8b34c8f80a0f2f3fa1a71a40b9e8ebb0f6"
+    },
+    {
+      "path": "load-rig/receipts/unscored-fence-removed-mutant.json",
+      "bytes": 4161,
+      "sha256": "5ada049d8bbe37df33ed180a817cdd30c555eb06c33f0f2670a44564e8036f29"
+    },
+    {
+      "path": "load-rig/receipts/unscored-positive-native-materialized.json",
+      "bytes": 6191,
+      "sha256": "7a0d362a12849d98494dfab22cf9a61ca05429607e52a2c12bd12ca20359534f"
+    },
+    {
+      "path": "load-rig/receipts/unscored-positive-native.json",
+      "bytes": 1765,
+      "sha256": "bcd41bb6794701b05c3e3768a4df30720f4be5541995b6042cebbb56b1d0868c"
+    },
+    {
+      "path": "load-rig/receipts/unscored-positive-settled-native.json",
+      "bytes": 6168,
+      "sha256": "423df4733dc8f034fba217cd35666f2b907e88ae88c517f2389ae1716e4b10ef"
+    },
+    {
+      "path": "parent-owning/after.json",
+      "bytes": 822,
+      "sha256": "d577c1727928b17a28d8689a5975f6ed790f15b108a2def8c9c9fffe5625b4bc"
+    },
+    {
+      "path": "parent-owning/app-remove.json",
+      "bytes": 262,
+      "sha256": "e99e5e062e3ba029db3c4ce5f430e76361db45adf0c100ae070d1d5d8ed2cb58"
+    },
+    {
+      "path": "parent-owning/before.json",
+      "bytes": 821,
+      "sha256": "fa41727ebed61bda7c8ec07ac6bfde7cc8a7e36e5629bfc24f781f1e91f0e052"
+    },
+    {
+      "path": "parent-owning/create.json",
+      "bytes": 938,
+      "sha256": "0188ad11c14bca0209d0026a0f110e238a5d328778e3e7271a19108b7e8586a0"
+    },
+    {
+      "path": "parent-owning/materialize.json",
+      "bytes": 273,
+      "sha256": "2d136ccab0c3ac1db7e656845c99b118f7462d76a6703084e80e892639976ba8"
+    },
+    {
+      "path": "parent-owning/owning-suites.json",
+      "bytes": 3315,
+      "sha256": "fc0d3a4df5ee30491a800cd22e9de0d21c2a22641bbf3394436e6feb497d5ba0"
+    },
+    {
+      "path": "parent-owning/residual-ledger-52.json",
+      "bytes": 50635,
+      "sha256": "37537d2c803b05797fa0ebf5852da29f2c224bff9b2ac43cf5043fa052fd2773"
+    },
+    {
+      "path": "parent-owning/residue-cleanup.json",
+      "bytes": 1790,
+      "sha256": "7ee0f10edc5b5dd7717f5b0fcb09fc281eae54286aecad2a94b079ba95c10e39"
+    },
+    {
+      "path": "parent-owning/result.json",
+      "bytes": 3568,
+      "sha256": "635995a5cf9c480a1ef3df9e67960620f03a4593bfc79c2f53a6f45c5cbeb44e"
+    },
+    {
+      "path": "parent-owning/run-parent-owning-before-cleanup.py",
+      "bytes": 4413,
+      "sha256": "588776ffb64195061184c690ee9e155e9d1104ea8dd02c6b7f9f65481ce8ac14"
+    },
+    {
+      "path": "parent-owning/source-hashes.json",
+      "bytes": 660,
+      "sha256": "390ef4c68ecf70c7995849f157f5d04490dbff5469f9e10faf48aa98b946751a"
+    },
+    {
+      "path": "parent-owning/version.json",
+      "bytes": 242,
+      "sha256": "32437a8d8c56189942a2e935c70a7aaa4442a5f2623c2e479954d9898caf477e"
+    },
+    {
+      "path": "parent-owning-after-cleanup/after.json",
+      "bytes": 820,
+      "sha256": "43a0fbe59caf5978fed26c4154c8bce48ed7c3f9787a47bce903cf70ca60c9a2"
+    },
+    {
+      "path": "parent-owning-after-cleanup/app-remove.json",
+      "bytes": 290,
+      "sha256": "6eb67144ed2128bd9ca6fac3e7263c2e9cca0034e92af546cb2cbc7bd579864f"
+    },
+    {
+      "path": "parent-owning-after-cleanup/before.json",
+      "bytes": 820,
+      "sha256": "a9e647c07c194974b9c14cfafc62825b12274bcb40e6932126efa3a4013ff2fa"
+    },
+    {
+      "path": "parent-owning-after-cleanup/create.json",
+      "bytes": 951,
+      "sha256": "059160f7be7c1034e2055bf5a3ba42e908a0bf82f367e975684bc7bd3807a696"
+    },
+    {
+      "path": "parent-owning-after-cleanup/materialize.json",
+      "bytes": 288,
+      "sha256": "f56db0c924900cbc37ade869fb778187aeedd931411493007baf51064beca7e0"
+    },
+    {
+      "path": "parent-owning-after-cleanup/owning-suites.json",
+      "bytes": 3328,
+      "sha256": "6078d443e79611a97794c53807a9e08917b24b5fbf78b9c0f0dcd2687e1ca696"
+    },
+    {
+      "path": "parent-owning-after-cleanup/result.json",
+      "bytes": 2159,
+      "sha256": "1b6d712aff0604bdcc47835b5f3255e23cddcd09815192d677116f07ffbc6a1c"
+    },
+    {
+      "path": "parent-owning-after-cleanup/source-hashes.json",
+      "bytes": 674,
+      "sha256": "5c50355c4b8b0ce19baaaa5ee18183e65f1f0cbe1a4ed91652c8e24f1d2d04bd"
+    },
+    {
+      "path": "parent-owning-after-cleanup/version.json",
+      "bytes": 257,
+      "sha256": "ae27f1d00d24c83759b7afbf6b6547215edff29991e75c4f9d222a7ea7234990"
+    }
+  ],
+  "limitations": [
+    "Source/dependency clones excluded; their exact public source TARs, locked dependency inputs and native execution receipts are retained.",
+    "First parser failure retainsUNKNOWN cause; later source readbacks do not establish failure-time input.",
+    "Failed reference calibration is permanentTIMING_UNQUALIFIED; no candidate timing/index/query/schema/migration shipped.",
+    "Initial native20assertionspassed butfixturecleanupfailed on52historyrows; org-scoped teardown fixandseparate final20run retained."
+  ]
+}

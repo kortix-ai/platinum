@@ -11,6 +11,24 @@ set -euo pipefail
 
 # Fallback-download version ONLY. The patched fork (build-patched-ch.sh) is primary.
 CH_VERSION="${CH_VERSION:-v52.0}"
+# The downloads are checked against pinned sha256s before they are made
+# executable: both land in /usr/local/bin as root, cloud-hypervisor then gets
+# CAP_NET_ADMIN, and ch-remote is never replaced by the fork build. Digests are
+# GitHub's asset digests for the upstream x86_64 static release assets; the v52.0
+# ch-remote-static one is what every Dev and Prod host runs as
+# /usr/local/bin/ch-remote (cross-checked 2026-10-22). Another CH_VERSION needs
+# CH_SHA256 + CH_REMOTE_SHA256 from that release, or the install refuses.
+case "$CH_VERSION" in
+  v52.0) pin_ch=829af01ff075bb96c4f183905134c453a88d68cbabdc6b87df21098842581ee9
+         pin_remote=d4e8709ed3ef8ba5c66d98770342a2d7c3c96174cfa9c5ae9e3e55de999869a3 ;;
+  *)     pin_ch=""; pin_remote="" ;;
+esac
+CH_SHA256="${CH_SHA256:-$pin_ch}"
+CH_REMOTE_SHA256="${CH_REMOTE_SHA256:-$pin_remote}"
+if [ -z "$CH_SHA256" ] || [ -z "$CH_REMOTE_SHA256" ]; then
+  echo "[!] no pinned sha256 for Cloud Hypervisor ${CH_VERSION}: set CH_SHA256 and CH_REMOTE_SHA256 from that release's assets"
+  exit 2
+fi
 ARCH=$(uname -m)
 INSTALL_DIR=/usr/local/bin
 
@@ -23,7 +41,10 @@ ok()  { printf "\033[32m✓ %s\033[0m\n" "$*"; }
 HERE_CH="$(cd "$(dirname "$0")" && pwd)"
 
 log "Downloading Cloud Hypervisor ${CH_VERSION} for ${ARCH}"
-cd /tmp
+# A private directory, not /tmp itself: what is verified is what gets installed.
+DL_DIR="$(mktemp -d)"
+trap 'rm -rf "$DL_DIR"' EXIT
+cd "$DL_DIR"
 # Drop `-q` so a 404 / DNS failure shows up in the operator's terminal
 # instead of leaving them with a silently-missing binary. --fail makes
 # 404/5xx exit non-zero; -L follows redirects.
@@ -34,6 +55,11 @@ curl -fL --retry 3 --retry-delay 2 \
   "https://github.com/cloud-hypervisor/cloud-hypervisor/releases/download/${CH_VERSION}/ch-remote-static" \
   -o ch-remote
 [ -s cloud-hypervisor ] && [ -s ch-remote ] || { echo "[!] download failed — release ${CH_VERSION} unreachable?"; exit 2; }
+for pair in "cloud-hypervisor $CH_SHA256" "ch-remote $CH_REMOTE_SHA256"; do
+  f=${pair%% *}; want=${pair#* }
+  got=$(sha256sum "$f" | cut -c1-64)
+  [ "$got" = "$want" ] || { echo "[!] $f ${CH_VERSION} sha256 $got != pinned $want — refusing to install"; exit 2; }
+done
 chmod +x cloud-hypervisor ch-remote
 mv cloud-hypervisor ch-remote ${INSTALL_DIR}/
 

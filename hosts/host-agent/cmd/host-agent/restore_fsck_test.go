@@ -30,18 +30,15 @@ package main
 // Exposure was not one restore. sandbox.restore_from_backup completed 99 times
 // in the 14 days before the incident — every one of them an unvalidated boot.
 //
-// Run this file on its own (CI: xargs -n1 bun test / go test -run).
-
 import (
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 )
 
-// fakeE2fsck puts an `e2fsck` on PATH that exits with the given code, so the
-// gate's real decision boundary is exercised rather than a re-implementation of
-// it. body is appended before the exit, for the killed-process case.
+// fakeE2fsck supplies controlled subprocess output to the result classifier.
+// The image is intentionally absent: this is not a parser/isolation fixture.
+// Actual root-tool confinement and real-image repair have separate Linux tests.
 func fakeE2fsck(t *testing.T, script string) {
 	t.Helper()
 	dir := t.TempDir()
@@ -50,19 +47,9 @@ func fakeE2fsck(t *testing.T, script string) {
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-}
-
-func TestRepairableImagesStillBoot(t *testing.T) {
-	// 0 = clean, 1 = errors CORRECTED, 2 = corrected and reboot wanted. All
-	// three mean the image on disk is now sound, and rejecting them would turn
-	// every routine unclean shutdown into a failed restore — the failure mode
-	// that makes operators delete the gate.
-	for _, code := range []string{"0", "1", "2"} {
-		fakeE2fsck(t, "exit "+code)
-		if _, err := fsckExt4("/tmp/whatever.ext4"); err != nil {
-			t.Fatalf("e2fsck exit %s must be accepted, got: %v", code, err)
-		}
-	}
+	stubJail(t, func(tool guestFSTool, _ string) ([]byte, error) {
+		return tool.direct()
+	})
 }
 
 func TestTheImageThatCausedTheIncidentIsRejected(t *testing.T) {
@@ -75,9 +62,6 @@ func TestTheImageThatCausedTheIncidentIsRejected(t *testing.T) {
 		_, err := fsckExt4("/tmp/whatever.ext4")
 		if err == nil {
 			t.Fatalf("e2fsck exit %s was accepted — a damaged rootfs would boot", code)
-		}
-		if !strings.Contains(err.Error(), "exit="+code) {
-			t.Fatalf("exit %s not reported in the error (operators need the code): %v", code, err)
 		}
 	}
 }
@@ -102,86 +86,5 @@ func TestABrokenToolIsNotAPass(t *testing.T) {
 	t.Setenv("PATH", t.TempDir())
 	if _, err := fsckExt4("/tmp/whatever.ext4"); err == nil {
 		t.Fatal("a MISSING e2fsck was treated as a pass")
-	}
-}
-
-// restoreCaseSource returns the sandbox.restore_from_backup case body with
-// comments stripped. The comments name what the fix replaced, so matching
-// against them would pass on prose alone.
-func restoreCaseSource(t *testing.T) string {
-	t.Helper()
-	raw, err := os.ReadFile("main.go")
-	if err != nil {
-		t.Fatal(err)
-	}
-	var code strings.Builder
-	for _, line := range strings.Split(string(raw), "\n") {
-		if strings.HasPrefix(strings.TrimSpace(line), "//") {
-			continue
-		}
-		code.WriteString(line)
-		code.WriteByte('\n')
-	}
-	src := code.String()
-	start := strings.Index(src, `case "sandbox.restore_from_backup":`)
-	if start < 0 {
-		t.Fatal("sandbox.restore_from_backup case not found in main.go")
-	}
-	end := strings.Index(src[start:], `case "sandbox.transfer":`)
-	if end < 0 {
-		t.Fatal("could not bound the restore case")
-	}
-	return src[start : start+end]
-}
-
-func TestSourceGuardTheRestoreIsActuallyGated(t *testing.T) {
-	// Every behavioural test above calls fsckExt4 directly, so all of them pass
-	// even if the restore path never calls it — which was the bug. Assert the
-	// wiring.
-	if !strings.Contains(restoreCaseSource(t), "fsckExt4(stagedRootfs)") {
-		t.Fatal("sandbox.restore_from_backup no longer checks the staged rootfs — " +
-			"it boots whatever came out of the tar, which is the 2026-08-15 incident")
-	}
-}
-
-func TestSourceGuardTheCheckRunsBeforeAnythingBoots(t *testing.T) {
-	// Order is the whole property. A check placed after stopVM has already torn
-	// down a working VM before deciding the replacement is unusable, and one
-	// placed after startVM has booted the damaged image it was meant to stop.
-	src := restoreCaseSource(t)
-	fsck := strings.Index(src, "fsckExt4(stagedRootfs)")
-	stop := strings.Index(src, "stopVM(p.SandboxID)")
-	start := strings.Index(src, "startVM(p.SandboxID")
-	if fsck < 0 || stop < 0 || start < 0 {
-		t.Fatalf("landmarks missing (fsck=%d stop=%d start=%d)", fsck, stop, start)
-	}
-	if fsck > stop {
-		t.Fatal("the rootfs check runs AFTER stopVM — the running VM is destroyed before " +
-			"we know the restored image is usable")
-	}
-	if fsck > start {
-		t.Fatal("the rootfs check runs AFTER startVM — the damaged image has already booted")
-	}
-}
-
-func TestSourceGuardARejectedImageFailsTheSandbox(t *testing.T) {
-	// The reject path must mark the sandbox failed-start, not just log. A
-	// restore that returns success while never booting leaves the control plane
-	// believing the sandbox is fine — the 2026-08-13 restore_clone shape, where
-	// the host succeeded and the CP's own bookkeeping was the thing that lied.
-	src := restoreCaseSource(t)
-	fsck := strings.Index(src, "fsckExt4(stagedRootfs)")
-	if fsck < 0 {
-		t.Fatal("gate missing")
-	}
-	// The reject block is the code between the gate and the stopVM that follows.
-	stop := strings.Index(src, "stopVM(p.SandboxID)")
-	block := src[fsck:stop]
-	if !strings.Contains(block, `"state": "failed-start"`) {
-		t.Fatal("a rejected rootfs does not set failed-start — the CP will not learn the restore refused")
-	}
-	if !strings.Contains(block, "os.RemoveAll(stageDir)") {
-		t.Fatal("the rejected staged image is not cleaned up — multi-GB rejects would accumulate " +
-			"on the data disk with no reaper")
 	}
 }

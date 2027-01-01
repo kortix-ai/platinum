@@ -1,0 +1,20 @@
+[Unit]
+Description=Platinum edge proxy watchdog (restart a hung edge; no control plane, no database)
+# Run by platinum-edge-watchdog.timer every 20 s. Probes the edge's route path
+# on loopback and restarts platinum-edge-proxy after 3 consecutive samples with
+# no answer, at most 3 times in 30 min (infra/scripts/edge-watchdog.sh). Prod
+# 2026-11-11 (#3249): the edge hung on two hosts for 15 min while active and
+# answering `GET /`, so nothing restarted it.
+After=platinum-edge-proxy.service
+
+[Service]
+Type=oneshot
+# PT_SENTRY_DSN / PT_ONFAILURE_URL for the alert, as platinum-edge-proxy-alert.service reads them.
+EnvironmentFile=-/etc/platinum/host.env
+EnvironmentFile=-/etc/platinum/edge-proxy.env
+ExecStart=/bin/bash /opt/platinum/infra/scripts/edge-watchdog.sh
+# A probe is 3 s; a restart waits for the edge to stop and start.
+TimeoutStartSec=90
+# Every 20 s, so a healthy run must write nothing: the script logs its
+# findings at warning/error (<4>/<3> prefixes) and they still get through.
+LogLevelMax=notice

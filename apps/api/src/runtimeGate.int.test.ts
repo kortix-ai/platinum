@@ -7,7 +7,7 @@
 //
 // So this drives the real router over a real database: a cell row, a real HTTP
 // request, and the status the caller would actually receive.
-import { test, expect, beforeAll, afterAll } from 'bun:test';
+import { expect, beforeAll, afterAll } from 'bun:test';
 import type postgres from 'postgres';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from './test/integration';
@@ -208,6 +208,26 @@ dbTest('the gate fires BEFORE the template is looked up', async () => {
   });
   expect(res.status).toBe(501);
   expect((await res.json() as any).code).toBe('runtime_not_enabled');
+});
+
+dbTest('the gate answers per org: the override wins over the flag, both ways', async () => {
+  const { K, patchOrgOverride, setConfig } = await import('./config');
+  const create = () => app.request('/v1/sandboxes', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ runtime: 'cell', template: 'no-such-template-here', cpu: 1, ram_mb: 512, disk_gb: 2, worker: 'shop' }),
+  });
+  const code = async () => ((await (await create()).json()) as any).code;
+  try {
+    await patchOrgOverride(orgId, { set: { cell: true } }, 'runtimeGate.int');
+    expect(await code()).not.toBe('runtime_not_enabled');
+    await setConfig(K.CELL_RUNTIME, true, 'runtimeGate.int');
+    await patchOrgOverride(orgId, { set: { cell: false } }, 'runtimeGate.int');
+    expect(await code()).toBe('runtime_not_enabled');
+  } finally {
+    await setConfig(K.CELL_RUNTIME, false, 'runtimeGate.int');
+    await patchOrgOverride(orgId, { unset: ['cell'] }, 'runtimeGate.int');
+  }
 });
 
 dbTest('a microVM create is completely unaffected by the cell gate', async () => {

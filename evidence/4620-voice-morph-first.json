@@ -1,0 +1,105 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "voice-morph-first",
+ "pr": 4620,
+ "commit": "9c1b072347e95c1665c5c79124187240d0330ee1",
+ "claim": "The Kortix voice's fast models go to Morph 1214 first: voice-sized p50 1,143 ms on Zen to 386 ms on Morph, 0 of 50 Morph requests over 2.5 s.",
+ "metrics": [
+  {
+   "name": "Voice-sized request p50 at the first vendor (Zen before, Morph 1214 after), run 2",
+   "unit": "ms",
+   "before": 1143,
+   "after": 386,
+   "n": 30,
+   "where": "prod",
+   "source": "voice_bench.py run on the prod control plane (python3, vendor keys from /etc/platinum.env, never printed): POST each vendor's /chat/completions, system 'Reply with JSON only: {\"intent\": ...}', one of 10 short user turns, max_tokens 40, reasoning_effort none, non-streamed, wall time per request; Zen deepseek-v4.1-flash and Morph morph-dsv41flash-1214 interleaved; run 1 n=20 at 00:2xZ, run 2 n=30 at 00:30Z, 2026-12-16"
+  },
+  {
+   "name": "Voice-sized request p90 at the first vendor, run 2",
+   "unit": "ms",
+   "before": 1408,
+   "after": 555,
+   "n": 30,
+   "where": "prod",
+   "source": "voice_bench.py run on the prod control plane (python3, vendor keys from /etc/platinum.env, never printed): POST each vendor's /chat/completions, system 'Reply with JSON only: {\"intent\": ...}', one of 10 short user turns, max_tokens 40, reasoning_effort none, non-streamed, wall time per request; Zen deepseek-v4.1-flash and Morph morph-dsv41flash-1214 interleaved; run 1 n=20 at 00:2xZ, run 2 n=30 at 00:30Z, 2026-12-16"
+  },
+  {
+   "name": "Voice-sized request p50 at the first vendor, run 1",
+   "unit": "ms",
+   "before": 1171,
+   "after": 406,
+   "n": 20,
+   "where": "prod",
+   "source": "voice_bench.py run on the prod control plane (python3, vendor keys from /etc/platinum.env, never printed): POST each vendor's /chat/completions, system 'Reply with JSON only: {\"intent\": ...}', one of 10 short user turns, max_tokens 40, reasoning_effort none, non-streamed, wall time per request; Zen deepseek-v4.1-flash and Morph morph-dsv41flash-1214 interleaved; run 1 n=20 at 00:2xZ, run 2 n=30 at 00:30Z, 2026-12-16"
+  },
+  {
+   "name": "Requests over the 2.5 s failover at the first vendor, both runs",
+   "unit": "requests",
+   "before": 1,
+   "after": 0,
+   "n": 50,
+   "where": "prod",
+   "source": "voice_bench.py run on the prod control plane (python3, vendor keys from /etc/platinum.env, never printed): POST each vendor's /chat/completions, system 'Reply with JSON only: {\"intent\": ...}', one of 10 short user turns, max_tokens 40, reasoning_effort none, non-streamed, wall time per request; Zen deepseek-v4.1-flash and Morph morph-dsv41flash-1214 interleaved; run 1 n=20 at 00:2xZ, run 2 n=30 at 00:30Z, 2026-12-16"
+  },
+  {
+   "name": "Upstream cost per 1M output tokens at the first vendor",
+   "unit": "USD",
+   "before": 1.2,
+   "after": 0.6,
+   "n": 1,
+   "where": "local",
+   "source": "apps/api/src/inferenceModels.ts VOICE_FAST_CHAIN step cost: Zen price(0.3, 0.006, 1.2), Morph price(0.15, 0.003, 0.6)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/api/inference.private.test.ts",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/api/inference.private.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With main's apps/api/src/inferenceModels.ts (Zen first): 30 pass, 4 fail: the voice models went to Zen not Morph; a Morph 400, a Morph 402 and a stalled Morph were never reached as the first vendor."
+  },
+  {
+   "id": "verify/giga/checks_inference.py::inference.voice_fast_served",
+   "kind": "giga",
+   "command": "GIGA_TARGETS=targets.json python3 verify/giga/giga.py run --target dev --check inference.voice_fast_served",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "9c1b072347e95c1665c5c79124187240d0330ee1",
+   "result": "pass",
+   "source": "local, bun 1.4.2, one process per file: apps/api/src/api/inference*.test.ts and apps/api/src/inference*.test.ts; apps/api tsc --noEmit",
+   "detail": "private 34 pass, router 26, bodycap 20, breaker 9, capacity 6, models 3, vendorHealth 16, prototype 7, warm 3; 0 fail; tsc exit 0."
+  },
+  {
+   "kind": "live-prod",
+   "commit": "9c1b072347e95c1665c5c79124187240d0330ee1",
+   "result": "pass",
+   "source": "morph_fields.py on the prod control plane: morph-dsv41flash-1214 with reasoning_effort none and the fields a Kortix voice step sends",
+   "detail": "plain 344 ms; reasoning_format=parsed 338 ms; provider block 394 ms; response_format json_object 430 ms; all 200 with JSON content."
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "the gate runs at release time on bench/main; the load lane holds no vendor keys."
+  },
+  {
+   "what": "the granted path of inference.voice_fast_served on Dev",
+   "why": "the Dev bench key has no voice grant and this box has no Dev operator key, so on Dev the check proved the 404 for an org without the grant; with an operator key (the lane, prod) it sends a voice-sized request to both ids."
+  },
+  {
+   "what": "which vendor served a voice request through the gateway",
+   "why": "the upstream is not visible to a caller; the order is pinned by the unit tests and latency was measured at each vendor from the prod control plane."
+  }
+ ],
+ "rollback": "Revert the PR: the voice fast models go back to Zen first. Nothing persists.",
+ "links": [
+  "docs/internal/inference-router.md"
+ ]
+}

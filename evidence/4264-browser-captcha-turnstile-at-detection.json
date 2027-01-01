@@ -1,0 +1,132 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "browser-captcha-turnstile-at-detection",
+ "pr": 4264,
+ "commit": "44a5be9a5a13cd3b28c970122c0350acbc9ecdf2",
+ "claim": "Turnstile is solved as soon as the agent finds it: widget shown to the site accepting the token, p50 7102 to 2023 ms on Dev.",
+ "metrics": [
+  {
+   "name": "Turnstile (scrapingcourse.com sign-in): widget visible to the site accepting the token, p50",
+   "unit": "ms",
+   "before": 7102.0,
+   "after": 2023.0,
+   "n_before": 8,
+   "n_after": 6,
+   "where": "dev",
+   "source": "scratch e2e.ts MODE=deployed via ab-turnstile.sh: a Dev browser with captcha auto (managed US exit, headless), gh/main's agent (agent-main.cjs) or this commit's (agent-branchA.cjs, logic identical to 44a5be9a5's file, comments aside) written into the guest and restarted, guest config click off, the real solver; interleaved. In-page timestamps on the guest clock: (token in page - widget visible) + (answer page responseEnd - submit). In 2 of 8 after-runs the token was in the page before the widget drew (no widget-visible time); p90 7957 vs 3432 ms"
+  },
+  {
+   "name": "Turnstile (scrapingcourse.com sign-in): sitekey in the page to the site accepting the token, p50",
+   "unit": "ms",
+   "before": 8870.0,
+   "after": 3534.0,
+   "n_before": 8,
+   "n_after": 8,
+   "where": "dev",
+   "source": "the same runs (ab-turnstile.jsonl, div_e2e_ms): (token in page - first .cf-turnstile/[data-sitekey] seen) + (answer page responseEnd - submit)"
+  },
+  {
+   "name": "Turnstile: solver asked after the agent's detection, p50",
+   "unit": "ms",
+   "before": 6361.0,
+   "after": 7.0,
+   "n_before": 7,
+   "n_after": 8,
+   "where": "dev",
+   "source": "the same runs: the guest log's 'asking the solver N ms after its detection' (one before-run passed free and asked nothing)"
+  },
+  {
+   "name": "Turnstile (scrapingcourse.com sign-in): widgets that passed free (no billed solve)",
+   "unit": "fraction",
+   "before": 0.2,
+   "after": 0.0,
+   "n_before": 20,
+   "n_after": 8,
+   "where": "dev",
+   "source": "solve rows per run (GET /v1/browsers/:id/captcha, or the local control plane's rows): gh/main's agent 4 passed of 20 runs (base-deployed.jsonl 1/6, ab-turnstile.jsonl 1/8, local-cpmain.jsonl 2/6); this commit's agent 0 of 8 (ab-turnstile.jsonl)"
+  },
+  {
+   "name": "Turnstile free pass with no agent at all: time after the sitekey is in the page (range over 3 sites)",
+   "unit": "ms",
+   "before": 12638.0,
+   "n_before": 13,
+   "where": "dev",
+   "source": "scratch e2e.ts MODE=none (a Dev browser without captcha, managed US exit, no agent): scrapingcourse 8 of 8 passed 6.5-9.9 s after the sitekey, peet.ws non-interactive 3 of 3 at 8.1-12.3 s, peet.ws invisible 2 of 3 at 7.7-12.6 s, peet.ws managed 0 of 3 in 30 s, and the demo pages of 2captcha.com and seleniumbase.io 0 of 5; the value is the slowest, the fastest was 6511 ms (freepass.jsonl, freepass2.jsonl)"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/api/src/browsers/guest/captcha-agent.e2e.test.ts (the agent's own waits: a Turnstile widget is solved from its detection)",
+   "kind": "e2e",
+   "command": "cd apps/api && bun test src/browsers/guest/captcha-agent.e2e.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With gh/main's captcha-agent.cjs the solve was asked 6244 ms after the page (limit 2500): the case failed"
+  },
+  {
+   "id": "apps/api/src/browsers/guest/captcha-agent-speed.test.ts (defaults and waitFor)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/guest/captcha-agent-speed.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With gh/main's captcha-agent.cjs 2 of the 7 cases fail (the Turnstile default 6000, no waitFor)"
+  },
+  {
+   "id": "apps/api/src/browsers/captchaAgentStart.test.ts (the waits the agent's config carries)",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/browsers/captchaAgentStart.test.ts",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_browsers_captcha_click.py::browsers.captcha_turnstile_at_detection",
+   "kind": "giga",
+   "command": "python3 -I giga_flow.py .worktrees/captcha-lever browsers_captcha_turnstile_at_detection agent-branchA2.cjs '{\"turnstile\":0,\"turnstile_click\":6000}' 2 (and agent-main.cjs '{}' 2): the check's own function against Dev through giga's Ctx, the agent file written into the guest first, the grant step replaced by the guest config's click flag set off",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "With gh/main's agent the check failed 2 of 2: the solver was asked 6007 and 6011 ms after the detection (limit 1500). This commit's agent: 5 of 5 pass, asked 3-7 ms after it; $0 each"
+  },
+  {
+   "id": "verify/giga/checks_browsers_captcha_click.py::browsers.captcha_wait_ends_on_checkbox",
+   "kind": "giga",
+   "command": "python3 -I giga_flow.py .worktrees/captcha-lever browsers_captcha_wait_ends_on_checkbox agent-branchA2.cjs '{\"turnstile\":0,\"turnstile_click\":6000}' 2 (as above)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/api/src/browsers/captcha.int.test.ts",
+   "kind": "integration",
+   "command": "cd apps/api && bun test src/browsers/captcha.int.test.ts (a database with both migration lanes)",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "live-dev",
+   "commit": "44a5be9a5a13cd3b28c970122c0350acbc9ecdf2",
+   "detail": "This commit's agent in Dev guests (managed US exit, click off, real solver): Turnstile solved 8 of 8 and accepted by the site 8 of 8, p50 2023 ms from the widget; both giga checks' flows pass (7 of 7) at $0",
+   "source": "ab-turnstile.jsonl and giga-flow-A.out (scratch e2e.ts, giga_flow.py)",
+   "result": "pass"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the share of Turnstile passes inside 6 s across Dev and Prod traffic (the widgets this change now bills)",
+   "why": "the author's box has no control-plane access to read browser_captcha_solves; measured on the demo pages only (4 of 20 on one, 0 elsewhere)"
+  },
+  {
+   "what": "pre-prod gate on this head",
+   "why": "the lane runs it from the bench queue; Dev runs gh/main's control plane, so only the agent file and its config were put into Dev guests"
+  },
+  {
+   "what": "dynamic test grant step end to end",
+   "why": "browsers.captcha_turnstile_at_detection grants captchaSolving with the target's operator credential, which the author does not hold; it runs on the lane from this PR's giga"
+  }
+ ],
+ "rollback": "PUT /internal/admin/config/browsers.captcha_wait_ms with the default map and turnstile 6000 restores the old wait; or revert the PR. No migration.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/4264",
+  "docs/browsers-captcha.md"
+ ]
+}

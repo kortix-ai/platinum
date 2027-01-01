@@ -50,15 +50,18 @@ func withPool(t *testing.T, root string) {
 	dataRoot = root
 	ipMu.Lock()
 	old, oldOwner, oldLive := usedIPs, stoppedIPOwner, liveHeldIP
+	oldClaims, oldClaimOf := stopClaims, stopClaimOf
 	// stoppedIPOwner is as much of the pool's state as usedIPs — a leftover owner
 	// entry is an exemption from the duplicate-IP refusal, so a test that inherits
 	// one can pass while production would collide.
 	usedIPs, stoppedIPOwner, liveHeldIP = map[int]bool{}, map[int]map[string]struct{}{}, map[int]struct{}{}
+	stopClaims, stopClaimOf = map[int]map[string]struct{}{}, map[string]int{}
 	ipMu.Unlock()
 	t.Cleanup(func() {
 		dataRoot = oldRoot
 		ipMu.Lock()
 		usedIPs, stoppedIPOwner, liveHeldIP = old, oldOwner, oldLive
+		stopClaims, stopClaimOf = oldClaims, oldClaimOf
 		ipMu.Unlock()
 	})
 }
@@ -140,7 +143,10 @@ func TestUnarchiveCommandWiresTheReservationAfterExtraction(t *testing.T) {
 		t.Fatal("could not locate sandbox.unarchive command block")
 	}
 	block := src[start : start+end]
-	extract := strings.Index(block, `exec.Command("tar"`)
+	// The extract runs under restoreTarArgs (user-facing speed since 2026-10-14:
+	// best-effort, not idle) instead of a bare exec.Command("tar", …); the
+	// reservation must still follow it.
+	extract := strings.Index(block, `restoreTarArgs(archPath`)
 	hold := strings.Index(block, `reserveStoppedIPFromJail(p.SandboxID, jailDir)`)
 	if extract < 0 || hold < 0 || hold < extract {
 		t.Fatal("sandbox.unarchive must register the stop-snap IP after successful extraction")
@@ -281,12 +287,11 @@ func max0(n int) int {
 
 func indexOfOrFail(t *testing.T, hay, needle string) int {
 	t.Helper()
-	i := len(hay)
-	if j := indexOf(hay, needle); j >= 0 {
-		return j
+	j := indexOf(hay, needle)
+	if j < 0 {
+		t.Fatalf("not found: %q", needle)
 	}
-	t.Fatalf("not found: %q", needle)
-	return i
+	return j
 }
 
 func indexOf(hay, needle string) int {

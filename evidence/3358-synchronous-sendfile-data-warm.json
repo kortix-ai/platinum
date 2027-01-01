@@ -1,0 +1,53 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "synchronous-sendfile-data-warm",
+  "pr": 3358,
+  "commit": "acd1e33072290a26266217efe9b99dba3de0e780",
+  "claim": "Registered pair warm324 to274ms; restore596.3 to549.7ms. Shipping run075758 has one local-resume failure and211ms versus main138ms: shipping holds NOT validated; retain the failed trial.",
+  "metrics": [
+    {
+      "name": "remote memory data warm",
+      "unit": "ms",
+      "before": 324,
+      "after": 274,
+      "n_before": 3,
+      "n_after": 3,
+      "where": "bench",
+      "source": "Base2b64340c runs050001/050510/051018 and full-hold054827; candidateacd1e330 runs053002/053622/060023 on20261114. Candidate warm274/286/280 and total549.7/585.7/565.2ms."
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/resume_warm_sendfile_linux_test.go::TestWarmExtentSendfileActuallyPopulatesSourcePages",
+      "kind": "unit",
+      "command": ". /workspace/bin/env.sh && cd hosts/host-agent && go test ./cmd/host-agent -run ^TestWarmExtentSendfileActuallyPopulatesSourcePages$ -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Replace only helper body with return0 while holding test unchanged: FAIL sendfile completed0 bytes. Restore source:PASS. Also verifies initially evicted pages become resident and source offset unchanged."
+    },
+    {
+      "id": "verify/giga/checks_lifecycle.py::lifecycle.resume_keeps_a_live_process_and_its_memory",
+      "kind": "giga",
+      "command": "bash /workspace/bin/bench giga-status lifecycle.resume_keeps_a_live_process_and_its_memory",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "PASS28.3s Development main giga20261114T065530-8ea00f, requested from c21ced1042a5. Live PID and1GiB SHA256 survive stop/start. Dev runs main: proves the test/local-resume contract, not candidate effect or object-storage restore."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "acd1e33072290a26266217efe9b99dba3de0e780",
+      "result": "pass",
+      "detail": "Original measured acd1e330 population only: failures0; base/candidate2/candidate3 create436/433/424ms, local147/140/142ms, cold-load177/186/159ms, restore615.8/585.7/565.2ms. This pass does NOT cover shipping head9f85f782: run075758 has local211ms and resume_fails1 (state=None); control084904 has local138ms and all failures0. Gate must retain all runs, not infer transplant safety from original population.",
+      "source": "Official20261114T054827-2b64340c2e66-14809;20261114T053622-acd1e3307229-19298;20261114T060023-acd1e3307229-6055; phase diffs inspected."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Shipping transplant holds and candidate dynamic release test remain unvalidated",
+      "why": "Exact9f85f782 run075758: local211ms,1/8 failure(state=None), cold-load177ms, restore589ms. Main1fa904a0 run084904: local138ms,cold163ms,restore617ms,all failures0. CH9KB stopped08:04 with no next start before delete. Retained journal omits stop/CP completion; cause unknown. No failure excluded."
+    }
+  ],
+  "rollback": "Revert synchronous sendfile change to original bounded userspace ReadAt full-data warm; no schema, guest, kernel, persistence or readiness change."
+}

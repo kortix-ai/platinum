@@ -169,7 +169,9 @@ test('the upsert refuses to drag a settled invoice back to draft/open', async ()
   await upsertInvoice(INVOICE(), { orgId: 'org_a' });
   const sqlText = inserts()[0].sql;
   expect(sqlText).toContain('ON CONFLICT (id) DO UPDATE');
-  expect(sqlText).toMatch(/WHEN billing_invoices\.status IN \('paid', 'void', 'uncollectible'\)/);
+  // Forward-only: paid and void are final; uncollectible can only become paid.
+  expect(sqlText).toMatch(/WHEN billing_invoices\.status IN \('paid', 'void'\) THEN billing_invoices\.status/);
+  expect(sqlText).toMatch(/WHEN billing_invoices\.status = 'uncollectible' AND EXCLUDED\.status <> 'paid'/);
   // and the paid figure only ever grows
   expect(sqlText).toContain('GREATEST(billing_invoices.amount_paid_cents, EXCLUDED.amount_paid_cents)');
 });
@@ -225,7 +227,7 @@ test('a failed top-up appears as a charge with the issuer\'s own words', async (
   const { rows, total } = await listOrgCharges('org_a', { limit: 10, offset: 0 });
   expect(total).toBe(1);
   expect(rows[0]).toMatchObject({
-    kind: 'topup', description: 'Automatic top-up', amount_cents: 2500,
+    kind: 'topup', description: 'Compute credits · auto top-up', amount_cents: 2500,
     status: 'failed', failure_code: 'insufficient_funds',
   });
 });
@@ -242,7 +244,7 @@ test('a settled payment is reported to the customer as succeeded, not "settled"'
   ];
   const { rows } = await listOrgCharges('org_a', { limit: 10, offset: 0 });
   expect(rows[0].status).toBe('succeeded');
-  expect(rows[0].description).toBe('Credit purchase');
+  expect(rows[0].description).toBe('Compute credits · purchase');
   expect(rows[0].invoice_number).toBe('PT-0001');
 });
 

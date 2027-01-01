@@ -16,6 +16,4 @@ func secretMemAlloc(int) ([]byte, error) { return nil, errSecretMemUnsupported }
 
 func secretMemAdvise([]byte) []string { return []string{"madvise unsupported off Linux"} }
 
-func secretMemFree([]byte) {}
-
 func setNotDumpable() error { return errSecretMemUnsupported }

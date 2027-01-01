@@ -56,7 +56,7 @@ func TestBootCmdlineKeepsConsoleDevice(t *testing.T) {
 // through a single virtqueue. Measured on prod, a 6-vCPU kortix guest showed
 // /sys/block/vda/mq == 1 while doing thousands of concurrent small reads.
 func TestDiskSpecIsMultiQueue(t *testing.T) {
-	// Mirrors the spec builder in startVM.
+	// Mirrors startVM's queue count; the spec is startVM's own (rootDiskSpec).
 	spec := func(cpu int) string {
 		q := cpu
 		if q < 1 {
@@ -65,7 +65,7 @@ func TestDiskSpecIsMultiQueue(t *testing.T) {
 		if q > 8 {
 			q = 8
 		}
-		return fmt.Sprintf("path=/x/rootfs.ext4,readonly=off,image_type=raw,num_queues=%d,queue_size=256", q)
+		return rootDiskSpec("/x/rootfs.ext4", q)
 	}
 	for _, tc := range []struct{ cpu, want int }{{1, 1}, {2, 2}, {6, 6}, {16, 8}, {0, 1}} {
 		got := spec(tc.cpu)
@@ -90,9 +90,11 @@ func TestDiskSpecIsMultiQueue(t *testing.T) {
 // nothing rather than guess" reporting rule, and the shape of the probe itself.
 
 // The peer's authorized_keys entry for the migration key carries a forced
-// command that execs the client's command only when its first word is `rsync`
-// (host-install.sh step 5b) and refuses everything else with "pt-host-migrate:
-// rsync only". The probe ran `true` from 2026-07-25 to 2026-09-15: refused on
+// command (pt-migrate-rsync-guard, host-install.sh step 5b) that permits only
+// `rsync --version` and a confined receiver-side `rsync --server … .` into the
+// data root, and refuses everything else with "pt-host-migrate: …". The probe
+// is `rsync --version`, which the guard permits. The probe ran `true` from
+// 2026-07-25 to 2026-09-15: refused on
 // every prod host, so every cross-host transfer was reported as "rsync
 // unavailable on this fleet" while `rsync --dry-run` between the same hosts
 // worked. Pin the remote command so the probe can never drift off `rsync`.

@@ -1,0 +1,129 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "web-blog",
+ "pr": 3587,
+ "commit": "1d579a117f66f2cf3cf136bdf2821b8769181f6e",
+ "claim": "platinum.dev gets a blog: with 2 test posts, 9 of 9 blog URLs answer 200 and sitemap and llms.txt list them; with no post, all 9 stay 404 as on prod.",
+ "metrics": [
+  {
+   "name": "blog URLs answering 200 with the 2 fixture posts published (index, 2 posts, 2 .md twins, feed, 3 cards)",
+   "unit": "URLs",
+   "before": 0,
+   "after": 9,
+   "n": 9,
+   "where_before": "prod",
+   "where_after": "local",
+   "source": "curl -s -o /dev/null -w '%{http_code}' -L for /blog, /blog/fork-a-sandbox-per-eval, /blog/stop-keeps-processes, both .md twins, /blog/rss.xml, /blog-og and both /blog-og/ cards: on https://www.platinum.dev all 404; on next start of this commit built with PT_BLOG_DIR=test/fixtures/blog all 200"
+  },
+  {
+   "name": "blog URLs answering 200 with no published post (what this PR ships)",
+   "unit": "URLs",
+   "before": 0,
+   "after": 0,
+   "n": 9,
+   "where_before": "prod",
+   "where_after": "local",
+   "source": "same 9 URLs plus /blog/anything and /blog/anything.md: next start of this commit built without PT_BLOG_DIR (apps/web/blog holds only README.md) answers 404 to every one, as https://www.platinum.dev does"
+  },
+  {
+   "name": "sitemap.xml rows under /blog with the 2 fixture posts published",
+   "unit": "rows",
+   "before": 0,
+   "after": 3,
+   "n": 1,
+   "where_before": "prod",
+   "where_after": "local",
+   "source": "curl -s .../sitemap.xml | grep -c /blog: https://www.platinum.dev 0 of 203 URLs; fixture build 3 (/blog and the 2 posts); the no-post build 0"
+  },
+  {
+   "name": "llms.txt lines naming a /blog/ post with the 2 fixture posts published",
+   "unit": "lines",
+   "before": 0,
+   "after": 2,
+   "n": 1,
+   "where_before": "prod",
+   "where_after": "local",
+   "source": "curl -s .../llms.txt | grep -c /blog/: https://www.platinum.dev 0; fixture build 2 under a '## Blog' heading; llms-full.txt carries both posts' text (grep -c '^URL: /blog/' = 2); the no-post build 0 in both"
+  },
+  {
+   "name": "draft post URLs answering 200 (the fixture draft page and its .md twin)",
+   "unit": "URLs",
+   "after": 0,
+   "n": 2,
+   "where": "local",
+   "source": "curl /blog/unfinished-draft and /blog/unfinished-draft.md on the fixture build: 404 and 404; the draft is in no sitemap row, llms line or feed item"
+  },
+  {
+   "name": "renders that scroll sideways (index and post at 1440 and 375 px in both themes, 320 px dark)",
+   "unit": "renders",
+   "after": 0,
+   "n": 10,
+   "where": "local",
+   "source": "Playwright 1.56.1 Chromium against next dev of this commit with PT_BLOG_DIR=test/fixtures/blog: document.documentElement.scrollWidth equals clientWidth on all 10 renders (1440, 375, 320), no element past the right edge outside a scrolling code or table box, 0 console errors"
+  }
+ ],
+ "tests": [
+  {
+   "id": "apps/web/test/blog.test.ts",
+   "kind": "unit",
+   "command": "cd apps/web && bun test test/blog.test.ts (13 pass): fixture parsing and draft exclusion, schema refusals, 404 with no post, sitemap and llms rows only with posts, www canonical and BlogPosting JSON-LD, RSS, the .md rewrite, remark-blog figures, code-card contrast, nav gating",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on gh/main 5fd451e4f with only this test and its fixtures copied in: 0 pass, 1 fail (Cannot find module '../lib/blog-schema'). With the lib/blog*.ts files and the nav kept but the routes, sitemap, llms, md and next.config wiring reverted: 6 pass, 7 fail."
+  },
+  {
+   "id": "verify/giga/test_web_blog.py",
+   "kind": "unit",
+   "command": "cd verify/giga && python3 -m pytest -q test_web_blog.py (7 pass)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "on gh/main (no checks_web_blog.py) pytest stops at collection: 1 error, ModuleNotFoundError for checks_web_blog"
+  },
+  {
+   "id": "verify/giga/checks_web_blog.py::web.blog",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 -I giga.py run --target prodweb --check web.blog (prodweb: api https://api.platinum.dev, so the check reads platinum.dev); the same assert_blog against next start of this commit with and without the fixture posts",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/web/test",
+   "kind": "unit",
+   "command": "cd apps/web && bun test test (456 pass, 0 fail across 84 files; md-guides.test.ts now expects the blog twins in the /md params)",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "1d579a117f66f2cf3cf136bdf2821b8769181f6e",
+   "result": "pass",
+   "detail": "prodweb run 20261118T174212-d765d0: web.blog PASS on platinum.dev, no post (feed and /blog 404, no /blog in sitemap or llms.txt). assert_blog on next start of this commit built with the 2 fixture posts: PASS, 2 posts checked (canonical, BlogPosting, PNG card, .md twin, sitemap, llms); built without: PASS, 0 posts.",
+   "source": "verify/giga/giga.py run on worktree feat/web-blog; checks_web_blog.assert_blog driven against http://localhost:3918"
+  },
+  {
+   "kind": "ci",
+   "commit": "1d579a117f66f2cf3cf136bdf2821b8769181f6e",
+   "result": "pass",
+   "detail": "apps/web: bun test test 456 pass; bun run lint 0 errors (38 warnings, none in files this PR touches); bun run build pass with and without PT_BLOG_DIR=test/fixtures/blog; bun run typecheck reports 1 error, test/docs-md-rewrites.test.ts importing bun:test, present on main before this PR and fixed by #3586.",
+   "source": "worktree feat/web-blog, bun 1.4.3, Next.js 16.4.1"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the effect on answer-engine citations and search impressions",
+   "why": "this PR publishes no post; the first post comes from the docs agent in its own PR, and its citations can be measured once it is live"
+  },
+  {
+   "what": "the posts path on a deployed lane",
+   "why": "Dev, Staging and prod ship no post with this PR, so their /blog is a 404 by design; the published-post path was measured on local next start builds of this commit with the test fixture"
+  }
+ ],
+ "rollback": "Revert this PR on main and promote. Without a published post the PR serves nothing new: /blog, the feed and the cards are 404 before and after, and sitemap and llms files list the docs only.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/3587",
+  "https://github.com/kortix-ai/platinum/tree/evidence/3587-web-blog-screenshots/3587-web-blog",
+  "apps/web/blog/README.md"
+ ]
+}

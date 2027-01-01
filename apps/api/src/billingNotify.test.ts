@@ -161,6 +161,16 @@ describe('email template', () => {
     expect(m.html).toContain(base.manageUrl);
   });
 
+  test('promo_expiring: names what is left and when it ends', () => {
+    const m = renderBalanceEmail({
+      kind: 'promo_expiring', balanceUsd: 61.5, expiresIso: '2026-11-14T10:00:00.000Z', ...base,
+    });
+    expect(m.subject).toContain('2026-11-14 10:00 UTC');
+    expect(m.html).toContain('$61.50');
+    expect(m.text).toContain('whatever is left then is removed');
+    expect(m.text).toContain('Credit you paid for stays');
+  });
+
   test('credits_exhausted: carries the grace deadline and says STOPPED, never deleted', () => {
     const m = renderBalanceEmail({
       kind: 'credits_exhausted', balanceUsd: -1.25, graceMinutes: 60,

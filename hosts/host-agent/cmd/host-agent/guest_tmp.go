@@ -29,6 +29,9 @@ const guestTmpMigrateTimeout = 60 * time.Second
 // restore and resume, like startGuestNetKeepalive, and once per running guest
 // when the host agent starts. Best-effort: a failure leaves the guest as it was.
 func migrateGuestTmp(sandboxID string) {
+	gate := guestGateFor(sandboxID)
+	gate.enter()
+	defer gate.leave()
 	conn, err := dialGuestForSandbox(sandboxID, guestPort, 3*time.Second)
 	if err != nil {
 		log.Printf("[host-agent] %s tmp-migrate dial: %v", sandboxID, err)
@@ -59,16 +62,21 @@ func guestTmpMigrateChanged(out string) bool {
 	return strings.Contains(out, "pt-init: patched") || strings.Contains(out, "sweeper: swept now")
 }
 
-// migrateAllGuestsTmp runs migrateGuestTmp once for every local guest, so a
-// host agent deployed onto a host with running guests converges them too.
+// migrateAllGuestsTmp runs migrateGuestTmp and applyGuestBaseline once for
+// every local guest, so a host agent deployed onto a host with running guests
+// converges them too.
 func migrateAllGuestsTmp() {
 	vmsMu.Lock()
 	ids := make([]string, 0, len(vms))
 	for id := range vms {
+		if isBuildVM(id) { // build_vm.go: no guest of an older agent's
+			continue
+		}
 		ids = append(ids, id)
 	}
 	vmsMu.Unlock()
 	for _, id := range ids {
 		go migrateGuestTmp(id)
+		go applyGuestBaseline(id)
 	}
 }

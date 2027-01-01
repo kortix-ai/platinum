@@ -10,9 +10,9 @@ Wants=network-online.target
 OnFailure=platinum-edge-proxy-alert.service
 # Crash-loop tripwire: >10 starts within 300s → unit enters 'failed' (which fires
 # OnFailure above) instead of restarting endlessly. A genuinely broken edge-proxy
-# (bad env, missing module, port conflict) now surfaces as a failed unit + alert
-# rather than an invisible restart storm. A healthy restart-on-deploy is well
-# under this budget.
+# (bad env, missing module) now surfaces as a failed unit + alert rather than an
+# invisible restart storm. A healthy restart-on-deploy is well under this budget.
+# An edge whose port is taken does not exit: it waits for it (server.ts listenOnMainPort).
 StartLimitIntervalSec=300
 StartLimitBurst=10
 
@@ -31,11 +31,35 @@ WorkingDirectory=/opt/platinum/apps/edge
 #   EDGE_PORT=80
 #   EOF
 #   sudo chmod 0600 /etc/platinum/edge-proxy.env
+#
+# render-edge-env.sh (every host deploy) also writes CONTROL_PLANE_URL and
+# ADMIN_TOKEN (the per-host key). Direct tcp ingress (apps/edge/src/directTcp.ts)
+# polls the host's bindings as `self` with that key and listens on their public
+# ports (PT_TCP_PORT_RANGE, opened by ensure-direct-tcp-firewall.sh). Only a
+# legacy host on the shared admin token gets HOST_ID instead. PT_DIRECT_TCP=0
+# turns it off; PT_DIRECT_TCP_REFRESH_MS sets the poll interval (default 5000).
 EnvironmentFile=-/etc/platinum/edge-proxy.env
 
 ExecStart=/usr/local/bin/bun run src/server.ts
+# The key and self-signed certificate of the control plane's TLS listener (EDGE_CP_TLS_PORT,
+# apps/edge/src/cpTls.ts) live in /var/lib/platinum-edge/cp-tls: owned by the edge's user, closed
+# to everyone else, kept across restarts. The direct listener's unit shares the directory.
+StateDirectory=platinum-edge
+StateDirectoryMode=0700
 Restart=always
 RestartSec=2
+# When the host runs out of memory the kernel kills the process with the highest
+# OOM score. The edge and every VM's cloud-hypervisor scored the same (0), so the
+# biggest went first, and that is usually a customer's VM. The edge restarts in
+# 2 s with nothing lost (previews on this host reconnect); a VM does not. A
+# guest could grow the edge (until 2026-11-17 one sandbox's WebSockets could hold
+# any amount: apps/edge/src/guestWebSocket.ts), so the edge goes first.
+OOMScoreAdjust=500
+# A backstop, not a budget: the edge's own caps hold its WebSockets to 4 GiB
+# (wsBudget.ts) and its HTTP slots to a bounded high-water each. Past 8 GiB
+# something unforeseen is growing it, and restarting the edge beats starving the
+# host's VMs. Healthy edges run at tens of MiB.
+MemoryMax=8G
 AmbientCapabilities=CAP_NET_BIND_SERVICE
 CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 

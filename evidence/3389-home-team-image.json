@@ -1,0 +1,84 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "home-team-image",
+ "pr": 3389,
+ "commit": "a2c74b535807a0448faf959c54f22aebef16d8e9",
+ "claim": "The home page no longer loads a 566 KB team PNG before a scroll: a 65 KB WebP loads lazily, so a phone fetches 0 KB of images on load.",
+ "metrics": [
+  {
+   "name": "image bytes the home page loads before the reader scrolls",
+   "unit": "KB",
+   "before": 565.7,
+   "after": 0.0,
+   "n": 1,
+   "where_before": "prod",
+   "where_after": "local",
+   "source": "giga web.home_images metric home_eager_image_kb: python3 -I giga.py run --target prodweb --check web.home_images (run 20261115T004812-dec29e, platinum.dev) vs --target lanesim (run 20261115T004812-39f1c3, next start of this checkout)"
+  },
+  {
+   "name": "images fetched on a 390px phone before any scroll",
+   "unit": "KB",
+   "before": 566,
+   "after": 0,
+   "n": 1,
+   "where_before": "prod",
+   "where_after": "local",
+   "source": "Playwright Chromium 390x844 isMobile, every image response until networkidle + 1.5 s: platinum.dev fetched team.png 566 KB; this build fetched none, and team.webp 65 KB only after scrolling to #about"
+  },
+  {
+   "name": "team photo file size",
+   "unit": "bytes",
+   "before": 579248,
+   "after": 66332,
+   "n": 1,
+   "where": "local",
+   "source": "stat apps/web/public/team.png (rendered by main) vs apps/web/public/team.webp (rendered by this head); sharp resize 1600, grayscale, webp q80, alpha kept: mean alpha diff 0.00, mean grey diff 2.6/255 at 1600px"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_web_home.py::web.home_images",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 -I giga.py run --target lanesim --check web.home_images, where lanesim has no public web (api http://127.0.0.1:9) so the check builds and serves this checkout; the same with --target prodweb (api https://api.platinum.dev) reads platinum.dev",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "against platinum.dev (main's page) the check fails: the home page loads these before the reader scrolls (over 150 KB, not loading=lazy): ['/team.png 565 KB']"
+  },
+  {
+   "id": "verify/giga/test_web_home.py",
+   "kind": "unit",
+   "command": "cd verify/giga && python3 -m pytest -q test_web_home.py (6 pass)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the prod markup (<img src=/team.png>, no loading) fails on the 566 KB PNG; an eager team photo fails even when small"
+  },
+  {
+   "id": "apps/web/test/landing-image.test.ts",
+   "kind": "unit",
+   "command": "cd apps/web && bun test test/landing-image.test.ts (2 pass)",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with main's app/page.tsx: 1 pass 1 fail, the image does not match src=\"/team.webp\""
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "a2c74b535807a0448faf959c54f22aebef16d8e9",
+   "result": "pass",
+   "detail": "lanesim run 20261115T004812-39f1c3 at this commit: web.home_images PASS, home_eager_image_kb 0.0; prodweb run 20261115T004812-dec29e on platinum.dev: FAIL, home_eager_image_kb 565.7",
+   "source": "verify/giga/giga.py run on the PTXP box, worktree kubet/landing-lazy-team"
+  },
+  {
+   "kind": "ci",
+   "commit": "a2c74b535807a0448faf959c54f22aebef16d8e9",
+   "result": "pass",
+   "detail": "apps/web bun test test 321 pass; eslint clean on app/page.tsx; bun run build pass; desktop #about screenshots of prod and this build look the same",
+   "source": "worktree kubet/landing-lazy-team on the PTXP box, bun 1.3"
+  }
+ ],
+ "rollback": "revert this PR on main and promote: the page shows /team.png again (the file never left public/), and web.home_images goes with it.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/3389"
+ ]
+}

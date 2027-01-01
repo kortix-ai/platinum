@@ -1,0 +1,52 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "drive-to-shared-lost-rows-settled",
+ "pr": 3699,
+ "commit": "c713d19c17265da35d7acb00301eb4165fdf1e18",
+ "claim": "The drive-to-shared converter converts a drive held only by mount rows lost under sandboxes that no longer run, instead of answering busy forever.",
+ "metrics": [
+  {
+   "name": "prod: Kortix drives the converter answers busy on before a sandbox starts (fence rule over open mount rows)",
+   "unit": "drives",
+   "before": 202,
+   "after": 0,
+   "n": 1009,
+   "where": "prod",
+   "window": "2026-11-22T20:50:00Z",
+   "source": "prod DB read-only: the old and the new deviceless rule applied in SQL to every open volume_mounts row of the 1,009 kd- drives; before=202 matches the converter's busy answer on vol_01M45P1MHGWDANRJ69GA3QSMCA"
+  }
+ ],
+ "tests": [
+  {
+   "id": "driveToShared.test.ts: deviceless",
+   "kind": "unit",
+   "command": "cd apps/api && bun test src/vol/driveToShared.test.ts",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "'a row lost under a sandbox that no longer runs holds none' fails: lost rows counted as held"
+  },
+  {
+   "id": "verify/giga/checks_deep_volumes.py::volume.deep.persists_stop_start_delete_subdir",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --check volume.deep.persists_stop_start_delete_subdir (mount rows through stop and start, which the settled rule reads)",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "ci",
+   "commit": "c713d19c17265da35d7acb00301eb4165fdf1e18",
+   "result": "pass",
+   "detail": "driveToShared unit 10/10, apps/api typecheck clean",
+   "source": "local bun test + tsc"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "the 202 drives converting on prod",
+   "why": "measured by the conversion run after deploy"
+  }
+ ],
+ "rollback": "Revert the PR: lost rows hold the drive again and those drives answer busy."
+}

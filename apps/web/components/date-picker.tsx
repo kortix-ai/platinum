@@ -27,6 +27,7 @@
 
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
+import { CalendarBlank, CaretLeft, CaretRight } from '@phosphor-icons/react';
 import {
   DOW_ABBR, DOW_MICRO, MONTHS, MONTHS_ABBR,
   addDays, addMonths, clampIntoBounds, dateFromStr, dateStr, dayBlocked,
@@ -46,27 +47,12 @@ function lightAncestor(el: Element | null): boolean {
   try { return !!el?.closest('.pt-light'); } catch { return false; }
 }
 
-// ── icons — hand-rolled at lucide's 24-box / 1.5 stroke so the picker carries
-// no icon dependency into the dashboard bundle ───────────────────────────────
+// ── icons: Phosphor, the site's one icon set ─────────────────────────────────
 
-const svgBase = {
-  viewBox: '0 0 24 24', fill: 'none', stroke: 'currentColor',
-  strokeWidth: 1.5, strokeLinecap: 'round' as const, strokeLinejoin: 'round' as const,
-  'aria-hidden': true, focusable: false,
-};
+const CalIcon = ({ size = 14 }: { size?: number }) => <CalendarBlank size={size} aria-hidden focusable={false} />;
 
-const CalIcon = ({ size = 14 }: { size?: number }) => (
-  <svg {...svgBase} width={size} height={size}>
-    <rect x="3" y="5" width="18" height="16" />
-    <path d="M3 10h18M8 3v4M16 3v4" />
-  </svg>
-);
-
-const ChevIcon = ({ dir, size = 14 }: { dir: 'left' | 'right'; size?: number }) => (
-  <svg {...svgBase} width={size} height={size}>
-    <path d={dir === 'left' ? 'M15 5l-7 7 7 7' : 'M9 5l7 7-7 7'} />
-  </svg>
-);
+const ChevIcon = ({ dir, size = 14 }: { dir: 'left' | 'right'; size?: number }) =>
+  dir === 'left' ? <CaretLeft size={size} aria-hidden focusable={false} /> : <CaretRight size={size} aria-hidden focusable={false} />;
 
 // ── public API ───────────────────────────────────────────────────────────────
 

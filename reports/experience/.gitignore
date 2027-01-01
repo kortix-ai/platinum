@@ -1,0 +1,12 @@
+# Raw run outputs stay local. Commit a run's .md only when a doc cites it
+# (git add -f); the summaries (benchmark.md, perf.md, trend.md, numbers.json)
+# are tracked and unaffected by these patterns.
+*.json
+!numbers.json
+*.jsonl
+e2e-*.md
+bench-*.md
+kortix-*.md
+loop/
+ui/*.cast
+perf/

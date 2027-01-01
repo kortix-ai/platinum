@@ -75,6 +75,26 @@ dbTest('an unfiltered count is exact below the cap, ignoring the floor', async (
   expect(exact).toBe(true);
 });
 
+// A hot table past the cap is answered from the planner's estimate: counting
+// 10,001 host_commands rows took 11.7 s on prod (2026-11-09), each entry a heap
+// fetch. Small tables named the same way still get the exact count.
+dbTest('a table far past the cap reads "more than the cap" from its estimate; a small one stays exact', async () => {
+  const big = `${T}_big`;
+  await db.execute(sql.raw(`CREATE TABLE ${big} AS SELECT g AS id FROM generate_series(1, ${COUNT_CAP * 5 + 1000}) g`));
+  try {
+    await db.execute(sql.raw(`ANALYZE ${big}`));
+    expect(await boundedCount(sql.raw(`SELECT 1 FROM ${big}`), 50, { table: big })).toEqual({ total: COUNT_CAP, exact: false });
+    // Without the hint the old bounded scan answers the same, the slow way.
+    expect(await boundedCount(sql.raw(`SELECT 1 FROM ${big}`), 50)).toEqual({ total: COUNT_CAP, exact: false });
+    await db.execute(sql.raw(`ANALYZE ${T}`));
+    expect(await boundedCount(sql.raw(`SELECT 1 FROM ${T}`), 7, { table: T })).toEqual({ total: 25, exact: true });
+    // A table never analyzed (reltuples -1) falls through to the exact count.
+    expect(await boundedCount(sql.raw(`SELECT 1 FROM ${T}`), 7, { table: 'no_such_table_xyz' })).toEqual({ total: 25, exact: true });
+  } finally {
+    await db.execute(sql.raw(`DROP TABLE IF EXISTS ${big}`));
+  }
+});
+
 // A filtered request must not pay for a count at all: the search predicate is
 // `lower(col) LIKE '%q%'`, which the current B-tree indexes cannot serve, so
 // counting it scans the table — the exact cost this change removes.

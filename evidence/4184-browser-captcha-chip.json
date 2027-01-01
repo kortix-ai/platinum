@@ -1,0 +1,120 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "browser-captcha-chip",
+  "pr": 4184,
+  "commit": "abfe675ea2a54f306bab27eb795ffe022631e6ce",
+  "claim": "The browser view's address bar shows a CAPTCHA chip (solving, solved for 3 s, needs you) read from the CAPTCHA report; on Dev it showed a pending solve within 2.7 s in 8 of 8 views.",
+  "metrics": [
+    {
+      "name": "CAPTCHA chip markers in the scripts /dashboard serves (3 labels, the button's name, the report path, the chip class)",
+      "unit": "markers",
+      "before": 0,
+      "after": 6,
+      "n": 1,
+      "where_before": "prod",
+      "where_after": "local",
+      "source": "verify/giga checks_web_browser_captcha._assert_chip against https://www.platinum.dev (0 of 6: Fail) and against next start of a next build of abfe675ea at http://127.0.0.1:3474 (6 of 6: pass)"
+    },
+    {
+      "name": "seconds from the API listing a pending solve to the view's chip reading Solving CAPTCHA (median of 8 views)",
+      "unit": "s",
+      "after": 2.1,
+      "n": 8,
+      "where": "dev",
+      "source": "chip-e2e.mjs, 2 runs x 4 views (desktop and phone, light and dark) of one browser with captcha solve auto and the managed US proxy on the reCAPTCHA v2 demo; the API read every 1 s by the test; values 1.3 1.6 1.8 2.1 2.1 2.3 2.5 2.7"
+    },
+    {
+      "name": "seconds from the API settling a solve to the view's chip reading CAPTCHA solved (median of 8 views)",
+      "unit": "s",
+      "after": 0.9,
+      "n": 8,
+      "where": "dev",
+      "source": "chip-e2e.mjs, the same 2 runs x 4 views; values 0.6 0.8 0.8 0.9 0.9 1.1 1.1 1.2"
+    },
+    {
+      "name": "CAPTCHA report reads one view made in one run (two pages, two solves, about 60 s; median of 8 views)",
+      "unit": "reads",
+      "after": 15,
+      "n": 8,
+      "where": "dev",
+      "source": "chip-e2e.mjs counts the view's GET /v1/browsers/:id/captcha requests at its route; values 10 12 12 13 17 18 19 19"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_web_browser_captcha.py::web.browser_captcha_chip",
+      "kind": "giga",
+      "command": "giga check web.browser_captcha_chip: GET the web origin /dashboard, fetch every script it loads, require the chip's 6 markers and no vendor name in a label",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "against https://www.platinum.dev (no chip shipped): Fail none of the 24 scripts /dashboard loads carries ['Solving CAPTCHA…', 'CAPTCHA solved', 'CAPTCHA needs you', ': take control to solve it', '/captcha?limit=1', 'bv-chip needs']; against this branch's next start build: pass, 6 markers"
+    },
+    {
+      "id": "apps/web/test/browser-captcha-chip.test.ts",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test/browser-captcha-chip.test.ts (6 pass)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with app/dashboard/browser-view.ts, BrowserView.tsx, live-session.ts and browser-tabs.ts from 78eb7772e (the base, #4177): SyntaxError: Export named 'CAPTCHA_AFTER_MOVE_MS' not found in module browser-view.ts, 0 pass 1 fail"
+    },
+    {
+      "id": "verify/giga/test_web_browser_captcha.py",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_web_browser_captcha (5 pass)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "chip-e2e: four real-browser views of one Dev browser with CAPTCHA solving, a person typing addresses in one",
+      "kind": "e2e",
+      "command": "node chip-e2e.mjs (kept outside the repo) with the web app of abfe675ea (next dev on 127.0.0.1:3473) against https://api-dev.platinum.dev: the reCAPTCHA v2 demo, then a page whose widget uses Cloudflare's always-failing test key, served from a Dev sandbox",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "live-dev",
+      "commit": "abfe675ea2a54f306bab27eb795ffe022631e6ce",
+      "result": "pass",
+      "detail": "18 of 18 checks: on the reCAPTCHA v2 demo every view went none, solving, solved, none (solved shown 2.6 to 3.9 s; the API's solve latency 5010 ms); on the failing page the API's solve failed (captcha_unsupported) and every view showed CAPTCHA needs you; pressing it took control (Release shown, chip gone while driving), the other views kept it disabled, releasing brought it back; the browser was deleted",
+      "source": "chip-e2e.mjs run e2e-3 (browser brw_01M96AMVA8B8S4GM9QWZXANT41, deleted at the end); the same 18 of 18 in run e2e-2"
+    },
+    {
+      "kind": "ci",
+      "commit": "abfe675ea2a54f306bab27eb795ffe022631e6ce",
+      "result": "pass",
+      "detail": "bun test test 735 of 735, tsc --noEmit clean, eslint 0 errors, next build exit 0 (against the Production API spec: Dev's spec breaks the docs prerender, see not_measured)",
+      "source": "cd apps/web && bun test test && bunx tsc --noEmit -p . && bun run lint && bun run build"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test of the chip's states against a real CAPTCHA on the lane",
+      "why": "it needs an org with the captchaSolving grant and paid solves; the giga check proves the shipped app carries the chip, and the states were driven on Dev (eval live-dev)"
+    },
+    {
+      "what": "the chip on the embeddable /live page (Kortix's iframe)",
+      "why": "a live link has no API access and the live socket carries no CAPTCHA state; it needs a CAPTCHA event on the relay, an API change outside this PR"
+    },
+    {
+      "what": "a chip for a browser without CAPTCHA solving",
+      "why": "no agent watches its pages and detection and refusal events are webhook-only, so no API field says a CAPTCHA is up"
+    },
+    {
+      "what": "a pre-prod gate run",
+      "why": "web-only change (apps/web and a giga web check): no runtime path in apps/api, hosts, edge or the guest"
+    },
+    {
+      "what": "a next build against Dev's API",
+      "why": "main's web build fails on Dev's openapi.json since b1cc11a2c (Media type application/zstd is not supported, PUT /v1/browsers/profiles/{id}/archive), with or without this change"
+    }
+  ],
+  "rollback": "git revert the PR's commit on main (web only: no migration, no config, no API change); the chip goes away on the next web deploy and web.browser_captcha_chip then fails",
+  "links": [
+    "apps/web/app/dashboard/browser-view.ts",
+    "apps/web/app/dashboard/BrowserView.tsx",
+    "verify/giga/checks_web_browser_captcha.py",
+    "docs/browsers-captcha.md"
+  ]
+}

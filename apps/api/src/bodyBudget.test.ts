@@ -167,7 +167,9 @@ const MiB = 1024 * 1024;
 /** Fill `n` slots spread over as few orgs as the per-org cap allows. */
 async function fillTransfers(n: number, prefix = 'filler'): Promise<Array<() => void>> {
   const out: Array<() => void> = [];
-  for (let i = 0; i < n; i++) out.push(await acquireBodyTransfer(`${prefix}-${Math.floor(i / BODY_BUDGET_MAX_TRANSFERS_PER_ORG)}`));
+  // Many SMALL orgs (16 each, under the small-org reserve), so the whole pool
+  // can be filled; a few busy orgs stop short of it by design.
+  for (let i = 0; i < n; i++) out.push(await acquireBodyTransfer(`${prefix}-${Math.floor(i / 16)}`));
   return out;
 }
 
@@ -179,7 +181,7 @@ test('the defaults: 256 slots, 64 per org, a 4 MiB envelope, and the byte budget
   const d = bodyBudgetLimitsFromEnv({});
   expect(d).toEqual({
     budgetBytes: 1280 * MiB, waitMs: 15_000, maxWaiters: 512, maxActiveTransfers: 256,
-    maxTransfersPerOrg: 64, transferEnvelopeBytes: 4 * MiB, undeclaredPrechargeBytes: MiB,
+    maxTransfersPerOrg: 64, reservedSmallOrgTransfers: 32, transferEnvelopeBytes: 4 * MiB, undeclaredPrechargeBytes: MiB,
   });
   expect(d.maxActiveTransfers * d.transferEnvelopeBytes).toBeLessThanOrEqual(d.budgetBytes);
   // This process runs with no overrides, so the exported constants are the defaults.
@@ -270,13 +272,35 @@ test('a noisy org cannot fill the wait queue: its queued waiters count toward it
   await expect(acquireBodyTransfer('noisy', 2_000)).rejects.toMatchObject({ reason: 'org-cap' });
   const quiet = acquireBodyTransfer('quiet', 2_000);
   expect(bodyBudgetStats().transferWaiters).toBe(BODY_BUDGET_MAX_TRANSFERS_PER_ORG + 1);
-  // FIFO among admitted waiters: the noisy org queued first, so it is served first,
-  // but only up to its cap; the quiet org is next in line, not starved.
+  // Freeing enough slots for every waiter: the noisy org queued first and is
+  // served first, until the pool's small-org reserve; the quiet org is served
+  // then, not starved behind the rest of the noisy queue.
   for (let i = 0; i <= BODY_BUDGET_MAX_TRANSFERS_PER_ORG; i++) held[i]();
-  const noisy = await Promise.all(noisyWaiters);
   const quietRelease = await quiet;
-  noisy.forEach((r) => r()); quietRelease();
+  // Everything else freed: the noisy org's remaining waiters are all admitted.
   for (const release of held) release();
+  const noisy = await Promise.all(noisyWaiters);
+  noisy.forEach((r) => r()); quietRelease();
+  expectIdle();
+});
+
+// Four orgs at the per-org cap held the whole pool (4 x 64 = 256), and every
+// other tenant's file transfer and worker-storage request was refused.
+test('busy orgs together cannot take the whole transfer pool from everyone else', async () => {
+  const held: Array<() => void> = [];
+  for (const org of ['busy-a', 'busy-b', 'busy-c', 'busy-d']) {
+    for (let i = 0; i < BODY_BUDGET_MAX_TRANSFERS_PER_ORG; i++) {
+      const r = await acquireBodyTransfer(org, 0).catch(() => null);
+      if (!r) break;
+      held.push(r);
+    }
+  }
+  expect(bodyBudgetStats().perOrg.find((o: any) => o.orgId === 'busy-a')?.active, 'one busy org still reaches its cap')
+    .toBe(BODY_BUDGET_MAX_TRANSFERS_PER_ORG);
+  const newcomer = await acquireBodyTransfer('newcomer', 0).catch((e) => e);
+  expect(typeof newcomer, `a fifth org was refused with ${newcomer?.reason}`).toBe('function');
+  (newcomer as () => void)();
+  for (const r of held) r();
   expectIdle();
 });
 
@@ -291,12 +315,13 @@ test('a null org shares one capped bucket', async () => {
 test('an aborted transfer waiter is removed immediately and does not consume a later slot', async () => {
   const held = await fillTransfers(BODY_BUDGET_MAX_ACTIVE_TRANSFERS);
   const abort = new AbortController();
+  // perOrg lists only the five busiest orgs; the org count is the bookkeeping.
+  const orgsBefore = bodyBudgetStats().transferOrgs;
   const waiting = acquireBodyTransfer('aborter', 500, abort.signal);
-  expect(bodyBudgetStats().perOrg.find((o) => o.orgId === 'aborter')).toEqual({ orgId: 'aborter', active: 0, waiting: 1 });
+  expect(bodyBudgetStats()).toMatchObject({ transferWaiters: 1, transferOrgs: orgsBefore + 1 });
   abort.abort();
   await expect(waiting).rejects.toMatchObject({ name: 'AbortError' });
-  expect(bodyBudgetStats()).toMatchObject({ transferWaiters: 0 });
-  expect(bodyBudgetStats().perOrg.find((o) => o.orgId === 'aborter')).toBeUndefined();
+  expect(bodyBudgetStats()).toMatchObject({ transferWaiters: 0, transferOrgs: orgsBefore });
   held[0]();
   expect(bodyBudgetStats().activeTransfers).toBe(BODY_BUDGET_MAX_ACTIVE_TRANSFERS - 1);   // nobody phantom-granted
   for (const release of held) release();

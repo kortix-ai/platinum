@@ -11,7 +11,7 @@ const sbx = await dn.sandboxes.create(
   { template: 'pt-base', env: { GREETING: 'hello' } },
   { waitForRunning: true },
 );
-console.log(`created ${sbx.id}${sbx.warm ? ' (claimed from warm pool)' : ''}`);
+console.log(`created ${sbx.id}`);
 
 const r = await sbx.exec(['uname', '-a']);
 console.log(`exit=${r.exit_code}`, r.stdout.trim());

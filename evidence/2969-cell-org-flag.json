@@ -1,0 +1,91 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "cell-org-flag",
+  "pr": 2969,
+  "commit": "290c737abd966c3a1c57c33dcab86c2fbf556d02",
+  "claim": "Workers and the cell runtime are granted per org: 130 orgs on prod could reach them, and after the rollout 3 can; 1 external org loses them.",
+  "metrics": [
+    {
+      "name": "orgs on prod that can reach /v1/workers and create a cell",
+      "unit": "orgs",
+      "before": 130,
+      "n": 130,
+      "where": "prod",
+      "source": "read-only 2026-11-06: flags.cell_runtime_enabled = true from /internal/admin/config.json, /v1/workers read no flag, count(*) from bauth_organization = 130"
+    },
+    {
+      "name": "orgs on prod with Worker storage rows, the ones the rollout must keep",
+      "unit": "orgs",
+      "before": 4,
+      "n": 4,
+      "where": "prod",
+      "source": "read-only 2026-11-06: worker_storage_usage grouped by org_id: admin, Kortix Dev and the owner's workspace are marked internal; 1 external org holds an 11-byte Worker and stays off"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_deep_account.py::workers.org_flag_contract",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target local --check workers.org_flag_contract",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "cellFlag.int.test.ts::the admin grant turns on exactly one org, on every surface",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/cellFlag.int.test.ts (postgres:16)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the predicate reading only the global flag 3 of 5 fail: the grant does not turn the org on; with the routes ungated /v1/workers answers 200 for the org that is off"
+    },
+    {
+      "id": "runtimeGate.int.test.ts::the gate answers per org: the override wins over the flag, both ways",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/runtimeGate.int.test.ts (postgres:16)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the predicate reading only the global flag the real POST /v1/sandboxes route answers runtime_not_enabled for the granted org"
+    },
+    {
+      "id": "workerStorage.int.test.ts::a credential stops working the moment its org loses Workers",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/workerStorage.int.test.ts (postgres:16)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "dashboard-feature-gates.test.ts::cellRuntimeEnabled is served from the per-org predicate",
+      "kind": "unit",
+      "command": "cd apps/web && bun test test",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "290c737abd966c3a1c57c33dcab86c2fbf556d02",
+      "result": "pass",
+      "detail": "local: web 239/239, cellFlag.int 5/5, runtimeGate.int 14/14, ptxpFlag.int 4/4, cellEnvRefusal.int 4/4, workerStorage.int 1 run and 15 skipped without S3; api tsc clean, openapi codegen up to date",
+      "source": "local bun 1.3.14 + postgres:16 (pt-pg16-promo, both migration lanes)"
+    },
+    {
+      "kind": "giga",
+      "commit": "290c737abd966c3a1c57c33dcab86c2fbf556d02",
+      "result": "pass",
+      "detail": "workers.org_flag_contract passed against a real local API on this branch, 1 of 1 with the org off and 1 of 1 after the admin PATCH turned it on",
+      "source": "runs 20261106T175635-e6decb and 20261106T175658-24918a, local target on :3977"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate run on this commit",
+      "why": "the CI queue held 60 runs on 2026-11-06 and this PR rides the next release train, whose gate runs this check on the release's own verify/giga"
+    },
+    {
+      "what": "the S3 paths of workerStorage.int on this machine",
+      "why": "they need PT_INT_S3_ENDPOINT, which CI sets and this machine does not; 15 of 16 skipped here, so CI is their proof"
+    }
+  ],
+  "rollback": "Turn flags.cell_runtime_enabled back on: every org without an override is on again, no deploy. Or revert the squash commit."
+}

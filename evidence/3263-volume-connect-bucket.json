@@ -1,0 +1,113 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "volume-connect-bucket",
+  "pr": 3263,
+  "commit": "2d753712ad51dfbe23865bf61fffb20eff6bf71c",
+  "claim": "A volume can connect an S3-compatible bucket and copy its objects in and changed files back; 5 of 5 internal or plain-http endpoints are refused before any request is sent.",
+  "metrics": [
+    {
+      "name": "connected-bucket integration cases passing (routes.int.test.ts)",
+      "unit": "cases",
+      "before": 1,
+      "after": 8,
+      "n_before": 8,
+      "n_after": 8,
+      "where": "local",
+      "source": "cd apps/api && bun test src/vol/source/routes.int.test.ts; before: apps/api/src/api/volumes.ts reverted to origin/main, after: this commit (bun 1.4.2, Postgres 16, SeaweedFS 4.53)"
+    },
+    {
+      "name": "internal or plain-http endpoints refused by bucket test connection",
+      "unit": "endpoints",
+      "after": 5,
+      "n": 5,
+      "where": "local",
+      "source": "GIGA_TARGETS=shared-fs-lab/byob-demo/giga-targets.json python3 verify/giga/giga.py run --target byob-local --check volume.source.endpoint_guard_and_errors (control plane on :3092 at git:2d753712ad51, run 20261111T231522-2918db)"
+    },
+    {
+      "name": "objects imported by the first run of a connected bucket (3 MiB object included, one control-byte key refused)",
+      "unit": "objects",
+      "after": 4,
+      "n": 5,
+      "where": "local",
+      "source": "cd apps/api && PT_TEST_S3_ENDPOINT=http://127.0.0.1:18333 bun test src/vol/source/routes.int.test.ts (Postgres 16, both migration lanes, SeaweedFS 4.53 as the bucket, stand-in TLS gateway)"
+    },
+    {
+      "name": "API answers and audit rows carrying the access key or secret",
+      "unit": "occurrences",
+      "after": 0,
+      "n": 8,
+      "where": "local",
+      "source": "cd apps/api && bun test src/vol/source/routes.int.test.ts (asserts on every source answer, the keys_enc row and every volume.source.* audit row)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/source/routes.int.test.ts: production refuses a loopback or internal endpoint on the same route",
+      "kind": "integration",
+      "command": "cd apps/api && PT_TEST_S3_ENDPOINT=http://127.0.0.1:18333 PT_TEST_S3_ACCESS_KEY=... PT_TEST_S3_SECRET_KEY=... bun test src/vol/source/routes.int.test.ts (bun 1.4.2; 8/8)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with apps/api/src/api/volumes.ts reverted to origin/main: 7 of 8 fail; this case fails with 'SyntaxError: JSON Parse error: Unable to parse JSON string' because POST /v1/volumes/sources/test is a plain 404, and connect answers 404 instead of 201"
+    },
+    {
+      "id": "apps/api/src/vol/source/mover.test.ts, sync.test.ts, providers.test.ts, keys.test.ts, src/net/publicEgress.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/vol/source/mover.test.ts src/vol/source/sync.test.ts src/vol/source/providers.test.ts src/vol/source/keys.test.ts src/net/publicEgress.test.ts, one file per process (15/15, 45/45, 7/7, 2/2, 43/43)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api api-unit lane",
+      "kind": "unit",
+      "command": "cd apps/api && find src scripts -name '*.test.ts' ! -name '*.int.test.ts' | sort | bash scripts/test-files.sh ci-tmp/api-unit 8 (bun 1.4.2; 565 files; 563 pass on macOS, the 2 failing are macOS-only and pass on the Linux CI runner: api/filesWatch.test.ts, installAddressAndBoot.guards.test.ts)",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_volume_source.py::volume.source.endpoint_guard_and_errors",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target byob-local --check volume.source.endpoint_guard_and_errors",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "packages/sdk-ts/test/volumes.test.ts: a connected bucket; apps/web/test/volume-source.test.mjs",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/volumes.test.ts (31/31); cd apps/web && bun test test/volume-source.test.mjs (2/2)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "2d753712ad51dfbe23865bf61fffb20eff6bf71c",
+      "result": "pass",
+      "detail": "volume.source.endpoint_guard_and_errors: 1 pass, 0 fail against a local control plane built from this commit, with real egress for the public-endpoint case",
+      "source": "python3 verify/giga/giga.py run --target byob-local --check volume.source.endpoint_guard_and_errors (run 20261111T231522-2918db)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a real import and export through a gateway host (mount the volume in a sandbox, see the files, edit, export, see the objects)",
+      "why": "needs a Linux host with KVM; a rig run of this branch is in progress under another worker and will be added when it reports"
+    },
+    {
+      "what": "live-dev eval and the pre-prod gate run",
+      "why": "not deployed: the owner merges and deploys"
+    },
+    {
+      "what": "dynamic test of the import and export runs on the lane",
+      "why": "they need a customer bucket and keys the lane does not have; the giga check covers the endpoint guard and named errors, which need none"
+    },
+    {
+      "what": "throughput of a sync run (objects or bytes per second)",
+      "why": "only meaningful on a real gateway host and a remote bucket; not run yet"
+    }
+  ],
+  "rollback": "git revert the PR's commits; migration 0189 only adds three new tables, which stay unused (or are dropped by a later migration after the rollback window); no flag or config to undo",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3263",
+    "docs/volumes.md"
+  ]
+}

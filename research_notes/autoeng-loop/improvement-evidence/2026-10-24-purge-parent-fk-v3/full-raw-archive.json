@@ -1,0 +1,7 @@
+{
+  "path": "full-raw.tar.gz",
+  "bytes": 3449008,
+  "sha256": "126d22b13139375ba466982683d221ab5fff9912060a5a0e76fc0e0b2452a1f4",
+  "contents": "Complete current and previous invalid/diagnostic raw roots, original 72.4MB epoch JSON, full immutable base SQL sources, actual captured production source and candidate metadata, original parent replay. Native rows and all mutation arrays verbatim. No private dotenv/envfiles/DBdatadir.",
+  "inputManifest": "full-raw-input-manifest.json"
+}

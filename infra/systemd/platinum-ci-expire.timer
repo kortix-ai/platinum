@@ -1,0 +1,11 @@
+[Unit]
+Description=Independent disposable CI guest expiration
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=10s
+Unit=platinum-ci-expire.service
+
+[Install]
+WantedBy=timers.target

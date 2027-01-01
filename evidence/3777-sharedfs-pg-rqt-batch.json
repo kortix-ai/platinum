@@ -1,0 +1,76 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "sharedfs-pg-rqt-batch",
+  "pr": 3777,
+  "commit": "4743321b70c5072d3ae3360a02902dcb46729b59",
+  "claim": "Postgres metad reads every recall time of a renew or a lease-batch group in one round trip: renew of 64 leases 69 -> 4-5 round trips; group pre-run 17.6 -> 3.2-4.2.",
+  "metrics": [
+    {
+      "name": "store round trips (reads) of one renew holding 64 leases",
+      "unit": "round trips",
+      "before": 69,
+      "after": 5,
+      "n": 1,
+      "where": "local",
+      "source": "SFS_PG=postgres://...@127.0.0.1:56921/sfs (scratch PG16, local) go test ./internal/metad -run TestPgRenewTripsFlat -v; before = the same test with renew's per-lease recallOverdue read restored"
+    },
+    {
+      "name": "pre-run round trips per group of lease batches, 40 holders x 20 batches",
+      "unit": "trips per group",
+      "before": 17.6,
+      "after": 3.5,
+      "n": 2,
+      "where": "local",
+      "source": "go test ./internal/metad -run TestPgLeaseBatchPreRunTrips -v; before = perf/sharedfs-pg-watch c7ab33016 (17.3, 17.6), after = this commit (3.4, 4.2, 3.5)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/sharedfs/internal/metad/pgrt_test.go: TestPgRenewTripsFlat",
+      "kind": "integration",
+      "command": "cd hosts/sharedfs && SFS_PG_CREATE=1 SFS_PG=postgres://... go test ./internal/metad -run TestPgRenewTripsFlat -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "renew round trips: 4 leases 7, 64 leases 69"
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad/pgbatchtrips_test.go: TestPgLeaseBatchPreRunTrips",
+      "kind": "integration",
+      "command": "same, -run TestPgLeaseBatchPreRunTrips",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "17.3-17.6 pre-run round trips per group (limit 8)"
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad: lease, recall, renew, batch, sticky and group tests, in-memory and PG16",
+      "kind": "integration",
+      "command": "go test ./internal/metad -run 'Lease|Recall|Renew|Batch|Sticky|Group|TestPgRoundTrips' -count=1",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "TestChunkDirSyncFailureSticky fails on the test Mac for a full disk (chunk store refuses below 11.4 GiB free), with and without the change"
+    },
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.persists_stop_start_delete_subdir",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --check volume.deep.persists_stop_start_delete_subdir (PR bench lane, Benchmaxxer / dynamic, lane 49fdebbef on 269463a44 of #3760, the base this commit sits on: PASS, light 222/222). The lane's hosts serve no shared volumes; #3777's own lane run reruns it on this head",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "3d421c64c72df2e016ac4e086557c75ac937f5ed",
+      "result": "pass",
+      "detail": "merged #3777 head against a scratch local PG16 (group stamp mode): lease-batch pre-run 131 round trips over 41 groups (3.2 per group, limit 8); renew 3 round trips for 4 leases, 4 for 64",
+      "source": "cd hosts/sharedfs && SFS_PG_STAMP=group SFS_PG_CREATE=1 SFS_PG=postgres://localhost:5432/sfs_test_batch3777 go test ./internal/metad -run 'TestPgRenewTripsFlat|TestPgLeaseBatchPreRunTrips' -count=1 -v"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "lab swarm at 1 ms and 8 ms RTT",
+      "why": "queued on the lab box; numbers to be added"
+    }
+  ],
+  "rollback": "git revert of the commit; no schema or data change"
+}

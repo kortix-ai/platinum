@@ -1,0 +1,1 @@
+ALTER TABLE "volume_mounts" ADD COLUMN "pinned_commit_id" text;

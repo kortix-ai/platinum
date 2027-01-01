@@ -1,0 +1,102 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "credit-invoice-lines",
+  "pr": 4561,
+  "commit": "e1b1567fa1d8b302b389792be94b16ab92274269",
+  "claim": "Payment invoices name Platinum compute credits, a memo and the org id; PDF links fetch the current link, fixing 15 of 28 dead prod links.",
+  "metrics": [
+    {
+      "name": "prod stored invoice PDF links that serve an HTML page instead of the PDF",
+      "unit": "links",
+      "before": 15,
+      "n": 28,
+      "where": "prod",
+      "window": "every paid invoice with a stored pdf_url, probed 2026-12-14; all 15 were issued on or before 2026-11-13",
+      "source": "on the prod CP, read-only: psql SELECT id, pdf_url FROM billing_invoices WHERE status='paid' AND pdf_url IS NOT NULL; curl -sL -o /dev/null -w '%{size_download} %{content_type}' per link; text/html (21 bytes) counted as dead"
+    },
+    {
+      "name": "dead-link prod invoices whose fresh Stripe retrieve yields a link that serves the PDF",
+      "unit": "invoices",
+      "after": 15,
+      "n": 15,
+      "where": "prod",
+      "source": "on the prod CP, read-only: GET https://api.stripe.com/v1/invoices/ID for each of the 15, then curl its invoice_pdf; 15 of 15 served a file, none text/html. This is the call GET /v1/billing/invoices/:id/pdf makes"
+    },
+    {
+      "name": "fields on a top-up invoice body that say what was bought and for which org",
+      "unit": "fields",
+      "before": 0,
+      "after": 3,
+      "n": 1,
+      "where": "local",
+      "source": "bun 1.4.2: bun test src/autoTopup.invoices.test.ts; the captured invoices.create and invoiceItems.create bodies carry the memo, the Organization ID custom field and the line 'Platinum compute credits (auto top-up)' (before: description 'Platinum auto top-up' only)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/autoTopup.invoices.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/autoTopup.invoices.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Source reverted to gh/main, tests kept: 2 fail. Received description 'Platinum auto top-up'; topupInvoiceParams is not exported, so the sweep/reaper parity test fails. 16 pass."
+    },
+    {
+      "id": "apps/api/src/api/billing.hardening.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/api/billing.hardening.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Checkout text: received 'Platinum credits — pro ($100)'. PDF route removed: 4 fail, expected 302/403/502 and received 404. 81 pass."
+    },
+    {
+      "id": "apps/api/src/billingInvoices.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/billingInvoices.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "2 fail: charges description received 'Credit purchase' and 'Automatic top-up'."
+    },
+    {
+      "id": "apps/api/src/billingDocText.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/billingDocText.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_billing_invoices.py::billing.invoice_pdf_current",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 -m unittest test_billing_invoices -v (the registered check run by core.run_check against loopback control planes)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Against a loopback control plane without the route (route-miss 404): status fail, 'want the route's own 404'. A redirect that lands on HTML: fail, 'not a PDF'."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "e1b1567fa1d8b302b389792be94b16ab92274269",
+      "result": "pass",
+      "detail": "Affected suites 231 tests pass (autoTopup.invoices 18, billing.hardening 85, billing.access 34, billingInvoices 17, autoTopup 65, billingDocText 3, openapi generate 9); API tsc --noEmit exit 0; web eslint 0 errors; giga loopback test 3 pass. Full api-unit run: every billing file passed; 16 unrelated files failed for this box's 1.9 GiB /tmp and missing browser guest.",
+      "source": "bun 1.4.2 bun test per file; scripts/test-files.sh with 6 jobs; bunx tsc --noEmit; bunx eslint app/dashboard/page.tsx; python3 -m unittest test_billing_invoices"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test of the new invoice text on a real invoice",
+      "why": "The text appears only on a Stripe invoice raised by a real card payment, which no lane or Dev org can make without a live card. The exact Stripe request bodies are asserted by the unit tests above."
+    },
+    {
+      "what": "pre-prod gate run and live-dev eval of this commit",
+      "why": "The branch is not deployed before merge, and no lane shell transport is available from this sandbox. The pre-prod gate runs billing.invoice_pdf_current on the release that carries this change."
+    }
+  ],
+  "rollback": "Revert the PR. No migration, no flag, no data change; flags.topup_invoices stays as the owner set it.",
+  "links": [
+    "apps/api/src/billingDocText.ts",
+    "apps/api/src/autoTopup.ts",
+    "apps/api/src/api/billing.ts",
+    "verify/giga/checks_billing_invoices.py"
+  ]
+}

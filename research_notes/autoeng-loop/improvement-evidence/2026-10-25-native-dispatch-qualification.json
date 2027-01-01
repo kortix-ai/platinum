@@ -1,0 +1,511 @@
+{
+  "schemaVersion": 1,
+  "recordedAt": "2026-10-25T04:13:44.036595+00:00",
+  "sourceCommit": "c7baf4c50a07b59620361bc53221a2525d8bcafd",
+  "scope": "NATIVE_DISPATCH_FLOOR_DIAGNOSTICS_ONLY",
+  "result": "not_qualified_no_product_code_shipped",
+  "correctness": {
+    "gate": "UNQUALIFIED",
+    "platformOperationsThisCycle": 0,
+    "nativeSQLQueriesThisCycle": 0,
+    "canonicalBankCasesThisCycle": 0,
+    "concurrentPlatformWorkflowsThisCycle": 0,
+    "scope": "Diagnostic timer no-ops and optional immediate native appends only. All proposed generator alternatives rejected, so no canonical/product execution path changed or post-change underload credit. Prior owning tests and C8 are not fresh qualification."
+  },
+  "diagnosticReplay": {
+    "scope": "INDEPENDENT_DIAGNOSTIC_REPLAY_NOT_PLATFORM_QUALIFICATION",
+    "fixedArms": 16,
+    "executedArms": 14,
+    "completeArms": 13,
+    "failedArms": 1,
+    "phasePlannedSlots": 6400,
+    "executedArmPlannedSlots": 5600,
+    "done": 5200,
+    "errors": 1,
+    "missing": 399,
+    "unexecutedArmSlots": 800,
+    "warmupDone": 280,
+    "rawFilesVerified": 98,
+    "syncRawScoreRecordsVerified": 2400,
+    "CPUThrottlingDeltas": [
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0
+    ],
+    "timingCredit": false,
+    "score": null,
+    "replayPassed": true,
+    "nativeResourcesRemaining": {
+      "containers": 0,
+      "volumes": 0,
+      "networks": 0
+    }
+  },
+  "experiments": [
+    {
+      "id": "async-prearmed",
+      "root": ".",
+      "approvalSHA256": "daec0217223345938147a142abf752b2ffdcdae3efe938a1550177d3e86a0293",
+      "resultSHA256": "5ccb05c95eaa0822daa9315d36a8f1b994b57676200e96e462e41dcdd2bc1fd9",
+      "complete": true,
+      "fixedArms": 4,
+      "executedArms": 4,
+      "unexecutedArms": [],
+      "arms": [
+        {
+          "id": "pilot-0",
+          "scheduler": "sleep",
+          "logger": "none",
+          "complete": true,
+          "planned": 400,
+          "done": 400,
+          "errors": 0,
+          "missing": 0,
+          "firstFailure": null,
+          "lag": {
+            "p95Us": 10859,
+            "maxUs": 11356,
+            "meanUs": 6834.98
+          },
+          "workerBoot": null
+        },
+        {
+          "id": "pilot-1",
+          "scheduler": "prearmed",
+          "logger": "none",
+          "complete": true,
+          "planned": 400,
+          "done": 400,
+          "errors": 0,
+          "missing": 0,
+          "firstFailure": null,
+          "lag": {
+            "p95Us": 11019,
+            "maxUs": 11667,
+            "meanUs": 5113.0675
+          },
+          "workerBoot": null
+        },
+        {
+          "id": "pilot-2",
+          "scheduler": "prearmed",
+          "logger": "sync",
+          "complete": true,
+          "planned": 400,
+          "done": 400,
+          "errors": 0,
+          "missing": 0,
+          "firstFailure": null,
+          "lag": {
+            "p95Us": 11188,
+            "maxUs": 11607,
+            "meanUs": 5805.1325
+          },
+          "workerBoot": null
+        },
+        {
+          "id": "pilot-3",
+          "scheduler": "sleep",
+          "logger": "sync",
+          "complete": true,
+          "planned": 400,
+          "done": 400,
+          "errors": 0,
+          "missing": 0,
+          "firstFailure": null,
+          "lag": {
+            "p95Us": 11275,
+            "maxUs": 11959,
+            "meanUs": 6773.8825
+          },
+          "workerBoot": null
+        }
+      ]
+    },
+    {
+      "id": "unverified-cross-clock-worker",
+      "root": "dispatch-worker-20261025-529405f4",
+      "approvalSHA256": "6d1b4194e17aa4932f9d1ff40c452412eeb9ab6234dad7f8a050c91505cf5017",
+      "resultSHA256": "55a3413bcce03bc7d4813dbd64e136308ed330b43fc55b4b60fee503f1d605df",
+      "complete": false,
+      "fixedArms": 4,
+      "executedArms": 2,
+      "unexecutedArms": [
+        "pilot-2",
+        "pilot-3"
+      ],
+      "arms": [
+        {
+          "id": "pilot-0",
+          "scheduler": "sleep",
+          "logger": "none",
+          "complete": true,
+          "planned": 400,
+          "done": 400,
+          "errors": 0,
+          "missing": 0,
+          "firstFailure": null,
+          "lag": {
+            "p95Us": 11217,
+            "maxUs": 11846,
+            "meanUs": 6961.6975
+          },
+          "workerBoot": null
+        },
+        {
+          "id": "pilot-1",
+          "scheduler": "worker",
+          "logger": "none",
+          "complete": false,
+          "planned": 400,
+          "done": 0,
+          "errors": 1,
+          "missing": 399,
+          "firstFailure": "Error: slot0:dispatchguard:374958",
+          "lag": null,
+          "workerBoot": null
+        }
+      ]
+    },
+    {
+      "id": "relative-clock-worker",
+      "root": "dispatch-relative-20261025-78588853",
+      "approvalSHA256": "dbcd4379e44782fe9a45f55f15330c06ec2f40a23205785db92f2f9d5a0482d4",
+      "resultSHA256": "d2b47cccc7cd86b581027329aadf78b29aa0a852cf17fd8ad8e6753191853085",
+      "complete": true,
+      "fixedArms": 4,
+      "executedArms": 4,
+      "unexecutedArms": [],
+      "arms": [
+        {
+          "id": "pilot-0",
+          "scheduler": "sleep",
+          "logger": "none",
+          "complete": true,
+          "planned": 400,
+          "done": 400,
+          "errors": 0,
+          "missing": 0,
+          "firstFailure": null,
+          "lag": {
+            "p95Us": 11061,
+            "maxUs": 12297,
+            "meanUs": 7185.5075
+          },
+          "workerBoot": null
+        },
+        {
+          "id": "pilot-1",
+          "scheduler": "worker",
+          "logger": "none",
+          "complete": true,
+          "planned": 400,
+          "done": 400,
+          "errors": 0,
+          "missing": 0,
+          "firstFailure": null,
+          "lag": {
+            "p95Us": 12435,
+            "maxUs": 12861,
+            "meanUs": 7974.185
+          },
+          "workerBoot": {
+            "kind": "ready",
+            "workerReadyUs": 17246,
+            "workerTimeOriginMs": 1792900939102.3442,
+            "workerWallMs": 1792900939119,
+            "mainReceivedUs": 382870,
+            "mainTimeOriginMs": 1792900938736.847,
+            "mainWallMs": 1792900939119
+          }
+        },
+        {
+          "id": "pilot-2",
+          "scheduler": "worker",
+          "logger": "sync",
+          "complete": true,
+          "planned": 400,
+          "done": 400,
+          "errors": 0,
+          "missing": 0,
+          "firstFailure": null,
+          "lag": {
+            "p95Us": 12273,
+            "maxUs": 12801,
+            "meanUs": 7009.4525
+          },
+          "workerBoot": {
+            "kind": "ready",
+            "workerReadyUs": 18100,
+            "workerTimeOriginMs": 1792900950753.728,
+            "workerWallMs": 1792900950771,
+            "mainReceivedUs": 385040,
+            "mainTimeOriginMs": 1792900950386.9265,
+            "mainWallMs": 1792900950771
+          }
+        },
+        {
+          "id": "pilot-3",
+          "scheduler": "sleep",
+          "logger": "sync",
+          "complete": true,
+          "planned": 400,
+          "done": 400,
+          "errors": 0,
+          "missing": 0,
+          "firstFailure": null,
+          "lag": {
+            "p95Us": 11287,
+            "maxUs": 11782,
+            "meanUs": 6781.155
+          },
+          "workerBoot": null
+        }
+      ]
+    },
+    {
+      "id": "native-blocking-sleep-exclusion",
+      "root": "dispatch-native-sleep-20261025-cd38e77a",
+      "approvalSHA256": "55c926a21e1c8364d51308c5949d2032af6e7659890efd4f8d34b183cc53cfa1",
+      "resultSHA256": "14d97982aa8b7110761574c3e04329f91ccb57a169f361679980d55a63b16353",
+      "complete": true,
+      "fixedArms": 4,
+      "executedArms": 4,
+      "unexecutedArms": [],
+      "arms": [
+        {
+          "id": "pilot-0",
+          "scheduler": "sleep",
+          "logger": "none",
+          "complete": true,
+          "planned": 400,
+          "done": 400,
+          "errors": 0,
+          "missing": 0,
+          "firstFailure": null,
+          "lag": {
+            "p95Us": 11029,
+            "maxUs": 11606,
+            "meanUs": 6875.3575
+          }
+        },
+        {
+          "id": "pilot-1",
+          "scheduler": "syncsleep",
+          "logger": "none",
+          "complete": true,
+          "planned": 400,
+          "done": 400,
+          "errors": 0,
+          "missing": 0,
+          "firstFailure": null,
+          "lag": {
+            "p95Us": 10889,
+            "maxUs": 11167,
+            "meanUs": 6427.255
+          }
+        },
+        {
+          "id": "pilot-2",
+          "scheduler": "syncsleep",
+          "logger": "sync",
+          "complete": true,
+          "planned": 400,
+          "done": 400,
+          "errors": 0,
+          "missing": 0,
+          "firstFailure": null,
+          "lag": {
+            "p95Us": 11025,
+            "maxUs": 11357,
+            "meanUs": 6248.2775
+          }
+        },
+        {
+          "id": "pilot-3",
+          "scheduler": "sleep",
+          "logger": "sync",
+          "complete": true,
+          "planned": 400,
+          "done": 400,
+          "errors": 0,
+          "missing": 0,
+          "firstFailure": null,
+          "lag": {
+            "p95Us": 11023,
+            "maxUs": 12323,
+            "meanUs": 5615.205
+          }
+        }
+      ]
+    }
+  ],
+  "priorFailureForensics": {
+    "scope": "FROZEN_COHORT_DIAGNOSTIC_NOT_RESCORING",
+    "timingCredit": false,
+    "windows": [
+      {
+        "run": "cq-aa-04-quiet-A2",
+        "samples": 120,
+        "p95RankZeroBased": 113,
+        "p95": {
+          "id": "score/completion/81",
+          "dueUs": 10623583,
+          "startUs": 10633733,
+          "endUs": 10636487,
+          "lagUs": 10150,
+          "serviceUs": 2754,
+          "scheduledUs": 12904
+        },
+        "rawRecords": 3218,
+        "inWindowLogCount": 3000,
+        "totalEncodeUs": 94633,
+        "totalAppendUs": 116681,
+        "maxEncode": {
+          "previousRecordKind": "attempt-start",
+          "previousRecordId": "score/completion/471",
+          "beginUs": 30126652,
+          "endUs": 30128578,
+          "encodeUs": 1851,
+          "appendUs": 75,
+          "insideScoreAndDrain": true
+        },
+        "maxAppend": {
+          "previousRecordKind": "attempt-start",
+          "previousRecordId": "score/completion/481",
+          "beginUs": 30632253,
+          "endUs": 30633688,
+          "encodeUs": 64,
+          "appendUs": 1371,
+          "insideScoreAndDrain": true
+        }
+      },
+      {
+        "run": "cq-aa-05-quiet-A1",
+        "samples": 120,
+        "p95RankZeroBased": 113,
+        "p95": {
+          "id": "score/completion/231",
+          "dueUs": 18085051,
+          "startUs": 18095412,
+          "endUs": 18098663,
+          "lagUs": 10361,
+          "serviceUs": 3251,
+          "scheduledUs": 13612
+        },
+        "rawRecords": 3218,
+        "inWindowLogCount": 3000,
+        "totalEncodeUs": 114702,
+        "totalAppendUs": 124541,
+        "maxEncode": {
+          "previousRecordKind": "attempt-start",
+          "previousRecordId": "score/completion/537",
+          "beginUs": 33411050,
+          "endUs": 33419944,
+          "encodeUs": 7640,
+          "appendUs": 1254,
+          "insideScoreAndDrain": true
+        },
+        "maxAppend": {
+          "previousRecordKind": "attempt-start",
+          "previousRecordId": "score/completion/537",
+          "beginUs": 33411050,
+          "endUs": 33419944,
+          "encodeUs": 7640,
+          "appendUs": 1254,
+          "insideScoreAndDrain": true
+        }
+      }
+    ]
+  },
+  "completeTraceAnalysisArchiveMember": "complete-trace-forensics.json",
+  "disposition": {
+    "prearmedTimers": "REJECTED_NO_OBSERVED_FLOOR_REMOVAL",
+    "absoluteWorkerClock": "UNQUALIFIED_FIRST_GUARD_FAILURE_NO_RETRY_399MISSING_800UNEXECUTED",
+    "relativeWorker": "REJECTED_NO_OBSERVED_FLOOR_REMOVAL",
+    "nativeBlockingSleep": "DIAGNOSTIC_ONLY_NEVER_VALID_CONCURRENT_GENERATOR;floorpersists",
+    "canonicalGenerator": "UNCHANGED",
+    "productQueryIndexSchemaMigration": "UNCHANGED",
+    "oldCalibration": "IMMUTABLE_UNQUALIFIED_NO_RETRY_OR_RESCORE",
+    "newSQLReferenceCalibration": "NOT_ATTEMPTED;noimprovedgeneratorjustifiessuchcutover",
+    "candidateTiming": "NOT_ATTEMPTED",
+    "score": null
+  },
+  "nonClaims": [
+    "SQL and logging are not necessary for the observed floor; this does not prove they contribute nothing in a real workload.",
+    "No isolatedOS/syscall or hypervisor control: no kernel, VM, runtime, host-power or exact mechanism claim.",
+    "Private worker clock readings in later corrected control have different origins; badarm shared-clock assumption was unverified. Exact causal proof for badarm unavailable.",
+    "13 complete single pilot arms are not independent A/A precision qualification or statistical performance WIN.",
+    "Blocking sleep prevents concurrent I/O; cannot be deployed as a generator fix.",
+    "No failed calibration retries, no thresholds changed, no candidate/index evaluated."
+  ],
+  "sourceArchive": {
+    "path": "research_notes/autoeng-loop/improvement-evidence/2026-10-25-native-dispatch-evidence.tar.xz",
+    "sha256": "bc7440c8e1ebd2695cf92e574f5f78f775bc8cb902e421ed3d88467f4dedc62e",
+    "bytes": 200580,
+    "memberCount": 312,
+    "memberBytes": 3386190,
+    "allMembersVerified": true,
+    "index": "evidence-index.json",
+    "replay": "replay-diagnostics.py",
+    "rawFilesNativeSHAValidated": 98
+  },
+  "generatorGateReview": {
+    "result": "No proven reproducible bug found in scoped read-only mapping; not exhaustive certification",
+    "sources": [
+      "verify/giga/loadkit.py",
+      "verify/giga/loadlab_engine.py",
+      "verify/giga/loadlab_metrics.py",
+      "verify/giga/loadlab_decision.py",
+      "verify/giga/benchmark_receipts.py"
+    ],
+    "finding": "Scheduled dispatch wait remains in documented end-to-end journey latency; missing/invalid evidence cannot add correctness credit and explicit product failure remains FAIL. No gate changed."
+  },
+  "safety": {
+    "ownedNativeRemaining": {
+      "containers": 0,
+      "volumes": 0,
+      "networks": 0
+    },
+    "sharedDevProductionTraffic": false,
+    "runtimePinsChanged": false,
+    "environmentProfileKeyPasswordPanelChanges": false,
+    "humanQA": "NOT_RUN; dedicatedQAcredentialsandSlackCLIabsent; nofallbackorQAresources",
+    "frozenC8": "NOT_ACCESSED_OR_MODIFIED_THIS_CYCLE"
+  },
+  "qualification": {
+    "score": null,
+    "statistical_win": false,
+    "fleet_qualified": false,
+    "performance_win": false,
+    "production_effect_measured": false,
+    "guest_execution": false,
+    "code_shipped": false
+  },
+  "nextRequiredBeforeAnyIndexOrTimingClaim": "An independently validated acquisition environment/protocol and fresh predeclared native reference precision must qualify before candidate timing; no conversion of these diagnostic arms into performance credit."
+}

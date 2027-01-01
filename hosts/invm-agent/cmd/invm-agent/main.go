@@ -9,6 +9,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -23,6 +24,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strings"
 	"sync"
 	"syscall"
@@ -44,17 +46,37 @@ type req struct {
 	Op        string   `json:"op"`
 	Cmd       []string `json:"cmd,omitempty"`
 	TimeoutMs int      `json:"timeout_ms,omitempty"`
+	// grow_rootfs_to: the root filesystem's new size in bytes.
+	Bytes int64 `json:"bytes,omitempty"`
 	// reconfigure_net params:
 	IP      string `json:"ip,omitempty"`
 	Mask    int    `json:"mask,omitempty"`
 	Gateway string `json:"gateway,omitempty"`
 	Iface   string `json:"iface,omitempty"`
 	Mac     string `json:"mac,omitempty"` // unique per-clone MAC; restore clones share the baked one otherwise
+	// IPv6 half (netconf.go). Both absent: an older host agent, and the
+	// guest's IPv6 is left alone.
+	IP6      string `json:"ip6,omitempty"`       // cidr, e.g. fd11:17ec:184c::a2a:105/64
+	Gateway6 string `json:"gateway6,omitempty"`  // on-link next hop
+	ClearIP6 bool   `json:"clear_ip6,omitempty"` // drop any global IPv6 (a clone the host gives none)
+	// LiveMAC: change the MAC on the running link, no bounce (netmove.go).
+	// Sent by a host with flags.restore_one_trip only; absent, the move is
+	// netconfApply's, as before.
+	LiveMAC bool `json:"live_mac,omitempty"`
+	// restore_init (restoreinit.go): the /etc/pt-env body to land, and the
+	// guest guard's kind ("browser") to record beside it.
+	EnvFile   []byte `json:"env_file,omitempty"`
+	GuardKind string `json:"guard_kind,omitempty"`
 	// file ops
 	Path    string `json:"path,omitempty"`
 	Size    int64  `json:"size,omitempty"`
 	Mode    uint32 `json:"mode,omitempty"`
 	Recurse bool   `json:"recurse,omitempty"`
+	// write_file / replace_file: SetMode applies Mode to the file exactly
+	// (fchmod, so no umask, and an existing file takes it too). Without it Mode
+	// is only the mode a NEW file is created with, as it always was: an
+	// overwrite keeps the file's mode. Absent from every older caller.
+	SetMode bool `json:"set_mode,omitempty"`
 	// ranged read_file (OPTIONAL). Both absent/0 → whole-file read, byte-for-byte
 	// unchanged. Offset = start byte; Limit = max bytes to stream (>0 to range).
 	Offset int64 `json:"offset,omitempty"`
@@ -76,6 +98,17 @@ type req struct {
 	Data         string   `json:"data,omitempty"`          // proc_stdin: BASE64, never raw text
 	CloseStdin   bool     `json:"close_stdin,omitempty"`
 	Signal       int      `json:"signal,omitempty"`
+	// clock_set (clock.go): the host's time in ns, and the drift below which an
+	// in-sync guest is left alone (0 = always set).
+	UnixNs     int64 `json:"unix_ns,omitempty"`
+	MinDriftNs int64 `json:"min_drift_ns,omitempty"`
+	// reseed (identity.go): host entropy for the CRNG, and the sandbox id the
+	// disk should carry; new_identity says this is a new sandbox.
+	Entropy     []byte `json:"entropy,omitempty"`
+	Identity    string `json:"identity,omitempty"`
+	NewIdentity bool   `json:"new_identity,omitempty"`
+	// Host keys the host generated for this guest, by type (identity.go).
+	SSHHostKeys map[string]providedKey `json:"ssh_host_keys,omitempty"`
 	// Group is a POINTER because its default is true: absent must mean "signal
 	// the whole process group", which is the only form that stops a shell's
 	// children, while an explicit false must still mean the direct child only.
@@ -87,10 +120,45 @@ type req struct {
 	// which is the safe direction — a freeze with no deadline is the one thing
 	// this verb must never be able to express.
 	FreezeTimeoutMs int `json:"freeze_timeout_ms,omitempty"`
+	// Refreeze (vol_freeze): a volume frozen already under FreezeID keeps
+	// that freeze, its watchdog re-armed, instead of being refused (cap
+	// vol1.refreeze). FreezeID tags a freeze; only a refreeze naming it
+	// keeps it.
+	Refreeze bool   `json:"refreeze,omitempty"`
+	FreezeID string `json:"freeze_id,omitempty"`
 	// vol_* verbs (vol.go): the volume disk is named by its virtio serial.
 	Serial    string `json:"serial,omitempty"`
 	MountPath string `json:"mount_path,omitempty"`
 	ReadOnly  bool   `json:"read_only,omitempty"`
+	// View (vol_mount, read_only): mount the disk writable at a private path
+	// and show it read-only at mount_path (cap vol1.roview, see vol.go).
+	View bool `json:"view,omitempty"`
+	// Hold (vol_unmount): leave a read-only placeholder on mount_path while
+	// the volume is away, for a pull (volhold.go). Without it an unmount also
+	// removes a placeholder left there.
+	Hold bool `json:"hold,omitempty"`
+	// vol_share_mount / vol_share_unmount (volshare.go): the node attachment.
+	AttachmentID string `json:"attachment_id,omitempty"`
+	// vol_apply: file changes applied under Root, a view path, in order.
+	Root string       `json:"root,omitempty"`
+	Ops  []volApplyOp `json:"ops,omitempty"`
+	// stage_files: the temp copies, their bytes following in order.
+	Files []stagedCopy `json:"files,omitempty"`
+	// swap_files: the files to put in place or remove under Root, and the
+	// label of a conflict copy.
+	Swaps []fileSwap `json:"swaps,omitempty"`
+	Label string     `json:"label,omitempty"`
+	// swap_sqlite (swapsqlite.go): the databases to change under Root.
+	Sets []sqliteSet `json:"sets,omitempty"`
+	// run_env (runenv.go): Env is the whole run env when RunEnvSet; the CA
+	// is installed from CACert or withdrawn by ClearCA.
+	RunEnvSet bool   `json:"run_env_set,omitempty"`
+	CACert    string `json:"ca_cert,omitempty"`
+	ClearCA   bool   `json:"clear_ca,omitempty"`
+	// exec: the most the reply may hold (execcap.go). Absent: no cap here, as
+	// always (the host holds the frame to 16 MiB). Sent only for an org allowed
+	// more than 16 MiB.
+	MaxOutputBytes int64 `json:"max_output_bytes,omitempty"`
 }
 type resp struct {
 	OK       bool   `json:"ok"`
@@ -120,6 +188,13 @@ type resp struct {
 	// saw a partial file. omitempty keeps every other reply byte-for-byte what
 	// it has always been — write_file must never grow this key.
 	Atomic bool `json:"atomic,omitempty"`
+	// write_file / replace_file: the permission bits (with setuid, setgid and
+	// sticky) the written file has, read back from it after the write. Mode
+	// above is what was ASKED for, which is not what an overwrite without
+	// set_mode leaves (prod 2026-11-16: PUT mode=0755 onto a 0644 file answered
+	// "755" and left 644). A pointer so 0000 is sent; absent from an agent that
+	// predates it, which is how the CP knows to read the mode back itself.
+	FileMode *uint32 `json:"file_mode,omitempty"`
 	// ranged read_file: Returned = bytes actually streamed after this ack (Size
 	// stays the FULL file size). Both omitted on a whole-file read, so that ack
 	// is byte-for-byte identical to before — the reader falls back to Size there.
@@ -131,6 +206,9 @@ type resp struct {
 	Disk *diskStats `json:"disk,omitempty"`
 	// free_temp_space — bytes freed by the safe-cleanup sweep.
 	FreedBytes int64 `json:"freed_bytes,omitempty"`
+	// cpu_online (compute.go) — the guest's vCPUs and memory after a live
+	// resize. omitempty: no other verb's reply ever carries it.
+	Compute *computeStats `json:"compute,omitempty"`
 	// ping — TRUE readiness of the in-VM runtime (the Kortix opencode daemon),
 	// distinct from "this agent's HTTP surface is up". A `ping` proving the
 	// agent is alive used to be flattened by the host into agent_ready=true even
@@ -182,6 +260,32 @@ type resp struct {
 	// vol_* verbs. omitempty like everything added after the first release.
 	Holders []holder `json:"holders,omitempty"`
 	Device  string   `json:"device,omitempty"`
+	// vol_mount in view mode: the private writable path behind the mount.
+	ViewPath string `json:"view_path,omitempty"`
+	// vol_apply: one entry per op, "" for done, else why it failed.
+	// swap_files: one entry per file (swapfiles.go). swap_sqlite: one per
+	// act (swapsqlite.go).
+	Results []string `json:"results,omitempty"`
+	// clock_set (clock.go): the guest's wall clock before and after, in ns.
+	ClockBeforeNs int64 `json:"clock_before_ns,omitempty"`
+	ClockAfterNs  int64 `json:"clock_after_ns,omitempty"`
+	ClockStepped  *bool `json:"clock_stepped,omitempty"`
+	// reseed (identity.go): what the reseed and the identity step did.
+	Reseed *reseedResult `json:"reseed,omitempty"`
+	// reconfigure_net with live_mac: this agent moves without a link bounce.
+	LiveMAC bool `json:"live_mac,omitempty"`
+	// restore_init (restoreinit.go): the network move as the kernel now has it
+	// (the first reply), and the env and guard writes (the second).
+	Move *moveReport `json:"move,omitempty"`
+	Init *initReport `json:"init,omitempty"`
+	// run_env: the keys refused because they are not POSIX names.
+	Rejected []string `json:"rejected,omitempty"`
+
+	// exec with max_output_bytes only (execcap.go): the output was over the cap
+	// and is not in this reply; OutputBytes is how much there was (at least).
+	// omitempty: absent from every other reply.
+	OutputTooLarge bool  `json:"output_too_large,omitempty"`
+	OutputBytes    int64 `json:"output_bytes,omitempty"`
 }
 
 // boolPtr is how a reply says false OUT LOUD. Every use of it is a field where
@@ -206,6 +310,9 @@ type diskStats struct {
 }
 
 func main() {
+	// The initramfs /init of a platform boot (platformboot.go). It never
+	// returns: it hands the boot to the root disk's own init.
+	maybeRunPlatformBoot()
 	// `--version` and exit, before ANY side effect. agent_upgrade proves a
 	// staged binary can actually run by executing it with this flag inside a
 	// live guest — see verifyStagedAgent — so the flag must be answered by a
@@ -214,11 +321,38 @@ func main() {
 	// The same binary is the in-guest `pt vol` helper (volhelper.go). Also
 	// answered before any side effect: it is a short-lived client, not an agent.
 	maybeRunVolHelper()
+	// The guest's module loader (modprobe.go), run by the kernel itself.
+	maybeRunModprobe()
+	// Short-lived helpers the host runs through an older agent's exec
+	// (legacy.go). Also before any side effect.
+	maybeRunLegacyEntry()
 
+	// Every child inherits these from the agent (childenv.go). Only the agent
+	// itself: the helpers above are short-lived commands a user may ^C.
+	handleJobControlSignals()
+	// The last process the kernel's OOM killer takes; what it starts for the
+	// user is not protected with it.
+	protectAgentFromOOM() // control.go
+	// A root freeze the agent this one replaced was holding (an execve, a
+	// respawn) gets its watchdog back before anything else runs.
+	adoptRootFreeze()
+	waitMemoryLock := startAgentMemoryLock(lockAgentMemory) // control.go
+	fixLoginEnv()
 	if os.Getenv("PATH") == "" {
 		os.Setenv("PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
 	}
 	log.SetFlags(log.LstdFlags | log.Lmicroseconds)
+
+	// The host asks agent_info right after a boot's first ping, and its answer
+	// carries a sha256 of this binary (~15 MB, ~8 ms in a 2-vCPU guest) that is
+	// computed once, on first use. With a spare CPU, start it now, beside the
+	// boot work below, so the create's completion does not wait for it; a
+	// 1-vCPU guest starts it once the listener is up instead, so it never
+	// competes with the path to that listener.
+	hashEarly := runtime.NumCPU() > 1
+	if hashEarly {
+		go currentAgentImageSHA256()
+	}
 
 	// An agent_upgrade re-execs THIS pid with PT_AGENT_HANDOFF pointing at a
 	// state file. On that path the guest is already configured — modules
@@ -236,6 +370,14 @@ func main() {
 		l = coldListen()
 	}
 	defer l.Close()
+	initVolumeBootCheck()
+	// Preparation may overlap faulting in the control pages, but no request
+	// can run until the same best-effort lock as before has finished. This
+	// also covers the inherited-listener path during an agent upgrade.
+	waitMemoryLock()
+	if !hashEarly {
+		go currentAgentImageSHA256()
+	}
 
 	// Retention sweep for exited managed processes. Deliberately not tied to
 	// any connection: records must expire whether or not anyone is still
@@ -261,11 +403,19 @@ func main() {
 // coldListen is the ordinary boot path: prepare the guest, then bind the vsock
 // control port.
 func coldListen() net.Listener {
+	// The host's module disk, if attached (modprobe.go). Beside the listen
+	// path, never in it: nothing here may delay or stop the agent.
+	// virtio_mem rides on the module disk (compute.go), so it loads after it.
+	go func() {
+		setupModuleDisk()
+		ensureVirtioMem(loadModuleByName)
+	}()
 	// Load the vsock module chain ourselves before listening. This works for
 	// any base image (alpine, ubuntu, webtop, scratch) — no dependency on
 	// guest-side `modprobe`/`insmod`, no zstd handling at boot (modules are
 	// pre-decompressed to plain .ko by template-from-docker.sh).
 	loadKernelModules()
+	openFuseDevice()
 	// Bring up eth0 from the kernel cmdline if pt-init's userland tools
 	// (ip / pt-ip / python) all failed — slim images ship none of them.
 	// Native netlink, idempotent (no-op when an IPv4 is already present).
@@ -334,6 +484,14 @@ func loadKernelModules() {
 	// Empty params string for init_module's uargs.
 	emptyParams := [...]byte{0}
 	for _, p := range candidates {
+		// pt-init has normally loaded these already, and init_module checks a
+		// module's signature before it finds the copy already loaded: reading
+		// and re-submitting all four that exist cost ~15 ms of every cold boot,
+		// in front of the vsock listen (prod 2026-10-30). A loaded module, or a
+		// built-in one with parameters, has a /sys/module entry; skip those.
+		if moduleLoaded(strings.TrimSuffix(filepath.Base(p), ".ko")) {
+			continue
+		}
 		buf, err := os.ReadFile(p)
 		if err != nil {
 			continue
@@ -353,6 +511,49 @@ func loadKernelModules() {
 	}
 }
 
+// sysModuleDir lists the modules the running kernel has loaded or built in. A
+// var for tests.
+var sysModuleDir = "/sys/module"
+
+// sysVirtioDriversDir lists the virtio drivers the kernel has registered. A var
+// for tests.
+var sysVirtioDriversDir = "/sys/bus/virtio/drivers"
+
+// builtinVirtioDriver names, for a module the boot path loads, the virtio
+// driver that is registered when that code is built into the kernel. A built-in
+// without parameters has no /sys/module entry, so the Platinum guest kernel's
+// built-in vsock and virtiofs read as absent there, and their .ko files (which
+// templates still carry) were read and refused on every boot, in front of the
+// vsock listen. The vsock core and its common half come with the transport.
+var builtinVirtioDriver = map[string]string{
+	"vsock":                             "vmw_vsock_virtio_transport",
+	"vmw_vsock_virtio_transport_common": "vmw_vsock_virtio_transport",
+	"vmw_vsock_virtio_transport":        "vmw_vsock_virtio_transport",
+	"virtiofs":                          "virtiofs",
+}
+
+// moduleLoaded reports whether the kernel already has the named module.
+func moduleLoaded(name string) bool {
+	if _, err := os.Stat(filepath.Join(sysModuleDir, name)); err == nil {
+		return true
+	}
+	if drv, ok := builtinVirtioDriver[name]; ok {
+		if _, err := os.Stat(filepath.Join(sysVirtioDriversDir, drv)); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+// openFuseDevice gives /dev/fuse the 0666 udev gives it on every distribution;
+// devtmpfs creates it 0600, so a non-root user could not mount FUSE (sshfs,
+// rclone mount, AppImage). Only a node still at the devtmpfs mode is touched.
+func openFuseDevice() {
+	if st, err := os.Stat("/dev/fuse"); err == nil && st.Mode()&os.ModeCharDevice != 0 && st.Mode().Perm() == 0o600 {
+		_ = os.Chmod("/dev/fuse", 0o666)
+	}
+}
+
 func handle(c net.Conn) {
 	defer c.Close()
 	for {
@@ -361,6 +562,12 @@ func handle(c net.Conn) {
 			if err != io.EOF {
 				log.Printf("[invm-agent] read: %v", err)
 			}
+			return
+		}
+		// Before the streaming verbs take over the connection. Close after
+		// refusal so any trailing payload cannot be parsed as another request.
+		if userVolumeOp(r.Op) && bootVolumes.pending() {
+			_ = writeJSON(c, resp{Error: volErrVolumeBusy + ": an attached volume is not mounted after boot; restart the sandbox from the control plane"})
 			return
 		}
 		// pty + file modes hijack the connection — after handshake reply, raw bytes flow.
@@ -378,6 +585,10 @@ func handle(c net.Conn) {
 		}
 		if r.Op == "replace_file" {
 			handleReplaceFile(c, r)
+			return
+		}
+		if r.Op == "stage_files" {
+			handleStageFiles(c, r)
 			return
 		}
 		// agent_upgrade replaces this process image with execve, so it cannot
@@ -408,6 +619,25 @@ func handle(c net.Conn) {
 			}
 			continue
 		}
+		// restore_init answers twice on this connection: once the guest is
+		// reseeded and moved, then once its env and identity are in place
+		// (restoreinit.go).
+		if r.Op == "restore_init" {
+			if err := handleRestoreInit(c, r); err != nil {
+				log.Printf("[invm-agent] restore_init write: %v", err)
+				return
+			}
+			continue
+		}
+		// exec with a reply cap writes its own frame, streamed from the capture
+		// (execcap.go). Without one, exec answers below as it always has.
+		if r.Op == "exec" && r.MaxOutputBytes > 0 {
+			if err := handleExecCapped(c, r); err != nil {
+				log.Printf("[invm-agent] write: %v", err)
+				return
+			}
+			continue
+		}
 		var out resp
 		switch r.Op {
 		case "ping":
@@ -416,7 +646,10 @@ func handle(c net.Conn) {
 			// is NOT the same as the in-VM runtime being ready — so we also
 			// attach the runtime's own readiness (best-effort, loopback HTTP).
 			out = resp{OK: true}
-			if ready, reason := probeRuntimeReady(); ready != nil {
+			if bootVolumes.pending() {
+				out.RuntimeReady = new(bool)
+				out.RuntimeReason = "volume_not_mounted"
+			} else if ready, reason := probeRuntimeReady(); ready != nil {
 				out.RuntimeReady = ready
 				out.RuntimeReason = reason
 			}
@@ -446,6 +679,12 @@ func handle(c net.Conn) {
 			out = doDiskStats()
 		case "free_temp_space":
 			out = doFreeTempSpace()
+		case "grow_rootfs":
+			out = doGrowRootfs() // growfs.go
+		case "grow_rootfs_to":
+			out = doGrowRootfsTo(r.Bytes) // growfs.go
+		case "cpu_online":
+			out = doCPUOnline() // compute.go
 		// Managed processes. Unlike exec, these outlive the connection that
 		// started them — the registry owns them, not this socket. See
 		// procmgr.go and docs/internal/guest-proc-protocol.md.
@@ -467,6 +706,13 @@ func handle(c net.Conn) {
 			out = doProcWait(r)
 		case "agent_info":
 			out = doAgentInfo()
+		case "clock_set":
+			out = doClockSet(r)
+		case "reseed":
+			out = doReseed(r)
+		// A volume root's env and egress CA, kept in a tmpfs. See runenv.go.
+		case "run_env":
+			out = doRunEnv(r)
 		// Volume disks, addressed by serial. See vol.go.
 		case "vol_mount":
 			out = doVolMount(r)
@@ -480,6 +726,17 @@ func handle(c net.Conn) {
 			out = doVolFreeze(r)
 		case "vol_thaw":
 			out = doVolThaw(r)
+		case "vol_apply":
+			out = doVolApply(r)
+		case "swap_files":
+			out = doSwapFiles(r)
+		case "swap_sqlite":
+			out = doSwapSQLite(r)
+		// Node shares: a volume's host replica over nodefs, no disk. See volshare.go.
+		case "vol_share_mount":
+			out = doVolShareMount(r)
+		case "vol_share_unmount":
+			out = doVolShareUnmount(r)
 		default:
 			out = resp{OK: false, Error: "unknown op: " + r.Op}
 		}
@@ -498,9 +755,10 @@ func handlePTY(c net.Conn, r req) {
 	if len(r.Cmd) > 0 {
 		cmd = exec.Command(r.Cmd[0], r.Cmd[1:]...)
 	} // caller-specified command overrides the default shell
-	cmd.Env = append(os.Environ(), "TERM=xterm-256color")
-	ptmx, err := pty.Start(cmd)
-	if err != nil {
+	cmd.Env = append(childEnv(os.Environ()), "TERM=xterm-256color")
+	var ptmx *os.File
+	var err error
+	if cmd, err = startWork(cmd, func(cmd *exec.Cmd) (err error) { ptmx, err = pty.Start(cmd); return err }); err != nil { // control.go
 		writeJSON(c, resp{OK: false, Error: err.Error()})
 		return
 	}
@@ -552,14 +810,99 @@ func ptyShellCmd() *exec.Cmd {
 // where the alternative is blocking until that process exits. See finish().
 const outputDrainGrace = 1 * time.Second
 
+// detachGrace bounds how long finish() lets processes still in a finished
+// command's group leave it (setsid) before the group is killed.
+const detachGrace = 300 * time.Millisecond
+
+// waitGroupDrain returns once no live process but the leader is left in pgid,
+// or after max, polling every 5 ms.
+func waitGroupDrain(pgid int, max time.Duration) {
+	deadline := time.Now().Add(max)
+	for processGroupHasLiveMembers(pgid) && time.Now().Before(deadline) {
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+// execOut is one exec stream's capture. finish() seals it once the reply is
+// built. Bytes that arrive later come from a detached process still holding the
+// inherited pipe. They are read and discarded, never refused: closing the read
+// end instead kills that process with SIGPIPE on its next write.
+type execOut struct {
+	mu     sync.Mutex
+	buf    bytes.Buffer
+	sealed bool
+	// capture, when set, holds the bytes in chunks instead and counts them
+	// against a cap shared by both streams (execcap.go). nil: buf, as always.
+	capture *execCapture
+	chunks  [][]byte
+}
+
+func (o *execOut) Write(p []byte) (int, error) {
+	o.mu.Lock()
+	if !o.sealed {
+		if o.capture != nil {
+			o.writeCapped(p)
+		} else {
+			o.buf.Write(p)
+		}
+	}
+	o.mu.Unlock()
+	return len(p), nil
+}
+
+// seal returns what was captured and discards everything after it.
+func (o *execOut) seal() string {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	o.sealed = true
+	return o.buf.String()
+}
+
 func doExec(args []string, timeoutMs int) resp {
+	d := runExec(args, timeoutMs, nil)
+	if d.early != nil {
+		return *d.early
+	}
+	return d.reply(d.so.seal(), d.se.seal())
+}
+
+// execDone is a finished exec: its exit and both captures, not yet sealed.
+// early is the whole answer when the command never ran.
+type execDone struct {
+	early    *resp
+	exit     int
+	timedOut bool
+	so, se   *execOut
+}
+
+// reply is exec's answer for this run with these outputs.
+func (d execDone) reply(stdout, stderr string) resp {
+	out := resp{OK: !d.timedOut, ExitCode: d.exit, Stdout: stdout, Stderr: stderr}
+	if d.timedOut {
+		// Set ONLY when true. exec has never emitted a `timed_out` key on a
+		// command that finished, and this reply is parsed by host agents and
+		// CP builds older than this binary — a guest is upgraded independently
+		// of everything that talks to it. exit_code also stays -1 here rather
+		// than becoming 128+SIGKILL: on this verb -1 is the long-standing
+		// "we killed it, there is no status" value and callers key off it.
+		out.TimedOut = boolPtr(true)
+		out.Error = "timeout"
+	}
+	return out
+}
+
+// runExec runs one command to completion (see doExec). capture, when set,
+// bounds what both streams keep (execcap.go); nil keeps everything, as always.
+func runExec(args []string, timeoutMs int, capture *execCapture) execDone {
+	early := func(r resp) execDone { return execDone{early: &r} }
 	if len(args) == 0 {
-		return resp{OK: false, Error: "empty cmd"}
+		return early(resp{OK: false, Error: "empty cmd"})
 	}
 	if timeoutMs == 0 {
 		timeoutMs = 30000
 	}
 	cmd := exec.Command(args[0], args[1:]...)
+	cmd.Env = childEnv(os.Environ())
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 
 	outR, outW, e1 := os.Pipe()
@@ -573,30 +916,33 @@ func doExec(args []string, timeoutMs int) resp {
 			errR.Close()
 			errW.Close()
 		}
-		return resp{OK: false, Error: "pipe alloc failed", ExitCode: -1}
+		return early(resp{OK: false, Error: "pipe alloc failed", ExitCode: -1})
 	}
 	cmd.Stdout, cmd.Stderr = outW, errW
 
 	// Shell convention: 127 = command not found. Without this, "bad-binary"
 	// returned {ok:false, exit_code:0} — callers that check exit_code instead
 	// of ok would think the command succeeded.
-	if err := cmd.Start(); err != nil {
+	var err error
+	if cmd, err = startWork(cmd, (*exec.Cmd).Start); err != nil { // control.go
 		outR.Close()
 		outW.Close()
 		errR.Close()
 		errW.Close()
-		return resp{OK: false, Error: err.Error(), ExitCode: 127}
+		return early(resp{OK: false, Error: err.Error(), ExitCode: 127})
 	}
 	// Parent drops its write ends; only the child tree holds them now, so the
 	// read ends EOF exactly when the group's last fd-holder is gone.
 	outW.Close()
 	errW.Close()
 
-	var so, se bytes.Buffer
+	// Each copy owns its read end and closes it at EOF, which can be long after
+	// the reply when a detached process holds the write end (see finish()).
+	so, se := &execOut{capture: capture}, &execOut{capture: capture}
 	var cw sync.WaitGroup
 	cw.Add(2)
-	go func() { defer cw.Done(); _, _ = io.Copy(&so, outR) }()
-	go func() { defer cw.Done(); _, _ = io.Copy(&se, errR) }()
+	go func() { defer cw.Done(); _, _ = io.Copy(so, outR); outR.Close() }()
+	go func() { defer cw.Done(); _, _ = io.Copy(se, errR); errR.Close() }()
 
 	pgid := cmd.Process.Pid // == new pgid (Setpgid with Pgid 0)
 	killGroup := func() { _ = syscall.Kill(-pgid, syscall.SIGKILL) }
@@ -604,7 +950,18 @@ func doExec(args []string, timeoutMs int) resp {
 	done := make(chan *os.ProcessState, 1)
 	go func() { st, _ := cmd.Process.Wait(); done <- st }()
 
-	finish := func(st *os.ProcessState, timedOut bool) resp {
+	finish := func(st *os.ProcessState, timedOut bool) execDone {
+		// A command that ended normally may have just forked the documented
+		// detach, `setsid nohup cmd … &`: its child is still in our group until
+		// it has exec'd setsid and called setsid(2), a millisecond or two after
+		// the shell exits. Killing the group at once killed it first most of the
+		// time (prod 2026-11-16: 4-6 of 20 such servers survived; the docs
+		// recommend this form for a server behind a preview URL). Give whatever
+		// is left in the group up to detachGrace to leave it; a plain `cmd &`
+		// stays and is killed as before, a command that left nothing pays nothing.
+		if !timedOut {
+			waitGroupDrain(pgid, detachGrace)
+		}
 		killGroup() // reap backgrounded grandchildren so they can't linger/leak the pipe
 		// kill(-pgid) canNOT reach a child that called setsid(2) — it left the
 		// process group, which is the entire point of setsid. Such a process
@@ -619,43 +976,33 @@ func doExec(args []string, timeoutMs int) resp {
 		// reported as a broken sandbox. Both this path and the timeout path go
 		// through finish(), so both wedged.
 		//
-		// Drain what the command actually wrote, then stop waiting: closing the
-		// read ends unblocks the copy goroutines. `setsid nohup … &` is how you
-		// start a long-running server, so the detached process is deliberate and
-		// must be left alone — we return when the COMMAND finishes, not when the
-		// last fd-holder does.
+		// Drain what the command actually wrote, then stop waiting. `setsid
+		// nohup … &` is how you start a long-running server, so the detached
+		// process is deliberate and must be left alone: we return when the
+		// COMMAND finishes, not when the last fd-holder does.
+		//
+		// Left alone includes its stdout. This used to close the read ends here,
+		// and the detached process then died of SIGPIPE at its first write after
+		// the reply. The server printed its banner, then vanished 10–60 s later
+		// with no exit status, while launches that wrote nothing survived (prod,
+		// 2026-10-18). nohup does not help, because it redirects only a terminal,
+		// not a pipe. So the copies keep reading into sealed buffers until the
+		// process lets go of the pipe.
 		drained := make(chan struct{})
 		go func() { cw.Wait(); close(drained) }()
 		select {
 		case <-drained:
 			// Everything closed the pipe: the normal path, no added latency.
 		case <-time.After(outputDrainGrace):
-			outR.Close()
-			errR.Close()
-			// Only read so/se AFTER the copies have returned — otherwise this
-			// races the goroutines still appending to those buffers.
-			<-drained
 		}
-		outR.Close()
-		errR.Close()
 		exit := 0
 		if timedOut {
 			exit = -1
 		} else if st != nil {
 			exit = st.ExitCode()
 		}
-		out := resp{OK: !timedOut, ExitCode: exit, Stdout: so.String(), Stderr: se.String()}
-		if timedOut {
-			// Set ONLY when true. exec has never emitted a `timed_out` key on a
-			// command that finished, and this reply is parsed by host agents and
-			// CP builds older than this binary — a guest is upgraded independently
-			// of everything that talks to it. exit_code also stays -1 here rather
-			// than becoming 128+SIGKILL: on this verb -1 is the long-standing
-			// "we killed it, there is no status" value and callers key off it.
-			out.TimedOut = boolPtr(true)
-			out.Error = "timeout"
-		}
-		return out
+		// The caller seals both captures at once, before anything else runs.
+		return execDone{exit: exit, timedOut: timedOut, so: so, se: se}
 	}
 
 	select {
@@ -686,26 +1033,16 @@ func doPrepSnapshot(r req) resp {
 		// (tmpfs may have been freshly mounted).
 		_ = exec.Command("sh", "-c", "rm -rf /tmp/* /tmp/.[!.]* /var/tmp/* /var/tmp/.[!.]* 2>/dev/null").Run()
 	}
+	// Both fail the op when they could not remove what was asked: the host then
+	// refuses the snapshot rather than capture the secret (snapscrub.go).
 	if r.ClearSSHKeys {
-		_ = os.Truncate("/root/.ssh/authorized_keys", 0)
+		if err := clearSSHKeysOnDisk(scrubRoot); err != nil {
+			return resp{OK: false, Error: fmt.Sprintf("prep_snapshot clear_ssh_keys: %v", err)}
+		}
 	}
 	if len(r.ScrubEnv) > 0 {
-		// Filter /etc/environment in-place: drop any line whose KEY matches.
-		raw, err := os.ReadFile("/etc/environment")
-		if err == nil {
-			lines := strings.Split(string(raw), "\n")
-			drop := map[string]bool{}
-			for _, k := range r.ScrubEnv {
-				drop[k] = true
-			}
-			kept := make([]string, 0, len(lines))
-			for _, l := range lines {
-				if i := strings.IndexByte(l, '='); i > 0 && drop[l[:i]] {
-					continue
-				}
-				kept = append(kept, l)
-			}
-			_ = os.WriteFile("/etc/environment", []byte(strings.Join(kept, "\n")), 0644)
+		if err := scrubEnvOnDisk(scrubRoot, r.ScrubEnv); err != nil {
+			return resp{OK: false, Error: fmt.Sprintf("prep_snapshot scrub_env: %v", err)}
 		}
 	}
 
@@ -763,36 +1100,53 @@ func binPath(name string) string {
 	return name
 }
 
-func doReconfigureNet(r req) resp {
-	iface := r.Iface
+// reconfigureNetMu serialises reconfigure_net's network changes (see its goroutine).
+var reconfigureNetMu sync.Mutex
+
+// netReqValid checks reconfigure_net's (and restore_init's) network fields and
+// answers the interface and prefix length to apply, or what is wrong.
+func netReqValid(r req) (iface string, mask int, bad string) {
+	iface = r.Iface
 	if iface == "" {
 		iface = "eth0"
 	}
 	if !ifaceRe.MatchString(iface) {
-		return resp{OK: false, Error: "invalid iface"}
+		return "", 0, "invalid iface"
 	}
-	mask := r.Mask
+	mask = r.Mask
 	if mask == 0 {
 		mask = 24
 	}
 	if mask < 0 || mask > 32 {
-		return resp{OK: false, Error: "invalid mask"}
+		return "", 0, "invalid mask"
 	}
 	if r.IP == "" {
-		return resp{OK: false, Error: "ip required"}
+		return "", 0, "ip required"
 	}
 	if ip := net.ParseIP(r.IP); ip == nil || ip.To4() == nil {
-		return resp{OK: false, Error: "invalid ip"}
+		return "", 0, "invalid ip"
 	}
 	if r.Gateway != "" {
 		if gw := net.ParseIP(r.Gateway); gw == nil || gw.To4() == nil {
-			return resp{OK: false, Error: "invalid gateway"}
+			return "", 0, "invalid gateway"
 		}
 	}
 	if r.Mac != "" {
 		if _, err := net.ParseMAC(r.Mac); err != nil {
-			return resp{OK: false, Error: "invalid mac"}
+			return "", 0, "invalid mac"
 		}
+	}
+	return iface, mask, ""
+}
+
+func doReconfigureNet(r req) resp {
+	iface, mask, bad := netReqValid(r)
+	if bad != "" {
+		return resp{OK: false, Error: bad}
+	}
+	if r.LiveMAC {
+		go reconfigureNetLive(iface, mask, r)
+		return resp{OK: true, LiveMAC: true}
 	}
 
 	steps := [][]string{}
@@ -817,22 +1171,108 @@ func doReconfigureNet(r req) resp {
 	go func() {
 		// brief delay so the OK response makes it back over the now-doomed connection
 		time.Sleep(20 * time.Millisecond)
+		// One at a time: the host re-sends reconfigure_net every ~50 ms until it
+		// sees the guest, and a copy that finds the MAC already stamped must not
+		// put IPv4 on while the first is still waiting for the bounced link.
+		reconfigureNetMu.Lock()
+		// IPv6 before IPv4 (netconfApply's beforeIPv4): the host's verify reads
+		// IPv4, so once it passes the guest's whole network is final.
+		v6 := false
 		// Native netlink first — works in EVERY image (no iproute2/python
 		// dependency; slim images ship neither and used to silently end up
 		// with no network at all). The `ip` command chain stays as fallback.
-		if nerr := netconfApply(iface, r.IP, mask, r.Gateway, r.Mac); nerr != nil {
+		if nerr := netconfApply(iface, r.IP, mask, r.Gateway, r.Mac, func() { netconf6Reconfigure(iface, r); v6 = true }); nerr != nil {
 			log.Printf("[reconfigure_net] native netconf failed (%v) — falling back to ip(8)", nerr)
 			for _, s := range steps {
-				out, err := exec.Command(binPath(s[0]), s[1:]...).CombinedOutput()
+				// Bounded: the lock is held, and a hung command would hold every
+				// later reconfigure_net behind it.
+				ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+				out, err := exec.CommandContext(ctx, binPath(s[0]), s[1:]...).CombinedOutput()
+				cancel()
 				if err != nil {
 					log.Printf("[reconfigure_net] %s failed: %v: %s", strings.Join(s, " "), err, string(out))
 				}
 			}
+			// `ip addr flush` drops every family and a MAC step takes the link down,
+			// so whatever IPv6 the hook put on is gone: apply it again.
+			v6 = false
 		}
+		// The ip(8) fallback, or a native failure before the hook: IPv6 still
+		// follows IPv4, never instead of it (the host's verify gate and every
+		// ingress path are IPv4).
+		if !v6 {
+			netconf6Reconfigure(iface, r)
+		}
+		reconfigureNetMu.Unlock()
 		// Provoke a gratuitous ARP so the host bridge learns the new IP→MAC binding immediately.
 		_ = exec.Command(binPath("arping"), "-q", "-c", "1", "-A", "-I", iface, r.IP).Run()
 	}()
 	return resp{OK: true}
+}
+
+// reconfigureNetLive is reconfigure_net with live_mac (netmove.go): the move
+// without a link bounce, at once (the reply travels over vsock, which the move
+// does not touch), with its gratuitous ARP sent by the agent itself. The host
+// sends it only as a verify's re-send after restore_init, to a guest that has
+// usually moved already, so every step is one the guest still needs: the
+// ip(8) fallback bounces only a MAC that is still wrong (with DAD off, and the
+// link settled before IPv4), and touches IPv4 only when the address is not
+// there. The address the host verifies stays the last change.
+func reconfigureNetLive(iface string, mask int, r req) {
+	reconfigureNetMu.Lock()
+	defer reconfigureNetMu.Unlock()
+	v6 := false
+	rep, err := netconfApplyLive(iface, r.IP, mask, r.Gateway, r.Mac, func() { netconf6ReconfigureLive(iface, r); v6 = true })
+	if err == nil {
+		log.Printf("[reconfigure_net] live move: mac %s live=%t bounced=%t settled=%t link-local=%s garp=%t %dus", rep.MAC, rep.Live, rep.Bounced, rep.Settled, rep.LinkLocal, rep.GARP, rep.TookUs)
+		return
+	}
+	log.Printf("[reconfigure_net] native live move failed (%v) — falling back to ip(8)", err)
+	run := func(s ...string) {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		out, err := exec.CommandContext(ctx, binPath(s[0]), s[1:]...).CombinedOutput()
+		cancel()
+		if err != nil {
+			log.Printf("[reconfigure_net] %s failed: %v: %s", strings.Join(s, " "), err, string(out))
+		}
+	}
+	bounce := false
+	if r.Mac != "" {
+		if ifi, ierr := net.InterfaceByName(iface); ierr != nil || !strings.EqualFold(ifi.HardwareAddr.String(), r.Mac) {
+			bounce = true
+			dadOff(iface)
+			run("ip", "link", "set", iface, "down")
+			run("ip", "link", "set", iface, "address", r.Mac)
+		}
+	}
+	has := hasIPv4(iface, r.IP)
+	if !has {
+		run("ip", "-4", "addr", "flush", "dev", iface)
+	}
+	var a6 *ip6Announce
+	if ifi, ierr := net.InterfaceByName(iface); ierr == nil {
+		a6 = startIP6Announce(ifi.Index)
+		defer a6.close()
+	}
+	run("ip", "link", "set", iface, "up")
+	if bounce {
+		waitLinkSettled(iface)
+	}
+	if !v6 || bounce {
+		netconf6ReconfigureLive(iface, r)
+	}
+	if a6 != nil {
+		a6.wait()
+	}
+	if !has {
+		run("ip", "addr", "add", fmt.Sprintf("%s/%d", r.IP, mask), "dev", iface)
+	}
+	if r.Gateway != "" {
+		run("ip", "route", "replace", "default", "via", r.Gateway, "dev", iface)
+	}
+	if ifi, ierr := net.InterfaceByName(iface); ierr == nil {
+		_ = nlSendGARP(ifi.Index, net.ParseIP(r.IP), ifi.HardwareAddr)
+	}
 }
 
 func writeJSON(c net.Conn, v any) error {
@@ -885,6 +1325,10 @@ func handleReadFile(c net.Conn, r req) {
 	defer c.Close()
 	if r.Path == "" {
 		_ = writeJSON(c, resp{OK: false, Error: "path required"})
+		return
+	}
+	if busy := volAwaitPath(r.Path); busy != "" {
+		_ = writeJSON(c, resp{OK: false, Error: busy})
 		return
 	}
 	f, err := os.Open(r.Path)
@@ -944,11 +1388,27 @@ func handleWriteFile(c net.Conn, r req) {
 		_ = writeJSON(c, resp{OK: false, Error: "path required"})
 		return
 	}
+	if r.Root == "" {
+		if busy := volAwaitPath(r.Path); busy != "" {
+			_ = writeJSON(c, resp{OK: false, Error: busy})
+			return
+		}
+	}
 	if r.Size < 0 {
 		_ = writeJSON(c, resp{OK: false, Error: "negative size"})
 		return
 	}
-	if err := os.MkdirAll(filepathDir(r.Path), 0755); err != nil {
+	// Root (volume sync): no symlink below the mount is followed (beneath.go).
+	dir := plainDir()
+	if r.Root != "" {
+		d, err := beneathDir(r.Root, r.Path, true)
+		if err != nil {
+			_ = writeJSON(c, resp{OK: false, Error: err.Error()})
+			return
+		}
+		defer d.close()
+		dir = d
+	} else if err := os.MkdirAll(filepathDir(r.Path), 0755); err != nil {
 		_ = writeJSON(c, resp{OK: false, Error: err.Error()})
 		return
 	}
@@ -956,7 +1416,7 @@ func handleWriteFile(c net.Conn, r req) {
 	if mode == 0 {
 		mode = 0644
 	}
-	f, err := os.OpenFile(r.Path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+	f, err := dir.open(r.Path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
 	if err != nil {
 		_ = writeJSON(c, resp{OK: false, Error: err.Error()})
 		return
@@ -969,11 +1429,50 @@ func handleWriteFile(c net.Conn, r req) {
 			return
 		}
 	}
+	// O_CREATE's mode only reaches a file this open created; an overwrite
+	// keeps the old mode. Applied after the bytes, so a refused chmod cannot
+	// leave a truncated file behind it.
+	got, err := writtenFileMode(f, r.Path, r.SetMode, r.Mode)
+	if err != nil {
+		f.Close()
+		_ = writeJSON(c, resp{OK: false, Error: err.Error()})
+		return
+	}
 	if err := f.Close(); err != nil {
 		_ = writeJSON(c, resp{OK: false, Error: err.Error()})
 		return
 	}
-	_ = writeJSON(c, resp{OK: true, Size: r.Size, Mode: uint32(mode)})
+	_ = writeJSON(c, resp{OK: true, Size: r.Size, Mode: uint32(mode), FileMode: &got})
+}
+
+// writtenFileMode applies `mode` to an open file when `set` (fchmod: the exact
+// bits, setuid/setgid/sticky included, with no umask) and returns the bits the
+// file then has. Called on the open descriptor, so it is the file just written
+// even when the name is a symlink or was renamed meanwhile.
+func writtenFileMode(f *os.File, path string, set bool, mode uint32) (uint32, error) {
+	rc, err := f.SyscallConn()
+	if err != nil {
+		return 0, err
+	}
+	var st syscall.Stat_t
+	var opErr error
+	if err := rc.Control(func(fd uintptr) {
+		if set {
+			if e := syscall.Fchmod(int(fd), mode&0o7777); e != nil {
+				opErr = &os.PathError{Op: "chmod", Path: path, Err: e}
+				return
+			}
+		}
+		if e := syscall.Fstat(int(fd), &st); e != nil {
+			opErr = &os.PathError{Op: "stat", Path: path, Err: e}
+		}
+	}); err != nil {
+		return 0, err
+	}
+	if opErr != nil {
+		return 0, opErr
+	}
+	return st.Mode & 0o7777, nil
 }
 
 // replaceTempName — the name replace_file writes into before the rename.
@@ -1032,8 +1531,8 @@ const replaceTempAttempts = 8
 //   - hard links to the old inode keep the OLD bytes; write_file updates every
 //     link, because it keeps writing the same inode.
 //   - ownership and permissions of the old file are NOT inherited: the new file
-//     is created fresh with the requested mode (0644 by default) and this
-//     agent's uid/gid.
+//     is created fresh with the requested mode (0644 by default, less the
+//     umask; exactly the requested mode with set_mode) and this agent's uid/gid.
 //   - anything holding an open fd on the old file keeps reading the old bytes
 //     forever, since it is now an unlinked inode rather than a truncated one.
 //   - a directory at `path` is an error (EISDIR) — write_file also fails there,
@@ -1059,6 +1558,12 @@ func handleReplaceFile(c net.Conn, r req) {
 		_ = writeJSON(c, resp{OK: false, Error: "negative size"})
 		return
 	}
+	if r.Root == "" {
+		if busy := volAwaitPath(r.Path); busy != "" {
+			_ = writeJSON(c, resp{OK: false, Error: busy})
+			return
+		}
+	}
 	// A trailing slash and an existing directory are both "the target is a
 	// directory". Checked BEFORE MkdirAll so a refused request creates nothing:
 	// filepathDir("/a/b/") is "/a/b", and MkdirAll would otherwise conjure the
@@ -1072,7 +1577,18 @@ func handleReplaceFile(c net.Conn, r req) {
 		return
 	}
 	dir := filepathDir(r.Path)
-	if err := os.MkdirAll(dir, 0755); err != nil {
+	// Root (volume sync): the temp file and the rename are both relative to
+	// the directory resolved beneath the mount, never through a symlink.
+	at := plainDir()
+	if r.Root != "" {
+		d, err := beneathDir(r.Root, r.Path, true)
+		if err != nil {
+			fail(err)
+			return
+		}
+		defer d.close()
+		at = d
+	} else if err := os.MkdirAll(dir, 0755); err != nil {
 		fail(err)
 		return
 	}
@@ -1093,7 +1609,7 @@ func handleReplaceFile(c net.Conn, r req) {
 			return
 		}
 		candidate := replaceTempName(dir, filepath.Base(r.Path), nonce)
-		f, err := os.OpenFile(candidate, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
+		f, err := at.open(candidate, os.O_CREATE|os.O_EXCL|os.O_WRONLY, mode)
 		if err == nil {
 			tmp, tmpPath = f, candidate
 			break
@@ -1114,36 +1630,48 @@ func handleReplaceFile(c net.Conn, r req) {
 	if r.Size > 0 {
 		if _, err := io.CopyN(tmp, c, r.Size); err != nil {
 			tmp.Close()
-			_ = os.Remove(tmpPath)
+			_ = at.remove(tmpPath)
 			fail(err)
 			return
 		}
+	}
+	// The mode, on the temp file before it is published: a refused chmod
+	// leaves the target untouched like every other failure here.
+	got, err := writtenFileMode(tmp, r.Path, r.SetMode, r.Mode)
+	if err != nil {
+		tmp.Close()
+		_ = at.remove(tmpPath)
+		fail(err)
+		return
 	}
 	// fsync BEFORE the rename, not after: the rename is what publishes the
 	// bytes, so the winner has to be durable before it becomes visible. The
 	// other order can leave a renamed file full of zeroes after a crash.
 	if err := tmp.Sync(); err != nil {
 		tmp.Close()
-		_ = os.Remove(tmpPath)
+		_ = at.remove(tmpPath)
 		fail(err)
 		return
 	}
 	if err := tmp.Close(); err != nil {
-		_ = os.Remove(tmpPath)
+		_ = at.remove(tmpPath)
 		fail(err)
 		return
 	}
-	if err := os.Rename(tmpPath, r.Path); err != nil {
-		_ = os.Remove(tmpPath)
+	if err := at.rename(tmpPath, r.Path); err != nil {
+		_ = at.remove(tmpPath)
 		fail(err)
 		return
 	}
-	_ = writeJSON(c, resp{OK: true, Size: r.Size, Mode: uint32(mode), Atomic: true})
+	_ = writeJSON(c, resp{OK: true, Size: r.Size, Mode: uint32(mode), Atomic: true, FileMode: &got})
 }
 
 func doStatFile(path string) resp {
 	if path == "" {
 		return resp{OK: false, Error: "path required"}
+	}
+	if busy := volAwaitPath(path); busy != "" {
+		return resp{OK: false, Error: busy}
 	}
 	st, err := os.Stat(path)
 	if err != nil {
@@ -1155,6 +1683,9 @@ func doStatFile(path string) resp {
 func doListDir(path string) resp {
 	if path == "" {
 		return resp{OK: false, Error: "path required"}
+	}
+	if busy := volAwaitPath(path); busy != "" {
+		return resp{OK: false, Error: busy}
 	}
 	entries, err := os.ReadDir(path)
 	if err != nil {
@@ -1180,6 +1711,9 @@ func doDeletePath(path string, recurse bool) resp {
 	if path == "" || path == "/" {
 		return resp{OK: false, Error: "refusing"}
 	}
+	if busy := volAwaitPath(path); busy != "" {
+		return resp{OK: false, Error: busy}
+	}
 	var err error
 	if recurse {
 		err = os.RemoveAll(path)
@@ -1195,6 +1729,9 @@ func doDeletePath(path string, recurse bool) resp {
 func doMkdir(path string, mode uint32) resp {
 	if path == "" {
 		return resp{OK: false, Error: "path required"}
+	}
+	if busy := volAwaitPath(path); busy != "" {
+		return resp{OK: false, Error: busy}
 	}
 	m := os.FileMode(mode)
 	if m == 0 {

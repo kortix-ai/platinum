@@ -43,6 +43,10 @@ S3:  Scaleway Object Storage (CAS)
   (control/data-plane isolation). PRO2-S/M class; size up after a load test.
 - **LB = L4 passthrough** so Caddy still terminates TLS + does wildcard/L7/WS
   (see `infra/caddy/`). Do not let the LB terminate TLS or wildcard ACME breaks.
+  Every CP node, in every region, needs Caddy built with
+  `dns.providers.cloudflare` and `CLOUDFLARE_API_TOKEN` in the caddy unit's
+  environment (`docs/prod-bringup-runbook.md` §2); the deploy's
+  `install-sbx-edge.sh` refuses a node that has the token but not the module.
 - **PG = Managed PostgreSQL, HA mode**, attached to the private network. Stop
   self-hosting on the CP box.
 - **Hosts = bare-metal** (hardware virtualization), provisioned via the existing

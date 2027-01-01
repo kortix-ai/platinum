@@ -37,13 +37,40 @@ const ALLOWED: Route[] = [
   'POST /internal/hosts/:hostId/commands/poll',
   'POST /internal/hosts/:hostId/commands/ack',
   'POST /internal/hosts/:hostId/commands/complete',
+  // A restarted agent gives back its predecessor's unfinished claims (command_recover.go).
+  'POST /internal/hosts/:hostId/commands/release-claims',
   // Which stopped sandboxes may drop their local memory image (stopsnap_evict.go).
   'POST /internal/hosts/:hostId/evictable-stop-snaps',
+  // Scratch disks (scratch_disk.go): which stopped sandboxes' scratch files
+  // this host may evict under disk pressure, and which it evicted.
+  'POST /internal/hosts/:hostId/evictable-scratch',
+  'POST /internal/hosts/:hostId/scratch/evicted',
+  // The host's claimed guest-IP set, for the CP to diff against its own view and
+  // clear stale claims (claimedGuestIps.ts, added with #1533). Missing here it
+  // 403'd every refresh, so the guest-IP RECONCILIATION half of #1533 never ran
+  // in prod and stale claims kept bouncing resumes across hosts (network.go
+  // posts it as "/internal/hosts/"+hostID+"/claimed-ips", a concatenated path
+  // the hostposts scanner did not catch — see hostConfinement.hostposts.test.ts).
+  'POST /internal/hosts/:hostId/claimed-ips',
+  // Cumulative per-sandbox egress counters for the egress meter (egressMetering.ts).
+  'POST /internal/hosts/:hostId/net-usage',
+  // The flow sampler: which sandboxes are runner VMs, and their new destinations (runners/egressFlows.ts).
+  'POST /internal/hosts/:hostId/egress-flows',
+  // The residential proxy URL for sandboxes on this host (residentialProxy.ts).
+  'POST /internal/hosts/:hostId/residential-proxy',
+  // Each running cell's celld /state summary, for the admin Workers view (cellStates.ts).
+  'POST /internal/hosts/:hostId/cell-state',
   // Template build log streaming.
   'POST /internal/hosts/:hostId/build-logs',
+  // The login of the image this host is pulling for an app (apps/imageLogin.ts). Pinned to the caller by hostSelfGuard,
+  // and to a build it runs.
+  'POST /internal/hosts/:hostId/build-login',
   // Snapshot/CAS bookkeeping for sandboxes this host holds.
   'POST /internal/hosts/:hostId/sandboxes/:sandboxId/snap-refs',
   'POST /internal/hosts/:hostId/sandboxes/:sandboxId/replica-arrived',
+  // A create's guest caps, sent after its completion (vol_attach.go
+  // volBootCapsAfterComplete) instead of holding the completion for the RPC.
+  'POST /internal/hosts/:hostId/sandboxes/:sandboxId/guest-caps',
   // Degradation reports: the host telling the CP that a teardown lost something.
   // Both are best-effort on the host side — a failed report must never turn a
   // completed stop into a failed command — which is exactly why omitting them
@@ -54,6 +81,8 @@ const ALLOWED: Route[] = [
   // the host-agent source so the next one cannot be forgotten.
   'POST /internal/hosts/:hostId/sandboxes/:sandboxId/no-stop-snapshot',
   'POST /internal/hosts/:hostId/sandboxes/:sandboxId/prefault-ram-discarded',
+  // A hot pause ended with the box stopped (hotPause.ts): the capacity it held is given back.
+  'POST /internal/hosts/:hostId/sandboxes/:sandboxId/hot-pause-ended',
   // Org secrets: the host advertises its X25519 sealing identity, then leases
   // sealed credential bundles for the sandboxes it holds. Both are pinned to
   // the caller's own id by hostSelfGuard on top of this allowlist. Omitting
@@ -77,6 +106,26 @@ const ALLOWED: Route[] = [
   // does NOT fail loudly — the host leaves every recovered sandbox marked
   // unhydrated and every substituting request for it fails closed, forever.
   'POST /internal/hosts/:hostId/egress-policies',
+  // Direct tcp ingress (directTcp.ts): the host's EDGE, not the agent, polls the
+  // direct tcp exposures of the sandboxes placed on it and reports their
+  // activity. Pinned to the caller's own id by hostSelfGuard.
+  'POST /internal/hosts/:hostId/tcp-bindings',
+  // Direct routing (apps/edge/src/directListener.ts): the host's EDGE asks whether a direct
+  // request is admitted, and reports its open direct sockets and what it served. Pinned to the
+  // caller's own id by hostSelfGuard; every decision compares the sandbox's host with it.
+  'POST /internal/hosts/:hostId/direct-admit',
+  'POST /internal/hosts/:hostId/direct-sync',
+  'GET /internal/hosts/:hostId/direct-fleet',
+  // Its direct listener's certificate: a CSR for the host's own wildcard (directCert.ts).
+  'POST /internal/hosts/:hostId/direct-cert',
+  // Its control-plane TLS listener's self-signed certificate, pinned for its own previews (edgeTls.ts).
+  'POST /internal/hosts/:hostId/edge-tls',
+  // The host's runner cache (apps/runner-cache): which runner VM is at a guest
+  // address on this host. Pinned to the caller's own id by hostSelfGuard.
+  'POST /internal/hosts/:hostId/runner-cache/binding',
+  // Its git warm cache: a repository's name and a contents:read token, for a
+  // repository whose runner VMs ran on this host. Pinned the same way.
+  'POST /internal/hosts/:hostId/runner-cache/git-source',
   // CAS garbage collection: the fleet-wide live chunk-manifest set.
   'POST /internal/gc/chunk-manifests',
   // Volumes v1 (vold and the volume gateway). Each handler additionally pins
@@ -87,13 +136,34 @@ const ALLOWED: Route[] = [
   'POST /internal/hosts/:hostId/vol/commits',
   'GET /internal/hosts/:hostId/vol/mounts/:mountId/head',
   'POST /internal/hosts/:hostId/vol/mounts/:mountId/head',
+  'GET /internal/hosts/:hostId/vol/mounts/:mountId/wait',
   'POST /internal/hosts/:hostId/vol/mounts/:mountId/report',
+  'POST /internal/hosts/:hostId/vol/mounts/:mountId/ext4-features',
+  // The drive change log: a writer appends its closed-file changes, a reader
+  // drains the entries after its cursor (vol/driveLog.ts).
+  'POST /internal/hosts/:hostId/vol/mounts/:mountId/log',
+  'GET /internal/hosts/:hostId/vol/mounts/:mountId/log',
   'POST /internal/hosts/:hostId/vol/merges/complete',
+  // A running merge that makes progress extends its own deadline.
+  'POST /internal/hosts/:hostId/vol/merges/:commandId/extend',
   // Fast commits (vol_v >= 2): inline metadata flushed, fast-acked blocks
   // flushed, and the metadata read fallback (a GET).
   'POST /internal/hosts/:hostId/vol/commits/:commitId/meta-flushed',
+  // ptxp-v2 P1: the late file index of a commit accepted without one
+  // (vol/hostApi.ts hostCommitIndexed).
+  'POST /internal/hosts/:hostId/vol/commits/:commitId/index',
+  'POST /internal/hosts/:hostId/vol/commits/:commitId/lookup',
   'POST /internal/hosts/:hostId/vol/blocks/flushed',
+  // vol_v 17: the flushed, meta-flushed and stored reports above, batched.
+  'POST /internal/hosts/:hostId/vol/reports',
   'GET /internal/hosts/:hostId/vol/meta/:kind/:sha',
+  // Format 2 (vol/chunks.ts): the chunk catalog a commit claims its new
+  // chunks in, and where it stored them.
+  'POST /internal/hosts/:hostId/vol/chunks/claim',
+  'POST /internal/hosts/:hostId/vol/chunks/stored',
+  // Shared volumes (vol/sharedfsAccess.ts): the per-volume credentials this
+  // host's clients present to metad. Pinned to the caller by hostSelfGuard.
+  'POST /internal/hosts/:hostId/vol/sharedfs/credentials',
 ].map((spec) => {
   const [method, path] = spec.split(' ');
   return { method, segments: path.split('/').filter(Boolean) };

@@ -1,0 +1,102 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "vol-mount-bounded-live-check",
+  "pr": 3307,
+  "commit": "1733f554fda13388ba234c282a76c5c192f7fa7e",
+  "claim": "A new mount reads only its volume's root and exclusive holders: beside 10,000 live mounts, 10,000 live-holder rows and 1,018,894 bytes of JSON per mount become 0 rows and 2 bytes.",
+  "metrics": [
+    {
+      "name": "live_holder_rows_per_new_mount",
+      "unit": "rows",
+      "before": 10000,
+      "after": 0,
+      "n": 2,
+      "where": "local",
+      "source": "Throwaway DB vol10k_ridx_test (both migration lanes), one volume with 10,000 live shared mounts over 100 hosts beside 1,000 volumes with 20,000 more; bun test src/vol/mountLiveCheckScale.int.test.ts: every statement prepareOne sends, replayed under EXPLAIN ANALYZE, volume_mounts rows read (returned plus filtered) by the live-holder read (alias lm), origin/main mounts.ts (before) vs this branch (after)"
+    },
+    {
+      "name": "live_holder_json_bytes_per_new_mount",
+      "unit": "bytes",
+      "before": 1018894,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "psql: length of the live$ jsonb_agg text for 10,000 live mounts with test-shaped sandbox ids (before) vs the bounded holders aggregate, '[]' when the volume has no root or exclusive mount (after)"
+    },
+    {
+      "name": "prepare_one_p50_at_10000_live_mounts",
+      "unit": "ms",
+      "before": 101.46,
+      "after": 92.84,
+      "n": 25,
+      "where": "local",
+      "source": "Same DB: 25 sequential prepareOne calls of one more shared mount of the 10,000-mount volume, p50, origin/main mounts.ts vs this branch. Most of what is left is departingColumns, which still walks the volume's live mounts (about 48 ms of the snapshot at 10,000)"
+    },
+    {
+      "name": "statements_per_new_mount_at_10000_vs_10_live_mounts",
+      "unit": "statements",
+      "before": 2,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "Same test: statements prepareOne sends through db.select and db.execute, beside 10 and beside 10,000 live mounts (equal in both, before and after)"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/vol/mountLiveCheckScale.int.test.ts: reads a bounded number of live-holder rows, in as many statements as beside 10 mounts; every holder refusal still refuses, with its code, beside 10,000 live mounts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://.../vol10k_ridx_test bun test src/vol/mountLiveCheckScale.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "origin/main mounts.ts with the new test: 1 pass, 1 fail. expect(big.holders).toBeLessThanOrEqual(2): Expected: <= 2, Received: 10000 ([mount-live-check] 10 live -> 2 statements, 10 live-holder rows; 10000 live -> 2 statements, 10000 live-holder rows). The refusal test passes before and after."
+    },
+    {
+      "id": "apps/api: mountPrepareSnapshot, exclusiveMounts, rootVolume, stallReadIndexes, sharedMountLock, bootMountRoundTrips, mountFences, mountReadHead, mountRef, mountSubdir integration tests",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/vol/mountPrepareSnapshot.int.test.ts src/vol/exclusiveMounts.int.test.ts src/vol/rootVolume.int.test.ts src/vol/stallReadIndexes.int.test.ts src/vol/sharedMountLock.int.test.ts src/vol/bootMountRoundTrips.int.test.ts src/vol/mountFences.int.test.ts src/vol/mountReadHead.int.test.ts src/vol/mountRef.int.test.ts src/vol/mountSubdir.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_deep_volumes.py::volume.deep.shared_mounts_beside_each_other",
+      "kind": "giga",
+      "command": "bench load lane run of PR head 0a7db8dfd02b (lane ee7a38769), commit status Benchmaxxer / dynamic 2026-11-13T11:52:39Z",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "Lane result on 0a7db8dfd02b: shared_mounts_beside_each_other PASS (attach_to_mounted 498 ms), light 167/167, heavy+destructive 102/102. Not run without the change."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "35f8740d206283ff7ab1805bcc695df6594c78af",
+      "result": "pass",
+      "detail": "Tests workflow on the PR head 35f8740d (contains 1733f554): api-int (every *.int.test.ts, including mountLiveCheckScale.int.test.ts), api-unit and api-typecheck pass.",
+      "source": "gh pr checks 3307; https://github.com/kortix-ai/platinum/actions/runs/43355997028"
+    },
+    {
+      "kind": "bench",
+      "commit": "0a7db8dfd02b9373c2c9390e40e7a4b61239cd3c",
+      "result": "pass",
+      "detail": "Load lane run of this PR's head: shared_mounts_beside_each_other PASS (attach_to_mounted 498 ms), light 167/167, heavy+destructive 102/102, lane ee7a38769.",
+      "source": "gh api repos/kortix-ai/platinum/commits/0a7db8dfd02b9373c2c9390e40e7a4b61239cd3c/statuses (context Benchmaxxer / dynamic, 2026-11-13T11:52:39Z)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "total volume_mounts rows per new mount",
+      "why": "Still linear: departingColumns (the departing-writer read in the same snapshot) walks the volume's live mounts, 20,000 rows at 10,000 live mounts; a separate limit, not changed here."
+    },
+    {
+      "what": "live-dev eval and pre-prod gate run",
+      "why": "Not deployed: the owner merges and deploys."
+    }
+  ],
+  "rollback": "Revert the PR; no schema change.",
+  "links": [
+    "apps/api/src/vol/mounts.ts",
+    "apps/api/src/vol/mountLiveCheckScale.int.test.ts",
+    "verify/giga/checks_deep_volumes.py"
+  ]
+}

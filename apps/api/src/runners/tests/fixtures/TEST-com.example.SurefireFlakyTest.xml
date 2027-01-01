@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Maven Surefire 3 with -Dsurefire.rerunFailingTestsCount=2 -->
+<testsuite xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://maven.apache.org/surefire/maven-surefire-plugin/xsd/surefire-test-report-3.0.xsd" version="3.0" name="com.example.SurefireFlakyTest" time="1,234.567" tests="3" errors="0" skipped="0" failures="1">
+  <properties>
+    <property name="java.version" value="21.0.4"/>
+  </properties>
+  <testcase name="connectsEventually" classname="com.example.SurefireFlakyTest" time="2.5">
+    <flakyFailure message="Connection refused" type="java.net.ConnectException">
+      <stackTrace><![CDATA[java.net.ConnectException: Connection refused
+	at com.example.SurefireFlakyTest.connectsEventually(SurefireFlakyTest.java:17)]]></stackTrace>
+      <system-out><![CDATA[attempt 1]]></system-out>
+    </flakyFailure>
+  </testcase>
+  <testcase name="alwaysBroken" classname="com.example.SurefireFlakyTest" time="1,232.001">
+    <failure message="expected 1 but was 2" type="java.lang.AssertionError"><![CDATA[java.lang.AssertionError: expected 1 but was 2]]></failure>
+    <rerunFailure message="expected 1 but was 2" type="java.lang.AssertionError"/>
+    <rerunFailure message="expected 1 but was 2" type="java.lang.AssertionError"/>
+  </testcase>
+  <testcase name="fine" classname="com.example.SurefireFlakyTest" time="0.066"/>
+</testsuite>

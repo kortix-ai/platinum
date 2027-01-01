@@ -1,0 +1,185 @@
+{
+  "schemaVersion": 1,
+  "sourceCommit": "bb803bb16eeb2f069bf8df6f1815ca58599075a2",
+  "scope": "NATIVE_ACQUISITION_FEASIBILITY_PLUS_ONE_CONCURRENT_PRIVATE_COMPONENT_SMOKE",
+  "timerPolicy": {
+    "observedTimerSlackNs": 50000,
+    "hypothesisOf10msInheritedSlack": "REJECTED",
+    "processOrKernelPolicyChanged": false
+  },
+  "localOrbStackControl": {
+    "runtime": "originalOCI1.4.2arm64",
+    "libcIntegerMsRequestsMatchedToBunSync": true,
+    "all1600SlotsPassed": true,
+    "oversleepAnalysis": "local-sleep-call-analysis.json",
+    "floorPersists": true
+  },
+  "nativeLinuxControl": {
+    "runtime": "sameimmutableOCIrelease1.4.2nativeX64portablebinary",
+    "binarySHA256": "a83d263767d839e4d2649ca8e35d07159c7afc99afdc96d731ced29e056dda0c",
+    "all1600SlotsPassed": true,
+    "asyncDispatchP95Us": [
+      1148,
+      1240
+    ],
+    "libcControlP95Us": [
+      1095,
+      1157
+    ],
+    "noGlobalBun1_4_3Changes": true,
+    "privateCgroupCPU": 1,
+    "privateCgroupMemoryBytes": 536870912,
+    "allNativeFilesSHABytesVerified": 44,
+    "interpretation": "Newenvironmentfeasibility,notcausalarchitecture/hypervisorproof orPlatinumspeedup."
+  },
+  "nativeComponentCorrectness": {
+    "scope": "CURRENT_SOURCE_NATIVE_PRIVATE_POSTGRES_CONCURRENT_COMPONENT_CORRECTNESS_ONLY",
+    "sourceCommit": "bb803bb16eeb2f069bf8df6f1815ca58599075a2",
+    "selectedRuntimeSourceFilesCurrentMainEqual": 580,
+    "nativeRuntime": {
+      "bun": "1.4.2",
+      "arch": "x64",
+      "originalOCIPin": "oven/bun@sha256:9114c058aeae42162ee16dd5084b95fe9473970bb6bcb5b232ab1630f0546895",
+      "binarySHA256": "a83d263767d839e4d2649ca8e35d07159c7afc99afdc96d731ced29e056dda0c",
+      "postgres": "16.15Ubuntu16.15-0ubuntu0.24.04.1",
+      "postgresBinarySHA256": {
+        "postgres": "201d8daff9a5bd9df70b820471b965c39f5a776d677f395232c477d051270722",
+        "initdb": "df8c50fd508bb31db312a8519a2e7922c63b44f7d963c39d58dc107169078a0d",
+        "psql": "df8031178589c31c7bc20aa2adf902e1cc3f0aa9ea12428aa5db3d476cbcac1a",
+        "pg_controldata": "6a1e9ba10c7c484dafb57ccfdd7668acc130e4b862fa8cd3e730f097b519fd53"
+      }
+    },
+    "registeredMigrations": 146,
+    "operationalMigrationsApplied": 38,
+    "oneSourceAuthorizedLegacyCutoverExclusion": true,
+    "allFixedScoreAndDrainSlots": 1840,
+    "scoredSlots": 1800,
+    "requiredTailClaimCalls": 40,
+    "allSlotsPassed": true,
+    "warmupSlotsOutsideScore": 160,
+    "nativeHandoffs": 600,
+    "wholeBatchOraclesBeforeACK": 640,
+    "fullNativeProducerRows": 600,
+    "independentPostPoolCounts": {
+      "hosts": 0,
+      "commands": 0,
+      "sandboxes": 0,
+      "templates": 0,
+      "orgs": 0,
+      "watermarks": 0,
+      "deletions": 0,
+      "hostEvents": 0,
+      "otherClientSessions": 0
+    },
+    "CPUThrottleDelta": {
+      "pg": 0,
+      "client": 0
+    },
+    "resourceHeadroom": {
+      "minimumAvailableBytes": 67108864,
+      "memoryCurrentBytes": 187674624,
+      "memoryLimitBytes": 1073741824,
+      "memoryAvailableBytes": 886067200,
+      "tmpfsAvailableBytes": 415166464,
+      "tmpfsTotalBytes": 536870912
+    },
+    "observedDispatchP95Us": {
+      "claim": 1448,
+      "enqueue": 1546,
+      "completion": 1512
+    },
+    "observedScheduledP95UsNotOptimizationAuthority": {
+      "claim": 20405,
+      "enqueue": 5293,
+      "completion": 5572,
+      "enqueue:delete": 4148,
+      "enqueue:other": 5626,
+      "completion:delete": 5278,
+      "completion:other": 5868
+    },
+    "correctnessOracle": "Whole actual returned fields atnativePGmicroseconds,hostownership,uniquehandoff,produceridentity,lifecycle,backup/delete/postdeleteearliercompletionreceiptwitness,archivecap4,foreign/historyuntouched;entirebatchbeforeACK;no guestexecution claim",
+    "firstSetupFailuresPreserved": 2,
+    "oldWindows01And02": "UNEXECUTED; setupfailure/schedulerefusal not rescored or given operationcredit",
+    "cohort03": "New predeclaredfixed06:02UTC acquisition,not an oldscore retry;existingbenchlock+120stimerdistance unchanged",
+    "freshReferenceCalibration": "NOT_EXECUTED; no5%qualificationorcandidateauthorization",
+    "score": null,
+    "timingCredit": false,
+    "performanceWin": false,
+    "statisticalWin": false,
+    "canonicalGeneratorOrServingCodeChange": false,
+    "oldFailedCalibrationRescored": false,
+    "privateRuntimeStopped": true,
+    "globalRuntimeUnchanged": true
+  },
+  "timerReplay": "timer-replay-result.json",
+  "nativeCommandReplay": "native-sql-smoke-scheduled/replay-result.json",
+  "failedSetupsRetained": "native-setup-failure-lineage.json",
+  "sshIdentityFinding": {
+    "documentedBenchHost": "62.210.91.135",
+    "state": "STRICT_HOST_KEY_MISMATCH_NO_REMOTE_COMMAND_EXECUTED",
+    "presentedED25519Fingerprint": "SHA256:ZePSVhsqsGel5pMkPEHvNUc8ihydXKqK4awak6TEdrA",
+    "trustBypassedOrKnownHostsChanged": false,
+    "trustedBenchCPUsed": "78.232.61.137",
+    "outOfBandIdentityVerification": "UNRESOLVED_NO_HOST_ACCESS"
+  },
+  "cleanup": {
+    "remoteRootsRemoved": 7,
+    "remoteFilesRemoved": 108093,
+    "remoteLogicalBytesRemoved": 1029965557,
+    "localNativeRemaining": {
+      "containers": 0,
+      "volumes": 0,
+      "networks": 0
+    },
+    "remoteActiveOwnedUnits": 0,
+    "canonicalBenchUnitsRemainActive": true,
+    "installedRuntimeUnchanged": true,
+    "physicalSpaceGainClaimed": false
+  },
+  "qualification": {
+    "componentCorrectness": "PASS_SCOPED_1840_FIXED_OPERATIONS",
+    "benchmarkTiming": "UNQUALIFIED_FRESH_REFERENCE_PRECISION_NOT_EXECUTED",
+    "score": null,
+    "performanceWin": false,
+    "statisticalWin": false,
+    "candidateOrIndexAuthorized": false,
+    "servingOrCanonicalGeneratorCodeChanged": false,
+    "oldCalibrationRescored": false,
+    "guestOrFleetProof": false,
+    "eightRequiredLoadsOrFullBankQualification": false
+  },
+  "preserved": {
+    "priorHistoryRecords": 35,
+    "priorHistoryBytes": 126390,
+    "priorHistorySHA256": "3477b9d97e547ea9be8a275b1339fdeafa34e60b6f9303bb22e7edfbc59434da",
+    "frozenC8": "NOT_ACCESSED_OR_MODIFIED",
+    "profilesKeysPasswordsPanel": "UNCHANGED"
+  },
+  "sourceRuntimeArchive": {
+    "priorRepositoryArchive": "research_notes/autoeng-loop/improvement-evidence/2026-10-25-current-claim-evidence.tar.xz",
+    "priorArchiveSHA256": "f7d2905d188ba9699b2b760d0c2b2cd9be3d919ad9a4da11b7a215c7b98101c6",
+    "member": "runtime-source.tar",
+    "memberSHA256": "98756614ea4509be623b6ce3091f1c6689bf68277729a4880292182de3992684",
+    "selectedCurrentMainSourceEqualFiles": 580
+  },
+  "humanQA": "Notrun;dedicatedcredentialsandSlackCLIabsent,nofallbackorQAresources. Privatecomponentnotdashboard/fleetproof.",
+  "recordedAt": "2026-10-25T06:12:30.928716+00:00",
+  "sourceArchive": {
+    "path": "research_notes/autoeng-loop/improvement-evidence/2026-10-25-native-acquisition-evidence.tar.xz",
+    "sha256": "1b7ad5649bdbbf2488b0b695735b2d72a5f673cd2e2a27bb26eb49cd49a98869",
+    "bytes": 579940,
+    "memberCount": 462,
+    "memberBytes": 11966814,
+    "allMembersVerified": true,
+    "index": "evidence-index.json"
+  },
+  "nativeArtifactValidationCounts": {
+    "nativeTimerCapturedFiles": 44,
+    "firstSetupCapturedFiles": 29,
+    "scheduleRefusalCapturedFiles": 113,
+    "successfulNativeSQLCapturedFiles": 121,
+    "allRemoteSourceAndRawFilesSHABytesMatched": true,
+    "remoteAll307ArtifactsReverifiedBeforeRootRemoval": true,
+    "allOriginalFailuresPreserved": true
+  }
+}

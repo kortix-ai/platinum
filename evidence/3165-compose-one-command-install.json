@@ -1,0 +1,77 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "compose-one-command-install",
+  "pr": 3165,
+  "commit": "2abf3900aa85ddd0fd487be14b411d9cffb7c914",
+  "claim": "A self-hosting operator goes from a fresh Ubuntu machine to a host enrollment command with 1 command instead of 7 manual steps.",
+  "metrics": [
+    {
+      "name": "operator commands from a fresh machine to a host enrollment command",
+      "unit": "commands",
+      "before": 7,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "docs/self-hosting/installation.md, sandbox-hosts.md and console.md on origin/main: git clone, setup.sh, docker compose up -d, the weed shell bucket create, sign up in the console, create an API key in the console, the bootstrap-tokens curl; after: the curl | bash line in installation.md"
+    },
+    {
+      "name": "shell assertions passing in infra/test/compose-install.test.sh",
+      "unit": "assertions",
+      "before": 0,
+      "after": 16,
+      "n": 1,
+      "where": "local",
+      "source": "bash infra/test/compose-install.test.sh on origin/main (no installer: every run exits 127) and on this commit"
+    }
+  ],
+  "tests": [
+    {
+      "id": "infra/test/compose-install.test.sh",
+      "kind": "shell",
+      "command": "bash infra/test/compose-install.test.sh",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "On origin/main infra/compose/install.sh does not exist: 15 of 16 assertions fail; the one that passes is the no-secret check, vacuously, on an empty output."
+    },
+    {
+      "id": "installer bucket step against the real SeaweedFS 3.80 image",
+      "kind": "integration",
+      "command": "docker compose up -d s3 on a fresh volume, then install.sh's list / create / list loop (Docker 29.4, Compose v5.1.2)",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The single create the docs give fails right after start: the first 2 weed shell calls answered 'fail to dial ... received empty target'; the loop created the bucket on try 3, 24 s after start. A list-only match without the prompt prefix never found it (each list line starts with the shell's '> ' prompt)."
+    },
+    {
+      "id": "verify/giga/checks_meta.py::meta.compose_installer_contract",
+      "kind": "giga",
+      "command": "python3 verify/giga/giga.py run --target lane --check meta.compose_installer_contract (on the lane through the PR dynamic run)",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "82621a2de8073dfff3b6e6890e2cb7319f4ea471",
+      "result": "pass",
+      "detail": "16 of 16 assertions: fresh install to release 1.2.3, bucket created after 3 refused weed shell calls, password and key printed once and saved mode 600, no .env secret in the output, re-run keeps secrets, account and key and prints neither, a revoked key is replaced by signing in, first run without --email and a dirty checkout are refused; shellcheck -S warning clean",
+      "source": "bash infra/test/compose-install.test.sh; shellcheck -S warning infra/compose/install.sh infra/test/compose-install.test.sh"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test: a giga check of the installer",
+      "why": "The installer provisions a whole machine (Docker, /opt/platinum, ports 80 and 443) and the lane runs its control plane already; a check against the live API cannot exercise it. It is verified on a fresh Ubuntu VM by hand after this PR."
+    },
+    {
+      "what": "a real install on a fresh Ubuntu machine",
+      "why": "The published images could not be pulled here, so the stack was not started: the in-container sign-up, key and bootstrap programs ran with Bun against a fake API, and the bucket step against the real store image. The end-to-end run on a fresh VM happens before merge."
+    }
+  ],
+  "rollback": "Revert the commit. It adds a script and docs only; existing installs, setup.sh and the compose files are unchanged.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/3165",
+    "infra/compose/install.sh",
+    "infra/test/compose-install.test.sh"
+  ]
+}

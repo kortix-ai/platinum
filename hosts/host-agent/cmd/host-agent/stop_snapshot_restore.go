@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"time"
 )
 
 const (
@@ -59,7 +60,10 @@ type snapshotStartLifecycleResult struct {
 	ResumedCaptureToken string
 	ResumedGeneration   string
 	ResumedFrom         string
-	release             func()
+	// What the start restored (start_restore.go): memory, disk_only, or running
+	// for an AlreadyRunning start. Empty when the resume noted nothing.
+	Restore string
+	release func()
 }
 
 func (result *snapshotStartLifecycleResult) releaseLifecycle() {
@@ -77,6 +81,44 @@ func lockSnapLifecycle(sandboxID string) func() {
 	return mu.Unlock
 }
 
+// How often a start still waiting for a sandbox's snapshot-lifecycle fence says
+// so. A var so tests need not wait it out.
+var snapLifecycleWaitLogEvery = 30 * time.Second
+
+// lockSnapLifecycleLogged is lockSnapLifecycle for sandbox.start: the same
+// fence, but a wait for it is never silent. A stop holds the fence for its whole
+// critical section, and a stop parked behind a hypervisor that cannot exit held
+// it for over a day (prod 2026-10-15/16): each start of that box logged
+// "op=sandbox.start" and then nothing until the control plane timed it out 5
+// minutes later. The wait itself is unchanged; it now names itself, and how
+// long it lasted.
+func lockSnapLifecycleLogged(sandboxID, what string) func() {
+	mu := getSnapStagingLock(sandboxID)
+	if mu.TryLock() {
+		return mu.Unlock
+	}
+	start := time.Now()
+	log.Printf("[host-agent] sandbox %s: %s waits for the snapshot lifecycle fence (another stop, upload or restore of this sandbox holds it)", sandboxID, what)
+	acquired := make(chan struct{})
+	every := snapLifecycleWaitLogEvery // read here: a test restores it when it ends
+	go func() {
+		t := time.NewTicker(every)
+		defer t.Stop()
+		for {
+			select {
+			case <-acquired:
+				return
+			case <-t.C:
+				log.Printf("[host-agent] sandbox %s: %s STILL waiting for the snapshot lifecycle fence after %s", sandboxID, what, time.Since(start).Round(time.Second))
+			}
+		}
+	}()
+	mu.Lock()
+	close(acquired)
+	log.Printf("[host-agent] sandbox %s: %s got the snapshot lifecycle fence after %s", sandboxID, what, time.Since(start).Round(time.Millisecond))
+	return mu.Unlock
+}
+
 func snapshotRestoreJournalPath(jailDir string) string {
 	return filepath.Join(jailDir, stopSnapRestoreJournalName)
 }
@@ -86,35 +128,66 @@ func snapshotIncarnationPath(snapDir string) string {
 }
 
 func writeJSONDurable(path string, value any) error {
-	b, err := json.Marshal(value)
+	staged, err := prepareJSONDurable(path, value)
 	if err != nil {
 		return err
+	}
+	defer staged.discard()
+	return staged.publish()
+}
+
+// preparedJSON is a synced private file, not yet visible at the destination.
+// Splitting preparation from publication lets a caller overlap writeback with
+// independent work without exposing a state change before that work succeeds.
+type preparedJSON struct {
+	path string
+	tmp  string
+}
+
+func prepareJSONDurable(path string, value any) (_ *preparedJSON, err error) {
+	b, err := json.Marshal(value)
+	if err != nil {
+		return nil, err
 	}
 	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".new.")
 	if err != nil {
+		return nil, err
+	}
+	staged := &preparedJSON{path: path, tmp: tmp.Name()}
+	defer func() {
+		if err != nil {
+			_ = tmp.Close()
+			staged.discard()
+		}
+	}()
+	if err = tmp.Chmod(0o600); err != nil {
+		return nil, err
+	}
+	if _, err = tmp.Write(b); err != nil {
+		return nil, err
+	}
+	if err = tmp.Sync(); err != nil {
+		return nil, err
+	}
+	if err = tmp.Close(); err != nil {
+		return nil, err
+	}
+	return staged, nil
+}
+
+func (s *preparedJSON) discard() {
+	if s != nil {
+		_ = os.Remove(s.tmp)
+	}
+}
+
+func (s *preparedJSON) publish() error {
+	if err := os.Rename(s.tmp, s.path); err != nil {
 		return err
 	}
-	tmpPath := tmp.Name()
-	defer os.Remove(tmpPath)
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if _, err := tmp.Write(b); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Close(); err != nil {
-		return err
-	}
-	if err := os.Rename(tmpPath, path); err != nil {
-		return err
-	}
-	return syncDirectory(filepath.Dir(path))
+	// A failed directory sync may already have published the replacement.
+	// Report it; callers must not proceed on an unconfirmed durable state.
+	return syncDirectory(filepath.Dir(s.path))
 }
 
 func syncDirectory(path string) error {
@@ -197,16 +270,6 @@ func writeLocalStopCapture(snapDir, captureToken string) error {
 	})
 }
 
-func persistFullStopCapture(snapDir, captureToken string, resume func() error) error {
-	if err := writeLocalStopCapture(snapDir, captureToken); err != nil {
-		if resumeErr := resume(); resumeErr != nil {
-			return fmt.Errorf("write stop capture identity: %w (resume failed: %v)", err, resumeErr)
-		}
-		return fmt.Errorf("write stop capture identity: %w", err)
-	}
-	return nil
-}
-
 func writeStopSnapIncarnation(snapDir string, refs SnapRefs) error {
 	if refs.Generation == "" || !resumeGenerationPattern.MatchString(refs.Generation) {
 		return errors.New("invalid stop snapshot generation")
@@ -235,6 +298,23 @@ func writeStopSnapIncarnation(snapDir string, refs SnapRefs) error {
 // restores the original stop-meta.json and is only for a spawn that provably
 // never happened (exec failed).
 func consumeStopSnapMemoryImage(snapDir string) (undo func() error, err error) {
+	staged, err := prepareConsumedStopSnap(snapDir)
+	if err != nil {
+		return nil, err
+	}
+	defer staged.discard()
+	return staged.publish()
+}
+
+// preparedStopSnap syncs the downgrade privately. The lifecycle fence must be
+// held from preparation through publication/cleanup. A network failure before
+// publication leaves the original image resumable; no early disk-only marker.
+type preparedStopSnap struct {
+	*preparedJSON
+	original []byte
+}
+
+func prepareConsumedStopSnap(snapDir string) (*preparedStopSnap, error) {
 	path := filepath.Join(snapDir, "stop-meta.json")
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -244,11 +324,65 @@ func consumeStopSnapMemoryImage(snapDir string) (undo func() error, err error) {
 	if err := json.Unmarshal(raw, &meta); err != nil {
 		return nil, err
 	}
+	if meta == nil {
+		return nil, errors.New("stop-meta is null")
+	}
 	meta["disk_only"] = json.RawMessage("true")
-	if err := writeJSONDurable(path, meta); err != nil {
+	staged, err := prepareJSONDurable(path, meta)
+	if err != nil {
 		return nil, err
 	}
-	return func() error { return writeJSONDurable(path, json.RawMessage(raw)) }, nil
+	return &preparedStopSnap{preparedJSON: staged, original: raw}, nil
+}
+
+func (s *preparedStopSnap) discard() {
+	if s != nil {
+		s.preparedJSON.discard()
+	}
+}
+
+func (s *preparedStopSnap) publish() (func() error, error) {
+	if err := s.preparedJSON.publish(); err != nil {
+		return nil, err
+	}
+	return func() error { return writeJSONDurable(s.path, json.RawMessage(s.original)) }, nil
+}
+
+// pendingStopSnap always joins on cleanup: no writer can outlive the caller's
+// lifecycle fence. No state is read until ready closes. Only the caller can
+// publish, after network success and before CH's launch gate is released.
+type pendingStopSnap struct {
+	ready  chan struct{}
+	staged *preparedStopSnap
+	err    error
+}
+
+func prepareConsumedStopSnapAsync(snapDir string) *pendingStopSnap {
+	return startStopSnapPreparation(func() (*preparedStopSnap, error) {
+		return prepareConsumedStopSnap(snapDir)
+	})
+}
+
+func startStopSnapPreparation(prepare func() (*preparedStopSnap, error)) *pendingStopSnap {
+	p := &pendingStopSnap{ready: make(chan struct{})}
+	go func() {
+		defer close(p.ready)
+		p.staged, p.err = prepare()
+	}()
+	return p
+}
+
+func (p *pendingStopSnap) discard() {
+	<-p.ready
+	p.staged.discard()
+}
+
+func (p *pendingStopSnap) publish() (func() error, error) {
+	<-p.ready
+	if p.err != nil {
+		return nil, p.err
+	}
+	return p.staged.publish()
 }
 
 // stopSnapshotMatchesRefs reports whether the local pair is byte-for-byte the
@@ -461,7 +595,7 @@ func migratedSandboxDirCleanupAllowed(sandboxID, jailDir string, notAfterMs int6
 	if notAfterMs <= 0 {
 		return false, "missing-cutoff"
 	}
-	if snapshotSandboxRunning(sandboxID, jailDir) {
+	if !vmGone(sandboxID) {
 		return false, "sandbox-running"
 	}
 	if expectedCaptureToken != "" {
@@ -495,7 +629,26 @@ func runSnapshotStartLifecycle(
 	fetchAuthoritative func() error,
 	resume func() (string, error),
 ) (snapshotStartLifecycleResult, error) {
-	unlock := lockSnapLifecycle(sandboxID)
+	return runSnapshotStartLifecycleBy(time.Time{}, sandboxID, jailDir, refs, fetchAuthoritative, resume)
+}
+
+// runSnapshotStartLifecycleBy is runSnapshotStartLifecycle for a command with a
+// control-plane deadline (start_deadline.go): once the fence is held, a start
+// whose deadline passed while it waited is refused without touching the VM. A
+// zero deadline (older control plane, tests) never expires.
+func runSnapshotStartLifecycleBy(
+	deadline time.Time,
+	sandboxID, jailDir string,
+	refs *SnapRefs,
+	fetchAuthoritative func() error,
+	resume func() (string, error),
+) (snapshotStartLifecycleResult, error) {
+	asked := time.Now()
+	unlock := lockSnapLifecycleLogged(sandboxID, "start")
+	if err := startDeadlineSpent(sandboxID, deadline, asked, time.Now()); err != nil {
+		unlock()
+		return snapshotStartLifecycleResult{}, err
+	}
 	if err := recoverSnapshotRestoreTransaction(sandboxID, jailDir); err != nil {
 		unlock()
 		return snapshotStartLifecycleResult{}, fmt.Errorf("recover interrupted stop snapshot restore: %w", err)
@@ -504,11 +657,18 @@ func runSnapshotStartLifecycle(
 	running := vms[sandboxID]
 	vmsMu.Unlock()
 	if running != nil {
-		return snapshotStartLifecycleResult{IP: running.ip, AlreadyRunning: true, release: unlock}, nil
+		return snapshotStartLifecycleResult{IP: running.ip, AlreadyRunning: true, Restore: startRestoreRunning, release: unlock}, nil
 	}
-	if findCHPidForSock(filepath.Join(jailDir, "api.sock")) > 0 {
+	// A create of this sandbox claimed it under this same fence and has not
+	// installed its VM yet (create_admit.go). Resuming now would put a second
+	// hypervisor on the jail the create is building.
+	if createInFlight(sandboxID) {
 		unlock()
-		return snapshotStartLifecycleResult{}, errors.New("cloud-hypervisor already exists without a recovered VM entry")
+		return snapshotStartLifecycleResult{}, errors.New("a create of this sandbox is still running on this host")
+	}
+	if vmRunsUntracked(sandboxID) {
+		unlock()
+		return snapshotStartLifecycleResult{}, errEarlierVMRuns
 	}
 	resumedFrom := resumedFromLocal
 	if refs != nil && (refs.HasMemory() || refs.HasRootfs()) {
@@ -537,12 +697,14 @@ func runSnapshotStartLifecycle(
 	} else if resumedFrom == resumedFromLocal {
 		result.ResumedFrom = resumedFromLegacy
 	}
+	takeResumeRestore(sandboxID) // nothing left over from an earlier start
 	ip, err := resume()
 	if err != nil {
 		unlock()
 		return snapshotStartLifecycleResult{}, err
 	}
 	result.IP = ip
+	result.Restore = takeResumeRestore(sandboxID)
 	return result, nil
 }
 
@@ -857,7 +1019,7 @@ func recoverSnapshotRestoreTransaction(sandboxID, jailDir string) error {
 	}
 	// Checked before any quarantine: moving a live rootfs out from under a
 	// running guest is never a recovery.
-	if snapshotSandboxRunning(sandboxID, jailDir) {
+	if !vmGone(sandboxID) {
 		return errors.New("refusing stop snapshot transaction recovery while sandbox is running")
 	}
 	journal, candidate, err := loadRestoreJournal(jailDir)
@@ -992,13 +1154,6 @@ func publishStagedSnapshot(jailDir, candidateDir string, refs SnapRefs) error {
 		}
 	}
 	return updateRestoreJournal(jailDir, &journal, "committed")
-}
-
-func snapshotSandboxRunning(sandboxID, jailDir string) bool {
-	vmsMu.Lock()
-	_, tracked := vms[sandboxID]
-	vmsMu.Unlock()
-	return tracked || findCHPidForSock(filepath.Join(jailDir, "api.sock")) > 0
 }
 
 func newSnapshotRestoreCandidate(jailDir, generation string) (string, error) {

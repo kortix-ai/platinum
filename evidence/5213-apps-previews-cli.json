@@ -1,0 +1,69 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-previews-cli",
+  "pr": 5213,
+  "commit": "3b85c9ff0a934a6dfc9d2ee4a8d761fd8fd19e1f",
+  "claim": "pt app preview lists 14 of 14 pull requests of an app as they were written, and the API carried out 3 of 3 commands on them. Before, the CLI had no such command.",
+  "metrics": [
+    {
+      "name": "pull requests that pt app preview ls lists as they were written",
+      "unit": "pull requests",
+      "before": 0,
+      "after": 14,
+      "n": 14,
+      "where": "local",
+      "source": "the built CLI in Node against a running control plane of main (03233913b), with rows written into its database by a script and a stand-in for GitHub's answers: 14 pull requests, one in each state: state, both commits, address, id and title of each row compared with what the script wrote; before: main's CLI has no pt app preview"
+    },
+    {
+      "name": "commands on previews that the API carried out",
+      "unit": "commands",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "the built CLI in Node against a running control plane of main (03233913b), with rows written into its database by a script and a stand-in for GitHub's answers: deploy by number, deploy of one whose preview was deleted, pt app rm of a preview's id, each read back from the API; before: main's CLI has no pt app preview"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_previews_cli.py::apps.cli_preview",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_preview",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's CLI (941ad6ce3): pt app preview is an unknown command and ls exits 1, run 20261227T172059-416846"
+    },
+    {
+      "id": "packages/cli/test/app.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "main's CLI has no pt app preview; each of 21 deliberate mistakes in the new code fails one of its 3 tests"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "3b85c9ff0a934a6dfc9d2ee4a8d761fd8fd19e1f",
+      "result": "pass",
+      "detail": "apps.cli_preview passed twice on a control plane of main (050c66e60), 47.1 s and 46.0 s (runs 20261227T171834-70d1f3 and 20261227T171923-30e8d5); 45 s of it is switching Apps on and off, which a run of many checks does once.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_preview"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "previews that a real host runs, and github.com itself",
+      "why": "nothing turns previews on yet; a run on a real host comes before the switch"
+    },
+    {
+      "what": "the packed npm release of the CLI",
+      "why": "the check runs the CLI from its source; the release workflow builds and publishes it"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    }
+  ],
+  "rollback": "Revert the commit and release the CLI again. There is no setting and no migration."
+}

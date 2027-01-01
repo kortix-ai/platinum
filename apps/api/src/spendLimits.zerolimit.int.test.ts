@@ -155,3 +155,19 @@ dbTest('evaluateSpendLimits with an unusable scope is a no-op, not a full sweep'
   await evaluateSpendLimits([]);
   expect(isOverLimit(ORG)).toBe(true);
 });
+
+// ── 3. cost-reducing writes stay open at the cap ───────────────────────────
+
+dbTest('an over-limit org can still stop and archive, but not start', async () => {
+  await storeRawLimit(SPEND_MICROS - 1);
+  await evaluateSpendLimits([ORG]);
+  expect(isOverLimit(ORG)).toBe(true);
+  const { internalRequest } = await import('./compat/core/dispatch');
+  const auth = { orgId: ORG, role: 'member', userId: null } as any;
+  // Reaching the handler (404 for an unknown sandbox) proves the gate let it by.
+  for (const op of ['stop', 'pause', 'archive']) {
+    expect((await internalRequest(auth, 'POST', `/sbx_nope_${ORG}/${op}`)).status).toBe(404);
+  }
+  expect((await internalRequest(auth, 'POST', `/sbx_nope_${ORG}/start`)).status).toBe(402);
+  expect((await internalRequest(auth, 'POST', `/sbx_nope_${ORG}/exec`, { cmd: 'true' })).status).toBe(402);
+});

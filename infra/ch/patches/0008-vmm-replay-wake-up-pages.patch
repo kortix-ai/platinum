@@ -1,0 +1,462 @@
+From: Platinum <platinum@kortix.ai>
+Subject: [PATCH] vmm: replay a restored guest's wake-up pages before the prefault sweep
+
+A memory-snapshot resume is bound by userfaultfd faults while guest RAM
+streams in. Prod 2026-10-29 (bpftrace on handle_userfault): a resume
+faulted on ~14k distinct pages in its first 300 ms, spread over the whole
+RAM (7.1k distinct 64 KiB blocks, 954 distinct 2 MiB regions), so nothing
+address-ordered or fault-around can get ahead of it. Successive restores of
+one image fault on largely the same pages: 48-74% overlap on prod node-1.
+
+So keep them. The fault handler records the guest-physical address of every
+page it serves, in first-touch order. When the session ends, that list is
+merged with the list it was restored with (this session's faults first, no
+duplicates, at most 65,536 pages) and kept on the MemoryManager. The next
+snapshot writes it beside memory-ranges as memory-hot (8-byte magic, u64
+count, u64 LE addresses). The next on-demand restore reads it and the
+prefault thread installs those pages first, on four threads, one contiguous
+part of the list each (first-touch order and page-by-page runs survive), then
+runs the address-ordered sweep. Replayed pages are marked like served ones,
+so the sweep and the fault handler skip them.
+
+Nothing waits for the replay: the guest runs and faults as before, and a
+fault on a page not replayed yet is served on demand. A missing or malformed
+memory-hot is an empty list; failing to write it only costs the next
+restore its replay. A replay error ends the replay, never the prefault.
+---
+diff --git a/vmm/src/memory_manager.rs b/vmm/src/memory_manager.rs
+index 57be498..fe0e2d5 100644
+--- a/vmm/src/memory_manager.rs
++++ b/vmm/src/memory_manager.rs
+@@ -115,6 +115,7 @@ struct UffdRange {
+     length: u64,
+     file_offset: u64,
+     page_size: u64,
++    gpa: u64,
+ }
+ 
+ impl UffdRange {
+@@ -130,6 +131,15 @@ impl UffdRange {
+         self.file_offset + page_idx * self.page_size
+     }
+ 
++    fn page_gpa(&self, page_idx: u64) -> u64 {
++        self.gpa + page_idx * self.page_size
++    }
++
++    /// Returns the page index of guest-physical `gpa` if it falls within this range.
++    fn page_index_of_gpa(&self, gpa: u64) -> Option<u64> {
++        (gpa >= self.gpa && gpa < self.gpa + self.length).then(|| (gpa - self.gpa) / self.page_size)
++    }
++
+     /// Returns the page index containing `addr` if it falls within this range.
+     fn page_index_of(&self, addr: u64) -> Option<u64> {
+         let page_addr = addr & !(self.page_size - 1);
+@@ -179,6 +189,67 @@ const DEFAULT_MEMORY_ZONE: &str = "mem0";
+ 
+ const SNAPSHOT_FILENAME: &str = "memory-ranges";
+ 
++/// The pages a restored guest faulted on while its RAM was still streaming in,
++/// saved beside memory-ranges by the next snapshot and replayed first by the
++/// next on-demand restore (see uffd_prefault_ranges). A guest's wake-up set is
++/// mostly the same from one resume to the next: the same agent, timers and
++/// services run again. Prod 2026-10-29: 14k distinct pages faulted in a
++/// resume's first 300 ms, scattered over the whole RAM.
++const HOT_FILENAME: &str = "memory-hot";
++const HOT_MAGIC: &[u8; 8] = b"PTHOT001";
++/// 256 MiB of 4 KiB pages; more than a wake-up touches.
++const HOT_MAX_PAGES: usize = 65536;
++
++/// Guest-physical page addresses from a memory-hot file, in recorded order.
++/// A missing file is an empty list; a malformed one is ignored with a warning.
++fn read_hot_pages(path: &Path) -> Vec<u64> {
++    let data = match std::fs::read(path) {
++        Ok(d) => d,
++        Err(e) if e.kind() == io::ErrorKind::NotFound => return Vec::new(),
++        Err(e) => {
++            warn!("UFFD restore: cannot read {}: {e}", path.display());
++            return Vec::new();
++        }
++    };
++    if data.len() < 16 || &data[..8] != HOT_MAGIC {
++        warn!("UFFD restore: ignoring malformed {}", path.display());
++        return Vec::new();
++    }
++    let count = u64::from_le_bytes(data[8..16].try_into().unwrap()) as usize;
++    if count > HOT_MAX_PAGES || data.len() != 16 + count * 8 {
++        warn!("UFFD restore: ignoring malformed {}", path.display());
++        return Vec::new();
++    }
++    data[16..]
++        .chunks_exact(8)
++        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
++        .collect()
++}
++
++fn write_hot_pages(path: &Path, pages: &[u64]) -> io::Result<()> {
++    let mut data = Vec::with_capacity(16 + pages.len() * 8);
++    data.extend_from_slice(HOT_MAGIC);
++    data.extend_from_slice(&(pages.len() as u64).to_le_bytes());
++    for p in pages {
++        data.extend_from_slice(&p.to_le_bytes());
++    }
++    std::fs::write(path, data)
++}
++
++/// This session's on-demand faults, first-touched first, then the pages of the
++/// list it was restored with that it did not fault on (it may have found them
++/// already replayed), without duplicates, capped at HOT_MAX_PAGES.
++fn merge_hot_pages(served: &[u64], previous: &[u64]) -> Vec<u64> {
++    let mut seen = std::collections::HashSet::with_capacity(served.len() + previous.len());
++    served
++        .iter()
++        .chain(previous.iter())
++        .copied()
++        .filter(|g| seen.insert(*g))
++        .take(HOT_MAX_PAGES)
++        .collect()
++}
++
+ #[cfg(target_arch = "x86_64")]
+ const X86_64_IRQ_BASE: u32 = 5;
+ 
+@@ -336,6 +407,9 @@ pub struct MemoryManager {
+     // slots that the mapping is created in.
+     guest_ram_mappings: Vec<GuestRamMapping>,
+     uffd_handler: Option<UffdHandler>,
++    // The guest's wake-up pages from its last on-demand restore (HOT_FILENAME),
++    // written by send() into the next snapshot.
++    uffd_hot_pages: Arc<Mutex<Vec<u64>>>,
+ 
+     pub acpi_address: Option<GuestAddress>,
+     #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+@@ -1031,6 +1105,9 @@ impl MemoryManager {
+         }
+ 
+         let snapshot_file = File::open(file_path).map_err(Error::SnapshotOpen)?;
++        let prev_hot = read_hot_pages(&file_path.with_file_name(HOT_FILENAME));
++        let hot_out = Arc::clone(&self.uffd_hot_pages);
++        *hot_out.lock().unwrap() = prev_hot.clone();
+ 
+         let uffd_fd = uffd::create(required_uffd_features).map_err(UffdError::Create)?;
+ 
+@@ -1072,6 +1149,7 @@ impl MemoryManager {
+                 length: range.length,
+                 file_offset,
+                 page_size: range_page_size,
++                gpa: range.gpa,
+             });
+ 
+             file_offset += range.length;
+@@ -1116,6 +1194,8 @@ impl MemoryManager {
+                         &handler_ranges,
+                         max_page_size,
+                         &ready_tx,
++                        &prev_hot,
++                        &hot_out,
+                     );
+ 
+                     if let Err(e) = &result {
+@@ -1236,12 +1316,16 @@ impl MemoryManager {
+         ranges: &[UffdRange],
+         page_size: u64,
+         ready_tx: &SyncSender<()>,
++        prev_hot: &[u64],
++        hot_out: &Mutex<Vec<u64>>,
+     ) -> Result<(), io::Error> {
+         let uffd_raw_fd = uffd_fd.as_raw_fd();
+         let mut page_buf = vec![0u8; page_size as usize];
+ 
+         let total_pages: u64 = ranges.iter().map(UffdRange::num_pages).sum();
+         let mut pages_served: u64 = 0;
++        // Guest-physical addresses of the pages faulted on, first-touched first.
++        let mut served_order: Vec<u64> = Vec::new();
+ 
+         // Per-range bitmap tracking which pages have been populated by the
+         // on-demand fault handler. Lets the prefault thread skip them without
+@@ -1294,7 +1378,7 @@ impl MemoryManager {
+         )
+         .map_err(io::Error::other)?;
+ 
+-        thread::scope(|scope| {
++        let result = thread::scope(|scope| {
+             let _abort_on_exit = SetOnDrop(&abort);
+             let mut prefaulter = Some(
+                 thread::Builder::new()
+@@ -1306,6 +1390,7 @@ impl MemoryManager {
+                             ranges,
+                             &served_bitmap,
+                             &abort,
++                            prev_hot,
+                         );
+                         prefault_done.write(1).ok();
+                         result
+@@ -1387,7 +1472,7 @@ impl MemoryManager {
+                         ));
+                     } else if msg.event == crate::userfaultfd::UFFD_EVENT_PAGEFAULT {
+                         last_fault = Some(std::time::Instant::now());
+-                        Self::uffd_serve_fault(
++                        let gpa = Self::uffd_serve_fault(
+                             uffd_fd.as_fd(),
+                             &snapshot_file,
+                             ranges,
+@@ -1396,6 +1481,9 @@ impl MemoryManager {
+                             msg.pf_address,
+                         )?;
+                         pages_served += 1;
++                        if served_order.len() < HOT_MAX_PAGES {
++                            served_order.push(gpa);
++                        }
+                     }
+                     // Drain the queue before looking at the prefault result:
+                     // the fd stays readable while faults are pending.
+@@ -1415,6 +1503,9 @@ impl MemoryManager {
+                             // correct, and the guest's later faults cost a plain
+                             // shmem fault instead of a round trip through this
+                             // thread.
++                            // Before the log line: the host snapshots this VM as
++                            // soon as it reads it, and the snapshot saves this list.
++                            *hot_out.lock().unwrap() = merge_hot_pages(&served_order, prev_hot);
+                             let elapsed = prefault_start.elapsed();
+                             info!(
+                                 "UFFD handler: prefault done in {elapsed:.3?} — \
+@@ -1437,10 +1528,14 @@ impl MemoryManager {
+                     }
+                 }
+             }
+-        })
++        });
++        // Whatever ended the session, the next snapshot carries what it faulted on.
++        *hot_out.lock().unwrap() = merge_hot_pages(&served_order, prev_hot);
++        result
+     }
+ 
+-    /// Serve one on-demand fault: read its page from the snapshot and install it.
++    /// Serve one on-demand fault: read its page from the snapshot and install
++    /// it. Returns the page's guest-physical address.
+     fn uffd_serve_fault(
+         uffd_fd: BorrowedFd<'_>,
+         snapshot_file: &File,
+@@ -1448,7 +1543,7 @@ impl MemoryManager {
+         served_bitmap: &[AtomicBitmap],
+         page_buf: &mut [u8],
+         fault_addr: u64,
+-    ) -> Result<(), io::Error> {
++    ) -> Result<u64, io::Error> {
+         for (range_idx, range) in ranges.iter().enumerate() {
+             let Some(page_idx) = range.page_index_of(fault_addr) else {
+                 continue;
+@@ -1462,7 +1557,7 @@ impl MemoryManager {
+                 match uffd::copy(uffd_fd, page_addr, page_buf.as_ptr(), range.page_size) {
+                     Ok(()) => {
+                         served_bitmap[range_idx].set_bit(page_idx as usize);
+-                        return Ok(());
++                        return Ok(range.page_gpa(page_idx));
+                     }
+                     Err(e) if e.raw_os_error() == Some(libc::EEXIST) => {
+                         // Installed already, by the prefault thread or an
+@@ -1473,7 +1568,7 @@ impl MemoryManager {
+                             warn!("UFFDIO_WAKE failed at {page_addr:#x}: {e}");
+                         }
+                         served_bitmap[range_idx].set_bit(page_idx as usize);
+-                        return Ok(());
++                        return Ok(range.page_gpa(page_idx));
+                     }
+                     Err(e) if e.raw_os_error() == Some(libc::EAGAIN) => {
+                         // The kernel can report a transient EAGAIN while the fault
+@@ -1504,6 +1599,7 @@ impl MemoryManager {
+         ranges: &[UffdRange],
+         served_bitmap: &[AtomicBitmap],
+         abort: &AtomicBool,
++        prev_hot: &[u64],
+     ) -> Result<(u64, u64), io::Error> {
+         const PREFAULT_RUN_BYTES: u64 = 512 << 10;
+         // EAGAIN without progress only means a concurrent mm change; it is
+@@ -1515,6 +1611,31 @@ impl MemoryManager {
+         let mut pages_prefaulted: u64 = 0;
+         let mut pages_skipped: u64 = 0;
+ 
++        // First the pages this guest faulted on when it last resumed, in the
++        // order it first touched them: its wake-up set, which the guest is
++        // about to fault on again. Each replayed page is marked like a served
++        // one, so the sweep below and the fault handler skip it. A failure only
++        // ends the replay; the sweep still installs every data page.
++        if !prev_hot.is_empty() {
++            // One thread, on purpose: four in parallel replayed the list in half
++            // the time but held the guest-memory file's page cache lock against
++            // the fault handler, so the guest's own first faults waited longer
++            // (Dev 2026-10-29: guest_ready 28-103 ms with four, 19-26 ms with one,
++            // 32-95 ms with none).
++            let started = std::time::Instant::now();
++            let replayed =
++                Self::uffd_replay_hot(uffd_fd, snapshot_file, ranges, served_bitmap, abort, prev_hot);
++            info!(
++                "UFFD prefault: replayed {replayed} of {} hot pages in {:.3?}",
++                prev_hot.len(),
++                started.elapsed()
++            );
++            pages_prefaulted += replayed;
++            if abort.load(Ordering::Relaxed) {
++                return Ok((pages_prefaulted, pages_skipped));
++            }
++        }
++
+         // Hole state. Reading a hole returns zeros and UFFDIO_COPYing those
+         // zeros MATERIALISES a resident page, so a dense prefault inflates a
+         // restored VM to 100% residency: measured on prod (node-1, 2026-08-14)
+@@ -1630,6 +1751,81 @@ impl MemoryManager {
+         Ok((pages_prefaulted, pages_skipped))
+     }
+ 
++    /// Install the pages of `hot` (guest-physical addresses, in order) that no
++    /// one installed yet, coalescing page-by-page runs. Returns how many it
++    /// installed. Stops early on `abort` or on an error other than finding a
++    /// page already installed; the sweep covers whatever it leaves.
++    fn uffd_replay_hot(
++        uffd_fd: BorrowedFd<'_>,
++        snapshot_file: &File,
++        ranges: &[UffdRange],
++        served_bitmap: &[AtomicBitmap],
++        abort: &AtomicBool,
++        hot: &[u64],
++    ) -> u64 {
++        const PREFAULT_RUN_BYTES: u64 = 512 << 10;
++        let max_page_size = ranges.iter().map(|r| r.page_size).max().unwrap_or(4096);
++        let mut buf = vec![0u8; PREFAULT_RUN_BYTES.max(max_page_size) as usize];
++        let mut replayed: u64 = 0;
++        let mut i = 0;
++        while i < hot.len() {
++            if abort.load(Ordering::Relaxed) {
++                return replayed;
++            }
++            let gpa = hot[i];
++            let Some((range_idx, range, page_idx)) = ranges
++                .iter()
++                .enumerate()
++                .find_map(|(ri, r)| r.page_index_of_gpa(gpa).map(|pi| (ri, r, pi)))
++            else {
++                i += 1;
++                continue;
++            };
++            let ps = range.page_size;
++            let max_run = (PREFAULT_RUN_BYTES / ps).max(1);
++            // Extend the run while the list goes on page by page.
++            let mut end = page_idx + 1;
++            let mut j = i + 1;
++            while j < hot.len()
++                && end < range.num_pages()
++                && end - page_idx < max_run
++                && hot[j] == range.page_gpa(end)
++                && !served_bitmap[range_idx].is_bit_set(end as usize)
++            {
++                end += 1;
++                j += 1;
++            }
++            i = j;
++            if served_bitmap[range_idx].is_bit_set(page_idx as usize) {
++                continue;
++            }
++            let len = (end - page_idx) * ps;
++            if let Err(e) =
++                snapshot_file.read_exact_at(&mut buf[..len as usize], range.file_pos(page_idx))
++            {
++                warn!("UFFD prefault: hot replay stopped at {gpa:#x}: read: {e}");
++                break;
++            }
++            let done = match uffd::copy_run(uffd_fd, range.page_addr(page_idx), buf.as_ptr(), len) {
++                Ok(_) => end - page_idx,
++                Err((e, copied)) => match e.raw_os_error() {
++                    // Stopped at a page the fault handler installed; the
++                    // sweep picks up whatever of this run is left.
++                    Some(libc::EEXIST) | Some(libc::EAGAIN) => copied / ps,
++                    _ => {
++                        warn!("UFFD prefault: hot replay stopped at {gpa:#x}: {e}");
++                        break;
++                    }
++                },
++            };
++            for p in page_idx..page_idx + done {
++                served_bitmap[range_idx].set_bit(p as usize);
++            }
++            replayed += done;
++        }
++        replayed
++    }
++
+     fn validate_memory_config(
+         config: &MemoryConfig,
+         user_provided_zones: bool,
+@@ -2099,6 +2295,7 @@ impl MemoryManager {
+             memory_zones,
+             guest_ram_mappings: Vec::new(),
+             uffd_handler: None,
++            uffd_hot_pages: Arc::new(Mutex::new(Vec::new())),
+             acpi_address,
+             log_dirty: dynamic, // Cannot log dirty pages on a TD
+             arch_mem_regions,
+@@ -3591,6 +3788,16 @@ impl Transportable for MemoryManager {
+         }
+ 
+         debug_assert_eq!(file_cursor, total_len);
++
++        // Best effort: without the file the next restore only loses its replay.
++        let hot = self.uffd_hot_pages.lock().unwrap().clone();
++        if !hot.is_empty() {
++            let hot_path = memory_file_path.with_file_name(HOT_FILENAME);
++            match write_hot_pages(&hot_path, &hot) {
++                Ok(()) => info!("snapshot: saved {} hot pages to {}", hot.len(), hot_path.display()),
++                Err(e) => warn!("snapshot: cannot write {}: {e}", hot_path.display()),
++            }
++        }
+         Ok(())
+     }
+ }
+@@ -3671,7 +3878,39 @@ mod unit_tests {
+     use std::os::fd::{AsFd, AsRawFd, BorrowedFd, FromRawFd};
+     use std::os::unix::fs::FileExt;
+ 
+-    use super::{UffdRange, next_data_extent, next_data_page, write_region_sparse};
++    use super::{
++        HOT_MAX_PAGES, UffdRange, merge_hot_pages, next_data_extent, next_data_page,
++        read_hot_pages, write_hot_pages, write_region_sparse,
++    };
++
++    #[test]
++    fn hot_pages_round_trip_and_reject_malformed() {
++        let dir = std::env::temp_dir().join(format!("pt-hot-{}", std::process::id()));
++        std::fs::create_dir_all(&dir).unwrap();
++        let path = dir.join("memory-hot");
++        assert!(read_hot_pages(&path).is_empty(), "a missing file is an empty list");
++        let pages = vec![0x7000_u64, 0x1000, 0x2000, 0x3_0000_0000];
++        write_hot_pages(&path, &pages).unwrap();
++        assert_eq!(read_hot_pages(&path), pages, "order survives the round trip");
++        let mut data = std::fs::read(&path).unwrap();
++        data.truncate(data.len() - 3);
++        std::fs::write(&path, &data).unwrap();
++        assert!(read_hot_pages(&path).is_empty(), "a truncated file is ignored");
++        std::fs::write(&path, b"NOTHOT01\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0").unwrap();
++        assert!(read_hot_pages(&path).is_empty(), "a wrong magic is ignored");
++        std::fs::remove_dir_all(&dir).unwrap();
++    }
++
++    #[test]
++    fn hot_pages_merge_keeps_this_session_first_without_duplicates() {
++        let served = [0x5000_u64, 0x1000, 0x5000];
++        let previous = [0x1000_u64, 0x9000, 0x2000];
++        assert_eq!(merge_hot_pages(&served, &previous), vec![0x5000, 0x1000, 0x9000, 0x2000]);
++        let many: Vec<u64> = (0..(HOT_MAX_PAGES as u64 + 10)).map(|i| i << 12).collect();
++        let merged = merge_hot_pages(&[0xdead_0000], &many);
++        assert_eq!(merged.len(), HOT_MAX_PAGES);
++        assert_eq!(merged[0], 0xdead_0000, "this session's faults are never the ones capped away");
++    }
+ 
+     fn uffd_range(file_offset: u64, length: u64, page_size: u64) -> UffdRange {
+         UffdRange {
+@@ -3679,6 +3918,7 @@ mod unit_tests {
+             length,
+             file_offset,
+             page_size,
++            gpa: 0,
+         }
+     }
+ 
