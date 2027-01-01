@@ -44,7 +44,7 @@
     },
     {
       "id": "hosts/invm-agent/cmd/invm-agent/pty_test.go",
-      "kind": "go",
+      "kind": "unit",
       "command": "cd hosts/invm-agent && go test -race -count=2 -run PTY ./cmd/invm-agent",
       "result": "pass",
       "fails_without_change": true,
