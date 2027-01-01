@@ -553,6 +553,58 @@ exec %s "$@"
 	}
 }
 
+// A process whose open files cannot be listed may have the database open. One
+// that closes a file during the listing, or that ends, is no reason to wait.
+func TestVolSQLiteSetWhereAListingFails(t *testing.T) {
+	needPython3SQLite(t)
+	realLs, err := exec.LookPath("ls")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name, ls string
+		held     bool
+	}{
+		{"fails", "exit 2", true},
+		{"is killed", "kill -9 $$", true},
+		{"has nothing, as busybox says it", "echo total 0; exit 1", true},
+		{"misses a file that was closed", `"$REAL_LS" "$@"; exit 1`, false},
+		{"is of a process that ends", `kill -9 "$GONE"; while [ -e "/proc/$GONE" ]; do sleep 0.01; done; exit 2`, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			// The process is another one than the test: it can end.
+			other := exec.Command("sleep", "60")
+			if err := other.Start(); err != nil {
+				t.Fatal(err)
+			}
+			waited := make(chan struct{})
+			go func() { _ = other.Wait(); close(waited) }()
+			t.Cleanup(func() { _ = other.Process.Kill(); <-waited })
+			shim := t.TempDir()
+			if err := os.WriteFile(filepath.Join(shim, "ls"), []byte("#!/bin/sh\ncase \"$*\" in */proc/$GONE/fd) "+c.ls+" ;; esac\nexec \"$REAL_LS\" \"$@\"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			r := newSQLiteRig(t)
+			f := &volSQLiteFam{key: "x.db"}
+			f.m[0] = r.local("x.db", sqliteFixture(t, "wal-more.db"), "vc-guest")
+			f.h[0] = r.head("x.db", sqliteFixture(t, "wal.db"), "vc-head")
+			f.h[1] = r.head("x.db-wal", sqliteFixture(t, "wal.db-wal"), "vc-head")
+			set, kept, err := planSQLite(context.Background(), f, r.locals(), map[string]volSyncedFile{}, r.src())
+			if err != nil || kept || set == nil {
+				t.Fatalf("plan: %v kept=%v set=%v", err, kept, set)
+			}
+			var tags []string
+			held := false
+			for _, x := range r.run([]*volSQLiteSet{set}, "PATH="+shim+":"+os.Getenv("PATH"), "PT_SQLITE_PATHSCAN=", "REAL_LS="+realLs, fmt.Sprintf("GONE=%d", other.Process.Pid))[0] {
+				tags, held = append(tags, x.tag), held || !x.done
+			}
+			if held != c.held {
+				t.Errorf("the sets say %v, want the database left alone: %v", tags, c.held)
+			}
+		})
+	}
+}
+
 // A database a process in the guest holds open, or a member the guest
 // changed after its commit, keeps the guest's version: nothing moves and
 // the staged files go. The guest's commit of head's content is at head.
