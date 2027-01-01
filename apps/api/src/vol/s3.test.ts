@@ -34,6 +34,11 @@ test('withS3Retry retries throttling and network failures, not refusals', async 
   const bare = () => Object.assign(new Error('an unexpected error has occurred'), { name: 'S3Error', code: 'UnknownError' });
   expect(await withS3Retry(async () => { if (++n < 3) throw bare(); return 'ok'; }, { baseMs: 1 })).toBe('ok');
   expect(n).toBe(3);
+  // Another write of the same key under way: the store's 409, as the client reports it.
+  n = 0;
+  const conflict = () => Object.assign(new Error('A conflicting conditional operation is currently in progress against this resource. Please try again.'), { name: 'S3Error', code: 'OperationAborted' });
+  expect(await withS3Retry(async () => { if (++n < 2) throw conflict(); return 'ok'; }, { baseMs: 1 })).toBe('ok');
+  expect(n).toBe(2);
   n = 0;
   await expect(withS3Retry(async () => { n++; throw Object.assign(new Error('Access Denied'), { code: 'AccessDenied' }); }, { baseMs: 1 })).rejects.toThrow('Access Denied');
   expect(n).toBe(1);
