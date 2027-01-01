@@ -245,7 +245,9 @@ if [ "$SUITE" = full ]; then
   # 0 failures; the reference already had 5) as checks were added. PT_GATE_HEAVY_SANDBOXES, default 450.
   rc=0; \$G --cost heavy --parallel $GATE_HEAVY_PARALLEL --max-sandboxes ${PT_GATE_HEAVY_SANDBOXES:-450} \$LF \$SP \$EXC >> $RUN/giga-full.log 2>&1 || rc=\$?
   if [ -n "\$EXC" ]; then \$GB --cost heavy --parallel 1 --max-sandboxes 60 >> $RUN/giga-full.log 2>&1 || rc=\$?; fi
-  rc2=0; \$G --cost destructive --parallel 1 --max-sandboxes 60 \$EXC >> $RUN/giga-full.log 2>&1 || rc2=\$?
+  # Destructive: 33 of its 60 were used before sandbox.create_beside_teardowns (22) moved here from the heavy run, and
+  # the two preferred-host checks take 18 each. A check past the budget is skipped, which fails the gate.
+  rc2=0; \$G --cost destructive --parallel 1 --max-sandboxes ${PT_GATE_DESTRUCTIVE_SANDBOXES:-150} \$EXC >> $RUN/giga-full.log 2>&1 || rc2=\$?
   if [ -n "\$EXC" ]; then \$GB --cost destructive --parallel 1 --max-sandboxes 60 >> $RUN/giga-full.log 2>&1 || rc2=\$?; fi
   [ "\$rc" != 0 ] || rc=\$rc2
   # A heavy or destructive check that failed runs once more on its own (at most 4 of them: more is a broken run,

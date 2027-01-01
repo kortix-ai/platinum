@@ -599,7 +599,7 @@ def steps_script(gdir, checks, outdir, perf=None, full=None, guard=None, relevan
                   f"echo \"[$(date -u +%T)] giga correctness: heavy (parallel {HEAVY_PARALLEL}${{LF:+, longest first}}), then destructive (serial)${{EXC:+; org-feature checks as lane org B}}\"",
                   f"{g} --cost heavy --parallel {HEAVY_PARALLEL} --max-sandboxes 300 $LF $EXC >> {outdir}/full.log 2>&1 || true",
                   f'if [ -n "$EXC" ]; then {gb} --cost heavy --parallel 1 --max-sandboxes 60 >> {outdir}/full.log 2>&1 || true; fi',
-                  f"{g} --cost destructive --parallel 1 --max-sandboxes 60 $EXC >> {outdir}/full.log 2>&1 || true",
+                  f"{g} --cost destructive --parallel 1 --max-sandboxes 150 $EXC >> {outdir}/full.log 2>&1 || true",
                   f'if [ -n "$EXC" ]; then {gb} --cost destructive --parallel 1 --max-sandboxes 60 >> {outdir}/full.log 2>&1 || true; fi',
                   f"grep -E '^(FAIL|ERROR) ' {outdir}/full.log | cut -c1-200"]
     if relevant and gdir:
