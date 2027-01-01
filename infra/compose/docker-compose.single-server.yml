@@ -13,11 +13,11 @@
 #   container address, not from the machine's address, and the host firewalls both
 #   ports to PT_CP_ADVERTISE_IP. So the server gets a fixed address on a fixed
 #   subnet. If 172.31.250.0/24 is in use on this machine, change the subnet and
-#   both addresses below.
+#   the addresses below.
 # - Nothing outside the machine needs Postgres or the bundled object store:
 #   Postgres is published on loopback only, where the host's edge proxy reads it,
-#   and the store is not published at all. The server and the host agent both reach
-#   it at its fixed container address.
+#   and the store and the Drive metadata service are not published at all. The server
+#   and the host agent reach them at their fixed container addresses.
 #
 # `ports: !override` needs Docker Compose 2.24.4 or newer.
 
@@ -43,9 +43,18 @@ services:
       PT_EDGE_PORT: ${PT_EDGE_PORT:-8080}
       PT_EDGE_DATABASE_URL: postgres://${POSTGRES_USER:-platinum}:${POSTGRES_PASSWORD}@127.0.0.1:${PT_POSTGRES_PORT:-5432}/${POSTGRES_DB:-platinum}
       PT_S3_ENDPOINT: ${PT_S3_ENDPOINT:-${PT_S3_BUCKET:+http://172.31.250.9:9000}}
+      PT_SHAREDFS_METAD: ${PT_SHAREDFS_FILES_TOKEN:+172.31.250.8:7600}
 
   s3:
     networks:
       default:
         ipv4_address: 172.31.250.9
+    ports: !reset []
+
+  metad:
+    networks:
+      default:
+        ipv4_address: 172.31.250.8
+    environment:
+      PT_S3_ENDPOINT: ${PT_S3_ENDPOINT:-${PT_S3_BUCKET:+http://172.31.250.9:9000}}
     ports: !reset []

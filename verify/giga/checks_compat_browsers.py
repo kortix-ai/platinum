@@ -53,8 +53,13 @@ MORE_FLAGS = tuple(MORE_PROBES)
 MORE_MIN_ROWS = 22
 
 
-def sdk_dir(packages=PACKAGES, env="GIGA_COMPAT_BROWSERS_DIR") -> str:
-    """A directory with the pinned SDKs in node_modules: the directory `env` names, else a cache keyed by the pins."""
+def sdk_dir(packages=PACKAGES, env="GIGA_COMPAT_BROWSERS_DIR", bun_ok=False) -> str:
+    """A directory with the pinned SDKs in node_modules: the directory `env` names, else a cache keyed by the pins.
+
+    The cache installs with npm. With bun_ok, a runner without npm installs with bun instead: the bench's load
+    lane has node and bun but no npm, and browsers.set_content (a feature's check) skipped there, which fails
+    the gate (gate 011ec326c, 2026-12-28). Only a caller that asks gets bun, so the checks that skip there today
+    keep skipping."""
     given = os.environ.get(env)
     if given:
         if not all(os.path.isdir(os.path.join(given, "node_modules", p.rsplit("@", 1)[0])) for p in packages):
@@ -64,15 +69,20 @@ def sdk_dir(packages=PACKAGES, env="GIGA_COMPAT_BROWSERS_DIR") -> str:
     if all(os.path.isdir(os.path.join(d, "node_modules", p.rsplit("@", 1)[0])) for p in packages):
         return d
     npm = shutil.which("npm")
-    if not npm:
-        raise Skip("no npm on PATH to install " + ", ".join(packages))
+    bun = shutil.which("bun") if bun_ok and not npm else None
+    if not npm and not bun:
+        raise Skip(("no npm or bun" if bun_ok else "no npm") + " on PATH to install " + ", ".join(packages))
     os.makedirs(d, exist_ok=True)
     with open(os.path.join(d, "package.json"), "w") as f:
         f.write('{"private":true,"type":"module"}\n')
-    p = subprocess.run([npm, "install", "--no-audit", "--no-fund", "--silent", *packages], cwd=d,
-                       capture_output=True, text=True, timeout=300)
+    cmd = [npm, "install", "--no-audit", "--no-fund", "--silent", *packages] if npm else [bun, "add", "--exact", *packages]
+    p = subprocess.run(cmd, cwd=d, capture_output=True, text=True, timeout=300)
+    tool = "npm install" if npm else "bun add"
     if p.returncode != 0:
-        raise Skip(f"npm install {' '.join(packages)} failed: {(p.stderr or p.stdout).strip()[-300:]}")
+        raise Skip(f"{tool} {' '.join(packages)} failed: {(p.stderr or p.stdout).strip()[-300:]}")
+    missing = [x for x in packages if not os.path.isdir(os.path.join(d, "node_modules", x.rsplit("@", 1)[0]))]
+    if missing:
+        raise Skip(f"{tool} left out {', '.join(missing)} in {d}")
     return d
 
 

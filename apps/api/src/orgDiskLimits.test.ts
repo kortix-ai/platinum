@@ -5,7 +5,7 @@
 // on NVMe (2026-12-05). Off unless the org's own entry sets a field.
 import { expect, test } from 'bun:test';
 import {
-  __setConfigValueForTest, anyOrgDiskLimits, orgDiskLimits, patchOrgOverride, validateOrgOverrides,
+  __setConfigValueForTest, anyOrgVmLimits, orgDiskLimits, patchOrgOverride, validateOrgOverrides,
   ORG_OVERRIDE_PATCH_FIELDS, ORG_VM_DISK_IOPS_MAX, ORG_VM_DISK_MBPS_MAX,
 } from './config';
 
@@ -19,9 +19,9 @@ test('unset is undefined; the org\'s own fields come back, each alone too', () =
   expect(orgDiskLimits('other')).toBeUndefined();
   expect(orgDiskLimits('missing')).toBeUndefined();
   expect(orgDiskLimits(null)).toBeUndefined();
-  expect(anyOrgDiskLimits()).toBe(true);
+  expect(anyOrgVmLimits()).toBe(true);
   __setConfigValueForTest('limits.org_overrides', {});
-  expect(anyOrgDiskLimits()).toBe(false);
+  expect(anyOrgVmLimits()).toBe(false);
 });
 
 test('a tier never carries it; values clamp; a stored 0 is the host\'s value', () => {
@@ -32,9 +32,9 @@ test('a tier never carries it; values clamp; a stored 0 is the host\'s value', (
   expect(orgDiskLimits('tiered')).toBeUndefined();
   expect(orgDiskLimits('huge')).toEqual({ mbps: ORG_VM_DISK_MBPS_MAX, iops: ORG_VM_DISK_IOPS_MAX });
   expect(orgDiskLimits('zero')).toBeUndefined();
-  expect(anyOrgDiskLimits()).toBe(true);
+  expect(anyOrgVmLimits()).toBe(true);
   __setConfigValueForTest('limits.org_overrides', { tiered: { tier: 'big' }, zero: { vmDiskMBps: 0 } });
-  expect(anyOrgDiskLimits()).toBe(false);
+  expect(anyOrgVmLimits()).toBe(false);
   __setConfigValueForTest('limits.org_overrides', {});
   __setConfigValueForTest('limits.tiers', undefined);
 });

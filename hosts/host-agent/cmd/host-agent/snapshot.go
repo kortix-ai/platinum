@@ -257,7 +257,9 @@ func snapshotVM(sandboxID, snapshotID string, scrubEnv []string, clearTmp, clear
 //     recorded the guest's burst RAM, and a cold boot's kernel initialises all of
 //     it. A memory image's RAM is fixed in it, so it restores as it was.
 func restoreVM(sandboxID, snapshotID string, vsockCid uint32, clone bool, sourceSandboxID, kernelPath, rootfsPath string, diskRamMb int, egress *egresspolicy.Wire) (string, error) {
-	stopVM(sandboxID) // safe even if not running
+	if err := endVMForRestart(sandboxID, false, "restore"); err != nil { // safe even if not running
+		return "", fmt.Errorf("restore: %w", err)
+	}
 
 	jailDir := filepath.Join(dataRoot, "vms", sandboxID)
 	if err := os.MkdirAll(jailDir, chPerVMPrivateDirPerm()); err != nil {
@@ -1954,8 +1956,8 @@ func rotateCHLog(jailDir string) *os.File {
 // cannot be connected.
 // The NIC's and guest disks' rate limiters are set to lim
 // (applyVMRateLimitsToSnapConfig): the caller passes vmRateLimitsFor(sandboxID),
-// this host's PT_VM_* flags with the sandbox's own disk numbers when its org
-// has them (vm_disklimits.go).
+// this host's PT_VM_* flags with the sandbox's own disk numbers and NIC cap
+// when its org has them (vm_disklimits.go).
 // The root disk file's direct field follows flags.root_disk_direct
 // (applyRootDiskDirectToSnapConfig), checked against the file at newDiskPath:
 // every caller has cloned it by then, and a missing file keeps the config's.

@@ -534,6 +534,9 @@ func (w *writeBehind) seedStaged(m *Mount) {
 		todo = todo[:seedMax]
 	}
 	shas := map[int64]string{}
+	if act := m.ls.Load().active; act != nil {
+		s.wholeThrough = max(s.wholeThrough, act.id)
+	}
 	for _, p := range todo {
 		p.seeding = true
 		shas[p.blk] = p.key

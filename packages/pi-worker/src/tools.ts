@@ -24,10 +24,20 @@ export const BASH_TIMEOUT_MS = 80_000;
 const SEARCH_MAX_BYTES = 50_000;
 const FETCH_MAX_BYTES = 100_000;
 
+/** An image the model can be shown, by its first bytes: the read tool answers with the picture, not its bytes as text. */
+function imageType(b: Buffer): string | null {
+  if (b.subarray(0, 8).equals(Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]))) return 'image/png';
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
+  if (/^GIF8[79]a/.test(b.toString('latin1', 0, 6))) return 'image/gif';
+  if (b.toString('latin1', 0, 4) === 'RIFF' && b.toString('latin1', 8, 12) === 'WEBP') return 'image/webp';
+  return null;
+}
+
 export function computerTools(computer: Computer, cwd: string, names: Set<BuiltinToolName>): ToolDefinition<any, any>[] {
   const out: ToolDefinition<any, any>[] = [];
   const fileOps = {
     readFile: (p: string) => computer.readFile(p),
+    detectImageMimeType: async (p: string) => (/\.(png|jpe?g|gif|webp)$/i.test(p) ? imageType(await computer.readFile(p)) : null),
     writeFile: (p: string, content: string) => computer.writeFile(p, content),
     access: (p: string) => computer.access(p),
     mkdir: (p: string) => computer.mkdir(p),

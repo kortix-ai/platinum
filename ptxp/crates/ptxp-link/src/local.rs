@@ -57,6 +57,26 @@ pub(crate) async fn call_at(socket: &Path, op: Op, args: Value) -> anyhow::Resul
     }
 }
 
+/// A `ptxp local` failure that blames the computer, while this box cannot
+/// read its own login: the box's problem first, with its fix (2026-12-29:
+/// "your computer is not connected" sent the user to the Mac while the
+/// box's credentials were root's).
+pub fn explain(e: anyhow::Error) -> anyhow::Error {
+    explain_with(e, ptxp_api::config::login_problem(), &ptxp_api::config::login_fix())
+}
+
+/// [`explain`] with the login's problem and fix given.
+pub fn explain_with(e: anyhow::Error, problem: Option<String>, fix: &str) -> anyhow::Error {
+    let Some(why) = problem else { return e };
+    let Some(c) = e.downcast_ref::<CliError>() else { return e };
+    let blames_computer = ["your computer", "no link agent on this box", "the computer went away", "the computer did not answer"].iter().any(|p| c.message.starts_with(p));
+    if !blames_computer {
+        return e;
+    }
+    let link = c.message.clone();
+    anyhow::Error::new(CliError::new(format!("this box is not signed in ({why})")).hint(format!("{fix}   (then ptxp status here; the link also said: {link})")))
+}
+
 /// `mac:~/x` or `local:~/x` → `~/x`.
 pub fn mac_path(s: &str) -> Option<&str> {
     s.strip_prefix("mac:").or_else(|| s.strip_prefix("local:"))

@@ -84,7 +84,11 @@ def button_runs_repo(ctx):
         t0, sbx = time.time(), None
         while time.time() - t0 < 600:
             code, sbx, _ = call(ctx, "POST", "/v1/sandboxes?wait_for_state=running&wait_timeout_ms=60000", body, headers=idem, timeout=180, retry=False)
-            if code == 503 and (sbx or {}).get("code") == "image_build_pending" or code in (0, 502, 504):
+            # A 429 rate_limited is a shed (the org write limit, hit while the gate's heavy phase writes in parallel:
+            # gate 174b17e44): it is refused before the route runs, so the same Idempotency-Key retries it and still
+            # makes one sandbox. A 429 quota (pool_exceeded) fails at once, as before.
+            shed = code == 429 and (sbx or {}).get("code") == "rate_limited"
+            if (code == 503 and (sbx or {}).get("code") == "image_build_pending") or shed or code in (0, 502, 504):
                 time.sleep(5)
                 continue
             break

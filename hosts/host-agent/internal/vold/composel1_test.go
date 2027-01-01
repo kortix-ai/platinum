@@ -46,10 +46,7 @@ func budgetMount(t *testing.T, size int64, l1Blocks int64, chunked bool, ch Chun
 	m, _, _ := newFastMount(t, size, true)
 	st := &gettingStore{chunkStore: chunkStore{ms}}
 	m.d.cfg.Store, m.d.cfg.Index = st, &fakeIndex{pageBytes: 64}
-	l1, err := NewL1(filepath.Join(t.TempDir(), "l1"), l1Blocks*BlockSize)
-	if err != nil {
-		t.Fatal(err)
-	}
+	l1 := openL1(t, filepath.Join(t.TempDir(), "l1"), l1Blocks*BlockSize)
 	m.d.l1 = l1
 	if chunked {
 		m.d.cfg.Chunks = ch
@@ -516,10 +513,7 @@ func TestChunkedComposeL1Reflink(t *testing.T) {
 func TestL1InsertCloneCopyOnWrite(t *testing.T) {
 	reflinkDir(t)
 	dir := t.TempDir()
-	l1, err := NewL1(filepath.Join(dir, "l1"), 0)
-	if err != nil {
-		t.Fatal(err)
-	}
+	l1 := openScanned(t, filepath.Join(dir, "l1"))
 	srcPath := filepath.Join(dir, "epoch-1.ovl")
 	src, err := os.Create(srcPath)
 	if err != nil {

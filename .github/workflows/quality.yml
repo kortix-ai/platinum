@@ -77,7 +77,7 @@ jobs:
         # over it: "Ineffective mark-compacts near heap limit".
         env:
           NODE_OPTIONS: --max-old-space-size=4096
-        run: bun install && bunx tsc --noEmit
+        run: bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh" && bunx tsc --noEmit
 
   edge-typecheck:
     needs: changes
@@ -89,7 +89,7 @@ jobs:
         with: { bun-version: 1.4.2 }
       - name: tsc --noEmit (apps/edge)
         working-directory: apps/edge
-        run: bun install && bunx tsc --noEmit
+        run: bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh" && bunx tsc --noEmit
 
   sdk-py-typecheck:
     needs: changes
@@ -129,7 +129,7 @@ jobs:
       - name: lint + typecheck (apps/web)
         working-directory: apps/web
         run: |
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh"
           bun run lint
           bun run typecheck
 
@@ -179,7 +179,7 @@ jobs:
         # under-report coverage.
         run: |
           set -euo pipefail
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh"
           bun run db:migrate
           for f in migrations/*.sql; do
             [ "$f" = "migrations/bauth_cutover.sql" ] && continue
@@ -304,7 +304,7 @@ jobs:
         continue-on-error: true
         run: |
           set -euo pipefail
-          bun install
+          bash "$GITHUB_WORKSPACE/infra/ci/bun-install.sh"
           bun run db:migrate
           # The CP refuses to start without a real ADMIN_TOKEN.
           ADMIN_TOKEN="$(openssl rand -hex 32)" PORT=3112 bun src/server.ts > "$RUNNER_TEMP/route-cov-boot.log" 2>&1 &

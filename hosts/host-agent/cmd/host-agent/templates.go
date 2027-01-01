@@ -54,8 +54,11 @@ var redactionPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)(aws_secret_access_key\s*[:=]\s*)[^\s"']+`),
 	regexp.MustCompile(`(?i)(api[_-]?key\s*[:=]\s*)[^\s"']+`),
 	regexp.MustCompile(`(?i)(password\s*[:=]\s*)[^\s"']+`),
-	regexp.MustCompile(`gh[opsu]_[A-Za-z0-9]{30,}`),  // GitHub PATs
-	regexp.MustCompile(`xox[abp]-[A-Za-z0-9-]{20,}`), // Slack tokens
+	// GitHub tokens. An App's installation token is ghs_<app id>_<JWT>, so dots,
+	// dashes and underscores are part of it.
+	regexp.MustCompile(`gh[opsu]_[A-Za-z0-9._-]{30,}`),
+	regexp.MustCompile(`xox[abp]-[A-Za-z0-9-]{20,}`),                                  // Slack tokens
+	regexp.MustCompile(`(` + regexp.QuoteMeta(stepScopeLabel) + `"?[=:]"?)[a-f0-9]+`), // build_step_scope.go
 }
 
 func redactSecrets(s string) string {
@@ -288,7 +291,11 @@ func sizeFlags(sizeMb, maxSizeMb int) []string {
 	return f
 }
 
-func buildTemplateFromImage(templateID, templateName, image, entrypoint string, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+// buildTemplateFromImage makes a template of an image it pulls. With a store of its own
+// the image is pulled into that, and no other build finds it. loginOf is the command
+// whose login the pull needs, or "" (registry_login.go).
+func buildTemplateFromImage(ctx context.Context, templateID, templateName, image, entrypoint, loginOf string, store *buildStore, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+	defer store.end()
 	// Runtime brick-guard: heal the canonical guest-kernel modules dir before
 	// the build shells out. If it can't, refuse loudly here rather than let
 	// template-from-docker.sh ship (or the script's own guard hard-fail with a
@@ -300,7 +307,10 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 	// script materializes the ext4 from it). Prune it — and any other unused build
 	// images — as soon as we're done so the image store can't accumulate and fill
 	// the disk (the 2026-07-07 root-disk-full outage). Best-effort, non-fatal.
-	defer prunePodmanImages()
+	// One in the build's own store goes with that.
+	if store == nil {
+		defer prunePodmanImages()
+	}
 	scriptCandidates := []string{
 		os.Getenv("PT_TEMPLATE_BUILDER"),
 		"/home/ubuntu/platinum/infra/scripts/template-from-docker.sh",
@@ -321,8 +331,18 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 	}
 	// Serialize against the host build-concurrency cap so a burst of builds can't
 	// form an I/O storm that starves co-resident guest boots (see buildio.go).
+	asking, asked := cancellableWait(ctx, templateID)
+	defer asked()
 	acquireBuildSlot(templateID)
 	defer releaseBuildSlot()
+	if err := store.make(maxSizeMb); err != nil {
+		return err.Error(), err
+	}
+	if loginOf != "" {
+		if err := pullWithLogin(asking, templateID, loginOf, image, store, buildLogSink(templateID)); err != nil {
+			return err.Error(), err
+		}
+	}
 	// Invoke via `bash <script>` so we don't depend on a +x bit. Also wrap with
 	// sudo if we aren't root — Cloud Hypervisor + podman + chroot all need privs.
 	// nice/ionice the whole build tree to the idle I/O class so its disk I/O can
@@ -330,6 +350,12 @@ func buildTemplateFromImage(templateID, templateName, image, entrypoint string, 
 	args := append([]string{"bash", script, image, templateName}, sizeFlags(sizeMb, maxSizeMb)...)
 	if entrypoint != "" {
 		args = append(args, "--entrypoint", entrypoint)
+	}
+	if store != nil {
+		args = append(args, builderRootlessArgs(store)...)
+	}
+	if loginOf != "" {
+		args = append(args, "--skip-pull")
 	}
 	args = maybeSudo(append(args, builderUsernsArgs()...))
 	log.Printf("[host-agent] template-build: %s template=%s image=%q", script, templateName, image)
@@ -577,11 +603,11 @@ func finishSpecBuild(templateID, cacheScope, name, dockerfile, work, entrypoint,
 	ensurePodmanShortNames() // short-name FROM must resolve; see registries.go
 	// Rootful, or pt-builder's rootless podman (build_rootless.go).
 	// The Containerfile guard runs here, on the file specToDockerfile wrote.
-	bprefix, bdone, perr := podmanBuildArgv(templateID, cacheScope, work, filepath.Join(work, "Dockerfile"))
+	bprefix, bdone, perr := podmanBuildArgv(templateID, cacheScope, work, filepath.Join(work, "Dockerfile"), nil)
 	if perr != nil {
 		return dockerfile, perr
 	}
-	args := maybeSudo(append(bprefix, "-t", localTag, "--no-cache=false", work))
+	args := maybeSudo(append(bprefix, "-t", localTag, work))
 	sink := buildLogSink(templateID)
 	bcmd := lowPrioBuildCommand(args...)
 	bout, berr := runLowPrioBuildTemplate(templateID, sink, bcmd)
@@ -591,10 +617,7 @@ func finishSpecBuild(templateID, cacheScope, name, dockerfile, work, entrypoint,
 		if len(logs) > 32*1024 {
 			logs = logs[len(logs)-32*1024:]
 		}
-		if d := buildFailureDetail(logs); d != "" {
-			return logs, fmt.Errorf("podman build: %w — %s", berr, d)
-		}
-		return logs, fmt.Errorf("podman build: %w", berr)
+		return logs, podmanBuildError(berr, logs)
 	}
 
 	// Hand off to template-from-docker.sh. Re-uses every code path: extract,
@@ -622,7 +645,7 @@ func finishSpecBuild(templateID, cacheScope, name, dockerfile, work, entrypoint,
 	if entrypoint != "" {
 		sargs = append(sargs, "--entrypoint", entrypoint)
 	}
-	sargs = maybeSudo(append(append(sargs, builderUsernsArgs()...), builderRootlessArgs()...))
+	sargs = maybeSudo(append(append(sargs, builderUsernsArgs()...), builderRootlessArgs(nil)...))
 	scmd := lowPrioBuildCommand(sargs...) // idle I/O class → never starves a guest boot
 	sout, serr := runLowPrioBuildTemplate(templateID, sink, scmd)
 	logs += "\n---- template-from-docker.sh ----\n" + redactSecrets(string(sout))
@@ -645,23 +668,29 @@ func finishSpecBuild(templateID, cacheScope, name, dockerfile, work, entrypoint,
 // This is the build-from-Dockerfile path: the caller (e.g. Kortix) ships a
 // Dockerfile + files (incl. large baked binaries) we can't express as inline
 // steps. Build output is redacted + tail-trimmed like the other build fns.
-func buildTemplateFromContext(ctx context.Context, templateID, cacheScope, name, contextS3Key, dockerfile, entrypoint string, railpack *railpackBuild, env buildEnv, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+func buildTemplateFromContext(ctx context.Context, templateID, cacheScope, name, contextS3Key, dockerfile, entrypoint string, railpack *railpackBuild, store *buildStore, env buildEnv, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	// Prune the just-built aec-build/* image (+ any other unused images) once the
 	// build finishes — the store must not accumulate (2026-07-07 root-disk-full).
 	// This is the kortix-default base build path. Deferred BEFORE the slot
 	// acquire (LIFO) so the prune runs after our own slot is released — the
 	// prune skips itself while any slot is held.
-	defer prunePodmanImages()
+	if store == nil {
+		defer prunePodmanImages()
+	}
 	// Bound concurrent builds so a storm can't saturate the disk (buildio.go).
 	acquireBuildSlot(templateID)
 	defer releaseBuildSlot()
+	defer store.end()
+	if err := store.make(maxSizeMb); err != nil {
+		return err.Error(), err
+	}
 	if s3Client == nil {
 		return "", fmt.Errorf("S3 not configured on this host")
 	}
 	if err := ensureGuestModulesForBuild(); err != nil {
 		return err.Error(), err
 	}
-	work, err := buildWorkDir("aec-ctx-*")
+	work, err := store.workDir("aec-ctx-*")
 	if err != nil {
 		return "", err
 	}
@@ -703,7 +732,7 @@ func buildTemplateFromContext(ctx context.Context, templateID, cacheScope, name,
 	}
 	if err := missingDockerfile(dfPath, df, "the uploaded context"); err != nil {
 		if railpack != nil { // an app's folder (build_railpack.go)
-			return bakeWithRailpack(railpack, templateID, name, work, ctxDir, "", env, sizeMb, maxSizeMb, rootfsPath, "", sink)
+			return bakeWithRailpack(railpack, store, templateID, name, work, ctxDir, "", env, sizeMb, maxSizeMb, rootfsPath, "", sink)
 		}
 		return err.Error(), err
 	}
@@ -733,7 +762,7 @@ func buildTemplateFromContext(ctx context.Context, templateID, cacheScope, name,
 		return err.Error(), err
 	}
 	// The Containerfile guard runs here, on dfPath after heredoc expansion and build variables.
-	bprefix, bdone, perr := podmanBuildArgv(templateID, cacheScope, work, dfPath)
+	bprefix, bdone, perr := podmanBuildArgv(templateID, cacheScope, work, dfPath, store)
 	if perr != nil {
 		return perr.Error(), perr
 	}
@@ -746,10 +775,7 @@ func buildTemplateFromContext(ctx context.Context, templateID, cacheScope, name,
 		if len(logs) > 32*1024 {
 			logs = logs[len(logs)-32*1024:]
 		}
-		if d := buildFailureDetail(logs); d != "" {
-			return logs, fmt.Errorf("podman build: %w — %s", berr, d)
-		}
-		return logs, fmt.Errorf("podman build: %w", berr)
+		return logs, podmanBuildError(berr, logs)
 	}
 
 	// 4. Hand the built image to template-from-docker.sh (--skip-pull) — same
@@ -776,7 +802,7 @@ func buildTemplateFromContext(ctx context.Context, templateID, cacheScope, name,
 	if entrypoint != "" {
 		sargs = append(sargs, "--entrypoint", entrypoint)
 	}
-	sargs = maybeSudo(append(append(sargs, builderUsernsArgs()...), builderRootlessArgs()...))
+	sargs = maybeSudo(append(append(sargs, builderUsernsArgs()...), builderRootlessArgs(store)...))
 	scmd := lowPrioBuildCommand(sargs...) // idle I/O class → never starves a guest boot
 	sout, serr := runLowPrioBuildTemplate(templateID, sink, scmd)
 	logs += "\n---- template-from-docker.sh ----\n" + redactSecrets(string(sout))
@@ -847,18 +873,30 @@ func missingDockerfile(dfPath, name, where string) error {
 // nixpacks (framework auto-detect → generated Dockerfile), or for an app to
 // Railpack (build_railpack.go). Everything from the podman build onward is identical to from-context. No S3 needed to BUILD (the
 // CAS chunk-upload afterwards still needs S3, same as every other build path).
-func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, repo, ref, commit, subdir, dockerfile, token string, railpack *railpackBuild, env buildEnv, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, repo, ref, commit, subdir, dockerfile string, repoTok repoToken, railpack *railpackBuild, store *buildStore, env buildEnv, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	if railpack != nil && (dockerfile == railpackFence || dockerfile == railpackTrialFence) {
 		dockerfile = ""
 	}
 	// Prune after our own slot release (LIFO) — see buildTemplateFromContext.
-	defer prunePodmanImages()
+	if store == nil {
+		defer prunePodmanImages()
+	}
+	asking, asked := cancellableWait(ctx, templateID)
+	defer asked()
 	acquireBuildSlot(templateID)
 	defer releaseBuildSlot()
+	defer store.end()
+	if err := store.make(maxSizeMb); err != nil {
+		return err.Error(), err
+	}
 	if err := ensureGuestModulesForBuild(); err != nil {
 		return err.Error(), err
 	}
-	work, err := buildWorkDir("aec-git-*")
+	token, err := repoTok.get(asking, templateID)
+	if err != nil {
+		return err.Error(), err
+	}
+	work, err := store.workDir("aec-git-*")
 	if err != nil {
 		return "", err
 	}
@@ -940,7 +978,7 @@ func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, rep
 	if _, serr := os.Stat(dfPath); serr != nil {
 		// An app's: Railpack builds it or nothing does (build_railpack.go).
 		if railpack != nil {
-			return bakeWithRailpack(railpack, templateID, name, work, repoDir, subdir, env, sizeMb, maxSizeMb, rootfsPath, logs, sink)
+			return bakeWithRailpack(railpack, store, templateID, name, work, repoDir, subdir, env, sizeMb, maxSizeMb, rootfsPath, logs, sink)
 		}
 		nixpacks, nerr := exec.LookPath("nixpacks")
 		if nerr != nil {
@@ -1006,7 +1044,7 @@ func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, rep
 		return logs, err
 	}
 	// The Containerfile guard runs here, on dfPath after heredoc expansion and build variables.
-	bprefix, bdone, perr := podmanBuildArgv(templateID, cacheScope, work, dfPath)
+	bprefix, bdone, perr := podmanBuildArgv(templateID, cacheScope, work, dfPath, store)
 	if perr != nil {
 		return logs, perr
 	}
@@ -1018,20 +1056,17 @@ func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, rep
 		if len(logs) > 32*1024 {
 			logs = logs[len(logs)-32*1024:]
 		}
-		if d := buildFailureDetail(logs); d != "" {
-			return logs, fmt.Errorf("podman build: %w — %s", berr, d)
-		}
-		return logs, fmt.Errorf("podman build: %w", berr)
+		return logs, podmanBuildError(berr, logs)
 	}
 
-	return bakeGitImage(templateID, localTag, name, sizeMb, maxSizeMb, rootfsPath, logs, sink)
+	return bakeGitImage(store, templateID, localTag, name, sizeMb, maxSizeMb, rootfsPath, logs, sink)
 }
 
 // bakeWithRailpack is the rest of the build of an app at dir/subdir that has no
 // Dockerfile. logs is the build's log so far.
-func bakeWithRailpack(railpack *railpackBuild, templateID, name, work, dir, subdir string, env buildEnv, sizeMb, maxSizeMb int, rootfsPath, logs string, sink func([]byte)) (string, error) {
+func bakeWithRailpack(railpack *railpackBuild, store *buildStore, templateID, name, work, dir, subdir string, env buildEnv, sizeMb, maxSizeMb int, rootfsPath, logs string, sink func([]byte)) (string, error) {
 	tag := localBuildTag(name)
-	rlogs, err := buildWithRailpack(railpack, templateID, work, dir, subdir, tag, env, sink)
+	rlogs, err := buildWithRailpack(railpack, templateID, work, dir, subdir, tag, env, store, sink)
 	logs += rlogs
 	if err != nil {
 		if len(logs) > 32*1024 {
@@ -1039,12 +1074,12 @@ func bakeWithRailpack(railpack *railpackBuild, templateID, name, work, dir, subd
 		}
 		return logs, err
 	}
-	return bakeGitImage(templateID, tag, name, sizeMb, maxSizeMb, rootfsPath, logs, sink)
+	return bakeGitImage(store, templateID, tag, name, sizeMb, maxSizeMb, rootfsPath, logs, sink)
 }
 
 // bakeGitImage hands the image a git build or Railpack made to template-from-docker.sh
 // (--skip-pull). logs is the build's log so far.
-func bakeGitImage(templateID, localTag, name string, sizeMb, maxSizeMb int, rootfsPath, logs string, sink func([]byte)) (string, error) {
+func bakeGitImage(store *buildStore, templateID, localTag, name string, sizeMb, maxSizeMb int, rootfsPath, logs string, sink func([]byte)) (string, error) {
 	scriptCandidates := []string{
 		os.Getenv("PT_TEMPLATE_BUILDER"),
 		"/home/ubuntu/platinum/infra/scripts/template-from-docker.sh",
@@ -1063,7 +1098,7 @@ func bakeGitImage(templateID, localTag, name string, sizeMb, maxSizeMb int, root
 	if script == "" {
 		return logs, fmt.Errorf("template-from-docker.sh not found (set PT_TEMPLATE_BUILDER)")
 	}
-	sargs := maybeSudo(append([]string{"bash", script, localTag, name}, append(append(append(sizeFlags(sizeMb, maxSizeMb), "--skip-pull"), builderUsernsArgs()...), builderRootlessArgs()...)...))
+	sargs := maybeSudo(append([]string{"bash", script, localTag, name}, append(append(append(sizeFlags(sizeMb, maxSizeMb), "--skip-pull"), builderUsernsArgs()...), builderRootlessArgs(store)...)...))
 	scmd := lowPrioBuildCommand(sargs...)
 	sout, serr := runLowPrioBuildTemplate(templateID, sink, scmd)
 	logs += "\n---- template-from-docker.sh ----\n" + redactSecrets(string(sout))

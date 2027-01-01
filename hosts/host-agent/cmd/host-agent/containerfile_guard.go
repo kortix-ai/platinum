@@ -473,11 +473,13 @@ func splitFlag(flag string) (name string, value []swSeg, hasValue, ok bool, err 
 	return string(n), value, hasValue, true, nil
 }
 
-// cfInstruction is one logical instruction: its first physical line and the
-// text the parser dispatches on.
+// cfInstruction is one logical instruction: its first and last physical line and
+// the text the parser dispatches on. open: src ends in its continuation.
 type cfInstruction struct {
 	line int
 	text string
+	last int
+	open bool
 }
 
 var (
@@ -563,7 +565,7 @@ func containerfileInstructions(src string) ([]cfInstruction, byte) {
 			c, end = trimContinuation(raw)
 			line += c
 		}
-		out = append(out, cfInstruction{line: start, text: line})
+		out = append(out, cfInstruction{line: start, text: line, last: i + 1, open: !end})
 	}
 	return out, escape
 }

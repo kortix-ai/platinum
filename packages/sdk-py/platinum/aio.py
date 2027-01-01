@@ -114,6 +114,7 @@ from . import (
 )
 
 from ._agent_runs import _AsyncSandboxAgents
+from ._apps import _AsyncApps
 from ._volumes import (
     AsyncSandboxVolume,
     AsyncVolume,
@@ -202,6 +203,7 @@ class AsyncPlatinum:
         self.snapshots = _AsyncSnapshots(self)
         self.secrets = _AsyncSecrets(self)
         self.runners = _AsyncRunners(self)
+        self.apps = _AsyncApps(self)
         self.auth = _AsyncAuth(self)
         self.volumes = _AsyncVolumes(self)
 
@@ -260,9 +262,10 @@ class AsyncPlatinum:
                           headers: Optional[Dict[str, str]] = None,
                           raw: bool = False,
                           raw_response: bool = False,
-                          timeout: Optional[float] = None,
+                          timeout: Union[float, httpx.Timeout, None] = None,
                           anonymous: bool = False,
-                          single: bool = False) -> Any:
+                          single: bool = False,
+                          redirects: bool = True) -> Any:
 
         kwargs: dict[str, Any] = {}
         if json is not None:
@@ -281,6 +284,8 @@ class AsyncPlatinum:
                 kwargs["params"] = params
         if timeout is not None:
             kwargs["timeout"] = timeout
+        if not redirects:
+            kwargs["follow_redirects"] = False
         # Retries (_retry.py): their waits stay inside the request's timeout.
         once = single or not resendable(content, files)
         if once:
@@ -303,6 +308,9 @@ class AsyncPlatinum:
                         None, f"{method} {path} timed out client-side ({e.__class__.__name__})") from e
                 except httpx.HTTPError as e:
                     raise PlatinumConnectionError(None, f"{method} {path} failed: {e}") from e
+                if not redirects and r.is_redirect:
+                    raise PlatinumError(r.status_code, None, f"{method} {path} answered {r.status_code}, a redirect, which is not "
+                                        "followed: it would carry the request elsewhere", "redirect_refused")
                 if r.status_code >= 400:
                     try:
                         body: Any = r.json()

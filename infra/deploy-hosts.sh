@@ -349,6 +349,11 @@ for H in "${HOSTS[@]}"; do
     if [ -s /tmp/pt-staging/dist/invm-agent ]; then
       sudo install -m 0755 /tmp/pt-staging/dist/invm-agent /var/platinum/data/builds/invm-agent
     fi
+    # The new agent, under a name nothing runs: /tmp/pt-staging is gone by the
+    # time it is swapped in (agent-binary, below).
+    # -- BEGIN agent-staged --
+    sudo install -m 0755 /tmp/pt-staging/dist/host-agent /usr/local/bin/.host-agent.new
+    # -- END agent-staged --
     # Static RX-stall keepalive — template builds bake it into every rootfs
     # (template-from-docker.sh), freeing the keepalive from its python3
     # dependency. Optional: older bundles don't carry it.
@@ -375,13 +380,6 @@ for H in "${HOSTS[@]}"; do
         echo \"    GATE FAIL: the new pt-sharedfs does not run on this host: \$sfs_ver\"; exit 38
       fi
       echo \"    pt-sharedfs \$sfs_ver staged; swapped in after the agent gate\"
-    fi
-    # The systemd unit ExecStart=/usr/local/bin/host-agent — must refresh
-    # in lockstep with the source tree under /opt/platinum, otherwise the
-    # running daemon stays on an older build (silent drift) while every
-    # template rebuild bakes the new invm-agent into the rootfs.
-    if [ -s /tmp/pt-staging/dist/host-agent ]; then
-      sudo install -m 0755 /tmp/pt-staging/dist/host-agent /usr/local/bin/host-agent
     fi
     # Hand Cloud Hypervisor an ELF vmlinux, not a bzImage. A bzImage makes the
     # GUEST decompress ~15 MB into ~66 MB on its single vCPU at EVERY boot —
@@ -613,6 +611,33 @@ for H in "${HOSTS[@]}"; do
     { sudo timeout 300 bash /opt/platinum/infra/scripts/install-registry-mirror.sh 2>&1 || echo 'WARN: Docker mirror not installed or not refreshed (see above); rolling on without it'; } | sed 's/^/    /'
     # -- END docker-mirror (install) --
 
+    # -- BEGIN gpu-scrub --
+    # The image the new agent clears GPU memory with between tenants
+    # (infra/gpu-scrub). Without it that agent would quarantine every GPU it
+    # resets, so a GPU host that cannot have one keeps the agent it runs, and that
+    # agent its own image. Nothing to do on any other host, or where this version
+    # is already there.
+    scrub_rc=0
+    scrub_out=\$(sudo nice -n 19 timeout 1800 bash /opt/platinum/infra/gpu-scrub/build-image.sh --if-used 2>&1) || scrub_rc=\$?
+    [ -z \"\$scrub_out\" ] || printf '%s\\n' \"\$scrub_out\" | tail -40 | sed 's/^/    /'
+    if [ \"\$scrub_rc\" != 0 ]; then
+      echo \"    GATE FAIL: no GPU scrub image (see above); the host agent was not replaced\"; exit 41
+    fi
+    # -- END gpu-scrub --
+
+    # -- BEGIN build-vm --
+    # The root disk of the VMs the new agent builds templates in (infra/build-vm).
+    # A host that builds in VMs and cannot have it keeps the agent it runs, and
+    # that agent its own image. Nothing to do on any other host, or where this
+    # version is already there.
+    build_vm_rc=0
+    build_vm_out=\$(sudo nice -n 19 timeout 1800 bash /opt/platinum/infra/build-vm/build-image.sh --if-used 2>&1) || build_vm_rc=\$?
+    [ -z \"\$build_vm_out\" ] || printf '%s\\n' \"\$build_vm_out\" | tail -40 | sed 's/^/    /'
+    if [ \"\$build_vm_rc\" != 0 ]; then
+      echo \"    GATE FAIL: no builder image (see above); the host agent was not replaced\"; exit 42
+    fi
+    # -- END build-vm --
+
     # Repair incomplete running-kernel module packages before the first agent
     # restart. The restart installs audit-mode counters with the current binary.
     # Promotion reads those counters only after VM recovery passes below.
@@ -833,6 +858,13 @@ for H in "${HOSTS[@]}"; do
     echo \"\$restart_epoch\" | sudo tee /run/pt-roll-restart-epoch >/dev/null 2>&1 || true
     pre_ch=\$(ch_pids | grep -c . || true)
     pre_vms=\$(live_vms)
+    # -- BEGIN agent-binary --
+    # The unit's ExecStart=/usr/local/bin/host-agent, in lockstep with the source
+    # tree under /opt/platinum. Only now, with every gate above passed and what it
+    # needs in place: the unit has Restart=always, so a binary put here earlier is
+    # what runs after any crash, also on a host whose roll stopped halfway.
+    sudo mv -f /usr/local/bin/.host-agent.new /usr/local/bin/host-agent
+    # -- END agent-binary --
     sudo systemctl restart platinum-host-agent
     # Wait up to 20s for the unit to come back active (Bun-free Go binary is
     # fast, but recovery probes each VM's api.sock with a 2s timeout).

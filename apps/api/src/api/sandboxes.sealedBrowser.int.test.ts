@@ -375,7 +375,7 @@ dbTest('no sandbox starts from a snapshot of a sealed browser\'s sandbox, taken 
   await pg!`INSERT INTO browser_profiles (id, org_id, name) VALUES (${later}, ${ORG}, 'snapshot-then-sealed')`;
   const marked = await browserSandbox(14, true);
   const sealedLater = await browserSandbox(15, false, later);
-  const plain = await browserSandbox(16, false, later.replace(/.$/, '0'));
+  const plain = await browserSandbox(16, false, `bpf_${ulid()}`);
   const snap = async (sandboxId: string) => {
     const id = `snap_${ulid()}`;
     await pg!`INSERT INTO snapshots (id, sandbox_id, kind, host_id, manifest_key, manifest_signature, size_bytes, unique_bytes)

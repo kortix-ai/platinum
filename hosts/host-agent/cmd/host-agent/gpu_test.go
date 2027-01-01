@@ -30,6 +30,8 @@ func newGPUTree(t *testing.T) *gpuTree {
 	t.Setenv("PT_GPU_SCRUB_CMD", "")
 	prevRoot := dataRoot
 	dataRoot = g.root // the devices' locks
+	prevScrub := scrubGPUInVM
+	scrubGPUInVM = func(*gpuDevice, *os.File) error { return nil } // gpu_scrub_vm_test.go has the real one
 	prev := []any{gpuSysfs, gpuVFIODir, gpuProcRoot, gpuGroupBusy, gpuPoll, gpuRetryPause, gpuDevices}
 	gpuLaunchErr = nil
 	prevRead, prevWrite := chACLRead, chACLWrite
@@ -55,7 +57,7 @@ func newGPUTree(t *testing.T) *gpuTree {
 		})
 		gpuSysfs, gpuVFIODir, gpuProcRoot = prev[0].(string), prev[1].(string), prev[2].(string)
 		gpuGroupBusy, gpuPoll, gpuRetryPause = prev[3].(func(string) bool), prev[4].(time.Duration), prev[5].(time.Duration)
-		gpuDevices, dataRoot = prev[6].([]*gpuDevice), prevRoot
+		gpuDevices, dataRoot, scrubGPUInVM = prev[6].([]*gpuDevice), prevRoot, prevScrub
 		chACLRead, chACLWrite, gpuLaunchErr = prevRead, prevWrite, nil
 	})
 	for _, d := range []string{"/sys/bus/pci/drivers/vfio-pci", "/sys/bus/pci/drivers/nvidia", "/vfio", "/proc"} {
@@ -214,6 +216,7 @@ func TestGPUReleaseResetsBeforeReuse(t *testing.T) {
 	// A launch that names the device but has not opened it yet counts as well.
 	g.must(os.MkdirAll(g.root+"/proc/77", 0o755))
 	g.must(os.WriteFile(g.root+"/proc/77/cmdline", []byte("setpriv\x00--api-socket\x00/d/vms/sbx_a/api.sock\x00--device\x00path="+gpuPath(gpuA)+"\x00"), 0o644))
+	time.Sleep(50 * time.Millisecond) // a look at /proc that began before it is over
 	g.hold("1", false)
 	time.Sleep(50 * time.Millisecond)
 	if g.wasReset(gpuA) {
@@ -451,9 +454,9 @@ func TestGPUSweepEndsATrackedVMThatIsGone(t *testing.T) {
 	})
 }
 
-// A hypervisor that answers recovery's probe and exits before the /proc scan is
-// not adopted: its entry would have no death-watcher and keep the GPU for good.
-func TestGPURecoverySkipsAVMThatExitedAfterItsProbe(t *testing.T) {
+// A hypervisor can answer recovery's probe and be gone before anybody looks at it
+// again. Whoever watches an adopted VM finds that, and its GPU does not stay with it.
+func TestGPUOfAVMThatExitedAfterItsProbeIsFree(t *testing.T) {
 	g := newGPUTree(t)
 	resetIPState(t)
 	g.device(gpuA, "0x030200", "1", "vfio-pci", "flr")
@@ -475,10 +478,10 @@ echo '{"state":"Running","config":{"net":[{"tap":"pt-tap-1","mac":"02:42:00:00:0
 	}
 	g.must(os.Remove(bin + "/ch-remote.asked"))
 	g.must(os.RemoveAll(g.root + "/proc/41"))
+	setBootRetrying("sbx_exits", true) // no report to a control plane
+	defer setBootRetrying("sbx_exits", false)
 	recoverRunningVMs()
-	if _, there := tracked("sbx_exits"); there {
-		t.Fatal("a VM that is gone was adopted")
-	}
+	waitGPU(t, "its VM untracked", func() bool { _, there := tracked("sbx_exits"); return !there })
 	reapLeakedGPUs()
 	waitGPU(t, "its GPU free", func() bool { return gpuStateOf(gpuA) == "free" })
 }
@@ -707,7 +710,7 @@ func TestGPUFixtureIgnoresTheMachine(t *testing.T) {
 	g := newGPUTree(t)
 	g.device(gpuA, "0x030200", "1", "vfio-pci", "flr")
 	startGPUs()
-	waitGPU(t, "A free, unscrubbed", func() bool { return gpuStateOf(gpuA) == "free" })
+	waitGPU(t, "A free", func() bool { return gpuStateOf(gpuA) == "free" })
 }
 
 // Many sandboxes racing for few devices: no device is ever in two hands.
