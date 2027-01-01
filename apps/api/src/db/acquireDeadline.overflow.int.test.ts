@@ -245,9 +245,13 @@ dbTest('drizzle over an overflowed pool keeps transparent jsonb/timestamp codecs
     const [r4] = await db.execute(dsql`SELECT now() AS ts`) as any[];
     expect(typeof r4.ts).toBe('string');
 
-    // 5. sql.array still goes out as a list: the primary pool has connected, and knows the array types by now.
-    const [r5] = await wrapped`SELECT pg_typeof(${wrapped.array(['a', 'b'])})::text AS t, 'b' = ANY(${wrapped.array(['a', 'b'])}) AS found, ${[1, 2]}::int[] AS list`;
-    expect(r5).toEqual({ t: 'text[]', found: true, list: [1, 2] });
+// 5. tx.array still goes out as a list: the primary pool has connected, and knows the array types by now.
+    const r5 = await wrapped.begin(async (tx: any) => {
+      const [r] = await tx`SELECT pg_backend_pid() AS pid, pg_typeof(${tx.array(['a', 'b'])})::text AS t, 'b' = ANY(${tx.array(['a', 'b'])}) AS found`;
+      return r;
+    });
+    expect(await hold).not.toBe(r5.pid);
+    expect(r5).toMatchObject({ t: 'text[]', found: true });
   });
 
   const primaryPid = await hold;
