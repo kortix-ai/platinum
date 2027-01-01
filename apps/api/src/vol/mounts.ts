@@ -16,7 +16,7 @@ import { newMountId, VOLUME_ID_RE, normalizeSubdir, validateGuestMountPath, volu
 import { commitById, mergeInputsLive, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { subPathImageMaxBytes } from './limits';
 import { growOnDemand, liveVolumeWhere, resolveRef, resolveVolume, volumeFormat, VOL_FORMAT_CHUNKED } from './service';
-import { canMoveMount, detachHalfDone, detachIsHalfDone, guardedMountUpdate, halfDetached, HOST_LOSABLE_STATES, isMountState, type MountState } from './volumeMountState';
+import { canMoveMount, detachHalfDone, detachIsHalfDone, detachOf, guardedMountUpdate, halfDetached, HOST_LOSABLE_STATES, isMountState, type MountState } from './volumeMountState';
 import { clearSubCurrent, DRIVE_SYNC_MIN_VOL_V } from './driveSync';
 import { createPhaseClock, type PhaseClock } from '../createPhaseClock';
 import type { CommitRef } from './format';
@@ -3396,8 +3396,7 @@ export async function markUnflushedOnDelete(hostId: string, sandboxId: string, l
  * it (a detach that was not half done may have come to nothing).
  */
 async function detachRequested(m: MountRow, ex: Tx = db, half = false): Promise<boolean> {
-  if (!m.commandId) return false;
-  const [cmd] = await ex.execute(sql`SELECT op, payload, result FROM host_commands WHERE id = ${m.commandId}`) as any[];
+  const cmd = m.commandId ? await detachOf(ex, m.commandId) : null;
   return cmd?.op === 'volume.unmount' && (!half || detachHalfDone(cmd));
 }
 

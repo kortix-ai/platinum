@@ -395,13 +395,15 @@ export async function onShareCommandComplete(cmd: Cmd, body: Completion): Promis
     return;
   }
   if (cmd.op === SHARE_DETACH_OP) {
+    // Only while the mount still names this detach (volumeMountState.ts detachOf).
+    const own = and(eq(volumeMounts.id, mountId), eq(volumeMounts.commandId, cmd.id), isNull(volumeMounts.unmountedAt));
     if (body.status !== 'done') {
       // Busy (files open in the guest) or refused: still served.
       await db.update(volumeMounts).set({ state: 'mounted', commandId: null, error: body.errorMessage ?? r.code ?? null, updatedAt: now })
-        .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'unmounting')));
-      notifyVol(mountKey(mountId));
-      return;
+        .where(and(own, eq(volumeMounts.state, 'unmounting')));
+    } else {
+      await db.update(volumeMounts).set({ state: 'unmounted', unmountedAt: now, updatedAt: now, error: null }).where(own);
     }
-    await endAttachment(mountId, 'unmounted', null);
+    notifyVol(mountKey(mountId));
   }
 }
