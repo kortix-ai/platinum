@@ -42,11 +42,11 @@ const NOT_GIVEN = { status: 409, cache: 'no-store', body: { error: 'the login of
 const NOBODY = { status: 404, cache: 'no-store', body: { error: 'no such build', code: 'not_found' } };
 
 /** An app with a login, and its build, which goes on until it is told to end. */
-async function building(password = 'pass', from?: string) {
+async function building(password = 'pass', from?: string, image = IMAGE) {
   rig.builds.set('*', { ms: 1e9 });
   const slug = rig.slug();
   const id = from ?? (await rig.call('POST', '/', { slug, port: 8080 })).body.id as string;
-  if (!from) { await pg`UPDATE apps SET source = ${pg.json({ kind: 'image', image: IMAGE })} WHERE id = ${id}`; await login(id, 'robot', password); }
+  if (!from) { await pg`UPDATE apps SET source = ${pg.json({ kind: 'image', image })} WHERE id = ${id}`; await login(id, 'robot', password); }
   const d = (await rig.call('POST', `/${id}/deploy`)).body.deployment.id as string;
   const template = await rig.until('the build', async () => (await rig.release(d)).template_id as string | null);
   return { id, d, template };
@@ -150,21 +150,38 @@ dbTest('a login that cannot be read any more: the host is told so, and the owner
   await remove(a.id);
 });
 
-dbTest('back to a release whose login was dropped: the app has none, and an image that must be built again is not pulled without', async () => {
-  const a = await building();
+const DIGEST = `R.example.com/acme/web@sha256:${'a'.repeat(64)}`;
+/** An app that went live from `image` with a login, then from another one without, and has the first one's image no more. */
+async function droppedLogin(image: string) {
+  const a = await building('pass', undefined, image);
   rig.builds.set('*', { ms: 0 });
   const first = await rig.ended(a.d);
-  expect([first.status, first.source]).toEqual(['live', { kind: 'image', image: IMAGE, username: 'robot' }]);
-  const moved = await rig.call('PATCH', `/${a.id}`, { source: { kind: 'image', image: 'other.example.com/acme/web:1' } });
+  expect([first.status, first.source]).toEqual(['live', { kind: 'image', image, username: 'robot' }]);
+  const moved = await rig.call('PATCH', `/${a.id}`, { source: OTHER });
   expect((await rig.ended(moved.body.deployment?.id ?? (await rig.call('POST', `/${a.id}/deploy`)).body.deployment.id)).status).toBe('live');
-  expect((await rig.app(a.id)).source).toEqual({ kind: 'image', image: 'other.example.com/acme/web:1' });
+  await rig.settled(a.id);
+  expect((await rig.app(a.id)).source).toEqual(OTHER);
   await pg`UPDATE templates SET state = 'failed' WHERE id = ${first.template_id}`;
-  const builds = async () => (await pg`SELECT count(*)::int AS n FROM templates WHERE org_id = ${rig.org}`)[0]!.n;
+  const builds = async () => (await pg`SELECT count(*)::int AS n FROM templates WHERE org_id = ${rig.org}`)[0]!.n as number;
   const before = await builds();
-  const back = await rig.ended((await rig.call('POST', `/${a.id}/rollback`, { to_release: first.seq })).body.deployment.id);
-  expect(back.error).toMatchObject({ code: 'build_failed', message: `the login for ${NAME} was removed from the app`, hint: expect.stringMatching(SAY_HOW) });
-  expect([await builds(), (await rig.app(a.id)).source]).toEqual([before, { kind: 'image', image: IMAGE }]);
-  await remove(a.id);
+  const back = await rig.call('POST', `/${a.id}/rollback`, { to_release: first.seq });
+  return { id: a.id, back, made: async () => await builds() - before };
+}
+const OTHER = { kind: 'image', image: 'other.example.com/acme/web:1' };
+
+dbTest('back to a release whose login was dropped: an image named by its digest would be built again, is not pulled without the login, and the owner reads how to give it', async () => {
+  const { id, back, made } = await droppedLogin(DIGEST);
+  expect((await rig.ended(back.body.deployment.id)).error).toMatchObject({ code: 'build_failed', message: `the login for ${NAME} was removed from the app`, hint: expect.stringMatching(SAY_HOW) });
+  expect([await made(), (await rig.app(id)).source]).toEqual([0, { kind: 'image', image: DIGEST }]);
+  await remove(id);
+});
+
+dbTest('and one named by a tag is not built again with a login either, so its owner is not told to give one', async () => {
+  const { id, back, made } = await droppedLogin(IMAGE);
+  expect([back.status, back.body.code]).toEqual([409, 'restore_refused']);
+  expect(back.body.error).toContain('neither its VM nor its image is left');
+  expect([await made(), (await rig.app(id)).source]).toEqual([0, OTHER]);
+  await remove(id);
 });
 
 dbTest('only a host that can pull with a login gets it, and one that lost the ability is not chosen', async () => {
