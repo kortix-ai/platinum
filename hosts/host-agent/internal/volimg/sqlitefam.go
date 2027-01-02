@@ -6,6 +6,8 @@ import (
 	"encoding/binary"
 	"errors"
 	"io"
+	"maps"
+	"slices"
 	"strings"
 )
 
@@ -208,7 +210,8 @@ func SQLiteUndoes(db, journal SQLiteFile) (bool, error) {
 	if v.nPages*int64(v.pageSize) != db.Size() {
 		return true, nil
 	}
-	for pg := range v.over {
+	// In their order: in any other, the same blocks are read again and again.
+	for _, pg := range slices.Sorted(maps.Keys(v.over)) {
 		if err := read(pg); err != nil {
 			return false, err
 		}

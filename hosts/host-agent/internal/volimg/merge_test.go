@@ -2,6 +2,7 @@ package volimg
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"reflect"
@@ -660,6 +661,50 @@ func TestDriveMergeRules(t *testing.T) {
 			}
 			if g, w := normReports(skip), tc.skipped; fmt.Sprint(g) != fmt.Sprint(w) {
 				t.Fatalf("skipped got %v want %v", g, w)
+			}
+		})
+	}
+}
+
+// A journal's removal that cannot be judged is taken where the volume still has
+// what the job started from, and left out where it has not, or where that is not
+// to be read. A read that fails fails the job.
+func TestMergeOfAJournalsRemovalThatCannotBeJudged(t *testing.T) {
+	outage := errors.New("connection reset")
+	for _, c := range []struct {
+		name string
+		same bool
+		err  error
+		want spec
+	}{
+		{"the same content", true, nil, spec{"x.db": "f:S"}},
+		{"another writer's", false, nil, spec{"x.db": "f:H"}},
+		{"a file that is not read", false, ErrUnsupportedExt4, spec{"x.db": "f:H"}},
+		{"an outage", false, outage, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx, st := context.Background(), NewMemStore()
+			h := NewHeadView(buildIndex(t, st, spec{"x.db": "f:H"}))
+			b, m := buildIndex(t, st, spec{"x.db": "f:S", "x.db-journal": "f:S"}), buildIndex(t, st, spec{"x.db": "f:S"})
+			changes, err := Diff(ctx, b, m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = PlanJobOpts(ctx, h, b, m, changes, "", PlanOpts{KeepBoth: true, SideVid: vidOf("S"),
+				SameSQLiteHead: func(context.Context, SQLiteEntries, SQLiteEntries) (bool, error) { return c.same, c.err },
+				SQLiteCommit:   func(context.Context, SQLiteEntries, SQLiteEntries) (bool, error) { return false, ErrSQLiteUnknown }})
+			if c.want == nil {
+				if !errors.Is(err, outage) {
+					t.Fatalf("PlanJobOpts = %v, want %v", err, outage)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := flatten(t, h)
+			if delete(got, ""); !reflect.DeepEqual(got, c.want) {
+				t.Errorf("head has %v, want %v", got, c.want)
 			}
 		})
 	}
