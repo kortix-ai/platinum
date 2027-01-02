@@ -169,6 +169,82 @@ dbTest('and before a deploy\'s VM is made: the deploy fails and says so; a live 
   await remove(a.id);
 });
 
+/** The app's VMs made so far, those deleted since included. */
+const made = async (id: string) => Number((await pg`SELECT count(*) AS n FROM sandboxes WHERE metadata->>'app_id' = ${id}`)[0]!.n);
+const lose = (vm: string) => pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${vm}`;
+const waiting = (id: string) => pg`SELECT error FROM app_vms WHERE app_id = ${id} AND sandbox_id IS NULL AND state = 'starting'`.then((r) => r.filter((v) => v.error?.includes(MAY_SPEND.organization)).length);
+
+dbTest('the only VM that serves is lost while three more wait for the limit: one brings the app back, and the three wait on', async () => {
+  const worker = await import('./worker'), a = await live();
+  const [one] = await on(a.id, 1), { roomMs } = worker.TUNING;
+  worker.TUNING.roomMs = 100;
+  let lift: (() => Promise<void>) | null = null;
+  worker.__setAppsPauseForTests(async (at) => { if (at === 'vm:asked') lift ??= await spent('organization', a.d); });
+  try {
+    await patch(a.id, { replicas: 4 });
+    await rig.until('three to wait', async () => await waiting(a.id) === 3);
+    const before = await made(a.id);
+    await lose(one!);
+    await rig.until('the app to be back', async () => { await monitorPass(); const [v] = await rig.vms(); return v && v.id !== one && (await rig.visit(a.slug)).status === 200; });
+    await rig.until('three to wait again', async () => await waiting(a.id) === 3);
+    await Bun.sleep(600);
+    expect([await made(a.id) - before, (await rig.vms()).length, await waiting(a.id)]).toEqual([1, 1, 3]);
+    await lift!();
+    await on(a.id, 4);
+  } finally { worker.__setAppsPauseForTests(null); worker.TUNING.roomMs = roomMs; await (lift as any)?.(); }
+  await remove(a.id);
+});
+
+for (const when of ['before', 'while'] as const) {
+  dbTest(`the live release is started again for an app that wants three, its limit reached ${when} its VMs are made: it comes back with one`, async () => {
+    const worker = await import('./worker'), a = await live();
+    const [one] = await on(a.id, 1), { roomMs } = worker.TUNING, before = await made(a.id);
+    worker.TUNING.roomMs = 100;
+    let lift: (() => Promise<void>) | null = null;
+    worker.__setAppsPauseForTests(async (at) => { if (at === (when === 'before' ? 'boot:begun' : 'vm:asked')) lift ??= await spent('organization', a.d); });
+    try {
+      if (when === 'before') lift = await spent('organization', a.d);
+      await pg`UPDATE apps SET replicas = 3 WHERE id = ${a.id}`;
+      await lose(one!);
+      await monitorPass();
+      await rig.until('the app to be back', async () => (await rig.app(a.id)).current_deployment_id !== a.d && (await rig.visit(a.slug)).status === 200);
+      await rig.until('two to wait', async () => await waiting(a.id) === 2);
+      await Bun.sleep(600);
+      const [d] = await pg`SELECT restore_of, status FROM app_deployments WHERE app_id = ${a.id} AND id <> ${a.d}`;
+      expect([d, await made(a.id) - before, (await rig.vms()).length]).toEqual([{ restore_of: a.d, status: 'live' }, 1, 1]);
+      await lift!();
+      await on(a.id, 3);
+      expect(await releases(a.id)).toBe(2);
+    } finally { worker.__setAppsPauseForTests(null); worker.TUNING.roomMs = roomMs; await (lift as any)?.(); }
+    await remove(a.id);
+  });
+}
+
+dbTest('a restart does not wait for a VM that waits for the limit: those that serve go down one at a time', async () => {
+  const worker = await import('./worker'), a = await live({ replicas: 2 });
+  const both = await on(a.id, 2), { roomMs } = worker.TUNING;
+  worker.TUNING.roomMs = 100;
+  let lift: (() => Promise<void>) | null = null;
+  worker.__setAppsPauseForTests(async (at) => { if (at === 'vm:asked') lift ??= await spent('organization', a.d); });
+  try {
+    await patch(a.id, { replicas: 3 });
+    await rig.until('the third to wait', async () => await waiting(a.id) === 1);
+    let mostDown = 0, looking = true;
+    const looks = (async () => { while (looking) { mostDown = Math.max(mostDown, (await rig.vms()).filter((v) => v.state !== 'running').length); await Bun.sleep(5); } })();
+    expect((await rig.call('POST', `/${a.id}/restart`)).status).toBe(202);
+    await rig.until('both to have been restarted', async () => {
+      await monitorPass();
+      const [{ n }] = await pg`SELECT count(DISTINCT sandbox_id)::int AS n FROM host_commands WHERE sandbox_id = ANY(${both}) AND op = 'sandbox.stop'` as any;
+      return n === 2 && (await pg`SELECT 1 FROM app_vms WHERE app_id = ${a.id} AND state = 'serving' AND restart IS NULL AND health = 'healthy'`).length === 2;
+    }, 20_000).finally(() => { looking = false; });
+    await looks;
+    expect([mostDown, await waiting(a.id), (await rig.vms()).map((v) => v.id).sort()]).toEqual([1, 1, [...both].sort()]);
+    await lift!();
+    await on(a.id, 3);
+  } finally { worker.__setAppsPauseForTests(null); worker.TUNING.roomMs = roomMs; await (lift as any)?.(); }
+  await remove(a.id);
+});
+
 dbTest('behind a pooler, or where it does not see its own name, nobody can tell: no', async () => {
   const { olderRuns } = await import('./vms'), { db } = await import('../db/client'), { drizzle } = await import('drizzle-orm/postgres-js');
   expect(await olderRuns()).toBe(false);

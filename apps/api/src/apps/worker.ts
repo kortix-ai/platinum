@@ -333,12 +333,6 @@ async function appOf(d: DeploymentRow, ex: Pick<typeof db, 'select'> = dbGlobal)
 
 // ── the steps ─────────────────────────────────────────────────────────────
 
-/**
- * Why no VM may be made for this release now, or null. The request it comes of was checked when it was made, and its VM
- * can be made much later. What starts the live release again brings back what ran, and is not asked.
- */
-const spendStops = (d: DeploymentRow) => (d.status !== 'live' && d.restoreOf && !d.rollbackOf ? null : spendRefusal(d.orgId, d.createdBy));
-
 /** What a step asks for next: to run again after this long, or nothing (null). */
 type Next = number | null;
 
@@ -633,7 +627,8 @@ async function release(c: Claim, app: AppRow): Promise<Next> {
   if (!c.d.releaseSandboxId) {
     const refused = (why: string) => end(c, 'failed', { code: 'release_failed', message: `the release command's VM could not start: ${why}`, hint: notStarted });
     if (late && c.d.errorMessage) return refused(c.d.errorMessage);
-    const stops = await spendStops(c.d);
+    // Checked when the deploy was asked for, which can be much earlier. So for its VMs (advance).
+    const stops = await spendRefusal(c.d.orgId, c.d.createdBy);
     if (stops) throw refusalOf({ ...stops, retryAfterS: null }, 'release_failed');
     let id: string;
     try { id = await on.createReleaseVm(app, c.d, cfg); }
@@ -794,10 +789,11 @@ const NOT_APART = 'The VMs of this release were to run on different hosts, and o
 
 /**
  * One step of one VM: make it, see that it runs, ask it for its health path. `of`: how many VMs its release has.
- * `beside`: others of the live release serve, so this one is an extra, and waits for as long as nothing more may be spent.
+ * `back`: the app has no VM, and this one brings it back: it is made whatever may be spent. Only one is at a time; the
+ * app's others wait for as long as nothing more may be spent, and a deploy of anything else ends.
  * Throws what makes it impossible now (NotYet), or for good (Refused).
  */
-async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow, of: number, beside = false): Promise<Look> {
+async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow, of: number, back: boolean): Promise<Look> {
   // Since this began: for a try that had to wait for its turn, since that came.
   const spent = () => Date.now() - Math.max(v.stateAt.getTime(), v.nextRestartAt?.getTime() ?? 0);
   const to = async (patch: Parameters<typeof setVm>[1]) => { const n = await setVm(v, patch); if (!n) throw new VmNotWanted(); return n; };
@@ -810,14 +806,14 @@ async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow, of: 
       if (!waits && late() && c.d.errorMessage) return refused(c.d.errorMessage);
       let sandboxId: string;
       await pause('vm:asked', c.d);
-      const stops = c.d.status !== 'live' || beside ? await spendStops(c.d) : null;
-      if (stops && c.d.status !== 'live') throw refusalOf({ ...stops, retryAfterS: null }, 'boot_failed');
+      const stops = back ? null : await spendRefusal(c.d.orgId, c.d.createdBy);
+      if (stops && !waitsForRoom(c.d, app)) throw refusalOf({ ...stops, retryAfterS: null }, 'boot_failed');
       if (stops) {
         // Its time to start begins when it may.
         await to({ stateAt: sql`now()` });
-        const note = `\n[platinum] Another VM of this app waits, and those that serve go on: ${stops.body.error}.\n`;
+        const note = `\n[platinum] Another VM of this app waits: ${stops.body.error}.\n`;
         if (v.error !== stops.body.error) await c.whileOurs(async (tx) => { if (!await logHas(tx, c.d.id, note)) await appendLog(tx, c.d.id, note); });
-        throw new NotYet(stops.body.error, TUNING.roomMs);
+        throw new NotYet(stops.body.error, c.d.status === 'live' ? TUNING.roomMs : TUNING.pollMs);
       }
       try { sandboxId = await on.createVm(app, c.d, cfg, v, await keptApart(app, c.d, v, of, HEALTH.maxRecoveries)); }
       catch (e) {
@@ -924,9 +920,12 @@ async function bringUp(c: Claim, app: AppRow): Promise<Next> {
   if (c.d.status === 'booting') { const first = await releaseFirst(c, app); if (first) return first.next; }
   const cfg = releaseConfig(c.d, app);
   await pause('boot:begun', c.d);
-  const rows = await withVms(app.id, async (tx, a) => layOut(tx, a, await c.hold(tx), TUNING.drainMs));
+  // What the app runs comes back with one VM while no more may be spent: the others are for once it is live (tend).
+  const comesBack = waitsForRoom(c.d, app), one = comesBack && replicasOf(app, c.d) > 1 && !!await spendRefusal(c.d.orgId, c.d.createdBy);
+  const rows = await withVms(app.id, async (tx, a) => layOut(tx, a, await c.hold(tx), TUNING.drainMs, one ? 1 : undefined));
   if (!rows) throw new NotOurs();
-  const looks = await Promise.allSettled(rows.map((v) => advance(c, app, cfg, v, rows.length)));
+  const none = comesBack && !rows.some((v) => v.sandboxId);
+  const looks = await Promise.allSettled(rows.map((v, i) => advance(c, app, cfg, v, rows.length, none && i === 0)));
   const thrown = looks.flatMap((l) => (l.status === 'rejected' ? [l.reason] : []));
   const done = looks.flatMap((l) => (l.status === 'fulfilled' ? [l.value] : []));
   if (thrown.some((e) => e instanceof VmNotWanted)) throw new NotOurs();
@@ -1056,12 +1055,15 @@ async function tend(c: Claim, app: AppRow): Promise<Next> {
   const own = rows.filter((v) => v.deploymentId === c.d.id && v.state !== 'draining'), none = !own.some((v) => v.state === 'serving' && !v.unhealthySince);
   // How many can be made now: one for each free place. While none serves, one more than that is let on its way.
   let free = Math.min(Math.max(0, own.length - held) + (none ? 1 : 0), own.length + TUNING.maxExtra - held) - own.filter((v) => v.sandboxId).length;
+  let back = !own.some((v) => v.sandboxId);
   const looks = await Promise.allSettled(own.filter((v) => v.state !== 'serving').map(async (v) => {
     if (v.restarts >= HEALTH.maxRecoveries && !v.sandboxId) return; // given up on until its owner acts
     if (v.nextRestartAt && !v.sandboxId && v.nextRestartAt.getTime() > now) return void wait.push(v.nextRestartAt.getTime() - now);
     if (!v.sandboxId && free-- < 1) return; // the ones that hold a place are looked at again
+    const first = back;
+    back = false; // before anything is waited for: the others are looked at side by side with it
     let look: Look;
-    try { look = await advance(c, app, cfg, v, own.length, own.some((o) => o.state === 'serving')); }
+    try { look = await advance(c, app, cfg, v, own.length, first); }
     catch (e) {
       if (e instanceof VmNotWanted) return void wait.push(TUNING.pollMs);
       if (e instanceof NotYet) { await setVm(v, { error: storable(e.message, c.d) }); return void wait.push(e.retryMs); }

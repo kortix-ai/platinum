@@ -42,6 +42,7 @@ import { platformLine, type Wrong } from './platformLines';
 import type { AppMetricPoint } from './schema';
 import { autoscale } from './autoscale';
 import { sleepMinutesOf } from './sleep';
+import { spendRefusal } from './spend';
 import { COLD_RESTART, RESTARTING, isRestarting, passes, refreshAppState, refreshAppStates, type AppRow, type DeploymentRow } from './state';
 import { RUNTIME, agree, perVmOf, replaceVm, repoint, runtimePatch, unsettled, vmsAndSample, vmsNow, vmsOf, withHealth, withVms, type VmPatch, type VmRow } from './vms';
 import { appRouteChanged } from '../previewRouteCache';
@@ -393,7 +394,7 @@ async function step(app: AppRow, d: DeploymentRow, v: Vm, vm: VmState, rows: VmR
     }
     if (v.restart !== 'cold') return { took: false };
     // One without its program serves nobody: it waits for no other's turn.
-    if (!lost && (!itsTurn(v, rows) || !itsTurn(v, await vmsNow(v.appId)))) return { took: false, waits: true };
+    if (!lost && (!await isNext(app, d, v, rows) || !await isNext(app, d, v, await vmsNow(v.appId)))) return { took: false, waits: true };
     const r = await stopCold(app, d, v.sandboxId, 'up');
     if (r === 'asked' || r === NOT_OURS) return { took: true };
     // Or it is going down by itself, with its memory: then it is woken to be stopped without.
@@ -425,6 +426,9 @@ async function step(app: AppRow, d: DeploymentRow, v: Vm, vm: VmState, rows: VmR
 const itsTurn = (v: Vm, rows: VmRow[]): boolean => !rows.some((o) => o.id !== v.id && o.deploymentId === v.deploymentId && (o.state === 'serving'
   ? o.restart === 'start' || o.restart === 'check' || (o.restart === 'cold' && o.id < v.id)
   : o.state !== 'draining' && (o.sandboxId !== null || o.restarts < HEALTH.maxRecoveries)));
+/** The same, but for those that have no VM while no more may be spent: nobody knows when they will (worker.ts advance), and the restart does not wait for it. */
+const isNext = async (app: AppRow, d: DeploymentRow, v: Vm, rows: VmRow[]): Promise<boolean> =>
+  itsTurn(v, rows) || (itsTurn(v, rows.filter((o) => o.sandboxId)) && !!await spendRefusal(app.orgId, d.createdBy));
 
 /**
  * Do now what the next health passes would for an app its owner just stopped,
@@ -435,7 +439,7 @@ export async function carryOut(appId: string): Promise<LoopbackResult | null> {
   type Move = { again: boolean; refused?: LoopbackResult };
   const moveVm = async (app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], first: boolean): Promise<Move> => {
     // Of several only the one whose turn it is is asked about; what it did shows in the rows the next time.
-    if (!app.stoppedAt && !first && at.perVm && (!isRestarting(at.restart) || (at.restart === 'cold' && !itsTurn(at, rows)))) return { again: isRestarting(at.restart) };
+    if (!app.stoppedAt && !first && at.perVm && (!isRestarting(at.restart) || (at.restart === 'cold' && !await isNext(app, d, at, rows)))) return { again: isRestarting(at.restart) };
     const v = (await look(app, at.id))?.v;
     if (!v) return { again: false };
     const vm = await on.vmState(v.sandboxId);

@@ -291,12 +291,13 @@ async function surplus(tx: Tx, rows: VmRow[], n: number): Promise<string[]> {
  * The live release's second VM changes who decides (above),
  * and so does being down to one with no other row left; it waits for as long as a
  * control plane that cannot tell still runs. `d` as the caller holds it. Returns
- * the release's rows.
+ * the release's rows. `most`: one on its way gets no more than this for now, and
+ * gives up the rows over it that have no VM.
  */
-export async function layOut(tx: Tx, app: AppRow, d: DeploymentRow, drainMs: number): Promise<VmRow[]> {
+export async function layOut(tx: Tx, app: AppRow, d: DeploymentRow, drainMs: number, most = Infinity): Promise<VmRow[]> {
   const all = await vmsOf(tx, app, drainMs);
   let mine = all.filter((r) => r.deploymentId === d.id && r.state !== 'draining');
-  let want = replicasOf(app, d);
+  let want = Math.min(replicasOf(app, d), most);
   const live = d.id === app.currentDeploymentId;
   if (want > 1 && mine.length < want && !all[0]?.perVm && await olderRuns(tx) !== false) want = Math.max(1, mine.length);
   const now = async () => (await rowsOf(tx, app.id)).filter((r) => r.deploymentId === d.id && r.state !== 'draining');
@@ -311,7 +312,12 @@ export async function layOut(tx: Tx, app: AppRow, d: DeploymentRow, drainMs: num
       { id: i === 0 && first ? firstVmId(d) : `avm_${ulid()}`, appId: app.id, deploymentId: d.id })));
     return now();
   }
-  if (!live) return mine;
+  if (!live) {
+    const empty = mine.filter((r) => !r.sandboxId), over = empty.slice(Math.max(0, most - (mine.length - empty.length)));
+    if (!over.length) return mine;
+    await tx.delete(appVms).where(inArray(appVms.id, over.map((r) => r.id)));
+    return now();
+  }
   if (mine.length > want) {
     const go = await surplus(tx, mine, mine.length - want);
     await drain(tx, sql`${appVms.id} IN (${sql.join(go.map((id) => sql`${id}`), sql`, `)})`, drainMs);
