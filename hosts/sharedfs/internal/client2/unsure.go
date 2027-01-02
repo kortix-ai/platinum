@@ -234,11 +234,12 @@ func (c *Client) final(at time.Time) time.Time { return at.Add(c.cfg.ReqTimeout 
 
 // onlyIfDone asks what became of req, and does nothing else. A request
 // that metad has done is answered as it was then, whatever comes with its id now.
-// This one can not be done (no list has that name): ESTALE. But req may be done
-// later, until metad has ended what it began before the deadline (lateCommit). A save
-// does no harm then, the same bytes in the same place; an append is there twice.
+// Else metad notes that it was not (Void), and refuses a copy that is still on its
+// way, however late it comes: ESTALE. A metad that does not know Void refuses this one
+// (no list has that name), but may do req later, until it has ended what it began
+// before the deadline (lateCommit): an append would be there twice then.
 func onlyIfDone(req wire2.Req) wire2.Req {
-	return wire2.Req{Op: wire2.OPublish, Ino: req.Ino, ID: req.ID, First: req.First,
+	return wire2.Req{Op: wire2.OPublish, Ino: req.Ino, ID: req.ID, First: req.First, Void: true,
 		Size: 1, BaseRoot: "-", Patch: []wire2.PatchEnt{{}}}
 }
 

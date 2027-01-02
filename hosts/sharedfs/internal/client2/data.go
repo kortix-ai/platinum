@@ -2360,7 +2360,7 @@ func (fd *fileData) resolveUnknown() syscall.Errno {
 	case syscall.ESTALE, syscall.EFBIG:
 		// never committed (a committed request returns its stored
 		// result): the bytes are still pending and go out again
-		if ask && r != nil && r.Resent && at.Before(fd.unkFinal) {
+		if ask && r != nil && r.Resent && !r.Void && at.Before(fd.unkFinal) {
 			return syscall.ETIMEDOUT // but it may still be
 		}
 		fd.unk = nil

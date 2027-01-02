@@ -1228,6 +1228,9 @@ func (c *txc) publish() (*wire2.Resp, error) {
 	if in.Type != "f" {
 		return nil, fail(wire2.EISDIR, "publish to non-file")
 	}
+	if r.Void { // no record of the request it asks for: this is the record
+		return &wire2.Resp{Errno: wire2.ESTALE, Detail: "not done, and never will be", Void: true}, nil
+	}
 	if r.BaseVer != 0 && r.BaseVer != in.Ver {
 		// the loser's next try needs the current value: answer it (no
 		// getattr round trip, no second read of a hot inode)

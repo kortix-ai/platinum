@@ -323,7 +323,12 @@ type Req struct {
 	// the current chunk by metad. The size becomes max(current size, Size).
 	// Mounts writing disjoint ranges of one chunk all keep their bytes, one
 	// round trip each. Older metads answer EINVAL (nothing done).
-	Merge  bool   `json:"mg,omitempty"`
+	Merge bool `json:"mg,omitempty"`
+	// Void (publish): do nothing. If there is a record of this id, it is the answer.
+	// Else ESTALE, and metad keeps a record that says so (Resp.Void), deleted in its
+	// time as the others: a copy of the request that comes later, however late and to
+	// whichever metad, is not done. Older metads ignore it.
+	Void   bool   `json:"vd,omitempty"`
 	Cursor string `json:"cur,omitempty"`
 	From   int    `json:"from,omitempty"`
 	// Leaves (getchunks): answer the names of the list's leaf blocks
@@ -406,7 +411,9 @@ type Resp struct {
 	Chunks  []string `json:"c,omitempty"`
 	First   uint64   `json:"first,omitempty"`
 	Existed bool     `json:"ex,omitempty"`
-	Stamp   string   `json:"st,omitempty"` // versionstamp of the txn's log entry (mutations)
+	// Void: the request was not done, and never will be (Req.Void)
+	Void  bool   `json:"vd,omitempty"`
+	Stamp string `json:"st,omitempty"` // versionstamp of the txn's log entry (mutations)
 	// Seq: the op's position among the committed ops of a hot-file group
 	// that share Stamp (their events are in this order); 0 otherwise.
 	Seq int `json:"sq,omitempty"`
