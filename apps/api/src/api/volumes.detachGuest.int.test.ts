@@ -129,9 +129,33 @@ dbTest('a Disk that was mounted during a conversion comes off with the command t
   expect(await note('/drives/running')).toContain('chattr -i /drives/running');
   await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${boxes['/drives/stopped']!}`;
   expect(await note('/drives/stopped')).toContain('chattr -i /drives/stopped');
+  // As one word of a shell, whatever the path holds.
+  const odd = "/drives/it's;$(id)";
+  boxes[odd] = (await mountedSandbox(odd)).sbx;
+  await pg`UPDATE volume_mounts SET created_at = now() - interval '1 hour' WHERE mount_path = ${odd}`;
+  expect(await note(odd)).toContain(`chattr -i '/drives/it'\\''s;$(id)' (package`);
   await mount('/drives/after');
   expect(await note('/drives/after')).toBeUndefined();
 }, 30_000);
+
+dbTest('a detach still running after 20 s names the command too: nothing else does once the mount is gone', async () => {
+  const { sbx, mountId } = await mountedSandbox('/drives/slow');
+  await pg`INSERT INTO volume_convert_runs (volume_id, id, org_id, target, state) VALUES (${volId}, ${`vcr_${volId}`}, ${ORG}, 'shared', 'running')
+           ON CONFLICT (volume_id) DO UPDATE SET state = 'running', finished_at = NULL`;
+  const silent = await makeHost(pg, { state: 'ready' });
+  await pg`UPDATE sandboxes SET host_id = ${silent} WHERE id = ${sbx}`;
+  await pg`UPDATE volume_mounts SET host_id = ${silent} WHERE id = ${mountId}`;
+  try {
+    const r = await detach(sbx, '/drives/slow');
+    expect(r.status).toBe(202);
+    expect(((await r.json()) as any).note).toContain('chattr -i /drives/slow');
+  } finally {
+    await pg`UPDATE sandboxes SET host_id = ${hostId} WHERE id = ${sbx}`;
+    await pg`UPDATE volume_mounts SET host_id = ${hostId}, state = 'unmounted', unmounted_at = now() WHERE id = ${mountId}`;
+    await pg`DELETE FROM host_commands WHERE host_id = ${silent}`;
+    await pg`DELETE FROM hosts WHERE id = ${silent}`;
+  }
+}, 40_000);
 
 dbTest('a detach the guest did not answer stays mounted, and the retry sends it again and goes through', async () => {
   const { sbx, mountId } = await mountedSandbox('/drives/me');

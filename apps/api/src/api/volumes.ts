@@ -2056,7 +2056,9 @@ async function closedFolder(m: MountRow, takenOffInGuest: boolean): Promise<{ no
     ? !takenOffInGuest && m.state !== 'pending' && m.state !== 'failed'
     : (await db.execute(sql`SELECT 1 FROM volume_mounts m JOIN volume_convert_runs r ON r.volume_id = m.volume_id
         WHERE m.id = ${m.id} AND (r.finished_at IS NULL OR r.finished_at > m.created_at)`).catch(() => []) as unknown[]).length > 0;
-  return closed ? { note: `${m.mountPath} can still refuse writes (EPERM): the folder was closed so that nothing is written beside the volume. To open it, run as root in the sandbox: chattr -i ${m.mountPath} (package e2fsprogs)` } : {};
+  // To be pasted into a root shell, and whoever mounted the volume chose the path.
+  const path = /^[\w./-]+$/.test(m.mountPath) ? m.mountPath : `'${m.mountPath.replaceAll("'", `'\\''`)}'`;
+  return closed ? { note: `${m.mountPath} can still refuse writes (EPERM): the folder was closed so that nothing is written beside the volume. To open it, run as root in the sandbox: chattr -i ${path} (package e2fsprogs)` } : {};
 }
 
 /**
@@ -2821,7 +2823,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
       // The final commit is still running on the host. The row settles when
       // the command ends (or, if it never reports, via the vol reapers).
       const [row] = await mountsWithNames(eq(volumeMounts.id, m.id));
-      return c.json({ commit: null, mount: row, command_id: cmdId }, 202);
+      return c.json({ commit: null, mount: row, command_id: cmdId, ...await closedFolder(m, true) }, 202);
     }
     // The host's completion ends or parks the row (onVolCommandComplete) only after the command
     // reads done or failed, and not before waiters see it (hosts.ts runs it after the commit,
