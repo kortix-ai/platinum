@@ -3096,22 +3096,6 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
-    "/v1/apps/{id}/deployments/{d}/crons": {
-        parameters: {
-            query?: never;
-            header?: never;
-            path?: never;
-            cookie?: never;
-        };
-        get?: never;
-        put: operations["putV1AppsIdDeploymentsDCrons"];
-        post?: never;
-        delete?: never;
-        options?: never;
-        head?: never;
-        patch?: never;
-        trace?: never;
-    };
     "/v1/billing/limits": {
         parameters: {
             query?: never;
@@ -17204,84 +17188,6 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
-            };
-        };
-    };
-    putV1AppsIdDeploymentsDCrons: {
-        parameters: {
-            query?: never;
-            header?: never;
-            path: {
-                id: string;
-                d: string;
-            };
-            cookie?: never;
-        };
-        requestBody?: {
-            content: {
-                "application/json": {
-                    crons: {
-                        /** @description No other job of the app has it. */
-                        name: string;
-                        /** @description Five fields (minute, hour, day of the month, month, day of the week), or `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`. */
-                        schedule: string;
-                        /** @description The program and its arguments, at most 16 KiB. Not a shell line: for one, ["sh", "-c", line]. */
-                        command: string[];
-                        /** @description A name like `Europe/Berlin`. */
-                        timezone?: string;
-                        timeout_s?: number;
-                    }[];
-                };
-            };
-        };
-        responses: {
-            /** @description OK */
-            200: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": {
-                        /** @description The number of the release. */
-                        release: number;
-                        /** @description Whether they are set now. False: they are once the release is live. */
-                        live: boolean;
-                    };
-                };
-            };
-            /** @description OK */
-            400: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiError"];
-                };
-            };
-            /** @description Unauthorized */
-            401: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content?: never;
-            };
-            /** @description OK */
-            404: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiError"];
-                };
-            };
-            /** @description OK */
-            409: {
-                headers: {
-                    [name: string]: unknown;
-                };
-                content: {
-                    "application/json": components["schemas"]["ApiError"];
-                };
             };
         };
     };
