@@ -1056,9 +1056,10 @@ export class AppsClient {
     },
     /** DELETE /v1/apps/projects/:id — one that still has apps is a 409 `project_has_apps`, with their slugs in the error's body. */
     delete: async (id: string): Promise<{ id: string; deleted: true }> => this.change('DELETE', this.project(id)),
-    /** POST /v1/apps/projects/:id/deploy — deploy the running apps that an edit waits for, each with the code it has. An app that is
-     *  refused does not keep the others back, so look at `refused`: this throws only when it did nothing for the project as a whole. One call asks a
-     *  limited number of apps: with a `next` in the answer, give it as `after` to go on. */
+    /** POST /v1/apps/projects/:id/deploy — deploy the running apps that an edit waits for, each with the code it has. One whose saved
+     *  source is not what it runs is refused (`source_not_live`): deploy it by itself. An app that is refused does not keep the others
+     *  back, so look at `refused`: this throws only when it did nothing for the project as a whole. One call asks a limited number of
+     *  apps: with a `next` in the answer, give it as `after` to go on. */
     deploy: async (id: string, opts: { after?: string } = {}): Promise<AppProjectDeployed> => this.change('POST', `${this.project(id)}/deploy${opts.after ? `?after=${encodeURIComponent(opts.after)}` : ''}`, {}).catch((e) => {
       // Every app refused is a 409 with the same answer.
       if (e instanceof PlatinumError && e.status === 409 && Array.isArray((e.body as Partial<AppProjectDeployed> | null)?.refused)) return e.body as AppProjectDeployed;

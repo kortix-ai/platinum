@@ -267,13 +267,13 @@ describe('the commit is of the source that is deployed', () => {
     const move = async (x: any) => (await rig.call('PATCH', `/${x.id}`, { source: at('next') })).body.deployment.id;
     try {
       // To another branch, and neither release got there.
-      rig.builds.set(`${repo}/repo`, { ms: 20_000 });
+      rig.builds.set(`${repo}/repo`, { ms: 8000 });
       const given = await move(cancelled);
       expect((await rig.call('POST', `/${cancelled.id}/deployments/${given}/cancel`)).status).toBe(200);
       rig.builds.set(`${repo}/repo`, { fail: 'no' });
       expect((await rig.ended(await move(failed))).status).toBe('failed');
       // This one is still on its way there.
-      rig.builds.set(`${repo}/repo`, { ms: 20_000 });
+      rig.builds.set(`${repo}/repo`, { ms: 8000 });
       await move(waiting);
       // Both branches move on.
       commit('nobody asked for this'); git('checkout', '-q', 'next'); const later = commit('nor for this'); git('checkout', '-q', 'trunk');

@@ -158,6 +158,9 @@ export class AppGone extends Error { constructor() { super('the app was deleted'
 export class PreviewRefused extends Error { constructor(why = 'this app is a preview of a pull request. It follows the pull request and the app it was made from, and cannot be changed by itself') { super(why); } }
 export class SourceMoving extends Error { constructor() { super('the app was given another source each time its repository was read; try again'); } }
 
+/** What would be deployed is code that the app does not run, and is not about to. */
+export class SourceNotLive extends Error { constructor() { super('the app has another source than the one it runs, or the commit it runs is not known. Its project is deployed without new code: deploy this app by itself'); } }
+
 /** A release that is not to be restored: why, and what to do instead. */
 export class RestoreRefused extends Error {
   constructor(why = 'neither its VM nor its image is left') {
@@ -392,11 +395,14 @@ export const behindIn = async (p: ProjectRow): Promise<Set<string>> =>
 /**
  * A release of an app of project `id` as it and the project are now, of the code it has; null when what it runs, or is
  * about to, is that already. Nor of one that is stopped, which has it all when it starts, or that was never deployed.
+ * No repository is asked: one whose saved source never went live, its release cancelled say, is for its owner to deploy.
  */
 export async function catchUp(x: Acting, id: string, by: AuthCtx): Promise<DeploymentRow | null> {
   if (x.app.projectId !== id || x.app.stoppedAt) return null;
   const base = await pendingRelease(x.app.id, x.tx) ?? await liveRelease(x.app, x.tx);
-  return base && editedSince(base, x.app, x.shared) ? queueEdited(x, by, by.userId ?? null) : null;
+  if (!base || !editedSince(base, x.app, x.shared)) return null;
+  if (!sameSource(base.source, x.app.source) || (base.source.kind === 'git' && !base.commit)) throw new SourceNotLive();
+  return x.queue({ by, trigger: 'env', createdBy: by.userId ?? null, commit: base.commit });
 }
 
 export const isRelease = async (id: string): Promise<boolean> => (await db.select({ id: appDeployments.id }).from(appDeployments).where(eq(appDeployments.id, id))).length > 0;

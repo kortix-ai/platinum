@@ -28,7 +28,7 @@ import { refusalText } from '../apps/loopback';
 import { capUtf8, execArgv } from '../apps/exec';
 import { MAX_RPC_REPLY_BYTES } from '../invmAgent';
 import {
-  AppGone, PreviewRefused, RestoreRefused, SourceMoving, act, alreadyShips, appsBehind, cancelDeploy, cancelPending, commandMayHaveRun, configOf, createApp, deploymentRef, deploymentView, editedSince, liveRelease, makeDue, mountsOf, envBackTo,
+  AppGone, PreviewRefused, RestoreRefused, SourceMoving, SourceNotLive, act, alreadyShips, appsBehind, cancelDeploy, cancelPending, commandMayHaveRun, configOf, createApp, deploymentRef, deploymentView, editedSince, liveRelease, makeDue, mountsOf, envBackTo,
   maskSource, mustNotRestore, newestRelease, pendingIds, pendingRelease, queueEdited, rebuild, releaseConfig, restoreLive, sameAs, shipEdit, startsEarly, uploadGone, waitForEnd, wanted, type Acting,
 } from '../apps/deploys';
 import { NOT_SHOWN, logPage, logText, readLog, type Tx } from '../apps/log';
@@ -920,6 +920,7 @@ export async function refusals(c: any, work: () => Promise<Response>): Promise<R
     if (e instanceof PreviewRefused) return c.json({ error: e.message, code: 'app_is_preview' }, 409);
     if (e instanceof AppStopped) return c.json({ error: e.message, code: 'app_stopped' }, 409);
     if (e instanceof SourceMoving) return c.json({ error: e.message, code: 'source_changed' }, 409);
+    if (e instanceof SourceNotLive) return c.json({ error: e.message, code: 'source_not_live' }, 409);
     if (e instanceof RestoreRefused) return c.json({ error: e.message, code: 'restore_refused' }, 409);
     if (e instanceof UnknownEnvKey) return c.json({ error: e.message, code: 'env_key_not_stored', key: e.key }, 400);
     if (e instanceof AccessRefused) return c.json({ error: e.message, code: e.code }, 400);

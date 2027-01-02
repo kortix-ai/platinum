@@ -3538,7 +3538,7 @@ const PROJECT_DEPLOYED = (description: string): JSON => ({ type: 'object', descr
   deployments: { type: 'array', description: 'The apps that were deployed.', items: { type: 'object', properties: {
     app_id: { type: 'string' }, slug: { type: 'string' }, deployment: { type: 'object', description: 'The release that was queued.', properties: { id: { type: 'string' }, seq: { type: 'integer' }, status: { type: 'string' } }, required: ['id', 'seq', 'status'] },
   }, required: ['app_id', 'slug', 'deployment'] } },
-  refused: { type: 'array', description: 'The apps that were not, each with the answer that a deploy of it alone gets.', items: { type: 'object', properties: {
+  refused: { type: 'array', description: 'The apps that were not, each with why, as a deploy of it alone would say it. Code `source_not_live`: its saved source is not what it runs, and no new code is deployed here. Deploy that app by itself.', items: { type: 'object', properties: {
     app_id: { type: 'string' }, slug: { type: 'string' }, error: { type: 'string' }, code: { type: 'string' },
   }, required: ['app_id', 'slug', 'error', 'code'], additionalProperties: true } },
   not_asked: { type: 'integer', description: 'How many apps were left for the next call. Absent when none was.' },
