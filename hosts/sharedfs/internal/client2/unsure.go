@@ -19,10 +19,9 @@ package client2
 //     as if it had never gone out;
 //   - no answer again: it stays in doubt, and the caller is told so.
 //
-// When no program here has the file open for writing any more, the service is only
-// asked, and does not do it now (onlyIfDone): its close has failed, and another
-// mount may have saved the file since. The bytes stay unsaved here then
-// (lateclose.go).
+// Once its close has failed, the service is only asked, and does not do it now or
+// later (onlyIfDone): another mount may have saved the file since. The bytes stay
+// unsaved here then (lateclose.go).
 //
 // Programs go on writing meanwhile, a truncate waits. Under a lease the journal
 // does the same for the whole queue (lease.go), and an append has a request of
@@ -93,7 +92,7 @@ func (fd *fileData) resolveSave() syscall.Errno {
 		return e
 	}
 	req := s.req
-	if fd.writers == 0 {
+	if fd.onlyAsks() {
 		req = onlyIfDone(req)
 	}
 	r, errno := c.call(req)

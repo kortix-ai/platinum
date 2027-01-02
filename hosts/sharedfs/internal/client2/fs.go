@@ -340,23 +340,22 @@ func (n *node) Setattr(ctx context.Context, f fs.FileHandle, sa *fuse.SetAttrIn,
 			}
 			return errno
 		}
-		fd.mu.Lock()
-		errno := fd.writeAgain()
-		fd.mu.Unlock()
-		if errno != 0 {
-			return errno
+		who := any(new(int)) // not one of the open files (fileData.by)
+		if h, ok := f.(*handle); ok {
+			who = h
 		}
-		if err := fd.truncate(int64(sz)); err != nil {
+		if err := fd.truncateBy(who, int64(sz)); err != nil {
 			return ioErrno(err)
 		}
 		fd.mu.Lock()
 		w := fd.writers
 		fd.mu.Unlock()
 		if w == 0 {
-			if errno := fd.publish(); errno != 0 {
-				fd.mu.Lock()
-				fd.late = fd.writers == 0 && fd.unsaved()
-				fd.mu.Unlock()
+			errno := fd.publishClose(who)
+			fd.mu.Lock()
+			fd.left(who)
+			fd.mu.Unlock()
+			if errno != 0 {
 				return errno
 			}
 		}
@@ -577,10 +576,7 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	// before it: a page written through a map must have a base (pagebase.go)
 	rebase := h.write && fd.writers == 0 && fd.size <= pageBaseMax
 	if h.write {
-		if errno := fd.addWriter(); errno != 0 {
-			fd.mu.Unlock()
-			return nil, 0, errno
-		}
+		fd.writers++
 	}
 	ver, dirty := fd.ver, fd.isDirty()
 	fd.mu.Unlock()
@@ -629,10 +625,7 @@ func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint3
 	fd.ensureCurrent()
 	fd.addOpen()
 	if write {
-		if errno := fd.addWriter(); errno != 0 {
-			fd.mu.Unlock()
-			return nil, nil, 0, errno
-		}
+		fd.writers++
 	}
 	ver := fd.ver
 	fd.mu.Unlock()
@@ -642,7 +635,7 @@ func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint3
 	h := &handle{n: kn, fd: fd, write: write, append: flags&syscall.O_APPEND != 0}
 	kn.pageVer.Store(ver)
 	if existed && flags&syscall.O_TRUNC != 0 {
-		fd.truncate(0)
+		fd.truncateBy(h, 0)
 	}
 	c.leasedEntry(n.ino, out)
 	n.traversal(out)
@@ -969,9 +962,9 @@ func (h *handle) Write(ctx context.Context, data []byte, off int64) (uint32, sys
 	var n int
 	var err error
 	if h.append {
-		n, err = h.fd.appendWrite(data)
+		n, err = h.fd.appendBy(h, data)
 	} else {
-		n, err = h.fd.write(data, off)
+		n, err = h.fd.writeBy(h, data, off)
 	}
 	if err != nil {
 		if errors.Is(err, syscall.ENOSPC) {
@@ -1000,7 +993,7 @@ func (h *handle) Flush(ctx context.Context) syscall.Errno {
 		go h.fd.publish()
 		return 0
 	}
-	return h.fd.publishClose()
+	return h.fd.publishClose(h)
 }
 
 func (h *handle) Fsync(ctx context.Context, flags uint32) syscall.Errno {
@@ -1012,7 +1005,7 @@ func (h *handle) Fsync(ctx context.Context, flags uint32) syscall.Errno {
 	if h.fd.isLost() || h.writeLost() {
 		return syscall.EIO
 	}
-	if errno := h.fd.publish(); errno != 0 {
+	if errno := h.fd.publishFor(h, nil); errno != 0 {
 		return errno
 	}
 	return h.n.c.flushFor(h.fd.ino) // durable = committed in metad
@@ -1028,24 +1021,20 @@ func (h *handle) Release(ctx context.Context) syscall.Errno {
 		h.n.c.forgetHandleLocks(h)
 	}
 	fd := h.fd
-	var errno syscall.Errno
 	if h.write {
 		fd.mu.Lock()
-		if fd.writers == 1 {
-			errno = fd.closeFailed() // the program knows, and it is late from now on
-		}
+		told := fd.by[h] // the program knows, and it is late from now on
 		fd.mu.Unlock()
-		if errno == 0 {
-			errno = fd.publish()
-		}
-		if errno != 0 {
-			h.n.c.logf("release ino=%d: publish failed: %d (data kept dirty)", fd.ino, errno)
+		if !told {
+			if errno := fd.publishFor(h, nil); errno != 0 {
+				h.n.c.logf("release ino=%d: publish failed: %d (data kept dirty)", fd.ino, errno)
+			}
 		}
 	}
 	fd.mu.Lock()
 	fd.dropOpen()
 	if h.write {
-		fd.dropWriter()
+		fd.dropWriter(h)
 	}
 	if fd.writers == 0 {
 		fd.pages = nil // no shared writable map is left (pagebase.go)

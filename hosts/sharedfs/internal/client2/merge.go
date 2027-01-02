@@ -59,7 +59,7 @@ const (
 // mergeOK: the next publish of fd may be a merge publish. fd.mu held.
 func (fd *fileData) mergeOK() bool {
 	c := fd.c
-	return fd.unk == nil && fd.doubt == nil && !fd.appendOnly && !fd.pubRunning && !fd.sizeDirty && !fd.fullNext && fd.have && fd.ver > 0 &&
+	return !fd.late && fd.unk == nil && fd.doubt == nil && !fd.appendOnly && !fd.pubRunning && !fd.sizeDirty && !fd.fullNext && fd.have && fd.ver > 0 &&
 		!fd.baseInline && fd.size > wire2.InlineMax && !fd.gone && !fd.lost && !c.noMerge.Load() &&
 		c.leaseFor(c.parentOf(fd.ino)) == nil
 }
@@ -343,7 +343,7 @@ func (fd *fileData) bgMerge() {
 	defer fd.mu.Unlock()
 	defer func() { fd.bgRun-- }()
 	var errno syscall.Errno
-	for !fd.dropped && fd.mergeOK() && len(fd.dirty) >= mergeKick {
+	for !fd.dropped && fd.mergeOK() && !fd.leaving(nil) && len(fd.dirty) >= mergeKick {
 		if errno != 0 {
 			fd.c.vlogf("background publish ino=%d: %v", fd.ino, errno)
 			return
@@ -531,7 +531,7 @@ func (fd *fileData) mergeSend(fl *mflight, hold bool) syscall.Errno {
 	if fl.req.ID == 0 {
 		fl.req.ID, fl.req.First = c.k.nextID.Add(1), new(wire2.Sent)
 	}
-	req, ask := fl.req, fd.writers == 0 && fl.tries > 0
+	req, ask := fl.req, fl.tries > 0 && fd.onlyAsks()
 	if ask {
 		req = onlyIfDone(req)
 	}
