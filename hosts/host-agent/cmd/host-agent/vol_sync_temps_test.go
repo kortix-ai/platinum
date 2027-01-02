@@ -8,6 +8,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strconv"
 	"strings"
@@ -277,6 +278,9 @@ func TestVolSweepTempsRemovesOnlySyncTemps(t *testing.T) {
 		"w/.pt-repl.0a1b2c3d.0011223344556677.tmp", // replace_file's own
 		"w/notes.pt-repl.sync.tmp.txt",
 	}
+	// What an unfinished swap_files left, for the agent to name.
+	left0 := filepath.Join(root, "w/.pt-keep.0123456789abcdef.two\nlines (conflict 2026-12-28 0900).x(y)")
+	kept = append(kept, strings.TrimPrefix(left0, root+"/"))
 	for _, p := range append(append([]string{}, gone...), kept...) {
 		if err := os.MkdirAll(filepath.Dir(filepath.Join(root, p)), 0o755); err != nil {
 			t.Fatal(err)
@@ -288,9 +292,9 @@ func TestVolSweepTempsRemovesOnlySyncTemps(t *testing.T) {
 	mountID := "vm_sweep"
 	t.Cleanup(func() { volTempSwept.Delete(mountID) })
 	g := volGuestFS{sandboxID: "sbx_sweep", root: root}
-	n, _, err := g.sweepTemps(context.Background())
-	if err != nil || n != len(gone) {
-		t.Fatalf("sweep: %d removed, err %v; want %d", n, err, len(gone))
+	n, unfinished, err := g.sweepTemps(context.Background())
+	if err != nil || n != len(gone) || !reflect.DeepEqual(unfinished, []volSwapReq{{Path: left0, Kept: true}}) {
+		t.Fatalf("sweep: %d removed, %+v to settle, err %v; want %d and %q", n, unfinished, err, len(gone), left0)
 	}
 	var left []string
 	_ = filepath.Walk(root, func(p string, fi os.FileInfo, err error) error {

@@ -22,16 +22,18 @@ package main
 // Anything else is left to the merge, and the next volume.sync brings the
 // result. Every op is guarded again in the guest a few microseconds before
 // it acts, against the exact stat the plan decided on, so a change the guest
-// made meanwhile stays. A run's ops are planned against the state the
-// earlier ones leave, so a chain a->b->c applies in one guest call; one the
-// guest refused leaves the ops after it that depend on it refused too.
+// made meanwhile stays. A move goes through swap_files (vol_swap.go), so that
+// one a program makes after the guard stays as well; mkdir and rmdir refuse by
+// themselves. A run's ops are planned against the state the earlier ones
+// leave, so a chain a->b->c applies in one run; one the guest refused leaves
+// the ops after it that depend on it refused too.
 //
 // Nothing echoes: a move is recorded before it runs (the source as gone,
 // the destination as the writer's version, matched by the inode the file
 // keeps), a removed folder as gone, and a made folder as the writer's by its
 // inode (unless a later op of the run removed it), all under the commit
-// hold. The hold-back records (volLogNote) cover
-// both of a move's paths.
+// hold. A step the guest did not make has its paths' records put back. The
+// hold-back records (volLogNote) cover both of a move's paths.
 
 import (
 	"context"
@@ -39,6 +41,7 @@ import (
 	"fmt"
 	"log"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -59,6 +62,9 @@ type volNSStep struct {
 	kind   byte
 	expSrc string // M: the source's stat line
 	expDst string // M: the destination's stat line, MISSING: absent
+	// M: the same for swap_files, with the ctime where no step before this
+	// one moves it.
+	src, dst *volSwapStamp
 	// R, of a folder the log made: its version and inode. A removal the
 	// guest refuses leaves the folder recorded as the writer's again
 	// (volNSKeptFolder), not as gone.
@@ -125,11 +131,12 @@ func volLogPlanNS(entries []volLogEntry, locals map[string]volLocal, cur func(p 
 				n["kept"]++
 				continue
 			}
-			st := volNSStep{e: e, kind: 'M', expSrc: ls.raw, expDst: "MISSING"}
+			st := volNSStep{e: e, kind: 'M', expSrc: ls.raw, expDst: "MISSING", src: volSwapExpect(ls.guard())}
 			if e.BaseVid != "" {
-				st.expDst = ld.raw
+				st.expDst, st.dst = ld.raw, volSwapExpect(ld.guard())
 			}
 			steps = append(steps, st)
+			ls.ctimeNs, ls.cline = 0, ""
 			sim[dst], sim[src] = ls, volLocal{}
 			simCur[dst], simCur[src] = e.Vid, ""
 		case "mkdir":
@@ -265,25 +272,51 @@ func volLogVidNewer(a, b string) bool {
 	return volimg.VidAfter(av, bv)
 }
 
-// volNSScript runs planned steps in order, each guarded in place:
+// volNSScript runs planned steps in order, each guarded in place. The moves
+// only where the agent cannot (runNSSteps).
 //
-//	M src dst expSrc expDst  rename src to dst if src is still expSrc and
+// A move to a name that is free goes by way of the name aside. src gets that one,
+// and if it does not, nothing has changed. From there the file is linked to dst,
+// which a file that a program puts there after the guard refuses: then it goes
+// back, if src is still free. Nothing is overwritten, and the file always has
+// one of the three names. A move over a file is an mv: what a program writes to
+// that file after the guard is lost.
+//
+//	M src dst expSrc expDst aside
+//	                         move src to dst if src is still expSrc and
 //	                         dst still expDst (MISSING: absent), in a folder
 //	K path mode owner        make the folder if path is absent, in a folder;
 //	                         owner "-" keeps the agent's
 //	R path                   remove the folder if it is one and empty
 //
-// One line per step: OK (K: "OK <stat of the folder>") or KEPT.
+// One line per step: OK (K: "OK <stat of the folder>", M: "OK <ctime before the
+// mv>|<stat after it, with the ctime>") or KEPT.
 const volNSScript = `
 st() { stat -c '%s|%i|%F|%y' -- "$1" 2>/dev/null || echo MISSING; }
 dirok() { [ -d "$1" ] && [ ! -L "$1" ]; }
 absent() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
+link() {
+  ln -- "$a" "$1" 2>/dev/null || return 1
+  if [ -d "$1" ]; then rm -f -- "$1/${a##*/}"; return 1; fi
+  rm -f -- "$a"
+}
+move() {
+  if [ "$ed" != MISSING ]; then mv -f -- "$s" "$d"; return; fi
+  absent "$a" || return 1
+  mv -n -- "$s" "$a" 2>/dev/null
+  if absent "$a"; then return 1; fi
+  link "$d" && return 0
+  link "$s" || { absent "$s" && mv -n -- "$a" "$s"; } # a folder by now: no link can be made
+  return 1
+}
 while [ $# -gt 0 ]; do
   op=$1; shift
   case $op in
-  M) s=$1; d=$2; es=$3; ed=$4; shift 4
+  M) s=$1; d=$2; es=$3; ed=$4; a=$5; shift 5
      if [ "$ed" = MISSING ]; then absent "$d"; else [ "$(st "$d")" = "$ed" ]; fi
-     if [ $? = 0 ] && [ "$(st "$s")" = "$es" ] && dirok "${d%/*}" && mv -f -- "$s" "$d"; then echo OK; else echo KEPT; fi ;;
+     if [ $? = 0 ] && l=$(stat -c '%s|%i|%F|%y|%z' -- "$s" 2>/dev/null) && [ "${l%|*}" = "$es" ] && dirok "${d%/*}" && move; then
+       echo "OK ${l##*|}|$(stat -c '%s|%i|%F|%y|%z' -- "$d" 2>/dev/null)"
+     else echo KEPT; fi ;;
   K) p=$1; m=$2; o=$3; shift 3
      if absent "$p" && dirok "${p%/*}" && mkdir -m "$m" -- "$p" 2>/dev/null; then
        if [ "$o" != - ]; then chown -h -- "$o" "$p" 2>/dev/null; chmod -- "$m" "$p" 2>/dev/null; fi
@@ -295,6 +328,13 @@ while [ $# -gt 0 ]; do
   esac
 done`
 
+// volNSAside is the name beside p that a moved file has for a moment. What is
+// left there when the guest is cut off reads as a conflict copy.
+func volNSAside(p string) string {
+	base := volimg.BaseOf(p)
+	return volimg.Join(volimg.ParentOf(p), strings.ToValidUTF8(base[:min(len(base), 200)], "")+" ("+volSwapLabel()+")")
+}
+
 // volNSArgs is the script's argument list for steps; dirs gives a mkdir's
 // mode and owner.
 func volNSArgs(abs func(string) string, steps []volNSStep, dirs map[string]*volimg.Entry) []string {
@@ -302,7 +342,7 @@ func volNSArgs(abs func(string) string, steps []volNSStep, dirs map[string]*voli
 	for _, s := range steps {
 		switch s.kind {
 		case 'M':
-			args = append(args, "M", abs(s.e.SrcPath), abs(s.e.Path), s.expSrc, s.expDst)
+			args = append(args, "M", abs(s.e.SrcPath), abs(s.e.Path), s.expSrc, s.expDst, abs(volNSAside(s.e.Path)))
 		case 'K':
 			mode, owner := uint32(0o755), "-"
 			if d := dirs[s.e.Path]; d != nil {
@@ -377,48 +417,70 @@ func volNSKeptFolder(s volNSStep, now time.Time) (vold.AdoptEntry, bool) {
 	return a, true
 }
 
-// volNSMadeRecords are the folder records a chunk's answers leave, written
-// after the guest ran it (still under its hold, last per path winning as
-// vold keeps them): a folder it made, by the inode the mkdir reported, and a
-// folder the log made whose removal the guest refused (volNSKeptFolder).
-// Only the last step at a path decides: a folder the chunk made and a later
-// step removed keeps the removal recorded ahead (gone). Recorded by inode
-// after that removal, it read as the log's folder still in place, so a
-// mount whose commit held an earlier folder there (removed, made again and
-// removed in one run) committed that folder's removal with nothing to say
-// it was another mount's, and sent it to the log as its own rmdir.
-func volNSMadeRecords(steps []volNSStep, lines []string, now time.Time) []vold.AdoptEntry {
-	var made []vold.AdoptEntry
-	drop := func(p string) (vold.AdoptEntry, bool) {
-		for i, k := range made {
-			if k.Path == p {
-				made = slices.Delete(made, i, i+1)
-				return k, true
-			}
+// unmade are the records of a step's paths when the guest did not make it: what
+// it would have taken away or replaced is still the version it was, and nothing
+// came to a path that it would have filled. Left as recorded ahead, a program's
+// delete of the first, however much later, read as the writer's and never got to
+// head, and so did its own move of that file to a path still free. A file that
+// was not replaced would go back to head as this mount's own, if its copy was
+// not in a commit yet.
+func (s volNSStep) unmade(now time.Time) []vold.AdoptEntry {
+	if r, ok := volNSKeptFolder(s, now); ok {
+		return []vold.AdoptEntry{r}
+	}
+	still := func(p, vid string, f *volSwapStamp) vold.AdoptEntry {
+		if f == nil {
+			return vold.AdoptEntry{Path: p, Size: -1, LogAt: now.UnixMilli()} // no file is like it
 		}
-		return vold.AdoptEntry{}, false
+		return vold.AdoptEntry{Path: p, Vid: vid, Size: f.Size, MtimeMs: time.Unix(0, f.MtimeNs).UnixMilli(), Ino: f.Ino, CtimeNs: f.CtimeNs, LogAt: now.UnixMilli()}
+	}
+	recs := []vold.AdoptEntry{still(s.e.Path, s.e.BaseVid, s.dst)}
+	if s.kind == 'M' {
+		recs = append(recs, still(s.e.SrcPath, s.e.SrcBaseVid, s.src))
+	}
+	return recs
+}
+
+// volNSMadeRecords are the records a chunk's answers leave, one per path,
+// written after the guest ran it (still under its hold) where they differ from
+// the ones made ahead: a folder it made, by the inode the mkdir reported, a
+// file it moved, by its ctime there, and the paths of a step it did not make
+// (unmade), as the chunks before left them (left). The last step that was made
+// at a path decides: a folder the chunk made and a later step removed is gone.
+// Recorded by inode after that removal, it read as the log's folder still in
+// place, so a mount whose commit held an earlier folder there (removed, made
+// again and removed in one run) committed that folder's removal with nothing
+// to say it was another mount's, and sent it to the log as its own rmdir.
+func volNSMadeRecords(steps []volNSStep, lines []string, now time.Time, left map[string]vold.AdoptEntry) []vold.AdoptEntry {
+	var out []vold.AdoptEntry
+	put := func(r vold.AdoptEntry, made bool) {
+		if i := slices.IndexFunc(out, func(o vold.AdoptEntry) bool { return o.Path == r.Path }); i < 0 {
+			out = append(out, r)
+		} else if made {
+			out[i] = r
+		}
 	}
 	for i, l := range lines {
-		s := steps[i]
 		tag, rest, _ := strings.Cut(l, " ")
-		switch {
-		case tag != "OK":
-			if r, ok := volNSKeptFolder(s, now); ok {
-				if k, ok := drop(r.Path); ok {
-					r = k // made in this chunk: its record by inode
+		if tag != "OK" {
+			for _, r := range steps[i].unmade(now) {
+				if l, ok := left[r.Path]; ok {
+					r = l
 				}
-				made = append(made, r)
+				put(r, false)
 			}
-		case s.kind == 'K':
-			drop(s.e.Path)
-			if _, _, ino, ok := volParseStatLine(rest); ok {
-				made = append(made, vold.AdoptEntry{Path: s.e.Path, Vid: s.e.Vid, Dir: true, Ino: ino, LogAt: now.UnixMilli()})
+			continue
+		}
+		for _, r := range volNSRecords(steps[i:i+1], now.UnixMilli()) {
+			if _, _, ino, ok := volParseStatLine(rest); r.Pending && ok {
+				r.Pending, r.Ino = false, ino
+			} else if !r.Gone && !r.Dir {
+				r.CtimeNs, _ = strconv.ParseInt(rest, 10, 64)
 			}
-		case s.kind == 'R':
-			drop(s.e.Path)
+			put(r, true)
 		}
 	}
-	return made
+	return out
 }
 
 // stepNS applies a run of mv, mkdir and rmdir entries, in seq order, under
@@ -532,13 +594,16 @@ func (a *volLogApplier) stepNS(ctx context.Context, s volLogStep) error {
 	}
 
 	// A chunk of steps at a time, in order: commits are held from a chunk's
-	// records to its made folders' records.
-	notes := map[string]volLogRec{}
+	// records to the ones its answers leave.
+	notes, left := map[string]volLogRec{}, map[string]vold.AdoptEntry{}
 	defer func() { volLogNote(a.mountID, notes) }()
-	for i := 0; i < len(steps); i += volNSChunk {
-		if err := a.runNS(ctx, steps[i:min(i+volNSChunk, len(steps))], dirs, done, notes); err != nil {
+	for len(steps) > 0 {
+		n := volNSChunkOf(steps)
+		volNSSinceMoved(steps[:n], left)
+		if err := a.runNS(ctx, steps[:n], dirs, done, notes, left); err != nil {
 			return err
 		}
+		steps = steps[n:]
 	}
 	return nil
 }
@@ -546,66 +611,200 @@ func (a *volLogApplier) stepNS(ctx context.Context, s volLogStep) error {
 // volNSChunk bounds one guest exec's steps (its argument list).
 const volNSChunk = 200
 
+// volNSChunkOf is how many of steps go in one chunk. It ends before a step on a
+// path that a move of the chunk fills: there is one record ahead for a path, so
+// of two files that may be there, one would match none, and go back as this
+// mount's change. That matters when the guest does not answer.
+func volNSChunkOf(steps []volNSStep) int {
+	filled := map[string]bool{}
+	for i, s := range steps {
+		if i == volNSChunk || filled[s.e.Path] || filled[s.e.SrcPath] {
+			return i
+		}
+		if s.kind == 'M' {
+			filled[s.e.Path] = true
+		}
+	}
+	return len(steps)
+}
+
+// volNSSinceMoved has steps expect the files that the chunks before them moved
+// with the ctime each got there (left). A program can have written to one
+// since, and set its mtime back: that is a new version, which no step takes. One
+// it wrote to right away has volSwapTouched, so it is no step's either.
+func volNSSinceMoved(steps []volNSStep, left map[string]vold.AdoptEntry) {
+	since := func(f *volSwapStamp, p string) {
+		if f != nil && f.CtimeNs == 0 && left[p].Ino == f.Ino { // else the move was not made
+			f.CtimeNs = left[p].CtimeNs
+		}
+	}
+	for _, s := range steps {
+		since(s.src, s.e.SrcPath)
+		since(s.dst, s.e.Path)
+	}
+}
+
 // runNS records, runs and notes one chunk of planned steps.
 func (a *volLogApplier) runNS(ctx context.Context, steps []volNSStep,
-	dirs map[string]*volimg.Entry, done map[string]volSyncedFile, notes map[string]volLogRec) error {
+	dirs map[string]*volimg.Entry, done map[string]volSyncedFile, notes map[string]volLogRec, left map[string]vold.AdoptEntry) error {
 	n, c, g, mountID, gen := a.n, a.c, a.g, a.mountID, a.gen
 	release, err := a.hold(ctx)
 	if err != nil {
 		return err
 	}
 	defer release()
-	recs := volNSRecords(steps, time.Now().UnixMilli())
-	if len(recs) > 0 {
-		if err := c.Adopt(ctx, mountID, gen, recs); err != nil {
-			return fmt.Errorf("logapply: record moves: %w", err)
-		}
-	}
-	res, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: volNSArgs(g.abs, steps, dirs), TimeoutMs: 10_000}, nil, 12*time.Second)
-	if err != nil {
-		return err
-	}
-	lines := strings.Split(strings.TrimRight(res.Stdout, "\n"), "\n")
-	if res.ExitCode != 0 || len(lines) != len(steps) {
-		return fmt.Errorf("guest log batch: exit %d, %d of %d answers: %s", res.ExitCode, len(lines), len(steps), strings.TrimSpace(res.Stderr))
-	}
-	var placed []vold.AdoptEntry
-	byPath := map[string]vold.AdoptEntry{}
-	for _, r := range recs {
-		byPath[r.Path] = r
-	}
 	now := time.Now()
-	made := volNSMadeRecords(steps, lines, now)
+	recs := volNSRecords(steps, now.UnixMilli())
+	record := func(ctx context.Context, take func(context.Context, string, int, []vold.AdoptEntry) error, recs []vold.AdoptEntry, d time.Duration) error {
+		if len(recs) == 0 {
+			return nil
+		}
+		ctx, cancel := context.WithTimeout(ctx, d)
+		defer cancel()
+		return take(ctx, mountID, gen, recs)
+	}
+	var lines []string
+	stepErr := record(ctx, c.Adopt, recs, a.held.left())
+	if stepErr != nil {
+		stepErr = fmt.Errorf("%w: record moves: %w", errVolNotAsked, stepErr)
+	} else {
+		lines, stepErr = g.runNSSteps(ctx, steps, dirs)
+	}
 	vid := func(s string) [16]byte { v, _ := volimg.ParseULID(s); return v }
 	for i, l := range lines {
 		s := steps[i]
-		if tag, _, _ := strings.Cut(l, " "); tag != "OK" {
+		tag, rest, _ := strings.Cut(l, " ")
+		if tag != "OK" {
 			n["kept"]++
 			continue
 		}
 		n["applied"]++
 		switch s.kind {
 		case 'M':
-			done[s.e.Path] = volSyncedFile{vid: vid(s.e.Vid), raw: s.expSrc}
+			delete(done, s.e.Path)
+			if ctimeNs, _ := strconv.ParseInt(rest, 10, 64); ctimeNs != volSwapTouched {
+				done[s.e.Path] = volSyncedFile{vid: vid(s.e.Vid), raw: s.expSrc}
+			}
 			delete(done, s.e.SrcPath)
 			notes[s.e.SrcPath] = volLogRec{op: "del", vid: vid(s.e.SrcBaseVid), at: now}
 			notes[s.e.Path] = volLogRec{op: "put", vid: vid(s.e.Vid), at: now}
-			if r, ok := byPath[s.e.Path]; ok && !r.Gone {
-				placed = append(placed, r)
-			}
 		case 'K':
 			notes[s.e.Path] = volLogRec{op: "put", vid: vid(s.e.Vid), at: now}
 		case 'R':
 			notes[s.e.Path] = volLogRec{op: "del", vid: vid(s.e.BaseVid), at: now}
 		}
 	}
-	if len(made) > 0 {
-		// Still under the hold: the records by inode replace the ones made
-		// ahead (volNSRecords).
-		if err := c.Adopt(ctx, mountID, gen, made); err != nil {
-			log.Printf("[host-agent] %s: logapply %s: record %d folders: %v", g.sandboxID, mountID, len(made), err)
+	for errors.Is(stepErr, errVolNotAsked) && len(lines) < len(steps) {
+		lines = append(lines, "KEPT") // nor made
+	}
+	var again, placed, unlike []vold.AdoptEntry
+	for _, r := range volNSMadeRecords(steps, lines, now, left) {
+		left[r.Path] = r
+		ahead := r
+		ahead.CtimeNs = 0
+		if !slices.Contains(recs, ahead) {
+			again = append(again, r)
+		}
+		if !r.Gone && !r.Dir && r.Size >= 0 {
+			placed = append(placed, r)
+			unlike = append(unlike, vold.AdoptEntry{Path: r.Path, Size: -1})
 		}
 	}
-	volPlaced(ctx, c, mountID, gen, placed)
-	return nil
+	// Also when the run was given up meanwhile, but only under the hold, of
+	// which each call gets its part: after it, a commit may have settled the
+	// records, and newer ones be there. Placed can come later too, as it marks
+	// no other copy than these. Without it, a program's edit that keeps size
+	// and mtime would read as the writer's file, so then the records are to be
+	// like no file. If a call fails, the steps are planned again.
+	ctx = context.WithoutCancel(ctx)
+	part := func() time.Duration { return a.held.within(volLogHoldLease, time.Second) }
+	err = record(ctx, c.Adopt, again, part()/3)
+	if e := record(ctx, c.Placed, placed, max(part()/2, time.Second)); e != nil {
+		err = errors.Join(err, e, record(ctx, c.Adopt, unlike, part()))
+	}
+	if err != nil {
+		err = fmt.Errorf("logapply: record what was moved: %w", err)
+	}
+	return errors.Join(stepErr, err)
+}
+
+// runNSSteps has the guest run steps, in order, and gives a line for each as
+// volNSScript does, but "OK <ctime>" for a move. On an error, for those before
+// it. No call starts late in the hold of the commits: it could outlast it, or
+// leave no time to correct the records.
+func (g volGuestFS) runNSSteps(ctx context.Context, steps []volNSStep, dirs map[string]*volimg.Entry) ([]string, error) {
+	var lines []string
+	for len(steps) > 0 {
+		if left := g.held.left(); left < volSwapTimeout {
+			return lines, fmt.Errorf("%w: %d steps left, and %s for them", errVolNotAsked, len(steps), left)
+		}
+		swaps := func(s volNSStep) bool { return g.move && s.kind == 'M' }
+		n, run := 1, g.nsScript
+		for n < len(steps) && swaps(steps[n]) == swaps(steps[0]) {
+			n++
+		}
+		if swaps(steps[0]) {
+			run = g.nsMoves
+		}
+		l, err := run(ctx, steps[:n], dirs)
+		if errors.Is(err, errVolNoSwap) {
+			g.move = false
+			continue
+		} else if err != nil {
+			return lines, err
+		}
+		lines, steps = append(lines, l...), steps[n:]
+	}
+	return lines, nil
+}
+
+// nsScript runs steps with volNSScript. All of the call, the dial too, ends 3 s
+// before the hold of the commits may lapse, so that the records can still be
+// corrected. A move's line gets the ctime as swap_files gives it. A program can
+// have written to the file and set its mtime back: that is seen by the ctime,
+// but not between the mv and the stat after it.
+func (g volGuestFS) nsScript(ctx context.Context, steps []volNSStep, dirs map[string]*volimg.Entry) ([]string, error) {
+	d := g.held.within(10*time.Second, volSwapAfter)
+	if d < time.Millisecond { // the agent takes 0 for no limit given
+		return nil, fmt.Errorf("%w: %d steps left, and %s for them", errVolNotAsked, len(steps), d)
+	}
+	ctx, cancel := context.WithTimeout(ctx, d+2*time.Second)
+	defer cancel()
+	res, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: volNSArgs(g.abs, steps, dirs), TimeoutMs: int(d.Milliseconds())}, nil, d+2*time.Second)
+	if err != nil {
+		g.held.unanswered(err)
+		return nil, err
+	}
+	lines := strings.Split(strings.TrimRight(res.Stdout, "\n"), "\n")
+	if res.ExitCode != 0 || len(lines) != len(steps) {
+		return nil, fmt.Errorf("guest log batch: exit %d, %d of %d answers: %s", res.ExitCode, len(lines), len(steps), strings.TrimSpace(res.Stderr))
+	}
+	for i, s := range steps {
+		if at, ok := strings.CutPrefix(lines[i], "OK "); ok && s.kind == 'M' {
+			was, is, _ := strings.Cut(at, "|")
+			l := volParseLocal(is)
+			if l.ctimeNs == 0 || l.raw != s.expSrc || s.src.CtimeNs != 0 && volParseLocal(s.expSrc+"|"+was).ctimeNs != s.src.CtimeNs {
+				l.ctimeNs = volSwapTouched // not the file the step is about, as far as anyone can tell
+			}
+			lines[i] = fmt.Sprintf("OK %d", l.ctimeNs)
+		}
+	}
+	return lines, nil
+}
+
+// nsMoves is nsScript for moves, through swap_files. One that is to be tried
+// again counts as refused: the next volume.sync brings the result.
+func (g volGuestFS) nsMoves(ctx context.Context, steps []volNSStep, _ map[string]*volimg.Entry) ([]string, error) {
+	files := make([]volSwapReq, len(steps))
+	for i, s := range steps {
+		files[i] = volSwapReq{Path: g.abs(s.e.Path), Tmp: g.abs(s.e.SrcPath), Move: true, Staged: s.src, Expect: s.dst}
+	}
+	res, err := g.swapFiles(ctx, files)
+	lines := make([]string, len(res))
+	for i, a := range res {
+		if lines[i] = "KEPT"; a.done {
+			lines[i] = fmt.Sprintf("OK %d", a.ctimeNs)
+		}
+	}
+	return lines, err
 }

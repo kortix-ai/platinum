@@ -10,6 +10,8 @@ package main
 //	replace  staged copy -> kept name, exchange with the path, wait, look
 //	removal  path -> kept name, wait, look
 //	new      staged copy -> path, unless a file is there
+//	move     as replace or new, with a file of the guest's own, from any
+//	         folder, for the staged copy (cap vol1.move)
 //
 // What the path held is then at the kept name (keptName). It is deleted only
 // when nobody has touched it since it was compared (fileWatch) and no program
@@ -28,6 +30,10 @@ package main
 // name (Kept), whatever it is: that cannot be told for certain any more, and
 // not at all on another mount that got it with a commit. At worst a version
 // that is known elsewhere is left over.
+//
+// A file that is moved is only ever renamed, never deleted: it has its old
+// name, its new one, or for a moment a kept one. What a program wrote to it
+// goes with it.
 //
 // Left: a program that looked the path up before the exchange and is stopped
 // until after the look, openWait later, before it opens the file. It writes
@@ -52,7 +58,11 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-const swapCap = "vol1.swap"
+// moveCap: a swap can be a Move. An agent with swapCap alone refuses the call.
+const (
+	swapCap = "vol1.swap"
+	moveCap = "vol1.move"
+)
 
 // swapUnsupported: nothing was changed, for the volume's filesystem is none
 // of swapOn, where the renames, watches and leases below are known to work.
@@ -101,7 +111,8 @@ func (w *fileStamp) is(st unix.Stat_t) bool {
 
 // fileSwap is one path. Tmp is the staged copy beside it and Staged what the
 // host staged there, without its ctime, which the renames here move; a
-// removal (Del) has neither. Expect nil: no file is at Path. Force: whoever
+// removal (Del) has neither. Move: Tmp is no copy but a file of the guest's, in
+// any folder, and Staged its version. Expect nil: no file is at Path. Force: whoever
 // has it open, unless it is a SQLite database: its program could write to it no
 // more. Kept: Path is a kept name an earlier call left.
 type fileSwap struct {
@@ -109,6 +120,7 @@ type fileSwap struct {
 	Tmp    string     `json:"tmp,omitempty"`
 	Staged *fileStamp `json:"staged,omitempty"`
 	Del    bool       `json:"del,omitempty"`
+	Move   bool       `json:"move,omitempty"`
 	Expect *fileStamp `json:"expect,omitempty"`
 	Force  bool       `json:"force,omitempty"`
 	Kept   bool       `json:"kept,omitempty"`
@@ -131,6 +143,9 @@ func swapFilesCheck(r req) error {
 	for _, s := range r.Swaps {
 		ok := s.Kept || s.Del && s.Expect != nil ||
 			s.Staged != nil && filepathDir(s.Path) == filepathDir(s.Tmp) && disposable(s.Tmp)
+		if s.Move {
+			ok = s.Staged != nil && !s.Kept && !s.Del && filepath.Clean(s.Tmp) == s.Tmp && s.Tmp != s.Path && !disposable(s.Tmp)
+		}
 		// The conflict copy of a disposable name would be one as well.
 		if !ok || filepath.Clean(s.Path) != s.Path || disposable(s.Path) {
 			return fmt.Errorf("bad swap of %q and %q", s.Path, s.Tmp)
@@ -177,7 +192,7 @@ func doSwapFiles(r req) resp {
 		swapSome(r, w, r.Swaps[i:n], out[i:n])
 	}
 	for i, s := range r.Swaps {
-		if s.Tmp == "" || strings.HasPrefix(out[i], "OK ") {
+		if s.Tmp == "" || s.Move || strings.HasPrefix(out[i], "OK ") {
 			continue
 		}
 		if d, err := beneathDir(r.Root, s.Path, false); err == nil {
@@ -196,6 +211,7 @@ var between = func(step, kept string) {}
 type swap struct {
 	fileSwap
 	d        leafDir
+	from     leafDir // where Tmp is
 	label    string
 	old, new int         // what fileWatch has of it and of the staged copy
 	was      unix.Stat_t // the file compared
@@ -210,11 +226,11 @@ func swapSome(r req, w *fileWatch, files []fileSwap, out []string) {
 	var wait []*swap
 	at := map[*swap]int{}
 	for i, s := range files {
-		x := &swap{fileSwap: s, label: r.Label}
+		x := &swap{fileSwap: s, label: r.Label, d: plainDir(), from: plainDir()}
 		if out[i] = x.start(r.Root, w); out[i] == "" {
 			wait, at[x] = append(wait, x), i
 		} else {
-			x.d.close()
+			x.close()
 		}
 	}
 	if len(wait) == 0 {
@@ -224,7 +240,9 @@ func swapSome(r req, w *fileWatch, files []fileSwap, out []string) {
 	for _, x := range wait {
 		between("last", x.kept)
 		x.placed, _ = x.d.lstat(x.Path)
-		if !x.Del && x.new == leased && x.d.openForWriting(x.Path, x.placed) {
+		// A file that is moved can have been open before. What a program writes
+		// through a mapping it has may show in no time of the file.
+		if !x.Del && (x.Move || x.new == leased) && x.d.openForWriting(x.Path, x.placed) {
 			x.new = unknown
 		}
 		if x.kept != "" {
@@ -245,7 +263,7 @@ func swapSome(r req, w *fileWatch, files []fileSwap, out []string) {
 	}
 	writeFolders(wait)
 	for _, x := range wait {
-		x.d.close()
+		x.close()
 	}
 }
 
@@ -279,11 +297,17 @@ func writeFolders(files []*swap) {
 	}
 }
 
+func (x *swap) close() {
+	if x.from != x.d {
+		x.from.close()
+	}
+	x.d.close()
+}
+
 // start does the renames. It answers "" for a file that is to be looked at.
 func (x *swap) start(root string, w *fileWatch) (said string) {
-	var err error
-	if x.d, err = beneathDir(root, x.Path, false); err != nil {
-		x.d = plainDir()
+	err := x.open(root)
+	if err != nil {
 		if errors.Is(err, unix.ENOENT) || errors.Is(err, unix.ENOTDIR) {
 			return "KEPT" // the guest removed the folder
 		}
@@ -298,18 +322,39 @@ func (x *swap) start(root string, w *fileWatch) (said string) {
 	return said
 }
 
+// open finds the folders of the path and of what goes there.
+func (x *swap) open(root string) (err error) {
+	d, err := beneathDir(root, x.Path, false)
+	if err != nil {
+		return err
+	}
+	x.d, x.from = d, d
+	if x.Move {
+		x.from = plainDir()
+		if d, err = beneathDir(root, x.Tmp, false); err == nil {
+			x.from = d
+		}
+	}
+	return err
+}
+
 func (x *swap) displace(w *fileWatch) (said string, err error) {
 	if !x.Del {
 		var st unix.Stat_t
-		if st, x.new, err = w.add(x.d, x.Tmp); err != nil {
+		st, x.new, err = w.add(x.from, x.Tmp)
+		same := err == nil && st.Mode&unix.S_IFMT == unix.S_IFREG && x.Staged.is(st)
+		if x.Move && (errors.Is(err, unix.ENOENT) || err == nil && !same) {
+			return "KEPT", nil
+		} else if err != nil {
 			return "", fmt.Errorf("staged copy: %w", err)
-		} else if st.Mode&unix.S_IFMT != unix.S_IFREG || !x.Staged.is(st) {
+		} else if !same {
 			return "", errors.New("staged copy: another file is there")
 		}
+		x.Staged = &fileStamp{Size: st.Size, Ino: st.Ino, MtimeNs: st.Mtim.Nano()} // the renames move its ctime
 	}
 	if x.Expect == nil {
 		between("compared", "")
-		if err = x.d.renameFlags(x.Tmp, x.Path, unix.RENAME_NOREPLACE); errors.Is(err, unix.EEXIST) {
+		if err = x.take(x.Path); errors.Is(err, unix.EEXIST) || x.Move && errors.Is(err, unix.ENOENT) {
 			return "KEPT", nil
 		}
 		return "", err
@@ -327,14 +372,20 @@ func (x *swap) displace(w *fileWatch) (said string, err error) {
 	if x.Del {
 		err = x.d.renameFlags(x.Path, kept, unix.RENAME_NOREPLACE)
 	} else {
-		if err = x.d.renameFlags(x.Tmp, kept, unix.RENAME_NOREPLACE); err != nil {
+		if err = x.take(kept); x.Move && errors.Is(err, unix.ENOENT) {
+			return "KEPT", nil
+		} else if err != nil {
 			return "", fmt.Errorf("staged copy: %w", err)
 		}
 		between("named", kept)
 		// The path is named first: a program that watches the directory then
 		// sees the path go and come, in that order.
 		if err = x.d.renameFlags(x.Path, kept, unix.RENAME_EXCHANGE); err != nil {
-			if st, e := x.d.lstat(kept); e == nil && x.Staged.is(st) {
+			if x.Move {
+				if said = x.goBack(kept); said != "KEPT" || errors.Is(err, unix.ENOENT) {
+					return said, nil
+				}
+			} else if st, e := x.d.lstat(kept); e == nil && x.Staged.is(st) {
 				_ = x.d.remove(kept) // the staged copy, still
 			}
 		}
@@ -347,6 +398,29 @@ func (x *swap) displace(w *fileWatch) (said string, err error) {
 	x.kept = kept
 	between("displaced", kept)
 	return "", nil
+}
+
+// take renames Tmp to a free name in the folder of the path.
+func (x *swap) take(to string) error {
+	return renameat2(x.from.fd, filepath.Base(x.Tmp), x.d.fd, filepath.Base(to), unix.RENAME_NOREPLACE)
+}
+
+// goBack returns a file that cannot be moved to where it was, or, if a program
+// has put another there meanwhile, gives it the name of a conflict copy.
+func (x *swap) goBack(kept string) string {
+	if renameat2(x.d.fd, filepath.Base(kept), x.from.fd, filepath.Base(x.Tmp), unix.RENAME_NOREPLACE) == nil {
+		return "KEPT"
+	}
+	return "KEPT COPY " + x.copied(kept)
+}
+
+// copied gives a file its conflict copy name, and says which.
+func (x *swap) copied(kept string) string {
+	to, err := x.d.conflictCopy(kept, x.Path, x.label)
+	if err != nil {
+		to = kept + ": " + err.Error()
+	}
+	return to
 }
 
 // finish says what became of the file, once what it displaced has a name.
@@ -365,16 +439,14 @@ func (x *swap) finish(w *fileWatch) string {
 	if x.Del && x.d.renameFlags(x.kept, x.Path, unix.RENAME_NOREPLACE) == nil {
 		return "KEPT"
 	}
-	to, err := x.d.conflictCopy(x.kept, x.Path, x.label)
-	if err != nil {
-		to = x.kept + ": " + err.Error()
-	}
-	return said + " COPY " + to
+	return said + " COPY " + x.copied(x.kept)
 }
 
 // keptName is the name of a file taken from its path, or of the staged copy
-// just before: an id of its own and the conflict copy name it may get.
-var keptName = regexp.MustCompile(`^\.pt-keep\.[0-9a-f]{16}\.(.*) \((conflict [^()]*)\)([^()]*)$`)
+// just before: an id of its own and, after keptPrefix bytes, the conflict copy
+// name it may get (conflictName, with the host's label). Any other is a
+// program's own.
+var keptName = regexp.MustCompile(`(?s)^\.pt-keep\.[0-9a-f]{16}\..* \(conflict \d{4}-\d\d-\d\d \d{4}\)(\.[^.]{0,9})?$`)
 
 const keptPrefix = len(".pt-keep.") + 16 + len(".")
 
@@ -384,15 +456,18 @@ func newKeptName(path, label string) string {
 	return filepath.Join(filepathDir(path), ".pt-keep."+hex.EncodeToString(id)+"."+conflictName(path, label, 1))
 }
 
-// settle gives a file an agent left at a kept name its conflict copy name.
+// settle gives a file an agent left at a kept name its conflict copy name, or
+// one with this call's label if that is taken by now.
 func (x *swap) settle() (string, error) {
 	st, err := x.d.lstat(x.Path)
-	m := keptName.FindStringSubmatch(filepath.Base(x.Path))
-	if err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || m == nil || disposable(m[1]+m[3]) {
+	name := filepath.Base(x.Path)
+	if err != nil || st.Mode&unix.S_IFMT != unix.S_IFREG || !keptName.MatchString(name) || disposable(name[keptPrefix:]) {
 		return "KEPT", nil // gone, or not one of ours
 	}
-	name := filepath.Join(filepathDir(x.Path), m[1]+m[3])
-	to, err := x.d.conflictCopy(x.Path, name, m[2])
+	to := filepath.Join(filepathDir(x.Path), name[keptPrefix:])
+	if err = x.d.renameFlags(x.Path, to, unix.RENAME_NOREPLACE); errors.Is(err, unix.EEXIST) {
+		to, err = x.d.conflictCopy(x.Path, to, x.label)
+	}
 	return "COPY " + to, err
 }
 

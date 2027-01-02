@@ -208,7 +208,11 @@ func TestSwapFilesSettlesOnlyItsOwn(t *testing.T) {
 	g.put(g.dir+"/"+swapID+swapConflict, "guest")
 	g.put(g.dir+"/"+swapConflict, "other")
 	want := map[string]string{swapConflict: "other", "f (" + swapLabel + " 2).txt": "guest"}
-	for _, n := range []string{".pt-keep.notes", ".pt-keep.f (conflict mine).txt", ".pt-keep..pt-repl.syncX (conflict mine).tmp", swapID + ".pt-repl.syncX (conflict mine).tmp"} {
+	const label = " (" + swapLabel + ")"
+	for _, n := range []string{
+		".pt-keep.notes", ".pt-keep.f" + label + ".txt", ".pt-keep..pt-repl.syncX" + label + ".tmp", swapID + ".pt-repl.syncX" + label + ".tmp",
+		swapID + "notes (conflict unfinished", swapID + "notes (conflict mine).txt", swapID + "notes (" + swapLabel, swapID + "notes" + label + " of mine", swapID + "notes" + label + ".unfinished",
+	} {
 		g.put(g.dir+"/"+n, "a program's own")
 		want[n] = "a program's own"
 	}
@@ -216,11 +220,11 @@ func TestSwapFilesSettlesOnlyItsOwn(t *testing.T) {
 		g.cleaned()
 		g.holds(want)
 	}
-	dir := g.dir + "/" + swapID + "d (conflict mine)"
+	dir := g.dir + "/" + swapID + "d" + label
 	if err := os.Mkdir(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	g.settle([]string{dir, g.dir + "/" + swapID + "gone (conflict mine)"})
+	g.settle([]string{dir, g.dir + "/" + swapID + "gone" + label})
 	if _, err := os.Stat(dir); err != nil {
 		t.Error("a folder was renamed")
 	}
@@ -663,14 +667,41 @@ func TestSwapFilesNames(t *testing.T) {
 		at(t, func(step, kept string) {
 			if step == "compared" {
 				g.write("first")
-			} else if m := keptName.FindString(filepath.Base(kept)); m == "" || len(m) > 255 {
-				t.Errorf("a kept name of %d bytes: %s", len(filepath.Base(kept)), kept)
+			} else if b := filepath.Base(kept); !keptName.MatchString(b) || len(b) > 255 {
+				t.Errorf("a kept name of %d bytes: %s", len(b), kept)
 			}
 		})
 		g.swap(s)
 		g.holds(map[string]string{name: "head", want: "first"})
 		_ = os.Remove(g.f)
 		_ = os.Remove(g.dir + "/" + want)
+	}
+}
+
+// Whatever name a file has, the host finds it at the kept name an agent that
+// ended half way left it at, and it gets its conflict copy name, or the next
+// free one. A file of the guest's own that is only called like that stays.
+func TestSwapFilesSettlesAnyName(t *testing.T) {
+	const mine = ".pt-keep.0123456789abcdef.notes.txt"
+	for name, want := range map[string]string{
+		"f.txt":                                  "f%s.txt",
+		"report.x(y)":                            "report%s.x(y)",
+		"a (b) c":                                "a (b) c%s",
+		"a) (conflict b.t":                       "a) (conflict b%s.t",
+		"two\nlines\n.md":                        "two\nlines\n%s.md",
+		" .\"'$(x)\\ ":                           " %s.\"'$(x)\\ ",
+		"-rf":                                    "-rf%s",
+		strings.Repeat("\U0001f600", 63) + "abc": strings.Repeat("\U0001f600", 50) + "%s", // 255 bytes, and 200
+	} {
+		g := newGapGuest(t)
+		g.put(g.dir+"/"+mine, "mine")
+		holds := map[string]string{mine: "mine"}
+		for n, is := range []string{"first", "second", "third"} {
+			g.put(newKeptName(g.dir+"/"+name, swapLabel), is)
+			g.cleaned()
+			holds[strings.Replace(want, "%s", " ("+swapLabel+[]string{"", " 2", " 3"}[n]+")", 1)] = is
+		}
+		g.holds(holds)
 	}
 }
 
@@ -741,9 +772,9 @@ func (g *gapGuest) sweep() (kept []string) {
 	if err != nil {
 		g.t.Error(err)
 	}
-	for _, l := range strings.Fields(strings.ReplaceAll(string(out), " ", "\x00")) {
-		if l = strings.ReplaceAll(l, "\x00", " "); strings.HasPrefix(filepath.Base(l), ".pt-keep.") {
-			kept = append(kept, l)
+	for _, p := range strings.Split(string(out), "\x00") {
+		if strings.HasPrefix(filepath.Base(p), ".pt-keep.") {
+			kept = append(kept, p)
 		}
 	}
 	return kept
