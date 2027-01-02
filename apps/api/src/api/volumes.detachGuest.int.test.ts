@@ -134,11 +134,12 @@ dbTest('a detach the guest did not answer stays mounted, and the retry sends it 
 // Two detaches of one mount: a client that asks again because its first call
 // took long, or was answered "retry". The second one ended the mount at once,
 // 200 with no commit, whatever the host was doing with the disk.
-async function twoDetaches(path: string, query = '') {
+async function twoDetaches(path: string, query = '', sandboxState = 'running') {
   const { sbx, mountId } = await mountedSandbox(path);
   unmountsRun = true;
   const first = detach(sbx, path, query);
   while ((await mountRow(mountId)).state !== 'unmounting') await Bun.sleep(10);
+  await pg`UPDATE sandboxes SET state = ${sandboxState} WHERE id = ${sbx}`;
   const second = detach(sbx, path, query);
   expect(await Promise.race([second.then((r) => r.status), Bun.sleep(400).then(() => 'waits')])).toBe('waits');
   expect(await mountRow(mountId)).toEqual({ state: 'unmounting', unmounted_at: null });
@@ -149,9 +150,11 @@ const SAVE = '', DROP = '?commit=false';
 const codeOf = async (r: Response) => [r.status, ((await r.json()) as any).code];
 
 dbTest('a second detach waits for the one that runs, and both answers name its commit; one that asks the other way is refused', async () => {
-  for (const [path, way, other] of [['/drives/slow', SAVE, DROP], ['/drives/slowdrop', DROP, SAVE]] as const) {
+  // Nor does it end the mount when the sandbox stops meanwhile: its host is still at it.
+  for (const [path, way, other, sandboxState] of [['/drives/slow', SAVE, DROP, 'running'], ['/drives/slowdrop', DROP, SAVE, 'running'],
+    ['/drives/slowstop', SAVE, DROP, 'stopping'], ['/drives/slowstopped', SAVE, DROP, 'stopped']] as const) {
     const commitId = newCommitId();
-    const { sbx, mountId, answers } = await twoDetaches(path, way);
+    const { sbx, mountId, answers } = await twoDetaches(path, way, sandboxState);
     expect(await codeOf(await detach(sbx, path, other)), path).toEqual([409, 'detach_in_progress']);
     if (way === SAVE) finalCommit = { commitId, outcome: 'fast' };
     // A save that ran already when the first of them asked for none has landed all the same.
@@ -170,15 +173,53 @@ dbTest('a second detach waits for the one that runs, and both answers name its c
 }, 30_000);
 
 /** Detaches that come at once: all have read the mount by the time the first of them may change it. */
-async function atOnce(sbx: string, path: string, mountId: string, queries: readonly string[]): Promise<Response[]> {
+async function atOnce(sbx: string, path: string, mountId: string, queries: readonly string[], meanwhile?: (tx: any) => Promise<unknown>): Promise<Response[]> {
   let answers!: Promise<Response[]>;
   await pg.begin(async (tx: any) => {
     await tx`SELECT 1 FROM volume_mounts WHERE id = ${mountId} FOR UPDATE`;
     answers = Promise.all(queries.map((q) => detach(sbx, path, q)));
     while ((await pg`SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%volume_mounts%'`).length < queries.length) await Bun.sleep(10);
+    await meanwhile?.(tx);
   });
   return answers;
 }
+
+dbTest('a mount that another boot or another host has by the time it may be detached is left to it', async () => {
+  for (const state of ['running', 'stopped']) {
+    for (const moved of [{ generation: 2 }, { host_id: null }]) {
+      const path = `/drives/moved-${state}-${Object.keys(moved)[0]!.slice(0, 4)}`;
+      const { sbx, mountId } = await mountedSandbox(path);
+      await pg`UPDATE sandboxes SET state = ${state} WHERE id = ${sbx}`;
+      const [r] = await atOnce(sbx, path, mountId, [SAVE], (tx) => tx`UPDATE volume_mounts SET ${tx(moved)} WHERE id = ${mountId}`);
+      expect(await codeOf(r!), path).toEqual([409, 'mount_state_changed']);
+      expect(await mountRow(mountId)).toEqual({ state: 'mounted', unmounted_at: null });
+      expect(await unmountsOf(sbx)).toBe(0);
+    }
+  }
+}, 30_000);
+
+/** A detach that its host has ended, and the control plane that took the answer ended before it wrote that to the mount. */
+async function untoldDetach(sbx: string, mountId: string, status: 'done' | 'failed', result: Record<string, unknown>, commit = true) {
+  const cmd = `cmd_untold_${mountId}`;
+  await pg`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, result, finished_at)
+           VALUES (${cmd}, ${hostId}, ${sbx}, 'volume.unmount', ${pg.json({ sandboxId: sbx, mountId, commit })}, ${status}, ${pg.json(result as any)}, now())`;
+  await pg`UPDATE volume_mounts SET state = 'unmounting', command_id = ${cmd} WHERE id = ${mountId}`;
+}
+
+dbTest('a detach that is over ends its mount, whoever asks; one that asks the other way finds none', async () => {
+  for (const [path, way, other] of [['/drives/over', SAVE, DROP], ['/drives/overdrop', DROP, SAVE]] as const) {
+    for (const ask of [way, other]) {
+      const { sbx, mountId } = await mountedSandbox(path);
+      const commitId = newCommitId();
+      await untoldDetach(sbx, mountId, 'done', { finalCommit: way === SAVE ? { commitId, outcome: 'fast' } : null }, way === SAVE);
+      const r = await detach(sbx, path, ask);
+      expect((await mountRow(mountId)).state, `${path}${ask}`).toBe('unmounted');
+      if (ask === other) expect(await codeOf(r)).toEqual([404, 'mount_not_found']);
+      else expect([r.status, ((await r.json()) as any).commit?.commit_id]).toEqual([200, way === SAVE ? commitId : undefined]);
+      expect(await unmountsOf(sbx)).toBe(1);
+    }
+  }
+}, 30_000);
 
 dbTest('a detach refused because a file is open refuses the second one too, and the mount stays', async () => {
   const { sbx, mountId, answers } = await twoDetaches('/drives/busy');
@@ -204,6 +245,14 @@ dbTest('a detach asked again, as a 503 says, goes to the host again', async () =
   expect((await atOnce(sbx, '/drives/again', mountId, [SAVE, SAVE])).map((r) => r.status)).toEqual([200, 200]);
   expect(await unmountsOf(sbx)).toBe(2);
   expect((await mountRow(mountId)).state).toBe('unmounted');
+
+  // In a sandbox that has stopped nothing is left to refuse: the stop has saved the mount.
+  const stopped = await mountedSandbox('/drives/again');
+  unmountFailure = { code: 'volume_unavailable', message: 'volume daemon unavailable on this host; the detach changed nothing' };
+  expect((await detach(stopped.sbx, '/drives/again')).status).toBe(503);
+  await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${stopped.sbx}`;
+  expect((await detach(stopped.sbx, '/drives/again', DROP)).status).toBe(200);
+  expect([(await mountRow(stopped.mountId)).state, await unmountsOf(stopped.sbx)]).toEqual(['unmounted', 1]);
 }, 30_000);
 
 dbTest('of two first detaches that come at once one is sent, and the other waits for it or is refused', async () => {
@@ -214,6 +263,11 @@ dbTest('of two first detaches that come at once one is sent, and the other waits
   const answers = await Promise.all((await atOnce(refused.sbx, '/drives/either', refused.mountId, [SAVE, DROP])).map(codeOf));
   expect(answers.sort()).toEqual([[200, undefined], [409, 'detach_in_progress']]);
   expect(await unmountsOf(refused.sbx)).toBe(1);
+  // No guest has the third one: the first detach ends it, and the second finds that done.
+  const ends = await mountedSandbox('/drives/neither');
+  await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${ends.sbx}`;
+  expect((await atOnce(ends.sbx, '/drives/neither', ends.mountId, [SAVE, DROP])).map((r) => r.status)).toEqual([200, 200]);
+  expect([(await mountRow(ends.mountId)).state, await unmountsOf(ends.sbx)]).toEqual(['unmounted', 0]);
 }, 30_000);
 
 dbTest('the late word on a refused detach does not end the one sent after it', async () => {
