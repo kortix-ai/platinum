@@ -530,7 +530,7 @@ func (fd *fileData) mergeSend(fl *mflight, hold bool) syscall.Errno {
 	c := fd.c
 	fl.out = true
 	if fl.req.ID == 0 {
-		fl.req.ID, fl.req.First = c.k.nextID.Add(1), c.knownHead()
+		fl.req.ID, fl.req.First = c.k.nextID.Add(1), new(wire2.Sent)
 	}
 	fd.nameLock(&fl.req) // as it is now: the lock may be gone since the last try
 	req, ask := fl.req, fd.writers == 0 && fl.tries > 0
@@ -565,7 +565,6 @@ func (fd *fileData) mergeSend(fl *mflight, hold bool) syscall.Errno {
 	}
 	if fl.sent && unsure(r, errno, fl.tries > 0) && !fd.gone && !fd.lost {
 		c.logf("publish ino=%d (merge): no answer (%v); request %d is asked for again", fd.ino, errno, fl.req.ID)
-		fl.req.Since = fl.req.First
 		fl.tries, fl.errno = fl.tries+1, errno
 		return errno
 	}

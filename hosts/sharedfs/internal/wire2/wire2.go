@@ -10,7 +10,11 @@
 // this metad's store AND its peer's (peer durability).
 package wire2
 
-import "github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire"
+import (
+	"sync/atomic"
+
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire"
+)
 
 const (
 	OpsPort    = 7600
@@ -232,6 +236,25 @@ const (
 	SetMtime = 16
 )
 
+// Sent is the newest position of the volume's log a client knew as it first sent a
+// request (Req.Since). All copies of the request share it.
+type Sent struct{ at atomic.Pointer[string] }
+
+// At: "" if the request has never been sent.
+func (s *Sent) At() string {
+	if s == nil || s.at.Load() == nil {
+		return ""
+	}
+	return *s.at.Load()
+}
+
+// Note: the request goes out now, and head is what its client knows.
+func (s *Sent) Note(head string) {
+	if s != nil {
+		s.at.CompareAndSwap(nil, &head)
+	}
+}
+
 type Req struct {
 	ID uint64 `json:"id"` // unique per connection; also the idempotency key with (ClientID, Epoch)
 	Op string `json:"op"`
@@ -261,7 +284,7 @@ type Req struct {
 	// clock of the client or of a metad counts. Older metads ignore it.
 	Since string `json:"sn,omitempty"`
 	// First (client-local, never on the wire): Since, for when it is sent again.
-	First   string `json:"-"`
+	First   *Sent  `json:"-"`
 	Ino     uint64 `json:"ino,omitempty"`
 	Parent  uint64 `json:"p,omitempty"`
 	Name    string `json:"n,omitempty"`
