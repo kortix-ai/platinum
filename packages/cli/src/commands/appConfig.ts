@@ -20,11 +20,19 @@
 //   [env]
 //   LOG_LEVEL = "info"
 //
+//   [[cron]]                   a command on a schedule; as many as the app may have (appCron.ts)
+//   name = "nightly"
+//   schedule = "30 3 * * *"
+//   command = "node clean.js"  run with sh -c
+//   timezone = "Europe/Paris"  UTC when left out
+//   timeout = 600              seconds; 300 when left out
+//
 // What it does not say is left as it is. Secrets are refused: the file is committed. No message repeats a value.
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { parse, TomlError } from 'smol-toml';
 import { CliError } from '../context';
+import type { CronSpec } from './appCron';
 import { appVolumes, isAccess } from './appSettings';
 
 export const APP_FILE = 'platinum.toml';
@@ -35,6 +43,7 @@ const KEYS: Record<string, { flag: string; type: 'string' | 'number' | 'list' }>
   start_cmd: { flag: 'start-cmd', type: 'string' }, release_cmd: { flag: 'release-cmd', type: 'string' },
   volumes: { flag: 'volume', type: 'list' }, sleep: { flag: 'sleep-after', type: 'number' }, access: { flag: 'access', type: 'string' },
 };
+const CRON_KEYS: Record<string, 'string' | 'number'> = { name: 'string', schedule: 'string', command: 'string', timezone: 'string', timeout: 'number' };
 const TYPES = { string: 'must be text, in quotes', number: 'must be a whole number, without quotes', list: 'must be a list of texts, like ["uploads:/data"]' };
 const typeOf = (v: unknown) => (Array.isArray(v) && v.every((x) => typeof x === 'string') ? 'list' : typeof v);
 
@@ -42,7 +51,8 @@ export type AppFile = {
   /** The settings as the flags they stand for. */
   args: Record<string, string | string[]>;
   env: Record<string, string>;
-  /** `platinum.toml line 3: `, for a flag's name or a variable (`env`, its name) the file sets; '' for one it does not. */
+  crons: CronSpec[];
+  /** `platinum.toml line 3: `, for a flag's name, a variable (`env`, its name) or `cron`, when the file sets it; '' for one it does not. */
   at: (...path: string[]) => string;
 };
 
@@ -70,8 +80,8 @@ function lineOf(text: string, path: string[]): number {
 
 /** The settings of the folder's platinum.toml; none when it has none. */
 export function readAppFile(dir: string): AppFile {
-  const file = join(dir, APP_FILE), args: AppFile['args'] = {}, env: AppFile['env'] = {};
-  if (!existsSync(file)) return { args, env, at: () => '' };
+  const file = join(dir, APP_FILE), args: AppFile['args'] = {}, env: AppFile['env'] = {}, crons: CronSpec[] = [];
+  if (!existsSync(file)) return { args, env, crons, at: () => '' };
   let bytes: Buffer, text: string, all: Record<string, unknown>;
   try { bytes = readFileSync(file); } catch { throw new CliError(`${APP_FILE} cannot be read`, 'it must be a file you may read'); }
   try { text = new TextDecoder('utf-8', { fatal: true }).decode(bytes); } catch { throw new CliError(`${APP_FILE} is not UTF-8 text`); }
@@ -100,10 +110,28 @@ export function readAppFile(dir: string): AppFile {
       }
       continue;
     }
+    if (key === 'cron') {
+      if (!Array.isArray(value) || value.some((v) => v === null || typeof v !== 'object' || Array.isArray(v) || v instanceof Date)) throw new CliError(`${where([key])}each cron job is a table of its own: [[cron]]`);
+      for (const [i, job] of (value as Record<string, unknown>[]).entries()) {
+        const at = (...k: string[]) => where([key, String(i), ...k]);
+        for (const [k, v] of Object.entries(job)) {
+          const type = Object.hasOwn(CRON_KEYS, k) ? CRON_KEYS[k]! : null;
+          if (!type) throw new CliError(`${at(k)}unknown key ${JSON.stringify(k)} in [[cron]]`, `it takes ${Object.keys(CRON_KEYS).join(', ')}`);
+          if (typeof v !== type) throw new CliError(`${at(k)}${k} in [[cron]] ${TYPES[type]}`);
+        }
+        const { name, schedule, command, timezone, timeout } = job as { name?: string; schedule?: string; command?: string; timezone?: string; timeout?: number };
+        if (!name || !schedule || !command) throw new CliError(`${at()}a [[cron]] needs a name, a schedule and a command`);
+        // `postgres://user:$DB_PASSWORD@host` names one, and holds none.
+        if (command.split(/[\s"'=]+/).some((w) => hasPassword(w) && !w.includes('$'))) throw secret([key, String(i), 'command'], 'the command has a password in its URL');
+        if (crons.some((c) => c.name === name)) throw new CliError(`${at('name')}two cron jobs have the same name`);
+        crons.push({ name, schedule, command: ['sh', '-c', command], ...(timezone === undefined ? {} : { timezone }), ...(timeout === undefined ? {} : { timeout_s: timeout }) });
+      }
+      continue;
+    }
     const known = Object.hasOwn(KEYS, key) ? KEYS[key]! : null;
     if (!known) {
       if (/^secrets?$/i.test(key) || looksSecret(key)) throw secret([key], `${JSON.stringify(key)}: secrets do not go in this file`);
-      throw new CliError(`${where([key])}unknown key ${JSON.stringify(key)}`, `it takes ${Object.keys(KEYS).join(', ')}, and variables under [env]`);
+      throw new CliError(`${where([key])}unknown key ${JSON.stringify(key)}`, `it takes ${Object.keys(KEYS).join(', ')}, variables under [env], and cron jobs under [[cron]]`);
     }
     if (typeOf(value) !== known.type) throw new CliError(`${where([key])}${key} ${TYPES[known.type]}`);
     if (value === '') throw new CliError(`${where([key])}${key} is empty`, 'leave the key out instead');
@@ -116,8 +144,8 @@ export function readAppFile(dir: string): AppFile {
     } else args[known.flag] = String(value);
   }
   const keyOf = (flag: string) => Object.keys(KEYS).find((k) => KEYS[k]!.flag === flag);
-  return { args, env, at: (first, ...rest) => {
-    const path = first === 'env' ? [first, ...rest] : [keyOf(first!) ?? ''];
+  return { args, env, crons, at: (first, ...rest) => {
+    const path = first === 'env' || first === 'cron' ? [first, ...rest] : [keyOf(first!) ?? ''];
     return path[0] && Object.hasOwn(all, path[0]) && (path.length < 2 || Object.hasOwn(env, path[1]!)) ? where(path) : '';
   } };
 }

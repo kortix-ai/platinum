@@ -1,5 +1,5 @@
 // Which app a charge is for: on the billing feed (billingEvents.ts, include=app) and in the usage per sandbox (billing.ts).
-import { sql } from 'drizzle-orm';
+import { sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import type { AppRow } from './state';
 
@@ -14,6 +14,18 @@ export type ChargedApp = { id: string; slug: string; pull_request?: number };
 export const APP_VM_KEY = 'platinum_app_id';
 /** Beside it on a preview's VM: the number of its pull request. */
 export const APP_PREVIEW_KEY = 'platinum_app_pull_request';
+/** Beside it on the VM of a cron job's run: the job. No caller can write this one either, or it could keep a sandbox out of the audit log. */
+export const APP_CRON_KEY = 'platinum_app_cron';
+
+/**
+ * Whether what a host says of this command stays out of the audit log: it made or deleted the VM of a cron job's run. That
+ * has its history in app_cron_runs, and a job of every minute would push what people did out of the log. Whatever else is
+ * done to such a VM was asked for by somebody, and is written as for any. unauditedSql: the same, asked of the database.
+ */
+export const unaudited = (op: string, metadata: unknown): boolean =>
+  (op === 'sandbox.create' || op === 'sandbox.delete') && !!(metadata as Record<string, unknown> | null | undefined)?.[APP_CRON_KEY];
+export const unauditedSql = (op: SQL, metadata: SQL): SQL<boolean> =>
+  sql<boolean>`(${op} IN ('sandbox.create', 'sandbox.delete') AND COALESCE(${metadata}->>${APP_CRON_KEY}, '') <> '')`;
 
 /** What marks the VMs of an app. A preview's are charged to the app it is of: its owner knows that one, and it is still there when the preview is gone. */
 export const chargedTo = (a: Pick<AppRow, 'id' | 'previewOf' | 'previewNumber'>): Record<string, string | number> => ({

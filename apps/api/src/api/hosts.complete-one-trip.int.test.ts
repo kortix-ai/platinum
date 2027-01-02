@@ -227,6 +227,23 @@ dbTest('create reported running: one trip, the same rows, audit, webhook and wai
   expect(r.on.billing).toBe(0);
 }, 30_000);
 
+dbTest("the VM of a cron job's run: what the host says of its create and delete is not in the audit log, on either path; of a start it is", async () => {
+  const metadata = { keep: 1, platinum_app_cron: 'crn_1' };
+  const made = await twin('cronvm', boot('sandbox.create', 'provisioning', { sbx: { metadata } }));
+  expect(made.path).toBe('one-trip');
+  expect(made.on.sbx.state).toBe('running');
+  expect(made.on.audits).toEqual([]);
+  const started = await twin('cronstart', boot('sandbox.start', 'starting', { sbx: { metadata } }));
+  expect([started.path, started.on.audits.map((e: any) => e.action)]).toEqual(['one-trip', ['host.sandbox.start.done']]);
+  const removal = (m: Record<string, unknown>) => boot('sandbox.delete', 'stopping', { sbx: { metadata: m, deleted: true },
+    body: (f) => ({ commandId: f.cmdId, status: 'done', result: { ok: true }, sandboxStateUpdate: { sandboxId: f.sbxId, state: 'deleted' } }) });
+  const failed = boot('sandbox.create', 'provisioning', { sbx: { metadata }, body: (f) => ({ commandId: f.cmdId, status: 'failed', errorMessage: 'no kernel' }) });
+  setFlag(false);
+  expect((await run(await removal(metadata)('crongone'))).audits).toEqual([]);
+  expect((await run(await failed('cronfailed'))).audits).toEqual([]);
+  expect((await run(await removal({ keep: 1 })('othergone'))).audits).toMatchObject([{ action: 'host.sandbox.delete.done' }]);
+}, 60_000);
+
 dbTest('restore_clone reported running: one trip, identical outcome', async () => {
   const r = await twin('restore', boot('sandbox.restore_clone', 'provisioning'));
   expect(r.path).toBe('one-trip');

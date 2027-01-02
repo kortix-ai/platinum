@@ -45,6 +45,7 @@ const PLATFORM_METADATA_KEYS: ReadonlySet<string> = new Set([
   'residentialSession',  // which exit of its residential session a sandbox has (residentialGrants.ts)
   'platinum_app_id',     // the app a sandbox is a VM of (apps/charges.ts)
   'platinum_app_pull_request',
+  'platinum_app_cron',   // the cron job a sandbox is a run of
 ]);
 
 /** The caller's metadata as Dict[str, str]: platform keys dropped, any

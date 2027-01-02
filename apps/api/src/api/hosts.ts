@@ -11,6 +11,7 @@ import { pipelinedTransaction, refuseWhen, refusalDetail } from '../db/pipeline'
 import { dbGlobal, GLOBAL_DB_IS_SEPARATE } from '../db/global';
 import { CAN_PIN_TEMPLATE_HOST } from '../templateHostPin';
 import { templateHotHours } from '../templateHot';
+import { APP_CRON_KEY, unaudited, unauditedSql } from '../apps/charges';
 import { hosts, hosts as hostsTable, hostCapacityGivebacks, hostCommands, hostRecentReservations, sandboxes, snapshots, auditEvents, apiKeys, orgSuspensions, orgTombstones, orgSecrets, orgSecretVersions, sandboxSecretBindings } from '../db/schema';
 import { eq, and, or, sql, ne, isNull, inArray, notInArray, gt, lt, getTableColumns } from 'drizzle-orm';
 import { hostLossKeptDiskSql } from '../hostLossMarks';
@@ -1324,6 +1325,7 @@ async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBo
       FROM ${hostCommands} hc LEFT JOIN ${sandboxes} s ON s.id = hc.sandbox_id
      WHERE hc.id = ${body.commandId} AND current_setting('pt.complete_finalized', true) = ${finalized}
        AND current_setting('pt.committed_audit', true) = ${auditToken}
+       AND NOT ${unauditedSql(sql`hc.op`, sql`s.metadata`)}
     ON CONFLICT (id) DO NOTHING`;
   let tail: Promise<PromiseSettledResult<any>[]> | null = null;
   let answers: any[];
@@ -1364,6 +1366,7 @@ async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBo
           // Whether the after-commit drive sync has anything to look at (vol/driveSync.ts enqueueStale
           // reads only live mounts of the sandbox): with none it is skipped, one read fewer.
           __hasMounts: sql<boolean>`EXISTS (SELECT 1 FROM volume_mounts vm WHERE vm.sandbox_id = "sandboxes"."id" AND vm.unmounted_at IS NULL)`,
+          __cronVm: sql<boolean>`COALESCE(${sandboxes.metadata}->>${APP_CRON_KEY}, '') <> ''`,
           __oneTrip: sql<string>`set_config('pt.complete_one_trip', ${marker}, true)`,
         }),
         // Running again ends a hot pause, mark and hold alike (hotPause.ts), as on the ordinary path: a start
@@ -1398,7 +1401,7 @@ async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBo
   const { __finalized: _finalized, ...finalizedRow } = finalizedRows[0] as typeof hostCommands.$inferSelect & { __finalized?: string };
   const lockedSandboxRow = locked[0] as OneTripLockedRow | undefined;
   const isStart = finalizedRow.op === 'sandbox.start';
-  const { __hasMounts: hasMounts, __oneTrip: _marker, ...returned } = applied[0];
+  const { __hasMounts: hasMounts, __cronVm: cronVm, __oneTrip: _marker, ...returned } = applied[0];
   // The waiters' event carries what the ordinary path's carries; the prime gets the row it would.
   let appliedStateRow: { id: string; orgId: string; state: string; pendingPolicy: boolean; pooled: boolean };
   let primed: ExecRoutePrime | undefined;
@@ -1463,7 +1466,7 @@ async function completeRunningInOneTrip(c: any, hostId: string, body: CompleteBo
   // (Assigned inside the transaction callback, which narrowing cannot see.)
   const tailReplies = tail as Promise<PromiseSettledResult<any>[]> | null;
   const tailReply = tailReplies ? (await tailReplies)[0] : undefined;
-  if (!(tailReply?.status === 'fulfilled' && tailReply.value?.count === 1)) {
+  if (!unaudited(finalizedRow.op, cronVm ? { [APP_CRON_KEY]: true } : null) && !(tailReply?.status === 'fulfilled' && tailReply.value?.count === 1)) {
     dbGlobal.insert(auditEvents).values(auditRow).onConflictDoNothing({ target: auditEvents.id }).catch(() => {});
   }
   if (webhookSbxRow && webhookSbxRow.orgId !== 'org_pool_warm_internal') {
@@ -6030,10 +6033,11 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (origCmd && origCmd.op?.startsWith('sandbox.')) {
       // The org for the audit row: from the row this completion already
       // locked when it is the same sandbox (the common case), else one read.
-      const auditOrgId: string | null = !origCmd.sandboxId ? null
-        : lockedSandboxRow?.id === origCmd.sandboxId ? lockedSandboxRow.orgId
-        : (await db.select({ orgId: sandboxes.orgId }).from(sandboxes).where(eq(sandboxes.id, origCmd.sandboxId)).limit(1))[0]?.orgId ?? null;
-      dbGlobal.insert(auditEvents).values({
+      const auditOf = !origCmd.sandboxId ? undefined
+        : lockedSandboxRow?.id === origCmd.sandboxId ? lockedSandboxRow
+        : (await db.select({ orgId: sandboxes.orgId, metadata: sandboxes.metadata }).from(sandboxes).where(eq(sandboxes.id, origCmd.sandboxId)).limit(1))[0];
+      const auditOrgId: string | null = auditOf?.orgId ?? null;
+      if (!unaudited(origCmd.op, auditOf?.metadata)) dbGlobal.insert(auditEvents).values({
         id: `aud_${ulid()}`,
         orgId: auditOrgId,
         apiKeyId: null,

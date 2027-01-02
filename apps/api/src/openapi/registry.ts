@@ -58,6 +58,26 @@ const ImageSpec: JSON = {
 const APP_ENV: JSON = { type: 'object', additionalProperties: { type: 'object', properties: { secret: { type: 'boolean' }, value: { type: 'string', description: 'Absent for a secret.' } }, required: ['secret'] } };
 
 const LOG_TARGET_HEADERS: JSON = { type: 'object', maxProperties: 5, additionalProperties: { type: 'string', maxLength: 2048 }, description: 'Sent with every request, such as {"authorization": "Bearer …"}. Kept encrypted and never shown again.' };
+const APP_CRON_IN: Record<string, any> = {
+  name: { type: 'string', pattern: '^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$', description: 'No other job of the app has it.' },
+  schedule: { type: 'string', maxLength: 200, description: 'Five fields (minute, hour, day of the month, month, day of the week), or `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`.' },
+  timezone: { type: 'string', description: 'A name like `Europe/Berlin`.' },
+  command: { type: 'array', items: { type: 'string', minLength: 1, maxLength: 4096 }, minItems: 1, maxItems: 64, description: 'The program and its arguments, at most 16 KiB. Not a shell line: for one, ["sh", "-c", line].' },
+  timeout_s: { type: 'integer', minimum: 10, maximum: 3600 },
+  enabled: { type: 'boolean' },
+};
+const APP_CRON_RUN: Record<string, JSON> = {
+  id: { type: 'string' },
+  status: { type: 'string', enum: ['running', 'succeeded', 'failed', 'timed_out', 'skipped', 'missed', 'cancelled'], description: '`skipped`: it was due and was not started, and `error` says why. `missed`: the platform could not start it within 5 minutes. `cancelled`: the app was stopped or deleted, or the job deleted, while it ran. A change of the job, or turning it off, is for the next run.' },
+  scheduled_at: { type: 'string', format: 'date-time', description: 'When it was due, or was asked for.' },
+  started_at: { type: ['string', 'null'], format: 'date-time', description: 'When the command was sent to its VM.' },
+  finished_at: { type: ['string', 'null'], format: 'date-time' },
+  exit_code: { type: ['integer', 'null'], description: 'Null for one that did not end by itself.' },
+  error: { type: ['string', 'null'], description: 'While it is `running`: what the start of its VM waits for.' },
+  release: { type: ['integer', 'null'], description: 'The number of the release it ran from; null when nothing was started.' },
+  times: { type: 'integer', description: 'How many times in a row it was skipped for the same reason; `scheduled_at` is the last of them. Otherwise 1.' },
+  cleaning_up: { type: 'boolean', description: 'It is over, and its VM has not ended yet. Until it has, the job does not run again.' },
+};
 
 // ── shared component schemas (referenced by $ref) ──
 export const COMPONENTS: Record<string, JSON> = {
@@ -2288,6 +2308,25 @@ export const COMPONENTS: Record<string, JSON> = {
     },
     required: ['enabled', 'paused_by', 'runtime_env', 'build_env', 'missing', 'estimate', 'limits', 'total', 'pull_requests'],
   },
+  AppCron: {
+    type: 'object',
+    properties: {
+      id: { type: 'string' }, name: { type: 'string' },
+      schedule: { type: 'string', description: 'Five fields (minute, hour, day of the month, month, day of the week), or `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`.' },
+      timezone: { type: 'string', description: 'What the schedule is read in. A time that the clock leaves out as summer time begins is due right after; one that comes twice is due the first time only. A job of every hour runs in both.' },
+      command: { type: 'array', items: { type: 'string' } },
+      timeout_s: { type: 'integer', description: 'It is ended after so long.' },
+      enabled: { type: 'boolean' },
+      next_run_at: { type: ['string', 'null'], format: 'date-time', description: 'Null while it is turned off, or the app is stopped.' },
+      created_at: { type: 'string', format: 'date-time' }, updated_at: { type: 'string', format: 'date-time' },
+      last_run: { oneOf: [ref('AppCronRun'), { type: 'null' }] },
+    },
+    required: ['id', 'name', 'schedule', 'timezone', 'command', 'timeout_s', 'enabled', 'next_run_at', 'created_at', 'updated_at', 'last_run'],
+  },
+  AppCronRun: {
+    type: 'object',
+    properties: APP_CRON_RUN, required: Object.keys(APP_CRON_RUN),
+  },
   AppPullRequest: {
     type: 'object',
     properties: {
@@ -2980,6 +3019,19 @@ export const REQUEST_BODIES: Record<string, JSON> = {
       email: { type: 'boolean' },
       webhook: { type: 'boolean' },
     },
+    additionalProperties: false,
+  },
+  'POST /v1/apps/{id}/crons': {
+    type: 'object',
+    description: 'Each run has a VM of its own, made from the app\'s live release: its image, variables, size and volumes. It is on the app\'s bill. Two runs of a job are never there at once: what is due meanwhile is skipped.',
+    properties: { ...APP_CRON_IN, timezone: { ...APP_CRON_IN.timezone, default: 'UTC' }, timeout_s: { ...APP_CRON_IN.timeout_s, default: 300 }, enabled: { type: 'boolean', default: true } },
+    required: ['name', 'schedule', 'command'],
+    additionalProperties: false,
+  },
+  'PATCH /v1/apps/{id}/crons/{cron}': {
+    type: 'object',
+    description: 'Only the fields that are sent change. A run under way goes on.',
+    properties: APP_CRON_IN,
     additionalProperties: false,
   },
   'POST /v1/apps/{id}/exec': {
@@ -3901,6 +3953,24 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     '404': { ...ref('ApiError'), description: '`pull_request_not_found`: the GitHub App has no access to the repository, or there is no pull request of this number.' } as JSON,
     '409': { ...ref('ApiError'), description: '`region_unsupported`: there are no previews in this region yet. `no_preview`: it can have none, and `reason` says why: `off`, `moved`, `disconnected`, `closed`, `fork`, `other_base`, or `rows` when there are too many pull requests.' } as JSON,
     '502': { ...ref('ApiError'), description: '`git_unreachable`: GitHub did not say, just now.' } as JSON,
+  },
+  'GET /v1/apps/{id}/crons': { '200': { type: 'object', properties: { crons: { type: 'array', maxItems: 10, items: ref('AppCron') } }, required: ['crons'] }, '404': ref('ApiError') },
+  'POST /v1/apps/{id}/crons': {
+    '201': ref('AppCron'),
+    '400': { ...ref('ApiError'), description: '`bad_schedule`: the schedule or the time zone cannot be read.' } as JSON,
+    '404': ref('ApiError'),
+    '409': { ...ref('ApiError'), description: '`name_taken`; `cron_limit`: the app has 10; `update_in_progress`: part of the platform is of a version without cron jobs for a few minutes; `app_is_preview`; `app_has_no_vm`: a static site; `volume_not_shared`: the app has a volume that one VM only can write.' } as JSON,
+  },
+  'PATCH /v1/apps/{id}/crons/{cron}': { '200': ref('AppCron'), '400': ref('ApiError'), '404': ref('ApiError'), '409': ref('ApiError') },
+  'DELETE /v1/apps/{id}/crons/{cron}': { '200': { type: 'object', properties: { id: { type: 'string' }, deleted: { type: 'boolean' } }, required: ['id', 'deleted'] }, '404': ref('ApiError') },
+  'POST /v1/apps/{id}/crons/{cron}/run': {
+    '202': ref('AppCronRun'), '402': ref('ApiError'), '404': ref('ApiError'),
+    '409': { ...ref('ApiError'), description: '`cron_not_run`: a run of it is under way, the app is stopped or has no live release, or `error` says what else.' } as JSON,
+  },
+  'GET /v1/apps/{id}/crons/{cron}/runs': { '200': { type: 'object', properties: { runs: { type: 'array', maxItems: 50, items: ref('AppCronRun'), description: 'The last 50, none older than 30 days, newest first.' } }, required: ['runs'] }, '404': ref('ApiError') },
+  'GET /v1/apps/{id}/crons/{cron}/runs/{run}': {
+    '200': { type: 'object', properties: { ...APP_CRON_RUN, output: { type: ['string', 'null'], description: 'The last 16 KiB of what it printed, its errors included, once it is over. The app\'s secrets are taken out.' } }, required: [...Object.keys(APP_CRON_RUN), 'output'] },
+    '404': ref('ApiError'),
   },
   'GET /v1/apps/{id}/logs/search': { '200': { oneOf: [{ type: 'object', description: 'What the app printed, over all its VMs, those that are gone included. Newest first. A line that was read and stored again within 24 hours is one line, at the time it was first read; one stored again later than that can show, and count, twice, with the same `id`.', properties: {
     lines: { type: 'array', items: APP_LOG_LINE },

@@ -51,6 +51,7 @@ import { LOGIN_COMMAND, LOGIN_HINT } from './imageLogin';
 import { healthOf, type Health } from './health';
 import { exposedPort, takesPort } from './expose';
 import { listensInstead, notListening } from './listening';
+import { takeJobs } from './cronJobs';
 import { platformLine, type Why } from './platformLines';
 import { HEALTH_LOG_MAX, NOT_SHOWN, appendLog, endedLog, followBuildLog, headBytes, logHas, readLog, releaseLogText, saveAppLog, storable, type Ran, type Tx } from './log';
 import { LIMITS, releaseCmdMs, startMs } from './limits';
@@ -122,7 +123,7 @@ export function __setAppsPauseForTests(f: typeof pause | null): void { pause = f
 /** The release is no longer this claim's: cancelled, or its lease lapsed and another took it. */
 class NotOurs extends Error {}
 
-type Patch = Partial<Omit<typeof appDeployments.$inferInsert, 'runAt' | 'leaseExpiresAt'>> & { runAt?: any; leaseExpiresAt?: any };
+type Patch = Partial<Omit<typeof appDeployments.$inferInsert, 'runAt' | 'leaseExpiresAt' | 'config'>> & { runAt?: any; leaseExpiresAt?: any; config?: SQL };
 
 class Claim {
   /** `at`: the database's time when the row was claimed. A later run_at is someone else's. */
@@ -401,7 +402,7 @@ async function begin(c: Claim, app: AppRow): Promise<Next> {
     const [row] = await tx.update(appDeployments).set({
       status, steps, startedAt: new Date(), templateId: ready, errorMessage: null,
       // Queued while the build of another found the port.
-      ...(takesPort(app) && !c.d.restoreOf ? { config: { ...releaseConfig(c.d, app), port: app.port } } : {}),
+      ...(takesPort(app) && !c.d.restoreOf ? { config: withPort(app.port) } : {}),
     })
       .where(and(eq(appDeployments.id, c.d.id), eq(appDeployments.leaseOwner, c.token), eq(appDeployments.status, 'queued'))).returning();
     if (!row) throw new NotOurs();
@@ -482,7 +483,7 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
     const found = c.d.restoreOf ? null : await portFound(c.d, app, b.logs);
     await c.write({
       status: 'booting', steps: withSteps(c.d.steps, { build: 'done', ...afterBuild(c.d, app) }),
-      ...(found ? { config: { ...releaseConfig(c.d, app), port: found.port } } : {}),
+      ...(found ? { config: withPort(found.port) } : {}),
     }, { also: async (tx) => {
       await close(tx);
       if (c.d.restoreOf) await appendLog(tx, c.d.id, BUILT_AGAIN);
@@ -536,6 +537,9 @@ async function portFound(d: DeploymentRow, app: AppRow, logs: string): Promise<R
     }, { preview: true });
   } catch (e) { if (e instanceof AppGone) return null; throw e; }
 }
+
+/** A release's config as it is by now, with another port: only that key is written, so what others put there stays. */
+const withPort = (port: number) => sql`jsonb_set(${appDeployments.config}, '{port}', to_jsonb(${port}::int))`;
 
 /** Why going back to a release took a build, as its log has it (deploys.ts queue). */
 const BUILT_AGAIN = '\n[platinum] This release was built again: the image it had is gone, or is from before an app could wait for its volumes.\n';
@@ -966,6 +970,7 @@ async function switchOver(c: Claim, app: AppRow): Promise<Next> {
     await drain(tx, sql`${appVms.appId} = ${app.id} AND ${appVms.deploymentId} <> ${c.d.id}
       AND NOT EXISTS (SELECT 1 FROM app_deployments o WHERE o.id = ${appVms.deploymentId} AND o.status IN ('queued', 'building', 'booting', 'checking'))`, drainMs);
     await markLive(tx, c.d, vms = mine.length);
+    await takeJobs(tx, row);
     c.d = row;
     return r;
   });

@@ -1,6 +1,7 @@
 // Deleting an app: its row, its custom domains, where its logs are sent, its routes, and what its releases hold.
 import { APP_DELETED } from './access';
 import { accessChanged } from './accessChange';
+import { cancelAppRuns } from './cronJobs';
 import { act, pendingIds, releaseDeletedApp, type Acting } from './deploys';
 import { evictDomainRoute } from './domains';
 import { withoutPassword } from './imageLogin';
@@ -18,6 +19,7 @@ export async function deleteApp(id: string, first?: (x: Acting) => Promise<void>
   const { app, pending, hostnames } = await act(id, async (x) => {
     await first?.(x);
     await x.dropLogTargets();
+    await cancelAppRuns(x.tx, id, 'the app was deleted');
     const app = await x.save({ deletedAt: new Date(), source: withoutPassword(x.app.source), state: 'stopped', currentSandboxId: null });
     return { app, hostnames: await x.dropDomains(), pending: await pendingIds(id, x.tx) };
   }, first && { preview: true });

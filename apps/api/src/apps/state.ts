@@ -20,10 +20,12 @@ import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
 import { sandboxes } from '../db/schema';
 import { MAX_REPLICAS, apps, appDeployments, appRuntime, appVms, isSite } from './schema';
-import type { AppHealth, DeployStep, DeployStepName, ReleaseConfig } from './schema';
+import type { AppHealth, DeployStep, DeployStepName, ReleaseConfig, appCronRuns, appCrons } from './schema';
 
 export type AppRow = typeof apps.$inferSelect;
 export type DeploymentRow = typeof appDeployments.$inferSelect;
+export type CronRow = typeof appCrons.$inferSelect;
+export type CronRunRow = typeof appCronRuns.$inferSelect;
 
 /** Minutes the app's VM may idle before it sleeps; 0 = always on, as an app without an address is: nobody could wake it. */
 export const sleepMinutesOf = (a: Pick<AppRow, 'sleepAfterMinutes' | 'accessMode'>): number =>

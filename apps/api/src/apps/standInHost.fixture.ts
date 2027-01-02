@@ -27,6 +27,7 @@ type Conn = { open: boolean; rest: Buffer | null };
 class Vm {
   private boot: string = crypto.randomUUID();
   private dir: string; readonly log: string;
+  private procs = new Map<string, { running: boolean; exit: number; timedOut: boolean; out: string }>();
   private sock: { stop(force?: boolean): void } | null = null;
   constructor(readonly id: string, private startCmd: string | null) { this.dir = join(root, id); this.log = join(this.dir, 'pt-app.log'); mkdirSync(this.dir, { recursive: true }); writeFileSync(this.log, ''); }
   up(cold: boolean): void {
@@ -59,11 +60,29 @@ class Vm {
       const [stdout, stderr] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
       return [{ ok: true, exit_code: await p.exited, stdout, stderr }, none];
     }
+    // A cron job's command, which goes on by itself: the words after the script that becomes the image's user.
+    if (q.op === 'proc_start') {
+      const h = `p_${this.procs.size + 1}`, p = { running: true, exit: 0, timedOut: false, out: '' }, words = q.cmd.slice(q.cmd.indexOf('pt-release') + 1);
+      this.procs.set(h, p);
+      const [{ env_vars }] = await pg`SELECT env_vars FROM sandboxes WHERE id = ${this.id}` as any;
+      const child = Bun.spawn(['/bin/sh', '-c', 'exec "$@" 2>&1', 'sh', ...words], { stdout: 'pipe', detached: true, env: { ...env_vars, PATH: process.env.PATH! } });
+      // With all that it started, as the guest agent ends one.
+      const late = setTimeout(() => { p.timedOut = true; process.kill(-child.pid, 9); }, q.timeout_ms);
+      void new Response(child.stdout).text().then(async (out) => { p.exit = await child.exited; clearTimeout(late); p.out = out; p.running = false; });
+      return [{ ok: true, handle: h, pid: child.pid }, none];
+    }
+    if (q.op === 'proc_logs') {
+      const p = this.procs.get(q.handle);
+      return [p ? { ok: true, stdout: Buffer.from(p.out).toString('base64'), stderr: '', running: p.running, exit_code: p.exit, timed_out: p.timedOut } : { ok: false, error: 'no such process' }, none];
+    }
     return [{ ok: true }, none];
   }
   down(): void { this.sock?.stop(true); this.sock = null; }
 }
 const vms = new Map<string, Vm>();
+const up = (id: string, startCmd: string | null, cold: boolean) => { if (!vms.has(id)) vms.set(id, new Vm(id, startCmd)); vms.get(id)!.up(cold); };
+// As on a host, which says that a VM runs once its guest answers.
+rig.onBoot = async (id) => up(id, (await pg`SELECT env_vars->>'PT_APP_CMD' AS cmd FROM sandboxes WHERE id = ${id}`)[0]!.cmd, true);
 const stamp = () => new Date().toISOString().slice(0, 19).replace('T', ' ').replaceAll('-', '/');
 let asked = 0;
 rig.answers.set('*', { on: 80 });
@@ -83,7 +102,7 @@ await rig.upHost(org, Number(process.env.PT_EDGE_PORT));
 setInterval(async () => {
   const rows = await pg`SELECT s.id, s.state, s.deleted_at, s.env_vars->>'PT_APP_CMD' AS start_cmd, (SELECT payload->>'discardMemory' FROM host_commands c WHERE c.sandbox_id = s.id AND c.op = 'sandbox.stop' ORDER BY c.created_at DESC LIMIT 1) AS cold FROM sandboxes s WHERE s.host_id = ${rig.host}`;
   for (const s of rows) {
-    if (s.state === 'running' && !s.deleted_at) { if (!vms.has(s.id)) vms.set(s.id, new Vm(s.id, s.start_cmd)); vms.get(s.id)!.up(s.cold === 'true'); }
+    if (s.state === 'running' && !s.deleted_at) up(s.id, s.start_cmd, s.cold === 'true');
     else if (['stopped', 'deleted'].includes(s.state)) { vms.get(s.id)?.down(); if (s.state === 'deleted') { vms.delete(s.id); rmSync(join(root, s.id), { recursive: true, force: true }); } }
   }
 }, 100);

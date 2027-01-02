@@ -125,6 +125,7 @@ import { startCacheSweep as startRunnerCacheSweep } from './runners/apiCaches';
 import { startSandboxExpirySweep } from './sandboxTtl';
 import { startRunnerGuard } from './runners/abuse';
 import { startAppsWorker } from './apps/worker';
+import { startAppCrons } from './apps/cron';
 import { startAppsMonitor } from './apps/monitor';
 import { startCommitStatuses } from './apps/commitStatus';
 import { startPreviews } from './apps/previewPass';
@@ -4068,9 +4069,10 @@ startTelemetryClient();
 startArchiveMemoryDropLoop(() => regionLeader.isLeader());
 // EXPERIMENTAL apps: the deploy queue's backstop (a deploy started on any control
 // plane is driven there; what a dead one held is picked up here), the live apps'
-// health, what GitHub shows of a deploy, the previews of pull requests, and the alerts. Region leader: app_deployments is regional.
+// health, their cron jobs, what GitHub shows of a deploy, the previews of pull requests, and the alerts. Region leader: app_deployments is regional.
 startAppsWorker(() => regionLeader.isLeader());
 startAppsMonitor(() => regionLeader.isLeader());
+startAppCrons(() => regionLeader.isLeader());
 startCommitStatuses(() => regionLeader.isLeader());
 startPreviews(() => regionLeader.isLeader());
 startAppsAlerts(() => regionLeader.isLeader());

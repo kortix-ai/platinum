@@ -482,10 +482,10 @@ export function startPoolFloor(): void {
 // distinct application_name so pg_stat_activity shows the split.
 const controlMax = controlMaxRequested;
 /**
- * Every control plane holds a connection of this name, for the leader lease. `vms`: one that knows an app can have
- * several VMs. Before that it was platinum-cp-ctl-<pid>, which is how the ones that do not are told (apps/vms.ts olderRuns).
+ * Every control plane holds a connection of this name, for the leader lease. It says what an older one may not know, which
+ * is how those are told (apps/vms.ts olderRuns): `vms`, that an app can have several VMs; `crons`, that it can have cron jobs.
  */
-export const CONTROL_POOL = `platinum-cp-ctl-vms-${process.pid}`;
+export const CONTROL_POOL = `platinum-cp-ctl-vms-crons-${process.pid}`;
 // Same read-only retry as the request pool. The control loops are where a
 // misrouted write hurts most and shows least: on 2026-08-11 the status sampler
 // stopped writing for 186s and the only symptom anyone saw was the

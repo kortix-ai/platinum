@@ -108,3 +108,22 @@ dbTest('an app with no address is told the port its Dockerfile exposes, but is w
   const b = await create({ access_mode: 'none', health_path: '/up' }), e = await rig.ended(b.deployment.id);
   expect([e.status, e.config.health_path]).toEqual(['live', '/up']);
 });
+
+dbTest('what others write into a release\'s config while its port is found stays', async () => {
+  rig.builds.set(REPO, { log: step('80') });
+  const made = await rig.call('POST', '/', { slug: rig.slug(), port: 3000 });
+  const a = { id: made.body.id as string };
+  await pg`UPDATE apps SET port_taken = 3000 WHERE id = ${a.id}`;
+  // Each is written just after the worker has read the release: as it claims a queued one, and as the app is given the port.
+  await pg.unsafe(`
+    CREATE FUNCTION late_key() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+      IF TG_TABLE_NAME = 'apps' THEN UPDATE app_deployments SET config = config || '{"late_found": 1}' WHERE app_id = NEW.id AND status = 'building';
+      ELSE UPDATE app_deployments SET config = config || '{"late_begun": 1}' WHERE id = NEW.id; END IF;
+      RETURN NULL; END $$;
+    CREATE TRIGGER late_found AFTER UPDATE OF port ON apps FOR EACH ROW WHEN (NEW.id = '${a.id}' AND NEW.port <> OLD.port) EXECUTE FUNCTION late_key();
+    CREATE TRIGGER late_begun AFTER UPDATE OF lease_owner ON app_deployments FOR EACH ROW WHEN (NEW.app_id = '${a.id}' AND NEW.status = 'queued' AND NEW.lease_owner IS NOT NULL) EXECUTE FUNCTION late_key();`);
+  try {
+    const d = await rig.ended((await rig.call('POST', `/${a.id}/deploy`, { source: { kind: 'git', repo: REPO } })).body.deployment.id);
+    expect([d.status, d.config.port, d.config.late_begun, d.config.late_found]).toEqual(['live', 80, 1, 1]);
+  } finally { await pg.unsafe('DROP TRIGGER late_found ON apps; DROP TRIGGER late_begun ON app_deployments; DROP FUNCTION late_key()'); }
+});

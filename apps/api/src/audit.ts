@@ -234,6 +234,10 @@ export function deleteAuditTail(c: any, resourceId: string) {
 }
 
 function lifecycleAuditTail(c: any, resourceId: string, action: string, admitted = sql`true`) {
+  // Its sender has its own record of it: no row, as with audit().
+  if (c.req?.raw && isAuditedBySender(c.req.raw)) {
+    return { token: crypto.randomUUID(), query: sql`SELECT 1 WHERE false`, async finish(_replies: Promise<PromiseSettledResult<any>[]>) { c.set('audited', true); } };
+  }
   const auth = c.get('auth') as AuthCtx;
   const actor = ctxActor(c);
   const row = toInsert({
@@ -346,6 +350,8 @@ type AuditOpts = {
   /** Commit before returning — for security/admin events that must not sit
    *  in the lossy buffer (matches the pre-helper awaited-INSERT semantics). */
   sync?: boolean;
+  /** Written also for a request whose sender has its own record of it (internalRequest.ts): something counts these rows. */
+  always?: boolean;
 };
 
 /**
@@ -357,7 +363,7 @@ export async function audit(c: any, action: string, opts: AuditOpts = {}): Promi
   try {
     c.set('audited', true);
     // An in-process request whose sender writes the row for it (internalRequest.ts).
-    if (c.req?.raw && isAuditedBySender(c.req.raw)) return;
+    if (!opts.always && c.req?.raw && isAuditedBySender(c.req.raw)) return;
     const auth = c.get('auth') as AuthCtx | undefined;
     if (!auth) return; // public-path callers have nothing to attribute
     await auditAs(auth, c.req.raw.headers, action, opts);

@@ -8,12 +8,14 @@
 import { Hono } from 'hono';
 import { apiOnError } from '../apiOnError';
 import type { AuthCtx } from '../auth';
+import { internalRequest } from '../internalRequest';
 
 export type LoopbackResult = { status: number; body: any; retryAfterS: number | null };
 
 export async function loopback(
   route: Hono<any>, auth: AuthCtx, method: string, path: string,
-  opts: { body?: unknown; headers?: Record<string, string>; vars?: Record<string, unknown> } = {},
+  /** `auditedBySender`: who sends it has its own record of it, so the route writes no audit row (internalRequest.ts). */
+  opts: { body?: unknown; headers?: Record<string, string>; vars?: Record<string, unknown>; auditedBySender?: boolean } = {},
 ): Promise<LoopbackResult> {
   const app = new Hono();
   app.use('*', async (c: any, next) => {
@@ -23,11 +25,12 @@ export async function loopback(
   });
   app.route('/', route);
   app.onError(apiOnError);
-  const res = await app.request(path, {
+  const init: RequestInit = {
     method,
     headers: { ...(opts.body !== undefined ? { 'content-type': 'application/json' } : {}), ...opts.headers },
     ...(opts.body !== undefined ? { body: JSON.stringify(opts.body) } : {}),
-  }, { __auth: auth });
+  };
+  const res = await app.request(opts.auditedBySender ? internalRequest(path, init, auth, { auditedBySender: true }) : path, opts.auditedBySender ? undefined : init, { __auth: auth });
   const retry = Number(res.headers.get('retry-after'));
   return { status: res.status, body: await res.json().catch(() => ({})), retryAfterS: Number.isFinite(retry) && retry > 0 ? retry : null };
 }

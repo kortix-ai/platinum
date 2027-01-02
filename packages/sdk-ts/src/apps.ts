@@ -66,6 +66,10 @@ export interface AppDeploymentRef {
   seq: number;
   status: AppDeploymentStatus;
   error?: string | null;
+  /** The cron jobs that were sent with it, by name. They are the app's once it is live. */
+  crons?: string[];
+  /** Cron jobs, by name, that it or the release it was made from went live without: the app's jobs are not run either, until the next deploy. */
+  crons_not_taken?: string[];
   /** The release ended without going live after its release command was sent: the command may have run. */
   release_cmd_may_have_run?: true;
 }
@@ -118,6 +122,8 @@ export interface AppDeployment {
   duration_ms: number | null;
   /** True while this superseded release can be restored by `rollback`. */
   can_rollback: boolean;
+  /** Cron jobs, by name, that it or the release it was made from went live without: the app's jobs are not run either, until the next deploy. */
+  crons_not_taken?: string[];
   /** The release ended without going live after its release command was sent: the command may have run. */
   release_cmd_may_have_run?: true;
   [k: string]: unknown;
@@ -274,6 +280,8 @@ export interface AppCreateOptions {
    *  (`port_urls`), to whom it lets in on the main one. At most one. null or {}: none.
    *  An API that cannot set it yet refuses it (400, `not available yet`). */
   ports?: Record<string, number> | null;
+  /** The cron jobs its first release is written for; see `AppDeployOptions`. They need a `source`. */
+  crons?: AppDeployCron[];
 }
 
 export interface AppUpdateOptions {
@@ -325,11 +333,18 @@ export interface AppUpdateOptions {
    * edits made at once cannot remove each other's new variables.
    */
   env_mode?: 'replace' | 'merge';
+  /** The cron jobs that the release this edit queues is written for; see `AppDeployOptions`. An edit that queues none is
+   *  refused with them (409 `crons_need_release`), and changes nothing. */
+  crons?: AppDeployCron[];
 }
 
 export interface AppDeployOptions {
   /** Deploy from this source (it becomes the app's). Without one, the app's own source again. */
   source?: AppSource;
+  /** The cron jobs that this code is written for. They go live with the release, and not before or if it fails: those the
+   *  app has by these names are changed, others are made, the rest stay. If one cannot be, no release is queued (400
+   *  `bad_schedule`, 409 `name_taken`, `cron_limit` or, for minutes, `update_in_progress`). A rollback leaves the app's jobs as they are. An API from before cron jobs ignores them: `deployment.crons` names those it took. */
+  crons?: AppDeployCron[];
 }
 
 export interface AppRollbackOptions {
@@ -585,6 +600,27 @@ export interface AppLogTargetUpdateOptions {
 /** What a log target answered to a test line. `error` says why there was no answer. */
 export type AppLogTargetTest = { ok: boolean; http_status: number | null; error: AppLogTarget['error'] };
 
+/** A command that an app runs on a schedule, each time in a VM of its own made from the live release, and how its last run ended. */
+export type AppCron = components['schemas']['AppCron'];
+/** One run of a cron job, or a time at which it was due and did not run (`error` says why). */
+export type AppCronRun = components['schemas']['AppCronRun'];
+export interface AppCronOptions {
+  /** Lowercase letters, digits and dashes; one job of the app has it. */
+  name: string;
+  /** Five cron fields (`30 3 * * *` is 03:30 every day), or `@hourly`, `@daily`, `@weekly`, `@monthly`, `@yearly`. */
+  schedule: string;
+  /** The program and its arguments, word for word. Not a shell line: for one, `['sh', '-c', line]`. */
+  command: string[];
+  /** What the schedule is read in, such as `Europe/Paris`. Default `UTC`. */
+  timezone?: string;
+  /** Stop a run after this many seconds: 10-3600, default 300. */
+  timeout_s?: number;
+  /** Default true. */
+  enabled?: boolean;
+}
+/** A cron job as a release brings it. What it leaves out is the default of a new job, and stays as it is for one the app has. */
+export type AppDeployCron = Omit<AppCronOptions, 'enabled'>;
+
 /** What the API gives a command that names no `timeout_ms`, and the room its answer gets beyond the command's own time. */
 const EXEC_DEFAULT_MS = 30_000, EXEC_ANSWER_MS = 30_000;
 /** Longest a waited release takes: the API waits up to 20 minutes, plus the request's own time. */
@@ -606,6 +642,30 @@ export class AppDeploymentNotLiveError extends PlatinumError {
     this.deployment = d;
     this.name = 'AppDeploymentNotLiveError';
   }
+}
+
+/**
+ * The change was made, but without cron jobs that were sent with it: the API was just being updated, and part of it
+ * did not know them yet. The app's jobs stay as they were; deploy again in a few minutes. `missing` has their names,
+ * `deployment` the release that was queued, if one was, and `body` the whole answer.
+ */
+export class AppCronsNotTakenError extends PlatinumError {
+  readonly deployment: AppDeploymentRef | null;
+  constructor(readonly missing: string[], deployment: unknown, body: unknown) {
+    const d = completeRef(deployment);
+    super(409, body, `${d ? `release ${d.seq} (${d.id}) was queued` : 'the change was made'} without these cron jobs: ${missing.join(', ')}. The API is being updated; deploy again in a few minutes`, 'crons_not_taken');
+    this.deployment = d;
+    this.name = 'AppCronsNotTakenError';
+  }
+}
+
+/** The answer to a change that brought `crons`, refused unless its release has every one of them. */
+function withCronsOrThrow<T>(r: T, crons: unknown): T {
+  if (!Array.isArray(crons)) return r;
+  const d = (r as { deployment?: Partial<AppDeploymentRef> } | null)?.deployment;
+  const missing = crons.map((j) => String(j?.name)).filter((n) => !d?.crons?.includes(n) || d.crons_not_taken?.includes(n));
+  if (missing.length) throw new AppCronsNotTakenError(missing, d, r);
+  return r;
 }
 
 /** A release reference with its id, number and status, or null. */
@@ -694,7 +754,7 @@ function liveOrThrow<T>(r: T, waited: boolean): T {
 const UPDATE_FIELDS = new Set([
   'name', 'source', 'port', 'runtime_env', 'build_env', 'health_path', 'health_allow_auth', 'auto_deploy', 'watch_paths',
   'cpu', 'ram_mb', 'disk_gb', 'replicas', 'sleep_after_minutes', 'access_mode', 'access_secret',
-  'volumes', 'release_cmd', 'start_cmd', 'ports', 'health_cmd',
+  'volumes', 'release_cmd', 'start_cmd', 'ports', 'health_cmd', 'crons',
 ]);
 
 const LOG_TARGETS = '/v1/apps/log-targets';
@@ -748,15 +808,18 @@ export class AppsClient {
   async get(id: string): Promise<AppDetail> { return this.read(this.base(id)); }
 
   /** POST /v1/apps — create an app; with a `source` its first release is queued.
-   *  With `waitForLive`, a first release that does not go live throws `AppDeploymentNotLiveError`. */
+   *  With `waitForLive`, a first release that does not go live throws `AppDeploymentNotLiveError`.
+   *  `crons` that the API did not take throw `AppCronsNotTakenError`: the app is made all the same. */
   async create(opts: AppCreateOptions, reqOpts?: AppWaitOptions): Promise<AppMutation> {
-    return this.change('POST', '/v1/apps', appBody(opts, 'apps.create'), reqOpts);
+    const body = appBody(opts, 'apps.create');
+    return withCronsOrThrow(await this.change('POST', '/v1/apps', body, reqOpts), body.crons);
   }
 
   /** PATCH /v1/apps/:id — edit the app. An edit that changes what runs queues a release (the name, sleep,
    *  access, deploy-on-push and watch path settings do not); with
    *  `waitForLive`, one that does not go live throws `AppDeploymentNotLiveError`. An edit naming
-   *  nothing is refused before any request. */
+   *  nothing is refused before any request. `crons` that the API did not take throw `AppCronsNotTakenError`:
+   *  the edit is made all the same. */
   async update(id: string, opts: AppUpdateOptions, reqOpts?: AppWaitOptions): Promise<AppMutation> {
     const path = this.base(id);
     const body = appBody(opts, 'apps.update');
@@ -765,15 +828,16 @@ export class AppsClient {
     }
     // env_mode alone, or only fields this SDK does not know, changes nothing it can name.
     if (!Object.keys(body).some((k) => UPDATE_FIELDS.has(k))) throw refuse('options', 'apps.update needs at least one field to change');
-    return this.change('PATCH', path, body, reqOpts);
+    return withCronsOrThrow(await this.change('PATCH', path, body, reqOpts), body.crons);
   }
 
   /** DELETE /v1/apps/:id — the app, its releases and its VM. */
   async delete(id: string): Promise<{ id: string; state: 'deleted'; release_cmd_may_have_run?: true }> { return this.change('DELETE', this.base(id)); }
 
-  /** POST /v1/apps/:id/deploy — queue a release from the app's source, or from `opts.source`. */
+  /** POST /v1/apps/:id/deploy — queue a release from the app's source, or from `opts.source`.
+   *  `crons` that the API did not take throw `AppCronsNotTakenError`: the release is queued all the same. */
   async deploy(id: string, opts?: AppDeployOptions, reqOpts?: AppWaitOptions): Promise<AppQueued> {
-    return this.change('POST', `${this.base(id)}/deploy`, opts?.source ? { source: opts.source } : {}, reqOpts);
+    return withCronsOrThrow(await this.change('POST', `${this.base(id)}/deploy`, { ...(opts?.source ? { source: opts.source } : {}), ...(opts?.crons ? { crons: opts.crons } : {}) }, reqOpts), opts?.crons);
   }
 
   /** GET /v1/apps/deployments — the organization's latest 100 releases across its apps, newest first. */
@@ -979,6 +1043,38 @@ export class AppsClient {
     delete: async (id: string): Promise<{ ok: true }> => this.change('DELETE', logTargetPath(id)),
     /** POST /v1/apps/log-targets/:id/test — send it one line now. A target that does not take it is an answer with `ok: false`, not an error. */
     test: async (id: string): Promise<AppLogTargetTest> => this.change('POST', `${logTargetPath(id)}/test`, {}),
+  };
+
+  private cron(id: string, cronId?: string): string {
+    const path = `${this.base(id)}/crons`;
+    return cronId === undefined ? path : `${path}/${resourceIdSegment(cronId, 'cron job id')}`;
+  }
+  /** The commands an app runs on a schedule. */
+  readonly crons = {
+    /** GET /v1/apps/:id/crons — at most 10, by name. */
+    list: async (id: string): Promise<AppCron[]> => (await this.read(this.cron(id))).crons,
+    /** POST /v1/apps/:id/crons — a schedule or time zone that cannot be read is a 400 `bad_schedule`. */
+    create: async (id: string, opts: AppCronOptions): Promise<AppCron> => {
+      const path = this.cron(id);
+      if (!isPlainObject(opts)) throw refuse('options', 'crons.create needs a plain options object');
+      return this.change('POST', path, opts);
+    },
+    /** PATCH /v1/apps/:id/crons/:cron — what is not named stays as it is. `{ enabled: false }` turns it off. */
+    update: async (id: string, cronId: string, opts: Partial<AppCronOptions>): Promise<AppCron> => {
+      const path = this.cron(id, cronId);
+      if (!isPlainObject(opts) || !Object.values(opts).some((v) => v !== undefined)) throw refuse('options', 'crons.update needs at least one field to change');
+      return this.change('PATCH', path, opts);
+    },
+    /** DELETE /v1/apps/:id/crons/:cron — with its runs; one that is under way is ended. */
+    delete: async (id: string, cronId: string): Promise<{ id: string; deleted: true }> => this.change('DELETE', this.cron(id, cronId)),
+    /** POST /v1/apps/:id/crons/:cron/run — run it now. It answers at once; `getRun` says how it went. One that is
+     *  running already, or cannot run, is a 409 `cron_not_run`. */
+    run: async (id: string, cronId: string): Promise<AppCronRun> => this.change('POST', `${this.cron(id, cronId)}/run`, {}),
+    /** GET /v1/apps/:id/crons/:cron/runs — the last 50 of 30 days, newest first. */
+    runs: async (id: string, cronId: string): Promise<AppCronRun[]> => (await this.read(`${this.cron(id, cronId)}/runs`)).runs,
+    /** GET /v1/apps/:id/crons/:cron/runs/:run — one run, with the last 16 KiB of what it printed once it has ended. */
+    getRun: async (id: string, cronId: string, runId: string): Promise<AppCronRun & { output: string | null }> =>
+      this.read(`${this.cron(id, cronId)}/runs/${resourceIdSegment(runId, 'run id')}`),
   };
 
   /** Saved git credentials a git source names by `connection_id`. */

@@ -25,6 +25,9 @@
   service of yours. `ls` shows how that goes, `test ID` sends one line now, `set ID` changes the address or the headers, `--resume`
   turns one on again that was switched off, and `rm ID` ends it. The values of headers are asked for or read from a pipe, never taken
   from the command line, and so is the address with `--url -`.
+- `pt app cron add ID NAME --schedule "30 3 * * *" --cmd "node clean.js" [--timezone Z] [--timeout S]` runs a command of an app on
+  a schedule, in a VM of its own. `ls`, `set`, `run [--wait]`, `runs`, `logs` and `rm` see and change its jobs. A folder's
+  `platinum.toml` can have them as `[[cron]]` entries: a deploy makes and changes those it names as its release goes live, and leaves the app's others.
 - `--start-cmd "node worker.js"` on `pt app create`, `pt app deploy <folder>` and `pt app set` is what an app starts with, in place
   of its image's own command; `pt app set --clear-start-cmd` goes back to the image's. A server that cannot set it yet is
   told apart, and nothing is deployed there.

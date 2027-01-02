@@ -66,7 +66,7 @@ import { noteCreateRequest } from '../createStorm';
 const coldGenWarnAt = new Map<string, number>();
 import { emitCreate, getSandboxUsage } from '../billing';
 import { bucketKey, claimMayFind, claimPooledSandbox, claimSlot, kickSandboxPool, noteDemand, parseBucketKey, poolRefusal, sandboxWarmPoolGranted, type ClaimedRoute } from '../sandboxPool';
-import { APP_PREVIEW_KEY, APP_VM_KEY } from '../apps/charges';
+import { APP_CRON_KEY, APP_PREVIEW_KEY, APP_VM_KEY } from '../apps/charges';
 import { LIFETIME_KEY, SANDBOX_DELETING, browserDeleting, clockRestartSql, dropLifetime, notDeletingSql, serviceLifetime } from '../browsers/lifetimeKey';
 import { isApiRunner, runnerFinish, runnerPolicy, withRunnerCreate, type RunnerCreateCtx } from '../runners/apiRunner';
 import { wakeRefused as restrictedWakeRefused } from '../browsers/restrictedGate';
@@ -828,9 +828,10 @@ const GPU_RAM_MAX_MB = 262144;
 // residentialExitRaceUntil makes its grants wait for that race): a caller's would pick the exit.
 // browserBillingHeld keeps a starting browser's sandbox out of the usage sampler until the browser
 // is handed out (billingHold.ts): a caller's would buy unbilled compute. APP_VM_KEY and APP_PREVIEW_KEY are the
-// app a sandbox's charges name (apps/charges.ts): a caller's would put any sandbox's on an app's bill.
+// app a sandbox's charges name (apps/charges.ts): a caller's would put any sandbox's on an app's bill. APP_CRON_KEY
+// keeps what the host says of a cron job's VM out of the audit log: a caller's would hide its own sandbox's.
 export function stripReservedMetadata(m: Record<string, unknown>): Record<string, unknown> {
-  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, browser_id: _bid, browser_profile_id: _bpid, residentialProvider: _rp2, residentialProviderMovedAt: _rpm2, residentialSession: _rs, residentialExitKey: _rek, residentialExitRaceUntil: _rer, browserBillingHeld: _bbh, [APP_VM_KEY]: _app, [APP_PREVIEW_KEY]: _appPr, ...rest } = m;
+  const { pool, maintenance, vmDisk, diskGrow, liveResize: _lr, liveResizeRange: _lrr, [LAST_START_KEY]: _ls, [LAST_STOP_KEY]: _lt, [ROOT_PRECONVERT_KEY]: _rp, [ROOT_PRECONVERT_MISSES_KEY]: _rpm, browser_id: _bid, browser_profile_id: _bpid, residentialProvider: _rp2, residentialProviderMovedAt: _rpm2, residentialSession: _rs, residentialExitKey: _rek, residentialExitRaceUntil: _rer, browserBillingHeld: _bbh, [APP_VM_KEY]: _app, [APP_PREVIEW_KEY]: _appPr, [APP_CRON_KEY]: _appCron, ...rest } = m;
   return rest;
 }
 
@@ -2950,7 +2951,7 @@ const UNCARRIED_METADATA = new Set([
   // A copy is not the runner VM it was made from (runners/apiRunner.ts RUNNER_META_KEY).
   'runner', 'runner_size', 'runner_image',
   // Nor the app's VM: a copy of one is its caller's own sandbox.
-  APP_VM_KEY, APP_PREVIEW_KEY,
+  APP_VM_KEY, APP_PREVIEW_KEY, APP_CRON_KEY,
 ]);
 
 export function carriedMetadata(meta: unknown): Record<string, unknown> {
@@ -16239,5 +16240,7 @@ async function audit(_auth: AuthCtx, action: string, resourceId: string, c: any,
     status: failed ? 'error' : denied ? 'denied' : 'ok',
     metadata,
     sync: !!once || !BUFFERED_ACTIONS.has(action),
+    // The capacity page and the capacity plan count these rows (api/admin.ts, capacitySampler.ts), whoever asked.
+    always: denied || action.endsWith('.no_capacity'),
   });
 }

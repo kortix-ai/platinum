@@ -7,18 +7,20 @@
 // and writing down its id, so each is made under a name the release already has
 // (the template's name, the create's Idempotency-Key) and found again by it.
 import { createHmac } from 'node:crypto';
-import { and, desc, eq, isNull, sql, type SQL } from 'drizzle-orm';
+import { and, desc, eq, isNotNull, isNull, sql, type SQL } from 'drizzle-orm';
 import { namedImage } from '../imageRef';
 import { tokenOf } from '../buildToken';
 import { BUILD_GATED_OPS_LITERAL_SQL, BUILD_SECRET_PAYLOAD_FIELDS } from '../buildOps';
 import { buildLogsForCompletion } from '../buildRetry';
+import { wakeHost } from '../commandWake';
+import { enqueueHostCommand } from '../hostCommandPolicy';
 import { canonicalJson } from '../idempotency';
 import { resolveAppsRootSecret } from '../bootSecrets';
 import type { RecordOwner } from '../api/sandboxes';
 import type { AppBuild } from '../api/templates';
 import { db } from '../db/client';
 import { inGlobalHalf } from '../db/global';
-import { appDeployments, appVms, gitConnections, isSite } from './schema';
+import { appCronRuns, appDeployments, appVms, gitConnections, isSite } from './schema';
 import { hostCommands, sandboxIdempotencyKeys, sandboxes, templates } from '../db/schema';
 import type { AuthCtx } from '../auth';
 import { agentInfo, isUnknownOpError, pingInvm, procList, procLogs, procStart } from '../invmAgent';
@@ -30,7 +32,7 @@ import { probeAppVm, type AppProbe } from '../sandboxProxy';
 import type { KeepApart } from '../scheduler';
 import { GitHubError } from '../github/client';
 import { decrypt } from '../secrets';
-import { chargedTo } from './charges';
+import { APP_CRON_KEY, chargedTo } from './charges';
 import { heldAs } from './deploys';
 import { decryptEnv, secretNames } from './env';
 import { GitHubWait, connectionToken, repoToken, type AppRepo } from './github';
@@ -45,7 +47,7 @@ import { redactError } from './redact';
 import { releaseArgv } from './releaseCmd';
 import { sizeHint, smallest, tooSmall, vmSize } from './size';
 import { ptAppCmd } from './startCmd';
-import type { AppRow, DeploymentRow } from './state';
+import type { AppRow, CronRunRow, DeploymentRow } from './state';
 import { portVars } from './ports';
 import { traceVars } from './traceVars';
 import { firstVmId, type VmRow } from './vms';
@@ -191,13 +193,22 @@ export function releaseVmCreateBody(...[app, d, cfg]: Parameters<typeof vmCreate
   };
 }
 
+/**
+ * The VM of a cron job's run: as a release command's, of the live release. It lives past a boot
+ * (apps/cron.ts CRON.bootMaxMs, 10 minutes) and the job's own time limit; the runner deletes it itself.
+ */
+export function cronVmCreateBody(app: Pick<AppRow, 'id' | 'slug'>, d: DeploymentRow, cfg: ReleaseConfig, run: Pick<CronRunRow, 'cronId' | 'timeoutS'>): Record<string, unknown> {
+  return { ...releaseVmCreateBody(app, d, cfg), ttl_seconds: run.timeoutS + 15 * 60, metadata: { app_id: app.id, app_cron: run.cronId } };
+}
+
 /** The body of a VM that serves, told where its traces go. A release command's VM is not: it has no row, so no key. */
 const withTraceVars = (body: Record<string, unknown>, cfg: ReleaseConfig, vmId: string): Record<string, unknown> =>
   (cfg.traces_to ? { ...body, envVars: { ...traceVars(cfg.traces_to, vmId), ...body.envVars as Record<string, string> } } : body);
 
-/** The release this VM is of: its command's or its first, which it names itself, or any that a row of app_vms gives it. */
+/** The release this VM is of: its command's or its first, which it names itself, or any that a row of app_vms or a cron job's run gives it. */
 const vmOfRelease = (sandboxId: string): SQL =>
-  sql`(${appDeployments.sandboxId} = ${sandboxId} OR ${appDeployments.releaseSandboxId} = ${sandboxId} OR ${appDeployments.id} = (SELECT v.deployment_id FROM app_vms v WHERE v.sandbox_id = ${sandboxId}))`;
+  sql`(${appDeployments.sandboxId} = ${sandboxId} OR ${appDeployments.releaseSandboxId} = ${sandboxId} OR ${appDeployments.id} = (SELECT v.deployment_id FROM app_vms v WHERE v.sandbox_id = ${sandboxId})
+    OR ${appDeployments.id} = (SELECT r.deployment_id FROM app_cron_runs r WHERE r.sandbox_id = ${sandboxId} LIMIT 1))`;
 
 /**
  * The app whose release made this sandbox, or null. Asked of its deployments
@@ -219,26 +230,34 @@ export async function appOfVm(s: { id: string; orgId: string; templateId: string
  * and one that comes late makes nothing: to a release it no longer holds, or
  * that has ended or been given back, or where `record` says the VM is not wanted.
  */
-async function makeVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, vm: {
-  key: string; body: Record<string, unknown>; refusedAs: 'boot_failed' | 'release_failed'; keepApart?: KeepApart; record: RecordOwner;
-}): Promise<string> {
+const makeVm = (app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, vm: NewVm): Promise<string> =>
+  bootVm(app, releaseAuth(d, cfg), { ...vm, record: async (tx, sandboxId) => {
+    const [held] = await tx.select({ id: appDeployments.id }).from(appDeployments).where(heldAs(d)).for('update');
+    return !!held && vm.record(tx, sandboxId);
+  } });
+
+/**
+ * `cron`: it is for a run of this job. The run's row refuses a second one by itself (`record`) and is its history: so no row
+ * is kept for the key, which nothing deletes for a day, and none is written to the audit log (charges.ts unaudited).
+ */
+type NewVm = { key: string; cron?: string; body: Record<string, unknown>; refusedAs: 'boot_failed' | 'release_failed'; keepApart?: KeepApart; record: RecordOwner };
+/** Make a VM of the app, or find the one made under `key`. Nothing is made where `record`, in the transaction that makes it, says no. */
+async function bootVm(app: AppRow, auth: AuthCtx, vm: NewVm): Promise<string> {
   const { sandboxesRoute } = await import('../api/sandboxes');
-  const r = await loopback(sandboxesRoute, releaseAuth(d, cfg), 'POST', '/', {
-    headers: { 'idempotency-key': vm.key },
+  const r = await loopback(sandboxesRoute, auth, 'POST', '/', {
+    auditedBySender: !!vm.cron,
+    headers: vm.cron ? {} : { 'idempotency-key': vm.key },
     body: vm.body,
     vars: {
       // Its writable mounts are only of shared volumes, for as long as the VM exists:
       // the app's other VMs, and the live release's, can hold them too.
       sharedWrites: true,
       // Whose VM it is, for its charges. Not in the body: there it would be one caller's word.
-      appMarks: chargedTo(app),
+      appMarks: { ...chargedTo(app), ...(vm.cron ? { [APP_CRON_KEY]: vm.cron } : {}) },
       // It is asked for until there is room: one row for the whole wait, or they push the organization's own out of its audit log.
       noRoomAuditId: `aud_${vm.key}`,
       keepApart: vm.keepApart,
-      recordOwner: (async (tx, sandboxId) => {
-        const [held] = await tx.select({ id: appDeployments.id }).from(appDeployments).where(heldAs(d)).for('update');
-        return !!held && vm.record(tx, sandboxId);
-      }) satisfies RecordOwner,
+      recordOwner: vm.record,
     },
   });
   if (r.body?.code === 'owner_gone') throw new VmNotWanted();
@@ -444,6 +463,14 @@ export const platform = {
     });
   },
 
+  /** Boot the VM of a cron job's run. The run names it from the moment it exists, and none is made for one that has its VM, that is over, or that another has taken. */
+  createCronVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, run: CronRunRow): Promise<string> {
+    return bootVm(app, releaseAuth({ ...d, createdBy: run.createdBy }, cfg), { key: `app-cron-${run.id}`, cron: run.cronId, body: cronVmCreateBody(app, d, cfg, run), refusedAs: 'boot_failed', record: async (tx, sandboxId) =>
+      (await tx.update(appCronRuns).set({ sandboxId })
+        .where(and(eq(appCronRuns.id, run.id), eq(appCronRuns.claim, run.claim), eq(appCronRuns.status, 'running'), isNull(appCronRuns.sandboxId))).returning({ id: appCronRuns.id })).length > 0,
+    });
+  },
+
   /**
    * Start a command as the app would be run, and do not wait for it: the VM goes on with it whatever becomes of this
    * process, and stops it after `timeoutMs`. Returns its name there. What it prints and its errors are one stream, in
@@ -578,6 +605,33 @@ export const platform = {
     return !s?.host || s.last === 'done';
   },
 
+  /**
+   * What is known of the end of a deleted VM: its host said that it ended; that it could not delete it; or nothing yet
+   * (`asked`). `no word`: none is to come, as its host has been given up, or was never told, as by an admin's sweep.
+   */
+  async endOfDeleted(sandboxId: string): Promise<'ended' | 'failed' | 'asked' | 'no word'> {
+    const { onLostHostSql } = await import('../reconciler');
+    const [s] = await db.select({
+      host: sandboxes.hostId, state: sandboxes.state, hostLost: onLostHostSql(sql`${sandboxId}`),
+      told: sql<string | null>`(SELECT hc.status FROM ${hostCommands} hc WHERE hc.sandbox_id = ${sandboxId} AND hc.op = 'sandbox.delete' ORDER BY hc.created_at DESC, hc.id DESC LIMIT 1)`,
+    }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+    if (s?.told === 'done') return 'ended';
+    if (!s?.host || s.hostLost || (!s.told && s.state === 'deleted')) return 'no word';
+    return s.told === 'failed' ? 'failed' : 'asked';
+  },
+  /** Ask the host again to delete a VM that is deleted here and that it could not. The reconciler asks a second time (reconcileDriftedTombstones), and nobody after it. */
+  async deleteAgain(sandboxId: string): Promise<void> {
+    const host = await db.transaction(async (tx) => {
+      const [s] = await tx.select({ host: sandboxes.hostId, open: sql<boolean>`EXISTS (SELECT 1 FROM ${hostCommands} hc WHERE hc.sandbox_id = ${sandboxId} AND hc.finished_at IS NULL)` })
+        .from(sandboxes).where(and(eq(sandboxes.id, sandboxId), eq(sandboxes.state, 'deleted'), isNotNull(sandboxes.deletedAt))).for('update');
+      if (!s?.host || s.open) return null;
+      // DESTROY(app-cron-vm-again): a cron run's VM whose delete went through here and failed on its host.
+      await enqueueHostCommand({ destroys: 'app-cron-vm-again', hostId: s.host, sandboxId, op: 'sandbox.delete', payload: { sandboxId } }, tx);
+      return s.host;
+    });
+    if (host) wakeHost(host);
+  },
+
   /** The VM a release made, when its id was never written down. */
   async findVm(d: DeploymentRow): Promise<string | null> {
     const [k] = await db.select({ id: sandboxIdempotencyKeys.sandboxId }).from(sandboxIdempotencyKeys)
@@ -607,12 +661,12 @@ export const platform = {
   programEnded: (sandboxId: string, upS: number): Promise<boolean> => programEnded(sandboxId, upS),
 
   /** Delete a release's VM. Throws until it is gone, so the caller tries again. `wait`: up to 3 s, until its last lines are read. */
-  async deleteVm(d: Pick<DeploymentRow, 'orgId' | 'createdBy' | 'config'>, sandboxId: string, wait = false): Promise<void> {
+  async deleteVm(d: Pick<DeploymentRow, 'orgId' | 'createdBy' | 'config'>, sandboxId: string, wait = false, auditedBySender = false): Promise<void> {
     const last = lastLines(sandboxId);
     if (wait) await last;
     const { sandboxesRoute } = await import('../api/sandboxes');
     // DESTROY(app-retire-vm): a release that was replaced, failed, cancelled, or whose app the owner deleted.
-    const r = await loopback(sandboxesRoute, releaseAuth(d), 'DELETE', `/${sandboxId}`);
+    const r = await loopback(sandboxesRoute, releaseAuth(d), 'DELETE', `/${sandboxId}`, { auditedBySender });
     if (r.status >= 400 && r.status !== 404) throw new Error(`VM ${sandboxId}: ${refusalText(r)}`);
   },
 

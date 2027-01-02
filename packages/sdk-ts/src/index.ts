@@ -1921,7 +1921,7 @@ export type {
   VolumeOwnLimits, VolumeMountedFolder, VolumeTransfer, VolumeFolderUsage,
   VolumeSource, VolumeSourceInput, VolumeSourceProvider, VolumeSourceRun,
 } from './volumes.js';
-export { AppsClient, AppDeploymentNotLiveError, APP_STATES, APP_HEALTHS, APP_ACCESS_MODES } from './apps.js';
+export { AppsClient, AppDeploymentNotLiveError, AppCronsNotTakenError, APP_STATES, APP_HEALTHS, APP_ACCESS_MODES } from './apps.js';
 export type {
   AppState, AppHealth, AppAccessMode, AppDeploymentStatus, AppSource, AppSourceView, AppEnvValue, AppEnvEdit, AppEnvView,
   AppDeploymentRef, AppDeployment, AppInfo, AppDetail, AppMutation, AppCreateOptions, AppUpdateOptions, AppDeployOptions,
@@ -1933,6 +1933,7 @@ export type {
   AppCustomDomain, AppCustomDomainStatus, AppDomainDnsInstructions, AppVolumeMount, AppVolumeView, AppPreviews, AppPullRequest,
   AppAlert, AppAlertEvent, AppAlertKind, AppAlertOptions, AppAlerts,
   AppLogTarget, AppLogTargetCreateOptions, AppLogTargetUpdateOptions, AppLogTargetTest,
+  AppCron, AppCronRun, AppCronOptions, AppDeployCron,
 } from './apps.js';
 export { SandboxProcesses, ProcessHandle, isManagedProcessesUnsupported } from './process.js';
 export { SandboxAgents, AgentRun } from './agent-runs.js';

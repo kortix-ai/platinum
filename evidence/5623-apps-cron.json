@@ -1,0 +1,151 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-cron",
+  "pr": 5623,
+  "commit": "1ebf2d91f15dbdf72a0f9be6fce6104ae3724ea0",
+  "claim": "An app runs a command on a schedule, each time in a VM of its own, set from the API, the command line, platinum.toml, the TypeScript SDK or MCP.",
+  "metrics": [
+    {
+      "name": "live checks of cron jobs that pass: API, command line, TypeScript SDK, MCP",
+      "unit": "checks",
+      "before": 0,
+      "after": 4,
+      "n": 4,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cron,apps.cli_cron,apps.sdk_ts_crons,apps.mcp_crons. After, on fc3cbe9297: a control plane, a host agent and real VMs on one throwaway machine, run 20270102T044052-1cb98d. Before: the sources of main 77b64e608c with the same four checks and a stand-in VM host, run 20270102T004129-13edd6"
+    },
+    {
+      "name": "parts of how a run is held and recorded that, undone alone, make a test fail",
+      "unit": "parts",
+      "after": 48,
+      "n": 48,
+      "where": "local",
+      "source": "each of 48 parts under apps/api/src undone in a copy of the sources, then bun test of ./src/apps/cron.int.test.ts, ./src/api/apps.crons.int.test.ts, ./src/apps/expose.int.test.ts or ./src/api/hosts.complete-one-trip.int.test.ts. The 12 parts of how no job is taken beside an older control plane, when the jobs of a release are taken, their limit and the start of a stopped app on fc3cbe9297, the 7 parts of how a release without its jobs is marked and shown on this commit, the others before"
+    },
+    {
+      "name": "VMs of cron jobs left on the host after the runs on real VMs",
+      "unit": "VMs",
+      "after": 0,
+      "n": 23,
+      "where": "local",
+      "source": "23 VMs made by the real-VM cases and the live checks. Counted for each: its row, its hypervisor process and its folder on the host"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_cron.py::apps.cron",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cron",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the control plane and clients of main 77b64e608c: HTTP 404, want 400 bad_schedule"
+    },
+    {
+      "id": "verify/giga/checks_apps_cron_cli.py::apps.cli_cron",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_cron",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the control plane and clients of main 77b64e608c: GET /v1/apps/ID/crons answers 404, no such route"
+    },
+    {
+      "id": "verify/giga/checks_apps_cron_clients.py::apps.sdk_ts_crons",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_crons",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the control plane and clients of main 77b64e608c: the script exits 1, for apps.crons is undefined"
+    },
+    {
+      "id": "verify/giga/checks_apps_cron_clients.py::apps.mcp_crons",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.mcp_crons",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the control plane and clients of main 77b64e608c: Tool app_cron_set not found"
+    },
+    {
+      "id": "apps/api/src/apps/cron.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/t_cron bun test ./src/apps/cron.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources as they were before the last fixes: 23 pass, 5 fail, among them a stop and start before anybody looks, a run admitted as the app is stopped, and a VM whose command was never sent"
+    },
+    {
+      "id": "apps/api/src/api/apps.crons.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/t_crons bun test ./src/api/apps.crons.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the mark of a release that went live without its jobs not kept when its VM is made again: the app's old job runs from it, 1 fails"
+    },
+    {
+      "id": "apps/api/src/apps/expose.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:55731/t_expose NODE_ENV=test bun test ./src/apps/expose.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the whole config written back when the port is found: what was written into it meanwhile is gone, 7 pass, 1 fails"
+    },
+    {
+      "id": "packages/cli/test/app-cron.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test ./test/app-cron.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of 068d19878a: 6 pass, 1 fails, for the deploy of a stopped app does not name the upload its jobs belong to"
+    },
+    {
+      "id": "packages/sdk-ts/test/apps-crons.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test ./test/apps-crons.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the SDK as it was: there is no AppCronsNotTakenError, and a deploy whose answer lacks the jobs is taken for a good one"
+    },
+    {
+      "id": "packages/mcp/test/appCronTools.test.ts",
+      "kind": "unit",
+      "command": "cd packages/mcp && bun test ./test/appCronTools.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/api/hosts.complete-one-trip.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:55731/t_trip NODE_ENV=test bun test ./src/api/hosts.complete-one-trip.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the mark of a cron job's VM not looked at: the host's report of its create is in the audit log, 1 fails"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "fc3cbe9297906d7f9a5d48cbf24477d32cc0e338",
+      "result": "pass",
+      "detail": "4 of 4 passed on real VMs: apps.cron in 156.5 s, the others, which start no VM, in 0.0 to 0.5 s.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cron,apps.cli_cron,apps.sdk_ts_crons,apps.mcp_crons"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the live checks and the real-VM cases on this commit",
+      "why": "they ran on fc3cbe9297. Since then a release that went live without its jobs is marked, the clients say so, and the check apps.cron has a job that is due once, two minutes later, in place of one of every minute. In that form it has not run"
+    },
+    {
+      "what": "a host that is lost for good during a run, on real machines",
+      "why": "the test machine had one VM host. The case has a test with a stand-in host"
+    },
+    {
+      "what": "a release from a git repository that brings jobs, on real machines",
+      "why": "the test machine has no repository of its own. Two commits of one branch are tested on Postgres with a stand-in for the repository"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live checks named in tests"
+    }
+  ],
+  "rollback": "Revert the commit. No job runs any more, a VM under way ends with its own lifetime, and the two tables stay, unread."
+}

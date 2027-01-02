@@ -103,7 +103,13 @@ export type ReleaseConfig = {
   /** How many minutes its VMs may take to start, and its release command to run (apps/limits.ts, which has the usual ones). Absent: those. */
   start_timeout_minutes?: number;
   release_timeout_minutes?: number;
+  /** The cron jobs the request that queued it brought, and who sent that. They go live with it (apps/cronJobs.ts), and are gone from here once they have, or never will. */
+  crons?: { by: string | null; jobs: AppCronSpec[]; /** The release they were sent with: an edit that overtakes it on its way has them too. */ of: string };
+  /** The names of those that it, or the release it is made from, went live without (apps/cronJobs.ts jobsNotTaken). */
+  crons_not_taken?: string[];
 };
+/** A cron job as a deploy brings it. What it leaves out is the usual, or stays as it is. */
+export type AppCronSpec = { name: string; schedule: string; command: string[]; timezone?: string; timeout_s?: number };
 /** 'sleeping': a scale-to-zero app's VM stopped for idleness, and the next request wakes it. */
 export type AppHealth = 'healthy' | 'unhealthy' | 'sleeping' | 'unknown';
 /** `none`: the app has no address at all (apps/routeSql.ts). */
@@ -497,6 +503,72 @@ export const appAlertState = pgTable('app_alert_state', {
   since: timestamp('since', { withTimezone: true }).notNull(),
 }, (t) => ({
   pk: primaryKey({ columns: [t.appId, t.kind] }),
+}));
+
+// A command that an app runs on a schedule (apps/cron.ts), each time in a VM of its own made from the live release.
+// At most 10 an app, held by who makes one. Regional, beside the deploys it runs from.
+export const appCrons = pgTable('app_crons', {
+  id: text('id').primaryKey(),                    // crn_<ulid>
+  appId: text('app_id').notNull().references(() => apps.id, { onDelete: 'cascade' }),
+  orgId: text('org_id').notNull(),
+  name: text('name').notNull(),
+  schedule: text('schedule').notNull(),           // five fields or an alias (cronExpr.ts)
+  timezone: text('timezone').notNull().default('UTC'),
+  command: jsonb('command').$type<string[]>().notNull(),
+  timeoutS: integer('timeout_s').notNull().default(300),
+  // When it is next due; null = it is turned off.
+  nextRunAt: timestamp('next_run_at', { withTimezone: true }),
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  createdBy: text('created_by'),                  // whose spend cap its runs are under
+  updatedAt: timestamp('updated_at', { withTimezone: true }).defaultNow().notNull(),
+}, (t) => ({
+  nameUniq: uniqueIndex('app_crons_app_name_uniq').on(t.appId, t.name),
+  dueIdx: index('app_crons_due_idx').on(t.nextRunAt).where(sql`${t.nextRunAt} is not null`),
+}));
+
+export type AppCronRunStatus = 'running' | 'succeeded' | 'failed' | 'timed_out' | 'skipped' | 'missed' | 'cancelled';
+
+// One time that a job was due: what became of it, and the VM it runs in.
+//
+// look_at is when it next needs work: until its VM has ended, so a job has no run beside one whose VM may still write.
+// The index holds that, not a process.
+//
+// Bounded: the newest 50 of a job, none older than 30 days, 16 KiB of output each (apps/cron.ts CRON), and at most one more
+// whose VM has not ended. No foreign key to the job: a deleted one leaves that one, and it goes on counting among the
+// app's 10 until then (api/appCrons.ts).
+export const appCronRuns = pgTable('app_cron_runs', {
+  id: text('id').primaryKey(),                    // crr_<ulid>, so they sort by age
+  cronId: text('cron_id').notNull(),
+  appId: text('app_id').notNull().references(() => apps.id, { onDelete: 'cascade' }),
+  orgId: text('org_id').notNull(),
+  deploymentId: text('deployment_id'),            // the release it runs; null when it never came to one
+  release: integer('release'),                    // that release's number
+  status: text('status').$type<AppCronRunStatus>().notNull().default('running'),
+  scheduledAt: timestamp('scheduled_at', { withTimezone: true }).notNull(),
+  timeoutS: integer('timeout_s').notNull(),
+  // As the job had it when this was admitted: an edit is for the next run. Cleared with look_at, for it can be 16 KiB.
+  command: jsonb('command').$type<string[]>(),
+  createdBy: text('created_by'),                  // who it is charged to: the job's maker, or who asked for it
+  createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  // One more each time it is taken. Who took it writes to it only while this is still the number it got.
+  claim: integer('claim').notNull().default(0),
+  lookAt: timestamp('look_at', { withTimezone: true }),
+  sandboxId: text('sandbox_id'),                  // written in the transaction that makes the VM
+  sentAt: timestamp('sent_at', { withTimezone: true }), // set before the command is sent: from here it may have run
+  process: text('process'),                       // what the VM calls the running command
+  finishedAt: timestamp('finished_at', { withTimezone: true }),
+  exitCode: integer('exit_code'),
+  error: text('error'),
+  output: text('output'),
+  // Skipped again and again for the same reason is one row that counts them: scheduled_at is then the last of them.
+  times: integer('times').notNull().default(1),
+}, (t) => ({
+  cronIdx: index('app_cron_runs_cron_idx').on(t.cronId, t.id),
+  appIdx: index('app_cron_runs_app_idx').on(t.appId),
+  oneUniq: uniqueIndex('app_cron_runs_one_uniq').on(t.cronId).where(sql`${t.lookAt} is not null`),
+  lookIdx: index('app_cron_runs_look_idx').on(t.lookAt).where(sql`${t.lookAt} is not null`),
+  sandboxIdx: index('app_cron_runs_sandbox_idx').on(t.sandboxId).where(sql`${t.sandboxId} is not null`),
+  createdIdx: index('app_cron_runs_created_idx').on(t.createdAt),
 }));
 
 // A pull request of a repository whose apps have previews, one row per organization: what is to be done for it, what the

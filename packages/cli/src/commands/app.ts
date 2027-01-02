@@ -10,6 +10,7 @@ import { listing, readStrict, type Typed } from '../flags';
 import { ApiError } from '../client';
 import { dockerfileOf, exposedPort, isFolder, isFolderHere, mustBeFolder, mustBeSent, pack, packStatic, slugOf } from './appFolder';
 import { APP_FILE, readAppFile } from './appConfig';
+import { cron, mustHaveCrons, sayCrons, type CronSpec } from './appCron';
 import { appLogTarget } from './appLogTarget';
 import { changesTo, checkSettings, entriesOf, isProtected, parseEnv, pathNeedsPort, settingsOf, settingsOfExisting, type EnvIn, type Mounts } from './appSettings';
 import { envFileOf, setFrom } from './appEnvFile';
@@ -89,13 +90,18 @@ async function follow(ctx: Ctx, app: string, id: string): Promise<any> {
   }
 }
 
+/** Say that a release runs no cron jobs, for it went live without those it brought. */
+function sayWithoutCrons(ctx: Ctx, app: string, d: { seq: number; crons_not_taken?: string[] } | undefined): void {
+  if (d?.crons_not_taken) note(ctx, paint.yellow('!') + ` release ${d.seq} went live without its cron jobs (${d.crons_not_taken.join(', ')}), and the app's are not run either: deploy ${app} again`);
+}
+
 /** Say a release was queued; with --wait, follow it and fail unless it went live. */
 async function queued(ctx: Ctx, args: Record<string, unknown>, app: string, d: Deployment | undefined, what: string): Promise<void> {
   if (!d) return note(ctx, paint.yellow('•') + ` ${what}: nothing to deploy`);
   note(ctx, paint.green('✓') + ` ${what} as release ${d.seq} (${d.id})`);
   if (!args.wait) return;
   const end = await follow(ctx, app, d.id);
-  if (end.status === 'live') return note(ctx, paint.green('✓') + ` release ${end.seq} is live`);
+  if (end.status === 'live') { note(ctx, paint.green('✓') + ` release ${end.seq} is live`); return sayWithoutCrons(ctx, app, end); }
   throw new CliError(`release ${end.seq} ${end.status}${end.error ? `: ${end.error.message}` : ''}`, end.error?.hint ?? undefined);
 }
 /**
@@ -149,8 +155,8 @@ const sayPorts = (ctx: Ctx, app: { port_urls?: Record<string, string> } | null |
  *
  * One with no port is made in one request: only a server that knows all of these takes it.
  */
-async function createApp(ctx: Ctx, settings: Record<string, unknown>, source: () => Promise<unknown>): Promise<any> {
-  if (settings.port === undefined || (settings.access_secret === undefined && LATER.every(([k]) => settings[k] === undefined))) return ctx.client.post('/v1/apps', { ...settings, source: await source() });
+async function createApp(ctx: Ctx, settings: Record<string, unknown>, source: () => Promise<unknown>, crons: { crons?: CronSpec[] } = {}): Promise<any> {
+  if (settings.port === undefined || (settings.access_secret === undefined && LATER.every(([k]) => settings[k] === undefined))) return ctx.client.post('/v1/apps', { ...settings, source: await source(), ...crons });
   const app = await ctx.client.post('/v1/apps', settings);
   try {
     if (settings.access_secret !== undefined && (app.access_mode !== settings.access_mode || app.has_access_secret !== true)) {
@@ -159,7 +165,7 @@ async function createApp(ctx: Ctx, settings: Record<string, unknown>, source: ()
     for (const [k, what] of LATER) {
       if (settings[k] !== undefined && !isDeepStrictEqual(app[k], settings[k])) throw new CliError(`this server does not support ${what}, so nothing was deployed`, 'update the server');
     }
-    const r = await ctx.client.post(`/v1/apps/${app.id}/deploy`, { source: await source() });
+    const r = await ctx.client.post(`/v1/apps/${app.id}/deploy`, { source: await source(), ...crons });
     return { ...app, deployment: r.deployment };
   } catch (e: any) {
     await ctx.client.del(`/v1/apps/${app.id}`).catch(() => {
@@ -249,6 +255,7 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
   if (args.static) {
     const [given] = NOT_STATIC.filter((k) => args[k] !== undefined || (k === 'env' && Object.keys(file.env).length));
     if (given) throw new CliError(`${written(given) || '--'}${given}: a static site runs no process`, 'leave it out, or deploy the folder without --static');
+    if (file.crons.length) throw new CliError(`${file.at('cron')}cron: a static site has no VM to run a command in`, 'leave it out, or deploy the folder without --static');
   }
   const dockerfile = args.static ? '' : dockerfileOf(dir, args.dockerfile, written('dockerfile'));
   // What it deploys from: all that will be sent of it but the upload's key.
@@ -277,6 +284,7 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
       delete settings.access_secret;
     }
   }
+  const there = file.crons.length ? await mustHaveCrons(ctx, app?.id) : [], crons = file.crons.length ? { crons: file.crons } : {};
   // Nobody opens it, so what it exposes is not taken for a port that answers HTTP: a database exposes one too.
   const noPort = settings.access_mode === 'none' && !args.static;
   const port = args.static ? UNUSED_PORT : noPort ? undefined : exposedPort(dockerfile ?? '', Object.values((settings.ports ?? {}) as Record<string, number>));
@@ -309,16 +317,19 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
   let r: any;
   if (!app) {
     const { source: _, ...first } = body as Record<string, unknown>;
-    r = await createApp(ctx, first, upload);
+    r = await createApp(ctx, first, upload, crons);
   } else {
     const source = await upload();
     // An edit that brings a new source queues the release for both. A stopped app, or one with no release yet, keeps
     // the edit and queues none: the deploy that starts it is then the one release.
-    if (names.length) r = await ctx.client.patch(`/v1/apps/${app.id}`, { ...edit, source });
-    if (!r?.deployment) r = await ctx.client.post(`/v1/apps/${app.id}/deploy`, names.length ? {} : { source });
+    // It refuses the jobs then. They go with the deploy, whatever became of the edit, and with this upload: another can have been saved since.
+    const change = (more: object) => ctx.client.patch(`/v1/apps/${app.id}`, { ...edit, source, ...more });
+    if (names.length) r = await change(crons).catch(async (e: any) => { if (e?.body?.code !== 'crons_need_release') throw e; await change({}); });
+    if (!r?.deployment) r = await ctx.client.post(`/v1/apps/${app.id}/deploy`, names.length && !('crons' in crons) ? {} : { source, ...crons });
   }
   const now = app ?? r, access = settings.access_mode ?? now.access_mode;
   saySet(ctx, args, fromFile, settings);
+  if (file.crons.length && r.deployment) sayCrons(ctx, now.id, r.deployment, file.crons, there);
   await queued(ctx, args, now.id, r.deployment, `${app ? 'deploying' : 'created'} ${slug}`);
   if (now.url && access !== 'none') note(ctx, `  ${now.url}`);
   sayPorts(ctx, r.port_urls ? r : now);
@@ -329,7 +340,7 @@ const deploy = defineCommand({
   meta: {
     name: 'deploy',
     description: 'Deploy a folder (`pt app deploy .`), or an app again: its source as it is now, or a new one. '
-      + `A folder's settings can be in a ${APP_FILE} in it: name, port, extra_port, health_path, health_cmd, cpu, ram (MB), replicas, region, dockerfile, start_cmd, release_cmd, volumes, sleep, access, and plain variables under [env]. No secret goes in it. `
+      + `A folder's settings can be in a ${APP_FILE} in it: name, port, extra_port, health_path, health_cmd, cpu, ram (MB), replicas, region, dockerfile, start_cmd, release_cmd, volumes, sleep, access, plain variables under [env], and cron jobs, each a [[cron]] with name, schedule and command. No secret goes in it. `
       + 'With --static its files are served as they are, with no VM. '
       + 'A flag wins over the file; what neither says stays as it is on the app. Only folder deploys read the file so far, not builds from a repository.',
   },
@@ -462,11 +473,15 @@ const cancel = defineCommand({
 const deployments = defineCommand({
   meta: { name: 'deployments', description: 'List an app\'s deployments (release history).' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
-  run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/apps/${args.id}/deployments`), ctx.output, [
-    { key: 'seq', header: 'release' }, stateCol('status'), { key: 'trigger' },
-    { key: 'commit', get: (d) => (d.commit ? `${d.commit.sha.slice(0, 7)}${d.commit.branch ? ` ${d.commit.branch}` : ''}` : '-') },
-    { key: 'createdAt', header: 'created', get: (d) => (d.createdAt || d.created_at || '').slice(0, 19).replace('T', ' ') }, { key: 'id' },
-  ])),
+  run: handler(async (ctx, args) => {
+    const all = await ctx.client.get(`/v1/apps/${args.id}/deployments`);
+    render(all, ctx.output, [
+      { key: 'seq', header: 'release' }, stateCol('status'), { key: 'trigger' },
+      { key: 'commit', get: (d) => (d.commit ? `${d.commit.sha.slice(0, 7)}${d.commit.branch ? ` ${d.commit.branch}` : ''}` : '-') },
+      { key: 'createdAt', header: 'created', get: (d) => (d.createdAt || d.created_at || '').slice(0, 19).replace('T', ' ') }, { key: 'id' },
+    ]);
+    sayWithoutCrons(ctx, args.id, all.find?.((d: any) => d.status === 'live'));
+  }),
 });
 const rollback = defineCommand({
   meta: { name: 'rollback', description: 'Roll back to a previous release (default: the last one).' },
@@ -1020,7 +1035,7 @@ export const appCommand = defineCommand({
   subCommands: {
     list, ls: list, get, create, deploy, set, update: set, env, deployments, cancel, rollback, logs, exec, open,
     start: lifecycle('start', 'start', 'starting'), stop: lifecycle('stop', 'stop', 'stopped'), restart: lifecycle('restart', 'restart', 'restarting'),
-    domain, traces, trace, alert, preview, template, hook, 'log-target': appLogTarget, rm, delete: rm,
+    domain, traces, trace, alert, cron, preview, template, hook, 'log-target': appLogTarget, rm, delete: rm,
   },
 });
 

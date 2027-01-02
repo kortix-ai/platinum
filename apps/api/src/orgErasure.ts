@@ -61,8 +61,8 @@
 //       every object under <prefix>/static-sites/<installation>/ of the org's
 //       static-bundles/<org>/ (uploads) and apps/sites/<org>/ (files), and the
 //       app_sites rows
-//       (app_site_files cascade); the apps' alerts (app_alert_events, app_alert_state);
-//       app_log_target_state;
+//       (app_site_files cascade); the apps' alerts (app_alert_events, app_alert_state) and cron jobs (app_crons,
+//       app_cron_runs); app_log_target_state;
 //       git_connections; orphan_backups of the org (the objects, then
 //       the rows)
 //     what signing in through a client left (bauth_oauth_consent, its refresh
@@ -367,6 +367,8 @@ export const REGIONAL_KINDS: Kind[] = [
   { kind: 'app_alert_events', count: byOrg('app_alert_events') },
   { kind: 'app_alert_state', count: byOrg('app_alert_state') },
   { kind: 'app_log_target_state', count: byOrg('app_log_target_state') },
+  { kind: 'app_crons', count: byOrg('app_crons') },
+  { kind: 'app_cron_runs', count: byOrg('app_cron_runs') },
   { kind: 'git_connections', count: byOrg('git_connections') },
   { kind: 'orphan_backups', count: byOrg('orphan_backups') },
 ];
@@ -992,7 +994,7 @@ async function eraseAppRows(ctx: Ctx): Promise<void> {
 //    runner VM is a sandbox, and its row is how the controller finds it.
 async function eraseRegionalRows(ctx: Ctx): Promise<void> {
   await guard(ctx);
-  for (const t of ['sandbox_schedules', 'sandbox_idempotency_keys', 'sandbox_spawn_admissions', 'app_alert_events', 'app_alert_state', 'app_log_target_state', 'git_connections', 'volume_cache_entries']) {
+  for (const t of ['sandbox_schedules', 'sandbox_idempotency_keys', 'sandbox_spawn_admissions', 'app_alert_events', 'app_alert_state', 'app_crons', 'app_cron_runs', 'app_log_target_state', 'git_connections', 'volume_cache_entries']) {
     await deleteRows(db, ctx, t);
   }
   await eraseAppRows(ctx);

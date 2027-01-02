@@ -55,6 +55,11 @@ test('a caller cannot put a sandbox on a profile\'s residential session: browser
   expect(stripReservedMetadata({ browser_profile_id: 'bpf_01KZ00000000000000000000AA' })).toEqual({});
 });
 
+// What the host says of a cron job's VM is not audited (apps/charges.ts unaudited).
+test('a caller cannot keep a sandbox out of the audit log: platinum_app_cron is reserved', () => {
+  expect(stripReservedMetadata({ platinum_app_cron: 'crn_1', team: 'growth' })).toEqual({ team: 'growth' });
+});
+
 // residentialProvider keeps a sandbox on the residential provider it has
 // (residentialGrants.ts); a caller who set it would pick the provider.
 test('a caller cannot pick the residential provider: residentialProvider is reserved', () => {

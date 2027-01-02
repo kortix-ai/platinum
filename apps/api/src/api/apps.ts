@@ -46,6 +46,8 @@ import { deletePreview, previewMessage, previewsHere } from '../apps/previews';
 import { CannotHavePreviews, PreviewsEditZ, bindingOf, editedPreviews } from '../apps/previewSwitch';
 import { APPS_PAGE_MAX, DEPLOYMENTS_PAGE_MAX, appsPage, deploymentsPage, parseCursor } from '../apps/list';
 import { deleteApp } from '../apps/remove';
+import { CronRefused, cancelAppRuns, jobsNotTaken } from '../apps/cronJobs';
+import { CronError } from '../cronExpr';
 import { installerRefusal } from '../apps/githubInstaller';
 import { tooSmall, vmSize } from '../apps/size';
 import { answersRefusal, appTemplates, fillIn, templateView } from '../apps/templates';
@@ -55,7 +57,7 @@ import { sleepMinutesOf, takeBackVisit } from '../apps/sleep';
 import { forget } from '../apps/autoscale';
 import { moreVmsRefusal, spendRefusal } from '../apps/spend';
 import { WatchPathsZ, skips } from '../apps/watchPaths';
-import { PENDING, healthOf, liveVmState, refreshAppState, type AppRow, type AppState, type DeploymentRow, type Health } from '../apps/state';
+import { PENDING, healthOf, liveVmState, refreshAppState, served, type AppRow, type AppState, type DeploymentRow, type Health } from '../apps/state';
 import { servesApp, servingVms, vmStates, type ServingVm } from '../apps/serving';
 import { chooseVm } from '../apps/vmChoice';
 import { vmsOf } from '../apps/vms';
@@ -72,6 +74,7 @@ import { MAX_EXEC_TIMEOUT_MS } from './sandboxes';
 import { isRpcReplyTooLarge } from './guestFileErrors';
 import { scopeAllows } from '../scopes';
 import { authenticateRequest, type AuthCtx } from '../auth';
+import { BroughtZ, cronRun, cronRuns, deleteCron, editCron, listCrons, makeCron, runCron } from './appCrons';
 import { NOT_HERE, appPreviews, deployPreview } from './appPreviews';
 import { hookView, makeHook, removeHook } from './appDeployHook';
 import { resolveAppsRootSecret } from '../bootSecrets';
@@ -692,7 +695,7 @@ const LONG_CMD = `at most ${CMD_MAX_BYTES} bytes in all; put a longer one in a s
  * A command run once per release before it serves, as an argv: no shell unless
  * it names one (["sh", "-c", "npm run migrate"]). NUL cannot be stored in jsonb.
  */
-const ReleaseCmdZ = z.array(z.string().min(1).max(4096).regex(/^[^\0]*$/, 'no NUL characters')).min(1).max(64)
+export const ReleaseCmdZ = z.array(z.string().min(1).max(4096).regex(/^[^\0]*$/, 'no NUL characters')).min(1).max(64)
   .refine(fitsCmd, LONG_CMD);
 /**
  * What starts the app in place of the image's own command, or asks it whether it is well, as an argv: in the image's
@@ -704,6 +707,9 @@ const StartCmdZ = z.array(execWord(4096)).min(1).max(64)
   .refine(fitsCmd, LONG_CMD);
 /** What a deploy takes from the app as it is. Given here it was ignored, and the caller was not told. */
 const notOnDeploy = (runs: string) => z.never({ message: `a deploy ${runs}; change that with PATCH /v1/apps/:id` }).optional();
+
+/** appCrons.ts imports this file too, so it may not be there yet as this one is read. */
+const CronsZ = z.lazy(() => BroughtZ).optional();
 
 /** A control plane from before projects would take one and forget it. */
 const NoProjectYetZ = z.null({ message: 'not available yet; an app is in no project' }).optional();
@@ -773,7 +779,9 @@ const CreateBody = z.object({
   access_secret: z.string().min(8).max(512).nullable().optional(),
   // {"/data": {"volume", "read_only", "subdir"}}: checked by apps/volumes.ts.
   volumes: z.unknown().optional(),
+  crons: CronsZ,
 }).superRefine((b, ctx) => {
+  if (b.crons && !b.source) ctx.addIssue({ code: 'custom', path: ['crons'], message: 'they go live with a release, so they need a source' });
   if (b.port === undefined && b.source?.kind !== 'static' && b.source?.kind !== 'git') {
     if (b.access_mode !== 'none') ctx.addIssue({ code: 'custom', path: ['port'], message: 'Required' });
     else if (typeof b.health_path === 'string') ctx.addIssue({ code: 'custom', path: ['port'], message: 'Required: health_path is asked on it' });
@@ -823,6 +831,8 @@ const PatchBody = z.object({
   volumes: z.unknown().optional(),
   // Previews of its pull requests: on or off, and the variables they are given (apps/previewSwitch.ts).
   previews: PreviewsEditZ.optional(),
+  // Of the release this queues. An edit that queues none is refused with them.
+  crons: CronsZ,
 });
 
 class AppStopped extends Error { constructor(message = 'the app was stopped meanwhile') { super(message); } }
@@ -921,16 +931,21 @@ export async function refusals(c: any, work: () => Promise<Response>): Promise<R
     if (e instanceof UnknownEnvKey) return c.json({ error: e.message, code: 'env_key_not_stored', key: e.key }, 400);
     if (e instanceof AccessRefused) return c.json({ error: e.message, code: e.code }, 400);
     if (e instanceof AppVolumeRefusal) return c.json(e.body, e.status);
+    if (e instanceof CronError) return c.json({ error: e.message, code: 'bad_schedule' }, 400);
+    if (e instanceof CronRefused) return c.json({ error: e.message, code: e.code, ...e.more }, 409);
     if (e instanceof CannotHavePreviews) return c.json({ error: e.message, code: 'previews_unavailable', reason: e.reason, approve_url: e.approveUrl }, 409);
     throw e;
   }
 }
 
+/** What the audit log says of the cron jobs a release was queued with. */
+const cronsSent = (b: { crons?: { name: string }[] }) => (b.crons?.length ? { crons: b.crons.map((j) => j.name) } : undefined);
+
 /** Answer for a release just queued: at once, or with ?wait_for_state=live once it ended. */
 async function queued(c: any, d: DeploymentRow, extra: Record<string, unknown> = {}): Promise<Response> {
   if (c.req.query('wait_for_state') !== 'live') return c.json({ queued: true, ...extra, deployment: deploymentRef(d) }, 202);
   const end = await waitForEnd(d.id);
-  return c.json({ ...deploymentRef(end), error: end.errorMessage, ...extra, deployment: deploymentRef(end) }, end.status === 'live' ? 200 : 502);
+  return c.json({ ...deploymentRef(end, d), error: end.errorMessage, ...extra, deployment: deploymentRef(end, d) }, end.status === 'live' ? 200 : 502);
 }
 
 /** Make an app and queue its first release, or say why not. The handler audits what was made, then answers with created(). */
@@ -1004,7 +1019,7 @@ async function create(c: any, body: z.infer<typeof CreateBody>): Promise<Respons
       region: body.region ?? null, volumes, sleepAfterMinutes: sleepIn(body.sleep_after_minutes), replicas: body.replicas ?? 1,
       ...access,
       state: 'created', createdBy: auth.userId ?? null,
-    }, source ? { by: auth, createdBy: auth.userId ?? null } : null);
+    }, source ? { by: auth, createdBy: auth.userId ?? null, crons: body.crons } : null);
   } catch (e) {
     // This org's own index or the global one: the answer does not say which org holds it.
     if (isUniqueViolation(e)) return c.json({ error: `slug '${body.slug}' is already in use`, code: 'slug_taken' }, 409);
@@ -1018,7 +1033,7 @@ async function created(c: any, { id, d }: { id: string; d: DeploymentRow | null 
   if (!d) return c.json({ ...await currentView(id), ...beside }, 201);
   if (c.req.query('wait_for_state') !== 'live') return c.json({ ...await currentView(id), deployment: deploymentRef(d), ...beside }, 201);
   const end = await waitForEnd(d.id);
-  return c.json({ ...await currentView(id), deployment: { ...deploymentRef(end), error: end.errorMessage }, ...beside }, end.status === 'live' ? 201 : 502);
+  return c.json({ ...await currentView(id), deployment: { ...deploymentRef(end, d), error: end.errorMessage }, ...beside }, end.status === 'live' ? 201 : 502);
 }
 
 /**
@@ -1035,9 +1050,9 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/', (c) => refusals(c, async () => {
     const g = gate(c); if (g) return g;
-    const made = await create(c, CreateBody.parse(await c.req.json()));
+    const body = CreateBody.parse(await c.req.json()), made = await create(c, body);
     if (made instanceof Response) return made;
-    await audit(c.get('auth'), 'app.create', made.id, c);
+    await audit(c.get('auth'), 'app.create', made.id, c, cronsSent(body));
     return created(c, made);
   }))
 
@@ -1289,7 +1304,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Who decides about its VMs is made sure of first: that is where it is written.
       if (slept && sleepMinutesOf(x.app) === 0) { await vmsOf(x.tx, x.app); await markRestarting(x.app.id, x.tx); }
       if (!Object.keys(body).some((k) => !NOT_IN_RELEASE.has(k) && !(k === 'source' && onlyLogin))) return { d: null, access };
-      const d = await shipEdit(x, auth, moved);
+      const d = await shipEdit(x, auth, moved, body.crons);
       // Not shipped yet, but the next release mounts the app's volumes with this edit in it.
       if (!d) await admitAppVolumes(app.orgId, auth, mountsOf(x.app.source, x.app), x.tx);
       return { d, access };
@@ -1299,14 +1314,14 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Access is the proxy's, not a release's: it applies from the next request, and
     // to sockets already open. Before anything else that could fail after the commit.
     if (access) accessChanged(found, APP_ACCESS_CHANGED, ruleOf(access));
-    await audit(auth, 'app.update', found.id, c, turned && { previews: turned });
+    await audit(auth, 'app.update', found.id, c, { ...(turned ? { previews: turned } : {}), ...cronsSent(body) });
     if (slept) { await carryOut(found.id); await refreshAppState(found.id); }
     // The deploy worker adds them, or lets those too many finish what they have.
     if (resized) await makeDue(resized);
     if (!d) return c.json({ ...await currentView(found.id), redeploy_queued: false });
     if (c.req.query('wait_for_state') === 'live') {
       const end = await waitForEnd(d.id);
-      return c.json({ ...await currentView(found.id), redeployed: true, redeploy_queued: true, deployment: { ...deploymentRef(end), error: end.errorMessage } });
+      return c.json({ ...await currentView(found.id), redeployed: true, redeploy_queued: true, deployment: { ...deploymentRef(end, d), error: end.errorMessage } });
     }
     return c.json({ ...await currentView(found.id), redeploy_queued: true, deployment: deploymentRef(d) });
   }))
@@ -1328,7 +1343,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({
       source: SourceZ.optional(), release_cmd: notOnDeploy('runs the release command the app has'), start_cmd: notOnDeploy('starts the app with the command it has'),
       volumes: notOnDeploy('mounts the volumes it has'), ports: notOnDeploy('answers on the ports the app has'), health_cmd: notOnDeploy('asks the app as it is set to'),
-      start_timeout_minutes: NoLimitYetZ, release_timeout_minutes: NoLimitYetZ,
+      start_timeout_minutes: NoLimitYetZ, release_timeout_minutes: NoLimitYetZ, crons: CronsZ,
     }).parse(await c.req.json().catch(() => ({})));
     const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source);
     if (bad) return c.json(bad, 400);
@@ -1344,11 +1359,11 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const commit = await x.commitOf(source);
       // Deploying by hand starts a stopped app and ends a rollback's pause.
       await x.save({ source, stoppedAt: null, autoDeployHold: null });
-      return x.queue({ by: auth, trigger: 'manual', createdBy: auth.userId ?? null, commit });
+      return x.queue({ by: auth, trigger: 'manual', createdBy: auth.userId ?? null, commit, crons: body.crons });
     });
     if (d instanceof Response) return d;
     if (!d) return c.json({ error: 'the app has nothing to deploy; set its source first', code: 'no_source' }, 409);
-    await audit(auth, 'app.deploy', app.id, c);
+    await audit(auth, 'app.deploy', app.id, c, cronsSent(body));
     return queued(c, d);
   }))
 
@@ -1375,6 +1390,15 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // Its previews, the pull requests that wait for one, and what one costs.
   .get('/:id/previews', (c) => appPreviews(c))
   .post('/:id/previews/:number/deploy', (c) => deployPreview(c))
+
+  // Its cron jobs, and what became of their runs (appCrons.ts).
+  .get('/:id/crons', (c) => listCrons(c))
+  .post('/:id/crons', (c) => makeCron(c))
+  .patch('/:id/crons/:cron', (c) => editCron(c))
+  .delete('/:id/crons/:cron', (c) => deleteCron(c))
+  .post('/:id/crons/:cron/run', (c) => runCron(c))
+  .get('/:id/crons/:cron/runs', (c) => cronRuns(c))
+  .get('/:id/crons/:cron/runs/:run', (c) => cronRun(c))
 
   // A release's log after ?cursor=: the build's output, then the app's own when
   // its health check failed. Poll it with the cursor it returned until `done`.
@@ -1803,7 +1827,10 @@ async function loadRelease(c: any): Promise<{ app?: AppRow; d?: DeploymentRow; a
 }
 
 /** A release's whole log, as the worker kept it. */
-const buildLogOf = async (d: DeploymentRow): Promise<string> => logText(await readLog(d.id));
+const buildLogOf = async (d: DeploymentRow): Promise<string> => {
+  const text = logText(await readLog(d.id)), without = served(d) ? jobsNotTaken(d) : undefined;
+  return without ? `${text}\nIt went live without its cron jobs (${without.join(', ')}): deploy the app again\n` : text;
+};
 
 /** The caller named a VM that is not one of those that serve the app now. */
 const noSuchVm = (vms: ServingVm[]) => ({ error: 'no VM of this app that serves it now has this id', code: 'vm_not_found', vms: vms.map((v) => v.id) });
@@ -1864,6 +1891,7 @@ async function appOp<T>(c: any, op: string, decide: (x: Acting, d: DeploymentRow
 async function stopApp(c: any): Promise<Response> {
   const t = await appOp(c, 'stop', async (x) => {
     await x.save({ stoppedAt: new Date() });
+    await cancelAppRuns(x.tx, x.app.id, 'the app was stopped');
     const pending = await pendingIds(x.app.id, x.tx);
     await cancelPending(x, 'the app was stopped');
     await markUnknown(x.app.id, x.tx);
@@ -1911,6 +1939,7 @@ async function startApp(c: any): Promise<Response> {
   const undo = () => act(app.id, async (x) => {
     if (x.app.updatedAt.getTime() !== app.updatedAt.getTime() || await pendingRelease(app.id, x.tx)) return;
     await x.save({ stoppedAt });
+    if (stoppedAt) await cancelAppRuns(x.tx, app.id, 'the app was stopped');
     await markUnknown(app.id, x.tx);
   });
   const starts = await Promise.all(vms.map(async (v) => {
