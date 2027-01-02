@@ -466,11 +466,15 @@ func meterBindLocked(sandboxID, tapName, ip string, steal bool) {
 
 // meterPrepareLocked finalizes a prior binding on the TAP name (it has been
 // recycled) and makes the new one: a fresh epoch and counter name, nothing
-// created yet. nil: the id does not encode to a counter name (logged).
+// created yet. nil: a build VM, or an id that does not encode to a counter name
+// (logged).
 func meterPrepareLocked(sandboxID, tapName, ip string) *meterBinding {
 	if old := meter.byTap[tapName]; old != nil {
 		delete(meter.byTap, tapName)
 		meterFinalizeLocked(old, "tap rebound")
+	}
+	if isBuildVM(sandboxID) { // build_vm.go: no sandbox's traffic, as a build on the host's is not
+		return nil
 	}
 	epoch := newMeterEpoch()
 	name, ok := meterCounterName(sandboxID, epoch)

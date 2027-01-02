@@ -24,7 +24,7 @@ import { isKnownDatacenter, isPublicRegion } from '../regions';
 import { claimedGuestIps, CLAIMED_IPS_VERSION } from '../claimedGuestIps';
 import { redactError } from '../apps/redact';
 import { NOT_SHOWN } from '../apps/log';
-import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, hostRefusal, NO_ROOM_HOST, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, templateEvictDeferral, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, isRequeuedMergeConflict, isOptionalMountAttach, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
+import { BUILD_MAX_ATTEMPTS, isBuildOp, isTerminalBuildFailure, isTenantBuildFault, isGuestIpConflict, hostRefusal, keepsFolder, NO_ROOM_HOST, buildLogsForCompletion, isBenignCommandFailure, isDeferredDeleteFailure, templateEvictDeferral, isSelfHealingCaptureRefusal, isDataDiskHeadroomDeferral, isVanishedJailResume, isTransientCasGcAbort, isVolOpOfEndedSandbox, isRequeuedMergeConflict, isOptionalMountAttach, VOL_OPS_ON_A_LIVE_MOUNT } from '../buildRetry';
 import { BUILD_PRODUCING_OPS_SQL, ENDED_PAYLOAD_SQL } from '../buildOps';
 import { buildToken, tokenOf } from '../buildToken';
 import { desiredSnapshotNames, BUILDER_ORG_ID } from '../seedBaker';
@@ -772,6 +772,9 @@ const HeartbeatBody = z.object({
   // snapshots kept the cache (snapshotTemplates[].pageCacheKept). Sent with volV
   // on every beat; a beat with volV and without it drops it (a rolled-back agent).
   templatePageCacheV: z.number().int().min(0).max(1_000_000).optional(),
+  // Template builds run in VMs on this host: 1 when they can, 0 when not now (host-agent
+  // build_vm_room.go). Only from a host set to it; register drops the key (buildVmHosts.ts).
+  vmBuildV: z.number().int().min(0).max(1_000_000).optional(),
   // Whether this host forwards guest IPv6 (host-agent guestip6.go): on, the
   // uplink it leaves by, or why it is off. Observability only.
   guestIPv6: z.object({
@@ -2461,13 +2464,14 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       registrationMetadata.agentInstanceRegisteredAt = new Date().toISOString();
     }
     // cpuBurstV (host-agent cpu_burst.go), diskCloneRamV (host-agent restoreVM), railpackV (host-agent
-    // build_railpack.go), ownStoreV (host-agent build_store.go), registryLoginV (host-agent registry_login.go), repoTokenV (host-agent repo_token.go) and vmBuildV (host-agent build_vm_room.go) are capabilities that have to be able to fall:
+    // build_railpack.go), ownStoreV (host-agent build_store.go), registryLoginV (host-agent registry_login.go), repoTokenV (host-agent repo_token.go),
+    // siteFolderV (host-agent build_folder.go) and vmBuildV (host-agent build_vm_room.go) are capabilities that have to be able to fall:
     // an agent rolled back below one registers without it, and a merged key never falls. Dropped here, so only the
     // registering agent's own body sets them (seedBaker.ts hostCanBurst, sandboxes.ts hostBootsDiskCopyAtRam,
     // templates.ts pickHealthyBuildHost).
     const registrationMetadataUpdate = body.agentInstanceId
-      ? sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'ownStoreV' - 'registryLoginV' - 'repoTokenV' - 'vmBuildV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`
-      : sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'agentInstanceId' - 'agentInstanceRegisteredAt' - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'ownStoreV' - 'registryLoginV' - 'repoTokenV' - 'vmBuildV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`;
+      ? sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'ownStoreV' - 'registryLoginV' - 'repoTokenV' - 'siteFolderV' - 'vmBuildV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`
+      : sql`(COALESCE(${hosts.metadata}, '{}'::jsonb) - 'agentInstanceId' - 'agentInstanceRegisteredAt' - 'cpuBurstV' - 'diskCloneRamV' - 'railpackV' - 'ownStoreV' - 'registryLoginV' - 'repoTokenV' - 'siteFolderV' - 'vmBuildV' - 'gpus') || ${JSON.stringify(registrationMetadata)}::jsonb`;
     const id = body.id ?? `host_${ulid()}`;
     const auth = c.get('auth');
     const bs = auth?.apiKeyId?.startsWith('bootstrap:') ? auth.apiKeyId.slice('bootstrap:'.length) : null;
@@ -3052,7 +3056,7 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Live host-CPU%/load (one float each) — stashed in metadata to avoid a
     // schema migration while we shake the numbers out in prod. Move to
     // first-class columns once we wire alerting / scheduler-refusal on them.
-    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.forkKeepMemoryV !== undefined || body.chPrefaultHoleAware !== undefined || body.templatePageCacheV !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.sharedfsV !== undefined || body.sharedfsHealth !== undefined || body.volConvertV !== undefined || body.volRedactV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined || body.floodGuard !== undefined || body.gpus !== undefined) {
+    if (body.runnerKinds !== undefined || body.cpuUsedPct !== undefined || body.ioPressurePct !== undefined || body.memUsedPct !== undefined || body.vmSliceMemPct !== undefined || body.loadAvg1 !== undefined || body.templatePresence !== undefined || body.warmedTemplates !== undefined || body.diskUsage !== undefined || body.cpuStealPct !== undefined || body.snapshotTemplates !== undefined || body.s3Configured !== undefined || body.regionalCache !== undefined || body.peering !== undefined || body.cpuModel !== undefined || body.cpuFeatures !== undefined || body.kernelRelease !== undefined || body.cgroupIsolation !== undefined || body.agentInstanceId !== undefined || body.snapRepushV !== undefined || body.forkKeepMemoryV !== undefined || body.chPrefaultHoleAware !== undefined || body.templatePageCacheV !== undefined || body.vmBuildV !== undefined || body.volUnflushed !== undefined || body.volPrewarmV !== undefined || body.volChunkV !== undefined || body.sharedfsV !== undefined || body.sharedfsHealth !== undefined || body.volConvertV !== undefined || body.volRedactV !== undefined || body.volRecipeSpansV !== undefined || body.volV !== undefined || body.guestIPv6 !== undefined || body.guestInput !== undefined || body.floodGuard !== undefined || body.gpus !== undefined) {
       // Everything but templatePresence: ~1,100 entries, ~110 KB of JSON per
       // prod host, which this read shipped from the database on every beat
       // (~75 KB/s of PlanetScale egress across the fleet, 2026-11-05) only to
@@ -3308,6 +3312,13 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
           expr = sql`${expr} || ${JSON.stringify(changed)}::jsonb`;
         }
         upd.metadata = expr;
+      }
+      // Falls to 0 when a VM fails there. Only a register makes the key or takes it away
+      // (buildVmHosts.ts), and the row says which it was last: this beat may be of an agent
+      // whose successor has registered since the read above.
+      if (body.vmBuildV !== undefined && body.vmBuildV !== before.vmBuildV) {
+        upd.metadata = sql`${upd.metadata ?? sql`metadata`} || CASE WHEN jsonb_exists(metadata, 'vmBuildV')
+          THEN jsonb_build_object('vmBuildV', ${body.vmBuildV}::int) ELSE '{}'::jsonb END`;
       }
     } else {
       upd.metadata = sql`metadata - 'gpus'`; // a beat that lists no device (the block above drops it on every other)
@@ -4417,6 +4428,15 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const { buildLogin } = await import('../apps/imageLogin');
     const asked = await c.req.json().catch(() => null);
     const r = await buildToken(id, asked) ?? await buildLogin(id, asked);
+    c.header('cache-control', 'no-store');
+    return c.json(r.body, r.status as any);
+  })
+  // Where a build on this host puts the site it made of a repository (apps/siteFolder.ts).
+  .post('/:id/build-folder', async (c) => {
+    const id = c.req.param('id');
+    const guard = hostSelfGuard(c, id); if (guard) return guard;
+    const { siteFolderUpload } = await import('../apps/siteFolder');
+    const r = await siteFolderUpload(id, await c.req.json().catch(() => null));
     c.header('cache-control', 'no-store');
     return c.json(r.body, r.status as any);
   })
@@ -6200,6 +6220,8 @@ export const hostsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
         // for global S3) can spawn it. Clearing hostId is what flips the
         // scheduler from "must place on builder host" to "place anywhere".
         updateSet.hostId         = null;
+      } else if (isDone && keepsFolder(origCmd!.payload)) {
+        // Nothing was to come back: the build kept a folder of files (apps/siteFolder.ts), and made no rootfs to pin.
       } else if (isDone) {
         // NO MANIFEST CAME BACK: the chunk upload failed or S3 is not
         // configured, and the only copy of this rootfs is on the host that

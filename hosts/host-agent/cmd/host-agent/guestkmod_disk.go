@@ -28,11 +28,11 @@ package main
 // switch.
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
-	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -85,7 +85,7 @@ func ensureGuestKmodImage(kver string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("mksquashfs %s: %w (%s)", src, err, lastLine(string(out)))
 	}
-	sum, err := fileSHA256(tmp)
+	sum, err := fileSHA256(context.Background(), tmp)
 	if err != nil {
 		return "", err
 	}
@@ -106,14 +106,14 @@ func ensureGuestKmodImage(kver string) (string, error) {
 	return path, nil
 }
 
-func fileSHA256(path string) (string, error) {
+func fileSHA256(ctx context.Context, path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
 	h := sha256.New()
-	if _, err := io.Copy(h, f); err != nil {
+	if err := copyUntil(ctx, h, f); err != nil {
 		return "", err
 	}
 	return hex.EncodeToString(h.Sum(nil)), nil

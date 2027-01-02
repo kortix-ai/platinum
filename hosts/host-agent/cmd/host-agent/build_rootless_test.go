@@ -246,8 +246,11 @@ func TestEveryDockerfileBuildIsRootlessAware(t *testing.T) {
 	if n := strings.Count(text, "\tbdone()\n"); n != 3 {
 		t.Fatalf("templates.go: %d of 3 podman builds remove their rootless cgroup leaf after they exit", n)
 	}
-	if n := strings.Count(text, "builderRootlessArgs("); n != 4 {
-		t.Fatalf("templates.go: %d wrapper calls carry builderRootlessArgs, want 4 (three builds, and an image in its own store)", n)
+	if n := strings.Count(text, "builderRootlessArgs("); n != 2 {
+		t.Fatalf("templates.go: %d wrapper calls carry builderRootlessArgs, want 2 (bakeImage, and an image in its own store)", n)
+	}
+	if n := strings.Count(text, "return bakeImage("); n != 4 {
+		t.Fatalf("templates.go: %d of 4 builds (spec, context, git, Railpack) end in bakeImage", n)
 	}
 	if n := strings.Count(text, `buildWorkDir("aec-`) + strings.Count(text, `store.workDir("aec-`); n != 3 {
 		t.Fatalf("templates.go: %d of 3 Dockerfile builds make their work dir with buildWorkDir, or in their own store", n)

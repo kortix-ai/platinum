@@ -1,9 +1,11 @@
 // What an uploaded static site may hold. Run: bun test src/apps/siteUpload.test.ts
 import { describe, expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { gzipSync } from 'node:zlib';
 import { files, pax, records, tarball, type Entry } from './siteTar.fixture';
-import { MAX_STATIC_FILES, MAX_STATIC_FILE_BYTES, SiteUploadError, contentTypeOf, isForeignUpload, readSiteBundle, sanitizeSitePath, uploadExpired, uploadKey } from './siteUpload';
+import { MAX_STATIC_BUNDLE_BYTES, MAX_STATIC_FILES, MAX_STATIC_FILE_BYTES, MAX_STATIC_TOTAL_BYTES, SiteUploadError, contentTypeOf, isForeignUpload, readSiteBundle, sanitizeSitePath, uploadExpired, uploadKey } from './siteUpload';
 import { ulid } from 'ulid';
 
 const read = async (entries: Entry[]) => {
@@ -40,6 +42,18 @@ describe('a static bundle', () => {
     expect(await refused(files({ '.env.production': 'KEY=1' }))).toContain('env files are never served');
     expect(await refused(files({ 'a.txt': '1', './a.txt': '2' }))).toContain('twice');
     expect(await refused([{ name: '../up', type: '5' }])).toContain('".." is not allowed');
+  });
+
+  // The host agent refuses the same of a site it builds, before it uploads it: build_folder_test.go reads this list too.
+  test('has the limits the host agent knows', async () => {
+    const is = JSON.parse(readFileSync(join(import.meta.dir, '../../../../hosts/host-agent/cmd/host-agent/testdata/site-limits.json'), 'utf8'));
+    expect([is.maxFiles, is.maxFileBytes, is.maxBytes, is.maxPackedBytes]).toEqual([MAX_STATIC_FILES, MAX_STATIC_FILE_BYTES, MAX_STATIC_TOTAL_BYTES, MAX_STATIC_BUNDLE_BYTES]);
+    for (const { files: names, times = 1, says } of is.names as { files: string[]; times?: number; says: string }[]) {
+      // As the host packs them, with a pax header for a name that needs one.
+      const entries = names.flatMap((n) => { const name = n.repeat(times); return [{ name: 'pax', type: 'x', data: pax('path', name) }, { name: 'x', data: '' }]; });
+      if (says) expect(await refused(entries)).toContain(says);
+      else expect(await read(entries)).toHaveLength(names.length);
+    }
   });
 
   test('refuses past its caps, before reading what is over them', async () => {

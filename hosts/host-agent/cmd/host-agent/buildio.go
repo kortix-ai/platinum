@@ -416,6 +416,9 @@ func sampleBuildTreeResources(templateID string) buildResSample {
 		roots = append(roots, pgid)
 	}
 	buildPGMu.Unlock()
+	if inBuildVM != nil {
+		roots = inBuildVM.started()
+	}
 	var s buildResSample
 	seen := map[int]bool{}
 	trees := [][]int{railpackPIDs(templateID)}
@@ -611,8 +614,10 @@ var buildHeartbeatInterval = 30 * time.Second
 // exceed the cap simply queue on this channel — they are async (own goroutine)
 // so nothing user-facing blocks; the command just completes a little later.
 //
+// A host that builds in VMs runs one at a time (build_vm_room.go).
+//
 // Buffered channel as a counting semaphore: acquire = send, release = receive.
-var buildGate = make(chan struct{}, 2)
+var buildGate = make(chan struct{}, buildSlotCount())
 
 // acquireBuildSlot takes a build concurrency slot AND yields the disk to any
 // in-flight cold boot before returning. A booting guest needs only a few seconds
@@ -628,13 +633,25 @@ var buildGate = make(chan struct{}, 2)
 // The moment it returns is when templateID's build starts doing work: it is
 // recorded for buildActiveMs, so the build is billed from here and not for the
 // time it spent queued behind other builds or held off by a booting guest.
-func acquireBuildSlot(templateID string) {
-	buildGate <- struct{}{}
+func acquireBuildSlot(templateID string) { _ = acquireBuildSlotFor(context.Background(), templateID) }
+
+// acquireBuildSlotFor is acquireBuildSlot until ctx ends; then there is no slot to
+// release.
+func acquireBuildSlotFor(ctx context.Context, templateID string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case buildGate <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
 	deadline := time.Now().Add(20 * time.Second)
-	for guestBooting() && time.Now().Before(deadline) {
+	for guestBooting() && ctx.Err() == nil && time.Now().Before(deadline) {
 		time.Sleep(200 * time.Millisecond)
 	}
 	buildSlotAt.Store(templateID, time.Now())
+	return nil
 }
 func releaseBuildSlot() { <-buildGate }
 
@@ -1011,6 +1028,9 @@ func podmanCgroupParentArgs() []string {
 // inherits our environment, working dir, and wires stdout/stderr straight through.
 func lowPrioBuildCommand(argv ...string) *exec.Cmd {
 	nicedArgv := append([]string{"nice", "-n", "10", "ionice", "-c", "3"}, argv...)
+	if inBuildVM != nil {
+		nicedArgv = append([]string{"choom", "-n", "0", "--"}, nicedArgv...)
+	}
 	var cmd *exec.Cmd
 	if !useBuildSlice() {
 		cmd = exec.Command(nicedArgv[0], nicedArgv[1:]...)

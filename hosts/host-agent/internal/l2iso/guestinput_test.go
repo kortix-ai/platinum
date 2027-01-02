@@ -46,6 +46,7 @@ func TestGuestInputRulesAreExactlyTheAllowlist(t *testing.T) {
 		`iifname != "pt-*" accept`,
 		`ct state established,related accept`,
 		`icmp type echo-request accept`,
+		`ip saddr 10.42.0.128/25 counter name c_guest_in drop`,
 		`icmpv6 type { echo-request, nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert, mld-listener-report, mld2-listener-report } accept`,
 		`ip daddr 10.42.0.1 tcp dport 18050 ct status dnat accept`,
 		`ip daddr 10.42.0.1 tcp dport 18051 accept`,
@@ -72,6 +73,9 @@ func TestGuestInputOrder(t *testing.T) {
 			t.Fatalf("%s: last rule must be the counted catch-all, got %q", m, last)
 		}
 		for _, r := range rules[:len(rules)-1] {
+			if strings.HasPrefix(r, "ip saddr "+BuildVMNet4+" ") {
+				continue // no sandbox has such an address
+			}
 			if strings.HasSuffix(r, " drop") {
 				t.Fatalf("%s: a drop ahead of the allowlist end: %q", m, r)
 			}

@@ -38,7 +38,7 @@ class Ctx:
         return 200, {"buildLogs": self.ends.get(path.split("/")[3], ("", ""))[1]}, {}
 
 
-def run(git=("ready", log(62.7)), folder=("ready", log(62.7)), refuses=None):
+def run(git=("ready", log(62.7)), folder=("ready", log(62.7)), refuses=None, host=()):
     ctx = Ctx(git, folder)
 
     def copy(_ctx, _standin, _drive, builds, **_):
@@ -48,7 +48,7 @@ def run(git=("ready", log(62.7)), folder=("ready", log(62.7)), refuses=None):
             ctx.names[body["name"]] = {"/from-git": "tpl_git", "/from-build": "tpl_folder"}[path]
         return {"/from-git": "tpl_git", "/from-build": "tpl_folder"}
 
-    with patch.multiple(own, apps_on=lambda _: nullcontext(), need_hosts=lambda *_: None, with_copy=copy, _folder=lambda *_: {"context_s3_key": "k"},
+    with patch.multiple(own, apps_on=lambda _: nullcontext(), need_hosts=lambda *_: [{"metadata": {"ownStoreV": 1, **dict(host)}}], with_copy=copy, _folder=lambda *_: {"context_s3_key": "k"},
                         wait_template=lambda c, t, _: c.ends[t][0], drop_template=lambda c, t: c.gone.append(t)):
         try:
             own.build_own_store(ctx)
@@ -67,6 +67,11 @@ class OwnStore(unittest.TestCase):
             ctx, failed = run(folder=("ready", log(gib)))
             self.assertIn(f"disks of [62.7, {gib}] GiB", failed)
             self.assertEqual((ctx.metrics, ctx.gone), ({"builds_in_own_store": 1}, ["tpl_git", "tpl_folder"]))
+
+    def test_on_a_host_that_builds_in_vms_it_is_the_vms_disk(self):
+        vm = {"vmBuildV": 1}
+        self.assertIsNone(run(folder=("ready", log(251.0)), host=vm)[1])
+        self.assertIn("a store of a build's own has 64 to 256", run(folder=("ready", log(1757.4)), host=vm)[1])
 
     def test_the_command_in_the_log_is_not_its_answer(self):
         self.assertIn("no step of the build said how large", run(git=("ready", STEP))[1])

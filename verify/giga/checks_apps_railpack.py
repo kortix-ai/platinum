@@ -28,7 +28,7 @@ NODE = {"package.json": '{"name":"f","version":"1.0.0","engines":{"node":"22.x"}
 
 
 def need_hosts(ctx, key, name, does):
-    """Skip unless a ready general host's agent says of itself, with metadata.`key`, what `does` names."""
+    """The ready general hosts whose agent says of itself, with metadata.`key`, what `does` names. Skip if there is none."""
     code, rows, _ = ctx.req("GET", "/v1/admin/hosts", timeout=30, headers={"Authorization": f"Bearer {_operator_key(ctx)}"})
     if code != 200 or not isinstance(rows, list):
         raise Fail(f"GET /v1/admin/hosts -> {code}: {str(rows)[:160]}")
@@ -39,6 +39,7 @@ def need_hosts(ctx, key, name, does):
     ctx.metric(f"hosts_with_{name}", len(able))
     if not able:
         raise Skip(f"none of the {len(ready)} ready hosts {does} (metadata.{key}): not rolled, or not set up for it")
+    return able
 
 
 def _need_railpack(ctx):

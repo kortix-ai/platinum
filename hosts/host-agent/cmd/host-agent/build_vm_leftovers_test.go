@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -126,6 +127,11 @@ func TestLeftBuildVMsThatDoNotEndKeepTheirJails(t *testing.T) {
 	withLeftWait(t, time.Second)
 	withDeafKill(t)
 	taps := leftTAPs(t)
+	oldOps, oldAgain := buildVMOps, buildVMEndAgain
+	t.Cleanup(func() { buildVMOps, buildVMEndAgain = oldOps, oldAgain })
+	buildVMEndAgain = time.Millisecond
+	var ended atomic.Bool
+	buildVMOps.kill = func(string) bool { return ended.Load() }
 	var wedged []string
 	for i := range 5 {
 		wedged = append(wedged, vmJail(t, fmt.Sprintf("%swedged%d", buildVMPrefix, i)))
@@ -136,6 +142,12 @@ func TestLeftBuildVMsThatDoNotEndKeepTheirJails(t *testing.T) {
 	done := endLeftBuildVMs()
 	took := time.Since(start)
 	<-done
+	if held := len(buildVMPlaces); held != 1 {
+		t.Errorf("the next build would have a VM beside them: %d places taken", held)
+	}
+	ended.Store(true)
+	buildVMPlaces <- struct{}{} // free again when they are gone
+	<-buildVMPlaces
 	for _, jail := range wedged {
 		if !isThere(jail) {
 			t.Errorf("the jail of %s, which still runs, is gone", filepath.Base(jail))

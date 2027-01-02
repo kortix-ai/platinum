@@ -261,7 +261,11 @@ func reapStaleScratch(root string, match func(os.DirEntry) bool) {
 // the next build fast. The aggressive sweep still exists, but it now runs only
 // when the disk actually needs it (see gcBuildStore) — which is what the
 // 2026-07-07 ENOSPC work was really protecting against.
-func prunePodmanImages() { podmanImagePrune(false, false) }
+func prunePodmanImages() {
+	if inBuildVM == nil { // whose store goes with it
+		podmanImagePrune(false, false)
+	}
+}
 
 // prunePodmanImagesAll is the aggressive reclaim: every image not backing a
 // container, layer cache included. Disk space wins over build latency here, so

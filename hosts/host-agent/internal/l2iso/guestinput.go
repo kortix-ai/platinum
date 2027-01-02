@@ -62,6 +62,9 @@ const (
 	GatewayIP4 = "10.42.0.1"
 	// BridgeSubnet4 is the guest segment (03-network.sh SUBNET).
 	BridgeSubnet4 = "10.42.0.0/16"
+	// BuildVMNet4 is where the VMs of template builds have their address
+	// (cmd/host-agent/build_vm_net.go). No sandbox ever has one of these.
+	BuildVMNet4 = "10.42.0.128/25"
 
 	guestInputCommentPrefix = "pt-gin "
 )
@@ -240,6 +243,9 @@ func parsePort(s string) (int, bool) {
 //     startGuestNetKeepalive, snapshot.go) ping the gateway ~50/s after every
 //     memory restore to work around CH's missed virtio-net RX interrupt;
 //     dropping them would bring back the post-restore RX stall.
+//     Then the rest from a build's VM, dropped unless audit: a build has no
+//     business with its host, the public edge included, as one that runs on the
+//     host has not (pt_build_out). IPv4 is all a build VM may send.
 //  4. ICMPv6 neighbour solicitation / advertisement and echo request: a guest
 //     with IPv6 (pt_ip6/pt_gw6, l2iso.GatewayIP6) has to resolve its gateway.
 //     ND is not tracked by conntrack, so rule 2 does not cover it. Also the
@@ -274,6 +280,11 @@ func GuestInputRules(g GuestInput) []string {
 	add("iifname != %q accept", TapPrefix)
 	add("ct state established,related accept")
 	add("icmp type echo-request accept")
+	refuse := "counter name " + CounterGuestInput
+	if g.Mode != ModeAudit {
+		refuse += " drop"
+	}
+	add("ip saddr %s %s", BuildVMNet4, refuse)
 	add("icmpv6 type { echo-request, nd-router-solicit, nd-neighbor-solicit, nd-neighbor-advert, mld-listener-report, mld2-listener-report } accept")
 	if g.ProxyPort > 0 {
 		add("ip daddr %s tcp dport %d ct status dnat accept", GatewayIP4, g.ProxyPort)
@@ -292,11 +303,7 @@ func GuestInputRules(g GuestInput) []string {
 	if len(g.ExtraTCP) > 0 {
 		add("tcp dport %s accept", portSet(g.ExtraTCP))
 	}
-	if g.Mode == ModeAudit {
-		add("counter name %s", CounterGuestInput)
-	} else {
-		add("counter name %s drop", CounterGuestInput)
-	}
+	add("%s", refuse)
 	return rules
 }
 

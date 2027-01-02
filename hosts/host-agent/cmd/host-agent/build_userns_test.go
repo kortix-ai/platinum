@@ -40,7 +40,7 @@ func TestEveryWrapperCallCarriesBuilderUsernsArgs(t *testing.T) {
 	text := string(src)
 	calls := strings.Count(text, `"bash", script,`)
 	flagged := strings.Count(text, "builderUsernsArgs()")
-	if calls != 4 || flagged != calls {
-		t.Fatalf("templates.go: %d template-from-docker.sh invocations, %d carry builderUsernsArgs(); want 4 and 4", calls, flagged)
+	if calls != 2 || flagged != calls {
+		t.Fatalf("templates.go: %d template-from-docker.sh invocations, %d carry builderUsernsArgs(); want 2 and 2", calls, flagged)
 	}
 }

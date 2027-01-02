@@ -14,7 +14,9 @@ package main
 //     address that registry names, and over https only (pt-builder-podman.sh
 //     --https-only). A mirror in the host's settings is asked without it.
 //   - The image goes into a store of the build's own (build_store.go), so that no build
-//     of somebody who only knows its name finds it here.
+//     of somebody who only knows its name finds it here. On a host that builds in VMs
+//     that is the VM's: the agent asks for the login and passes it on in the build's
+//     request, to the guest's memory (build_vm_build.go), and the guest pulls.
 //   - What podman prints stays here. The build's log and error say one of the sentences
 //     below.
 
@@ -55,8 +57,23 @@ type registryLogin struct {
 
 // askRegistryLogin is a seam for tests.
 var askRegistryLogin = func(ctx context.Context, templateID, commandID string) (l registryLogin, err error) {
-	err = askForBuild(ctx, templateID, commandID, "the login of the registry", &l)
+	err = askForBuild(ctx, templateID, commandID, "build-login", "the login of the registry", nil, &l)
 	return l, err
+}
+
+// loginFor asks for the command's login and has it only if it is for image.
+func loginFor(ctx context.Context, templateID, commandID, image string) (registryLogin, error) {
+	if privateRegistry(image) {
+		return registryLogin{}, errors.New(pullPrivate + image)
+	}
+	login, err := askRegistryLogin(ctx, templateID, commandID)
+	if err == nil && !login.covers(image) {
+		err = errors.New("the login is not for the repository of this image")
+	}
+	if err != nil {
+		return registryLogin{}, err
+	}
+	return login, nil
 }
 
 // covers says whether image is in the login's repository, whatever its tag or digest.
@@ -75,22 +92,22 @@ func (l registryLogin) authFile() []byte {
 
 // pullWithLogin pulls image into the build's store with the login of the command.
 func pullWithLogin(ctx context.Context, templateID, commandID, image string, store *buildStore, sink func([]byte)) error {
-	if store == nil || registryLoginCapability() == 0 {
-		return errors.New(noRegistryLogin)
+	// Plain HTTP goes through a proxy at port 0, which nothing can be: what the
+	// launcher does for --https-only.
+	podman := []string{"env", "HTTP_PROXY=http://127.0.0.1:0", "podman"}
+	if inBuildVM == nil {
+		if store == nil || registryLoginCapability() == 0 {
+			return errors.New(noRegistryLogin)
+		}
+		launcher, err := rootlessLauncher()
+		if err != nil {
+			return err
+		}
+		podman = append(append([]string{"bash", launcher}, store.args()...), "--https-only")
 	}
-	launcher, err := rootlessLauncher()
+	login, err := loginFor(ctx, templateID, commandID, image)
 	if err != nil {
 		return err
-	}
-	if privateRegistry(image) {
-		return errors.New(pullPrivate + image)
-	}
-	login, err := askRegistryLogin(ctx, templateID, commandID)
-	if err != nil {
-		return err
-	}
-	if !login.covers(image) {
-		return errors.New("the login is not for the repository of this image")
 	}
 	file, err := memoryFile("login", login.authFile())
 	if err != nil {
@@ -100,8 +117,7 @@ func pullWithLogin(ctx context.Context, templateID, commandID, image string, sto
 	if sink != nil {
 		sink([]byte("Pulling " + image + " with the app's login\n"))
 	}
-	args := append(append([]string{"bash", launcher}, store.args()...), "--https-only",
-		"pull", "--quiet", "--tls-verify=true", "--authfile", "/proc/self/fd/3", "docker://"+image)
+	args := append(podman, "pull", "--quiet", "--tls-verify=true", "--authfile", "/proc/self/fd/3", "docker://"+image)
 	cmd := lowPrioBuildCommand(args...)
 	cmd.ExtraFiles = []*os.File{file} // fd 3
 	// The control plane still hears that a long pull goes on.
@@ -124,7 +140,7 @@ var lookupRegistry = net.DefaultResolver.LookupNetIP
 // guard drops: podman would try them for minutes. When the name is not found, or has a
 // public address too, podman says what happens.
 func privateRegistry(image string) bool {
-	if g, _ := buildGuardConfig(); g.Mode != l2iso.ModeEnforce {
+	if g, _ := buildGuardConfig(); g.Mode != l2iso.ModeEnforce && !buildInVM() {
 		return false
 	}
 	registry, _, _ := strings.Cut(image, "/")

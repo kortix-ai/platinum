@@ -22,11 +22,13 @@ package main
 // root on a Dev host and in an Ubuntu 24.04 container.
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // guestFSProbe is the shell a compromised e2fsck would be. It writes its
@@ -111,5 +113,27 @@ func TestGuestFSToolCannotReachTheHost(t *testing.T) {
 	}
 	if report["pid"] != "1" {
 		t.Errorf("pid=%q; the tool should be the only process of its own PID namespace", report["pid"])
+	}
+}
+
+// Both ways a tool runs end with its context.
+func TestAGuestFSToolEndsWithItsContext(t *testing.T) {
+	withSweepTestDataRoot(t)
+	img := filepath.Join(t.TempDir(), "rootfs.ext4")
+	if err := os.WriteFile(img, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, jail := range []string{"", "off"} {
+		if jail == "" && (os.Geteuid() != 0 || os.Getenv("PT_SKIP_JAIL") != "") {
+			continue // there is none
+		}
+		t.Setenv("PT_GUESTFS_JAIL", jail)
+		ctx, cancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+		t0 := time.Now()
+		_, err := guestFS(img, "sh", "-c", "exec sleep 20", img).until(ctx).combinedOutput()
+		cancel()
+		if took := time.Since(t0); err == nil || took > 5*time.Second || took < 200*time.Millisecond {
+			t.Errorf("jail %q: err = %v after %s", jail, err, took)
+		}
 	}
 }

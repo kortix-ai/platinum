@@ -157,8 +157,29 @@ const HOST_HAS_OWN_STORE_SQL = hostHas('ownStoreV');
 const HOST_HAS_LOGIN_SQL = hostHas('registryLoginV');
 /** It asks for a repository's token when the build starts (host-agent repo_token.go). */
 const HOST_ASKS_TOKEN_SQL = hostHas('repoTokenV');
+/** It can keep one folder of a build, for a static site (host-agent build_folder.go). */
+const HOST_KEEPS_FOLDER_SQL = hostHas('siteFolderV');
 /** Its builds run in VMs, and it can do them (host-agent build_vm_room.go). */
 const HOST_BUILDS_IN_VMS_SQL = hostHas('vmBuildV');
+const inDatacenters = (h: 'hosts' | 'v', dcs: string[] | null) => (dcs
+  ? sqlExpr`${sqlExpr.raw(h)}.region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`);
+/** The host takes builds of its region: any host, or one that builds in VMs when the region does (buildVmHosts.ts). */
+const takesBuilds = (dcs: string[] | null) => sqlExpr`hosts.pool = ${GENERAL_POOL} AND ${inDatacenters('hosts', dcs)}
+         AND (${HOST_BUILDS_IN_VMS_SQL} OR NOT EXISTS (SELECT 1 FROM hosts v WHERE ${switchesItsRegion('v')} AND ${inDatacenters('v', dcs)}))`;
+
+/**
+ * Whether a region cannot build a static site from a repository yet, however long one waits: it has a build host that
+ * is there, and none that can keep a folder, not even one that is away.
+ */
+async function buildsNoSites(region: string | undefined): Promise<boolean> {
+  const dcs = region ? resolveRegionToDatacenters(region) : null;
+  if (region && !dcs?.length) return false;
+  const [has] = await db.execute(sqlExpr`
+    SELECT bool_or(hosts.state = 'ready' AND hosts.last_heartbeat > NOW() - (${BUILD_HOST_TOLERANCE_S} || ' seconds')::INTERVAL) AS live,
+           bool_or(${HOST_KEEPS_FOLDER_SQL}) AS able
+      FROM hosts WHERE hosts.state <> 'gone' AND ${takesBuilds(dcs)}`) as unknown as { live: boolean | null; able: boolean | null }[];
+  return has?.live === true && has.able !== true;
+}
 
 export async function pickHealthyBuildHost(
   region?: string | null,
@@ -175,13 +196,13 @@ export async function pickHealthyBuildHost(
   // says Railpack already: it runs on no other host.
   // `ownStore`: a build that must have a store of its own. A host without such
   // stores is never the answer, not at the first pick either. `login`, an image
-  // that is pulled with one, is the same, and so is `asksToken`: a queued build whose
-  // command does not say its token.
+  // that is pulled with one, is the same, and so are `asksToken`: a queued build whose
+  // command does not say its token, and `siteFolder`: a static site's.
   // `orWait`: with no such host in a region whose builds run in VMs only
   // (buildVmHosts.ts), the answer is one that is away. The build waits there as
   // `pending` until another can take it (reconcileQueuedBuilds) or its time is up
   // (reconcileWedgedTemplateBuilds).
-  opts: { avoidHostIds?: readonly string[]; forMove?: boolean; railpack?: 'prefer' | 'require'; ownStore?: boolean; login?: boolean; asksToken?: boolean; orWait?: boolean } = {},
+  opts: { avoidHostIds?: readonly string[]; forMove?: boolean; railpack?: 'prefer' | 'require'; ownStore?: boolean; login?: boolean; asksToken?: boolean; siteFolder?: boolean; orWait?: boolean } = {},
 ): Promise<{ id: string; region: string | null; freeSlots: number; cordoned: boolean; railpack: boolean; asksToken: boolean; stale: boolean } | null> {
   const avoid = [...(opts.avoidHostIds ?? [])];
   const dcs = region ? resolveRegionToDatacenters(region) : null;
@@ -243,8 +264,6 @@ export async function pickHealthyBuildHost(
   // Concurrent picks read the same loads, so a parallel burst can land on one
   // host (Development 2026-10-24: 9 parallel builds → 6, 3, 0); the same pass
   // spreads it within one reconciler cycle of BUILD_REBALANCE_AFTER_S.
-  const inRegion = (h: 'hosts' | 'v') => dcs
-    ? sqlExpr`${sqlExpr.raw(h)}.region = ANY(ARRAY[${sqlExpr.join(dcs.map((d) => sqlExpr`${d}`), sqlExpr`, `)}]::text[])` : sqlExpr`true`;
   const pick = async (withinSeconds: number | null) => {
     const rows = await db.execute(sqlExpr`
       SELECT hosts.id, hosts.region, (${HOST_BUILD_SLOTS_SQL} - load.open)::int AS "freeSlots",
@@ -260,14 +279,13 @@ export async function pickHealthyBuildHost(
        WHERE ${withinSeconds === null
           ? switchesItsRegion('hosts')
           : sqlExpr`hosts.state='ready' AND hosts.last_heartbeat > NOW() - (${withinSeconds} || ' seconds')::INTERVAL`}
-         AND hosts.pool = ${GENERAL_POOL}
-         AND (${HOST_BUILDS_IN_VMS_SQL} OR NOT EXISTS (SELECT 1 FROM hosts v WHERE ${switchesItsRegion('v')} AND ${inRegion('v')}))
+         AND ${takesBuilds(dcs)}
          ${excludeHostId ? sqlExpr`AND hosts.id <> ${excludeHostId}` : sqlExpr``}
          ${opts.railpack === 'require' ? sqlExpr`AND ${HOST_HAS_RAILPACK_SQL}` : sqlExpr``}
          ${opts.ownStore ? sqlExpr`AND ${HOST_HAS_OWN_STORE_SQL}` : sqlExpr``}
          ${opts.login ? sqlExpr`AND ${HOST_HAS_LOGIN_SQL}` : sqlExpr``}
          ${opts.asksToken ? sqlExpr`AND ${HOST_ASKS_TOKEN_SQL}` : sqlExpr``}
-         AND ${inRegion('hosts')}
+         ${opts.siteFolder ? sqlExpr`AND ${HOST_KEEPS_FOLDER_SQL}` : sqlExpr``}
        ORDER BY (COALESCE(hosts.metadata->>'cordoned','') = 'true') ASC,
                 ${opts.railpack ? sqlExpr`${HOST_HAS_RAILPACK_SQL} DESC,` : sqlExpr``}
                 ${avoid.length ? sqlExpr`(hosts.id = ANY(ARRAY[${sqlExpr.join(avoid.map((h) => sqlExpr`${h}`), sqlExpr`, `)}]::text[])) ASC,` : sqlExpr``}
@@ -378,7 +396,7 @@ async function buildCreditGate(c: Context, auth: AuthCtx): Promise<Response | nu
 // Returns either the build host row or a Response to short-circuit the handler.
 async function pickBuildHost(
   auth: AuthCtx,
-  args: { name: string; version: string; image: string; sizeMb: number; region?: string; railpack?: boolean; ownStore?: boolean; login?: boolean },
+  args: { name: string; version: string; image: string; sizeMb: number; region?: string; railpack?: boolean; ownStore?: boolean; login?: boolean; siteFolder?: boolean },
   c?: Context,
 ): Promise<{ id: string; region: string | null; railpack: boolean; asksToken: boolean } | Response> {
   if (c) {
@@ -432,13 +450,17 @@ async function pickBuildHost(
     railpack: args.railpack ? 'prefer' : undefined,
     ownStore: args.ownStore,
     login: args.login,
+    siteFolder: args.siteFolder,
     orWait: true,
   });
   if (!host) {
+    if (args.siteFolder && await buildsNoSites(args.region)) {
+      return Response.json({ error: 'this region cannot build static sites from a repository yet', region: args.region ?? null, code: 'region_unsupported' }, { status: 409 });
+    }
     // Retry-After: this is a liveness condition, not a permanent rejection —
     // tell the caller to come back rather than surfacing a dead end.
     return Response.json(
-      { error: `no healthy host available for ${args.login ? 'an image that needs a login' : args.ownStore ? 'a build with a store of its own' : 'build'}`, region: args.region ?? null, code: 'unavailable', retry_after_s: 30 },
+      { error: `no healthy host available for ${args.siteFolder ? 'a static site built from a repository' : args.login ? 'an image that needs a login' : args.ownStore ? 'a build with a store of its own' : 'build'}`, region: args.region ?? null, code: 'unavailable', retry_after_s: 30 },
       { status: 503, headers: { 'Retry-After': '30' } });
   }
   return host;
@@ -1078,8 +1100,9 @@ export function templateDirName(orgId: string | null, name: string): string {
  * build_env.go) and `secrets` the names marked so. `railpack`: the app names no Dockerfile, so its source may have none.
  * `ownStore`: the build runs in a store of its own, deleted with it, or not at all. `login`: the image is pulled with the
  * login the app has when the pull starts (apps/imageLogin.ts), which goes with a store of its own.
+ * `staticDir`, of a git build: only this folder of it is kept, and uploaded (apps/siteFolder.ts). It makes no template.
  */
-export type AppBuild = { appId: string; commit: string | null; env: Record<string, string>; envKey: string; secrets: string[]; railpack: boolean; ownStore?: boolean; login?: boolean };
+export type AppBuild = { appId: string; commit: string | null; env: Record<string, string>; envKey: string; secrets: string[]; railpack: boolean; ownStore?: boolean; login?: boolean; staticDir?: string };
 const appBuildPayload = (b: AppBuild | undefined) => (b
   ? { appId: b.appId, ...(Object.keys(b.env).length ? { buildEnv: b.env, buildEnvKey: b.envKey, buildSecrets: b.secrets } : {}),
     ...(b.railpack ? { noDockerfile: true } : {}) } : {});
@@ -1110,6 +1133,14 @@ export const RAILPACK_FENCE = `${'../'.repeat(101)}this-host-agent-cannot-build-
  * begins with it for the same reason: it names no image.
  */
 export const OWN_STORE_FENCE = `${'../'.repeat(101)}this-host-agent-cannot-give-a-build-its-own-store/`;
+/**
+ * The same for a static site: a host agent that does not know `staticDir` would make a server of it, and refuses this path.
+ * After OWN_STORE_FENCE and before RAILPACK_FENCE, when a command has those (host-agent build_folder.go).
+ */
+export const SITE_FOLDER_FENCE = `${'../'.repeat(101)}this-host-agent-cannot-keep-a-folder-of-a-build/`;
+/** A git build's command, for a static site if its app is one. The host takes neither field without the other. */
+const keepingFolder = <P extends { dockerfile: string }>(b: AppBuild | undefined, payload: P) =>
+  (b?.staticDir !== undefined ? { ...payload, staticDir: b.staticDir, dockerfile: `${SITE_FOLDER_FENCE}${payload.dockerfile}` } : payload);
 /** A git or a context build's command, with a store of its own if its app asks for one. The host takes neither field without the other. */
 const inOwnStore = <P extends { dockerfile: string }>(b: AppBuild | undefined, payload: P) =>
   (b?.ownStore ? { ...payload, store: 'own', dockerfile: `${OWN_STORE_FENCE}${payload.dockerfile}` } : payload);
@@ -1118,8 +1149,8 @@ const imageInOwnStore = <P extends { image: string }>(b: AppBuild | undefined, p
   (b?.ownStore ? { ...payload, store: 'own', image: `${OWN_STORE_FENCE}${payload.image}`, ...(b.login ? { login: true } : {}) } : payload);
 
 /** What changes in an app's build command when a host refused it for want of Railpack (buildScheduler.ts afterRefusal). */
-export const railpackRetry = (op: string, payload: { store?: unknown }): Record<string, string> =>
-  ({ builder: 'railpack', ...(op === 'template.build_from_git' ? { dockerfile: `${payload.store === 'own' ? OWN_STORE_FENCE : ''}${RAILPACK_FENCE}` } : {}) });
+export const railpackRetry = (op: string, payload: { store?: unknown; staticDir?: unknown }): Record<string, string> =>
+  ({ builder: 'railpack', ...(op === 'template.build_from_git' ? { dockerfile: `${payload.store === 'own' ? OWN_STORE_FENCE : ''}${payload.staticDir !== undefined ? SITE_FOLDER_FENCE : ''}${RAILPACK_FENCE}` } : {}) });
 
 /**
  * End every build of a template that is queued or runs, and have its host kill
@@ -1823,7 +1854,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
       if (df) ctx.addIssue({ code: z.ZodIssueCode.custom, path: ['dockerfile'], message: df });
     }).parse(await c.req.json());
 
-    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `git:${body.name}`, sizeMb: body.size_mb ?? 0, region: body.region, railpack: c.get('appBuild')?.railpack, ownStore: c.get('appBuild')?.ownStore }, c);
+    const hostOrErr = await pickBuildHost(auth, { name: body.name, version: '1.0.0', image: `git:${body.name}`, sizeMb: body.size_mb ?? 0, region: body.region, railpack: c.get('appBuild')?.railpack, ownStore: c.get('appBuild')?.ownStore, siteFolder: c.get('appBuild')?.staticDir !== undefined }, c);
     if (hostOrErr instanceof Response) return hostOrErr;
     const host = hostOrErr;
 
@@ -1858,7 +1889,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
     await enqueueHostCommand({
       hostId: host.id, sandboxId: null,
       op: 'template.build_from_git',
-      payload: inOwnStore(c.get('appBuild'), {
+      payload: inOwnStore(c.get('appBuild'), keepingFolder(c.get('appBuild'), {
         templateId: tplId, templateName: tplDirName,
         repo: body.repo, ref: body.ref ?? '', subdir: body.subdir ?? '', dockerfile: body.dockerfile ?? '',
         ...tokenPayload(body.token, host.asksToken),
@@ -1870,7 +1901,7 @@ export const templatesRoute = new Hono<{ Variables: { auth: AuthCtx; appBuild?: 
         commit: c.get('appBuild')?.commit ?? '',
         ...appBuildPayload(c.get('appBuild')),
         ...(railpackBuild(c.get('appBuild'), host) ? { builder: 'railpack', dockerfile: RAILPACK_FENCE } : {}),
-      }),
+      })),
     });
     await audit(c, 'template.build', { resourceType: 'template', resourceId: tplId,
       metadata: { name: body.name, source: 'git', repo: shownRepo, ref: body.ref ?? null } });

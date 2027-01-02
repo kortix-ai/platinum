@@ -19,6 +19,8 @@ from cp_copy import refuse_production, with_copy
 # The Dockerfile is a fixture of this repository. A branch that changes it names itself here.
 REPO, REF, FIXTURE = "https://github.com/kortix-ai/platinum", os.environ.get("GIGA_OWN_STORE_REF") or "main", "fixtures/own-store"
 STORE_GIB = 64
+# On a host that builds in VMs the store is in the build's VM, on its disk: from 64 GiB to this (host-agent buildVMRootGb).
+VM_DISK_GIB = 256
 SAID = re.compile(r"own-store-fixture: a step's disk is (\d+) KiB")
 
 STANDIN = r"""
@@ -71,7 +73,8 @@ def build_own_store(ctx):
     ready, and their steps ran on a disk of that store's size, not on the host's."""
     refuse_production(ctx)
     with apps_on(ctx):
-        need_hosts(ctx, "ownStoreV", "own_store", "gives a build a store of its own")
+        hosts = need_hosts(ctx, "ownStoreV", "own_store", "gives a build a store of its own")
+        most = VM_DISK_GIB if any(h["metadata"].get("vmBuildV") for h in hosts) else STORE_GIB
         folder = _folder(ctx, {"Dockerfile": (Path(__file__).parent / FIXTURE / "Dockerfile").read_text()})["context_s3_key"]
         org = ctx.req("GET", "/v1/auth/me", retry_503=False)[1]["orgId"]
         git, up = (f"giga-own-store-{secrets.token_hex(4)}-{kind}" for kind in ("git", "folder"))
@@ -84,7 +87,7 @@ def build_own_store(ctx):
             for name in (git, up):
                 _drop(ctx, name)
     # The file system takes some of it for itself.
-    own = [STORE_GIB * 0.9 < gib <= STORE_GIB for gib in disks]
+    own = [STORE_GIB * 0.9 < gib <= most for gib in disks]
     ctx.metric("builds_in_own_store", sum(own))
     if not all(own):
-        raise Fail(f"the steps ran on disks of {disks} GiB, a store of a build's own has {STORE_GIB}")
+        raise Fail(f"the steps ran on disks of {disks} GiB, a store of a build's own has {STORE_GIB} to {most}")
