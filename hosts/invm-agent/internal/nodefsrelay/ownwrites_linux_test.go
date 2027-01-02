@@ -230,6 +230,40 @@ func background(f func()) chan struct{} {
 	return done
 }
 
+// writeBesideARead has a program write mine at off while another one reads from
+// before it: the page is dropped once the write is in it. It returns when the
+// write is done, and the read may not be.
+func (g *ownWriteGuest) writeBesideARead(mine []byte, off, readOff, readSize int, readFirst bool) (read chan struct{}) {
+	g.t.Helper()
+	g.f.hold(true)
+	wrote := background(func() {
+		if n, err := unix.Pwrite(g.writer, mine, int64(off)); n != len(mine) || err != nil {
+			g.t.Errorf("write: %d, %v", n, err)
+		}
+	})
+	w := g.f.next(g.t, opWrite)
+	g.drop(readOff, readSize)
+	read = background(func() { g.read(g.reader, int64(readOff), readSize) })
+	rd := g.f.next(g.t, opRead)
+	g.f.mu.Lock()
+	old := g.f.at(rd)
+	g.f.held = false
+	if readFirst {
+		g.f.answerRead(rd, old)
+		g.f.mu.Unlock()
+		g.await(read, "the read")
+		g.f.mu.Lock()
+		g.f.answerWrite(w)
+	} else {
+		g.f.answerWrite(w)
+		time.Sleep(20 * time.Millisecond)
+		g.f.answerRead(rd, old)
+	}
+	g.f.mu.Unlock()
+	g.await(wrote, "the write")
+	return read
+}
+
 // A program writes, and reads back what it wrote, while the page is dropped and
 // another program reads it: that READ is answered with the bytes from before.
 func TestAProgramReadsWhatItWrote(t *testing.T) {
@@ -253,33 +287,8 @@ func TestAProgramReadsWhatItWrote(t *testing.T) {
 		for _, order := range []string{"the read is answered first", "the write is answered first"} {
 			t.Run(c.name+"/"+order, func(t *testing.T) {
 				g := newOwnWriteGuest(t, c.file)
-				g.f.hold(true)
 				mine := bytes.Repeat([]byte(c.with), c.size)
-				wrote := background(func() {
-					if n, err := unix.Pwrite(g.writer, mine, int64(c.off)); n != c.size || err != nil {
-						t.Errorf("write: %d, %v", n, err)
-					}
-				})
-				w := g.f.next(t, opWrite)
-				g.drop(c.readOff, c.readSize)
-				read := background(func() { g.read(g.reader, int64(c.readOff), c.readSize) })
-				rd := g.f.next(t, opRead)
-				g.f.mu.Lock()
-				old := g.f.at(rd)
-				g.f.held = false
-				if order == "the read is answered first" {
-					g.f.answerRead(rd, old)
-					g.f.mu.Unlock()
-					g.await(read, "the read")
-					g.f.mu.Lock()
-					g.f.answerWrite(w)
-				} else {
-					g.f.answerWrite(w)
-					time.Sleep(20 * time.Millisecond)
-					g.f.answerRead(rd, old)
-				}
-				g.f.mu.Unlock()
-				g.await(wrote, "the write")
+				read := g.writeBesideARead(mine, c.off, c.readOff, c.readSize, order == "the read is answered first")
 				if got := g.read(g.writer, int64(c.off), c.size); !bytes.Equal(got, mine) {
 					t.Errorf("the program reads %d of its %d bytes as it wrote them", bytes.Count(got, []byte(c.with)), c.size)
 				}
@@ -289,6 +298,134 @@ func TestAProgramReadsWhatItWrote(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// What a program makes of the bytes it reads goes back to the file. If they are
+// from before its last write, that write is lost there too.
+func TestOldBytesAreNotSavedBack(t *testing.T) {
+	if ownNamespace(t) {
+		return
+	}
+	for _, c := range []struct {
+		name string
+		then func(g *ownWriteGuest) error
+		want string // the file's first bytes, after "b" was written over "o"
+	}{
+		{"it adds to what it reads", func(g *ownWriteGuest) error {
+			b := g.read(g.writer, 0, 1)
+			_, err := unix.Pwrite(g.writer, append(b, '+'), 0)
+			return err
+		}, "b+"},
+		{"it changes the page elsewhere, through a mapping", func(g *ownWriteGuest) error {
+			m, err := unix.Mmap(g.writer, 0, 4096, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+			if err != nil {
+				return err
+			}
+			defer unix.Munmap(m)
+			// In a system call: this process also serves the page, which a
+			// fault outside of one can keep it from.
+			var p [2]int
+			if err := unix.Pipe(p[:]); err != nil {
+				return err
+			}
+			defer unix.Close(p[0])
+			defer unix.Close(p[1])
+			if _, err := unix.Write(p[1], []byte("+")); err != nil {
+				return err
+			}
+			if _, err := unix.Read(p[0], m[3000:3001]); err != nil {
+				return err
+			}
+			return unix.Msync(m, unix.MS_SYNC)
+		}, "bo"},
+	} {
+		for _, order := range []string{"the read is answered first", "the write is answered first"} {
+			t.Run(c.name+"/"+order, func(t *testing.T) {
+				g := newOwnWriteGuest(t, 4096)
+				read := g.writeBesideARead([]byte("b"), 0, 0, 4096, order == "the read is answered first")
+				if err := c.then(g); err != nil {
+					t.Error(err)
+				}
+				g.await(read, "the read")
+				g.f.mu.Lock()
+				defer g.f.mu.Unlock()
+				if got := string(g.f.data[:2]); got != c.want {
+					t.Errorf("the file has %q, want %q", got, c.want)
+				}
+			})
+		}
+	}
+}
+
+// A READ that is out keeps its pages locked in the kernel. So a write to one of
+// them is not even sent before the READ is answered, whatever was written elsewhere
+// in the file meanwhile, and its bytes go over the READ's. forget relies on it.
+func TestAReadKeepsItsPageFromLaterWrites(t *testing.T) {
+	if ownNamespace(t) {
+		return
+	}
+	const size = 64 << 10
+	g := newOwnWriteGuest(t, size)
+	if err := unix.Fadvise(g.reader, 0, 0, unix.FADV_RANDOM); err != nil { // no read-ahead
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name  string
+		first int // where the program writes first
+		n     int
+	}{{"the next page", 4096, 100}, {"a page further on, whole", 32 << 10, 4096}, {"twice, small", 8192, 4096}} {
+		t.Run(c.name, func(t *testing.T) {
+			g.f.hold(false)
+			g.drop(0, size)
+			g.f.hold(true)
+			write := func(b string, off, n int) chan struct{} {
+				return background(func() {
+					if k, err := unix.Pwrite(g.writer, bytes.Repeat([]byte(b), n), int64(off)); k != n || err != nil {
+						t.Errorf("write: %d, %v", k, err)
+					}
+				})
+			}
+			read := background(func() { g.read(g.reader, 0, 4096) })
+			rd := g.f.next(t, opRead)
+			if rd.off != 0 || rd.size != 4096 {
+				t.Fatalf("the read is of %d at %d", rd.size, rd.off)
+			}
+			old := make([]byte, 4096)
+			copy(old, g.f.data)
+			for i := range 2 { // the second may be answered by the relay
+				done := write("x", c.first+i*c.n, c.n)
+				w := g.f.next(t, opWrite)
+				g.f.mu.Lock()
+				g.f.answerWrite(w)
+				g.f.mu.Unlock()
+				g.await(done, "the write elsewhere")
+			}
+			mine := write(c.name[:1], 0, 100)
+			select {
+			case q := <-g.f.reqs:
+				t.Errorf("request %d at %d is sent while the read of the page is out", q.op, q.off)
+				g.f.mu.Lock()
+				g.f.answerWrite(q)
+				g.f.mu.Unlock()
+				g.f.answerRead(rd, old)
+			case <-mine:
+				t.Error("the write is answered while the read of its page is out")
+				g.f.answerRead(rd, old)
+			case <-time.After(300 * time.Millisecond):
+				g.f.answerRead(rd, old)
+				w := g.f.next(t, opWrite)
+				g.f.mu.Lock()
+				g.f.answerWrite(w)
+				g.f.mu.Unlock()
+			}
+			g.await(mine, "the write")
+			g.await(read, "the read")
+			g.f.hold(false)
+			if got := g.read(g.writer, 0, 100); !bytes.Equal(got, bytes.Repeat([]byte(c.name[:1]), 100)) {
+				t.Errorf("the program reads %q", got)
+			}
+		})
 	}
 }
 
@@ -329,7 +466,8 @@ func TestAWriteThatHoldsItsPageIsAnswered(t *testing.T) {
 	}
 }
 
-// A file that is only written, or read somewhere else, costs nothing more.
+// A file that is only written, or read somewhere else or past the cache, costs
+// nothing more.
 func TestWritesWithoutAReadAreNotLookedAt(t *testing.T) {
 	if ownNamespace(t) {
 		return
@@ -349,6 +487,26 @@ func TestWritesWithoutAReadAreNotLookedAt(t *testing.T) {
 	}
 	if st := g.r.Writes(); st.Checked > 1 { // the first: the file was read before
 		t.Errorf("%d writes looked at", st.Checked)
+	}
+	g.f.mu.Lock()
+	g.f.how = 1 // FOPEN_DIRECT_IO, as for a program that appends
+	g.f.mu.Unlock()
+	fd, err := unix.Open(filepath.Join(g.mnt, "f"), unix.O_RDONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unix.Close(fd)
+	before := g.r.Writes().Checked
+	for i := range 8 {
+		if _, err := unix.Pwrite(g.writer, b, int64(i*4096)); err != nil {
+			t.Fatal(err)
+		}
+		if got := g.read(fd, int64(i*4096), 4096); !bytes.Equal(got, b) {
+			t.Errorf("read %q", got[:8])
+		}
+	}
+	if n := g.r.Writes().Checked - before; n > 0 {
+		t.Errorf("%d writes looked at beside reads past the cache", n)
 	}
 }
 

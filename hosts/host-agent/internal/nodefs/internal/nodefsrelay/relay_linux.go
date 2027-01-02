@@ -667,6 +667,9 @@ func (r *Relay) readLoop(conn net.Conn) error {
 				// handle open on (FeatureOrderedStore), so no READ or WRITE
 				// holds them. ENOENT: the kernel no longer has the inode.
 				r.waitNotes()
+				if b := p[nodefswire.FuseOutHeaderLen:]; nodefswire.IsStore(p) {
+					r.sizes.stored(binary.LittleEndian.Uint64(b), binary.LittleEndian.Uint64(b[8:])+uint64(binary.LittleEndian.Uint32(b[16:])))
+				}
 				if writeDev(r.dev, p) == unix.ENODEV {
 					return &RejectedError{Code: nodefswire.RejectClosed, Msg: "fuse connection ended"}
 				}

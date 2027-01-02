@@ -18,11 +18,15 @@ package nodefsrelay
 // notification waits for any of this.
 //
 // Only a size that is larger than the kernel's costs anything. The relay keeps
-// the least the kernel can have (sizes.least): what an answer brought when it
-// was not larger, what was told ahead of one, and where a write of this guest
-// ended. An answer about a file it knows nothing of is taken as it was before.
-// The kernel may have refused that one, and have an older, smaller size, so all
-// its pages of the file go when the next size is told (unsure).
+// the least the kernel can have (kernelSize): what an answer brought when it was
+// not larger, what was told ahead of one, where a write of this guest ended, and
+// where a READ did that ended early, for the kernel takes that for the end too.
+// It may have refused any of those answers, so the relay also keeps the most it
+// can have. The old end is between the two, and every page there must be gone,
+// not only the first. If they are too many to ask for, nothing is told (evict).
+//
+// An answer about a file the relay knows nothing of is taken as it was before.
+// The kernel may have refused that one, and have any older size (unsure).
 //
 // An answer from before this guest cut the file must not bring the old size
 // back. So one asked for before that request was answered is passed on as it
@@ -36,6 +40,7 @@ package nodefsrelay
 
 import (
 	"encoding/binary"
+	"math"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -46,7 +51,7 @@ import (
 )
 
 const (
-	sizeFiles = 1 << 16 // sizes kept, some 3 MiB
+	sizeFiles = 1 << 16 // sizes kept, some 4 MiB
 
 	// sizeSteps times sizeStep is how long an answer may wait (see check).
 	sizeSteps = 5
@@ -57,19 +62,41 @@ const (
 
 type sizes struct {
 	mu    sync.Mutex
-	least map[uint64]kernelSize // by node
-	full  bool                  // one was given up for another: a file not in least may be known to the kernel
+	known map[uint64]kernelSize // by node
+	full  bool                  // one was given up for another: a file not in known may be known to the kernel
 	asks  map[uint64]uint64     // GETATTRs out: their node, by unique
+	reads map[uint64]sizeRead   // READs out, by unique
 	sets  map[uint64]sizeSet    // SETATTRs and OPENs out that set the kernel's size, by unique
 	tells map[*sizeTell]uint64  // sizes being told: their node
 
 	told atomic.Uint64
 }
 
+// kernelSize is how long the kernel takes a file to be: from least to most.
 type kernelSize struct {
-	least  uint64 // the kernel takes the file to be at least this long
-	unsure bool   // or it has a size from before
+	least, most uint64
+	unsure      bool // or it has any size from before
 }
+
+// firstSize is what an answer with size leaves the kernel with, if the relay
+// knows nothing of the file and the kernel may.
+func firstSize(size uint64) kernelSize { return kernelSize{size, math.MaxUint64, true} }
+
+// or: the kernel may also take the file to be this long.
+func (k kernelSize) or(size uint64) kernelSize {
+	return kernelSize{min(k.least, size), max(k.most, size), k.unsure}
+}
+
+// oldEnd is where the pages are that can hold the kernel's end of the file, if
+// that is before size.
+func (k kernelSize) oldEnd(size uint64) (from, to uint64) {
+	if from, to = k.least, min(k.most, size); k.unsure {
+		from, to = 0, size
+	}
+	return from &^ (pageSize - 1), to&^(pageSize-1) + pageSize
+}
+
+type sizeRead struct{ node, off, size uint64 }
 
 type sizeSet struct {
 	node uint64
@@ -82,8 +109,9 @@ type sizeTell struct {
 }
 
 func (z *sizes) init() {
-	z.least = map[uint64]kernelSize{}
+	z.known = map[uint64]kernelSize{}
 	z.asks = map[uint64]uint64{}
+	z.reads = map[uint64]sizeRead{}
 	z.sets = map[uint64]sizeSet{}
 	z.tells = map[*sizeTell]uint64{}
 }
@@ -99,6 +127,7 @@ func (z *sizes) request(msg []byte) {
 	cut := true
 	switch {
 	case op == opGetattr:
+	case op == opRead && len(in) >= 24:
 	case op == opOpen && binary.LittleEndian.Uint32(in)&unix.O_TRUNC != 0:
 	case op == opSetattr && len(in) >= 24:
 		size, cut = binary.LittleEndian.Uint64(in[16:]), binary.LittleEndian.Uint32(in)&fattrSize != 0
@@ -107,6 +136,10 @@ func (z *sizes) request(msg []byte) {
 	}
 	z.mu.Lock()
 	defer z.mu.Unlock()
+	if op == opRead {
+		z.reads[unique] = sizeRead{node, binary.LittleEndian.Uint64(in[8:]), uint64(binary.LittleEndian.Uint32(in[16:]))}
+		return
+	}
 	if op == opGetattr {
 		for _, s := range z.sets {
 			if s.node == node && s.cut {
@@ -120,12 +153,17 @@ func (z *sizes) request(msg []byte) {
 	if !cut {
 		return
 	}
-	z.lower(node, size)
+	z.may(node, size)
 	for u, n := range z.asks {
 		if n == node {
 			delete(z.asks, u)
 		}
 	}
+	z.cut(node)
+}
+
+// cut: no size being told for node is true any more. mu held.
+func (z *sizes) cut(node uint64) {
 	for t, n := range z.tells {
 		if n == node {
 			t.cut = true
@@ -133,24 +171,39 @@ func (z *sizes) request(msg []byte) {
 	}
 }
 
-// lower: the kernel may take the file to be only this long now. mu held.
-func (z *sizes) lower(node, size uint64) {
-	if k, ok := z.least[node]; ok && size < k.least {
-		k.least = size
-		z.least[node] = k
+// may: the kernel may take the file to be this long now. mu held.
+func (z *sizes) may(node, size uint64) {
+	if k, ok := z.known[node]; ok && k != k.or(size) {
+		z.known[node] = k.or(size)
 	}
+}
+
+// read: READ rd is answered with n bytes. If the file ended there, the kernel
+// takes that for its end. mu held.
+func (z *sizes) read(rd sizeRead, n uint64) {
+	if k, ok := z.known[rd.node]; ok && n < rd.size && rd.off+n < k.least {
+		z.may(rd.node, rd.off+n)
+		z.cut(rd.node) // the pages from there on were not looked at
+	}
+}
+
+// stored: the server stored bytes of the file up to end in the kernel.
+func (z *sizes) stored(node, end uint64) {
+	z.mu.Lock()
+	defer z.mu.Unlock()
+	z.may(node, end)
 }
 
 // keep notes what the kernel can have. mu held.
 func (z *sizes) keep(node uint64, k kernelSize) {
-	if _, ok := z.least[node]; !ok && len(z.least) >= sizeFiles {
+	if _, ok := z.known[node]; !ok && len(z.known) >= sizeFiles {
 		z.full = true
-		for n := range z.least {
-			delete(z.least, n)
+		for n := range z.known {
+			delete(z.known, n)
 			break
 		}
 	}
-	z.least[node] = k
+	z.known[node] = k
 }
 
 // named: body answers a request for a name, with its file's attributes. The
@@ -166,10 +219,12 @@ func (z *sizes) named(body []byte) {
 	node := binary.LittleEndian.Uint64(body)
 	z.mu.Lock()
 	defer z.mu.Unlock()
-	if k, ok := z.least[node]; !ok {
-		z.keep(node, kernelSize{size, z.full})
-	} else if size < k.least {
-		z.keep(node, kernelSize{size, k.unsure})
+	if _, ok := z.known[node]; ok {
+		z.may(node, size)
+	} else if z.full {
+		z.keep(node, firstSize(size))
+	} else {
+		z.keep(node, kernelSize{least: size, most: size})
 	}
 }
 
@@ -177,8 +232,8 @@ func (z *sizes) named(body []byte) {
 func (z *sizes) wrote(node, end uint64) {
 	z.mu.Lock()
 	defer z.mu.Unlock()
-	if k, ok := z.least[node]; ok && k.least < end {
-		z.least[node] = kernelSize{least: end}
+	if k, ok := z.known[node]; ok && k.least < end {
+		z.known[node] = kernelSize{end, max(k.most, end), k.unsure}
 	}
 }
 
@@ -199,6 +254,14 @@ func (r *Relay) holdSize(p []byte) bool {
 		size, ok = fileSize(body[16:])
 	}
 	z.mu.Lock()
+	if rd, read := z.reads[unique]; read {
+		delete(z.reads, unique)
+		if binary.LittleEndian.Uint32(p[4:]) == 0 {
+			z.read(rd, uint64(len(body)))
+		}
+		z.mu.Unlock()
+		return false
+	}
 	if s, set := z.sets[unique]; set {
 		delete(z.sets, unique)
 		var wait []*sizeTell
@@ -209,7 +272,7 @@ func (r *Relay) holdSize(p []byte) bool {
 		}
 		if wait == nil {
 			if ok {
-				z.lower(s.node, size)
+				z.may(s.node, size)
 			}
 			z.mu.Unlock()
 			return false
@@ -221,7 +284,7 @@ func (r *Relay) holdSize(p []byte) bool {
 			}
 			if ok {
 				z.mu.Lock()
-				z.lower(s.node, size)
+				z.may(s.node, size)
 				z.mu.Unlock()
 			}
 		})
@@ -229,10 +292,12 @@ func (r *Relay) holdSize(p []byte) bool {
 	}
 	node, asked := z.asks[unique]
 	delete(z.asks, unique)
-	k, known := z.least[node]
+	k, known := z.known[node]
 	if !ok || !asked || !known || size <= k.least {
-		if ok && asked {
-			z.keep(node, kernelSize{size, k.unsure || !known})
+		if ok && asked && !known {
+			z.keep(node, firstSize(size))
+		} else if ok && asked {
+			z.may(node, size)
 		}
 		z.mu.Unlock()
 		return false
@@ -244,11 +309,8 @@ func (r *Relay) holdSize(p []byte) bool {
 		defer close(t.done)
 		c := &check{r: r, w: &fileWrite{node: node}, end: size, step: time.NewTicker(sizeStep), left: sizeSteps}
 		defer c.step.Stop()
-		page := k.least &^ (pageSize - 1)
-		if k.unsure {
-			page = 0
-		}
-		ok := c.evict(page, page+pageSize, 0, func([]byte) bool { return false })
+		from, to := k.oldEnd(size)
+		ok := c.evict(from, to, 0, func([]byte) bool { return false })
 		z.mu.Lock()
 		ok = ok && !t.cut
 		z.mu.Unlock()
@@ -259,8 +321,10 @@ func (r *Relay) holdSize(p []byte) bool {
 		z.mu.Lock()
 		defer z.mu.Unlock()
 		delete(z.tells, t)
-		if ok && !t.cut {
-			z.keep(node, kernelSize{least: max(size, z.least[node].least)})
+		if now := z.known[node]; ok && !t.cut {
+			z.keep(node, kernelSize{least: max(now.least, size), most: max(now.most, size)})
+		} else {
+			z.may(node, size) // it can still take it from the answer
 		}
 	})
 	return true

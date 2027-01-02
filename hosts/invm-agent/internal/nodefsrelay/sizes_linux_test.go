@@ -3,7 +3,9 @@ package nodefsrelay
 import (
 	"bytes"
 	"encoding/binary"
+	"math"
 	"os"
+	"path/filepath"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -18,13 +20,17 @@ import (
 // has been told that its attributes are old.
 func newGrownFile(t *testing.T, size, more int) (*ownWriteGuest, chan uint64) {
 	g := newOwnWriteGuest(t, size)
+	return g, g.grown(more)
+}
+
+func (g *ownWriteGuest) grown(more int) chan uint64 {
 	asks := make(chan uint64, 16)
 	g.f.mu.Lock()
 	g.f.data = append(g.f.data, bytes.Repeat([]byte("n"), more)...)
 	g.f.asks = asks
 	g.f.mu.Unlock()
 	g.opened()
-	return g, asks
+	return asks
 }
 
 // opened has the server say that another program opens the file.
@@ -32,6 +38,22 @@ func (g *ownWriteGuest) opened() {
 	g.t.Helper()
 	g.f.s.mu.Lock()
 	g.f.s.conn.Write(nodefswire.AppendFrame(nil, nodefswire.Reply, 0, g.f.s.recvSeq, invalPages(fileNode, 1<<64-1, 0)))
+	g.f.s.mu.Unlock()
+	if _, err := os.Stat(g.mnt); err != nil { // answered after it
+		g.t.Error(err)
+	}
+}
+
+// store has the server store b as the file's first bytes in the kernel.
+func (g *ownWriteGuest) store(b []byte) {
+	g.t.Helper()
+	m := make([]byte, nodefswire.FuseOutHeaderLen+24)
+	binary.LittleEndian.PutUint32(m, uint32(len(m)+len(b)))
+	binary.LittleEndian.PutUint32(m[4:], notifyStore)
+	binary.LittleEndian.PutUint64(m[16:], fileNode)
+	binary.LittleEndian.PutUint32(m[32:], uint32(len(b)))
+	g.f.s.mu.Lock()
+	g.f.s.conn.Write(nodefswire.AppendFrame(nil, nodefswire.Reply, 0, g.f.s.recvSeq, append(m, b...)))
 	g.f.s.mu.Unlock()
 	if _, err := os.Stat(g.mnt); err != nil { // answered after it
 		g.t.Error(err)
@@ -72,7 +94,7 @@ func (g *ownWriteGuest) telling() int {
 func (g *ownWriteGuest) least() kernelSize {
 	g.r.sizes.mu.Lock()
 	defer g.r.sizes.mu.Unlock()
-	return g.r.sizes.least[fileNode]
+	return g.r.sizes.known[fileNode]
 }
 
 func (g *ownWriteGuest) until(what string, f func() bool) time.Duration {
@@ -322,7 +344,7 @@ func TestASizeIsNotToldBesideTheOldEnd(t *testing.T) {
 			if c.told > 0 {
 				return
 			}
-			if k := g.least(); k != (kernelSize{least: 100}) {
+			if k := g.least(); k != (kernelSize{least: 100, most: 5100}) {
 				t.Errorf("the kernel is taken to have %+v", k)
 			}
 			c.times = 0
@@ -341,7 +363,7 @@ func TestASizeTheKernelMayHaveRefused(t *testing.T) {
 	}
 	g, asks := newGrownFile(t, 100, 5000)
 	g.r.sizes.mu.Lock()
-	clear(g.r.sizes.least)
+	clear(g.r.sizes.known)
 	g.r.sizes.mu.Unlock()
 	var got []byte
 	for _, size := range []int{5000, 5100} {
@@ -355,8 +377,189 @@ func TestASizeTheKernelMayHaveRefused(t *testing.T) {
 	if !bytes.Equal(got, g.f.data) {
 		t.Errorf("read %d bytes of %d, %d of them zeros", len(got), len(g.f.data), bytes.Count(got, []byte{0}))
 	}
-	if k := g.least(); k != (kernelSize{least: 5100}) {
+	if k := g.least(); k != (kernelSize{least: 5100, most: math.MaxUint64}) {
 		t.Errorf("the kernel is taken to have %+v", k)
+	}
+}
+
+// Another client cuts the file after the kernel asked for its size. The READ
+// that ends early takes the kernel's size with it, and the file grows again.
+func TestAReadThatEndsEarlyMovesTheOldEnd(t *testing.T) {
+	if ownNamespace(t) {
+		return
+	}
+	for _, c := range []struct {
+		name      string
+		cut, more int
+		told      bool // that the file changed, before the kernel has the answer
+	}{
+		{"longer than before", 1000, 5000, true},
+		{"longer than before, the kernel takes the answer", 1000, 5000, false},
+		{"as long as before", 1000, 4000, true},
+		{"a whole page", 4096, 5000, true},
+		{"to nothing", 0, 6000, true},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			g := newOwnWriteGuest(t, 5000)
+			asks := make(chan uint64, 16)
+			g.f.mu.Lock()
+			g.f.asks = asks
+			g.f.mu.Unlock()
+			g.drop(0, 0)
+			g.f.hold(true)
+			read := background(func() { g.read(g.reader, 0, 1<<16) })
+			g.answer(g.asked(asks), 5000)
+			rd := g.f.next(t, opRead)
+			g.f.mu.Lock()
+			g.f.data, g.f.held = g.f.data[:c.cut], false
+			g.f.answerRead(rd, g.f.at(rd))
+			g.f.mu.Unlock()
+			g.await(read, "the read of the cut file")
+
+			g.f.mu.Lock()
+			g.f.data = append(g.f.data, bytes.Repeat([]byte("n"), c.more)...)
+			g.f.mu.Unlock()
+			g.opened()
+			var got []byte
+			read = background(func() { got = g.read(g.reader, 0, 1<<16) })
+			u := g.asked(asks)
+			if c.told {
+				g.opened()
+			}
+			g.askNoMore()
+			g.answer(u, len(g.f.data))
+			g.await(read, "the read")
+			if !bytes.Equal(got, g.f.data) {
+				t.Errorf("read %d bytes of %d, %d of them zeros", len(got), len(g.f.data), bytes.Count(got, []byte{0}))
+			}
+		})
+	}
+}
+
+// The kernel's old end is further on than the last answer brought: it refused a
+// smaller size, or the server stored more bytes there. The page with it stays at
+// first, or for good.
+func TestTheOldEndIsWhereTheKernelHasIt(t *testing.T) {
+	if ownNamespace(t) {
+		return
+	}
+	drop := isNotify(notifyInvalInode)
+	for _, c := range []struct {
+		name   string
+		stored bool
+		times  int
+		told   uint64
+	}{
+		{"the page goes", false, 0, 1},
+		{"the page stays at first", false, 2, 1},
+		{"the page stays", false, 1 << 30, 0},
+		{"stored, the page stays at first", true, 2, 1},
+		{"stored, the page stays", true, 1 << 30, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			g, asks := newGrownFile(t, 9000, 0)
+			sizes := []int{4000, 12000}
+			if c.stored {
+				g, asks = newGrownFile(t, 4000, 5000)
+				g.store(g.f.data)
+				sizes = sizes[1:]
+			}
+			var n atomic.Int64
+			g.r.own.testNotify = func(m []byte) (error, bool) {
+				if !drop(m) || n.Add(1) > int64(c.times) {
+					return nil, false
+				}
+				// All pages but the one with the end at 9000.
+				_, err := unix.Write(g.r.dev, invalPages(fileNode, 0, 8192))
+				return err, true
+			}
+			var got []byte
+			for _, size := range sizes {
+				g.f.mu.Lock()
+				g.f.data = append(g.f.data[:4000:4000], bytes.Repeat([]byte("n"), size-4000)...)
+				g.f.mu.Unlock()
+				g.opened()
+				read := background(func() { got = g.read(g.reader, 0, 1<<16) })
+				u := g.asked(asks)
+				g.opened() // so the kernel does not take the answer
+				g.answer(u, size)
+				g.await(read, "the read")
+			}
+			if n := bytes.Count(got, []byte{0}); n != 0 || c.told > 0 && !bytes.Equal(got, g.f.data) {
+				t.Errorf("read %d bytes of %d, %d of them zeros", len(got), len(g.f.data), n)
+			}
+			if n := g.r.sizes.told.Load(); n != c.told {
+				t.Errorf("told %d sizes, want %d", n, c.told)
+			}
+		})
+	}
+}
+
+// The kernel's old end can be anywhere. A page can only stay if a program may
+// change it through a mapping, so only then the kernel is asked for them all. If
+// they are too many it is told nothing, and nothing waits.
+func TestPagesAreOnlyAskedForIfTheyCanStay(t *testing.T) {
+	if ownNamespace(t) {
+		return
+	}
+	for _, c := range []struct {
+		name          string
+		pages, writes int
+		told, asked   uint64
+	}{
+		{"few pages", 3, 2, 1, 3},
+		{"as many as can be", askPages, 1, 1, askPages},
+		{"too many pages", askPages + 1, 1, 0, 0},
+		{"nobody writes", 3, 0, 1, 0},
+		{"nobody writes, many pages", askPages + 1, 0, 1, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			g := newOwnWriteGuest(t, 100)
+			fd, err := unix.Open(filepath.Join(g.mnt, "f"), unix.O_RDONLY, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unix.Close(fd)
+			for _, w := range []*int{&g.writer, &g.reader}[c.writes:] {
+				unix.Close(*w)
+				*w = -1
+			}
+			g.until("the handles are closed", func() bool {
+				g.r.own.mu.Lock()
+				defer g.r.own.mu.Unlock()
+				return len(g.r.own.fhs) == c.writes
+			})
+			asks := g.grown(c.pages*pageSize - 101)
+			g.r.sizes.mu.Lock()
+			g.r.sizes.known[fileNode] = firstSize(100)
+			g.r.sizes.mu.Unlock()
+			var asked atomic.Uint64
+			ask := isNotify(notifyRetrieve)
+			g.r.own.testNotify = func(m []byte) (error, bool) {
+				if ask(m) {
+					asked.Add(1)
+				}
+				return nil, false
+			}
+			got := make([]byte, 1<<16)
+			read := background(func() { got = g.read(fd, 0, len(got)) })
+			u := g.asked(asks)
+			if c.told > 0 {
+				g.opened() // so the kernel does not take the answer
+			}
+			g.askNoMore()
+			g.answer(u, len(g.f.data))
+			g.await(read, "the read")
+			if !bytes.Equal(got, g.f.data[:len(got)]) || len(got) != min(1<<16, len(g.f.data)) {
+				t.Errorf("read %d bytes, %d of them zeros", len(got), bytes.Count(got, []byte{0}))
+			}
+			if n := g.r.sizes.told.Load(); n != c.told {
+				t.Errorf("told %d sizes, want %d", n, c.told)
+			}
+			if n := asked.Load(); n < c.asked || n > c.asked+2 { // and when it is told (grow)
+				t.Errorf("asked for %d pages, want %d", n, c.asked)
+			}
+		})
 	}
 }
 
@@ -391,15 +594,15 @@ func TestSizesAreKeptForSoManyFiles(t *testing.T) {
 	for n := range uint64(sizeFiles + 100) {
 		z.keep(n, kernelSize{least: n})
 	}
-	if len(z.least) != sizeFiles || z.least[sizeFiles+99].least != sizeFiles+99 || !z.full {
-		t.Errorf("%d kept", len(z.least))
+	if len(z.known) != sizeFiles || z.known[sizeFiles+99].least != sizeFiles+99 || !z.full {
+		t.Errorf("%d kept", len(z.known))
 	}
 	name := make([]byte, entryOut) // the kernel may know this one, with a size from before
 	binary.LittleEndian.PutUint64(name, sizeFiles+100)
 	binary.LittleEndian.PutUint64(name[entryOut-nodefswire.AttrLen+8:], 7)
 	binary.LittleEndian.PutUint32(name[entryOut-nodefswire.AttrLen+60:], syscall.S_IFREG|0o644)
 	z.named(name)
-	if k := z.least[sizeFiles+100]; k != (kernelSize{7, true}) {
+	if k := z.known[sizeFiles+100]; k != (kernelSize{7, math.MaxUint64, true}) {
 		t.Errorf("the kernel is taken to have %+v", k)
 	}
 }
