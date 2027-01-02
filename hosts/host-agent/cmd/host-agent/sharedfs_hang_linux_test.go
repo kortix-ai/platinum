@@ -8,8 +8,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -608,5 +610,61 @@ func TestSharedfsClientKilledInItsOwnSync(t *testing.T) {
 	}
 	if hit == 0 {
 		t.Fatal("no kill hit a client that syncs its own mount: the test shows nothing")
+	}
+}
+
+// A client is replaced while somebody still writes down the mount of the one
+// before. What is written down in the end is the new one's.
+func TestSharedfsNotesTheClientThatRunsNow(t *testing.T) {
+	const vol = "vol_noted"
+	client := fakeClients(t)
+	silentMount(t, sharedfsSlotRoot(vol, sharedfsSlotA))
+	pids := [2]int{client(vol).Process.Pid, client(vol).Process.Pid}
+	var stop atomic.Bool
+	var others sync.WaitGroup
+	for range 2 {
+		others.Go(func() {
+			for !stop.Load() {
+				sharedfsNoteServed(vol, sharedfsSlotA)
+			}
+		})
+	}
+	defer others.Wait()
+	defer stop.Store(true)
+	wrong := 0
+	for i := range 1000 {
+		pid := strconv.Itoa(pids[i%2])
+		if err := writeFileAtomic(sharedfsSlotPidFile(vol, sharedfsSlotA), []byte(pid), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		sharedfsNoteServed(vol, sharedfsSlotA)
+		if was, _, _ := sharedfsServed(vol, sharedfsSlotA); was != pid {
+			wrong++
+		}
+	}
+	if wrong > 0 {
+		t.Errorf("%d times of 1000 it was another client than the one that runs", wrong)
+	}
+}
+
+// The client of a volume that nobody wants any more was told to end, and its
+// process stays for a while after its mount is gone. The stop is not done until
+// that is gone too, and then nothing is left of it.
+func TestSharedfsStopOfAClientThatStaysIsFinishedLater(t *testing.T) {
+	const vol = "vol_stays"
+	client := fakeClients(t)
+	os.MkdirAll(sharedfsSlotRoot(vol, sharedfsSlotA), 0o755)
+	c := client(vol)
+	killed(t, vol, c)
+	if got := sharedfsRunning(); !slices.Contains(got, vol) {
+		t.Errorf("there is nothing left to do for the volumes %q, and the client is still dying", got)
+	}
+	c.Process.Wait()
+	sharedfsStop(vol)
+	if got := sharedfsRunning(); slices.Contains(got, vol) {
+		t.Errorf("still to be stopped: %q", got)
+	}
+	if b, err := os.ReadFile(sharedfsSlotPidFile(vol, sharedfsSlotA)); err == nil {
+		t.Errorf("the process %q is still written down", b)
 	}
 }

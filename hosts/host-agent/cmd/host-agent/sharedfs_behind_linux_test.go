@@ -113,6 +113,20 @@ func TestSharedfsGuestLeftBehind(t *testing.T) {
 				t.Fatal(err)
 			}
 		}},
+		{"the other slot serves, and the daemon knows of no move", func(t *testing.T) {
+			if err := os.WriteFile(sharedfsCurrentFile(vol), []byte(sharedfsSlotB), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			sharedfsMu.Lock()
+			err := sharedfsStartSlot(vol, sharedfsSlotB)
+			sharedfsMu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := sharedfsWaitServing(vol, sharedfsSlotB); err != nil {
+				t.Fatal(err)
+			}
+		}, look},
 	} {
 		t.Run(x.name, func(t *testing.T) {
 			syscall.Kill(sharedfsAlive(vol), syscall.SIGKILL)

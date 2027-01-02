@@ -336,10 +336,16 @@ func sharedfsEnd(volumeID, slot string) {
 	sharedfsSignal(volumeID, slot, syscall.SIGKILL)
 }
 
+// sharedfsNoteMu: what one of these saw is written down before the next one
+// looks, so the client that runs now is the last one written down.
+var sharedfsNoteMu sync.Mutex
+
 // sharedfsNoteServed writes it down for the client that runs in the slot, once
 // it has mounted: no client is started at a path that has a mount, nor in a slot
 // whose client runs.
 func sharedfsNoteServed(volumeID, slot string) {
+	sharedfsNoteMu.Lock()
+	defer sharedfsNoteMu.Unlock()
 	root, pid := sharedfsSlotRoot(volumeID, slot), sharedfsSlotAlive(volumeID, slot)
 	if pid == 0 {
 		return
