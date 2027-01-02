@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "pool-cpu-alloc-ratio",
   "pr": 2960,
-  "commit": "eb151f5cd3acf0db2fa954b6568187d35b526b08",
+  "commit": "2cc0bb9787bcb52d63669fb0a5f9247a1d3b91df",
   "claim": "A dedicated pool can cap guest vCPUs per physical core with overcommit.cpu_alloc_ratio_by_pool; at 0.4 a 16-core fast host stops at 32 vCPUs instead of 80.",
   "metrics": [
     {
@@ -48,14 +48,14 @@
       "after": 32,
       "n": 9,
       "where": "local",
-      "source": "cd apps/api && bun test src/scheduler.poolCpuRatio.int.test.ts against postgres:16 (before = the same host with the map empty)"
+      "source": "cd apps/api && bun test src/scheduler.poolCpuRatio.int.test.ts against postgres:17 (before = the same host with the map empty)"
     }
   ],
   "tests": [
     {
       "id": "scheduler.poolCpuRatio.int.test.ts::new placement (schedule) > a fast-pool host at 0.4 stops at 32 of its 80 advertised vCPUs; a general host stays at 80",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55433/platinum_test bun test src/scheduler.poolCpuRatio.int.test.ts",
+      "command": "cd apps/api && bun test src/scheduler.poolCpuRatio.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "with scheduler.ts call sites back on the bare global ratio the ninth 4-vCPU runner was placed on the fast host (expected null); 4 of 7 cases failed. With the whole source change reverted: SyntaxError, export cpuAllocRatioFor not found"
@@ -63,10 +63,18 @@
     {
       "id": "scheduler.poolCpuRatio.int.test.ts::named-host and resident paths agree with placement > reserveCapacity / residentStartFits use the same per-pool line",
       "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55433/platinum_test bun test src/scheduler.poolCpuRatio.int.test.ts",
+      "command": "cd apps/api && bun test src/scheduler.poolCpuRatio.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
       "without_change": "with the call sites back on the global ratio residentStartFits admitted 30 + 4 vCPU on the fast host: expected false, received true"
+    },
+    {
+      "id": "scheduler.reserveSetwise.int.test.ts::a pool with a CPU ratio of its own stops a set-wise batch at its line, as it stops the applies one by one",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/scheduler.reserveSetwise.int.test.ts: 9 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the batch statement back on the global ratio this case and the random trials fail: 7 pass, 2 fail"
     },
     {
       "id": "poolCpuRatio.test.ts::no call site multiplies CPU by the bare global ratio",
@@ -87,10 +95,10 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "eb151f5cd3acf0db2fa954b6568187d35b526b08",
+      "commit": "2cc0bb9787bcb52d63669fb0a5f9247a1d3b91df",
       "result": "pass",
-      "detail": "poolCpuRatio 9/9, scheduler.poolCpuRatio.int 7/7, cpuAllocRatio.float8 3/3, poolRamRatio, scheduler.{poolRamRatio,placement,pools,inflight}.int, config.validate, hostHealthGate, capacityPlan, capacitySampler.int, adminCapacity, orgPool, publicCapacity.int, templatePrewarm, seedBaker, poolFence.background.int, statusPlaceable.int, probation.int, alert-cron all pass; tsc clean",
-      "source": "local run, one file per bun process, against a throwaway postgres:16 migrated as in tests.yml api-int"
+      "detail": "26 files: the CPU and RAM ratio tests, placement, pools, the set-wise batch, host health, capacity plan and sampler, organization pool, public capacity, status, template prewarm, browser capacity and warm pool; tsc clean",
+      "source": "one bun process per file on a build machine, against a throwaway postgres:17 migrated with db:migrate and migrations/*.sql"
     }
   ],
   "not_measured": [
@@ -108,5 +116,8 @@
     }
   ],
   "rollback": "DELETE /internal/admin/config/overcommit.cpu_alloc_ratio_by_pool returns to {} (today's SQL); or revert the PR. No schema or host change.",
-  "links": ["https://github.com/kortix-ai/platinum/pull/1814", "OPS.md"]
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/1814",
+    "OPS.md"
+  ]
 }
