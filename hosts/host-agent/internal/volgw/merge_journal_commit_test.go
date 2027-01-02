@@ -32,7 +32,7 @@ import (
 // "mode set" is "1" after a transaction that only changed the journal mode, and
 // "mode written" is before its last step.
 //
-// "large 1" has x.db with row 1 and 200 pages of data, and a transaction that
+// "large 1" has x.db with row 1 and 1500 pages of data (6 MB), and a transaction that
 // does not fit in the cache changes all of it to "large 2". "large cut" is taken
 // where the process is killed before the commit: many pages are written. In
 // "large cut, gone" somebody has removed (or emptied) the journal by hand.
@@ -115,7 +115,7 @@ def wal():
 killed(wal); shutil.copytree("m", "mode written"); os.remove("m/x.db-journal"); shutil.copytree("m", "mode set"); assert rows("m") == [1]
 
 os.mkdir("s"); c = connect("s"); c.execute("INSERT INTO t VALUES(1)"); c.execute("CREATE TABLE b(b)")
-c.executemany("INSERT INTO b VALUES(?)", [(bytes(3200),)] * 200); c.close(); shutil.copytree("s", "large 1")
+c.executemany("INSERT INTO b VALUES(?)", [(bytes(3200),)] * 1500); c.close(); shutil.copytree("s", "large 1")
 def large(stop):
     c = connect("s"); c.execute("PRAGMA cache_size=4"); killed_at(steps); c.execute("BEGIN IMMEDIATE")
     c.execute("UPDATE t SET v=2"); c.execute("UPDATE b SET b=randomblob(3200)")
@@ -202,11 +202,15 @@ func TestMergeOfAJournalsRemoval(t *testing.T) {
 
 			{name: "a transaction larger than the cache", first: "large 1", saves: []string{"large written", "large 2"}, want: "large 2", ways: all},
 			{name: "a journal removed by hand", first: "large 1", saves: []string{"large cut", "large cut, gone"}, want: "large 1", ways: all},
+			{name: "a journal removed by hand, half as large as what is read", first: "large 1", saves: []string{"large cut", "large cut, gone"}, want: "large cut", ways: all, limit: 11 << 20},
 			{name: "another journal mode", first: "1", saves: []string{"mode written", "mode set"}, other: "9", want: "9", ways: all},
 			{name: "a journal that was ended", first: "ended", saves: []string{"ended, gone"}, other: "ended, 9", want: "ended, 9", ways: all},
 			{name: "a journal that was ended, too large to compare", first: "ended", saves: []string{"ended, gone"}, other: "ended, 9", want: "ended, 9", ways: all, limit: 1},
 			{name: "too large to tell", first: "1", saves: []string{"2 written", "2"}, want: "2", ways: all, limit: 1},
 			{name: "too large to tell, another writer in between", first: "1", saves: []string{"2 written", "2"}, other: "9", at: 1, want: "9", ways: git, limit: 1},
+			// A save with the transaction in flight is read whole and left out, and the journal's removal is not read.
+			{name: "too large to tell, after a save that was left out", first: "1", saves: []string{"2 written", "2"}, want: "2", ways: all, limit: 64 << 10},
+			{name: "too large to tell, after a save that was left out, another writer in between", first: "1", saves: []string{"2 written", "2"}, other: "9", at: 1, want: "9", ways: git, limit: 64 << 10},
 			{name: "rows in a -wal that goes with it", first: "wal", saves: []string{"wal, both gone"}, want: "wal", ways: all},
 			{name: "rows in a -wal that is emptied with it", first: "wal", saves: []string{"wal, both empty"}, want: "wal", ways: all},
 			{name: "rows in a -wal, another writer", first: "wal", saves: []string{"wal, journal gone"}, other: "wal, 9", want: "wal, 9", ways: all},

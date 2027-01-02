@@ -2,6 +2,7 @@ package volimg
 
 import (
 	"bytes"
+	"encoding/binary"
 	"errors"
 	"os"
 	"testing"
@@ -106,6 +107,52 @@ func TestSQLiteUndoes(t *testing.T) {
 				t.Errorf("SQLiteUndoes = %v, %v; want %v, unknown %v", got, err, tc.want, tc.unknown)
 			}
 		})
+	}
+}
+
+// trackedFile counts how often a read starts before the one that came before it.
+type trackedFile struct {
+	BytesFile
+	last  int64
+	backs int
+}
+
+func (f *trackedFile) ReadAt(p []byte, off int64) (int, error) {
+	if off < f.last {
+		f.backs++
+	}
+	f.last = off
+	return f.BytesFile.ReadAt(p, off)
+}
+
+// What is read of an image is counted by the block, and few blocks are kept: the
+// pages of a large journal are looked at in their order, not here and there.
+func TestSQLiteUndoesReadsInOrder(t *testing.T) {
+	const size, pages = 512, 1000
+	db := make([]byte, size*pages)
+	copy(db, sqliteMagic)
+	binary.BigEndian.PutUint16(db[16:], size)
+	j := make([]byte, size)
+	copy(j, "\xd9\xd5\x05\xf9\x20\xa1\x63\xd7")
+	for i, v := range []uint32{pages, 0, pages, size, size} {
+		binary.BigEndian.PutUint32(j[8+4*i:], v)
+	}
+	for pg := range pages {
+		page, sum := db[pg*size:][:size], uint32(0)
+		for k := size - 200; k > 0; k -= 200 {
+			sum += uint32(page[k])
+		}
+		j = binary.BigEndian.AppendUint32(j, uint32(pg+1))
+		j = append(j, page...)
+		j = binary.BigEndian.AppendUint32(j, sum)
+	}
+	db[27] = 1 // a transaction that left every page as it was
+	d, l := &trackedFile{BytesFile: BytesFile{Data: db}}, &trackedFile{BytesFile: BytesFile{Data: j}}
+	if undoes, err := SQLiteUndoes(d, l); err != nil || undoes {
+		t.Fatalf("SQLiteUndoes = %v, %v; want false", undoes, err)
+	}
+	if d.backs > 2 || l.backs > 2 {
+		t.Errorf("went back %d times in the database and %d times in the journal", d.backs, l.backs)
 	}
 }
 

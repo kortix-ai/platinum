@@ -1195,8 +1195,8 @@ next:
 //     checkpoint or rollback of the one it was given (o.SameSQLite), made no
 //     transaction: dropped. Only taking the journal away (or emptying it) is
 //     how SQLite commits, so that is a write where it is shown to have been
-//     a commit (o.SQLiteCommit), or where that cannot be told and head is
-//     still the job's base.
+//     a commit (o.SQLiteCommit), or where that cannot be told and head still
+//     holds the content of the job's base.
 //   - Deleting the database loses to a newer remote change (R8).
 //   - Otherwise, when head changed it since the job's base (its committed
 //     content, o.SameSQLiteHead, not only its files), the later
@@ -1239,9 +1239,15 @@ func planSQLite(ctx context.Context, h *HeadView, b, m Tree, plan *Plan, k strin
 	commit := bs[0] != nil && sameVersion(bs[0], ms[0]) && noLog(bs[1]) && noLog(ms[1]) && !noLog(bs[2]) && noLog(ms[2])
 	if commit && o.SQLiteCommit != nil {
 		if own, err = o.SQLiteCommit(ctx, SQLiteEntries{k, bs[0], bs[1], bs[2]}, SQLiteEntries{k, ms[0], ms[1], ms[2]}); errors.Is(err, ErrSQLiteUnknown) {
-			// Where head still is what the job started from, it takes the
-			// job's version: nobody else's is at stake.
-			own, err = bs.same(hs), nil
+			// Where head still holds what the job started from, it takes the
+			// job's version: nobody else's is at stake. That job's own save
+			// before, with the transaction in flight, can have been dropped.
+			if own, err = bs.same(hs), nil; !own && !hs.empty() && o.SameSQLiteHead != nil {
+				own, err = o.SameSQLiteHead(ctx, SQLiteEntries{k, bs[0], bs[1], bs[2]}, SQLiteEntries{abs[0], hs[0], hs[1], hs[2]})
+				if Refused(err) {
+					own, err = false, nil
+				}
+			}
 		}
 		if err != nil {
 			return nil, err
