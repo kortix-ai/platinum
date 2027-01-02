@@ -58,4 +58,3 @@ anew, and a registry counts anonymous pulls by address.
 
 - No layer is kept between builds. Each runs every step and pulls its base image from its registry, whose pull limit
   then counts every build. Move no region before layers are kept.
-- A static site's folder is not taken out of an image that was built in a VM.

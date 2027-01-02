@@ -2,14 +2,14 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "build-in-vm",
   "pr": 5607,
-  "commit": "49ccb4b12adbec97cd78bbc1555e6d72c1221acb",
-  "claim": "On a host with PT_BUILD_VM=1 every template build runs in a VM of its own: 13 of 13 live runs, each with a sandbox that has what the build made and no VM left; hosts without it build as before.",
+  "commit": "00b6992b5e4c68fc36ab650080c1a1a3926d7661",
+  "claim": "On a host with PT_BUILD_VM=1 every template build runs in a VM of its own: 17 of 17 live runs, each with a sandbox that has what the build made and no VM left; hosts without it build as before.",
   "metrics": [
     {
       "name": "builds whose step ran in a build VM, per run of the live check",
       "unit": "builds",
       "after": 1,
-      "n": 13,
+      "n": 17,
       "where": "local",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check template.build_in_vm --cost light on a single-server install whose host is a VM of 24 GB with PT_BUILD_VM=1: built_in_vm"
     },
@@ -19,7 +19,7 @@
       "after": 76.9,
       "n": 1,
       "where": "local",
-      "source": "systemctl kill -s KILL platinum-host-agent during a RUN step of 40 s on a single-server install whose host is a VM of 24 GB with PT_BUILD_VM=1; 73.5 s after a systemctl restart. No VM, TAP or rule was left"
+      "source": "systemctl kill -s KILL platinum-host-agent during a RUN step of 40 s on a single-server install whose host is a VM of 24 GB with PT_BUILD_VM=1; 73.5 s after a systemctl restart. No VM, TAP or rule was left. Again on 2 January with the new way to end a VM, on a host VM of 10 GB: 64.5 s after a kill and 59 s after a restart, nothing left"
     },
     {
       "name": "time from a restart of the host agent to vmBuildV 1 in the control plane, a VM having done a small build's work",
@@ -69,11 +69,26 @@
       "without_change": "with the hand-over to the VM taken out of the host agent's build command it fails after 5 s: the build ended failed, The host that took this build cannot run one now. The host does not build it another way"
     },
     {
-      "id": "hosts/host-agent/cmd/host-agent/build_vm_build_e2e_test.go TestBuildVME2EBuild, BuildFails, Spec, GitAndImage, Railpack, TwoAtOnce",
+      "id": "hosts/host-agent/cmd/host-agent/build_vm_build_e2e_test.go and build_vm_e2e_test.go: TestBuildVME2E, LeftByAnEarlierAgent, Check, Build, BuildFails, Spec, GitAndImage, Railpack, TwoAtOnce",
       "kind": "e2e",
       "command": "PT_L2_ISOLATION=enforce PT_BUILD_VM_E2E=1 go test ./cmd/host-agent -run TestBuildVME2E -v",
       "result": "pass",
       "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/build_vm_build_e2e_test.go TestBuildVME2ESite",
+      "kind": "e2e",
+      "command": "PT_L2_ISOLATION=enforce PT_BUILD_VM_E2E=1 go test ./cmd/host-agent -run TestBuildVME2ESite -v",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/host-agent/cmd/host-agent/build_vm_build_e2e_test.go TestBuildVME2ERailpack: a secret variable is on no disk of the VM",
+      "kind": "e2e",
+      "command": "PT_L2_ISOLATION=enforce PT_BUILD_VM_E2E=1 go test ./cmd/host-agent -run TestBuildVME2ERailpack -v",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "without the memory directory for BuildKit's runtime files the VM's rootfs.ext4 holds the value of the secret variable when the VM is dead"
     },
     {
       "id": "hosts/host-agent/cmd/host-agent/build_vm_login_e2e_test.go TestBuildVME2ELogin",
@@ -125,17 +140,13 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "49ccb4b12adbec97cd78bbc1555e6d72c1221acb",
+      "commit": "00b6992b5e4c68fc36ab650080c1a1a3926d7661",
       "result": "pass",
-      "detail": "template.build_in_vm passed 2 of 2 times with this commit and 11 of 11 times with earlier ones on a single-server install whose host builds in VMs, with a sandbox of its template each time, and was skipped on one whose host does not.",
+      "detail": "template.build_in_vm passed once with this code and 16 of 16 times with earlier commits on a single-server install whose host builds in VMs, with a sandbox of its template each time, and was skipped on one whose host does not.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check template.build_in_vm --cost light"
     }
   ],
   "not_measured": [
-    {
-      "what": "the real VMs and the live checks since main was brought in on 2 January",
-      "why": "main has a new way to end a VM, and a build VM now ends by it. The tests with stand-in hypervisors that are real processes ran again, the real VMs not"
-    },
     {
       "what": "the builds of a host of production size",
       "why": "the hosts used had 24 and 30 GB, so a build VM had 5 to 7 GiB there; the largest is 16 GiB"
