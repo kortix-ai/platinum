@@ -390,12 +390,16 @@ dbTest('what is shared as a secret is in no answer, log, error or audit record, 
   const api = new Hono<{ Variables: { auth: any } }>();
   api.use('*', async (c, next) => { c.set('auth', { orgId: theirs, role: 'org' }); await next(); });
   api.route('/', appProjectsRoute);
+  // It has Apps as well: without, each route is a 404 for another reason.
+  const { K, cfgJson, setConfig } = await import('../config'), grants = cfgJson<Record<string, unknown>>(K.ORG_OVERRIDES);
+  await setConfig(K.ORG_OVERRIDES, { ...grants, [theirs]: { apps: 5 } }, 'apps-rig');
   await pg`INSERT INTO apps (id, org_id, slug, source, port) VALUES (${`app_${theirs}`}, ${theirs}, ${rig.slug()}, ${pg.json({ kind: 'image', image: 'x' })}, 80)`;
   for (const [method, path] of [['GET', ''], ['PATCH', ''], ['DELETE', ''], ['POST', '/deploy']] as const) {
     const r = await api.request(`/${p}${path}`, { method, headers: { 'content-type': 'application/json' }, ...(method === 'GET' ? {} : { body: JSON.stringify(method === 'PATCH' ? { name: 'mine' } : {}) }) });
     expect([method, r.status, await r.json()]).toEqual([method, 404, { error: 'project not found', code: 'project_not_found' }]);
   }
   expect(await (await api.request('/')).json()).toEqual([]);
+  await setConfig(K.ORG_OVERRIDES, grants, 'apps-rig');
   await pg`DELETE FROM apps WHERE org_id = ${theirs}`;
   await cleanupOrg(pg, theirs);
   for (const x of [a, b]) await done(x.id);
