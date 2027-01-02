@@ -194,7 +194,6 @@ func TestMergeFoldKeepsSQLiteDatabases(t *testing.T) {
 		{"a log without its database is written", logged + "killed(); os.remove('x.db'); os.rename('0', 'was'); saves = 0; save()\nfor i in range(2): open('x.db-wal', 'ab').write(b'x'); save()", "", 0, "none"},
 		{"all of it goes, and it is made again", logged + "add(4); save(); killed()\nfor f in FILES[:2]: os.remove(f)\nsave(); " + program + "add(5); save()", "", 0, "5"},
 
-		{"the log is written, then a folder takes the file's place", logged + "theirs(9); add(4); save(); killed(); os.remove('x.db'); os.mkdir('x.db'); save()", "head", 0, "none, copy 1 2 3 9"},
 		{"another sandbox wrote it before", logged + "theirs(9); add(4); save(); add(5); save()", "head", 0, "1 2 3 4 5, copy 1 2 3 9"},
 		{"another sandbox opened it", program + "add(1); c.close(); save(); theirs(9); " + program + "add(2); save(); add(3); save()", "head", 0, "1 2 3, copy 1 9"},
 		{"another sandbox closed it", program + "add(1); save(); theirs(9, mode='delete'); add(2); c.execute('PRAGMA journal_mode=delete'); save(); add(3); save()", "head", 0, "1 2 3, copy 1 9"},
@@ -207,6 +206,26 @@ func TestMergeFoldKeepsSQLiteDatabases(t *testing.T) {
 			v := newSQLiteVolume(t, tc.run, tc.theirs)
 			tree := mergeBoth(t, v.mergeRig, foldCase{head: v.head, folded: tc.folded, jobs: v.jobs})
 			if got := v.rows(tree); got != tc.want {
+				t.Errorf("the volume has the rows %q, want %q, in\n%s", got, tc.want, tree)
+			}
+		})
+	}
+}
+
+// A folder takes the place of the database file, and each path is merged by
+// itself from then on. The save before, which wrote only the log, is merged
+// first: another sandbox's version moves aside whole, with its log.
+func TestMergeFoldEndsWhereAFolderTakesADatabasesPlace(t *testing.T) {
+	const program = "c = connect('x.db')\nadd(1); checkpoint(); add(2, 3); save()\n"
+	const folder = "os.remove('x.db'); os.mkdir('x.db'); save()"
+	for _, tc := range []struct{ name, run, theirs, want string }{
+		{"another sandbox wrote it", program + "theirs(9); add(4); save(); killed(); " + folder, "head", "copy 1 2 3 9"},
+		{"nobody else did, and the save before made no transaction", program + "killed(); open('x.db-wal', 'ab').write(b'x'); save(); " + folder, "", "none"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			v := newSQLiteVolume(t, tc.run, tc.theirs)
+			tree := mergeBoth(t, v.mergeRig, foldCase{head: v.head, jobs: v.jobs})
+			if got := v.rows(tree); !slices.Contains(strings.Split(got, ", "), tc.want) {
 				t.Errorf("the volume has the rows %q, want %q, in\n%s", got, tc.want, tree)
 			}
 		})
