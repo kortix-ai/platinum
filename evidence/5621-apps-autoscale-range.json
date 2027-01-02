@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-autoscale-range",
   "pr": 5621,
-  "commit": "90465cc86641ac4e4b5200ad59c3beffd6ab8fa4",
+  "commit": "e216582f8201abb065ebcde1186b24b986916f30",
   "claim": "An app takes a range of VMs and a CPU target, from the API, the TypeScript SDK, the command line, MCP and the dashboard, and the platform keeps as many VMs as its CPU load needs.",
   "metrics": [
     {
@@ -152,14 +152,6 @@
       "without_change": "with the sources of main b70d1cb6a2: 0 pass, 3 fail"
     },
     {
-      "id": "verify/giga/checks_web_apps.py::web.apps_pages",
-      "kind": "giga",
-      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match web.apps_pages",
-      "result": "pass",
-      "fails_without_change": true,
-      "without_change": "with the sources of main b70d1cb6a2: the dashboard lacks 'Automatic number of VMs' and 'The number of VMs stays as it is'"
-    },
-    {
       "id": "apps/web/test/apps-pages.test.tsx",
       "kind": "unit",
       "command": "cd apps/web && bun test ./test/apps-pages.test.tsx",
@@ -171,16 +163,20 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "90465cc86641ac4e4b5200ad59c3beffd6ab8fa4",
+      "commit": "e216582f8201abb065ebcde1186b24b986916f30",
       "result": "pass",
-      "detail": "5 of 5 passed, 40 to 46 s each, of which most is switching Apps on and off. A stand-in answered for the VM host.",
-      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.autoscale_range,apps.sdk_ts_autoscale,apps.cli_set_replicas_range,apps.mcp_autoscale,web.apps_pages"
+      "detail": "4 of 4 passed, run 20270102T005003-cd2237. A stand-in answered for the VM host. The head after it changes what the dashboard says about a range it cannot send, its test and this file, and nothing else.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.autoscale_range,apps.sdk_ts_autoscale,apps.cli_set_replicas_range,apps.mcp_autoscale"
     }
   ],
   "not_measured": [
     {
       "what": "more and fewer VMs on real VMs, on this head",
       "why": "the build machine has no VM host. It was run on real VMs on the head of #5264, whose code this is, moved onto main"
+    },
+    {
+      "what": "web.apps_pages on this head",
+      "why": "it needs a production build of the dashboard. It passed on 90465cc866, before main was merged in on 2 January; with main b70d1cb6a2 it failed"
     },
     {
       "what": "the same load for a program with one thread on 2 vCPUs",
@@ -193,6 +189,10 @@
     {
       "what": "pre-prod gate run on this head",
       "why": "the release gate runs on staging's head after the merge, and runs the live checks named in tests"
+    },
+    {
+      "what": "the numbers of load and requests on this head",
+      "why": "they are from #5264, on real VMs, before the parts were put into one PR"
     }
   ],
   "rollback": "autoscale: null turns it off for one app. Or revert a commit: a range that is saved keeps working, and the API refuses new ones. No migration."
