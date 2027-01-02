@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-autoscale-range",
   "pr": 5621,
-  "commit": "e216582f8201abb065ebcde1186b24b986916f30",
+  "commit": "1e175b4dbdaef6e791d1a842918cf18b23c2f2e4",
   "claim": "An app takes a range of VMs and a CPU target, from the API, the TypeScript SDK, the command line, MCP and the dashboard, and the platform keeps as many VMs as its CPU load needs.",
   "metrics": [
     {
@@ -158,14 +158,22 @@
       "result": "pass",
       "fails_without_change": true,
       "without_change": "with the sources of main b70d1cb6a2: 63 pass, 2 fail"
+    },
+    {
+      "id": "apps/api/src/apps/autoscale.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/apps/autoscale.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with autoscale.ts of b643537f43: a VM goes after seven whole minutes and three in which one VM was not heard of"
     }
   ],
   "eval": [
     {
       "kind": "giga",
-      "commit": "e216582f8201abb065ebcde1186b24b986916f30",
+      "commit": "1e175b4dbdaef6e791d1a842918cf18b23c2f2e4",
       "result": "pass",
-      "detail": "4 of 4 passed, run 20270102T005003-cd2237. A stand-in answered for the VM host. The head after it changes what the dashboard says about a range it cannot send, its test and this file, and nothing else.",
+      "detail": "4 of 4 checks passed, run 20270102T030540-fc6ecf: apps.autoscale_range (45.4 s), apps.cli_set_replicas_range, apps.sdk_ts_autoscale, apps.mcp_autoscale. The head after it adds this file, and nothing else.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.autoscale_range,apps.sdk_ts_autoscale,apps.cli_set_replicas_range,apps.mcp_autoscale"
     }
   ],
