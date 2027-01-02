@@ -306,6 +306,33 @@ describe('health after going live', () => {
     expect([v7.restore_of, v7.template_id === v6.template_id, rig.built.get(v7.template_id).image]).toEqual([v6.id, false, `docker.io/library/${same}`]);
     await remove(a.id);
   });
+
+  for (const moved of [false, true]) dbTest(`a control plane from before that built a tag again died as it switched: ${moved ? 'the app runs it, and the switch is finished' : 'it is never switched to'}`, async () => {
+    const worker = await import('./worker'), same = `web@sha256:${'d'.repeat(64)}`;
+    const a = await rig.create(same, 'died'), v1 = await rig.ended(a.d);
+    const v2 = await rig.ended(await rig.deploy(a.id, 'web:2'));
+    await rig.settled(a.id);
+    await pg`UPDATE templates SET state = 'failed' WHERE id = ${v1.template_id}`;
+    let died = false;
+    worker.__setAppsPauseForTests(async (at, d) => {
+      if (at !== 'switch:begun' || died) return;
+      died = true;
+      // It was built and booted, and that is written down. This control plane would not have done it for a tag.
+      await pg`UPDATE app_deployments SET source = jsonb_set(source, '{image}', '"web:1"') WHERE id = ${d.id}`;
+      // Where apps are written is another database: that half is committed first.
+      if (moved) await pg`UPDATE apps SET current_deployment_id = ${d.id}, current_sandbox_id = (SELECT sandbox_id FROM app_deployments WHERE id = ${d.id}), current_seq = ${d.seq} WHERE id = ${a.id}`;
+      throw new Error('this process is gone');
+    });
+    try {
+      const { id } = (await rig.call('POST', `/${a.id}/rollback`, { to_release: 1 })).body.deployment;
+      const d = await rig.ended(id);
+      expect([died, d.switching_at !== null, d.status, (await rig.app(a.id)).current_deployment_id]).toEqual([true, true, moved ? 'live' : 'failed', moved ? id : v2.id]);
+      if (!moved) expect(d.error.message).toContain('neither its VM nor its image is left');
+      await rig.settled(a.id);
+      expect((await rig.vms()).map((v) => v.id)).toEqual([moved ? d.sandbox_id : v2.sandbox_id]);
+    } finally { worker.__setAppsPauseForTests(null); }
+    await remove(a.id);
+  });
 });
 
 describe('push to deploy', () => {

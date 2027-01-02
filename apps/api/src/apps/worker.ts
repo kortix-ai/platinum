@@ -346,9 +346,10 @@ async function step(c: Claim): Promise<Next> {
     if (c.d.releaseSandboxId && await endReleaseCmd(c)) await c.write({ releaseSandboxId: null });
     return 5000;
   }
-  // A control plane from before the refusal in begin took it off the queue to build it again.
+  // A control plane from before the refusal in begin took it off the queue to build it again. Not once the app runs it:
+  // that switch is finished. One that was only announced (switching_at) has moved nothing yet.
   const made = stepOf(c.d, 'build')?.status;
-  if (c.d.restoreOf && (ACTIVE as string[]).includes(c.d.status) && !c.d.switchingAt && (made === 'running' || made === 'done') && builtAgainDiffers(c.d, app)) return refuseRestore(c, app);
+  if (c.d.restoreOf && (ACTIVE as string[]).includes(c.d.status) && app.currentDeploymentId !== c.d.id && (made === 'running' || made === 'done') && builtAgainDiffers(c.d, app)) return refuseRestore(c, app);
   switch (c.d.status) {
     case 'queued': return begin(c, app);
     case 'building': return c.d.source.kind === 'static' || c.d.siteId ? unpack(c, app, c.d.source) : build(c, app);
