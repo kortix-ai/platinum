@@ -151,6 +151,9 @@ dbTest('it sees its app and no other, and changes it only when it may', async ()
     const r = await call(read, method, at(path, A), method === 'GET' ? undefined : {});
     expect({ path, status: r.status, code: ((await r.json()) as any).code }).toEqual({ path, status: 403, code: 'insufficient_scope' });
   }
+  // One that should not be, as no such set is given, is held to its app all the same.
+  const both = await keyOf(['*', `app:${A}`]);
+  expect([(await call(both, 'GET', `/v1/apps/${A}`)).status, (await call(both, 'GET', `/v1/apps/${B}`)).status, (await call(both, 'GET', '/v1/sandboxes')).status]).toEqual([200, 403, 403]);
   // The same path written in another way is no way around it.
   for (const path of [`/v1/apps/${A}/`, `/v1/apps//${A}`, `/v1/apps/${A}/%64omains`, '/v1/apps/deployments', '/v1/apps/connections']) {
     expect([400, 403]).toContain((await call(write, 'GET', path)).status);
@@ -256,9 +259,18 @@ dbTest('the key ends with its app, and works for no other organization', async (
   const writes = await made(full, [`app:${one}`]), reads = await made(full, [`app:${one}:read`]), others = await made(full, [`app:${two}`]);
   const status = async (key: { token: string }, id = one) => (await call(key.token, 'GET', `/v1/apps/${id}`)).status;
   expect([await status(writes), await status(reads), await status(others, two)]).toEqual([200, 200, 200]);
+  // What makes such keys for a CI.
+  const trusts: string[] = [];
+  for (const scope of [`app:${one}`, `app:${one}:read`, `app:${two}`]) {
+    const r = await call(full, 'POST', '/v1/auth/oidc/trusts', { name: 'ci', issuer: 'https://token.actions.githubusercontent.com', audience: 'aud', subject_pattern: 'repo:acme/web:ref:refs/heads/main', scopes: [scope] });
+    const t = (await r.json()) as any;
+    trusts.push((t.trust ?? t).id);
+  }
   const gone = async () => new Set((await pg`SELECT id FROM api_keys WHERE org_id = ${ORG} AND revoked_at IS NOT NULL`).map((r) => r.id));
 
   expect((await call(full, 'DELETE', `/v1/apps/${one}`)).status).toBe(200);
+  // Nor is another made for it: its trusts are over, and the other app's is not.
+  expect((await pg`SELECT id FROM oidc_trusts WHERE id = ANY(${trusts}) AND deleted_at IS NULL`).map((r) => r.id)).toEqual([trusts[2]!]);
   // At once, though they were just used: revoked, not only without an app.
   expect([await status(writes), await status(reads), await status(others, two)]).toEqual([401, 401, 200]);
   expect(await gone()).toEqual(new Set([writes.id, reads.id]));
@@ -327,6 +339,12 @@ dbTest('what it may change of its app, and what not', async () => {
   await pg`UPDATE app_deployments SET template_id = 'tpl_1' WHERE id = ${release}`;
   await pg`UPDATE apps SET source = ${pg.json({ kind: 'image', image: 'web:1' })} WHERE id = ${id}`;
   await refused('POST', '/rollback', { to_release: 1 });
+  // A token of its own that was taken from the app, or changed, does not come back with one either.
+  await pg`UPDATE app_deployments SET source = ${pg.json({ kind: 'git', repo: REPO, token_enc: encrypt('was') } as any)} WHERE id = ${release}`;
+  for (const now of [{ kind: 'git', repo: REPO }, { kind: 'git', repo: REPO, token_enc: encrypt('now') }]) {
+    await pg`UPDATE apps SET source = ${pg.json(now as any)} WHERE id = ${id}`;
+    await refused('POST', '/rollback', { to_release: 1 });
+  }
 
   const r = await call(token, 'PATCH', `/v1/apps/${id}`, { runtime_env: { MINE: { value: 'x' } }, env_mode: 'merge', cpu: 2, health_path: '/up', health_cmd: ['true'] });
   expect(r.status).toBe(200);
@@ -357,8 +375,11 @@ test('a stored connection is for the repository that the app has it for', () => 
   expect(no(git('https://github.com/acme/other', { token_enc: token }))).toBe(false);
   expect(no({ kind: 'image', image: 'web:2' })).toBe(false);
   expect([no(git('https://github.com/acme/other', { connection_id: 'gc_1' })), no(git(REPO, { connection_id: 'gc_2' })), no(has, git(REPO)), no(has, { kind: 'image', image: 'web:1' })]).toEqual([true, true, true, true]);
-  // The token of an earlier release was given for the repository of that release.
-  expect([no(git('https://github.com/acme/other', { token_enc: token }), git(REPO), true), no(git(REPO, { token_enc: token }), git(REPO), true)]).toEqual([true, false]);
+  // The token of an earlier release was given for the repository of that release, and is the app's only while the app has it.
+  const [one, again, next] = [encrypt('one'), encrypt('one'), encrypt('next')], back = (to: object, now: any) => no(git(REPO, to), now, true);
+  expect(no(git('https://github.com/acme/other', { token_enc: one }), git(REPO, { token_enc: one }), true)).toBe(true);
+  expect([back({ token_enc: one }, git(REPO, { token_enc: again })), back({}, git(REPO, { token_enc: one }))]).toEqual([false, false]);
+  expect([back({ token_enc: one }, git(REPO)), back({ token_enc: one }, git(REPO, { token_enc: next }))]).toEqual([true, true]);
   expect(sourceOutOfScope({ scopes: ['apps:write'] }, has, git(REPO, { connection_id: 'gc_2' }))).toBeNull();
   expect(sourceOutOfScope({}, has, git(REPO, { connection_id: 'gc_2' }))).toBeNull();
 });

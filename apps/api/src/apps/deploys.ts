@@ -16,7 +16,7 @@ import { uploadExpired } from './siteUpload';
 import { maskEnv, sameEnv, sameSource } from './env';
 import { withoutPassword } from './imageLogin';
 import { resolveCommit } from './git';
-import { endKeysOf, type EndedKey } from './keys';
+import { endKeysOf, type Ended } from './keys';
 import { apps, appAlertEvents, appAlertState, appCustomDomains, appDeployments, appLogTargets, appRuntime, appVms, isSite } from './schema';
 import type { AuthCtx } from '../auth';
 import { GUEST_AWAIT_CAP } from '../vol/mounts';
@@ -200,8 +200,8 @@ export type Acting = {
   dropDomains(): Promise<string[]>;
   /** Take away the places where the logs of this app alone are sent. Those of all apps of its organization stay. */
   dropLogTargets(): Promise<void>;
-  /** Revoke the API keys that are bound to this app, once it is deleted (keys.ts). */
-  endKeys(): Promise<EndedKey[]>;
+  /** Revoke the API keys that are bound to this app, and end the trusts that make them, once it is deleted (keys.ts). */
+  endKeys(): Promise<Ended>;
   /** The commit a source's branch holds now. The repository is asked with nothing held, and the action begins again. */
   commitOf(source: AppSource): Promise<DeployCommit | null>;
   /**
@@ -256,7 +256,7 @@ export async function act<T>(appId: string, work: (x: Acting) => Promise<T>, o: 
             unmake: async () => { await g.delete(apps).where(eq(apps.id, appId)); },
             dropDomains: async () => (await g.delete(appCustomDomains).where(eq(appCustomDomains.appId, appId)).returning({ hostname: appCustomDomains.hostname })).map((r) => r.hostname),
             dropLogTargets: async () => { await g.delete(appLogTargets).where(eq(appLogTargets.appId, appId)); },
-            endKeys: async () => (app.previewOf ? [] : endKeysOf(g, app)),
+            endKeys: async () => (app.previewOf ? { keys: [], trusts: [] } : endKeysOf(g, app)),
             commitOf: async (source) => {
               if (source.kind !== 'git') return null;
               if (!asked || !sameAs(asked.ref, refOf(source))) throw new AskRepository(app.orgId, source);

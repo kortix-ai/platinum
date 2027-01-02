@@ -2395,7 +2395,8 @@ app.use('/v1/*', async (c: any, next: any) => {
   // must not thereby obtain secrets:use (irreversible credential disclosure)
   // or inference spend. Non-OAuth '*' and account-level routes (resource null)
   // still fast-path, so there is no behaviour change for them.
-  if (auth.scopes.includes('*')) {
+  const boundTo = boundApp(auth.scopes);
+  if (!boundTo && auth.scopes.includes('*')) {
     const starRes = auth.oauth ? pathToResource(path) : null;
     if (!(starRes && (OAUTH_EXCLUDED_SCOPE_RESOURCES as readonly string[]).includes(starRes))) return next();
   }
@@ -2414,7 +2415,6 @@ app.use('/v1/*', async (c: any, next: any) => {
     }, 400);
   }
   // A key bound to an app is held to a list of routes of its own, and nothing below grades it (appScope.ts).
-  const boundTo = boundApp(auth.scopes);
   if (boundTo) {
     const no = appKeyRefusal(boundTo, method, path);
     return no ? c.json(no, 403) : next();

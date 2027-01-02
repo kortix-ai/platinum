@@ -1,10 +1,11 @@
-// API keys bound to an app (appScope.ts): the app that a new one names, and their end when it is deleted.
+// API keys bound to an app (appScope.ts), and the OIDC trusts that make them: the app that a new one names, and their
+// end when it is deleted.
 import { and, eq, isNull, or, sql } from 'drizzle-orm';
 import { auditRaw } from '../audit';
 import { authCacheKey, evict } from '../authCache';
 import { recordAuthInvalidations } from '../authInvalidation';
 import { dbGlobal } from '../db/global';
-import { apiKeys } from '../db/schema';
+import { apiKeys, oidcTrusts } from '../db/schema';
 import type { Tx } from './deploys';
 import { apps } from './schema';
 
@@ -30,24 +31,34 @@ export async function resolveAppScopes(orgId: string, scopes: string[]): Promise
   return [...out];
 }
 
-export type EndedKey = { id: string; prefix: string };
+export type Ended = { keys: { id: string; prefix: string }[]; trusts: { id: string }[] };
 
-/** Revoke the keys that are bound to this app, which `g` has just deleted. */
-export async function endKeysOf(g: Tx, app: { id: string; orgId: string }): Promise<EndedKey[]> {
-  const ended = await g.update(apiKeys).set({ revokedAt: new Date() }).where(and(
-    eq(apiKeys.orgId, app.orgId), isNull(apiKeys.revokedAt),
-    sql`(${apiKeys.scopes} @> ${JSON.stringify([`app:${app.id}`])}::jsonb OR ${apiKeys.scopes} @> ${JSON.stringify([`app:${app.id}:read`])}::jsonb)`,
-  )).returning({ id: apiKeys.id, prefix: apiKeys.prefix });
-  await recordAuthInvalidations(g, ended.map((k) => authCacheKey.apiKey(k.prefix)));
-  return ended;
+/** Revoke the keys that are bound to this app, which `g` has just deleted, and end the OIDC trusts that make such keys. */
+export async function endKeysOf(g: Tx, app: { id: string; orgId: string }): Promise<Ended> {
+  const named = (scopes: typeof apiKeys.scopes | typeof oidcTrusts.scopes) =>
+    sql`(${scopes} @> ${JSON.stringify([`app:${app.id}`])}::jsonb OR ${scopes} @> ${JSON.stringify([`app:${app.id}:read`])}::jsonb)`;
+  // DESTROY(app-delete-trusts): oidc_trusts, soft-deleted as their own route does it. Before the keys: this waits for a
+  // key that is being made from one (oidc/service.ts exchange holds its row), so that the next statement finds it.
+  const trusts = await g.update(oidcTrusts).set({ deletedAt: new Date() })
+    .where(and(eq(oidcTrusts.orgId, app.orgId), isNull(oidcTrusts.deletedAt), named(oidcTrusts.scopes))).returning({ id: oidcTrusts.id });
+  const keys = await g.update(apiKeys).set({ revokedAt: new Date() })
+    .where(and(eq(apiKeys.orgId, app.orgId), isNull(apiKeys.revokedAt), named(apiKeys.scopes))).returning({ id: apiKeys.id, prefix: apiKeys.prefix });
+  await recordAuthInvalidations(g, keys.map((k) => authCacheKey.apiKey(k.prefix)));
+  return { keys, trusts };
 }
 
 /** Once that is committed: this control plane knows them no more, as the others read it from the row above. */
-export async function keysEnded(app: { id: string; orgId: string }, ended: EndedKey[]): Promise<void> {
-  for (const k of ended) evict(authCacheKey.apiKey(k.prefix));
-  for (const k of ended) {
+export async function keysEnded(app: { id: string; orgId: string }, ended: Ended): Promise<void> {
+  for (const k of ended.keys) evict(authCacheKey.apiKey(k.prefix));
+  for (const k of ended.keys) {
     await auditRaw({
       orgId: app.orgId, action: 'apikey.revoked', resourceType: 'apikey', resourceId: k.id, actorType: 'system', status: 'ok',
+      metadata: { reason: 'app_deleted', app_id: app.id },
+    });
+  }
+  for (const t of ended.trusts) {
+    await auditRaw({
+      orgId: app.orgId, action: 'oidc.trust_deleted', resourceType: 'oidc_trust', resourceId: t.id, actorType: 'system', status: 'ok',
       metadata: { reason: 'app_deleted', app_id: app.id },
     });
   }

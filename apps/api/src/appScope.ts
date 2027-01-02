@@ -8,6 +8,7 @@
 // the route, the compatible APIs beside /v1 do not know the key (compat/core/auth.ts), and scopeAllows (scopes.ts) knows
 // no such token, so what else asks it refuses the key. A new route is closed to these keys until it is added here on
 // purpose. appScope.full.int.test.ts asks it of every route there is.
+import { sameSealed } from './apps/env';
 import type { AppSource } from './apps/schema';
 import { requiredScope, scopeAllows } from './scopes';
 
@@ -117,10 +118,11 @@ export function editRefusal({ scopes }: Caller, edit: object) {
  * Why such a key may not have the app built from `next`, or null. A connection to a git host is the organization's, and
  * opens more than one repository. So the key uses the one that the app has, for the repository that the app has it for.
  * A repository that needs none, or a token that the key sends itself, is its to choose; `restored`: the token is one
- * that an earlier release had.
+ * that an earlier release had, and is taken only while it is the app's still: one that was removed or changed stays so.
  */
 export function sourceOutOfScope({ scopes }: Caller, was: AppSource, next: AppSource, restored = false) {
   if (!boundApp(scopes) || next.kind !== 'git' || !(next.connection_id || (restored && next.token_enc))) return null;
-  const same = was.kind === 'git' && was.repo === next.repo && (next.connection_id ?? null) === (was.connection_id ?? null);
+  const same = was.kind === 'git' && was.repo === next.repo && (next.connection_id ?? null) === (was.connection_id ?? null)
+    && (!restored || !next.token_enc || (!!was.token_enc && sameSealed(was.token_enc, next.token_enc)));
   return same ? null : { error: 'an API key bound to an app can use a stored git connection only for the repository that the app has it for', code: 'insufficient_scope', required: 'apps:write' };
 }
