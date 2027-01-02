@@ -72,7 +72,10 @@ export async function admitJobs(tx: Tx, appId: string, source: AppSource, jobs: 
   if (isSite(source)) throw noVm();
   const names = new Set(jobs.map((j) => j.name));
   if (names.size < jobs.length) throw new CronRefused('name_taken', 'two of these cron jobs have the same name');
-  for (const j of jobs) firstDue(j.schedule, j.timezone ?? 'UTC');
+  for (const j of jobs) {
+    try { firstDue(j.schedule, j.timezone ?? 'UTC'); }
+    catch (e) { throw e instanceof CronError ? new CronError(`cron job ${j.name}: ${e.message}`) : e; }
+  }
   for (const o of await jobsOf(tx, appId)) names.add(o.name);
   if (await tooMany(tx, appId, names.size)) throw tooManyJobs();
 }

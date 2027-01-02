@@ -256,6 +256,8 @@ dbTest('a deploy whose jobs cannot be is refused as a whole: no release is queue
       expect([method, r.status, code && r.body.code], JSON.stringify(list)).toEqual([method, status, code]);
     }
   }
+  // Which one it is, is said.
+  expect((await rig.call('POST', `/${a.id}/deploy`, { crons: [NEW, { ...MORE, schedule: '61 * * * *' }] })).body.error).toStartWith('cron job mail: ');
   // An edit that queues no release has nothing for them to go live with, and is not half done. Nor has a stopped app.
   expect((await rig.call('PATCH', `/${a.id}`, { name: 'other', crons: [NEW] })).body.code).toBe('crons_need_release');
   await rig.call('POST', `/${a.id}/stop`);
