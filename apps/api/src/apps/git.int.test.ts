@@ -253,6 +253,113 @@ describe('the commit is of the source that is deployed', () => {
     await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
   });
 
+  /** An app on trunk, live, whose change to another branch `next` did not go live; both branches have moved on since. */
+  async function notThere(how: 'failed' | 'cancelled') {
+    const at = (ref: string) => ({ kind: 'git', repo: `${repo}/repo`, ref }), branch = `next-${how}-${Math.random().toString(36).slice(2, 7)}`;
+    git('checkout', '-q', '-b', branch); const asked = commit('asked for'); git('checkout', '-q', 'trunk');
+    const a = await rig.create('unused', 'there', { source: at('trunk') }), was = (await rig.ended(a.d)).commit.sha;
+    rig.builds.set(`${repo}/repo`, how === 'failed' ? { fail: 'no' } : { ms: 5000 });
+    const d = (await rig.call('PATCH', `/${a.id}`, { source: at(branch) })).body.deployment.id;
+    if (how === 'cancelled') await rig.call('POST', `/${a.id}/deployments/${d}/cancel`);
+    expect((await rig.ended(d)).status).toBe(how);
+    rig.builds.delete(`${repo}/repo`);
+    git('checkout', '-q', branch); const newest = commit('nobody asked for this'); git('checkout', '-q', 'trunk'); commit('nor for this');
+    const edit = async (body: object) => (await rig.call('PATCH', `/${a.id}`, body)).body;
+    const k = (value: string) => ({ env_mode: 'merge', runtime_env: { K: { value } } });
+    /** The release of an answer, once it is live: its commit, its branch, and its K. */
+    const went = async (r: any) => { const d = await rig.ended(r.deployment.id); return [d.status, d.commit.sha, d.source.ref, d.env_snapshot.K?.value]; };
+    const releases = async () => (await pg`SELECT 1 FROM app_deployments WHERE app_id = ${a.id}`).length;
+    const post = async (op: string) => (await rig.call('POST', `/${a.id}/${op}`)).body;
+    /** How many VMs it has, and the range the platform keeps that in, are in no release: an edit of them deploys nothing, whatever source is saved. */
+    const vmsOnly = async () => {
+      const before = await releases(), { current_deployment_id: live } = await rig.app(a.id);
+      for (const body of [{ autoscale: { min: 1, max: 2, cpu: 60 } }, { autoscale: { min: 1, max: 3, cpu: 70 } }, { autoscale: null, replicas: 2 }, { replicas: 1 }]) {
+        const r = await rig.call('PATCH', `/${a.id}`, body);
+        expect([r.status, r.body]).toEqual([200, expect.objectContaining({ ...body, redeploy_queued: false })]);
+        expect(r.body.deployment).toBeUndefined();
+      }
+      expect([await releases(), (await rig.app(a.id)).current_deployment_id]).toEqual([before, live]);
+    };
+    return { a, was, asked, newest, branch, edit, k, went, releases, vmsOnly, post, end: async () => { await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id, 30_000); git('branch', '-q', '-D', branch); } };
+  }
+
+  dbTest('after a change of source that failed, an edit and a start build it again at the same commit, never at a newer one', async () => {
+    const t = await notThere('failed');
+    // A start first: nothing else was edited, and the saved source is what starts.
+    await t.post('stop');
+    expect(await t.went(await t.post('start'))).toEqual(['live', t.asked, t.branch, undefined]);
+    await t.end();
+
+    // The edit can be the repair. It fails once more, and the next one still builds that commit.
+    const u = await notThere('failed');
+    await u.vmsOnly();
+    rig.builds.set(`${repo}/repo`, { fail: 'still no' });
+    expect(await u.went(await u.edit(u.k('1')))).toEqual(['failed', u.asked, u.branch, '1']);
+    rig.builds.delete(`${repo}/repo`);
+    const r = await u.edit(u.k('2'));
+    expect([r.source_not_live, await u.went(r)]).toEqual([undefined, ['live', u.asked, u.branch, '2']]);
+    expect(await u.went(await u.edit({ health_allow_auth: true }))).toEqual(['live', u.asked, u.branch, '2']);
+    await u.end();
+  });
+
+  dbTest('after one that was cancelled they keep the code that is live, and say so; only a deploy takes the saved source', async () => {
+    const t = await notThere('cancelled'), told = { source_not_live: true, hint: expect.stringContaining(`POST /v1/apps/${t.a.id}/deploy`) };
+    // Nothing else was edited: it starts as it was.
+    await t.post('stop');
+    const start = await t.post('start');
+    expect([start.deployment, start]).toEqual([undefined, expect.objectContaining(told)]);
+    expect(await t.releases()).toBe(2);
+
+    const one = await t.edit(t.k('1'));
+    expect(one).toMatchObject({ redeploy_queued: true, source: { ref: t.branch }, ...told });
+    expect(await t.went(one)).toEqual(['live', t.was, 'trunk', '1']);
+    // The same once more, and again, is no edit: the saved source still differs, and that alone deploys nothing.
+    for (let i = 0; i < 2; i++) expect(await t.edit(t.k('1'))).toMatchObject({ redeploy_queued: false, ...told });
+    expect(await t.releases()).toBe(3);
+    // Nor is a name, which is in no release. A setting and a build variable are.
+    expect(await t.edit({ name: 'named' })).toMatchObject({ redeploy_queued: false });
+    expect(await t.went(await t.edit({ health_allow_auth: true }))).toEqual(['live', t.was, 'trunk', '1']);
+    expect(await t.went(await t.edit({ env_mode: 'merge', build_env: { B: { value: '1' } } }))).toEqual(['live', t.was, 'trunk', '1']);
+
+    // Its VM is lost and comes back; then it is edited while it is stopped. Neither is a reason to take the source.
+    await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${(await rig.app(t.a.id)).current_sandbox_id}`;
+    expect(await t.went(await t.post('restart'))).toEqual(['live', t.was, 'trunk', '1']);
+    await t.post('stop');
+    expect(await t.edit(t.k('2'))).toMatchObject({ redeploy_queued: false });
+    const again = await t.post('start');
+    expect(again).toMatchObject(told);
+    expect(await t.went(again)).toEqual(['live', t.was, 'trunk', '2']);
+    // After the lost VM: one that had several is restarted without a release.
+    await t.vmsOnly();
+
+    expect(await t.went(await t.post('deploy'))).toEqual(['live', t.newest, t.branch, '2']);
+    const last = await t.edit(t.k('3'));
+    expect([last.source_not_live, await t.went(last)]).toEqual([undefined, ['live', t.newest, t.branch, '3']]);
+    await t.end();
+  });
+
+  dbTest('the record of a change of source that did not go live is gone: an edit keeps the code that is live', async () => {
+    const t = await notThere('failed');
+    await pg`DELETE FROM app_deployments WHERE app_id = ${t.a.id} AND status = 'failed'`;
+    const r = await t.edit(t.k('1'));
+    expect([r.source_not_live, await t.went(r)]).toEqual([true, ['live', t.was, 'trunk', '1']]);
+    // Another source saved while it is stopped was never tried: the start takes it, whatever came before.
+    await t.post('stop');
+    await t.edit({ source: { kind: 'git', repo: `${repo}/repo`, ref: 'feature/x' } });
+    expect(await t.went(await t.post('start'))).toEqual(['live', git('rev-parse', 'feature/x'), 'feature/x', '1']);
+    await t.end();
+  });
+
+  dbTest('an app that never went live is built again at the commit of its last release', async () => {
+    rig.builds.set(`${repo}/repo`, { fail: 'no' });
+    const a = await rig.create('unused', 'never', { source: { kind: 'git', repo: `${repo}/repo`, ref: 'trunk' } }), asked = (await rig.ended(a.d)).commit.sha;
+    rig.builds.delete(`${repo}/repo`);
+    commit('later');
+    const d = await rig.ended((await rig.call('PATCH', `/${a.id}`, { runtime_env: { K: { value: '1' } } })).body.deployment.id);
+    expect([d.status, d.commit.sha]).toEqual(['live', asked]);
+    await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id, 30_000);
+  });
+
   dbTest('a project is deployed with the commits its apps have: one whose saved source is not live is refused, and the others go', async () => {
     const { sealEnv } = await import('./env'), p = (await rig.call('POST', '/projects', { name: 'code' })).body.id;
     const at = (ref: string) => ({ kind: 'git', repo: `${repo}/repo`, ref });

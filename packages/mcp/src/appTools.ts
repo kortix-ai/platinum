@@ -152,6 +152,9 @@ const RAN = 'Its release command may have run: check what it did before a deploy
 const ranOf = (r: { release_cmd_may_have_run?: true } | null | undefined) => (r?.release_cmd_may_have_run ? { release_cmd_may_have_run: true } : {});
 const ranLines = (r: { release_cmd_may_have_run?: true }) => (r.release_cmd_may_have_run ? [`[This ended a release. ${RAN}]`] : []);
 const ranOut = z.boolean().optional();
+const SOURCE_KEPT = 'the app keeps the code it runs: its saved source is not live. app_deploy with only app_id deploys that';
+const sourceOf = (r: { source_not_live?: true }) => (r.source_not_live ? { source_not_live: true } : {});
+const sourceLines = (r: { source_not_live?: true }) => (r.source_not_live ? [SOURCE_KEPT] : []);
 
 /** Why an app is not running, where its state says more than the code does. */
 const NOT_RUNNING: Readonly<Record<string, string>> = {
@@ -811,7 +814,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
     },
     outputSchema: {
       app_id: z.string(), target: z.string(), set: z.array(z.string()), unset: z.array(z.string()),
-      keys: z.record(z.string(), z.enum(['secret', 'plain'])), deployment: refOut, truncated: z.boolean(),
+      keys: z.record(z.string(), z.enum(['secret', 'plain'])), deployment: refOut, source_not_live: z.boolean().optional(), truncated: z.boolean(),
     },
     annotations: { destructiveHint: true, idempotentHint: false },
   }, async ({ app_id, target, set, unset, wait }, extra) => {
@@ -830,11 +833,12 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       const keys = envKeys(r[field]);
       const lines = [
         `${field} of ${app_id}: ${deployment ? refLine(deployment) : 'no release queued (nothing changed, or the app is stopped)'}`,
+        ...sourceLines(r),
         `set: ${namesLine(setKeys)}`,
         `removed: ${namesLine(unsetKeys)}`,
         `keys now: ${keysLine(keys)}`,
       ];
-      return answer(lines, { app_id, target, set: setKeys, unset: unsetKeys, keys, deployment }, ['keys', 'set', 'unset']);
+      return answer(lines, { app_id, target, set: setKeys, unset: unsetKeys, keys, deployment, ...sourceOf(r) }, ['keys', 'set', 'unset']);
     } catch (e) { return errResult(e, app_id); }
   });
 
@@ -870,14 +874,14 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
     title: 'Stop, start or restart app',
     description: 'stop: the app stops serving until a start or a deploy. start: boots the live release again. restart: a cold restart of the live release.',
     inputSchema: { app_id: appIdSchema, action: z.enum(['stop', 'start', 'restart']) },
-    outputSchema: { app_id: z.string(), action: z.string(), state: z.string(), deployment: refOut, release_cmd_may_have_run: ranOut },
+    outputSchema: { app_id: z.string(), action: z.string(), state: z.string(), deployment: refOut, source_not_live: z.boolean().optional(), release_cmd_may_have_run: ranOut },
     annotations: { destructiveHint: true, idempotentHint: false },
   }, async ({ app_id, action }) => {
     try {
       const r = await client.apps[action](app_id);
       const deployment = refOf(r.deployment);
-      return answer([`${action} ${app_id}: state ${r.state}${deployment ? `; ${refLine(deployment)}` : ''}`, ...ranLines(r)],
-        { app_id, action, state: String(r.state ?? 'unknown'), deployment, ...ranOf(r) });
+      return answer([`${action} ${app_id}: state ${r.state}${deployment ? `; ${refLine(deployment)}` : ''}`, ...sourceLines(r), ...ranLines(r)],
+        { app_id, action, state: String(r.state ?? 'unknown'), deployment, ...sourceOf(r), ...ranOf(r) });
     } catch (e) { return errResult(e, app_id); }
   });
 
@@ -1002,7 +1006,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
         return answer([`deploying ${app_id}: ${refLine(deployment)}`, `[${note}]`],
           { app_id, slug: '', name: null, state: 'unknown', health: 'unknown', url: '', created: false, deployment, env_keys: [] as string[], note }, ['env_keys']);
       }
-      const note = dropsLogin(a.source, app) ? NO_IMAGE_LOGIN : dropsWatchPaths(a.watch_paths, app) ? NO_WATCH_PATHS : app.auto_deploy_paused_by
+      const note = dropsLogin(a.source, app) ? NO_IMAGE_LOGIN : dropsWatchPaths(a.watch_paths, app) ? NO_WATCH_PATHS : (app as { source_not_live?: true }).source_not_live ? SOURCE_KEPT : app.auto_deploy_paused_by
         ? 'deploy-on-push is still paused since a rollback; app_deploy with auto_deploy: true resumes it' : undefined;
       const at = `${app_id} (${app.slug}) at ${urlLine(app)}`;
       return answer([deployment ? `deploying ${at}: ${refLine(deployment)}` : `saved ${given.join(', ')} of ${at}; nothing was deployed`, ...(note ? [`[${note}]`] : [])],

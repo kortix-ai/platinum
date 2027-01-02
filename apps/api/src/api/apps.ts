@@ -28,7 +28,7 @@ import { refusalText } from '../apps/loopback';
 import { capUtf8, execArgv } from '../apps/exec';
 import { MAX_RPC_REPLY_BYTES } from '../invmAgent';
 import {
-  AppGone, PreviewRefused, RestoreRefused, SourceMoving, SourceNotLive, act, alreadyShips, appsBehind, cancelDeploy, cancelPending, commandMayHaveRun, configOf, createApp, deploymentRef, deploymentView, editedSince, liveRelease, makeDue, mountsOf, envBackTo,
+  AppGone, PreviewRefused, RestoreRefused, SourceMoving, SourceNotLive, act, alreadyShips, appsBehind, cancelDeploy, cancelPending, codeOf, commandMayHaveRun, configOf, createApp, deploymentRef, deploymentView, editedSince, liveRelease, makeDue, mountsOf, envBackTo,
   maskSource, mustNotRestore, newestRelease, pendingIds, pendingRelease, queueEdited, rebuild, releaseConfig, restoreLive, sameAs, shipEdit, startsEarly, uploadGone, waitForEnd, wanted, type Acting,
 } from '../apps/deploys';
 import { NOT_SHOWN, logPage, logText, readLog, type Tx } from '../apps/log';
@@ -1273,7 +1273,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (noPort) return c.json(noPort, 400);
       const access = accessEdit(app, body);
       // Only the access was sent, and it is what the app has.
-      if (!access && Object.keys(body).every((k) => k === 'access_mode' || k === 'access_secret')) return { d: null, access };
+      if (!access && Object.keys(body).every((k) => k === 'access_mode' || k === 'access_secret')) return { d: null, access, kept: false };
       const several = severalEdit(app, body);
       if (!several) return c.json(AUTOSCALE_ON, 409);
       const no = await moreVmsRefusal(several.replicas - app.replicas, { ...app, ...size });
@@ -1322,14 +1322,14 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       slept = sleepMinutesOf(app) !== sleepMinutesOf(x.app) && !x.app.stoppedAt && !!x.app.currentSandboxId;
       // Who decides about its VMs is made sure of first: that is where it is written.
       if (slept && sleepMinutesOf(x.app) === 0) { await vmsOf(x.tx, x.app); await markRestarting(x.app.id, x.tx); }
-      if (!Object.keys(body).some((k) => !NOT_IN_RELEASE.has(k) && !(k === 'source' && onlyLogin))) return { d: null, access };
-      const d = await shipEdit(x, auth, moved);
+      if (!Object.keys(body).some((k) => !NOT_IN_RELEASE.has(k) && !(k === 'source' && onlyLogin))) return { d: null, access, kept: false };
+      const { d, kept } = await shipEdit(x, auth, moved);
       // Not shipped yet, but the next release mounts the app's volumes with this edit in it.
       if (!d) await admitAppVolumes(app.orgId, auth, mountsOf(x.app.source, x.app), x.tx);
-      return { d, access };
+      return { d, access, kept };
     });
     if (done instanceof Response) return done;
-    const { d, access } = done;
+    const { d, access, kept } = done, beside = kept ? sourceNotLive(found.id) : {};
     // Access is the proxy's, not a release's: it applies from the next request, and
     // to sockets already open. Before anything else that could fail after the commit.
     if (access) accessChanged(found, APP_ACCESS_CHANGED, ruleOf(access));
@@ -1337,12 +1337,12 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (slept) { await carryOut(found.id); await refreshAppState(found.id); }
     // The deploy worker adds them, or lets those too many finish what they have.
     if (resized) await makeDue(resized);
-    if (!d) return c.json({ ...await currentView(found.id), redeploy_queued: false });
+    if (!d) return c.json({ ...await currentView(found.id), redeploy_queued: false, ...beside });
     if (c.req.query('wait_for_state') === 'live') {
       const end = await ended(c, d);
-      return c.json({ ...await currentView(found.id), redeployed: true, redeploy_queued: true, deployment: { ...deploymentRef(end), error: end.errorMessage } });
+      return c.json({ ...await currentView(found.id), redeployed: true, redeploy_queued: true, deployment: { ...deploymentRef(end), error: end.errorMessage }, ...beside });
     }
-    return c.json({ ...await currentView(found.id), redeploy_queued: true, deployment: deploymentRef(d) });
+    return c.json({ ...await currentView(found.id), redeploy_queued: true, deployment: deploymentRef(d), ...beside });
   }))
 
   .delete('/:id', (c) => refusals(c, async () => {
@@ -1926,22 +1926,26 @@ async function stopApp(c: any): Promise<Response> {
 /** What the monitor is told of an app its owner wants up. A static site is up already: there is no VM to wait for. */
 const comingUp = ({ app, tx }: Acting, cold = false) => (app.currentSandboxId ? markRestarting(app.id, tx, cold) : markLive(tx, { id: app.currentDeploymentId!, appId: app.id }, 0));
 
+/** Beside an answer: what was asked for is done, with the code that is live. */
+const sourceNotLive = (id: string) => ({ source_not_live: true, hint: `The app keeps the code it runs: its saved source is not live, and was not deployed with this. To deploy it: POST /v1/apps/${id}/deploy` });
+
 async function startApp(c: any): Promise<Response> {
   const t = await appOp(c, 'start', async (x, d, auth) => {
     const { stoppedAt } = x.app;
     // Edited while it was stopped: what starts is the app as it is now.
-    const edited = editedSince(d, x.app, x.shared);
+    const code = await codeOf(x), kept = !!code?.kept;
+    const edited = editedSince(d, kept ? { ...x.app, source: d.source } : x.app, x.shared);
     if (!edited) await admitAppVolumes(x.app.orgId, auth, mountsOf(d.source, releaseConfig(d, x.app)), x.tx); // a new release is asked as it is queued
     await x.save({ stoppedAt: null });
     await comingUp(x);
-    return { stoppedAt, next: edited ? await queueEdited(x, auth, d.createdBy) : stoppedAt && await startsEarly(d, x.app, x.tx) ? await restoreLive(x, d, auth) : null };
+    return { stoppedAt, kept, next: edited ? await queueEdited(x, auth, d.createdBy, code) : stoppedAt && await startsEarly(d, x.app, x.tx) ? await restoreLive(x, d, auth) : null };
   });
   if (t instanceof Response) return t;
-  const { app, d, vms, auth, out: { stoppedAt, next } } = t;
-  const deploying = (n: DeploymentRow) => c.json({ id: app.id, op: 'start', state: 'deploying', deployment: deploymentRef(n) }, 202);
+  const { app, d, vms, auth, out: { stoppedAt, next, kept } } = t, beside = kept ? sourceNotLive(app.id) : {};
+  const deploying = (n: DeploymentRow) => c.json({ id: app.id, op: 'start', state: 'deploying', deployment: deploymentRef(n), ...beside }, 202);
   if (next) return deploying(next);
   // A static site has no VM to start: it serves from here on.
-  if (d.siteId) return c.json({ id: app.id, op: 'start', state: await refreshAppState(app.id), sandbox: null });
+  if (d.siteId) return c.json({ id: app.id, op: 'start', state: await refreshAppState(app.id), sandbox: null, ...beside });
   /** Not started after all: stopped as it was, unless anything else was done to the app since this start. */
   const undo = () => act(app.id, async (x) => {
     if (x.app.updatedAt.getTime() !== app.updatedAt.getTime() || await pendingRelease(app.id, x.tx)) return;
@@ -1969,7 +1973,7 @@ async function startApp(c: any): Promise<Response> {
     await undo();
     return c.json({ ...r.body, error: `the app could not be started: ${refusalText(r)}` }, r.status);
   }
-  return c.json({ id: app.id, op: 'start', state: await refreshAppState(app.id), sandbox: starts.find((s) => s.r && !s.failed)?.r!.body ?? { id: app.currentSandboxId, state: 'running' } });
+  return c.json({ id: app.id, op: 'start', state: await refreshAppState(app.id), sandbox: starts.find((s) => s.r && !s.failed)?.r!.body ?? { id: app.currentSandboxId, state: 'running' }, ...beside });
 }
 
 /**

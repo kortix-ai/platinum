@@ -11,7 +11,7 @@ import { Badge } from '@/components/ui/feedback';
 import { Button, type ButtonVariant } from '@/components/ui/button';
 import { Menu, MenuContent, MenuItem, MenuTrigger } from '@/components/ui/menu';
 import {
-  afterDeployHref, appState, appsHref, canRollBack, commitUrl, deploymentState, durationOf, errText, extraUrls, fmtDuration, fromFolder, isActive, parseAppsHash, releaseTitle, RELEASE_MAY_HAVE_RUN,
+  afterDeployHref, appState, appsHref, canRollBack, commitUrl, deploymentState, durationOf, errText, extraUrls, fmtDuration, fromFolder, isActive, parseAppsHash, releaseTitle, RELEASE_MAY_HAVE_RUN, SOURCE_NOT_LIVE,
   shortSha, TRIGGER_LABEL, withAnswer, type App, type AppSource, type AppsRoute, type Deployment, type SkippedPush, type StepStatus, type Tone,
 } from '@/lib/apps';
 
@@ -159,6 +159,7 @@ export function useAppActions(app: Pick<App, 'id' | 'slug' | 'source' | 'auto_de
     try {
       const r = await change(fn, withAnswer);
       if (r?.release_cmd_may_have_run) ui.toast.info(RELEASE_MAY_HAVE_RUN);
+      if (r?.source_not_live) ui.toast.info(SOURCE_NOT_LIVE);
       return r;
     } catch (e) { ui.toast.error(errText(e)); } finally { setBusy(''); }
   };

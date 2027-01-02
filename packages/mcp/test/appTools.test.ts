@@ -101,6 +101,18 @@ describe('app tools: registration', () => {
 });
 
 describe('app tools: environment', () => {
+  it('an edit and a start say that the saved source is not live, and what deploys it', async () => {
+    const said = 'its saved source is not live. app_deploy with only app_id deploys that', kept = { source_not_live: true };
+    const { client, close } = await connect([
+      { method: 'PATCH', path: `/v1/apps/${AID}`, respond: () => ({ json: app({ redeploy_queued: false, ...kept }) }) },
+      { method: 'POST', path: `/v1/apps/${AID}/start`, respond: () => ({ json: { id: AID, op: 'start', state: 'running', ...kept } }) },
+    ]);
+    const env = await callTool(client, 'app_env', { app_id: AID, set: { A: '1' } }), start = await callTool(client, 'app_lifecycle', { app_id: AID, action: 'start' });
+    for (const r of [env, start]) expect([r.content[0].text.includes(said), r.structuredContent]).toEqual([true, expect.objectContaining(kept)]);
+    expect((await callTool(client, 'app_deploy', { app_id: AID, name: 'n' })).structuredContent.note).toContain(said);
+    await close();
+  });
+
   it('app_env sends only the keys named with env_mode merge, without reading the app first, and shows no value', async () => {
     const { m, client, close } = await connect([
       {

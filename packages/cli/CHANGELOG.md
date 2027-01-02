@@ -62,6 +62,8 @@
 ### Changed
 - `--debug` shows no value of `headers` in a request and only the host of a `url`, as either can be a secret.
 - `pt app set --sleep-after` also says that background jobs stop while the app sleeps.
+- `pt app env`, `pt app set` and `pt app start` say when an app keeps the code it runs because its saved source is not live, and how to
+  deploy that.
 
 ## 0.12.0
 

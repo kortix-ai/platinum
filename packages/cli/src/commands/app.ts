@@ -99,6 +99,10 @@ async function queued(ctx: Ctx, args: Record<string, unknown>, app: string, d: D
   if (end.status === 'live') return note(ctx, paint.green('✓') + ` release ${end.seq} is live`);
   throw new CliError(`release ${end.seq} ${end.status}${end.error ? `: ${end.error.message}` : ''}`, end.error?.hint ?? undefined);
 }
+/** An edit and a start leave a source alone whose deploy was cancelled. */
+function saySource(ctx: Ctx, r: { source_not_live?: boolean } | null | undefined, app: string): void {
+  if (r?.source_not_live) note(ctx, paint.yellow('•') + ` the app keeps the code it runs: its saved source is not live. To deploy that: pt app deploy ${app}`);
+}
 /**
  * What ended a deploy can say that its release command had been sent. Said even with -q: it decides whether a database
  * operation is safe to repeat.
@@ -403,6 +407,7 @@ const env = defineCommand({
     // Only what is named is sent, and the API keeps the rest: a list read here first would remove what someone else adds meanwhile.
     const r = await ctx.client.patch(`/v1/apps/${args.id}`, { env_mode: 'merge', runtime_env: sent });
     saySet(ctx, args, fromFile, { runtime_env: sent });
+    saySource(ctx, r, args.id);
     await queued(ctx, args, args.id, r.deployment, 'saved, deploying');
   }),
 });
@@ -465,6 +470,7 @@ const set = defineCommand({
     // these are new ones: the same mounts again keep the secret.
     if (body.volumes && r?.source?.kind === 'git') note(ctx, paint.yellow('•') + ` if this changed the mounts, the push webhook has a new secret: \`pt app get ${args.id}\` shows it, and the repository's webhook needs it`);
     if (body.ports) sayPorts(ctx, r);
+    saySource(ctx, r, args.id);
     if (r?.redeploy_queued) return queued(ctx, args, args.id, r.deployment, 'saved, deploying');
     const now = Object.keys(body).every((k) => ['name', 'project_id', 'replicas', 'autoscale', 'sleep_after_minutes', 'watch_paths', 'access_mode', 'access_secret'].includes(k));
     note(ctx, paint.green('✓') + (now ? ' saved; no redeploy needed' : ' saved; it takes effect with the next deploy'));
@@ -1039,6 +1045,7 @@ function lifecycle(name: string, verb: string, done: string) {
     run: handler(async (ctx, args) => {
       const r = await ctx.client.post(`/v1/apps/${args.id}/${verb}`, {});
       note(ctx, paint.green('✓') + ` ${done} ${args.id}${r?.deployment ? ` (release ${r.deployment.seq} is booting it again)` : ''}`);
+      saySource(ctx, r, args.id);
       warnIfRan(r);
     }),
   });

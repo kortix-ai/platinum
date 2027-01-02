@@ -206,6 +206,8 @@ type QueueOpts = {
   trigger: DeployTrigger;
   createdBy: string | null;
   commit?: DeployCommit | null;
+  /** Another source than the app has saved. */
+  source?: AppSource;
   /** Restore this release: its template or its site, its VM when that still runs, and everything it was made from. */
   restore?: DeploymentRow;
   /** Recorded as a rollback to `restore` (a rebuild of the live release restores it without being one). */
@@ -357,16 +359,37 @@ export const restoreLive = async ({ app, tx, queue }: Acting, d: DeploymentRow, 
 export const rebuild = (appId: string, d: DeploymentRow, by: AuthCtx | null): Promise<DeploymentRow | null> =>
   act(appId, async (x) => (x.app.stoppedAt || x.app.currentDeploymentId !== d.id ? null : restoreLive(x, d, by)), { preview: true });
 
+/** The code that an edited app is deployed with. `kept`: that of the live release, and the app's saved source is not live. */
+type Code = { source: AppSource; commit: DeployCommit | null; kept: boolean };
 /**
- * A release of the app as it was edited. The same code as before: an edited
- * variable must not also ship whatever the branch holds now. Another source is
- * at its own branch's commit.
+ * The code for a release of the app as it was edited, which is never newer than what was deployed before: an edited variable
+ * must not also ship whatever the branch holds now. A saved source that did not go live has a release that tried. That one
+ * failed: the same commit again, as the edit can be the repair. It was cancelled: what is live stays, until somebody deploys
+ * the source. Null when no release tried it: it was saved while the app was stopped.
  */
-export async function queueEdited(x: Acting, by: AuthCtx, createdBy: string | null, moved = false): Promise<DeploymentRow> {
-  const base = moved ? null : await baseRelease(x.app, x.tx);
-  return base && sameSource(base.source, x.app.source) ? x.queue({ by, trigger: 'env', createdBy, commit: base.commit })
-    : x.queue({ by, trigger: 'manual', createdBy, commit: await x.commitOf(x.app.source) });
+export async function codeOf({ app, tx }: Acting): Promise<Code | null> {
+  const base = await baseRelease(app, tx);
+  if (!base) return null;
+  if (sameSource(base.source, app.source)) return { source: app.source, commit: base.commit, kept: false };
+  const tried = await lastTry(app, tx);
+  if (tried && (tried.status === 'failed' || !app.currentDeploymentId)) return { source: app.source, commit: tried.commit, kept: false };
+  return tried?.status === 'cancelled' ? kept(base) : null;
 }
+const kept = (d: DeploymentRow): Code => ({ source: d.source, commit: d.commit, kept: true });
+/** The newest release of the source that the app has saved, if that was not saved after it. */
+async function lastTry(app: AppRow, tx: Tx): Promise<DeploymentRow | null> {
+  const rows = await tx.select().from(appDeployments).where(eq(appDeployments.appId, app.id)).orderBy(desc(appDeployments.seq)).limit(200);
+  for (const d of rows) {
+    if (sameSource(d.source, app.source)) return d;
+    // These go on with the code that was live and say nothing of what was saved: an edit, and a lost VM brought back.
+    if (d.trigger !== 'env' && !(d.restoreOf && !d.rollbackOf)) return null;
+  }
+  return null;
+}
+
+/** A release of the app as it was edited, with this code (codeOf); null = the commit that its source's branch holds now. */
+export const queueEdited = async (x: Acting, by: AuthCtx, createdBy: string | null, code: Code | null): Promise<DeploymentRow> =>
+  (code ? x.queue({ by, trigger: 'env', createdBy, source: code.source, commit: code.commit }) : x.queue({ by, trigger: 'manual', createdBy, commit: await x.commitOf(x.app.source) }));
 
 /**
  * Whether the app's newest release is this commit with everything the app says now, and is on its way or serving:
@@ -408,11 +431,21 @@ export async function catchUp(x: Acting, id: string, by: AuthCtx): Promise<Deplo
 
 export const isRelease = async (id: string): Promise<boolean> => (await db.select({ id: appDeployments.id }).from(appDeployments).where(eq(appDeployments.id, id))).length > 0;
 
-/** Queue what an edit made of the app, unless its newest release is that already; null = nothing to ship, or not yet. */
-export async function shipEdit(x: Acting, by: AuthCtx, moved: boolean): Promise<DeploymentRow | null> {
+/**
+ * Queue what an edit made of the app, unless its newest release is that already; `d` null = nothing to ship, or not yet.
+ * `kept`: the saved source is not live, and was not deployed with this.
+ */
+export async function shipEdit(x: Acting, by: AuthCtx, moved: boolean): Promise<{ d: DeploymentRow | null; kept: boolean }> {
   const last = await newestRelease(x.app.id, x.tx);
   // An app that never deployed waits for its first deploy; a stopped one for its start.
-  return last && !x.app.stoppedAt && editedSince(last, x.app, x.shared) ? queueEdited(x, by, by.userId ?? null, moved) : null;
+  if (!last || x.app.stoppedAt) return { d: null, kept: false };
+  const live = await liveRelease(x.app, x.tx);
+  // While an app runs, a change of its source makes a release. None is there any more: that was long ago, and what its
+  // branch holds now is not for an edit to ship. An image or an upload has no such commit.
+  const code = moved ? null : await codeOf(x) ?? (live && x.app.source.kind === 'git' ? kept(live) : null);
+  // With the saved source left out, or each edit would differ from what runs, also one that changes nothing.
+  const edited = editedSince(last, code?.kept ? { ...x.app, source: last.source } : x.app, x.shared);
+  return { d: edited ? await queueEdited(x, by, by.userId ?? null, code) : null, kept: !!code?.kept };
 }
 
 /** Where the app answers: at the first of its custom domains that serves, else at its own address. */
@@ -426,7 +459,7 @@ async function addressOf(g: Pick<Tx, 'select'>, app: AppRow): Promise<string | u
 /** The number is taken under the app's lock, so two deploys in the same instant get two. */
 async function queue(tx: Tx, g: Tx, app: AppRow, shared: Shared, o: QueueOpts): Promise<DeploymentRow> {
   if (o.restore && await mustNotRestore(o.restore, app, tx)) throw new RestoreRefused();
-  const made = o.restore ? madeOfRelease(o.restore, app) : madeOfApp(app, shared);
+  const made = o.restore ? madeOfRelease(o.restore, app) : madeOfApp(o.source ? { ...app, source: o.source } : app, shared);
   await admitAppVolumes(app.orgId, o.by, mountsOf(made.source, made.config), tx);
   const commit = o.commit ?? null;
   const last = await newestRelease(app.id, tx);
