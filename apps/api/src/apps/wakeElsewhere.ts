@@ -6,7 +6,7 @@
 // another host, and an edge may only see its own host's. So the control plane asks here, as that host would: the same
 // route judges the app, its credit and its limits, and starts the VM elsewhere from the copy stored when it fell
 // asleep. Without such a copy it refuses, and the app is given a new VM once its host is given up.
-import { and, eq, isNull } from 'drizzle-orm';
+import { and, eq, isNull, sql } from 'drizzle-orm';
 import { DEFAULT_RESUME_MS, isDeadState, REFUSED_COOLDOWN_MS } from '../../../edge/src/autoResume';
 import type { AuthCtx } from '../auth';
 import { db } from '../db/client';
@@ -48,18 +48,23 @@ function begin(id: string): Promise<boolean> {
 /** null once it runs, else why it does not. */
 async function attempt(id: string): Promise<string | null> {
   const by = Date.now() + DEFAULT_RESUME_MS;
-  const row = async () => (await db.select({ state: sandboxes.state, hostId: sandboxes.hostId }).from(sandboxes)
+  const row = async () => (await db.select({ state: sandboxes.state, hostId: sandboxes.hostId, moved: sql<string | null>`${sandboxes.metadata}->>'migratingSince'` }).from(sandboxes)
     .where(and(eq(sandboxes.id, id), isNull(sandboxes.deletedAt))).limit(1))[0];
   const { sandboxesRoute } = await import('../api/sandboxes');
-  const asHost = { role: 'host', hostId: (await row())?.hostId } as AuthCtx;
+  const was = await row(), asHost = { role: 'host', hostId: was?.hostId } as AuthCtx;
   // It can take longer than a visitor waits: it lets a stop, or the upload of the copy, finish first.
   const r = await Promise.race([loopback(sandboxesRoute, asHost, 'POST', `/${id}/resume`), Bun.sleep(DEFAULT_RESUME_MS)]);
   // One already under way is waited for like our own.
   if (r && r.status >= 400 && r.body?.code !== 'in_progress') return `not woken (${r.status} ${r.body?.code ?? ''}): ${refusalText(r)}`;
+  let moving = false;
   while (Date.now() < by) {
     const vm = await row();
     if (vm?.state === 'running') return null;
     if (!vm || isDeadState(vm.state)) return `not woken: it is ${vm?.state ?? 'gone'}`;
+    // A good move passes `stopped` twice: on its own host before it begins, which writes `migratingSince` (migration.ts),
+    // and on the other one once it is there. On its own after it began, it failed.
+    moving ||= vm.state === 'migrating' || vm.moved !== was?.moved;
+    if (moving && vm.state === 'stopped' && vm.hostId === was?.hostId) return 'not woken: the move to another host failed';
     await waitForSandboxEvent(id, SANDBOX_STATE_BACKSTOP_MS);
   }
   return 'still not running';

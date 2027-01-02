@@ -329,6 +329,21 @@ describe('a visit to an app that sleeps on a host which will not start it again'
     return { go: () => { rig.dark.delete(other); } };
   };
 
+  dbTest('the move to the other host fails: those who wait are told then, and not after half a minute', async () => {
+    const a = await sleeps();
+    await silent(); rig.dark.add(other);
+    const visitors = [1, 2, 3].map(() => rig.visit(a.slug));
+    await onItsWay(a.vm);
+    const start = Date.now();
+    await rig.until('the move to fail', async () => {
+      await pg`UPDATE host_commands SET status = 'failed', error_message = 'no room' WHERE sandbox_id = ${a.vm} AND status IN ('pending', 'in_progress')`;
+      return (await vmRow(a.vm)).state === 'stopped';
+    });
+    expect((await Promise.all(visitors)).map((v) => v.status)).toEqual([503, 503, 503]);
+    expect(Date.now() - start).toBeLessThan(10_000);
+    expect([(await vmRow(a.vm)).host_id, await told(a.vm, 'sandbox.start')]).toEqual([rig.host, []]);
+  });
+
   dbTest('its name is another app\'s by the time it runs: that one gets nothing of the visit, whoever it belongs to', async () => {
     const { K, cfgJson, setConfig } = await import('../config'), overrides = cfgJson<any>(K.ORG_OVERRIDES);
     const srv = await serveAppSockets(), stranger = await makeOrg(pg), templateId = await makeTemplate(pg), b = `app_${ulid()}`;
