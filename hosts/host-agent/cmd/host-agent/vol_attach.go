@@ -2422,6 +2422,15 @@ type volPauseState struct {
 	// notFrozen are read/write mounts whose guest could not be frozen: no
 	// commit holds what the memory image expects of them.
 	notFrozen map[string]bool
+	// flushes are the final commits beginFlush started, by mount id: finish
+	// takes each one's answer instead of asking again.
+	flushes map[string]chan volFlushAnswer
+}
+
+// volFlushAnswer is one mount's final commit at stop, as Flush answered it.
+type volFlushAnswer struct {
+	res vold.CommitResult
+	err error
 }
 
 // volSandboxMounts lists the sandbox's open mounts. A sandbox this agent
@@ -2542,26 +2551,74 @@ func volQuiesceForPause(sandboxID string) *volPauseState {
 		s.gates = append(s.gates, release)
 		ready = append(ready, i)
 	}
+	// The freezes run side by side: each one waits on its guest's sync of
+	// that filesystem, so one after another a stop with three mounts paid
+	// three syncs, and the first mount frozen sat longest toward its hold.
+	frozen := make([]bool, len(s.mounts))
+	var wg sync.WaitGroup
 	for _, i := range ready {
-		m := s.mounts[i]
-		// The pull a gate waited for (a resume's catch-up, typically) moved
-		// the mount to its next generation: freezing the one listed before
-		// the wait found no such mount, and the memory image was thrown away.
-		if cur, ok := volCurrentMount(c, m); ok {
-			m = cur
-			s.mounts[i] = cur
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			m := s.mounts[i]
+			// The pull a gate waited for (a resume's catch-up, typically) moved
+			// the mount to its next generation: freezing the one listed before
+			// the wait found no such mount, and the memory image was thrown away.
+			if cur, ok := volCurrentMount(c, m); ok {
+				m = cur
+				s.mounts[i] = cur
+			}
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			ok, err := c.Freeze(ctx, m.MountID, m.Generation)
+			cancel()
+			if err != nil || !ok {
+				log.Printf("[host-agent] %s: volume %s could not be frozen for stop (%v); its memory image will not be resumed", sandboxID, m.MountID, err)
+				return
+			}
+			frozen[i] = true
+		}()
+	}
+	wg.Wait()
+	for _, i := range ready {
+		if frozen[i] {
+			s.frozen = append(s.frozen, s.mounts[i])
+		} else {
+			s.notFrozen[s.mounts[i].MountID] = true
 		}
-		ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		frozen, err := c.Freeze(ctx, m.MountID, m.Generation)
-		cancel()
-		if err != nil || !frozen {
-			log.Printf("[host-agent] %s: volume %s could not be frozen for stop (%v); its memory image will not be resumed", sandboxID, m.MountID, err)
-			s.notFrozen[m.MountID] = true
-			continue
-		}
-		s.frozen = append(s.frozen, m)
 	}
 	return s
+}
+
+// beginFlush starts the final commit of every frozen read/write mount, for a
+// stop whose guest will not run again: the epochs the pause froze are what
+// the memory image expects, and committing them reads nothing from the VM.
+// So they run while the hypervisor pauses, snapshots and is torn down,
+// instead of after; finish takes their answers. A stop given up after this
+// resumes the guest, and the commits it started land like any other.
+func (s *volPauseState) beginFlush() {
+	if s == nil {
+		return
+	}
+	c := volClient()
+	if c == nil {
+		return
+	}
+	// Only the frozen ones: a mount the pause could not freeze (mid-pull,
+	// mid-sync) is flushed by finish, with the VM down, as before.
+	s.flushes = map[string]chan volFlushAnswer{}
+	for _, m := range s.frozen {
+		if m.ReadOnly {
+			continue
+		}
+		ch := make(chan volFlushAnswer, 1)
+		s.flushes[m.MountID] = ch
+		go func() {
+			ctx, cancel := context.WithTimeout(context.Background(), volTeardownBudget)
+			defer cancel()
+			res, err := c.Flush(ctx, m.MountID, m.Generation)
+			ch <- volFlushAnswer{res: res, err: err}
+		}()
+	}
 }
 
 // volCurrentMount is m as vold has it now (its current generation).
@@ -2637,7 +2694,18 @@ func (s *volPauseState) finish(snapDir string) []map[string]any {
 			portable, flushed = false, false
 		}
 		if !m.ReadOnly && c != nil {
-			res, err := c.Flush(flushCtx, m.MountID, m.Generation)
+			var res vold.CommitResult
+			var err error
+			if ch, ok := s.flushes[m.MountID]; ok {
+				select {
+				case a := <-ch:
+					res, err = a.res, a.err
+				case <-flushCtx.Done():
+					err = flushCtx.Err()
+				}
+			} else {
+				res, err = c.Flush(flushCtx, m.MountID, m.Generation)
+			}
 			if err != nil {
 				portable, flushed = false, false
 				log.Printf("[host-agent] %s: final commit of %s at stop: %v", s.sandboxID, m.MountID, err)
