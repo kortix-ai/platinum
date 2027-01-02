@@ -344,7 +344,7 @@ async function endVm(run: CronRunRow): Promise<number | null> {
   const wait = run.finishedAt && Date.now() - run.finishedAt.getTime() > CRON.stuckMs ? CRON.stuckEveryMs : CRON.pollMs;
   if (run.sandboxId) {
     try {
-      if ((await on.vmState(run.sandboxId)).state !== 'gone') await on.deleteVm({ orgId: run.orgId, createdBy: null, config: null }, run.sandboxId);
+      if ((await on.vmState(run.sandboxId)).state !== 'gone') await on.deleteVm({ orgId: run.orgId, createdBy: null, config: null }, run.sandboxId, false, true);
       const end = await on.endOfDeleted(run.sandboxId);
       if (end === 'failed') await on.deleteAgain(run.sandboxId);
       if (end !== 'ended' && !(end === 'no word' && await pastLimit(run))) return wait;

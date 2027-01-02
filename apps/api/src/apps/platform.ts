@@ -32,7 +32,7 @@ import { probeAppVm, type AppProbe } from '../sandboxProxy';
 import type { KeepApart } from '../scheduler';
 import { GitHubError } from '../github/client';
 import { decrypt } from '../secrets';
-import { chargedTo } from './charges';
+import { APP_CRON_KEY, chargedTo } from './charges';
 import { heldAs } from './deploys';
 import { decryptEnv, secretNames } from './env';
 import { GitHubWait, connectionToken, repoToken, type AppRepo } from './github';
@@ -236,20 +236,24 @@ const makeVm = (app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, vm: NewVm): P
     return !!held && vm.record(tx, sandboxId);
   } });
 
-/** `noKey`: what owns it refuses a second one by itself (`record`), so no row is kept for the key, which nothing deletes for a day. */
-type NewVm = { key: string; noKey?: boolean; body: Record<string, unknown>; refusedAs: 'boot_failed' | 'release_failed'; keepApart?: KeepApart; record: RecordOwner };
+/**
+ * `cron`: it is for a run of this job. The run's row refuses a second one by itself (`record`) and is its history: so no row
+ * is kept for the key, which nothing deletes for a day, and none is written to the audit log (charges.ts unaudited).
+ */
+type NewVm = { key: string; cron?: string; body: Record<string, unknown>; refusedAs: 'boot_failed' | 'release_failed'; keepApart?: KeepApart; record: RecordOwner };
 /** Make a VM of the app, or find the one made under `key`. Nothing is made where `record`, in the transaction that makes it, says no. */
 async function bootVm(app: AppRow, auth: AuthCtx, vm: NewVm): Promise<string> {
   const { sandboxesRoute } = await import('../api/sandboxes');
   const r = await loopback(sandboxesRoute, auth, 'POST', '/', {
-    headers: vm.noKey ? {} : { 'idempotency-key': vm.key },
+    auditedBySender: !!vm.cron,
+    headers: vm.cron ? {} : { 'idempotency-key': vm.key },
     body: vm.body,
     vars: {
       // Its writable mounts are only of shared volumes, for as long as the VM exists:
       // the app's other VMs, and the live release's, can hold them too.
       sharedWrites: true,
       // Whose VM it is, for its charges. Not in the body: there it would be one caller's word.
-      appMarks: chargedTo(app),
+      appMarks: { ...chargedTo(app), ...(vm.cron ? { [APP_CRON_KEY]: vm.cron } : {}) },
       // It is asked for until there is room: one row for the whole wait, or they push the organization's own out of its audit log.
       noRoomAuditId: `aud_${vm.key}`,
       keepApart: vm.keepApart,
@@ -461,7 +465,7 @@ export const platform = {
 
   /** Boot the VM of a cron job's run. The run names it from the moment it exists, and none is made for one that has its VM, that is over, or that another has taken. */
   createCronVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, run: CronRunRow): Promise<string> {
-    return bootVm(app, releaseAuth({ ...d, createdBy: run.createdBy }, cfg), { key: `app-cron-${run.id}`, noKey: true, body: cronVmCreateBody(app, d, cfg, run), refusedAs: 'boot_failed', record: async (tx, sandboxId) =>
+    return bootVm(app, releaseAuth({ ...d, createdBy: run.createdBy }, cfg), { key: `app-cron-${run.id}`, cron: run.cronId, body: cronVmCreateBody(app, d, cfg, run), refusedAs: 'boot_failed', record: async (tx, sandboxId) =>
       (await tx.update(appCronRuns).set({ sandboxId })
         .where(and(eq(appCronRuns.id, run.id), eq(appCronRuns.claim, run.claim), eq(appCronRuns.status, 'running'), isNull(appCronRuns.sandboxId))).returning({ id: appCronRuns.id })).length > 0,
     });
@@ -657,12 +661,12 @@ export const platform = {
   programEnded: (sandboxId: string, upS: number): Promise<boolean> => programEnded(sandboxId, upS),
 
   /** Delete a release's VM. Throws until it is gone, so the caller tries again. `wait`: up to 3 s, until its last lines are read. */
-  async deleteVm(d: Pick<DeploymentRow, 'orgId' | 'createdBy' | 'config'>, sandboxId: string, wait = false): Promise<void> {
+  async deleteVm(d: Pick<DeploymentRow, 'orgId' | 'createdBy' | 'config'>, sandboxId: string, wait = false, auditedBySender = false): Promise<void> {
     const last = lastLines(sandboxId);
     if (wait) await last;
     const { sandboxesRoute } = await import('../api/sandboxes');
     // DESTROY(app-retire-vm): a release that was replaced, failed, cancelled, or whose app the owner deleted.
-    const r = await loopback(sandboxesRoute, releaseAuth(d), 'DELETE', `/${sandboxId}`);
+    const r = await loopback(sandboxesRoute, releaseAuth(d), 'DELETE', `/${sandboxId}`, { auditedBySender });
     if (r.status >= 400 && r.status !== 404) throw new Error(`VM ${sandboxId}: ${refusalText(r)}`);
   },
 

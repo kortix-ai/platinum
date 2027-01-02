@@ -28,7 +28,7 @@ const standIn = () => cron.__setCronPlatformForTests({
   startCmd: async (sandboxId, cmd, timeoutMs, name) => { sent.push({ sandboxId, cmd, timeoutMs }); names.push(name!); return startCmd(sandboxId); },
   findCmd: async (_, name) => inVm.get(name) ?? null,
   cmdEnd: async () => plan(),
-  deleteVm: async (d, id, wait) => { if (refuses) throw new Error(refuses); return (await import('./platform')).platform.deleteVm(d, id, wait); },
+  deleteVm: async (...of) => { if (refuses) throw new Error(refuses); return (await import('./platform')).platform.deleteVm(...of); },
 });
 const TUNED = { pollMs: 40, closeMs: 30_000, everyMs: 5_000, leaseMs: 60_000, lateMs: 300_000, bootMaxMs: 600_000, graceMs: 120_000, keepRuns: 50, perProcess: 50, perProcessEnding: 25, batch: 50, perPass: 500, putOffMs: 30_000, stuckMs: 600_000, stuckEveryMs: 60_000 };
 
@@ -357,6 +357,29 @@ describe('a cron job', () => {
     const over = { ...run!, id: `crr_${ulid()}` };
     await pg`INSERT INTO app_cron_runs (id, cron_id, app_id, org_id, status, scheduled_at, timeout_s) VALUES (${over.id}, ${'crn_over' + over.id}, ${a.id}, ${rig.org}, 'cancelled', now(), 300)`;
     await expect(platform.createCronVm(app!, d!, releaseConfig(d!, app!), over)).rejects.toBeInstanceOf(VmNotWanted);
+    await cron.driveRuns();
+    await remove(a.id);
+  });
+
+  dbTest('leaves the audit log as it is, however often it runs; what a person does to its VM is written there', async () => {
+    const a = await live();
+    const id = await job(a.id);
+    const { flushAudit } = await import('../audit');
+    const log = async () => { await flushAudit(); return (await pg`SELECT id, action, resource_id FROM audit_events WHERE org_id = ${rig.org} ORDER BY id`).map((e) => ({ ...e })); };
+    const before = await log();
+    for (let i = 0; i < 4; i++) { await dueAgain(id); await beat(); }
+    plan = () => ({ exitCode: 1, timedOut: false, output: '' });
+    await dueAgain(id); await beat();
+    const ran = await runs(id);
+    expect(ran.map((r) => [r.status, r.look_at, !!r.sandbox_id])).toEqual([...Array(4).fill(['succeeded', null, true]), ['failed', null, true]]);
+    expect(await log()).toEqual(before);
+    // By hand: its VM deleted while the command runs.
+    await dueAgain(id); await letGo(id);
+    const vm = (await runs(id)).at(-1)!.sandbox_id;
+    const { sandboxesRoute } = await import('../api/sandboxes'), { loopback } = await import('./loopback');
+    expect((await loopback(sandboxesRoute, { orgId: rig.org, apiKeyId: null, role: 'org' } as any, 'DELETE', `/${vm}`)).status).toBeLessThan(300);
+    expect((await log()).slice(before.length)).toMatchObject([{ action: 'sandbox.delete', resource_id: vm }]);
+    await pg`UPDATE app_cron_runs SET look_at = now() WHERE cron_id = ${id} AND look_at IS NOT NULL`;
     await cron.driveRuns();
     await remove(a.id);
   });
