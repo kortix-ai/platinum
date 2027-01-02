@@ -381,10 +381,14 @@ func (r *Relay) reconnect() net.Conn {
 
 // attach makes conn current, first resending every request the server did
 // not acknowledge, in order. Writers are held off meanwhile, so nothing new
-// overtakes them.
+// overtakes them. Not once the relay has failed: nobody would close conn
+// (fail), and Close would wait for its reader for ever.
 func (r *Relay) attach(conn net.Conn) bool {
 	r.wmu.Lock()
 	defer r.wmu.Unlock()
+	if r.stopped() {
+		return false
+	}
 	r.rmu.Lock()
 	pending := make([]retainedReq, len(r.retained))
 	copy(pending, r.retained)

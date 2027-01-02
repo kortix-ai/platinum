@@ -340,7 +340,7 @@ func vmScopeArgsCap(unitName string, cpu, cpuMax, ramMb int) []string {
 	args := []string{
 		"--scope", "--quiet", "--collect",
 		"--unit=" + unitName,
-		"--slice=pt-vms.slice",
+		"--slice=" + vmSliceOfUnit(unitName), // build_vm.go: a build VM's is the builds'
 		// Stopped only after the agent when the host goes down (stop order is
 		// the reverse of Before=): a hot-paused VM's memory is in it alone, and
 		// the agent spills it on its way out (hot_pause.go
@@ -369,6 +369,10 @@ func vmScopeArgsCap(unitName string, cpu, cpuMax, ramMb int) []string {
 	}
 	return args
 }
+
+// preflightVM stands for the VM in the name of the scope that the check below makes. No
+// hypervisor in it serves a VM (scopeVM).
+const preflightVM = "preflight"
 
 // verifyLaunchScopeAccepted proves the local systemd ACCEPTS the exact systemd-run
 // --scope property set launchCH uses for a real VM, by running that arg set against
@@ -420,7 +424,7 @@ func verifyLaunchScopeAccepted() error {
 		}
 		return nil
 	}
-	unit := fmt.Sprintf("pt-vm-preflight-%d", time.Now().UnixNano())
+	unit := fmt.Sprintf("pt-vm-%s-%d", preflightVM, time.Now().UnixNano())
 	// A representative 1 vCPU / 512 MiB spec exercises every property NAME/format the
 	// real path uses (incl. the ramMb>0 Memory* branch) — and the names/format are
 	// exactly what systemd validates, independent of the numeric values.

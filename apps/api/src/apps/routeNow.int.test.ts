@@ -12,15 +12,24 @@ const rig = new Rig(pg);
 beforeAll(async () => {
   if (!DB_READY) return;
   await rig.up();
-  Object.assign((await import('./worker')).TUNING, { pollMs: 60, drainMs: 1500, healthMaxMs: 1500, leaseMs: 3000 });
+  const worker = await import('./worker');
+  Object.assign(worker.TUNING, { pollMs: 60, drainMs: 1500, healthMaxMs: 1500, leaseMs: 3000 });
+  worker.__setAppsPauseForTests(stand);
 });
 afterAll(async () => { if (DB_READY) await rig.down(); await pg.end(); });
 
-/** The release, the moment it went live. Not ?wait_for_state: that looks once a second, which is as long as a route is kept. */
+/** The releases whose worker went on from the write that made them, or another of their VMs, serve. */
+const serves = new Set<string>();
+/** It stands still there for longer than a visit takes, so that nothing it does later hides a route that this write left behind. */
+const stand = async (at: string, d: { id: string }) => { if (at === 'switch:done' || at === 'vm:serves') { serves.add(d.id); await Bun.sleep(100); } };
+/**
+ * The release, the moment it went live. The database shows that a little earlier than its worker, here, goes on from the
+ * write. Not ?wait_for_state: that looks once a second, which is as long as a route is kept.
+ */
 async function live(id: string): Promise<any> {
   for (;;) {
     const d = await rig.release(id);
-    if (d.status === 'live') return d;
+    if (d.status === 'live' && serves.has(id)) return d;
     expect(d.status).not.toBe('failed');
     await Bun.sleep(2);
   }
@@ -60,12 +69,15 @@ dbTest('visitors who ask while the switch is being written do not keep the relea
   await visited(a.slug, async () => {
     // The URL has moved, and nobody else can see it yet.
     let seen = 0;
-    pauseAt(async (at) => { if (at === 'switch:moved') { await Bun.sleep(200); if ((await rig.visit(a.slug)).body === `sandbox ${v1.sandbox_id}`) seen++; } });
+    pauseAt(async (at, d) => {
+      if (at === 'switch:moved') { await Bun.sleep(200); if ((await rig.visit(a.slug)).body === `sandbox ${v1.sandbox_id}`) seen++; }
+      await stand(at, d);
+    });
     try {
       const v2 = await live((await rig.call('POST', `/${a.id}/deploy`, { source: { kind: 'image', image: 'web:2' } })).body.deployment.id);
       expect((await rig.visit(a.slug)).body).toBe(`sandbox ${v2.sandbox_id}`);
       expect(seen).toBe(1);
-    } finally { pauseAt(null); }
+    } finally { pauseAt(stand); }
   });
 });
 
@@ -151,11 +163,11 @@ dbTest('an app that lost its VMs says that it will be back, and is, for the very
           expect([replicas, r.status, r.headers.get('retry-after')]).toEqual([replicas, 503, '5']);
           expect(await r.text()).toContain('This app is not available right now');
         }
+        serves.clear();
         await monitorPass();
         for (;;) {
-          const [vm] = (await serving()).filter((id) => !lost.includes(id));
-          if (vm && replicas > 1) break;
-          if (vm && (await rig.app(a.id)).current_sandbox_id === vm) break;
+          const [vm] = (await serving()).filter((id) => !lost.includes(id)), app = await rig.app(a.id);
+          if (vm && serves.has(app.current_deployment_id) && (replicas > 1 || app.current_sandbox_id === vm)) break;
           await Bun.sleep(2);
         }
         for (const host of [appHost(a.slug), own]) expect([replicas, host, (await get(host)).status]).toEqual([replicas, host, 200]);

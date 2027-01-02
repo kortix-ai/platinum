@@ -40,16 +40,15 @@ func (l *L1) EnsureMany(ctx context.Context, org string, shas []string, fetch fu
 			res[i].Local = true
 			continue
 		}
-		l.mu.Lock()
-		if o := l.flight[key]; o != nil {
+		c := &l1Call{done: make(chan struct{}), batch: true, since: time.Now()}
+		if o, landed := l.claim(key, c); landed {
+			res[i].Local = true
+		} else if o != nil {
 			others[i] = o
 		} else {
-			c := &l1Call{done: make(chan struct{}), batch: true, since: time.Now()}
-			l.flight[key] = c
 			calls[i] = c
 			mine = append(mine, i)
 		}
-		l.mu.Unlock()
 	}
 
 	var mu sync.Mutex
