@@ -556,3 +556,29 @@ dbTest('a start of a template sandbox refuses while its last writes are unsaved,
   const [m] = await pg`SELECT generation, state FROM volume_mounts WHERE id = ${moved.workMount}`;
   expect([m!.generation, m!.state]).toEqual([1, 'parked']);
 });
+
+dbTest('a start that is taken back before it queued its command does not keep the volume: a later start opens it', async () => {
+  auth = keyAuth(null);
+  const { T, workMount } = await templateBox('stopped', 'parked');
+  const disk = async () => { const [m] = await pg`SELECT state, generation FROM volume_mounts WHERE id = ${workMount}`; return [m!.state, m!.generation]; };
+  const refuse = `taken_back_${process.pid}`;
+  await pg.unsafe(`CREATE FUNCTION ${refuse}() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN RAISE EXCEPTION 'not now'; END $$`);
+  // The host answers what it still holds of a mount: nothing of this one.
+  const answers = setInterval(() => void pg`UPDATE host_commands SET status = 'done', finished_at = now(), result = '{"known": false, "onDisk": []}'
+    WHERE host_id = ${HOST} AND op = 'volume.status' AND status = 'pending'`.catch(() => {}), 50);
+  try {
+    await pg.unsafe(`CREATE TRIGGER ${refuse} BEFORE INSERT ON host_commands FOR EACH ROW WHEN (NEW.sandbox_id = '${T}') EXECUTE FUNCTION ${refuse}()`);
+    let r = await post(`/v1/sandboxes/${T}/start`);
+    expect([r.status, r.body?.code], JSON.stringify(r.body)).toEqual([503, 'start_enqueue_failed']);
+    expect(await disk()).toEqual(['pending', 2]);
+    await pg.unsafe(`DROP TRIGGER ${refuse} ON host_commands`);
+    await pg`UPDATE volume_mounts SET updated_at = now() - interval '3 minutes' WHERE id = ${workMount}`;
+    r = await post(`/v1/sandboxes/${T}/start`);
+    expect(r.status, JSON.stringify(r.body)).toBeLessThan(300);
+    expect(await disk()).toEqual(['pending', 3]);
+    expect((await pg`SELECT op FROM host_commands WHERE sandbox_id = ${T}`).map((c: any) => c.op)).toEqual(['sandbox.start']);
+  } finally {
+    clearInterval(answers);
+    await pg.unsafe(`DROP FUNCTION ${refuse}() CASCADE`);
+  }
+}, 60_000);
