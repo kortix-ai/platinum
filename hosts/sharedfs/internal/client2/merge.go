@@ -23,9 +23,10 @@ package client2
 //     them over the chunk current at commit, so there is no base to be stale
 //     against and nothing is fetched, re-hashed or resent;
 //   - the file's lock is released while the publish is out: writes continue
-//     (each chunk remembers its last write, so a chunk written again meanwhile
-//     stays dirty with only its new ranges), reads continue (their fill keeps
-//     the ranges in flight too);
+//     (a chunk written again meanwhile stays dirty with only its new ranges,
+//     and the next publish takes it once this one is done: a chunk is in one
+//     publish at a time, or an older one that is late would lay its bytes over
+//     newer ones), reads continue (their fill keeps the ranges in flight too);
 //   - a file written by many writers is published in the background once it
 //     holds mergeKick dirty chunks, a batch of the chunks not written for
 //     mergeCold, so a close finds little left and no publish is huge.
@@ -36,8 +37,10 @@ package client2
 // uses the classic publish for good.
 
 import (
+	"bytes"
 	"errors"
 	"io"
+	"slices"
 	"sort"
 	"sync"
 	"syscall"
@@ -56,7 +59,7 @@ const (
 // mergeOK: the next publish of fd may be a merge publish. fd.mu held.
 func (fd *fileData) mergeOK() bool {
 	c := fd.c
-	return fd.unk == nil && !fd.appendOnly && !fd.pubRunning && !fd.sizeDirty && !fd.fullNext && fd.have && fd.ver > 0 &&
+	return !fd.late && fd.unk == nil && fd.doubt == nil && !fd.appendOnly && !fd.pubRunning && !fd.sizeDirty && !fd.fullNext && fd.have && fd.ver > 0 &&
 		!fd.baseInline && fd.size > wire2.InlineMax && !fd.gone && !fd.lost && !c.noMerge.Load() &&
 		c.leaseFor(c.parentOf(fd.ino)) == nil
 }
@@ -74,6 +77,17 @@ func (fd *fileData) spanFull(i int) bool {
 	return len(ss) == 1 && ss[0].a == 0 && ss[0].b >= l
 }
 
+// unfill: only the ranges this mount wrote are right in the cache's chunk i, the
+// rest is the version's (fill). An upload of it made ahead (wbehind.go) holds what
+// the rest was before. fd.mu held.
+func (fd *fileData) unfill(i int) {
+	if fd.unfilled == nil {
+		fd.unfilled = map[int]bool{}
+	}
+	fd.unfilled[i] = true
+	delete(fd.pre, i)
+}
+
 // noteWrite records a write (or truncate) of chunks [i0, i1]. fd.mu held.
 func (fd *fileData) noteWrite(i0, i1 int) {
 	fd.wseq++
@@ -82,20 +96,35 @@ func (fd *fileData) noteWrite(i0, i1 int) {
 	}
 	now := time.Now().UnixNano()
 	for i := i0; i <= i1; i++ {
-		fd.wlast[i] = wmark{fd.wseq, now}
+		m := fd.wlast[i]
+		if m.t = now; m.first == 0 {
+			m.first = fd.wseq
+		}
+		fd.wlast[i] = m
 	}
 }
 
+// wmark: the writes of a dirty chunk that no publish carries.
 type wmark struct {
-	seq uint64
-	t   int64
+	first uint64 // the oldest (fd.wseq); 0: none, or not known
+	t     int64  // the time of the last
 }
 
-// mflight: a merge publish out: the ranges it carries per chunk and the
-// write sequence it was taken at.
+// mflight: a merge publish: per chunk the ranges it carries and their oldest
+// write. It is out while somebody waits for its answer. Without one it stays,
+// with its bytes, and is asked for again (unsure.go).
 type mflight struct {
 	spans map[int][]span
-	seq   uint64
+	first map[int]uint64
+	full  map[int]bool // the chunks it names whole
+	grown int64        // the length it asks for, if a truncate made the file longer
+	req   wire2.Req
+	snap  map[string][]byte // whole chunks to upload before it goes
+	t0    time.Time
+	out   bool
+	sent  bool          // it went out once
+	tries int           // how often no answer came
+	errno syscall.Errno // the last time
 }
 
 // mergeDepth: merge publishes of one file out at once from this mount
@@ -103,28 +132,57 @@ type mflight struct {
 // before merges).
 const mergeDepth = 2
 
-// waitMerge waits until no merge publish of fd is out. fd.mu held.
-func (fd *fileData) waitMerge() {
+// waitMerge waits until no merge publish of fd is out or in doubt. fd.mu held.
+func (fd *fileData) waitMerge() syscall.Errno {
 	for len(fd.flights) > 0 {
-		fd.mergeWait()
-	}
-}
-
-// inFlight: chunk i is in a publish out and not written since it was taken.
-func (fd *fileData) inFlight(i int) bool {
-	for _, fl := range fd.flights {
-		if _, ok := fl.spans[i]; ok && fd.wlast[i].seq <= fl.seq {
-			return true
+		if errno := fd.mergeWait(); errno != 0 {
+			return errno
 		}
 	}
-	return false
+	return 0
 }
 
-func (fd *fileData) mergeWait() {
+// inFlight: the publish out, or in doubt, that carries chunk i; nil if none does.
+func (fd *fileData) inFlight(i int) *mflight {
+	for _, fl := range fd.flights {
+		if _, ok := fl.spans[i]; ok {
+			return fl
+		}
+	}
+	return nil
+}
+
+// mergeWait waits until one of the merge publishes out is answered. One in doubt
+// it asks for again. The error: no answer came to that, or to another program's
+// try that began after this wait did. fd.mu held.
+func (fd *fileData) mergeWait() syscall.Errno {
+	if fd.gone || fd.lost {
+		fd.noDoubt()
+	}
 	if fd.mergeCond == nil {
 		fd.mergeCond = sync.NewCond(&fd.mu)
 	}
-	fd.mergeCond.Wait()
+	tries := map[*mflight]int{}
+	for len(fd.flights) > 0 {
+		for _, fl := range fd.flights {
+			n, waited := tries[fl]
+			switch {
+			case !fl.out:
+				return fd.mergeSend(fl, false)
+			case !waited:
+				tries[fl] = fl.tries
+			case fl.tries > n+1:
+				return fl.errno
+			}
+		}
+		fd.mergeCond.Wait()
+		for fl := range tries {
+			if !slices.Contains(fd.flights, fl) {
+				return 0
+			}
+		}
+	}
+	return 0
 }
 
 // fill makes the unfilled chunks of idx whole in the cache: the base
@@ -172,37 +230,48 @@ func (fd *fileData) fill(idx []int) error {
 	if first != nil {
 		return first
 	}
-	f := fd.fhFor(fd.size)
 	for k, i := range todo {
-		off := int64(i) * cs
-		l := min(cs, fd.size-off)
-		if l <= 0 {
-			delete(fd.unfilled, i)
-			continue
-		}
-		buf := make([]byte, l)
-		copy(buf, base[k])
-		ours := [][]span{fd.spans[i]}
-		for _, fl := range fd.flights {
-			ours = append(ours, fl.spans[i])
-		}
-		for _, ss := range ours {
-			for _, s := range ss {
-				if s.a >= l {
-					continue
-				}
-				if _, err := f.ReadAt(buf[s.a:min(s.b, l)], off+s.a); err != nil && err != io.EOF {
-					return err
-				}
-			}
-		}
-		if _, err := f.WriteAt(buf, off); err != nil {
+		if err := fd.lay(i, base[k]); err != nil {
 			return err
 		}
-		delete(fd.unfilled, i)
 		fd.c.stats.chunkFetch.Add(1)
 		fd.c.stats.fills.Add(1)
 	}
+	return nil
+}
+
+// lay makes chunk i in the cache base (nil: zeros) with every range this
+// mount wrote (in flight or not) over it. fd.mu held.
+func (fd *fileData) lay(i int, base []byte) error {
+	off := int64(i) * cs
+	l := min(cs, fd.size-off)
+	if l <= 0 {
+		delete(fd.unfilled, i)
+		return nil
+	}
+	f := fd.fhFor(fd.size)
+	old, buf := make([]byte, l), make([]byte, l)
+	if _, err := f.ReadAt(old, off); err != nil && err != io.EOF {
+		return err
+	}
+	copy(buf, base)
+	ours := [][]span{fd.spans[i]}
+	for _, fl := range fd.flights {
+		ours = append(ours, fl.spans[i])
+	}
+	for _, ss := range ours {
+		for _, s := range ss {
+			if s.a < l {
+				copy(buf[s.a:min(s.b, l)], old[s.a:])
+			}
+		}
+	}
+	if !bytes.Equal(buf, old) { // zeros past the end of the file take no room
+		if _, err := f.WriteAt(buf, off); err != nil {
+			return err
+		}
+	}
+	delete(fd.unfilled, i)
 	return nil
 }
 
@@ -220,30 +289,33 @@ func (fd *fileData) fillAll() error {
 	return fd.fill(idx)
 }
 
-// publishMerge publishes every chunk dirty now, in merge publishes of
-// bounded size. Chunks written again while one is out are left to the next
-// one only if they were dirty at the start; writes after the start are not
-// this publish's to wait for. errMergeOff: metad refused merge publishes,
-// nothing done (the caller publishes the classic way). fd.mu held.
+// publishMerge publishes every write there is now, in merge publishes of
+// bounded size, its own or those of others that are out. Writes after the start
+// are not this publish's to wait for, but go along in a chunk that has older
+// ones. errMergeOff: metad refused merge publishes, nothing done (the caller
+// publishes the classic way). fd.mu held.
 func (fd *fileData) publishMerge() syscall.Errno {
+	if fd.c.pubFault() {
+		return syscall.EIO // as in publishOnce
+	}
 	start := fd.wseq
 	for {
 		var idx []int
 		out := false // some of them are in a publish out (ours to wait for)
 		for i := range fd.dirty {
-			if m, ok := fd.wlast[i]; !ok || m.seq <= start {
-				if fd.inFlight(i) {
-					out = true
-				} else {
-					idx = append(idx, i)
-				}
+			if fl := fd.inFlight(i); fl != nil {
+				out = out || fl.first[i] <= start
+			} else if fd.wlast[i].first <= start {
+				idx = append(idx, i)
 			}
 		}
 		if len(idx) == 0 {
 			if !out {
 				return 0
 			}
-			fd.mergeWait()
+			if errno := fd.mergeWait(); errno != 0 {
+				return errno
+			}
 			continue
 		}
 		sort.Ints(idx)
@@ -254,7 +326,9 @@ func (fd *fileData) publishMerge() syscall.Errno {
 			return errno
 		}
 		if !fd.mergeOK() {
-			fd.waitMerge()
+			if errno := fd.waitOut(); errno != 0 {
+				return errno
+			}
 			if fd.isDirty() {
 				return fd.publishLocked()
 			}
@@ -268,15 +342,20 @@ func (fd *fileData) bgMerge() {
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
 	defer func() { fd.bgRun-- }()
+	var errno syscall.Errno
 	for !fd.dropped && fd.mergeOK() && len(fd.dirty) >= mergeKick {
+		if errno != 0 {
+			fd.c.vlogf("background publish ino=%d: %v", fd.ino, errno)
+			return
+		}
 		if len(fd.flights) >= mergeDepth {
-			fd.mergeWait()
+			errno = fd.mergeWait()
 			continue
 		}
 		cold := time.Now().Add(-mergeCold).UnixNano()
 		var idx, all []int
 		for i := range fd.dirty {
-			if fd.inFlight(i) {
+			if fd.inFlight(i) != nil {
 				continue
 			}
 			all = append(all, i)
@@ -290,7 +369,7 @@ func (fd *fileData) bgMerge() {
 		if len(idx) < mergeKick/2 {
 			// too little to send yet: wait for a publish out, or a while
 			if len(fd.flights) > 0 {
-				fd.mergeWait()
+				errno = fd.mergeWait()
 			} else {
 				fd.mu.Unlock()
 				time.Sleep(mergeCold / 4)
@@ -299,10 +378,7 @@ func (fd *fileData) bgMerge() {
 			continue
 		}
 		sort.Ints(idx)
-		if errno := fd.mergeOnce(idx, false); errno != 0 {
-			fd.c.vlogf("background publish ino=%d: %v", fd.ino, errno)
-			return
-		}
+		errno = fd.mergeOnce(idx, false)
 	}
 }
 
@@ -322,9 +398,13 @@ func (fd *fileData) kickMerge() {
 // upload from copies, at most mergeMaxChunks of them). fd.mu held.
 func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 	for len(fd.flights) >= mergeDepth || (hold && len(fd.flights) > 0) {
-		fd.mergeWait()
+		if errno := fd.mergeWait(); errno != 0 {
+			return errno
+		}
 	}
-	c := fd.c
+	if !fd.mergeOK() {
+		return 0 // something else is pending since the wait: the caller looks again
+	}
 	defer track("c:merge_publish").done()
 	t0 := time.Now()
 	var ents []wire2.PatchEnt
@@ -332,12 +412,12 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 	snap := map[string][]byte{}
 	pub := map[int][]span{}
 	full := map[int]bool{}
-	floor := fd.grown
+	floor := fd.grown // the size to ask for: what we wrote ends there (the file may be cut at metad)
 	f := fd.fh()
 	nfull := 0
 	var fresh []int
 	for _, i := range idx {
-		if !fd.dirty[i] || fd.inFlight(i) {
+		if !fd.dirty[i] || fd.inFlight(i) != nil {
 			continue
 		}
 		off := int64(i) * cs
@@ -349,7 +429,6 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 		if len(data) >= mergeMaxData || nfull >= mergeMaxChunks {
 			break
 		}
-		floor = max(floor, off+l)
 		if !fd.holes[i] && l == cs && fd.spanFull(i) { // a short last chunk goes as a delta: the file may be longer at metad
 			sha, ok := fd.wbTake(i)
 			switch {
@@ -368,6 +447,7 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 			}
 			ents = append(ents, wire2.PatchEnt{I: i, S: sha})
 			full[i] = true
+			floor = max(floor, off+l)
 		} else {
 			e := wire2.PatchEnt{I: i, M: true}
 			if !fd.holes[i] { // a chunk only zero-filled keeps the other writers' bytes
@@ -377,6 +457,7 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 						continue
 					}
 					e.R = append(e.R, a, b)
+					floor = max(floor, off+b)
 					p := len(data)
 					data = append(data, make([]byte, b-a)...)
 					if _, err := f.ReadAt(data[p:], off+a); err != nil && err != io.EOF {
@@ -391,6 +472,9 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 	if len(ents) == 0 {
 		return 0
 	}
+	if i := ents[len(ents)-1].I; int64(i)*cs >= floor { // zeros before a write that the next publish carries
+		floor = int64(i)*cs + min(cs, fd.size-int64(i)*cs)
+	}
 	for i := range pub { // writes from here on start new ranges
 		delete(fd.spans, i)
 		delete(fd.pre, i)
@@ -398,13 +482,6 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 	mt := fd.mtime
 	if mt == 0 {
 		mt = time.Now().UnixNano()
-	}
-	upErr := func(err error) syscall.Errno {
-		c.logf("publish ino=%d upload: %v", fd.ino, err)
-		if errors.Is(err, errNoSpace) {
-			return syscall.ENOSPC
-		}
-		return syscall.EIO
 	}
 	if len(fresh) > 0 {
 		shas := make([]string, nchunks(fd.size, cs))
@@ -416,7 +493,7 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 			for i, ss := range pub {
 				fd.spans[i] = ss
 			}
-			return upErr(err)
+			return fd.upErr(err)
 		}
 		for k := range ents {
 			if full[ents[k].I] && ents[k].S == "" {
@@ -424,48 +501,90 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 			}
 		}
 	}
-	snapSeq := fd.wseq
-	fl := &mflight{spans: pub, seq: snapSeq}
+	fl := &mflight{spans: pub, first: map[int]uint64{}, full: full, grown: fd.grown, snap: snap, t0: t0,
+		req: wire2.Req{Op: wire2.OPublish, Ino: fd.ino, Size: floor, Mtime: mt, Merge: true, Patch: ents, Data: data}}
+	fd.grown = 0 // asked for once: with the next publish as well it would undo a cut that comes between
+	if fd.wlast == nil {
+		fd.wlast = map[int]wmark{}
+	}
+	for i := range pub {
+		fl.first[i] = fd.wlast[i].first
+		delete(fd.wlast, i)
+	}
 	fd.flights = append(fd.flights, fl)
+	return fd.mergeSend(fl, hold)
+}
+
+func (fd *fileData) upErr(err error) syscall.Errno {
+	fd.c.logf("publish ino=%d upload: %v", fd.ino, err)
+	if errors.Is(err, errNoSpace) {
+		return syscall.ENOSPC
+	}
+	return syscall.EIO
+}
+
+// mergeSend sends fl, or asks for it again, and takes its answer. Unless hold,
+// fd.mu is released while it is out. fd.mu held.
+func (fd *fileData) mergeSend(fl *mflight, hold bool) syscall.Errno {
+	c := fd.c
+	fl.out = true
+	if fl.req.ID == 0 {
+		fl.req.ID, fl.req.First = c.k.nextID.Add(1), new(wire2.Sent)
+	}
+	req, ask := fl.req, fl.tries > 0 && fd.onlyAsks()
+	if ask {
+		req = onlyIfDone(req)
+	}
 	if !hold {
 		fd.mu.Unlock()
 	}
-	errno := func() syscall.Errno {
-		if len(snap) > 0 {
-			if err := c.uploadSnap(snap, nil); err != nil {
-				return upErr(err)
-			}
-		}
-		return 0
-	}()
 	var r *wire2.Resp
+	var errno syscall.Errno
+	sent := false
+	if len(fl.snap) > 0 {
+		if err := c.uploadSnap(fl.snap, nil); err != nil {
+			errno = fd.upErr(err)
+		}
+	}
 	if errno == 0 {
 		done, e := c.shared(c.parentOf(fd.ino), fd.ino)
-		if e != 0 {
-			errno = e
-		} else {
-			r, errno = c.call(wire2.Req{Op: wire2.OPublish, Ino: fd.ino, Size: floor, Mtime: mt, Merge: true, Patch: ents, Data: data})
+		if errno = e; e == 0 {
+			r, errno = c.call(req)
 			done()
+			sent = true
 		}
 	}
 	if !hold {
 		fd.mu.Lock()
 	}
-	for k, f := range fd.flights {
-		if f == fl {
-			fd.flights = append(fd.flights[:k], fd.flights[k+1:]...)
-			break
-		}
-	}
+	fl.out, fl.snap, fl.sent = false, nil, fl.sent || sent
 	if fd.mergeCond != nil {
 		fd.mergeCond.Broadcast()
 	}
+	if fl.sent && unsure(r, errno, fl.tries > 0) && !fd.gone && !fd.lost {
+		c.logf("publish ino=%d (merge): no answer (%v); request %d is asked for again", fd.ino, errno, fl.req.ID)
+		fl.tries, fl.errno = fl.tries+1, errno
+		return errno
+	}
+	for k, f := range fd.flights {
+		if f == fl {
+			fd.flights = append(fd.flights[:k:k], fd.flights[k+1:]...)
+			break
+		}
+	}
+	if forgot(r) {
+		return fd.forgotten(&fl.req, "a save", r)
+	}
 	if errno != 0 {
-		for i, ss := range pub { // still ours to publish: with what came since
+		for i, ss := range fl.spans { // still ours to publish: with what came since
 			for _, s := range ss {
 				fd.addSpan(i, s.a, s.b)
 			}
+			m := fd.wlast[i]
+			m.first = fl.first[i]
+			fd.wlast[i] = m
 		}
+		fd.grown = max(fd.grown, fl.grown)
 		if errno == syscall.EINVAL && !c.noMerge.Load() {
 			c.noMerge.Store(true)
 			c.logf("publish ino=%d: metad refused a merge publish (%s): classic publishes from now on", fd.ino, detail(r))
@@ -474,25 +593,33 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 		if errno == syscall.ENOENT && r != nil {
 			return fd.dropGone(r)
 		}
+		if errno == syscall.ESTALE && (ask || r != nil && r.Void) { // it was never done
+			return 0
+		}
 		c.logf("publish ino=%d size=%d (merge): errno %d %s", fd.ino, fd.size, errno, detail(r))
 		return errno
 	}
+	return fd.merged(fl, r)
+}
+
+// merged: metad did the merge publish fl, and answered r. fd.mu held.
+func (fd *fileData) merged(fl *mflight, r *wire2.Resp) syscall.Errno {
+	c, pub, full := fd.c, fl.spans, fl.full
 	in := r.Inode
 	// chunk 0 as this mount caches it now: whole (read here, not only our
 	// ranges), for the one-chunk check below (c1Keep)
 	whole0 := len(fd.present) > 0 && fd.present[0] && !fd.unfilled[0]
 	names := map[int]string{}
-	for _, e := range ents {
+	for _, e := range fl.req.Patch {
 		if !e.M {
 			names[e.I] = e.S
 		}
 	}
 	for i := range pub {
-		if m := fd.wlast[i]; m.seq <= snapSeq {
+		if fd.wlast[i].first == 0 { // not written since
 			delete(fd.dirty, i)
 			delete(fd.holes, i)
 			delete(fd.unfilled, i)
-			delete(fd.wlast, i)
 			if i < len(fd.present) {
 				fd.present[i] = full[i] // a delta chunk is the merged one now: fetched again on read
 			}
@@ -503,44 +630,30 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 				fd.known[i] = names[i] // the version names exactly these bytes
 			}
 		} else if !full[i] {
-			if fd.unfilled == nil {
-				fd.unfilled = map[int]bool{}
-			}
-			fd.unfilled[i] = true // written again meanwhile: only the new ranges are ours
+			fd.unfill(i) // written again meanwhile: only the new ranges are ours
 		}
 	}
 	c.stats.publishes.Add(1)
 	c.stats.merges.Add(1)
-	c.stats.publishLat.add(time.Since(t0))
-	if in.Ver <= fd.ver {
-		// our later publish answered first: the file is past this version
-		return 0
+	c.stats.publishLat.add(time.Since(fl.t0))
+	if in.Ver < fd.ver { // our later publish was answered first: the file is past this version
+		in = fd.last
 	}
 	// the version is ours plus whatever others published: its list is
 	// fetched when something needs it (ensureShas keeps the chunks whose
 	// names did not change against the list our cache holds)
 	if fd.shasKnown {
-		fd.oldShas, fd.oldLeaves = fd.shas, fd.leaves
+		fd.oldShas, fd.oldLeaves, fd.others = fd.shas, fd.leaves, false
 	}
 	fd.shas, fd.leaves, fd.shasKnown = nil, nil, false
 	// other writers' versions came in between: the merged chunks hold
 	// their bytes too, which pages the kernel cached from our view do not.
 	// Those pages are dropped (async: a reader may hold their locks while
 	// it waits for fd.mu) and no open keeps them meanwhile (pageVer 0).
-	// The same goes for our other dirty chunks: their cached bytes outside
-	// what we wrote are the old version's, so they are unfilled now (a read
-	// lays our ranges over the new version's chunk).
-	mixed := in.Ver != fd.ver+1
+	mixed := in.Ver != fd.ver+1 || fl.tries > 0 // others may have saved since, too
 	if mixed {
+		fd.others = true
 		c.notif.content(fd.ino)
-		for i := range fd.dirty {
-			if !fd.spanFull(i) {
-				if fd.unfilled == nil {
-					fd.unfilled = map[int]bool{}
-				}
-				fd.unfilled[i] = true
-			}
-		}
 	}
 	fd.ver, fd.have, fd.nbase = in.Ver, true, in.NChunks
 	lcp := *in
@@ -552,21 +665,45 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 			}
 			fd.size = in.Size
 		}
-		fd.grown, fd.mtime = 0, 0
-		fd.wlast = nil
+		fd.nothingUnsaved()
 		defer func() {
 			if err := fd.ensureShas(); err != nil { // as a classic publish knows its list
 				c.vlogf("publish ino=%d: list: %v", fd.ino, err)
 			}
 		}()
-	} else if in.Size > fd.size {
-		if err := fd.fhFor(in.Size).Truncate(in.Size); err != nil {
-			return syscall.EIO
+	} else {
+		size := fd.sizeOn(in.Size)
+		if size != fd.size {
+			if err := fd.fhFor(size).Truncate(size); err != nil {
+				return syscall.EIO
+			}
+			fd.size = size
 		}
-		fd.size = in.Size
-	}
-	if fd.grown <= fd.size && !fd.isDirty() {
-		fd.grown = 0
+		// The same goes for our other dirty chunks: their cached bytes outside
+		// what we wrote are the old version's, so they are unfilled now (a read
+		// lays our ranges over the new version's chunk). All of a chunk as the
+		// file was may be a part of it now: others made the file longer.
+		if mixed {
+			for i := range fd.dirty {
+				if !fd.spanFull(i) {
+					fd.unfill(i)
+				}
+			}
+		}
+		// others cut the file, and what is unsaved here goes on behind its new
+		// end: zeros are in between, not what the cache has there of before
+		if mixed && size > in.Size {
+			for i := int(in.Size / cs); int64(i)*cs < size; i++ {
+				if fd.dirty[i] {
+					continue // unfilled, see above
+				}
+				if fd.holes == nil {
+					fd.holes = map[int]bool{}
+				}
+				fd.dirty[i], fd.holes[i] = true, true
+				fd.unfill(i)
+			}
+		}
 	}
 	fd.growPresent()
 	fd.c1Keep(in, whole0)

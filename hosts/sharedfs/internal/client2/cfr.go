@@ -165,10 +165,12 @@ func cfrClone(src, dst *handle, offIn, offOut, ln uint64) (uint32, bool) {
 	if err := d.fhFor(size).Truncate(size); err != nil {
 		return 0, false
 	}
-	d.shas, d.shasKnown, d.baseInline, d.nbase, d.oldShas = shas, true, false, len(shas), nil
+	d.changes(dst)
+	d.shas, d.shasKnown, d.baseInline, d.nbase = shas, true, false, len(shas)
+	d.oldShas, d.known = nil, nil
 	d.size = size
 	d.present = make([]bool, len(shas))
-	d.sizeDirty = true // the next publish names the chunks
+	d.sizeDirty, d.cut = true, 0 // the next publish names the chunks
 	d.mtime = time.Now().UnixNano()
 	d.lastEnd = -1
 	c.stats.cfrClones.Add(1)

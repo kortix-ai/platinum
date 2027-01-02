@@ -401,7 +401,13 @@ var OpRetain = 5 * time.Minute
 // are kept unless the holder said, with its renew, that it will not send
 // that id again: an id below the holder's Done ("opdone", cid, ep;
 // client2/opdone.go) is trimmed like any other. A holder that never sent
-// Done (an older client) keeps all its records. Returns the number deleted.
+// Done (an older client) keeps all its records. Up to where records may be
+// deleted is noted first (opFloor), for a request that is sent again later still
+// (forgotten); also when there is none to delete, as a metad that notes nothing
+// may have been here before. None goes that is younger than the volume's last
+// change: a client sends what it knows of these with its request, and cannot know
+// of a younger record. (It is one that says "not done", Req.Void: what a volume
+// without changes has of them stays until its next one.) Returns the number deleted.
 func TrimOps(kv KV, prefix, vol string, cutoff []byte) (int64, error) {
 	k, err := volKeys(kv, prefix, vol, false)
 	if err != nil {
@@ -416,6 +422,20 @@ func TrimOps(kv KV, prefix, vol string, cutoff []byte) (int64, error) {
 			cutoff = floor
 		}
 	}
+	fl, _, _, err := kv.Update(func(tx Tx) (any, error) {
+		fl := cutoff
+		if head := must(tx.SnapGet(k.head())); bytes.Compare(head, fl) < 0 {
+			fl = append([]byte(nil), head...)
+		}
+		if bytes.Compare(must(tx.Get(k.opFloor())), fl) < 0 {
+			tx.Set(k.opFloor(), fl)
+		}
+		return fl, nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	cutoff = fl.([]byte)
 	opP := cat(k.p, pack("op"))
 	type holder struct {
 		leased bool
@@ -497,6 +517,19 @@ func TrimOps(kv KV, prefix, vol string, cutoff []byte) (int64, error) {
 		}
 		lo = cat(kvs[len(kvs)-1].Key, []byte{0x00})
 	}
+}
+
+// forgotten answers a request that is sent again (Req.Since) and has no record,
+// if one of it may have been deleted; else nil. It asks after the record was
+// looked for: what was deleted in between is noted by then.
+func (k *keys) forgotten(tx Tx, req *wire2.Req) *wire2.Resp {
+	if req.Since == "" {
+		return nil
+	}
+	if fl := must(tx.Get(k.opFloor())); fl == nil || stampHex(fl) <= req.Since {
+		return nil
+	}
+	return &wire2.Resp{Errno: wire2.EFORGOT, Detail: "sent again after the records of its time were deleted: not applied now, it may have been before"}
 }
 
 // inParts runs fn over [0, n) in parts of up to size; a failed part (a

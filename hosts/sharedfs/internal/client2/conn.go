@@ -164,6 +164,10 @@ func (k *conn) dial() error {
 		k.c.st.setOrg(ok.Org) // the volume's recorded org (metad volorg.go)
 	}
 
+	k.c.smu.Lock()
+	k.c.helloHead = max(k.c.helloHead, ok.Head)
+	k.c.smu.Unlock()
+
 	k.wmu.Lock()
 	k.hello = ok
 	k.credSent = h.Cred
@@ -185,7 +189,7 @@ func (k *conn) dial() error {
 	sort.Slice(re, func(i, j int) bool { return re[i].req.ID < re[j].req.ID })
 	var werr error
 	for _, cl := range re {
-		cl.again.Store(true)
+		cl.again.Store(cl.req.First.At() != "") // else it has waited for a connection till now
 		if werr = k.writeReq(cl); werr != nil {
 			break
 		}
@@ -223,11 +227,21 @@ func (k *conn) refusedStore(addr, why string) error {
 	return fmt.Errorf("metad %s: %s: %w", addr, why, errStoreRefused)
 }
 
+// writeReq sends cl, and says so if it, or an earlier copy of it, has been sent
+// before. wmu held.
 func (k *conn) writeReq(cl *call) error {
-	if len(cl.pl) > 0 {
-		return wire.WriteFrame(k.bw, wire2.FReq, &cl.req, cl.pl)
+	req := &cl.req
+	if at := req.First.At(); at != "" {
+		cp := cl.req
+		cp.Since = at
+		req = &cp
+	} else {
+		req.First.Note(k.c.knownHead())
 	}
-	return wire.WriteFrame(k.bw, wire2.FReq, &cl.req)
+	if len(cl.pl) > 0 {
+		return wire.WriteFrame(k.bw, wire2.FReq, req, cl.pl)
+	}
+	return wire.WriteFrame(k.bw, wire2.FReq, req)
 }
 
 func (k *conn) broken(gen int, err error) {
@@ -433,6 +447,9 @@ func (k *conn) doLD(req wire2.ReqL, deadline time.Time) (*wire2.RespL, error) {
 	if req.ID == 0 {
 		req.ID = k.nextID.Add(1)
 	}
+	if req.First == nil {
+		req.First = new(wire2.Sent)
+	}
 	for try := 0; ; try++ {
 		r, err := k.doLD1(req, deadline)
 		if err != nil || r == nil || r.Errno != wire2.EUNKNOWN {
@@ -575,6 +592,18 @@ func (c *Client) callLD(req wire2.ReqL, deadline time.Time) (*wire2.RespL, sysca
 // call is do + errno mapping. EBUSY (metad gave up waiting for another
 // client's lease to be released) is retried rather than surfaced.
 func (c *Client) call(req wire2.Req) (*wire2.Resp, syscall.Errno) {
+	if c.testCall != nil {
+		return c.testCall(&req, func() (*wire2.Resp, syscall.Errno) { return c.callNow(req) })
+	}
+	return c.callNow(req)
+}
+
+// lateWait: a request goes out again after so long when it got the answer of an
+// earlier copy, and after twice as long each time it does so again: the service's
+// clock may be ahead, and then the answer is its own.
+const lateWait = 20 * time.Millisecond
+
+func (c *Client) callNow(req wire2.Req) (*wire2.Resp, syscall.Errno) {
 	deadline := c.deadline()
 	// one id for every retry: an EBUSY shed did nothing THIS time, but an
 	// earlier copy of the request (resent after EUNKNOWN or a reconnect)
@@ -583,11 +612,15 @@ func (c *Client) call(req wire2.Req) (*wire2.Resp, syscall.Errno) {
 	if req.ID == 0 {
 		req.ID = c.k.nextID.Add(1)
 	}
-	resent := false
+	if req.First == nil {
+		req.First = new(wire2.Sent)
+	}
+	resent, late := req.First.At() != "", lateWait
 	for try := 0; ; try++ {
 		r, errno := c.call1(req, deadline)
-		if r != nil && r.Resent {
-			resent = true
+		if r != nil {
+			resent = resent || r.Resent
+			r.Resent = resent // an earlier copy of it was
 		}
 		if errno == syscall.EBUSY && resent && (try >= 4 && (r == nil || r.RetryMs == 0) || time.Now().After(deadline)) {
 			// shed again, but an earlier copy of this id may have committed:
@@ -595,6 +628,14 @@ func (c *Client) call(req wire2.Req) (*wire2.Resp, syscall.Errno) {
 			c.logf("%s p=%d n=%q id=%d: shed after a resend: outcome unknown", req.Op, req.Parent, req.Name, req.ID)
 			c.abandon(&req)
 			return nil, syscall.ETIMEDOUT
+		}
+		if errno == syscall.ETIMEDOUT && r != nil && resent && time.Until(deadline) > late {
+			// Not our time is up but that of an earlier copy under this id,
+			// which the service came to only now. It did nothing with that
+			// one, and its answer took the place of ours.
+			time.Sleep(late)
+			late = min(2*late, time.Second)
+			continue
 		}
 		if errno != syscall.EBUSY || time.Now().After(deadline) {
 			return r, errno
@@ -625,8 +666,12 @@ func (c *Client) call1(req wire2.Req, deadline time.Time) (*wire2.Resp, syscall.
 	}
 	r := &rl.Resp
 	if r.Errno != 0 {
-		if r.Errno == wire2.EIO {
+		switch r.Errno {
+		case wire2.EIO:
 			c.logf("%s ino=%d n=%q: EIO %s", req.Op, req.Ino, req.Name, r.Detail)
+		case wire2.EFORGOT:
+			c.logf("%s ino=%d p=%d n=%q id=%d: %s", req.Op, req.Ino, req.Parent, req.Name, req.ID, r.Detail)
+			c.abandon(&req)
 		}
 		return r, localErrno(r.Errno)
 	}
@@ -638,7 +683,7 @@ func localErrno(e int) syscall.Errno {
 	switch e {
 	case wire2.ENOENT:
 		return syscall.ENOENT
-	case wire2.EIO:
+	case wire2.EIO, wire2.EFORGOT:
 		return syscall.EIO
 	case wire2.EEXIST:
 		return syscall.EEXIST

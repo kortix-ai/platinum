@@ -10,7 +10,11 @@
 // this metad's store AND its peer's (peer durability).
 package wire2
 
-import "github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire"
+import (
+	"sync/atomic"
+
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire"
+)
 
 const (
 	OpsPort    = 7600
@@ -228,6 +232,25 @@ const (
 	SetMtime = 16
 )
 
+// Sent is the newest position of the volume's log a client knew as it first sent a
+// request (Req.Since). All copies of the request share it.
+type Sent struct{ at atomic.Pointer[string] }
+
+// At: "" if the request has never been sent.
+func (s *Sent) At() string {
+	if s == nil || s.at.Load() == nil {
+		return ""
+	}
+	return *s.at.Load()
+}
+
+// Note: the request goes out now, and head is what its client knows.
+func (s *Sent) Note(head string) {
+	if s != nil {
+		s.at.CompareAndSwap(nil, &head)
+	}
+}
+
 type Req struct {
 	ID uint64 `json:"id"` // unique per connection; also the idempotency key with (ClientID, Epoch)
 	Op string `json:"op"`
@@ -247,7 +270,17 @@ type Req struct {
 	// field unchanged, and its resend of an unanswered request is the same
 	// frame: it cannot extend the deadline. Lease batches carry none (they
 	// are idempotent and resent until answered).
-	Dl      int64  `json:"dln,omitempty"`
+	Dl int64 `json:"dln,omitempty"`
+	// Since (shared mutations, only on a request sent again): the newest
+	// position of the volume's log this client knew as it first sent it, so a
+	// record of it has a later one. metad deletes old records and knows up to
+	// where (metad TrimOps): if that is later than Since, and there is no
+	// record, the request may have been applied, and metad does nothing and
+	// answers EFORGOT. Positions are the store's own order: no
+	// clock of the client or of a metad counts. Older metads ignore it.
+	Since string `json:"sn,omitempty"`
+	// First (client-local, never on the wire): Since, for when it is sent again.
+	First   *Sent  `json:"-"`
 	Ino     uint64 `json:"ino,omitempty"`
 	Parent  uint64 `json:"p,omitempty"`
 	Name    string `json:"n,omitempty"`
@@ -290,7 +323,12 @@ type Req struct {
 	// the current chunk by metad. The size becomes max(current size, Size).
 	// Mounts writing disjoint ranges of one chunk all keep their bytes, one
 	// round trip each. Older metads answer EINVAL (nothing done).
-	Merge  bool   `json:"mg,omitempty"`
+	Merge bool `json:"mg,omitempty"`
+	// Void (publish): do nothing. If there is a record of this id, it is the answer.
+	// Else ESTALE, and metad keeps a record that says so (Resp.Void), deleted in its
+	// time as the others: a copy of the request that comes later, however late and to
+	// whichever metad, is not done. Older metads ignore it.
+	Void   bool   `json:"vd,omitempty"`
 	Cursor string `json:"cur,omitempty"`
 	From   int    `json:"from,omitempty"`
 	// Leaves (getchunks): answer the names of the list's leaf blocks
@@ -353,6 +391,9 @@ const (
 	// a fresh read (reads), or a re-run (fork answers EEXIST if the first one made it, land completes) resolves it.
 	// Only an op still unresolved at its deadline surfaces, as an unknown outcome (client2: ETIMEDOUT + abandon).
 	EUNKNOWN = 1001
+	// EFORGOT is a wire status too: a request sent again (Req.Since) after the records of its time were
+	// deleted. Whether it was applied nobody can say; this copy was not. An application gets EIO.
+	EFORGOT = 1002
 )
 
 type Resp struct {
@@ -370,7 +411,9 @@ type Resp struct {
 	Chunks  []string `json:"c,omitempty"`
 	First   uint64   `json:"first,omitempty"`
 	Existed bool     `json:"ex,omitempty"`
-	Stamp   string   `json:"st,omitempty"` // versionstamp of the txn's log entry (mutations)
+	// Void: the request was not done, and never will be (Req.Void)
+	Void  bool   `json:"vd,omitempty"`
+	Stamp string `json:"st,omitempty"` // versionstamp of the txn's log entry (mutations)
 	// Seq: the op's position among the committed ops of a hot-file group
 	// that share Stamp (their events are in this order); 0 otherwise.
 	Seq int `json:"sq,omitempty"`

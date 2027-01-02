@@ -430,13 +430,14 @@ func (v *Volume) hotStale(ino uint64, ops []*hotOp) {
 	type staleRead struct {
 		cur  *wire2.Resp
 		recs [][]byte
+		gone []*wire2.Resp // forgotten
 	}
 	r, err := v.clientRead(time.Now())(func(tx Tx) (any, error) {
 		recF := make([]Future, len(ops))
 		for i, o := range ops {
 			recF[i] = tx.SnapGet(o.opKey)
 		}
-		sr := &staleRead{recs: make([][]byte, len(ops))}
+		sr := &staleRead{recs: make([][]byte, len(ops)), gone: make([]*wire2.Resp, len(ops))}
 		c := &txc{v: v, k: v.k, tx: tx, req: ops[0].req, now: time.Now().UnixNano()}
 		if in := c.inode(ino); in == nil {
 			sr.cur = &wire2.Resp{Errno: wire2.ENOENT, Detail: fmt.Sprintf("ino %d", ino)}
@@ -447,8 +448,10 @@ func (v *Volume) hotStale(ino uint64, ops []*hotOp) {
 			}
 			sr.cur = &wire2.Resp{Inode: c.withBytes(in), At: stampHex(hd)}
 		}
-		for i := range ops {
-			sr.recs[i] = must(recF[i])
+		for i, o := range ops {
+			if sr.recs[i] = must(recF[i]); sr.recs[i] == nil {
+				sr.gone[i] = v.k.forgotten(tx, o.req)
+			}
 		}
 		return sr, nil
 	})
@@ -463,6 +466,8 @@ func (v *Volume) hotStale(ino uint64, ops []*hotOp) {
 			rr = wire2.Resp{Errno: wire2.EUNKNOWN, Detail: "metad overloaded: hot inode read failed, outcome unknown, re-send"}
 		case sr.recs[i] != nil:
 			rr = *hotReplay(sr.recs[i])
+		case sr.gone[i] != nil:
+			rr = *sr.gone[i]
 		case o.resp != nil: // the state the last group left
 			rr = *o.resp
 		case sr.cur.Errno != 0:
@@ -485,7 +490,7 @@ func hotReplay(prev []byte) *wire2.Resp {
 	if json.Unmarshal(prev[stampLen:], &rec) != nil {
 		return &wire2.Resp{Errno: wire2.EIO, Detail: "bad op record"}
 	}
-	return &wire2.Resp{Inode: rec.Inode, Off: rec.Off, Seq: rec.Seq, Stamp: stampHex(prev[:stampLen]), Detail: "replayed"}
+	return &wire2.Resp{Inode: rec.Inode, Off: rec.Off, Seq: rec.Seq, Stamp: stampHex(prev[:stampLen]), Detail: "replayed", Errno: rec.Errno, Void: rec.Void}
 }
 
 var errHotRetry = errors.New("hot: an op left the group; rerun without it")
@@ -522,6 +527,7 @@ func (v *Volume) runHot(kind byte, all []*hotOp) (*wire2.Inode, string) {
 	var stamp []byte
 	var n int
 	var err error
+	open := false // a commit whose outcome the store did not say (do)
 	for kvTries := 0; ; {
 		res, stamp, n, err = v.srv.kv.Update(func(rtx Tx) (out any, ferr error) {
 			defer func() {
@@ -544,6 +550,7 @@ func (v *Volume) runHot(kind byte, all []*hotOp) (*wire2.Inode, string) {
 		if errors.Is(err, errHotRetry) {
 			continue
 		}
+		open = open || err != nil && kvErrno(err) == wire2.EUNKNOWN
 		var gp *groupPanic
 		if err == nil || errors.As(err, &gp) || kvTries >= 8 {
 			break
@@ -569,7 +576,9 @@ func (v *Volume) runHot(kind byte, all []*hotOp) (*wire2.Inode, string) {
 			continue
 		}
 		if err != nil {
-			if o.resp = result(nil, err); o.resp.Errno == 0 {
+			if o.resp = result(nil, err); open {
+				o.resp.Errno = wire2.EUNKNOWN
+			} else if o.resp.Errno == 0 {
 				o.resp.Errno = wire2.EIO
 			}
 			if errors.As(err, new(*groupPanic)) {
@@ -601,6 +610,8 @@ type hotRec struct {
 	Inode *wire2.Inode `json:"in,omitempty"`
 	Off   int64        `json:"off,omitempty"`
 	Seq   int          `json:"sq,omitempty"`
+	Errno int          `json:"e,omitempty"` // with Void: it was asked for before it came (wire2.Req.Void)
+	Void  bool         `json:"vd,omitempty"`
 }
 
 func (v *Volume) hotTxn(rtx Tx, kind byte, ops []*hotOp, excluded map[*hotOp]bool) (any, error) {
@@ -632,6 +643,10 @@ func (v *Volume) hotTxn(rtx Tx, kind byte, ops []*hotOp, excluded map[*hotOp]boo
 		}
 		if prev := must(opF[i]); prev != nil {
 			results[o] = hotReplay(prev)
+			continue
+		}
+		if fr := v.k.forgotten(tx, o.req); fr != nil {
+			failed(o, fr)
 			continue
 		}
 		// the client gave up at Dl: never commit after it

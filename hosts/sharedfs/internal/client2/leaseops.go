@@ -497,8 +497,10 @@ func (c *Client) putDeltaOr(ctx context.Context, sha string, deltas map[string]c
 // publish waits for the upload first, or (needs: every chunk the upload
 // PUTs, to a metad that waits for them) names them in its Needs and goes
 // at once. A file with several names is never published under a lease
-// (multiLinked): not handled.
-func (c *Client) leasedPublish(req wire2.Req, upload chan error, needs []string) (*wire2.Inode, bool, syscall.Errno) {
+// (multiLinked): not handled. base is the version req was built on (0: any):
+// ESTALE with the current inode, and nothing queued, if another mount
+// published after it, before this one had the lease.
+func (c *Client) leasedPublish(req wire2.Req, base uint64, upload chan error, needs []string) (*wire2.Inode, bool, syscall.Errno) {
 	p := c.parentOf(req.Ino)
 	if p == 0 {
 		return nil, false, 0
@@ -519,6 +521,10 @@ func (c *Client) leasedPublish(req wire2.Req, upload chan error, needs []string)
 		}
 		was := *cur
 		c.mu.Unlock()
+		if base != 0 && was.Ver > base {
+			out = &was
+			return syscall.ESTALE
+		}
 		// journaled without c.mu (leasedNew): l.mu orders it against every
 		// other leased change of this inode, fd.mu against its publishes
 		req.BaseVer = 0 // sole writer under the lease
