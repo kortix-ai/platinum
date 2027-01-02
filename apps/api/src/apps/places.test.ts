@@ -6,6 +6,7 @@ const later = (ms: number) => { setSystemTime(Date.now() + ms); };
 afterEach(() => { setSystemTime(); });
 
 test('a place is kept for as long as there are signs of life, and after that until somebody else wants it', () => {
+  later(0); // the clock stands still from here
   const places = new Places(), [alive, silent] = places.take(2);
   expect(places.take(2)).toEqual([]);
   later(SILENT_MS - 1);
