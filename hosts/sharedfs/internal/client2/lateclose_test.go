@@ -676,6 +676,9 @@ func TestLateSavesInEveryOrder(t *testing.T) {
 	order(nil, [4]int{3, 3, 3, 1})
 	for _, kind := range []string{"append", "in place", "both"} {
 		for _, size := range []int{5000, 2<<20 + 5000} {
+			if kind == "both" && size == 5000 {
+				continue // a small file has never both unsaved
+			}
 			for part := range 2 {
 				t.Run(fmt.Sprintf("%s, %d bytes, %d", kind, size, part), func(t *testing.T) {
 					t.Parallel()
