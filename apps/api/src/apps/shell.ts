@@ -48,10 +48,12 @@ export async function shellEnd(s: AppShell): Promise<ShellEnd | null> {
 }
 
 type Socket = { data: unknown; send(text: string): unknown; close(code?: number, reason?: string): void };
-type Data = { shell?: AppShell; look?: ReturnType<typeof setTimeout>; over?: boolean; used?: number };
+/** `record`: writes down that it has ended, why and after how long (`seconds`). Called once. */
+export type ShellData = { shell: AppShell; record?: (e: { reason: ShellEnd['reason'] | 'closed'; seconds: number }) => void };
+type Data = Partial<ShellData> & { look?: ReturnType<typeof setTimeout>; over?: boolean; why?: ShellEnd['reason']; opened?: number; used?: number };
 
 const end = (ws: Socket, e: ShellEnd) => {
-  (ws.data as Data).over = true;
+  Object.assign(ws.data as Data, { over: true, why: e.reason });
   ws.send(JSON.stringify({ type: 'ended', ...e }));
   ws.close(1000, e.reason);
 };
@@ -69,7 +71,7 @@ export function shellOpened(ws: Socket): void {
   ws.send(JSON.stringify({ type: 'opened', vm: s.vm, other_vms: s.others, deployment: s.deployment, release: s.release }));
   const opened = performance.now();
   let answered = opened;
-  d.used = opened;
+  d.opened = d.used = opened;
   const look = async () => {
     // No answer, in time or at all, is undefined.
     const e = await Promise.race([shellEnd(s), Bun.sleep(ANSWER_MS).then(() => undefined)]).catch(() => undefined);
@@ -94,10 +96,12 @@ export async function shellCutOff(ws: Socket): Promise<boolean> {
   return !!d.over;
 }
 
-/** The socket is closed. */
+/** The socket is closed: by us, or, `closed`, by who opened it, by the shell itself, or by a control plane that restarts. */
 export function shellClosed(data: unknown): void {
   const d = data as Data | null;
   if (!d?.shell) return;
   d.over = true;
   clearTimeout(d.look);
+  d.record?.({ reason: d.why ?? 'closed', seconds: d.opened === undefined ? 0 : Math.round((performance.now() - d.opened) / 1000) });
+  d.record = undefined;
 }

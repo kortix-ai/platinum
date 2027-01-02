@@ -26,7 +26,7 @@ import { EnvEditZ, EnvInZ, EnvKeyZ, UnknownEnvKey, editEnv, maskEnv, patchEnv, s
 import { LoginRefused, keepLogin, loginFields, removeLogin, sealLogin } from '../apps/imageLogin';
 import { refusalText } from '../apps/loopback';
 import { capUtf8, execArgv } from '../apps/exec';
-import type { AppShell } from '../apps/shell';
+import type { AppShell, ShellData } from '../apps/shell';
 import { openerOf } from '../apps/shellAccess';
 import { isForeignSocket, isPreviewCsrf } from '../auth/previewCsrf';
 import { serverRequest } from '../responseStream';
@@ -1731,7 +1731,7 @@ async function appShell(c: any, named?: string): Promise<Response> {
   if (!found) return c.json({ error: 'app not found' }, 404);
   // A WebSocket is outside CORS, and a GET outside the check for writes: a page that somebody else wrote opens none with a visitor's session.
   // So it is judged as the write that a command is.
-  if (isPreviewCsrf('POST', c.req.raw.headers) || isForeignSocket(c.req.raw.headers)) return c.json({ error: 'this page cannot open a shell with your session', code: 'forbidden' }, 403);
+  if (isPreviewCsrf('POST', c.req.raw.headers) || (isForeignSocket(c.req.raw.headers) && auth.sessionId && !auth.oauth)) return c.json({ error: 'this page cannot open a shell with your session', code: 'forbidden' }, 403);
   const no = mayRun(c, auth); if (no) return no;
   if (c.req.query('vm') !== undefined) return c.json(ASK_THE_VM, 400);
   const at = await vmToRunIn(c, auth, found.id, named);
@@ -1740,8 +1740,11 @@ async function appShell(c: any, named?: string): Promise<Response> {
   if (c.req.header('upgrade')?.toLowerCase() !== 'websocket') return c.json({ error: 'use websocket upgrade', code: 'upgrade_required' }, 426);
   const { app, live, vm, others } = at;
   const shell: AppShell = { app: app.id, vm: vm.id, others, deployment: app.currentDeploymentId, release: live?.seq ?? null, opener: openerOf(auth, c.req.header('authorization')) };
+  // Its end is a row of its own: at most one for each shell. Who and from where are as they were when it was opened.
+  const headers = new Headers(c.req.raw.headers);
+  const record: ShellData['record'] = (e) => void auditAs(auth, headers, 'app.shell.ended', { resourceType: 'app', resourceId: app.id, metadata: { vm: vm.id, release: shell.release, ...e } });
   const ok = await upgradeUnderHold(vm.id, 'terminal', auth, (releaseHold) =>
-    c.env.upgrade(serverRequest(c.req.raw), { data: { sandboxId: vm.id, authRole: auth.role, authOrgId: auth.orgId, releaseHold, shell } }));
+    c.env.upgrade(serverRequest(c.req.raw), { data: { sandboxId: vm.id, authRole: auth.role, authOrgId: auth.orgId, releaseHold, shell, record } }));
   if (ok instanceof Response) return ok;
   if (!ok) return c.json({ error: 'invalid websocket handshake', code: 'bad_request' }, 400);
   // Only now is there a shell. A row that cannot be written is logged (audit.ts).

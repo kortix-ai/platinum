@@ -129,6 +129,9 @@ say('refused', {
   beside: await refused(path, null, { cookie, origin: 'https://someone.platinum.dev', 'sec-fetch-site': 'same-site' }),
   // And from a browser that does not say it.
   besideOld: await refused(path, null, { cookie, origin: 'https://someone.platinum.dev' }),
+  // Nor does a header that signs nobody in let the session through there. A key does, by itself.
+  besideJunk: await refused(path, null, { cookie, origin: 'https://someone.platinum.dev', authorization: 'Basic eDp5' }),
+  besideKey: await refused(path, full, { cookie, origin: 'https://someone.platinum.dev', upgrade: 'h2c' }),
 });
 const stopped = await liveApp({ stopped_at: new Date() }), asleep = await liveApp({ sleep_after_minutes: 5 });
 await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${asleep.vm}`;
@@ -206,6 +209,11 @@ Object.assign(SHELL_ENDS, usual, { wholeMs: 7_000 });
 spells.push(await spell((_, show) => every(show)));
 Object.assign(SHELL_ENDS, usual);
 say('limits', [usual, ...spells]);
+// The end of each is on record, once: why, and after how long.
+const ended = async (app: string) => { await Bun.sleep(300); await flushAudit(); return pg`SELECT metadata, api_key_id FROM audit_events WHERE org_id = ${ORG} AND action = 'app.shell.ended' AND resource_id = ${app} ORDER BY created_at`; };
+const k = await liveApp(), kept = `/v1/apps/${k.id}/shell`;
+await shell(kept, full, () => lastTunnel().end()); await shell(kept, full, () => {}, 3_000); await shell(kept, full, () => pg`UPDATE apps SET stopped_at = now() WHERE id = ${k.id}`.execute());
+say('ended', (await ended(k.id)).map(({ metadata: m, api_key_id }) => [m.vm === k.vm, m.release, m.reason, m.seconds >= 2, m.seconds <= 8, api_key_id === idOf(full)]));
 // The guest has gone, and the database does not answer why: closed as a shell that ended by itself, and not much later.
 let free = () => {}, wentAt = 0;
 const silent = await shell(`/v1/apps/${g.id}/shell`, full, async () => { free = await locked(); wentAt = Date.now(); lastTunnel().end(); });

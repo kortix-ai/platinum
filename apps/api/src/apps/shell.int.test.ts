@@ -27,6 +27,7 @@ dbTest('who may run a command in the app gets one, and nobody else', () => {
   expect(of('refused')).toEqual({
     reads: no(403, 'insufficient_scope'), theirs: no(404, 'not_found'), nobody: no(401, 'unauthorized'), otherVm: no(404, 'vm_not_found'), byQuery: no(400, 'bad_request'),
     noUpgrade: no(426, 'upgrade_required'), person: no(426, 'upgrade_required'), preview: no(403, 'forbidden'), beside: no(403, 'forbidden'), besideOld: no(403, 'forbidden'),
+    besideJunk: no(403, 'forbidden'), besideKey: no(426, 'upgrade_required'),
   });
   expect(of('notRunning')).toEqual({ stopped: no(409, 'not_running', 'stopped'), asleep: no(409, 'not_running', 'sleeping'),
     // A plain GET, for a client whose WebSocket gives no reason.
@@ -68,6 +69,11 @@ dbTest('and by itself: unused, open for too long, or with nobody to say that it 
     // What is typed keeps it, and so does what is shown; neither for ever.
     stays, stays, ['too_long', 1000]]);
   expect(of('unchecked')).toEqual([['opened', 'unchecked', 'closed'], ['unchecked', 1000]]);
+});
+
+dbTest('its end is on record as well, once, with the reason, how long it was open and who had opened it', () => {
+  // By the shell itself, by the client, and by us.
+  expect(of('ended')).toEqual([[true, 12, 'closed', false, true, true], [true, 12, 'closed', true, true, true], [true, 12, 'stopped', true, true, true]]);
 });
 
 dbTest('a guest that has gone closes it once, and without a reason when the database does not give one in time', () => {
