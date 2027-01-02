@@ -402,6 +402,40 @@ func TestAFileIsLateFromTheCloseThatFailed(t *testing.T) {
 	}
 }
 
+// A program reads the file while the service is asked what became of the late save,
+// and the other mount has saved it since. Ours are given up with the answer, not
+// under the one that asks.
+func TestAReadWhileALateSaveIsAskedFor(t *testing.T) {
+	t.Parallel()
+	x := newLateRig(t)
+	for _, size := range []int{9000, 2<<20 + 5000} {
+		name := x.file(digits(size))
+		x.failing("it does not get there")
+		if errno := x.program(x.a, name, edit{"in place", 100, []byte("mine")}); errno != syscall.ETIMEDOUT {
+			t.Fatalf("close: %v", errno)
+		}
+		x.failing("")
+		theirs := edit{"in place", 200, []byte("theirs")}
+		x.must("the other mount's close", x.program(x.b, name, theirs))
+		fd, read := x.late(name), false
+		x.before.Store(func() {
+			if !read {
+				read = true
+				x.read(x.a, name)
+			}
+		})
+		if errno := fd.askAgain(); errno != 0 || !read {
+			t.Errorf("%d bytes: asked: %v, read meanwhile: %v", size, errno, read)
+		}
+		x.before.Store(func() {})
+		for _, c := range []*Client{x.a, x.b} {
+			if got, want := x.read(c, name), theirs.play(digits(size)); !bytes.Equal(got, want) {
+				t.Errorf("%d bytes, %s: %s", size, c.cfg.ID, diff(got, want))
+			}
+		}
+	}
+}
+
 // The mount has the lease again by the time of the late save, and nobody to ask:
 // it knows itself that the other mount saved the file in between.
 func TestLateSavesUnderANewLease(t *testing.T) {
