@@ -329,7 +329,7 @@ When `state` is `done`, `result` says how it ended:
 | `result` | Meaning |
 | --- | --- |
 | `converted` | The volume is a Drive now. `live_mounts` sandboxes switched; `pause_ms` is how long writes under the mount path were refused (`EPERM`) during the switch. No write is lost. |
-| `busy` | A running sandbox held the mount, such as a process with a file or its working directory there. The volume is still a Disk. Start the move again once that sandbox is stopped. |
+| `busy` | A running sandbox held the mount, such as a process with a file or its working directory there, or a sandbox with the mount was starting. The volume is still a Disk. Start the move again once that sandbox is stopped, or has started. |
 | `already` | The volume already had the target type. Nothing changed. |
 | `rolled_back` | A move to a Drive could not attach the Drive mounts. The volume is a Disk again. |
 | `blocked`, `failed` | The volume is still a Disk. `detail` says why. |
@@ -422,5 +422,6 @@ A volume bills $0.0599 per GiB-month for the compressed unique data it stores, i
 ## See also
 
 - [Snapshots](snapshots.md): point-in-time copies of a sandbox's own disk
+- [Shared volume sandboxes](/blog/shared-volume-agent-sandboxes): when one agent sees another agent's files, compared by provider
 - [CLI](cli.md): every `pt vol` command
 - [TypeScript SDK](sdk/typescript.md) and [Python SDK](sdk/python.md): every volume method

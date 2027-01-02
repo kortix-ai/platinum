@@ -53,7 +53,7 @@ curl -sS -X POST "$PT_API_URL/v1/sandboxes/$SBX/start?wait_for_state=running" -H
 curl -sS -X DELETE "$PT_API_URL/v1/sandboxes/$SBX" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-The stop saved memory, and the start resumed it. Processes that ran before the stop run again.
+The stop saved memory, and the start resumed it. Processes that ran before the stop run again. [Stop keeps memory](/blog/stop-keeps-memory) walks through pausing an agent mid-task.
 
 ## Know the states
 
