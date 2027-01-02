@@ -5506,11 +5506,12 @@ export async function reconcileStuckTransitions(sandboxId?: string): Promise<voi
       console.warn(`[reconciler] ${why} ${id}: capacity released, host artifacts KEPT (row has data) — no sandbox.delete`);
     };
     const redriveStop = async (why: string) => {
+      if (!row.host_id) return;
       const queued = await ifUnchanged(row, async (tx) => {
-        if (row.host_id) await enqueueHostCommand({ hostId: row.host_id, sandboxId: id, op: 'sandbox.stop', payload: { sandboxId: id } }, tx);
+        await enqueueHostCommand({ hostId: row.host_id, sandboxId: id, op: 'sandbox.stop', payload: { sandboxId: id } }, tx);
       });
       if (!queued) return;
-      if (row.host_id) wakeHost(row.host_id);
+      wakeHost(row.host_id);
       console.log(`[reconciler] stuck stopping (${why}) → re-enqueued stop: ${id}`);
     };
     // THE 2026-08-12 DELETION. `latest` is the most recent lifecycle command by

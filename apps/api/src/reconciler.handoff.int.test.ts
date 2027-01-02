@@ -208,6 +208,18 @@ dbTest('a second stop that commits while the pass waits for the row is left alon
   expect(await facts(id)).toMatchObject({ state: 'stopping', cpu: 8, commands: ['sandbox.stop', 'sandbox.stop'] });
 });
 
+dbTest('a stop whose host is gone is not said to be sent again', async () => {
+  const id = await stuck('stopping', 'sandbox.stop', 'failed');
+  await pg!`UPDATE sandboxes SET host_id = NULL WHERE id = ${id}`;
+  ping = 'alive';
+  const log = spyOn(console, 'log');
+  try {
+    await reconcileStuckTransitions(id);
+    expect(log.mock.calls.map(String).filter((l) => l.includes(id))).toEqual([]);
+  } finally { log.mockRestore(); }
+  expect((await facts(id)).commands).toEqual(['sandbox.stop']);
+});
+
 dbTest('nothing happened meanwhile: each is converged, and room is given back once, with the state', async () => {
   for (const [state, op, status, answer, then] of [
     ['starting', 'sandbox.start', 'done', 'alive', { state: 'running', consumed: 'ran:capture', cpu: 8 }],
