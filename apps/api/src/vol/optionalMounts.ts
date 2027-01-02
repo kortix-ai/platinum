@@ -21,7 +21,7 @@
 // Every transition of an optional mount fires the sandbox.volume_mount_updated
 // webhook with the mount as GET /v1/sandboxes/:id/volumes shows it.
 
-import { and, eq, isNull, ne, sql } from 'drizzle-orm';
+import { and, eq, isNull, ne, sql, type SQL } from 'drizzle-orm';
 import { db } from '../db/client';
 import { sandboxes, volumeMounts } from '../db/schema';
 import { volLimits } from '../config';
@@ -35,6 +35,7 @@ import {
   optionalSubimageWaitMs, prepareOne, privateMountRefusal, runsPrivate, volMountPayload, type HeldRequest, type MountRow, type MountSpec,
 } from './mounts';
 import type { ShareMode } from './nodeShare';
+import { fenceSql, type MountFence } from './volumeMountState';
 
 type Tx = any;
 
@@ -49,6 +50,9 @@ const RETRY_CONCURRENCY = 8;
  * leaves it to the next tick after the lease, never to a hot loop.
  */
 const CLAIM_LEASE_S = 120;
+/** The volume's one writer closed it less than a minute ago: a sandbox that replaces that one comes before a held mount. */
+const justClosed = (volumeId: SQL) => sql`EXISTS (SELECT 1 FROM volume_mounts e
+  WHERE e.volume_id = ${volumeId} AND (e.mount_path = '/' OR e.exclusive) AND e.unmounted_at > now() - interval '1 minute')`;
 
 /** Fire the mount's webhook (never throws, never waits). */
 export function emitMountState(orgId: string, sandboxId: string, mountId: string): void {
@@ -88,12 +92,14 @@ const requestOf = (m: Pick<MountRow, 'errorDetail'>): HeldRequest => {
  * deleted sandbox. A required mount the retry loop attached (attempts > 0:
  * it was held before) has no request waiting for it: held again too.
  * Its device, share and replica are let go: the next attach decides them
- * again.
+ * again. Only while the row is still the attempt that failed (`tried`): the
+ * answer can be late, and a start since then gave the row a newer device,
+ * which a hold would hide from everything that counts the volume's mounts.
  */
-export async function holdAfterHostFailure(mountId: string, f: { code?: string | null; error?: string | null }): Promise<boolean> {
+export async function holdAfterHostFailure(mountId: string, f: { code?: string | null; error?: string | null }, tried: MountFence = {}): Promise<boolean> {
+  const still = and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt), ...fenceSql(tried));
   const [row] = await db.select({ m: volumeMounts, deleted: sql<boolean>`(${sandboxes.id} IS NULL OR ${sandboxes.deletedAt} IS NOT NULL)` })
-    .from(volumeMounts).leftJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId))
-    .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt))).limit(1);
+    .from(volumeMounts).leftJoin(sandboxes, eq(sandboxes.id, volumeMounts.sandboxId)).where(still).limit(1);
   // A detach in flight owns the row (hostApi volume.mount): its completion ends it.
   if (!row || (row.m.required !== false && !row.m.attempts) || row.deleted || row.m.state === 'unmounting') return false;
   const code = f.code && /^[a-z0-9_]{1,64}$/.test(f.code) ? f.code : 'attach_failed';
@@ -112,7 +118,7 @@ export async function holdAfterHostFailure(mountId: string, f: { code?: string |
   const [got] = await db.update(volumeMounts).set({
     ...holdSet(d, attempts, requestOf(row.m), null), ...(noSupport ? { retryAt: null } : {}), deviceId: null, serial: null, commandId: null,
     shareEffective: null, shareFallbackReason: null, replicaId: null,
-  }).where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt), ne(volumeMounts.state, 'unmounting'))).returning({ id: volumeMounts.id });
+  }).where(and(still, ne(volumeMounts.state, 'unmounting'))).returning({ id: volumeMounts.id });
   if (!got) return false;
   optionalMountStats.hostFailed++;
   console.warn(`[vol] optional mount ${mountId} (${row.m.mountPath} on ${row.m.sandboxId}) held ${d.state} after its host failed it: ${code}: ${d.error}`);
@@ -128,7 +134,8 @@ export async function holdAfterHostFailure(mountId: string, f: { code?: string |
  * as sub_path_too_large (nothing refuses a mount for its folder's size any
  * more: those rows mount at their next try); any hold whose volume was
  * deleted (it ends failed). Claimed with SKIP LOCKED and a lease, so two
- * leaders for a moment never retry one mount twice.
+ * leaders for a moment never retry one mount twice. Not when its volume was
+ * just closed by its one writer (justClosed).
  */
 export async function retryHeldMounts(): Promise<{ claimed: number; attached: number }> {
   const claimed = await db.execute(sql`
@@ -138,6 +145,7 @@ export async function retryHeldMounts(): Promise<{ claimed: number; attached: nu
         JOIN volumes v ON v.id = m.volume_id
        WHERE m.retry_at IS NOT NULL AND m.unmounted_at IS NULL AND m.retry_at <= now()
          AND s.deleted_at IS NULL AND s.state = 'running' AND s.host_id IS NOT NULL
+         AND NOT ${justClosed(sql`m.volume_id`)}
          AND (m.state = 'pending' OR v.deleted_at IS NOT NULL
            OR (m.state = 'failed' AND (v.head_commit_id IS DISTINCT FROM (m.error_detail->>'head_commit_id')
              OR m.error_code = 'sub_path_too_large')))
@@ -226,6 +234,9 @@ async function retryHeld(mountId: string): Promise<boolean> {
       if (!cur || cur.unmountedAt || !isHeld(cur) || (cur.state !== 'pending' && cur.state !== 'failed')) return false;
       // The one-writer checks a hot attach makes, under the same lock.
       await (await import('./rootVolume')).assertAttachBeside(tx, prepared.vol, { pinned: !!prepared.pinnedCommitId });
+      // Claimed while a one-writer mount had the volume, and that one closed since: it goes on waiting, until its lease runs out.
+      const [closed] = await tx.execute(sql`SELECT ${justClosed(sql`${prepared.vol.id}`)} AS just`) as any[];
+      if (closed.just) return false;
       // The image it was prepared with is still its version's, read as an
       // attach reads it (mounts.ts mountedImages): the held row names no
       // version, so a redaction does not see it as a blocker until this
