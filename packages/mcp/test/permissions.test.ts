@@ -15,7 +15,7 @@ const READ = ['fs_list', 'fs_read', 'fs_search', 'fs_stat', 'sandbox_list', 'tem
   'secret_list', 'secret_get', 'sandbox_secrets_list',
   'volume_list', 'volume_ls', 'volume_read', 'volume_history',
   'browser_list', 'browser_get', 'browser_credential_list', 'runner_caches_list'];
-const EXEC = ['run_command', 'run_code',
+const EXEC = ['run_command', 'run_code', 'computer_screenshot', 'computer_action',
   'browser_pause', 'browser_resume', 'browser_navigate', 'browser_read_page', 'browser_screenshot',
   'browser_click', 'browser_type', 'browser_press_key', 'browser_evaluate', 'browser_wait_for',
   'browser_tab_list', 'browser_tab_new', 'browser_tab_switch', 'browser_tab_close', 'browser_captcha_detect', 'browser_login',

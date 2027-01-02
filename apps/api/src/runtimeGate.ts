@@ -55,6 +55,8 @@ export const GATED_ROUTES: ReadonlyArray<GatedRoute> = [
   { test: /^\/[^/]+\/processes(\/|$)/,         cap: 'exec',     what: 'running a process' },
   // A schedule runs its command as a managed process (sandboxSchedules.ts).
   { test: /^\/[^/]+\/schedules(\/|$)/,         cap: 'exec',     what: 'scheduling a process' },
+  // Computer use runs xdotool and scrot in the guest through the same exec (computer/actions.ts).
+  { test: /^\/[^/]+\/computer(\/|$)/,          cap: 'exec',     what: 'driving the desktop' },
   { test: /^\/[^/]+\/terminal(\/|$)/,          cap: 'pty',      what: 'an interactive terminal' },
   { test: /^\/[^/]+\/files(\/|$)/,             cap: 'files',    what: 'filesystem access' },
   // Writes /root/.ssh/authorized_keys into the guest: a file write, and a

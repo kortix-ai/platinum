@@ -21,7 +21,7 @@ export function toolsetOf(tool: string): Toolset {
   if (tool.startsWith('runner_')) return 'runners';
   if (tool.startsWith('app_')) return 'apps';
   if (tool.startsWith('secret_') || tool === 'sandbox_secrets_list') return 'secrets';
-  // run_command, run_code, fs_*, sandbox_* (create, list, delete, expose, egress), template_list.
+  // run_command, run_code, computer_*, fs_*, sandbox_* (create, list, delete, expose, egress), template_list.
   return 'sandbox';
 }
 

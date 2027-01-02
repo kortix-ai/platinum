@@ -102,7 +102,7 @@ For another client, put the URL and the header in its config.
 
 ## Choose the tools
 
-The server registers tools in groups. The model never sees a tool outside the granted groups. The default grant is `read,exec,write`, which gives 47 tools. Choose the groups with `?permissions=` on the URL.
+The server registers tools in groups. The model never sees a tool outside the granted groups. The default grant is `read,exec,write`, which gives 49 tools. Choose the groups with `?permissions=` on the URL.
 
 ```text
 https://api.platinum.dev/mcp?permissions=read
@@ -113,7 +113,7 @@ The value replaces the default. To add `solve` or `manage`, list it with the def
 | Group | Hosted default | Tools |
 | --- | --- | --- |
 | `read` | yes | `sandbox_list`, `template_list`, `fs_read`, `fs_list`, `fs_search`, `fs_stat`, `secret_list`, `secret_get`, `sandbox_secrets_list`, `volume_list`, `volume_ls`, `volume_read`, `volume_history`, `runner_caches_list`, `browser_list`, `browser_get`, `browser_credential_list` |
-| `exec` | yes | `run_command`, `run_code`, `runner_run`, and the browser tools that drive a page: `browser_navigate`, `browser_read_page`, `browser_screenshot`, `browser_click`, `browser_type`, `browser_press_key`, `browser_evaluate`, `browser_wait_for`, `browser_tab_list`, `browser_tab_new`, `browser_tab_switch`, `browser_tab_close`, `browser_pause`, `browser_resume`, `browser_login`, `browser_downloads`, `browser_download_read`, `browser_captcha_detect`. They act on a browser that already exists |
+| `exec` | yes | `run_command`, `run_code`, `computer_screenshot`, `computer_action`, `runner_run`, and the browser tools that drive a page: `browser_navigate`, `browser_read_page`, `browser_screenshot`, `browser_click`, `browser_type`, `browser_press_key`, `browser_evaluate`, `browser_wait_for`, `browser_tab_list`, `browser_tab_new`, `browser_tab_switch`, `browser_tab_close`, `browser_pause`, `browser_resume`, `browser_login`, `browser_downloads`, `browser_download_read`, `browser_captcha_detect`. They act on a browser that already exists |
 | `write` | yes | `fs_write`, `fs_mkdir`, `fs_delete`, `volume_write`, `volume_remove`, `volume_move`, `sandbox_volume_commit`, `sandbox_volume_pull`, `browser_upload` |
 | `solve` | no | `browser_captcha_solve`, `browser_captcha_solve_billed`. See [CAPTCHAs](browsers-captcha.md) |
 | `manage` | no | `sandbox_create`, `sandbox_delete`, `sandbox_expose`, `sandbox_unexpose`, `sandbox_revoke_exposure`, `sandbox_set_egress`, `secret_bind`, `secret_unbind`, `secret_delete`, `volume_create`, `volume_delete`, `volume_restore`, `volume_fork`, `volume_convert`, `runner_create`, `runner_finish`, `browser_create`, `browser_delete`, `browser_live_url`, `browser_load_profile` |
@@ -130,7 +130,7 @@ https://api.platinum.dev/mcp?toolsets=sandbox,volumes
 
 | Toolset | Tools |
 | --- | --- |
-| `sandbox` | `run_command`, `run_code`, the `fs_*` tools, the `sandbox_*` tools and `template_list` |
+| `sandbox` | `run_command`, `run_code`, the `computer_*` tools, the `fs_*` tools, the `sandbox_*` tools and `template_list` |
 | `volumes` | The `volume_*` tools, `sandbox_volume_commit` and `sandbox_volume_pull` |
 | `browser` | The `browser_*` tools |
 | `runners` | The `runner_*` tools |

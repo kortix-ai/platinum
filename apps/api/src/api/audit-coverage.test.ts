@@ -177,6 +177,8 @@ const AUDITED_VIA_HELPER: Record<string, string> = {
   'appLogTargets.ts:DELETE:/:id': 'note() audits app.log_target.delete (sync), naming the host',
   'appLogTargets.ts:POST:/:id/test': 'note() audits app.log_target.test (sync) with what the service answered',
   'sandboxes.ts:POST:/:id/exec': 'runExecUnderBudget → audit(sandbox.exec) on the direct and the queued path, as the handler did before; a streamed run writes its own row',
+  'sandboxes.ts:POST:/:id/computer/action': 'computerCall → audit(sandbox.computer) with the action, on every call that reached the guest (buffered, like sandbox.exec)',
+  'sandboxes.ts:POST:/:id/computer/screenshot': 'computerCall → audit(sandbox.computer) with action screenshot (buffered, like sandbox.exec)',
   'sandboxes.ts:POST:/:id/clone': 'restoreSnapshotAsNewSandbox → audit(sandbox.clone)',
   'sandboxes.ts:DELETE:/:id/snapshots/:snapId': 'deleteSnapshotRow → audit(snapshot.delete)',
   'sandboxes.ts:DELETE:/snapshots/:snapId': 'deleteSnapshotRow → audit(snapshot.delete)',
