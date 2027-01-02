@@ -64,7 +64,7 @@ import { persistBrowserSandboxSql } from './browsers/persistSql';
 import { reapSandboxBudgets } from './sandboxBudget';
 import { metadataEnteringLost } from './hostState';
 import { HOST_COMMAND_TERMINAL_SQL } from './hostCommandStatus';
-import { claimAndEnqueueSandboxArchive } from './sandboxArchiveAdmission';
+import { claimAndEnqueueSandboxArchive, requeueAbandonedArchive } from './sandboxArchiveAdmission';
 import {
   BUILD_PRODUCING_OPS_SQL,
   BUILD_SECRET_PAYLOAD_FIELDS,
@@ -1206,6 +1206,20 @@ export const clearLegacyHoldersSql = clearLegacyHolders;
 
 const pgErrorCode = (e: any): string | undefined => e?.code ?? e?.cause?.code;
 const pgConstraint = (e: any): string | undefined => e?.constraint_name ?? e?.cause?.constraint_name;
+
+/**
+ * host_commands that ended more than 7 days ago, whatever their end. audit_events keeps the longer log (org rows: per-org
+ * caps; platform rows: indefinitely); this table is just the queue.
+ */
+export async function purgeEndedHostCommands(): Promise<void> {
+  const purged = await db.execute(sql`
+    DELETE FROM ${hostCommands}
+     WHERE status IN ${HOST_COMMAND_TERMINAL_SQL}
+       AND COALESCE(finished_at, created_at) < NOW() - INTERVAL '7 days'
+     RETURNING id
+  `) as any[];
+  if (purged.length > 100) console.log(`[reconciler] purged ${purged.length} old host_commands (>7d)`);
+}
 
 /**
  * Hard-delete sandbox rows past their retention and reap the S3 objects they
@@ -2448,18 +2462,7 @@ async function cycle(): Promise<void> {
   // eligible (pg_stat_statements showed it as a top-3 hot query).
   // Pairs with the same pattern already used for the ghost-cmd sweep.
   if ((phantomTickCounter % 30) === 0) {
-    // host_commands: drop done/failed > 7 days. audit_events keeps the
-    // longer log (org rows: per-org caps below; platform rows: indefinitely);
-    // this table is just the queue.
-    const reapedCmds = await db.execute(sql`
-      DELETE FROM ${hostCommands}
-       WHERE status IN ('done', 'failed')
-         AND COALESCE(finished_at, created_at) < NOW() - INTERVAL '7 days'
-       RETURNING id
-    `);
-    if ((reapedCmds as any[]).length > 100) {
-      console.log(`[reconciler] purged ${(reapedCmds as any[]).length} old host_commands (>7d)`);
-    }
+    await purgeEndedHostCommands();
 
     // Its own try. Until 2026-10-31 a purge
     // timeout escaped into the cycle and skipped every sweep below it, every
@@ -5500,6 +5503,10 @@ export async function reconcileStuckTransitions(sandboxId?: string): Promise<voi
     // and its CH then died on the first VM's rootfs lock. Enqueue failures roll
     // the claim back themselves; this is only a bounded backstop for a genuinely
     // abandoned claim.
+    if (shouldRevertStartWithoutCommand(row) && await requeueAbandonedArchive(db, id, START_CLAIM_GRACE_MS)) {
+      console.log(`[reconciler] starting w/ no start cmd, and its archive had been taken back → archiving: ${id}`);
+      continue;
+    }
     if (await revertStaleStartWithoutCommand(row)) {
       continue;
     }

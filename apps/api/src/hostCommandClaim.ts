@@ -19,8 +19,8 @@ import { BUILD_GATED_OPS_SQL, HOST_BUILD_SLOTS_SQL } from './buildOps';
  * failed the same way. A pending row carries no deadline, so the queue belongs
  * here, not on the host.
  *
- * The enqueue sites cap themselves (auto-archive 4, drain 12) but
- * POST /v1/sandboxes/:id/archive does not, and neither is a bound on the total.
+ * The enqueue sites cap themselves (auto-archive 4, drain 12, POST
+ * /v1/sandboxes/:id/archive 20 per org), but none is a bound on the total.
  * 4 = twice the gate: the next archive is already on the host when a slot
  * frees, and one never waits behind more than one other for a slot.
  */

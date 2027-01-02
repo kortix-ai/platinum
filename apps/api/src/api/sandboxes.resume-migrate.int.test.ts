@@ -754,6 +754,19 @@ describe('cross-host resume: another start or an archive beside the move', () =>
     } finally { await agent(); move.mockRestore(); }
   });
 
+  dbTest('its archive was waiting for the old host: taken back once, and the box is moved and started on the new one', async () => {
+    const { src, tgt, id } = await quietSource();
+    expect((await archive(id)).status).toBe(200);
+    const agent = fakeAgent([tgt], 'done');
+    try {
+      expect(await (await resume(id)).json()).toMatchObject({ state: 'migrating', host_id: tgt });
+      await waitUntil('its start on the target', async () => await starts(tgt) > 0);
+      expect(await sbxRow(id)).toMatchObject({ state: 'starting', host_id: tgt });
+      expect(await pg!`SELECT op, status FROM host_commands WHERE host_id = ${src}`).toMatchObject([{ op: 'sandbox.archive', status: 'cancelled' }]);
+      expect(await cmdOps(tgt)).toEqual(['sandbox.fetch_snap', 'sandbox.start']);
+    } finally { await agent(); }
+  });
+
   dbTest('a start that took the box after this resume lost its claim keeps it: the move is refused and writes nothing', async () => {
     const { src, tgt, id } = await quietSource();
     const move = beside({ before: async () => {
