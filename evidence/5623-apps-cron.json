@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-cron",
   "pr": 5623,
-  "commit": "a83f0abec8df5130d725bde83ef38225d37f9933",
+  "commit": "8fa7d5078404029a8d42dee3c59dc24234727a27",
   "claim": "An app runs a command on a schedule, each time in a VM of its own, set from the API, the command line, platinum.toml, the TypeScript SDK or MCP.",
   "metrics": [
     {
@@ -15,12 +15,12 @@
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cron,apps.cli_cron,apps.sdk_ts_crons,apps.mcp_crons. After: a control plane, a host agent and real VMs on one throwaway machine, run 20270102T025418-4889be. Before: the sources of main 77b64e608c with the same four checks and a stand-in VM host, run 20270102T004129-13edd6"
     },
     {
-      "name": "fixes of how a run is held that, undone alone, make a test fail",
-      "unit": "fixes",
-      "after": 21,
-      "n": 21,
+      "name": "parts of how a run is held and recorded that, undone alone, make a test fail",
+      "unit": "parts",
+      "after": 24,
+      "n": 24,
       "where": "local",
-      "source": "each of 21 fixes under apps/api/src undone in a copy of the sources, then bun test ./src/apps/cron.int.test.ts or ./src/api/apps.crons.int.test.ts"
+      "source": "each of 24 parts under apps/api/src undone in a copy of the sources, then bun test of ./src/apps/cron.int.test.ts, ./src/api/apps.crons.int.test.ts or ./src/api/hosts.complete-one-trip.int.test.ts"
     },
     {
       "name": "VMs of cron jobs left on the host after the runs on real VMs",
@@ -100,6 +100,14 @@
       "command": "cd packages/mcp && bun test ./test/appCronTools.test.ts",
       "result": "pass",
       "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/api/hosts.complete-one-trip.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:55731/t_trip NODE_ENV=test bun test ./src/api/hosts.complete-one-trip.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the mark of a cron job's VM not looked at: the host's report of its create is in the audit log, 1 fails"
     }
   ],
   "eval": [
