@@ -342,19 +342,21 @@ func TestBuildVME2EGitAndImage(t *testing.T) {
 // Apps without a Dockerfile: from an uploaded folder, with a secret variable, and one
 // whose build fails.
 func TestBuildVME2ERailpack(t *testing.T) {
-	build, _ := buildVMBuilds(t)
+	build, said := buildVMBuilds(t)
+	secret := fmt.Sprintf("s3cret-%08d", os.Getpid())
+	noDiskHolds(t, secret)
 	app := map[string]string{
 		"package.json": `{"name":"x","version":"1.0.0","scripts":{"build":"node build.js","start":"node index.js"}}`,
 		"build.js":     `require("fs").writeFileSync("made", "token of " + (process.env.TOKEN || "").length)`,
 		"index.js":     `require("http").createServer((q, r) => r.end("hi")).listen(process.env.PORT || 3000)`,
 	}
 	req := buildVMRequest{Builder: railpackBuilder, MaxSizeMb: 4096,
-		Env: buildEnv{Vars: map[string]string{"TOKEN": "twelve-chars"}, Key: strings.Repeat("ab", 16), Secrets: []string{"TOKEN"}}}
+		Env: buildEnv{Vars: map[string]string{"TOKEN": secret}, Key: strings.Repeat("ab", 16), Secrets: []string{"TOKEN"}}}
 	rootfs, logs, err := build(context.Background(), req, app)
 	if err != nil {
 		t.Fatalf("%v\n%s", err, logs)
 	}
-	if out, _ := exec.Command("debugfs", "-R", "cat /app/made", rootfs).Output(); string(out) != "token of 12" {
+	if out, _ := exec.Command("debugfs", "-R", "cat /app/made", rootfs).Output(); string(out) != "token of 15" {
 		t.Errorf("/app/made holds %q", out)
 	}
 	if ok, why, _ := gateBuildOnBootTest("tpl_vm", rootfs, logs); !ok {
@@ -364,6 +366,9 @@ func TestBuildVME2ERailpack(t *testing.T) {
 	app["build.js"] = "process.exit(7)"
 	if _, logs, err = build(context.Background(), req, app); err == nil || !strings.HasPrefix(err.Error(), railpackFailedPrefix) {
 		t.Errorf("a step that fails: %v\n%s", err, logs)
+	}
+	if strings.Contains(said(), secret) {
+		t.Error("the log has the secret")
 	}
 }
 

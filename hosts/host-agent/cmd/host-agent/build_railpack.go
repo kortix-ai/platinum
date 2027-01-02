@@ -538,11 +538,12 @@ func railpackPlanArgs(name, repoDir, planDir, envDir, app string, envFlags []str
 // BuildKit's own process sandbox.
 //
 // In a VM of its own it is root's, whose runc also sets a step's device rules, which
-// takes more than those. The VM is what holds it there.
+// takes more than those. The VM is what holds it there. A step's variables, secret ones
+// too, are in the file BuildKit writes for runc: that stays in memory.
 func railpackBuildArgs(name, repoDir, planDir, envDir, outDir, app string, vars []string) []string {
 	may := []string{"--cap-add=SYS_ADMIN,MKNOD,NET_RAW,AUDIT_WRITE", "--security-opt=unmask=ALL", "--security-opt=apparmor=unconfined"}
 	if inBuildVM != nil {
-		may = []string{"--privileged"}
+		may = []string{"--privileged", "--tmpfs", "/var/lib/buildkit/runc-overlayfs/executor:mode=0700"}
 	}
 	args := append([]string{
 		"run", "--rm", "--name", name, "--label", railpackLabel,
