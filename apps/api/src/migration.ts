@@ -12,7 +12,7 @@
 //   5. Cleanup source's vms/<id>/ dir (best-effort).
 //
 // State machine: stopped → migrating → stopped. A /resume hands its own claim
-// over instead (starting | unarchiving → migrating → stopped).
+// over instead (starting → migrating → stopped).
 
 import { db } from './db/client';
 import { sandboxes, hosts, hostCommands, templates } from './db/schema';
@@ -27,11 +27,11 @@ import { cpuFeaturesCompatReason } from './cpuFeatures';
 type MigrateOpts = {
   targetHostId: string;
   /**
-   * The start claim the caller holds on the stopped box (/resume). The move
+   * The token of the start claim the caller holds on the stopped box (/resume). The move
    * takes the row over from it in one statement, so nobody can start the box
    * between the two. The claim's token stays the row's until the move ends.
    */
-  claim?: { state: 'starting' | 'unarchiving'; token: string };
+  claim?: string;
   /**
    * The caller starts the box on the target next (/resume). The source keeps its
    * copy until the target reports it running, and a start that fails there puts
@@ -420,7 +420,7 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   if (!sbx || sbx.deletedAt) throw new Error('sandbox not found');
   if (sbx.gpus) throw new Error("a sandbox with a GPU cannot be migrated: a GPU's state cannot be saved or copied");
   if (sbx.hostId === opts.targetHostId) throw new Error('already on target host');
-  if (sbx.state !== (opts.claim?.state ?? 'stopped')) throw new Error(`sandbox in ${sbx.state}, can't migrate`);
+  if (sbx.state !== (opts.claim ? 'starting' : 'stopped')) throw new Error(`sandbox in ${sbx.state}, can't migrate`);
 
   const [src] = await db.select().from(hosts).where(eq(hosts.id, sbx.hostId!)).limit(1);
   const [tgt] = await db.select().from(hosts).where(eq(hosts.id, opts.targetHostId)).limit(1);
@@ -519,7 +519,7 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     UPDATE ${sandboxes} SET state='migrating', ${opts.claim ? sql`` : sql`lifecycle_claimed_at = NOW(),`}
            metadata = jsonb_set(coalesce(${sandboxes.metadata}, '{}'::jsonb), '{migratingSince}', to_jsonb(${Math.floor(Date.now() / 1000)}::bigint))
      WHERE id=${sandboxId} AND state = ${sbx.state} AND deleted_at IS NULL
-       ${opts.claim ? sql`AND extract(epoch from lifecycle_claimed_at)::text = ${opts.claim.token}` : sql``}
+       ${opts.claim ? sql`AND extract(epoch from lifecycle_claimed_at)::text = ${opts.claim}` : sql``}
     RETURNING extract(epoch from lifecycle_claimed_at)::text AS token`);
   const claimed = (claim as any[])[0];
   if (!claimed) throw new Error('migration already in progress (or sandbox no longer in a migratable state)');

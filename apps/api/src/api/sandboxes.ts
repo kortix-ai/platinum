@@ -14396,6 +14396,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // Whatever fails from here on, a visit's claim is given back and the edge told to ask again.
     if (byApp) holdStartClaim(c, id, claim, askAgain);
     await settleArchivedTail(sbx, (resumeClaim as any[])[0]);
+    // The row read at the top can be behind the claim: an archive ended in between, and the files are gone from the
+    // host. Go on from the row the claim took, as /start does. 'unarchiving' was written only for an archived box.
+    if ((claim.state === 'unarchiving') !== (sbx.state === 'archived')) {
+      const from: SandboxState = claim.state === 'unarchiving' ? 'archived' : 'stopped';
+      const [taken] = await db.select(SANDBOX_LIST_COLUMNS).from(sandboxes).where(eq(sandboxes.id, id)).limit(1)
+        .catch(async (e) => { await dropStartClaim(id, claim, from).catch(() => {}); throw e; });
+      sbx = { ...sbx, ...taken, state: from };
+    }
     // The org pool, as on /start, for every caller including the edge's
     // auto-resume (orgPool.ts). Checked AFTER the claim, as /start does: the
     // claimed row is in the org's running sum, so concurrent resumes of an
@@ -14793,6 +14801,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
           // The upload may have landed during the wait: the start below names the
           // refs as they are NOW, not as the claim read them.
           const moveHasOffHostSnapshot = snapRefsFreshForCurrentStop(moveRow) && hasCompleteImmutableResumeRefs(moveRow);
+          handOffStartClaim(c); // the move's from here
           (async () => {
             // The claim this resume holds. The move takes the row over from it,
             // in the one statement that makes it 'migrating'. Given back first,
@@ -14807,7 +14816,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             try {
               // The start below follows: the source keeps its copy until the
               // target runs the box (relocationOrigin.ts).
-              await migrateSandbox(id, { targetHostId: target, keepSourceUntilRunning: true, claim: held });
+              await migrateSandbox(id, { targetHostId: target, keepSourceUntilRunning: true, claim: held.token });
               // The move leaves the box 'stopped', which anybody may start or archive:
               // the start below is published only on the row as the move left it. A visit
               // takes a new claim, under the same leave and as open to a Stop as the

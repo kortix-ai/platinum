@@ -101,8 +101,8 @@ const EDGES: Record<SandboxState, readonly SandboxState[]> = {
   // /start and /resume claims
   archived: ['unarchiving', 'archived'],
   // the restore landed (-> stopped), a give-back, the re-claim to start, a
-  // root-volume start's cold boot, a /resume's move (as from 'starting')
-  unarchiving: ['stopped', 'archived', 'starting', 'failed-start', 'provisioning', 'migrating'],
+  // root-volume start's cold boot
+  unarchiving: ['stopped', 'archived', 'starting', 'failed-start', 'provisioning'],
   // a /start of a box that once ran, /resize, the IP-conflict convert, a late boot
   'failed-start': ['starting', 'stopped', 'running', 'failed-start'],
   // a tombstone is converged, or undone by restore-from-backup (below)

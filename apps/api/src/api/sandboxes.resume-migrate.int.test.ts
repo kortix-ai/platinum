@@ -841,21 +841,71 @@ describe('cross-host resume: another start or an archive beside the move', () =>
     expect(await sbxRow(id)).toMatchObject({ state: 'stopped', host_id: src });
   });
 
-  dbTest('archived while this resume reads it: it moves and starts all the same', async () => {
-    const { src, tgt, id } = await quietSource();
-    const agent = fakeAgent([src, tgt], 'done');
+  /** This resume has read the box; before its claim can have the row, `change` (an UPDATE's SET) commits. */
+  const resumeAcross = async (id: string, change: any) => {
     const held = await pg!.reserve();
     try {
       await held`BEGIN`;
-      await held`UPDATE sandboxes SET state = 'archived' WHERE id = ${id}`;
+      await held`UPDATE sandboxes SET ${change} WHERE id = ${id}`;
       const answer = resume(id);
       await waitUntil('its claim to wait for the row', async () => (await pg!`
         SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%unarchiving%'`).length > 0);
       await held`COMMIT`;
-      expect(await (await answer).json()).toMatchObject({ state: 'migrating', host_id: tgt });
+      return await answer;
+    } finally { held.release(); }
+  };
+
+  // The archive removed the files from the host. Judged as the stopped box it was, a refusal or a failed move wrote
+  // 'stopped' on a host that has nothing to start.
+  for (const [what, refs] of [['with a snapshot', true], ['from its tarball alone', false]] as const) {
+    dbTest(`archived while this resume reads it: it is restored on the new host and started there, ${what}`, async () => {
+      const { src, tgt, id } = await quietSource();
+      if (!refs) await pg!`UPDATE sandboxes SET snap_refs_rootfs_key = null, snap_refs_mem_key = null, snap_refs_generation = null WHERE id = ${id}`;
+      const agent = fakeAgent([src, tgt], 'done');
+      try {
+        const answer = await resumeAcross(id, pg!`state = 'archived', archived_at = now(), archive_s3_key = ${`archives/${id}.tar.zst`}`);
+        expect([answer.status, (await sbxRow(id)).state, (await sbxRow(id)).host_id]).toEqual([200, 'starting', tgt]);
+        expect([await cmdOps(src), await cmdOps(tgt)]).toEqual([[], ['sandbox.unarchive', 'sandbox.start']]);
+        expect(await commandPayload(tgt, 'sandbox.unarchive')).toMatchObject({ s3Key: `archives/${id}.tar.zst` });
+      } finally { await agent(); }
+    });
+  }
+
+  dbTest('archived while this resume reads it, and the row cannot be read again: it stays archived', async () => {
+    const { id } = await quietSource();
+    const select = db.select.bind(db) as any;
+    let failed = false;
+    const spy = spyOn(db, 'select').mockImplementation(((...fields: any[]) => {
+      const q = select(...fields);
+      const from = q.from.bind(q);
+      q.from = (t: any) => {
+        const f = from(t), where = f.where.bind(f);
+        f.where = (...w: any[]) => {
+          const r = where(...w), limit = r.limit.bind(r);
+          r.limit = async (n: number) => {
+            const rows = await limit(n);
+            if (!failed && rows[0]?.state === 'unarchiving') { failed = true; throw new Error('write CONNECTION_CLOSED'); }
+            return rows;
+          };
+          return r;
+        };
+        return f;
+      };
+      return q;
+    }) as any);
+    try { expect((await resumeAcross(id, pg!`state = 'archived'`)).status).toBe(500); } finally { spy.mockRestore(); }
+    expect([failed, (await sbxRow(id)).state]).toEqual([true, 'archived']);
+  });
+
+  dbTest('restored and stopped again while this resume reads it: nothing is restored over its files', async () => {
+    const { src, tgt, id } = await quietSource();
+    await pg!`UPDATE sandboxes SET state = 'archived', archive_s3_key = 'old.tar.zst' WHERE id = ${id}`;
+    const agent = fakeAgent([src, tgt], 'done');
+    try {
+      expect(await (await resumeAcross(id, pg!`state = 'stopped'`)).json()).toMatchObject({ state: 'migrating', host_id: tgt });
       await waitUntil('its start on the target', async () => (await starts(tgt)) > 0);
-      expect(await sbxRow(id)).toMatchObject({ state: 'starting', host_id: tgt });
-    } finally { held.release(); await agent(); }
+      expect([...await cmdOps(src), ...await cmdOps(tgt)]).not.toContain('sandbox.unarchive');
+    } finally { await agent(); }
   });
 
   for (const [what, other, state, op] of [
