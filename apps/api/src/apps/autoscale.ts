@@ -46,7 +46,7 @@ export const SCALE = {
 };
 
 /** How long the VMs of a step up may take: a release that says it needs longer than usual to start is given that much more (limits.ts). */
-export const arriveMs = (cfg: ReleaseConfig): number => { const usual = LIMITS.start.usual * 60_000; return SCALE.arriveMs + Math.max(0, startMs(cfg, usual) - usual); };
+export const arriveMs = (cfg: ReleaseConfig): number => SCALE.arriveMs + Math.max(0, startMs(cfg) - LIMITS.start.usual * 60_000);
 
 export type Look = {
   rule: AppAutoscale;

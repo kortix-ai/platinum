@@ -486,6 +486,7 @@ const volumesSchema = firstIssue(z.record(
 const releaseCmdSchema = firstIssue(z.array(z.string().min(1).max(4096)).min(1).max(64).nullable());
 const startCmdSchema = firstIssue(z.array(z.string().max(4096)).min(1).max(64)
   .refine((cmd) => !/^(-|$)/.test(cmd[0] ?? ''), 'the first word is the program to run; it must not be empty or start with "-"').nullable());
+const minutesSchema = (max: number) => z.number().int().min(1).max(max).nullable().optional();
 const portsSchema = firstIssue(z.record(z.string(), z.number().int().min(1).max(65535)).refine((o) => Object.keys(o).length <= 1, 'at most one port beside the main one').nullable());
 /** Settings that only an API that can set them shows in an app. One from before either refuses one or drops it without a word. */
 const NOT_YET = {
@@ -493,6 +494,8 @@ const NOT_YET = {
   ports: 'ports is not available yet on this API: the app answers on its main port',
   health_cmd: 'health_cmd is not available yet on this API: the app is asked for its health_path',
   project_id: 'project_id is not available yet on this API: the app is in no project',
+  start_timeout_minutes: 'start_timeout_minutes is not available yet on this API: the app has 3 minutes to start',
+  release_timeout_minutes: 'release_timeout_minutes is not available yet on this API: the release command has 5 minutes',
 } as const;
 type NotYet = keyof typeof NOT_YET;
 const LATER = Object.keys(NOT_YET) as NotYet[];
@@ -515,10 +518,10 @@ const sleepSchema = z.number().int().min(0).max(1440).nullable().optional()
 /** app_deploy's settings that go to the API as they are, on a create and on an edit. */
 const SETTINGS = [
   'name', 'source', 'health_path', 'health_allow_auth', 'auto_deploy', 'watch_paths', 'cpu', 'ram_mb', 'disk_gb', 'replicas', 'sleep_after_minutes',
-  'access_mode', 'access_secret', 'volumes', 'release_cmd', 'start_cmd', 'ports', 'health_cmd', 'project_id',
+  'access_mode', 'access_secret', 'volumes', 'release_cmd', 'start_cmd', 'ports', 'health_cmd', 'project_id', 'start_timeout_minutes', 'release_timeout_minutes',
 ] as const;
 /** Those no release is made from: changing them deploys nothing (NOT_IN_RELEASE in the API's api/apps.ts). */
-const NOT_IN_RELEASE: ReadonlySet<string> = new Set(['name', 'project_id', 'auto_deploy', 'replicas', 'watch_paths', 'sleep_after_minutes', 'access_mode', 'access_secret']);
+const NOT_IN_RELEASE: ReadonlySet<string> = new Set(['name', 'project_id', 'auto_deploy', 'replicas', 'watch_paths', 'sleep_after_minutes', 'access_mode', 'access_secret', 'start_timeout_minutes', 'release_timeout_minutes']);
 
 export const refOut = z.object({ id: z.string(), seq: z.number(), status: z.string() }).nullable();
 const appOut = {
@@ -592,6 +595,7 @@ function appLines(a: AppDetail, rt: EnvKeys, bt: EnvKeys): string[] {
   lines.push(`start_cmd: ${a.start_cmd ? JSON.stringify(a.start_cmd) : "the image's own"}`);
   lines.push(`health_cmd: ${a.health_cmd ? JSON.stringify(a.health_cmd) : a.healthPath === null ? 'none: well while its program runs' : 'none'}`);
   lines.push(`ports: ${namesLine(Object.entries(a.ports ?? {}).map(([name, port]) => `${name}=${port}${a.port_urls?.[name] ? ` at ${a.port_urls[name]}` : ''}`))}`);
+  lines.push(`time to start: ${a.start_timeout_minutes ?? 3} min; for the release command: ${a.release_timeout_minutes ?? 5} min`);
   lines.push(`runtime_env: ${keysLine(rt)}`);
   if (Object.keys(bt).length) lines.push(`build_env: ${keysLine(bt)}`);
   lines.push(`auto_deploy: ${a.auto_deploy}${a.auto_deploy_paused_by ? ` (paused by ${a.auto_deploy_paused_by})` : ''}`);
@@ -637,7 +641,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
 
   if (can('read')) server.registerTool('app_get', {
     title: 'Get app',
-    description: "An app's settings: source, port, size, environment KEY NAMES (values are never shown), sleep and access settings, volumes, release, start and health command, other ports and its latest releases.",
+    description: "An app's settings: source, port, size, environment KEY NAMES (values are never shown), sleep and access settings, volumes, release, start and health command, how long the app and its release command may take, other ports and its latest releases.",
     inputSchema: { app_id: appIdSchema },
     annotations: { readOnlyHint: true },
   }, async ({ app_id }) => {
@@ -656,7 +660,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
         ...appSummary(a), source: sourceLine(a.source), port: a.port, health_path: a.healthPath, size: a.size ?? null, replicas: a.replicas ?? 1,
         sleep_after_minutes: a.sleep_after_minutes ?? null, access_mode: a.access_mode, has_access_secret: a.has_access_secret,
         auto_deploy: a.auto_deploy, auto_deploy_paused_by: a.auto_deploy_paused_by, watch_paths: a.watch_paths ?? [], skipped_push: skippedPush(a), deploy_hook: a.deploy_hook ?? null,
-        volumes: a.volumes ?? {}, volumes_cut: false, release_cmd: a.release_cmd, start_cmd: a.start_cmd, health_cmd: a.health_cmd, ports: a.ports ?? {}, port_urls: a.port_urls ?? {}, project_id: a.project_id ?? null, ...(a.changes_not_deployed === undefined ? {} : { changes_not_deployed: a.changes_not_deployed }), runtime_env: rt, build_env: bt, deployments,
+        volumes: a.volumes ?? {}, volumes_cut: false, release_cmd: a.release_cmd, start_cmd: a.start_cmd, health_cmd: a.health_cmd, start_timeout_minutes: a.start_timeout_minutes ?? null, release_timeout_minutes: a.release_timeout_minutes ?? null, ports: a.ports ?? {}, port_urls: a.port_urls ?? {}, project_id: a.project_id ?? null, ...(a.changes_not_deployed === undefined ? {} : { changes_not_deployed: a.changes_not_deployed }), runtime_env: rt, build_env: bt, deployments,
       }, ['runtime_env', 'build_env', 'deployments', 'release_cmd', 'start_cmd', 'health_cmd', 'volumes']);
       const data = r.structuredContent as { volumes?: object } | undefined;
       return data?.volumes && Object.keys(data.volumes).length < mounts.length ? { ...r, structuredContent: { ...data, volumes_cut: true } } : r;
@@ -798,14 +802,14 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       target: z.enum(['runtime', 'build']).default('runtime').describe('runtime_env (the running app) or build_env (the build).'),
       set: envSet.optional(),
       unset: firstIssue(z.array(envKey).max(200)).optional().describe('Keys to remove.'),
-      wait: z.boolean().default(false).describe('Answer once the release has gone live; one that did not is an error. Up to 20 minutes.'),
+      wait: z.boolean().default(false).describe('Answer once the release has gone live; one that did not is an error. Up to 20 minutes, and longer with longer time limits.'),
     },
     outputSchema: {
       app_id: z.string(), target: z.string(), set: z.array(z.string()), unset: z.array(z.string()),
       keys: z.record(z.string(), z.enum(['secret', 'plain'])), deployment: refOut, source_not_live: z.boolean().optional(), truncated: z.boolean(),
     },
     annotations: { destructiveHint: true, idempotentHint: false },
-  }, async ({ app_id, target, set, unset, wait }) => {
+  }, async ({ app_id, target, set, unset, wait }, extra) => {
     try {
       const setKeys = Object.keys(set ?? {});
       const unsetKeys = [...new Set(unset ?? [])];
@@ -814,7 +818,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       if (both.length) throw refuse(`a key cannot be both set and unset: ${namesLine(both)}`);
       const field = target === 'build' ? 'build_env' : 'runtime_env';
       const patch: AppUpdateOptions = { env_mode: 'merge', [field]: envDelta(set, unsetKeys) };
-      const r = await client.apps.update(app_id, patch, { waitForLive: wait });
+      const r = await client.apps.update(app_id, patch, { waitForLive: wait, signal: extra.signal });
       const notLive = waitedNotLive(r.deployment, wait);
       if (notLive) throw notLive;
       const deployment = refOf(r.deployment);
@@ -843,9 +847,9 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
     },
     outputSchema: { app_id: z.string(), restoring: z.number().nullable(), deployment: refOut, no_longer_shared: z.array(z.string()).optional(), release_cmd_may_have_run: ranOut },
     annotations: { destructiveHint: true, idempotentHint: false },
-  }, async ({ app_id, to_release, to_deployment_id, wait }) => {
+  }, async ({ app_id, to_release, to_deployment_id, wait }, extra) => {
     try {
-      const r = await client.apps.rollback(app_id, { to_release, to_deployment_id }, { waitForLive: wait });
+      const r = await client.apps.rollback(app_id, { to_release, to_deployment_id }, { waitForLive: wait, signal: extra.signal });
       const notLive = waitedNotLive(r.deployment, wait);
       if (notLive) throw notLive;
       const deployment = refOf(r.deployment);
@@ -883,7 +887,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       + 'deploy starts a stopped app. The deploy-on-push pause a rollback sets ends with auto_deploy, a changed source, '
       + 'or a deploy with only app_id; otherwise it stays, and the answer says so. env and build_env set only the '
       + 'variables named; values are never shown back. A git repo URL must not carry credentials: use connection_id. '
-      + 'wait=true answers once the release is live (one that did not go live is an error; up to 20 minutes); '
+      + 'wait=true answers once the release is live (one that did not go live is an error; up to 20 minutes, and longer with longer time limits); '
       + 'otherwise follow it with app_status / app_logs.',
     inputSchema: {
       app_id: appIdSchema.optional(),
@@ -925,14 +929,16 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
         + '(app_get has it in port_urls), to whom it lets in on the main one. At most one. Left out, an app keeps the one it has. null: none.'),
       project_id: projectIdSchema.nullable().optional().describe('The project to put the app in, from app_projects_list. Its releases from then on also get the variables '
         + 'the project shares, and its code can read them, the secret ones too. null takes it out.'),
+      start_timeout_minutes: minutesSchema(15).describe('Minutes the app may take to start before a release is given up (1-15). Left out, an app keeps what it has. null: the usual 3.'),
+      release_timeout_minutes: minutesSchema(30).describe('Minutes the release command may run (1-30). Left out, an app keeps what it has. null: the usual 5.'),
       wait: z.boolean().default(false),
     },
     outputSchema: { ...appOut, created: z.boolean(), deployment: refOut, env_keys: z.array(z.string()), truncated: z.boolean(), note: z.string().optional() },
     annotations: { destructiveHint: true, idempotentHint: false, openWorldHint: true },
-  }, async (a) => {
+  }, async (a, extra) => {
     let app: AppInfo | null = null;
     try {
-      const wait = { waitForLive: a.wait };
+      const wait = { waitForLive: a.wait, signal: extra.signal };
       if (!a.app_id) {
         if (!a.slug || (a.port === undefined && a.source?.kind !== 'git' && a.access_mode !== 'none')) throw refuse('a new app needs slug and port; only one from a git repository, or with access_mode none, can leave port out (or pass app_id to deploy an existing one)');
         const spec: AppCreateOptions = { slug: a.slug, ...(a.port === undefined ? {} : { port: a.port }) };
@@ -944,7 +950,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
         const notLive = waitedNotLive(r.deployment, a.wait);
         if (notLive) throw notLive;
         const deployment = refOf(r.deployment);
-        const ignored: string[] = [...LATER.filter((k) => Object.keys(a[k] ?? {}).length && r[k] === undefined).map((k) => NOT_YET[k]), ...(dropsWatchPaths(a.watch_paths, r) ? [NO_WATCH_PATHS] : []), ...(dropsLogin(a.source, r) ? [NO_IMAGE_LOGIN] : [])];
+        const ignored: string[] = [...LATER.filter((k) => (typeof a[k] === 'number' || Object.keys(a[k] ?? {}).length) && r[k] === undefined).map((k) => NOT_YET[k]), ...(dropsWatchPaths(a.watch_paths, r) ? [NO_WATCH_PATHS] : []), ...(dropsLogin(a.source, r) ? [NO_IMAGE_LOGIN] : [])];
         return answer([`created ${r.id} (${r.slug}) at ${urlLine(r)}`, a.source ? refLine(deployment) : 'no source given: nothing deployed yet', ...ignored.map((note) => `[${note}]`)],
           { ...appSummary(r), created: true, deployment, env_keys: Object.keys(r.runtime_env ?? {}), ...(ignored.length ? { note: ignored.join('; ') } : {}) }, ['env_keys']);
       }

@@ -36,6 +36,9 @@
 - Projects of apps, which belong together: `app_projects_list` and `app_project_get` (read), `app_project_save`,
   `app_project_deploy` and `app_project_delete` (manage). `app_deploy` takes `project_id`, and
   `app_get` shows it. No tool shows a shared value, only its key.
+- `app_deploy` takes `start_timeout_minutes` (1 to 15) and `release_timeout_minutes` (1 to 30), how long an app may take to start and
+  its release command to run, and `app_get` shows both. Alone they are saved and deploy
+  nothing. An API that cannot set them yet is told apart in the same way.
 - `browser_create` takes `profile_id` and `persist`: the browser starts from the saved profile and, with `persist`,
   saves itself into it at every stop. Browser rows carry `profile_id` and `persist`. `browser_load_profile` (manage)
   loads a profile into a running browser, replacing what it stores. Neither starts or loads a sealed profile:

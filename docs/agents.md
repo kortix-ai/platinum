@@ -246,5 +246,6 @@ Never put a credential, a token or private account data in `User-Agent`. The ful
 - [Snapshots](snapshots.md) cover fork: a snapshot and a clone in one call.
 - [A sandbox for reinforcement learning](/blog/rl-environments-fork) measures one snapshot with a fresh clone per rollout.
 - [Background agents](/blog/background-agents-infrastructure) runs agents in parallel, each in its own sandbox.
+- [Parallel coding agents](/blog/coding-agent-start-times) measures install and start times for Claude Code, Codex CLI, Gemini CLI and Qwen Code.
 - [Code execution sandbox for AI agents](/blog/code-execution-sandbox-ai-agents) runs model-written code away from the host.
 - [Hosted MCP code sandbox](/blog/hosted-mcp-server-code-sandbox): follow an HTTP tool call and choose local or hosted transport.
