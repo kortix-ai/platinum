@@ -32,6 +32,9 @@
 // joined to the ones that follow it (writebehind_linux.go,
 // nodefswire.FeatureWriteBehind).
 //
+// It sees to it that no empty answer to a READ gives the kernel a wrong size of
+// the file (readorder_linux.go).
+//
 // The answer to a WRITE waits, if need be, until the kernel holds no older
 // bytes where it wrote (ownwrites_linux.go).
 //
@@ -156,6 +159,8 @@ type Relay struct {
 
 	sizes sizes // told ahead of an answer (sizes_linux.go)
 
+	reads readEnds // no empty answer sets a wrong size (readorder_linux.go)
+
 	wg       sync.WaitGroup
 	failOnce sync.Once
 	err      error
@@ -242,6 +247,8 @@ func Mount(opts Options) (*Relay, error) {
 		return nil, fmt.Errorf("nodefsrelay: mount %s: %w", r.target, err)
 	}
 	r.dev = dev
+	r.reads.ahead = aheadSize()
+	r.reads.send = func(p []byte) { r.toKernel(p) }
 	// The fusectl id is needed to abort. stat(target) would give it, but
 	// the kernel answers that only after INIT, which nobody relays yet;
 	// mountinfo names the device without asking.
@@ -518,6 +525,7 @@ func (r *Relay) toServer() {
 		if r.own.answered(bp, msg) {
 			continue // the buffer goes with it
 		}
+		r.reads.note(msg)
 		if r.writeLocally(msg) {
 			bufPool.Put(bp)
 			continue
@@ -700,8 +708,13 @@ func (r *Relay) readLoop(conn net.Conn) error {
 		}
 		r.leaseReply(p)
 		r.own.opened(p)
-		if !r.holdSize(p) && r.toKernel(p) == unix.ENODEV {
-			return &RejectedError{Code: nodefswire.RejectClosed, Msg: "fuse connection ended"}
+		if r.holdSize(p) {
+			// its answer goes later
+		} else if a := r.reads.take(p); a != nil {
+			if r.toKernel(a) == unix.ENODEV {
+				return &RejectedError{Code: nodefswire.RejectClosed, Msg: "fuse connection ended"}
+			}
+			r.reads.answered(a)
 		}
 		r.recvSeq.Store(h.Seq)
 		r.kickAck() // the acker waits a moment for more to coalesce
@@ -930,6 +943,7 @@ func (r *Relay) Close() error {
 		r.fail(ErrClosed)
 		unix.Unmount(r.target, unix.MNT_DETACH)
 		r.wg.Wait()
+		r.reads.drop() // before the device goes
 		unix.Close(r.dev)
 		r.rmu.Lock()
 		r.retained = nil

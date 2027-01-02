@@ -289,6 +289,7 @@ func TestGuestRelayCopyIsCurrent(t *testing.T) {
 	for _, c := range []struct{ ours, theirs string }{
 		{"internal/nodefsrelay/relay_linux.go", "../../../invm-agent/internal/nodefsrelay/relay_linux.go"},
 		{"internal/nodefsrelay/lease_linux.go", "../../../invm-agent/internal/nodefsrelay/lease_linux.go"},
+		{"internal/nodefsrelay/readorder_linux.go", "../../../invm-agent/internal/nodefsrelay/readorder_linux.go"},
 		{"internal/nodefsrelay/writebehind_linux.go", "../../../invm-agent/internal/nodefsrelay/writebehind_linux.go"},
 		{"internal/nodefsrelay/ownwrites_linux.go", "../../../invm-agent/internal/nodefsrelay/ownwrites_linux.go"},
 		{"internal/nodefsrelay/sizes_linux.go", "../../../invm-agent/internal/nodefsrelay/sizes_linux.go"},

@@ -86,6 +86,40 @@ func TestGrowingFileIsVisibleToThePeerAtOnce(t *testing.T) {
 	}
 }
 
+// A file that A makes shorter ends there for B too, which read the longer one
+// and reads this one without asking for its size (readorder_linux.go of the
+// relay). Without that, several in 100 such reads got zeros after the end.
+func TestShorterFileIsVisibleToThePeerAtOnce(t *testing.T) {
+	_, a, b := pair(t, Options{})
+	long := bytes.Repeat([]byte("x"), 1<<20)
+	var wg sync.WaitGroup
+	for k := 0; k < 8; k++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			f := fmt.Sprintf("s%d", k)
+			for i := 0; i < 100; i++ {
+				want := long[:1+(k*100+i)*7919%900_000]
+				if err := writeFile(a.path(f), long, 0o644); err != nil {
+					t.Error(err)
+					return
+				}
+				if got, err := readFile(b.path(f)); err != nil || !bytes.Equal(got, long) {
+					t.Errorf("round %d: B read %d bytes of the long file, want %d (%v)", i, len(got), len(long), err)
+				}
+				if err := unix.Truncate(a.path(f), int64(len(want))); err != nil {
+					t.Error(err)
+					return
+				}
+				if got, err := readFile(b.path(f)); err != nil || !bytes.Equal(got, want) {
+					t.Errorf("round %d: B read %d bytes, %d of them zeros, want %d (%v)", i, len(got), bytes.Count(got, []byte{0}), len(want), err)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+}
+
 // statBound is how long after a peer's change a stat (no open) may still
 // see what the guest cached before: fileAttrTimeout, rounded up to the
 // guest's clock tick, with room for a loaded test host.

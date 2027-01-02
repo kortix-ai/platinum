@@ -158,11 +158,11 @@ func (s *stub) handle(p []byte) {
 		binary.LittleEndian.PutUint32(out[0:], 7)  // major
 		binary.LittleEndian.PutUint32(out[4:], 31) // minor
 		binary.LittleEndian.PutUint32(out[8:], 128<<10)
-		binary.LittleEndian.PutUint32(out[12:], 1<<5|1<<22) // FUSE_BIG_WRITES, FUSE_MAX_PAGES
-		binary.LittleEndian.PutUint16(out[16:], 16)         // max_background
-		binary.LittleEndian.PutUint16(out[18:], 12)         // congestion_threshold
-		binary.LittleEndian.PutUint32(out[20:], MaxWrite)   // max_write
-		binary.LittleEndian.PutUint32(out[24:], 1)          // time_gran
+		binary.LittleEndian.PutUint32(out[12:], 1|1<<5|1<<22) // FUSE_ASYNC_READ, FUSE_BIG_WRITES, FUSE_MAX_PAGES
+		binary.LittleEndian.PutUint16(out[16:], 16)           // max_background
+		binary.LittleEndian.PutUint16(out[18:], 12)           // congestion_threshold
+		binary.LittleEndian.PutUint32(out[20:], MaxWrite)     // max_write
+		binary.LittleEndian.PutUint32(out[24:], 1)            // time_gran
 		binary.LittleEndian.PutUint16(out[28:], MaxWrite/4096)
 		s.reply(unique, 0, out)
 	case opGetattr:
@@ -203,11 +203,15 @@ func (s *stub) cut() {
 
 func mountStub(t *testing.T, window time.Duration) (*Relay, *stub, string) {
 	t.Helper()
+	return mountOn(t, newStub(), window)
+}
+
+func mountOn(t *testing.T, s *stub, window time.Duration) (*Relay, *stub, string) {
+	t.Helper()
 	mnt := filepath.Join(t.TempDir(), "mnt")
 	if err := os.Mkdir(mnt, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	s := newStub()
 	r, err := Mount(Options{Target: mnt, Attachment: "a", Dial: s.dial, ReconnectWindow: window})
 	if err != nil {
 		t.Fatal(err)
