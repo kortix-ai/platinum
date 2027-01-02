@@ -34,7 +34,6 @@ import { appsEnabled, cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
 import { CRON, nextCronTime } from './cronClock';
-import { JOBS_WAIT, takeJobs } from './cronJobs';
 import { liveRelease, lockApp, releaseConfig } from './deploys';
 import { releaseSecrets } from './env';
 import { NOT_SHOWN, tailBytes, type Tx } from './log';
@@ -80,6 +79,8 @@ export async function verdict(cron: Pick<CronRow, 'orgId' | 'createdBy'>, app: A
   if (isSite(release.source)) return { skip: 'the app is a static site, which has no VM to run a command in' };
   // From before a release had its size written down: it would be that of the app as it is by then.
   if (!release.config) return { skip: 'the live release is from before cron jobs: deploy the app again' };
+  // A control plane from before cron jobs made it live: its own jobs are not set, and the app's can be of other code.
+  if (release.config.crons) return { skip: 'the live release went live without the cron jobs it brought: deploy the app again' };
   const broke = await mayNotSpend(cron.orgId, cron.createdBy);
   if (broke) return { skip: broke };
   // The same question a deploy asks. A disk that one VM alone can write is the app's, and is never taken from it.
@@ -408,12 +409,6 @@ export async function sweepRuns(): Promise<void> {
        AND (r.created_at < now() - ${`${CRON.keepDays} days`}::interval OR NOT EXISTS (SELECT 1 FROM app_crons c WHERE c.id = r.cron_id))`);
 }
 
-/** The jobs of releases that a control plane from before cron jobs made live. It reads all releases, so it is asked as one begins to lead, and then only now and then. */
-export async function takeLeft(): Promise<void> {
-  const left = await db.selectDistinct({ id: appDeployments.appId }).from(appDeployments).innerJoin(apps, and(eq(apps.id, appDeployments.appId), isNull(apps.deletedAt))).where(JOBS_WAIT);
-  for (const { id } of left) await db.transaction(async (tx) => { await lockApp(tx, id); await takeJobs(tx, id); });
-}
-
 let started = false;
 export function startAppCrons(isLeader: () => boolean): void {
   if (started) return;
@@ -423,7 +418,6 @@ export function startAppCrons(isLeader: () => boolean): void {
   setInterval(() => {
     if (!isLeader()) return;
     if (n % 720 === 0) void sweepRuns().catch(failed);
-    if (n % 120 === 0) void takeLeft().catch(failed);
     if (n++ % 120 === 0) void stuckVms().catch(failed);
     // With Apps off no run starts, and those under way still end.
     if (cfgBool(K.APPS_ENABLED) && !starting) { starting = true; void startDue().catch(failed).finally(() => { starting = false; }); }

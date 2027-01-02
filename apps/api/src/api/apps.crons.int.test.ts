@@ -1,6 +1,7 @@
 // /v1/apps/:id/crons: what is accepted, what is shown, and who may (apps/cron.int.test.ts has the runs themselves).
 // Run: bun test src/api/apps.crons.int.test.ts
 import { afterAll, beforeAll, expect, setDefaultTimeout } from 'bun:test';
+import postgres from 'postgres';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { Rig } from '../apps/testRig';
 
@@ -325,51 +326,93 @@ dbTest('an edit of a setting that overtakes a release on its way brings its jobs
   expect(four.crons).toEqual(['nightly', 'mail']);
   rig.holdBoots = false;
   expect(['live', 'superseded']).toContain((await rig.ended(three)).status);
-  const { takeJobs } = await import('../apps/cronJobs');
   expect(await commands(a.id)).toEqual(['mail mail', 'nightly three']);
   expect((await rig.release(four.id)).config).not.toHaveProperty('crons');
   const mail = (await rig.call('GET', crons(a.id))).body.crons.find((c: any) => c.name === 'mail');
   await rig.call('DELETE', `${crons(a.id)}/${mail.id}`);
   expect((await rig.ended(four.id)).status).toBe('live');
-  const { db } = await import('../db/client');
-  await db.transaction((tx) => takeJobs(tx, a.id));
   expect(await commands(a.id)).toEqual(['nightly three']);
   await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id, 30_000);
 });
 
-dbTest('jobs that came with a release which an older control plane made live are taken later, once, and before anything the owner does', async () => {
+dbTest('while a control plane that knows no cron jobs still runs, no job is taken, changed or run, and nothing is kept of what was asked', async () => {
+  const { olderRuns } = await import('../apps/vms');
+  const a = await rig.create('nginx:1', 'v1'), slug = rig.slug();
+  await rig.ended(a.d);
+  const [x, y] = [(await rig.call('POST', crons(a.id), JOB)).body.id, (await rig.call('POST', crons(a.id), MORE)).body.id].map((id) => `${crons(a.id)}/${id}`);
+  const all = async () => [(await rig.app(a.id)).source, (await rig.app(a.id)).name, (await pg`SELECT count(*)::int AS n FROM app_deployments WHERE app_id = ${a.id}`)[0]!.n, await jobsOf(a.id), (await pg`SELECT 1 FROM app_cron_runs WHERE app_id = ${a.id}`).length];
+  const asked = [['POST', crons(a.id), { ...JOB, name: 'other' }], ['PATCH', x, { command: ['new'] }], ['POST', `${x}/run`, {}], ['POST', `/${a.id}/deploy`, { source: image(2), crons: [NEW] }],
+    ['PATCH', `/${a.id}`, { name: 'shop', source: image(2), crons: [NEW] }], ['POST', '/', { slug, port: 8080, source: image(1), crons: [NEW] }]] as const;
+  const was = await all();
+  // From before an app could have several VMs, and since: of the second, only jobs are not known.
+  for (const [name, vms] of [['platinum-cp-ctl-4711', true], ['platinum-cp-ctl-vms-4711', false]] as const) {
+    const old = postgres((await import('../db/client')).url, { max: 1, connection: { application_name: name } });
+    await old`SELECT 1`;
+    try {
+      expect([await olderRuns('vms'), await olderRuns('crons')]).toEqual([vms, true]);
+      for (const [method, path, body] of asked) {
+        const r = await rig.call(method, path, body);
+        expect([method, path, r.status, r.body.code]).toEqual([method, path, 409, 'update_in_progress']);
+      }
+      expect(await all()).toEqual(was);
+      // The command line keeps the edit of a stopped app and deploys it next: it is told before.
+      await rig.call('POST', `/${a.id}/stop`);
+      expect((await rig.call('PATCH', `/${a.id}`, { source: image(2), crons: [NEW] })).body.code).toBe('update_in_progress');
+      await rig.call('POST', `/${a.id}/start`);
+      expect(await all()).toEqual(was);
+      // What ends a job is open, and so is what has nothing to do with one.
+      expect((await rig.call('PATCH', x, { enabled: false })).status).toBe(200);
+      if (!vms) { expect((await rig.call('DELETE', y)).status).toBe(200); await liveWith(a.id, image(3)); }
+    } finally { await old.end({ timeout: 2 }); }
+  }
+  expect(await pg`SELECT id FROM apps WHERE slug = ${slug}`).toHaveLength(0);
+  await rig.until('it is gone', async () => !(await olderRuns('crons')));
+  await liveWith(a.id, image(2), { crons: [NEW] });
+  expect(await commands(a.id)).toEqual(['nightly new']);
+  await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id, 30_000);
+});
+
+dbTest('a release that an older control plane made live without its jobs runs none, says why, and a deploy puts it right', async () => {
   const a = await rig.create('nginx:1', 'v1');
   await rig.ended(a.d);
-  await leftWith(a.d, NEW, MORE);
-  await cron.takeLeft();
-  expect(await commands(a.id)).toEqual(['mail mail', 'nightly new']);
-  const all = async () => (await rig.call('GET', crons(a.id))).body.crons as any[], named = async (n: string) => `${crons(a.id)}/${(await all()).find((c) => c.name === n).id}`;
-  // Not again: what was deleted or changed since stays so.
-  await rig.call('DELETE', await named('mail')); await rig.call('PATCH', await named('nightly'), { command: ['by hand'] });
-  await cron.takeLeft();
-  expect(await commands(a.id)).toEqual(['nightly by hand']);
-  // The owner comes first: his change is to the jobs as the release has them.
-  const was = await named('nightly');
-  await leftWith(a.d, NEW, MORE);
-  await rig.call('DELETE', was);
-  await cron.takeLeft();
-  expect(await commands(a.id)).toEqual(['mail mail']);
-  await leftWith(a.d, { ...NEW, command: ['again'] });
-  expect((await rig.call('POST', crons(a.id), JOB)).body.code).toBe('name_taken');
-  expect(await commands(a.id)).toEqual(['mail mail', 'nightly again']);
+  const x = (await rig.call('POST', crons(a.id), { ...JOB, command: ['of other code'] })).body.id;
   await leftWith(a.d, NEW);
-  await rig.call('PATCH', await named('nightly'), { command: ['mine'] });
-  await cron.takeLeft();
-  expect(await commands(a.id)).toEqual(['mail mail', 'nightly mine']);
-  // And a release of other code does not lose those of the one before it, which was live; its own come after.
-  await leftWith(a.d, { ...NEW, command: ['left'] }, { ...MORE, command: ['left'] });
-  await liveWith(a.id, image(2), { crons: [{ ...NEW, command: ['two'] }] });
-  expect(await commands(a.id)).toEqual(['mail left', 'nightly two']);
-  // Of two that were left, the newer has the last word.
-  const three = await liveWith(a.id, image(3));
-  await leftWith(three, { ...NEW, command: ['newer'] }); await leftWith(a.d, { ...NEW, command: ['older'] });
-  await cron.takeLeft();
-  expect(await commands(a.id)).toEqual(['mail left', 'nightly newer']);
+  expect((await rig.call('POST', `${crons(a.id)}/${x}/run`)).body).toMatchObject({ code: 'cron_not_run', error: expect.stringContaining('without the cron jobs it brought') });
+  await pg`UPDATE app_crons SET next_run_at = now() WHERE id = ${x}`;
+  await cron.startDue();
+  expect((await rig.call('GET', `${crons(a.id)}/${x}/runs`)).body.runs).toEqual([expect.objectContaining({ status: 'skipped', error: expect.stringContaining('deploy the app again') })]);
+  // Made again by the older one, it has a copy of them. They are not taken: the job can have been deleted since.
+  rig.holdBoots = true;
+  const { rebuild } = await import('../apps/deploys'), again = (await rebuild(a.id, await rig.release(a.d), null))!.id;
+  await leftWith(again, NEW, MORE);
+  rig.holdBoots = false;
+  expect((await rig.ended(again)).status).toBe('live');
+  expect(await commands(a.id)).toEqual(['nightly of other code']);
+  expect((await rig.call('POST', `${crons(a.id)}/${x}/run`)).body.code).toBe('cron_not_run');
+  await liveWith(a.id, image(2), { crons: [NEW] });
+  expect(await commands(a.id)).toEqual(['nightly new']);
+  expect((await rig.call('POST', `${crons(a.id)}/${x}/run`)).status).toBe(202);
+  await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id, 30_000);
+});
+
+dbTest('a job deleted while a release that changes it is on its way stays deleted, and its VM keeps its place', async () => {
+  const a = await rig.create('nginx:1', 'v1');
+  await rig.ended(a.d);
+  for (let i = 0; i < 8; i++) expect((await rig.call('POST', crons(a.id), { ...MORE, name: `j${i}` })).status).toBe(201);
+  const x = (await rig.call('POST', crons(a.id), JOB)).body.id;
+  await pg`INSERT INTO app_cron_runs (id, cron_id, app_id, org_id, status, scheduled_at, timeout_s, look_at) VALUES (${'crr_x' + a.id}, ${x}, ${a.id}, ${rig.org}, 'running', now(), 300, now() + interval '1 hour')`;
+  rig.holdBoots = true;
+  const two = (await rig.call('POST', `/${a.id}/deploy`, { source: image(2), crons: [NEW, { ...MORE, name: 'tenth' }] })).body.deployment;
+  expect(two.crons).toEqual(['nightly', 'tenth']);
+  await rig.call('DELETE', `${crons(a.id)}/${x}`);
+  // Nine jobs, and the VM of the one that is gone: no room, now or once it is live.
+  expect((await rig.call('POST', crons(a.id), { ...MORE, name: 'late' })).body.code).toBe('cron_limit');
+  rig.holdBoots = false;
+  expect((await rig.ended(two.id)).status).toBe('live');
+  expect((await jobsOf(a.id)).map((j: any) => j[0])).toEqual([...Array.from({ length: 8 }, (_, i) => `j${i}`), 'tenth']);
+  expect((await rig.call('POST', crons(a.id), { ...MORE, name: 'late' })).body.code).toBe('cron_limit');
+  await pg`UPDATE app_cron_runs SET look_at = NULL WHERE app_id = ${a.id}`;
+  expect((await rig.call('POST', crons(a.id), JOB)).status).toBe(201);
   await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id, 30_000);
 });
 

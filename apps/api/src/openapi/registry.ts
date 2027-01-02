@@ -3959,7 +3959,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     '201': ref('AppCron'),
     '400': { ...ref('ApiError'), description: '`bad_schedule`: the schedule or the time zone cannot be read.' } as JSON,
     '404': ref('ApiError'),
-    '409': { ...ref('ApiError'), description: '`name_taken`; `cron_limit`: the app has 10; `app_is_preview`; `app_has_no_vm`: a static site; `volume_not_shared`: the app has a volume that one VM only can write.' } as JSON,
+    '409': { ...ref('ApiError'), description: '`name_taken`; `cron_limit`: the app has 10; `update_in_progress`: part of the platform is of a version without cron jobs for a few minutes; `app_is_preview`; `app_has_no_vm`: a static site; `volume_not_shared`: the app has a volume that one VM only can write.' } as JSON,
   },
   'PATCH /v1/apps/{id}/crons/{cron}': { '200': ref('AppCron'), '400': ref('ApiError'), '404': ref('ApiError'), '409': ref('ApiError') },
   'DELETE /v1/apps/{id}/crons/{cron}': { '200': { type: 'object', properties: { id: { type: 'string' }, deleted: { type: 'boolean' } }, required: ['id', 'deleted'] }, '404': ref('ApiError') },

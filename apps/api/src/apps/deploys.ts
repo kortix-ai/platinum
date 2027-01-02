@@ -21,7 +21,7 @@ import type { AuthCtx } from '../auth';
 import { GUEST_AWAIT_CAP } from '../vol/mounts';
 import { admitAppVolumes } from './volumes';
 import type { AppCronSpec, AppSource, DeployCommit, DeployError, DeployTrigger, ReleaseConfig } from './schema';
-import { CronRefused, admitJobs, skipDue } from './cronJobs';
+import { CronRefused, admitJobs, noneOlder, skipDue } from './cronJobs';
 import { ACTIVE, PENDING, endedSteps, newSteps, refreshAppState, restorable, runningStep, type AppRow, type DeploymentRow } from './state';
 
 /** How long a replaced release's VM keeps running, for its open requests and for an instant rollback. */
@@ -356,8 +356,9 @@ export async function shipEdit(x: Acting, by: AuthCtx, moved: boolean, crons?: A
   const last = await newestRelease(x.app.id, x.tx);
   // An app that never deployed waits for its first deploy; a stopped one for its start.
   if (last && !x.app.stoppedAt && editedSince(last, x.app)) return queueEdited(x, by, by.userId ?? null, moved, crons);
-  if (crons) throw new CronRefused('crons_need_release', 'this edit queues no release for these cron jobs to go live with: send them with a deploy, or change the jobs themselves');
-  return null;
+  if (!crons) return null;
+  await noneOlder(x.tx);
+  throw new CronRefused('crons_need_release', 'this edit queues no release for these cron jobs to go live with: send them with a deploy, or change the jobs themselves');
 }
 
 /** Where the app answers: at the first of its custom domains that serves, else at its own address. */

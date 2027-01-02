@@ -117,12 +117,12 @@ dbTest('its organization loses Apps: what serves stays, and it gets no more unti
 
 dbTest('behind a pooler, or where it does not see its own name, nobody can tell: no', async () => {
   const { olderRuns } = await import('./vms'), { db } = await import('../db/client'), { drizzle } = await import('drizzle-orm/postgres-js');
-  expect(await olderRuns()).toBe(false);
-  expect(await olderRuns(db, 'postgres://cp@db.example:6432/platinum')).toBeNull();
+  expect(await olderRuns('vms')).toBe(false);
+  expect(await olderRuns('vms', db, 'postgres://cp@db.example:6432/platinum')).toBeNull();
   const nameless = postgres((await import('../db/client')).url, { max: 1, connection: { application_name: 'renamed by a proxy' } });
   try {
-    expect(await olderRuns(drizzle(nameless) as any)).toBeNull();
-    expect(await beside(() => olderRuns(drizzle(nameless) as any))).toBe(true);
+    expect(await olderRuns('vms', drizzle(nameless) as any)).toBeNull();
+    expect(await beside(() => olderRuns('vms', drizzle(nameless) as any))).toBe(true);
   } finally { await nameless.end({ timeout: 2 }); }
 });
 

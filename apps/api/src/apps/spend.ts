@@ -41,7 +41,7 @@ export async function spendRefusal(orgId: string, by: string | null): Promise<{ 
 /** Why an app cannot be given more VMs now, or null: `more` of them, each of the size of `a`. */
 export async function moreVmsRefusal(more: number, a: Pick<AppRow, 'orgId' | 'cpu' | 'ramMb' | 'diskGb'>): Promise<{ body: Record<string, unknown>; status: 409 | 429 } | null> {
   if (more <= 0) return null;
-  const older = await olderRuns();
+  const older = await olderRuns('vms');
   if (older) return { status: 409, body: { error: 'the platform is being updated, and part of it cannot run an app on several VMs yet; try again in a few minutes', code: 'update_in_progress' } };
   if (older === null) return { status: 409, body: { error: 'this installation cannot run an app on several VMs: its control plane needs a direct connection to its database, not one through a pooler', code: 'several_vms_unsupported' } };
   const size = vmSize({ cpu: a.cpu, ram_mb: a.ramMb, disk_gb: a.diskGb });

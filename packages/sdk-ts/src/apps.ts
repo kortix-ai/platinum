@@ -339,7 +339,7 @@ export interface AppDeployOptions {
   source?: AppSource;
   /** The cron jobs that this code is written for. They go live with the release, and not before or if it fails: those the
    *  app has by these names are changed, others are made, the rest stay. If one cannot be, no release is queued (400
-   *  `bad_schedule`, 409 `name_taken` or `cron_limit`). A rollback leaves the app's jobs as they are. An API from before cron jobs ignores them: `deployment.crons` names those it took. */
+   *  `bad_schedule`, 409 `name_taken`, `cron_limit` or, for minutes, `update_in_progress`). A rollback leaves the app's jobs as they are. An API from before cron jobs ignores them: `deployment.crons` names those it took. */
   crons?: AppDeployCron[];
 }
 

@@ -1,11 +1,11 @@
 // /v1/apps/:id/crons: the commands that an app runs on a schedule, and what became of each run (apps/cron.ts).
-import { and, asc, desc, eq, getTableColumns, inArray, isNull } from 'drizzle-orm';
+import { and, asc, desc, eq, getTableColumns, inArray } from 'drizzle-orm';
 import { z } from 'zod';
 import type { AuthCtx } from '../auth';
 import { audit } from '../audit';
 import { db } from '../db/client';
 import { CRON, runNow } from '../apps/cron';
-import { cancelRuns, changeJob, makeJob, noVm, takeJobs, tooManyJobs } from '../apps/cronJobs';
+import { changeJob, dropJob, makeJob, noVm, noneOlder, tooManyJobs } from '../apps/cronJobs';
 import { PreviewRefused, liveRelease, lockApp, releaseConfig } from '../apps/deploys';
 import { appCronRuns, appCrons, isSite } from '../apps/schema';
 import { spendRefusal } from '../apps/spend';
@@ -70,6 +70,7 @@ const record = (c: any, action: string, app: AppRow, metadata: Record<string, un
  */
 async function mayRun({ app, auth }: Here): Promise<void> {
   if (app.previewOf) throw new PreviewRefused();
+  await noneOlder();
   try { await admitAppVolumes(app.orgId, auth, app.volumes); }
   catch (e) {
     if (!(e instanceof AppVolumeRefusal) || e.body.code !== 'volume_not_shared') throw e;
@@ -100,7 +101,7 @@ export const editCron = (c: any): Promise<Response> => withCron(c, async (h) => 
   const { app, cron } = h, edit = EditZ.parse(await c.req.json().catch(() => null));
   // Turning it off runs nothing, so nothing that stands in the way of a run stands in the way of that.
   if (edit.enabled !== false || Object.keys(edit).length > 1) await mayRun(h);
-  const now = await db.transaction(async (tx) => { await lockApp(tx, app.id); await takeJobs(tx, app.id); return changeJob(tx, cron.id, edit); });
+  const now = await db.transaction(async (tx) => { await lockApp(tx, app.id); return changeJob(tx, cron.id, edit); });
   if (now === 'full') throw tooManyJobs();
   if (now === 'taken') return nameTaken(c, edit.name!);
   if (!now) return c.json(NO_CRON, 404);
@@ -109,13 +110,7 @@ export const editCron = (c: any): Promise<Response> => withCron(c, async (h) => 
 });
 
 export const deleteCron = (c: any): Promise<Response> => withCron(c, async ({ app, cron }) => {
-  await db.transaction(async (tx) => {
-    await lockApp(tx, app.id);
-    await takeJobs(tx, app.id);
-    await tx.delete(appCrons).where(eq(appCrons.id, cron.id));
-    await cancelRuns(tx, eq(appCronRuns.cronId, cron.id), 'the job was deleted');
-    await tx.delete(appCronRuns).where(and(eq(appCronRuns.cronId, cron.id), isNull(appCronRuns.lookAt)));
-  });
+  await db.transaction(async (tx) => { await lockApp(tx, app.id); await dropJob(tx, cron.id); });
   await record(c, 'app.cron.delete', app, { cron: cron.id, name: cron.name });
   return c.json({ id: cron.id, deleted: true });
 });

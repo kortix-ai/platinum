@@ -2,23 +2,33 @@
 //
 // Everything here is done with the app's lock held (deploys.ts lockApp), as is the admission of a run. So a run is
 // admitted by the job, the release and the app as they are together, and who stops the app finds every run there is.
-import { and, eq, inArray, isNotNull, sql, type SQL } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull, isNull, sql, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { CronError } from '../cronExpr';
 import { CRON, leastGap, nextCronTime } from './cronClock';
 import { appendLog, type Tx } from './log';
 import { appCronRuns, appCrons, appDeployments, isSite, type AppCronSpec, type AppSource } from './schema';
 import { PENDING, type AppRow, type CronRow, type DeploymentRow } from './state';
+import { olderRuns } from './vms';
 
 type Of = Pick<AppRow, 'id' | 'orgId'>;
 type Edit = Partial<AppCronSpec> & { enabled?: boolean };
 
 /** Why an app cannot have these jobs. */
 export class CronRefused extends Error {
-  constructor(readonly code: 'app_has_no_vm' | 'cron_limit' | 'name_taken' | 'crons_need_release', message: string, readonly more: { max?: number } = {}) { super(message); }
+  constructor(readonly code: 'app_has_no_vm' | 'cron_limit' | 'name_taken' | 'crons_need_release' | 'update_in_progress', message: string, readonly more: { max?: number } = {}) { super(message); }
 }
 export const noVm = () => new CronRefused('app_has_no_vm', 'a static site has no VM to run a command in');
 export const tooManyJobs = () => new CronRefused('cron_limit', `an app has at most ${CRON.perApp} cron jobs, with those deleted ones whose VM has not ended yet`, { max: CRON.perApp });
+
+/**
+ * Throws while a control plane that knows no jobs works on this database: it would make a release live without the jobs it
+ * brought. Where that cannot be told, behind a transaction pooler, jobs are taken: else such an installation would never
+ * have any, for a mix that lasts minutes. A release that lost its jobs in one runs none at all (cron.ts verdict).
+ */
+export async function noneOlder(tx?: Tx): Promise<void> {
+  if (await olderRuns('crons', tx)) throw new CronRefused('update_in_progress', 'the platform is being updated, and part of it does not know cron jobs yet; try again in a few minutes');
+}
 
 /** When a job with this schedule is next due. Throws CronError for one that no job can have: the only place that says so. */
 export function firstDue(schedule: string, timezone: string): Date | null {
@@ -42,7 +52,6 @@ async function tooMany(tx: Tx, appId: string, more: string[], but?: string): Pro
 }
 
 export async function makeJob(tx: Tx, app: Of, job: AppCronSpec & { enabled?: boolean }, by: string | null): Promise<CronRow | 'taken' | 'full'> {
-  await takeJobs(tx, app.id);
   if ((await jobsOf(tx, app.id)).some((o) => o.name === job.name)) return 'taken';
   return await tooMany(tx, app.id, [job.name]) ? 'full' : addJob(tx, app, job, by);
 }
@@ -77,6 +86,7 @@ export const cancelAppRuns = (tx: Tx, appId: string, why: string): Promise<void>
 
 /** Whether a release of this source can bring these jobs. Throws what stands in the way: asked as it is queued, so that it is not if they cannot be. */
 export async function admitJobs(tx: Tx, appId: string, source: AppSource, jobs: AppCronSpec[]): Promise<void> {
+  await noneOlder(tx);
   if (isSite(source)) throw noVm();
   const names = new Set(jobs.map((j) => j.name));
   if (names.size < jobs.length) throw new CronRefused('name_taken', 'two of these cron jobs have the same name');
@@ -84,39 +94,37 @@ export async function admitJobs(tx: Tx, appId: string, source: AppSource, jobs: 
     try { firstDue(j.schedule, j.timezone ?? 'UTC'); }
     catch (e) { throw e instanceof CronError ? new CronError(`cron job ${j.name}: ${e.message}`) : e; }
   }
-  await takeJobs(tx, appId);
   if (await tooMany(tx, appId, [...names])) throw tooManyJobs();
 }
 
-/** Make the jobs a deploy brought that the app has not, and change those that differ. One that only the app has stays: it can have been made by hand. What cannot be is said in the release's log. */
-export async function setJobs(tx: Tx, d: DeploymentRow, { by, jobs }: { by: string | null; jobs: AppCronSpec[] }): Promise<void> {
+/**
+ * Release `d` goes live, in this transaction: the jobs it brought become the app's, so that no command is run from a release
+ * it was not written for. Those the app has not are made, those that differ are changed, and one that only the app has stays:
+ * it can have been made by hand. What cannot be is said in the release's log. Until then, and if it never does, all stay.
+ *
+ * An edit that overtook it has the same jobs. They are taken once, so that what the owner does to them from here on stays.
+ * A release made again brings none.
+ */
+export async function takeJobs(tx: Tx, d: DeploymentRow): Promise<void> {
+  const brought = d.config?.crons;
+  if (!brought || d.restoreOf) return;
   const there = await jobsOf(tx, d.appId);
-  for (const job of jobs) {
+  for (const job of brought.jobs) {
     const was = there.find((o) => o.name === job.name);
-    let no: string | null = null;
-    try { await (was ? changeJob(tx, was.id, job) : addJob(tx, { id: d.appId, orgId: d.orgId }, job, by)); }
-    catch (e) { if (!(e instanceof CronError)) throw e; no = e.message; }
-    if (no) await appendLog(tx, d.id, `\nThe cron job ${job.name} was not set: ${no}\n`);
+    try { await (was ? changeJob(tx, was.id, job) : addJob(tx, { id: d.appId, orgId: d.orgId }, job, brought.by)); }
+    catch (e) { if (!(e instanceof CronError)) throw e; await appendLog(tx, d.id, `\nThe cron job ${job.name} was not set: ${e.message}\n`); }
   }
+  await tx.update(appDeployments).set({ config: sql`${appDeployments.config} - 'crons'` }).where(and(eq(appDeployments.appId, d.appId), sql`${appDeployments.config}->'crons'->>'of' = ${brought.of}`));
 }
 
-/** A release that has been live, and brought jobs that are not the app's yet. */
-export const JOBS_WAIT: SQL = and(sql`${appDeployments.config} ? 'crons'`, sql`${appDeployments.steps} @> '[{"name": "switch", "status": "done"}]'`)!;
-/**
- * The jobs that a release brought become the app's when it goes live, in the same transaction, so that no command is run from
- * a release it was not written for. Until then, and if it never does, the jobs stay as they are. They are taken once.
- *
- * So whatever goes live, or changes the jobs, asks here first, with the app's lock held: a control plane from before cron
- * jobs can have made a release live and left its jobs (cron.ts takeLeft). Oldest first, and what an owner does comes after.
- */
-export async function takeJobs(tx: Tx, appId: string): Promise<void> {
-  const taken = new Set<string>();
-  for (const d of await tx.select().from(appDeployments).where(and(eq(appDeployments.appId, appId), JOBS_WAIT)).orderBy(appDeployments.seq)) {
-    const { of } = d.config!.crons!;
-    if (!taken.has(of)) await setJobs(tx, d, d.config!.crons!);
-    taken.add(of);
-  }
-  if (taken.size) await tx.update(appDeployments).set({ config: sql`${appDeployments.config} - 'crons'` }).where(and(eq(appDeployments.appId, appId), inArray(sql`${appDeployments.config}->'crons'->>'of'`, [...taken])));
+/** Delete a job and its runs. A release on its way does not bring it back: the owner's word is the later one. */
+export async function dropJob(tx: Tx, id: string): Promise<void> {
+  const [was] = await tx.delete(appCrons).where(eq(appCrons.id, id)).returning();
+  if (!was) return;
+  await tx.update(appDeployments).set({ config: sql`jsonb_set(${appDeployments.config}, '{crons,jobs}', jsonb_path_query_array(${appDeployments.config}, '$.crons.jobs[*] ? (@.name != $name)', jsonb_build_object('name', ${was.name}::text)))` })
+    .where(and(eq(appDeployments.appId, was.appId), sql`${appDeployments.config} ? 'crons'`));
+  await cancelRuns(tx, eq(appCronRuns.cronId, id), 'the job was deleted');
+  await tx.delete(appCronRuns).where(and(eq(appCronRuns.cronId, id), isNull(appCronRuns.lookAt)));
 }
 
 /** A stopped app is started: what was due until now is not run. */

@@ -128,17 +128,17 @@ export function agree(rows: VmRow[], app: AppRow): boolean {
 }
 
 /**
- * Whether a control plane that knows an app's one VM only works on this database, or null: it cannot be told. Every one
- * of them holds a connection of this name, all the time (db/client.ts CONTROL_POOL). app_vms and the releases are here
- * and not where apps are written, so one that works on them is seen here, whichever region it is in.
+ * Whether a control plane that does not know `what` works on this database, or null: it cannot be told. Every one of them
+ * holds a connection that names what it knows, all the time (db/client.ts CONTROL_POOL). app_vms, the releases and the
+ * cron jobs are here and not where apps are written, so one that works on them is seen here, whichever region it is in.
  *
  * It cannot be told behind a transaction pooler, where a backend has the name of whoever used it last, nor where this
  * control plane does not see its own name. No app is given its second VM unless the answer is no.
  */
-export async function olderRuns(ex: Tx | typeof db = db, dbUrl?: string): Promise<boolean | null> {
+export async function olderRuns(what: 'vms' | 'crons', ex: Tx | typeof db = db, dbUrl?: string): Promise<boolean | null> {
   const client: Partial<typeof import('../db/client')> = await import('../db/client');
   if (client.isTransactionPooler?.(dbUrl ?? client.url ?? '')) return null;
-  const [r] = await ex.execute(sql`SELECT bool_or(application_name ~ '^platinum-cp-ctl-[0-9]+$') AS older, bool_or(pid = pg_backend_pid() AND application_name LIKE 'platinum-cp%') AS seen
+  const [r] = await ex.execute(sql`SELECT bool_or(application_name ~ '^platinum-cp-ctl-([a-z-]+-)?[0-9]+$' AND application_name NOT LIKE ${`%-${what}-%`}) AS older, bool_or(pid = pg_backend_pid() AND application_name LIKE 'platinum-cp%') AS seen
     FROM pg_stat_activity WHERE datname = current_database()`) as any[];
   return r?.older ? true : r?.seen ? false : null;
 }
@@ -298,7 +298,7 @@ export async function layOut(tx: Tx, app: AppRow, d: DeploymentRow, drainMs: num
   let mine = all.filter((r) => r.deploymentId === d.id && r.state !== 'draining');
   let want = replicasOf(app, d);
   const live = d.id === app.currentDeploymentId;
-  if (want > 1 && mine.length < want && !all[0]?.perVm && await olderRuns(tx) !== false) want = Math.max(1, mine.length);
+  if (want > 1 && mine.length < want && !all[0]?.perVm && await olderRuns('vms', tx) !== false) want = Math.max(1, mine.length);
   const now = async () => (await rowsOf(tx, app.id)).filter((r) => r.deploymentId === d.id && r.state !== 'draining');
   if (live && await takeBack(tx, d, all, want)) mine = await now();
   if (mine.length < want) {

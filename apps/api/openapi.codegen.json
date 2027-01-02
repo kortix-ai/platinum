@@ -13013,7 +13013,7 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ApiError",
-                  "description": "`name_taken`; `cron_limit`: the app has 10; `app_is_preview`; `app_has_no_vm`: a static site; `volume_not_shared`: the app has a volume that one VM only can write."
+                  "description": "`name_taken`; `cron_limit`: the app has 10; `update_in_progress`: part of the platform is of a version without cron jobs for a few minutes; `app_is_preview`; `app_has_no_vm`: a static site; `volume_not_shared`: the app has a volume that one VM only can write."
                 }
               }
             }

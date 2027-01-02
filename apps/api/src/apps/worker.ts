@@ -970,7 +970,7 @@ async function switchOver(c: Claim, app: AppRow): Promise<Next> {
     await drain(tx, sql`${appVms.appId} = ${app.id} AND ${appVms.deploymentId} <> ${c.d.id}
       AND NOT EXISTS (SELECT 1 FROM app_deployments o WHERE o.id = ${appVms.deploymentId} AND o.status IN ('queued', 'building', 'booting', 'checking'))`, drainMs);
     await markLive(tx, c.d, vms = mine.length);
-    await takeJobs(tx, app.id);
+    await takeJobs(tx, row);
     c.d = row;
     return r;
   });
