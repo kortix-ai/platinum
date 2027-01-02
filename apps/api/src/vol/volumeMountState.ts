@@ -83,16 +83,29 @@ export async function detachOf(ex: Tx, commandId: string | null): Promise<Pick<t
 }
 
 /** What a guarded write re-checks besides the from-states: the row as the caller read it. */
-type MountFence = {
+export type MountFence = {
   /** The host the row must still be placed on. */
   hostId?: string | null;
   /** The generation the row must still be at. */
   generation?: number | null;
   /** The newest generation the row may be at (a device change answers the generation it moved to: never backwards). */
   generationAtMost?: number | null;
-  /** The command the row must still name (a detach in flight). */
+  /** The command the row must still name (an attach or a detach in flight). */
   commandId?: string | null;
+  /** The state (or one of the states) the row must still be in, for a write that names no from-states. */
+  state?: MountState | readonly MountState[];
 };
+
+/** The conditions of `fence`, for a WHERE. */
+export function fenceSql(fence: MountFence): SQL[] {
+  const where: SQL[] = [];
+  if (fence.hostId !== undefined) where.push(fence.hostId === null ? isNull(volumeMounts.hostId) : eq(volumeMounts.hostId, fence.hostId));
+  if (fence.generation !== undefined && fence.generation !== null) where.push(eq(volumeMounts.generation, fence.generation));
+  if (fence.generationAtMost !== undefined && fence.generationAtMost !== null) where.push(lte(volumeMounts.generation, fence.generationAtMost));
+  if (fence.commandId !== undefined) where.push(fence.commandId === null ? isNull(volumeMounts.commandId) : eq(volumeMounts.commandId, fence.commandId));
+  if (fence.state !== undefined) where.push(typeof fence.state === 'string' ? eq(volumeMounts.state, fence.state) : inArray(volumeMounts.state, [...fence.state]));
+  return where;
+}
 
 /**
  * The UPDATE that moves a live mount row only while it is still in one of
@@ -109,10 +122,6 @@ export function guardedMountUpdate(ex: Tx, id: string, from: readonly MountState
     if (!isMountState(to)) throw new Error(`guardedMountUpdate: ${JSON.stringify(to)} is not a mount state`);
     for (const f of from) if (!canMoveMount(f, to)) throw new Error(`guardedMountUpdate: a mount may not move ${f} -> ${to}`);
   }
-  const where: SQL[] = [eq(volumeMounts.id, id), isNull(volumeMounts.unmountedAt), inArray(volumeMounts.state, [...from])];
-  if (fence.hostId !== undefined) where.push(fence.hostId === null ? isNull(volumeMounts.hostId) : eq(volumeMounts.hostId, fence.hostId));
-  if (fence.generation !== undefined && fence.generation !== null) where.push(eq(volumeMounts.generation, fence.generation));
-  if (fence.generationAtMost !== undefined && fence.generationAtMost !== null) where.push(lte(volumeMounts.generation, fence.generationAtMost));
-  if (fence.commandId !== undefined) where.push(fence.commandId === null ? isNull(volumeMounts.commandId) : eq(volumeMounts.commandId, fence.commandId));
+  const where: SQL[] = [eq(volumeMounts.id, id), isNull(volumeMounts.unmountedAt), inArray(volumeMounts.state, [...from]), ...fenceSql(fence)];
   return ex.update(volumeMounts).set(set).where(and(...where)).returning();
 }
