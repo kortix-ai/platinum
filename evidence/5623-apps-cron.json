@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-cron",
   "pr": 5623,
-  "commit": "0d2429c1c6eedb25125f3d2fd5fd8b288478aa8a",
+  "commit": "1a1033be74d533e9d6b63841892564760f0f57fc",
   "claim": "An app runs a command on a schedule, each time in a VM of its own, set from the API, the command line, platinum.toml, the TypeScript SDK or MCP.",
   "metrics": [
     {
@@ -12,15 +12,15 @@
       "after": 4,
       "n": 4,
       "where": "local",
-      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cron,apps.cli_cron,apps.sdk_ts_crons,apps.mcp_crons. A control plane with Postgres 17, its host and VMs played by apps/api/src/apps/standInHost.fixture.ts. After: run 20270102T003207-bffc1b. Before: the sources of main 77b64e608c with the same four checks, run 20270102T004129-13edd6"
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cron,apps.cli_cron,apps.sdk_ts_crons,apps.mcp_crons. A control plane with Postgres 17, its host and VMs played by apps/api/src/apps/standInHost.fixture.ts. After: run 20270102T020345-f4fd59. Before: the sources of main 77b64e608c with the same four checks, run 20270102T004129-13edd6"
     },
     {
       "name": "fixes of how a run is held that, undone alone, make a test fail",
       "unit": "fixes",
-      "after": 13,
-      "n": 13,
+      "after": 15,
+      "n": 15,
       "where": "local",
-      "source": "each of 13 fixes in apps/api/src/apps/cron.ts and apps/api/src/api/appCrons.ts undone in a copy of the sources, then bun test ./src/apps/cron.int.test.ts or ./src/api/apps.crons.int.test.ts"
+      "source": "each of 15 fixes in apps/api/src/apps/cron.ts and apps/api/src/api/appCrons.ts undone in a copy of the sources, then bun test ./src/apps/cron.int.test.ts or ./src/api/apps.crons.int.test.ts"
     }
   ],
   "tests": [
@@ -70,7 +70,7 @@
       "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:55731/t_crons bun test ./src/api/apps.crons.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the edit made on the job as it was first read: 7 pass, 1 fails"
+      "without_change": "with the edit made on the job as it was first read: 7 pass, 1 fails; with only the app's own volumes asked about, a key without the scope may make a job: 8 pass, 1 fails"
     },
     {
       "id": "packages/cli/test/app-cron.test.ts",
@@ -97,9 +97,9 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "0d2429c1c6eedb25125f3d2fd5fd8b288478aa8a",
+      "commit": "1a1033be74d533e9d6b63841892564760f0f57fc",
       "result": "pass",
-      "detail": "4 of 4 passed: apps.cron in 81.6 s, the others, which start no VM, in 0.1 to 1.2 s. A stand-in answered for the VM host.",
+      "detail": "4 of 4 passed: apps.cron in 103.8 s, the others, which start no VM, in 0.1 to 1.3 s. A stand-in answered for the VM host.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cron,apps.cli_cron,apps.sdk_ts_crons,apps.mcp_crons"
     }
   ],
