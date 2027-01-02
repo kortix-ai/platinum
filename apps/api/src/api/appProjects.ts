@@ -19,7 +19,7 @@ export const DEPLOY = { atOnce: 100 };
 const NameZ = z.string().trim().min(1).max(64).refine((s) => !s.includes('\0'), 'must not contain NUL');
 /** Releases have what a project shares (apps/deploys.ts), and nothing can be shared yet: a control plane from before that,
  *  which runs beside this one while it is rolled out, would make releases without it. */
-const NotSharedYetZ = z.undefined({ message: 'not available yet; a project cannot share variables, so give them to each of its apps' });
+const NotSharedYetZ = z.undefined({ message: 'not available yet; a project cannot share variables, so give them to each of its apps' }).optional();
 const CreateBody = z.object({ name: NameZ, runtime_env: NotSharedYetZ, build_env: NotSharedYetZ }).strict();
 const PatchBody = z.object({ name: NameZ.optional(), runtime_env: NotSharedYetZ, build_env: NotSharedYetZ, env_mode: NotSharedYetZ }).strict();
 

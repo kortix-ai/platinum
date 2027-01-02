@@ -1,26 +1,14 @@
 // What a project shares with its apps, in their releases, over the real routes and a real Postgres (apps/testRig.ts
 // says what stands in for a host). Run: bun test src/apps/projectEnv.int.test.ts
 import { afterAll, beforeAll, expect, setDefaultTimeout } from 'bun:test';
-import { RESPONSES } from '../openapi/registry';
-import { unlike } from '../openapi/unlike.fixture';
 import { DB_READY, dbTest, intPg } from '../test/integration';
-import { Rig } from './testRig';
+import { Rig, heldToReference } from './testRig';
 
 setDefaultTimeout(60_000);
 const pg = intPg(4);
 const rig = new Rig(pg);
 const { decryptEnv, sealEnv } = await import('./env');
-/** Every answer of a project's routes, and every good one of an app that says something of its project, is as openapi/registry.ts describes it. */
-const asked = rig.call.bind(rig);
-rig.call = async (method, path, body) => {
-  const r = await asked(method, path, body), [a, b, c] = path.split('?')[0]!.split('/').filter(Boolean), ofProject = a === 'projects';
-  const op = `${method} /v1/apps${ofProject ? `/projects${b ? '/{id}' : ''}${c ? `/${c}` : ''}` : `${a ? '/{id}' : ''}${b ? `/${b}` : ''}${c ? '/{d}' : ''}`}`, by = RESPONSES[op];
-  if (by && (ofProject || (r.status < 300 && SAYS_PROJECT.includes(op)))) expect([op, r.status, by[r.status] ? unlike(by[r.status]!, r.body) : 'not described']).toEqual([op, r.status, []]);
-  return r;
-};
-const SAYS_PROJECT = ['POST /v1/apps', 'PATCH /v1/apps/{id}', 'POST /v1/apps/{id}/rollback', 'GET /v1/apps/{id}/deployments/{d}'];
-
-
+heldToReference(rig);
 beforeAll(async () => {
   if (!DB_READY) return;
   await rig.up();
