@@ -13885,6 +13885,7 @@
                           },
                           "stored": {
                             "type": "object",
+                            "description": "`org`: of all apps of the organization. Left out for an API key that is bound to this app.",
                             "properties": {
                               "app": {
                                 "type": "object",
@@ -13920,8 +13921,7 @@
                               }
                             },
                             "required": [
-                              "app",
-                              "org"
+                              "app"
                             ]
                           },
                           "limit": {
