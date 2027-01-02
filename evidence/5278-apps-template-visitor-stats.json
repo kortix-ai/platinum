@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-template-visitor-stats",
   "pr": 5278,
-  "commit": "2e593d2a9540a316e7352c7ff4381e4268b1bc52",
+  "commit": "9f818decef9cc2be91631a3c8826991e6c85b21b",
   "claim": "1 more template, visitor statistics on a Postgres of the user, ran as a real app behind a password, on a host that has the fix of #5270.",
   "metrics": [
     {
@@ -12,14 +12,14 @@
       "after": 6,
       "n": 1,
       "where": "local",
-      "source": "apps.templates_list on a control plane of this commit and a host with real VMs, both on a build machine; before: the files in the base commit"
+      "source": "apps.templates_list on a control plane of this commit on a build machine, with a stand-in for the VM host; before: the files in the base commit"
     }
   ],
   "tests": [
     {
       "id": "verify/giga/checks_apps_templates.py::apps.templates_list",
       "kind": "giga",
-      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.templates_list",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.templates_list",
       "result": "pass",
       "fails_without_change": false
     },
@@ -29,7 +29,7 @@
       "command": "cd apps/api && bun test src/apps/templates.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "without the new files the test that says who may open each template, and what it asks for, fails"
+      "without_change": "without the new file the test that says who may open each template, and what it asks for, fails"
     },
     {
       "id": "apps/api/src/api/apps.templates.int.test.ts",
@@ -42,20 +42,24 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "2e593d2a9540a316e7352c7ff4381e4268b1bc52",
+      "commit": "9f818decef9cc2be91631a3c8826991e6c85b21b",
       "result": "pass",
-      "detail": "apps.templates_list passed once, in 70.2 s.",
-      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.templates_list"
+      "detail": "apps.templates_list passed once, in 45.2 s, with a stand-in for the VM host.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.templates_list"
     },
     {
       "kind": "bench",
       "commit": "2e593d2a9540a316e7352c7ff4381e4268b1bc52",
       "result": "pass",
-      "detail": "Live in 63 to 70 s in 4 of 4 runs on an empty Postgres 17, on a host with the fix of #5270; without the fix it stayed at checking in 3 of 3. A stranger got 401; with the password the first login worked.",
+      "detail": "Measured on the head that this pull request had then, with the same template file, on real VMs. Live in 63 to 70 s in 4 of 4 runs on an empty Postgres 17, on a host with the fix of #5270; without the fix it stayed at checking in 3 of 3. A stranger got 401; with the password the first login worked.",
       "source": "a script that deploys each template through POST /v1/apps/templates/:id/deploy, visits it and deletes it; the template files were these, on a control plane of the last commit of this stack"
     }
   ],
   "not_measured": [
+    {
+      "what": "the template on a real VM with this commit",
+      "why": "the build machine has no VM host; the file is the one that ran in the bench above, and its image can still be pulled by anybody"
+    },
     {
       "what": "on a host without the fix of #5270 as a finished release",
       "why": "it does not start there: 3 runs were ended while they were at checking"
