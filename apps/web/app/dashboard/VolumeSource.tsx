@@ -7,6 +7,9 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { WarningCircle as CircleAlert, CheckCircle as CircleCheck, Cloud, CloudArrowDown as CloudDownload, CloudArrowUp as CloudUpload, Database, Folder, Globe, Key as KeyRound, LinkSimple as Link2, CircleNotch as LoaderCircle, Lock, Plug, Plugs as Unplug } from '@phosphor-icons/react';
 import { ProviderLogo } from '@/components/provider-logos';
+import { Autocomplete, AutocompleteEmpty, AutocompleteInput, AutocompleteItem, AutocompleteList, AutocompletePopup } from '@/components/base/autocomplete';
+import { usePortalContainer } from '@/components/ui/portal';
+import { bucketRegions } from '@/lib/bucket-regions';
 import { Button } from '@/components/ui/button';
 import { Input } from '@/components/ui/field';
 import {
@@ -53,6 +56,37 @@ export function ProviderPicker({ value, onPick, disabled }: { value: SourceProvi
     }));
 }
 
+function BucketRegion({ value, custom, disabled, onChange }: {
+  value: string; custom: boolean; disabled?: boolean; onChange: (code: string) => void;
+}) {
+  const container = usePortalContainer();
+  const regions = custom ? [{ code: 'auto', name: 'Automatic' }, ...bucketRegions] : bucketRegions;
+  // Opening an already selected code should show all the alternatives.
+  const [searching, setSearching] = useState(false);
+  return (
+    <Autocomplete items={regions} value={value} disabled={disabled}
+      onValueChange={(code, details) => { setSearching(details.reason === 'input-change'); onChange(code); }}
+      onOpenChange={open => { if (!open) setSearching(false); }}
+      openOnInputClick autoHighlight={searching} itemToStringValue={r => r.code}
+      filter={(r, query) => !searching || (r.name + ' ' + r.code).toLowerCase().includes(query.trim().toLowerCase())}>
+      <AutocompleteInput id="src-region" showTrigger spellCheck={false} autoComplete="off"
+        triggerProps={{ 'aria-label': 'Show regions' }} onFocus={e => e.currentTarget.select()}
+        placeholder={custom ? 'Search or enter a region code' : 'Search by name or code'} />
+      <AutocompletePopup portalProps={{ container }} aria-label="Regions">
+        <AutocompleteEmpty>{custom ? 'Use the entered region code' : 'No matching region'}</AutocompleteEmpty>
+        <AutocompleteList>
+          {region => (
+            <AutocompleteItem key={region.code} value={region} className="gap-3 text-[13px]">
+              <span>{region.name}</span>
+              <span className="ms-auto font-mono text-xs text-muted-foreground">{region.code}</span>
+            </AutocompleteItem>
+          )}
+        </AutocompleteList>
+      </AutocompletePopup>
+    </Autocomplete>
+  );
+}
+
 /**
  * The provider, the bucket fields and Test connection. `value`/`onChange`
  * hold the form; `api` runs the test, whose outcome `onTest` reports.
@@ -88,8 +122,11 @@ export function BucketFields({ api, value, onChange, disabled, onTest }: {
       h('div', null, label('src-bucket', Database, 'Bucket'), input('src-bucket', 'bucket', { placeholder: 'my-bucket' })),
       h('div', null, label('src-prefix', Folder, 'Prefix'), input('src-prefix', 'prefix', { placeholder: 'optional, e.g. datasets/' }))),
     p.region !== null
-      ? h('div', { className: 'grid grid-cols-1 sm:grid-cols-2 gap-3' },
-          h('div', null, label('src-region', Globe, 'Region'), input('src-region', 'region', { placeholder: p.region })),
+      ? h('div', { className: p.endpoint === '' ? 'grid grid-cols-1 sm:grid-cols-2 gap-3' : '' },
+          h('div', null, label('src-region', Globe, 'Region'), h(BucketRegion, {
+            key: p.id, value: value.region, custom: p.id === 'custom', disabled,
+            onChange: (region: string) => { setTest({ state: 'idle' }); onChange({ ...value, region }); },
+          })),
           p.endpoint === '' && h('div', null, label('src-endpoint', Link2, 'Endpoint'), input('src-endpoint', 'endpoint', { placeholder: p.endpointHint })))
       : h('div', null, label('src-endpoint', Link2, 'Endpoint'),
           input('src-endpoint', 'endpoint', p.endpoint === '' ? { placeholder: p.endpointHint } : { readOnly: true, className: fieldCls })),
