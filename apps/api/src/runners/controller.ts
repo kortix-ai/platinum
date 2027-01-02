@@ -408,8 +408,10 @@ async function spawn(row: Vm, l: Label, tpl: SpawnTemplate, repo: Repo): Promise
   let lease: Lease | null = null;
   try {
     stillLeader();
-    // The repository's sticky disk, as this VM's own fork (null: none, or none now).
-    lease = await leaseFor(vm.orgId, { fullName: vm.repo, repoId: vm.repoId ?? repo.repoId }, vm.runnerName, stickyVolumes);
+    // The repository's sticky disk, as this VM's own fork (null: none, or none now). By the pass's reading of the
+    // setting, which `repo.scope` was made from too: switched meanwhile, it counts from the next pass on.
+    lease = repo.stickyDisk
+      ? await leaseFor(vm.orgId, { fullName: vm.repo, repoId: vm.repoId ?? repo.repoId }, vm.runnerName, stickyVolumes) : null;
     const create = (vols: Lease['volumes'] | null) =>
       sbx(vm.orgId, 'POST', '/', sandboxSpec(tpl.templateId, l, vm.runnerName, vm.repo, runnerPool(vm.orgId), vols, tpl.extraDiskGb), CREATE_TIMEOUT_MS);
     let res = await create(lease?.volumes ?? null);

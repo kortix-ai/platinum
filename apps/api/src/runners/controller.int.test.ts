@@ -528,6 +528,33 @@ const sticky = (repo = 'acme/api') => pg`UPDATE runner_repos SET sticky_disk = t
 const finish = (id: number, runner: string, conclusion: string) =>
   pg`UPDATE runner_jobs SET status = 'completed', conclusion = ${conclusion}, runner_name = ${runner}, completed_at = now() WHERE org_id = ${org} AND id = ${id}`;
 
+dbTest('one pass works with one reading of the sticky disk setting; a switch during it counts from the next pass on', async () => {
+  await seedRepos('Organization');
+  // The setting switches as the pass writes the VM's row: after it read the repositories, before the VM's disk.
+  const switchDuringPass = async (to: boolean) => {
+    await pg.unsafe(`CREATE FUNCTION test_switch_sticky() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+      UPDATE runner_repos SET sticky_disk = ${to} WHERE org_id = NEW.org_id AND full_name = NEW.repo; RETURN NEW; END $$`);
+    await pg.unsafe(`CREATE TRIGGER test_switch_sticky AFTER INSERT ON runner_vms FOR EACH ROW WHEN (NEW.org_id = '${org}') EXECUTE FUNCTION test_switch_sticky()`);
+    try { await pass(); } finally { await pg.unsafe('DROP FUNCTION test_switch_sticky() CASCADE'); }
+    const [r] = await pg`SELECT sticky_disk FROM runner_repos WHERE org_id = ${org} AND full_name = 'acme/api'`;
+    expect(r!.sticky_disk).toBe(to);
+  };
+  const creates = () => calls.filter((c) => c.method === 'POST' && c.path === '/').map((c) => c.body.volumes);
+
+  await queue();
+  await switchDuringPass(true);
+  expect([...registered.values()].map((r) => r.at)).toEqual(['orgs/acme']);
+  expect(creates()).toEqual([undefined]);
+  expect(await leases()).toHaveLength(0);
+
+  // On since: the next pass's VM registers at the repository and mounts its disk, also when it is switched off during that pass.
+  await queue();
+  await switchDuringPass(false);
+  expect([...registered.values()].map((r) => r.at)).toContain('repos/acme/api');
+  const [lease] = await leases();
+  expect(creates().filter(Boolean)).toEqual([{ '/mnt/sticky': { volume: lease!.volume_id, required: false } }]);
+}, 30_000);
+
 dbTest('a repository with a sticky disk: its VM mounts its own fork, registers at the repository, and a successful job promotes the fork', async () => {
   await seedRepos('Organization');
   await sticky();

@@ -118,10 +118,8 @@ afterAll(async () => {
   await pg.end();
 });
 
-dbTest('a repository gets a disk only when it is enabled and opted in', async () => {
-  await repoRow(orgA, 'acme/off', { sticky: false });
+dbTest('a repository gets a disk only when it is enabled', async () => {
   await repoRow(orgA, 'acme/disabled', { sticky: true, enabled: false });
-  expect(await leaseFor(orgA, 'acme/off', 'r-off', fake)).toBeNull();
   expect(await leaseFor(orgA, 'acme/disabled', 'r-dis', fake)).toBeNull();
   expect(await leaseFor(orgA, 'acme/unknown', 'r-unk', fake)).toBeNull();
   expect((await pg`SELECT 1 FROM runner_sticky_disks WHERE org_id = ${orgA}`).length).toBe(0);

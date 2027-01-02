@@ -132,8 +132,9 @@ export type Lease = {
 
 /**
  * A fork of the repository's sticky disk for the runner VM `runnerName`, or
- * null when the repository has no sticky disk or the fork cannot be made now.
- * Never throws.
+ * null when the repository is not enabled or the fork cannot be made now.
+ * Whether it has a sticky disk is the caller's to know (the controller reads
+ * the setting once per pass), not read again here. Never throws.
  */
 export async function leaseFor(
   orgId: string, which: string | { fullName: string; repoId: number | null }, runnerName: string, vols: StickyVolumes, key = DEFAULT_KEY,
@@ -145,7 +146,7 @@ export async function leaseFor(
     // The VM's repository: by GitHub's id when the VM row has one, else by name.
     const [r] = await db.select({ fullName: runnerRepos.fullName, repoId: runnerRepos.repoId, addedAt: runnerRepos.addedAt }).from(runnerRepos).where(and(
       eq(runnerRepos.orgId, orgId), want.repoId != null ? eq(runnerRepos.repoId, want.repoId) : eq(runnerRepos.fullName, want.fullName),
-      eq(runnerRepos.enabled, true), eq(runnerRepos.stickyDisk, true),
+      eq(runnerRepos.enabled, true),
     )).limit(1);
     if (!r) return null;
     const [{ open }] = await db.select({ open: sql<number>`count(*)::int` }).from(runnerStickyLeases)
