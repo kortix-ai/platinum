@@ -68,6 +68,9 @@ test('the platform sets the number of VMs of an app in a range, or its owner doe
     assert.deepEqual([field('From').value, field('To').value, field('CPU under').value], ['2', '4', '70']);
     await type('From', '6'); await press(/^Save$/);
     assert.match(text(), /cannot run from more VMs than to/); assert.deepEqual(sent, []);
+    await type('To', '11'); await press(/^Save$/); assert.match(text(), /in 1 to 10 VMs/);
+    await type('To', '8'); await type('CPU under', '95'); await press(/^Save$/); assert.match(text(), /from 10 to 90/); assert.deepEqual(sent, []);
+    await type('CPU under', '70');
     await type('To', '8'); assert.match(text(), /applies at once, without a redeploy/); await press(/^Save$/);
     assert.deepEqual(sent.splice(0), [{ autoscale: { min: 6, max: 8, cpu: 70 } }], 'and not the number that was typed before');
   });

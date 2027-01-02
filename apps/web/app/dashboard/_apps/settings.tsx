@@ -78,7 +78,8 @@ export function settingsPatch(a: App, d: SettingsDraft): { body: SettingsBody; d
 const MOVED = 'The app was given another image while this page was open. It is shown now, and nothing was saved. Check the login, then save again.';
 export const healthPath = (v: string) => `/${v.trim().replace(/^\/+/, '')}`;
 export const vmsProblem = ({ auto, vms }: RuntimeForm): string | null => (!auto ? null : !auto.on ? (vms ? null : 'Enter the number of VMs.')
-  : !auto.min || !auto.max || !auto.cpu ? 'Enter from how many to how many VMs, and the CPU to stay under.' : Number(auto.min) > Number(auto.max) ? 'An app cannot run from more VMs than to.' : null);
+  : !auto.min || !auto.max || !auto.cpu ? 'Enter from how many to how many VMs, and the CPU to stay under.'
+  : [auto.min, auto.max].some((n) => +n < 1 || +n > MAX_VMS) ? `An app runs in 1 to ${MAX_VMS} VMs.` : +auto.cpu < 10 || +auto.cpu > 90 ? 'Enter a CPU to stay under from 10 to 90.' : Number(auto.min) > Number(auto.max) ? 'An app cannot run from more VMs than to.' : null);
 export const portProblem = (v: string) => (/^\d+$/.test(v) && +v >= 1 && +v <= 65535 ? null : 'Enter a port from 1 to 65535.');
 
 export function Settings({ app, form, change: send }: { app: App; form: Draft<SettingsDraft>; change: Change<App> }) {
