@@ -484,6 +484,170 @@ exec "$SQLITE_REAL_SCAN_TOOL" "$@"
 	}
 }
 
+// A process with many files open is read with a few calls, not with one for
+// each file, and a database among its files is still found.
+func TestVolSQLiteSetAmongManyOpenFiles(t *testing.T) {
+	needPython3SQLite(t)
+	realCat, err := exec.LookPath("cat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	shim := t.TempDir()
+	calls := filepath.Join(shim, "calls")
+	if err := os.WriteFile(filepath.Join(shim, "cat"), []byte(fmt.Sprintf(`#!/bin/sh
+case "$1" in /proc/%d/fdinfo/*) echo $# >>%s ;; esac
+exec %s "$@"
+`, os.Getpid(), calls, realCat)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := newSQLiteRig(t)
+	f := &volSQLiteFam{key: "x.db"}
+	f.m[0] = r.local("x.db", sqliteFixture(t, "wal-more.db"), "vc-guest")
+	f.h[0] = r.head("x.db", sqliteFixture(t, "wal.db"), "vc-head")
+	f.h[1] = r.head("x.db-wal", sqliteFixture(t, "wal.db-wal"), "vc-head")
+	open := func(p string) *os.File {
+		t.Helper()
+		x, err := os.Open(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { x.Close() })
+		return x
+	}
+	other := filepath.Join(t.TempDir(), "other")
+	if err := os.WriteFile(other, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	const many = 1200
+	first := open(filepath.Join(r.dir, "x.db"))
+	for range many {
+		open(other)
+	}
+	last := open(filepath.Join(r.dir, "x.db"))
+	run := func() (tags []string) {
+		t.Helper()
+		set, kept, err := planSQLite(context.Background(), f, r.locals(), map[string]volSyncedFile{}, r.src())
+		if err != nil || kept || set == nil {
+			t.Fatalf("plan: %v kept=%v set=%v", err, kept, set)
+		}
+		_ = os.Remove(calls)
+		for _, x := range r.run([]*volSQLiteSet{set}, "PATH="+shim+string(os.PathListSeparator)+os.Getenv("PATH"), "PT_SQLITE_PATHSCAN=")[0] {
+			tags = append(tags, x.tag)
+		}
+		b, _ := os.ReadFile(calls)
+		if n := bytes.Count(b, []byte("\n")); n == 0 || n > many/100 {
+			t.Errorf("%d open files were read with %d calls", many, n)
+		}
+		return tags
+	}
+	if tags := run(); !slices.Contains(tags, "HELD") {
+		t.Fatalf("open twice, the database was replaced: %v", tags)
+	}
+	first.Close()
+	if tags := run(); !slices.Contains(tags, "HELD") {
+		t.Fatalf("open as the last of the files, the database was replaced: %v", tags)
+	}
+	last.Close()
+	if tags := run(); slices.Contains(tags, "HELD") || sqliteRows(t, r.dir) != "12" {
+		t.Fatalf("closed again, the database is not replaced: %v", tags)
+	}
+}
+
+// A process whose open files cannot be listed may have the database open. One
+// that closes a file during the listing, or that ends, is no reason to wait.
+func TestVolSQLiteSetWhereAListingFails(t *testing.T) {
+	needPython3SQLite(t)
+	realLs, err := exec.LookPath("ls")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, c := range []struct {
+		name, ls string
+		held     bool
+	}{
+		{"fails", "exit 2", true},
+		{"is killed", "kill -9 $$", true},
+		{"has nothing, as busybox says it", "echo total 0; exit 1", true},
+		{"has nothing once: its only file was closed", `[ -e "$0.once" ] || { touch "$0.once"; echo total 0; exit 1; }`, false},
+		{"misses a file that was closed", `"$REAL_LS" "$@"; exit 1`, false},
+		{"is of a process that ends", `kill -9 "$GONE"; while [ -e "/proc/$GONE" ]; do sleep 0.01; done; exit 2`, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			// The process is another one than the test: it can end.
+			other := exec.Command("sleep", "60")
+			if err := other.Start(); err != nil {
+				t.Fatal(err)
+			}
+			waited := make(chan struct{})
+			go func() { _ = other.Wait(); close(waited) }()
+			t.Cleanup(func() { _ = other.Process.Kill(); <-waited })
+			shim := t.TempDir()
+			if err := os.WriteFile(filepath.Join(shim, "ls"), []byte("#!/bin/sh\ncase \"$*\" in */proc/$GONE/fd) "+c.ls+" ;; esac\nexec \"$REAL_LS\" \"$@\"\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			r := newSQLiteRig(t)
+			f := &volSQLiteFam{key: "x.db"}
+			f.m[0] = r.local("x.db", sqliteFixture(t, "wal-more.db"), "vc-guest")
+			f.h[0] = r.head("x.db", sqliteFixture(t, "wal.db"), "vc-head")
+			f.h[1] = r.head("x.db-wal", sqliteFixture(t, "wal.db-wal"), "vc-head")
+			set, kept, err := planSQLite(context.Background(), f, r.locals(), map[string]volSyncedFile{}, r.src())
+			if err != nil || kept || set == nil {
+				t.Fatalf("plan: %v kept=%v set=%v", err, kept, set)
+			}
+			var tags []string
+			held := false
+			for _, x := range r.run([]*volSQLiteSet{set}, "PATH="+shim+":"+os.Getenv("PATH"), "PT_SQLITE_PATHSCAN=", "REAL_LS="+realLs, fmt.Sprintf("GONE=%d", other.Process.Pid))[0] {
+				tags, held = append(tags, x.tag), held || !x.done
+			}
+			if held != c.held {
+				t.Errorf("the sets say %v, want the database left alone: %v", tags, c.held)
+			}
+		})
+	}
+}
+
+// A file's name can hold a line break, and then look like one more open file.
+func TestVolSQLiteSetAmongFilesWithAnyName(t *testing.T) {
+	needPython3SQLite(t)
+	realCat, err := exec.LookPath("cat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), "n\nx .. -> ")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	named, err := os.Create(filepath.Join(dir, "y"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer named.Close()
+	shim := t.TempDir()
+	calls := filepath.Join(shim, "calls")
+	if err := os.WriteFile(filepath.Join(shim, "cat"), []byte(fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" >>%s\nexec %s \"$@\"\n", calls, realCat)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := newSQLiteRig(t)
+	f := &volSQLiteFam{key: "x.db"}
+	f.m[0] = r.local("x.db", sqliteFixture(t, "wal-more.db"), "vc-guest")
+	f.h[0] = r.head("x.db", sqliteFixture(t, "wal.db"), "vc-head")
+	set, _, err := planSQLite(context.Background(), f, r.locals(), map[string]volSyncedFile{}, r.src())
+	if err != nil || set == nil {
+		t.Fatalf("plan: %v set=%v", err, set)
+	}
+	r.run([]*volSQLiteSet{set}, "PATH="+shim+string(os.PathListSeparator)+os.Getenv("PATH"), "PT_SQLITE_PATHSCAN=")
+	b, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), fmt.Sprintf("/proc/%d/fdinfo/%d\n", os.Getpid(), named.Fd())) {
+		t.Error("the open file was not looked at")
+	}
+	if s := fmt.Sprintf("/proc/%d/fdinfo/..\n", os.Getpid()); strings.Contains(string(b), s) {
+		t.Errorf("a file's name had %q read", s)
+	}
+}
+
 // A database a process in the guest holds open, or a member the guest
 // changed after its commit, keeps the guest's version: nothing moves and
 // the staged files go. The guest's commit of head's content is at head.
