@@ -1,6 +1,8 @@
 package client2
 
 import (
+	"bufio"
+	"encoding/json"
 	"errors"
 	"net"
 	"runtime/debug"
@@ -12,6 +14,7 @@ import (
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/metad"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/netfault"
+	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire"
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
@@ -127,10 +130,11 @@ func TestAppendWithoutAnAnswerAfterItsRecordIsDeleted(t *testing.T) {
 						send()
 					}
 					sent = true
+					q.First.Note(x.c.knownHead()) // it was sent, at any rate
 					return nil, syscall.ETIMEDOUT
 				}
 				if tc.oldService {
-					q.Since = ""
+					q.First = nil
 				}
 				return send()
 			})
@@ -212,6 +216,204 @@ func TestUnlinkSentAgainByANewConnection(t *testing.T) {
 	}
 }
 
+// A mount is cut off, and what a program saves meanwhile waits in it. None of that
+// has been sent: when the line is back after longer than metad keeps records, it
+// is as good as new, and nothing of it is given up.
+func TestWhatWasNeverSentIsNotForgotten(t *testing.T) {
+	for _, op := range []string{"append", "save", "unlink"} {
+		for _, when := range []string{"waiting as the line is back", "given up before, and asked for again", "waiting, and then without an answer"} {
+			if op == "unlink" && when != "waiting as the line is back" {
+				continue // a program hears how it ended, and that was it
+			}
+			t.Run(op+", "+when, func(t *testing.T) {
+				x := newCutOff(t, map[string]time.Duration{"waiting as the line is back": 20 * time.Second}[when]+time.Second)
+				ino := create(t, x.see, "f")
+				waitFor(t, func() bool {
+					_, e := x.c.call(wire2.Req{Op: wire2.OLookup, Parent: 1, Name: "f"})
+					return e == 0
+				})
+				h := openH(t, x.c, ino)
+				h.append = op == "append"
+				if _, errno := h.Write(bg, []byte("a;"), 0); errno != 0 || h.Fsync(bg, 0) != 0 {
+					t.Fatal(errno)
+				}
+				x.line.Cut()
+				x.line.Reset()
+				waitFor(t, func() bool { return !x.c.k.connected() })
+				done := make(chan syscall.Errno, 1)
+				if op == "unlink" {
+					go func() {
+						_, errno := x.c.call(wire2.Req{Op: wire2.OUnlink, Parent: 1, Name: "f"})
+						done <- errno
+					}()
+				} else {
+					if _, errno := h.Write(bg, []byte("b;"), 2); errno != 0 {
+						t.Fatal(errno)
+					}
+					go func() { done <- h.Fsync(bg, 0) }()
+				}
+				waitFor(t, func() bool {
+					x.c.k.pmu.Lock()
+					defer x.c.k.pmu.Unlock()
+					for _, cl := range x.c.k.inflight {
+						switch cl.req.Op {
+						case wire2.OAppend, wire2.OPublish, wire2.OUnlink:
+							return true
+						}
+					}
+					return false
+				})
+				create(t, x.see, "another")
+				x.trim()
+				want := syscall.Errno(0)
+				switch when {
+				case "given up before, and asked for again":
+					if errno := <-done; errno != syscall.ETIMEDOUT {
+						t.Fatalf("while it is cut off: %v", errno)
+					}
+				case "waiting, and then without an answer":
+					x.c.testDropPublish.Store(true)
+					want = syscall.ETIMEDOUT
+				}
+				x.line.Heal()
+				if when != "given up before, and asked for again" {
+					if errno := <-done; errno != want {
+						t.Errorf("as the line is back: %v, want %v", errno, want)
+					}
+				}
+				x.c.testDropPublish.Store(false)
+				if op == "unlink" {
+					if _, errno := x.see.call(wire2.Req{Op: wire2.OLookup, Parent: 1, Name: "f"}); errno != syscall.ENOENT {
+						t.Errorf("the file is there still: %v", errno)
+					}
+					return
+				}
+				if errno := h.Fsync(bg, 0); errno != 0 {
+					t.Errorf("fsync: %v", errno)
+				}
+				if errno := h.Flush(bg); errno != 0 {
+					t.Errorf("close: %v", errno)
+				}
+				closeH(h, 1)
+				if got := x.content(ino); got != "a;b;" {
+					t.Errorf("the file: %q, want %q", got, "a;b;")
+				}
+				if l := x.c.Losses(); len(l) != 0 {
+					t.Errorf("reported lost: %+v", l)
+				}
+			})
+		}
+	}
+}
+
+// A service whose clock is ahead finds the time of every request over. One that is
+// sent again is not sent as fast as it goes until the mount's own clock says so too.
+func TestASentAgainRequestAtAServiceWhoseClockIsAhead(t *testing.T) {
+	r, _, _ := realPair(t, nil)
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+	var sent atomic.Int64
+	pass := func(from, to net.Conn) {
+		defer from.Close()
+		defer to.Close()
+		for br := bufio.NewReader(from); ; {
+			typ, js, data, err := wire.ReadFrame(br)
+			if err != nil {
+				return
+			}
+			var m map[string]json.RawMessage
+			if typ == wire2.FReq && json.Unmarshal(js, &m) == nil && string(m["op"]) == `"`+wire2.OPublish+`"` {
+				sent.Add(1)
+				m["dln"] = json.RawMessage("1")
+				js, _ = json.Marshal(m)
+			}
+			if wire.WriteFrame(to, typ, json.RawMessage(js), data) != nil {
+				return
+			}
+		}
+	}
+	go func() {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			s, err := net.Dial("tcp", r.cfg.Metad)
+			if err != nil {
+				c.Close()
+				continue
+			}
+			go pass(c, s)
+			go pass(s, c)
+		}
+	}()
+	a, err := New(Config{Metad: l.Addr().String(), HTTP: r.cfg.HTTP, Vol: r.cfg.Vol, Cache: t.TempDir(), ID: "ahead", Mountpoint: "/x", ReqTimeout: 3 * time.Second})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := a.Start(); err != nil {
+		t.Fatal(err)
+	}
+	defer a.Close()
+	q := wire2.Req{Op: wire2.OPublish, Ino: create(t, r, "f"), Size: 1, Data: []byte("x"), ID: a.k.nextID.Add(1), First: new(wire2.Sent)}
+	q.First.Note("0")
+	if _, errno := a.call(q); errno != syscall.ETIMEDOUT {
+		t.Errorf("the answer: %v, want ETIMEDOUT", errno)
+	}
+	if n := sent.Load(); n < 3 || n > 10 {
+		t.Errorf("sent %d times in 3 s", n)
+	}
+}
+
+// An append has no answer, and the file is closed. What becomes of it is asked for
+// until it is known, and not for ever: not when the file is gone, and ever more
+// seldom when the mount may not ask any more.
+func TestAnAppendIsNotAskedForForEver(t *testing.T) {
+	for _, why := range []syscall.Errno{syscall.ENOENT, syscall.EROFS} {
+		t.Run(why.Error(), func(t *testing.T) {
+			t.Parallel()
+			r, _, _ := realPair(t, nil)
+			var tap *callTap
+			c := mkLeases(t, r, "c", false, func(c *Client) { tap = newCallTap(c) })
+			ino := create(t, r, "f")
+			waitFor(t, func() bool { _, e := c.getattr(ino, true); return e == 0 })
+			h := openAppend(t, c, ino)
+			if _, errno := h.Write(bg, []byte("a;"), 0); errno != 0 || h.Fsync(bg, 0) != 0 {
+				t.Fatal(errno)
+			}
+			var asked atomic.Int64
+			tap.onCall(func(q *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
+				if q.Op != wire2.OAppend {
+					return send()
+				}
+				switch {
+				case asked.Add(1) == 1:
+					q.First.Note(c.knownHead())
+					return nil, syscall.ETIMEDOUT
+				case why == syscall.ENOENT: // the mount has not heard of it yet
+					return &wire2.Resp{Errno: wire2.ENOENT}, why
+				}
+				return &wire2.Resp{Errno: int(why)}, why
+			})
+			c.cfg.ReqTimeout = 10 * time.Millisecond
+			if _, errno := h.Write(bg, []byte("b;"), 2); errno != 0 {
+				t.Fatal(errno)
+			}
+			if errno := h.Flush(bg); errno != syscall.ETIMEDOUT {
+				t.Fatalf("the close: %v", errno)
+			}
+			closeH(h, 1)
+			time.Sleep(13 * time.Second)
+			if n, most := asked.Load(), map[syscall.Errno]int64{syscall.ENOENT: 2, syscall.EROFS: 5}[why]; n < 2 || n > most {
+				t.Errorf("sent %d times in 13 s, want at most %d", n, most)
+			}
+		})
+	}
+}
+
 // A mount that has a directory to itself keeps the records of what it did there
 // (metad TrimOps), but for as long as it has it. One request of its batch is sent
 // by itself (sendAround), and has no answer.
@@ -256,6 +458,7 @@ func TestRequestOfADirectorysHolderAfterRecordsAreDeleted(t *testing.T) {
 				if asked++; asked > 1 {
 					return send()
 				}
+				q.First.Note(a.knownHead())
 				if tc.applied {
 					if _, errno := send(); errno != 0 {
 						t.Errorf("the first time: %v", errno)

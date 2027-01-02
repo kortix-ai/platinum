@@ -189,7 +189,7 @@ func (k *conn) dial() error {
 	sort.Slice(re, func(i, j int) bool { return re[i].req.ID < re[j].req.ID })
 	var werr error
 	for _, cl := range re {
-		cl.again.Store(true)
+		cl.again.Store(cl.req.First.At() != "") // else it has waited for a connection till now
 		if werr = k.writeReq(cl); werr != nil {
 			break
 		}
@@ -227,12 +227,16 @@ func (k *conn) refusedStore(addr, why string) error {
 	return fmt.Errorf("metad %s: %s: %w", addr, why, errStoreRefused)
 }
 
+// writeReq sends cl, and says so if it, or an earlier copy of it, has been sent
+// before. wmu held.
 func (k *conn) writeReq(cl *call) error {
 	req := &cl.req
-	if cl.again.Load() {
+	if at := req.First.At(); at != "" {
 		cp := cl.req
-		cp.Since = cp.First
+		cp.Since = at
 		req = &cp
+	} else {
+		req.First.Note(k.c.knownHead())
 	}
 	if len(cl.pl) > 0 {
 		return wire.WriteFrame(k.bw, wire2.FReq, req, cl.pl)
@@ -443,13 +447,10 @@ func (k *conn) doLD(req wire2.ReqL, deadline time.Time) (*wire2.RespL, error) {
 	if req.ID == 0 {
 		req.ID = k.nextID.Add(1)
 	}
-	if req.First == "" {
-		req.First = k.c.knownHead()
+	if req.First == nil {
+		req.First = new(wire2.Sent)
 	}
 	for try := 0; ; try++ {
-		if try > 0 {
-			req.Since = req.First
-		}
 		r, err := k.doLD1(req, deadline)
 		if err != nil || r == nil || r.Errno != wire2.EUNKNOWN {
 			if r != nil && try > 0 {
@@ -598,7 +599,8 @@ func (c *Client) call(req wire2.Req) (*wire2.Resp, syscall.Errno) {
 }
 
 // lateWait: a request goes out again after so long when it got the answer of an
-// earlier copy.
+// earlier copy, and after twice as long each time it does so again: the service's
+// clock may be ahead, and then the answer is its own.
 const lateWait = 20 * time.Millisecond
 
 func (c *Client) callNow(req wire2.Req) (*wire2.Resp, syscall.Errno) {
@@ -610,16 +612,14 @@ func (c *Client) callNow(req wire2.Req) (*wire2.Resp, syscall.Errno) {
 	if req.ID == 0 {
 		req.ID = c.k.nextID.Add(1)
 	}
-	if req.First == "" {
-		req.First = c.knownHead()
+	if req.First == nil {
+		req.First = new(wire2.Sent)
 	}
-	resent := false
+	resent, late := req.First.At() != "", lateWait
 	for try := 0; ; try++ {
 		r, errno := c.call1(req, deadline)
-		if r != nil && r.Resent {
-			resent = true
-			req.Since = req.First
-		} else if r != nil {
+		if r != nil {
+			resent = resent || r.Resent
 			r.Resent = resent // an earlier copy of it was
 		}
 		if errno == syscall.EBUSY && resent && (try >= 4 && (r == nil || r.RetryMs == 0) || time.Now().After(deadline)) {
@@ -629,11 +629,12 @@ func (c *Client) callNow(req wire2.Req) (*wire2.Resp, syscall.Errno) {
 			c.abandon(&req)
 			return nil, syscall.ETIMEDOUT
 		}
-		if errno == syscall.ETIMEDOUT && r != nil && req.Since != "" && time.Until(deadline) > lateWait {
+		if errno == syscall.ETIMEDOUT && r != nil && resent && time.Until(deadline) > late {
 			// Not our time is up but that of an earlier copy under this id,
 			// which the service came to only now. It did nothing with that
 			// one, and its answer took the place of ours.
-			time.Sleep(lateWait)
+			time.Sleep(late)
+			late = min(2*late, time.Second)
 			continue
 		}
 		if errno != syscall.EBUSY || time.Now().After(deadline) {
