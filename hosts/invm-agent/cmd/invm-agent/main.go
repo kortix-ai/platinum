@@ -1390,9 +1390,10 @@ func handleWriteFile(c net.Conn, r req) {
 		_ = writeJSON(c, resp{OK: false, Error: "path required"})
 		return
 	}
+	leave := func() {}
 	if r.Root == "" {
-		leave, busy := volEnter(r.Path)
-		if busy != "" {
+		var busy string
+		if leave, busy = volEnter(r.Path); busy != "" {
 			_ = writeJSON(c, resp{OK: false, Error: busy})
 			return
 		}
@@ -1421,6 +1422,7 @@ func handleWriteFile(c net.Conn, r req) {
 		mode = 0644
 	}
 	f, err := dir.open(r.Path, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, mode)
+	leave() // from here on the open file keeps the volume mounted
 	if err != nil {
 		_ = writeJSON(c, resp{OK: false, Error: err.Error()})
 		return
@@ -1562,9 +1564,10 @@ func handleReplaceFile(c net.Conn, r req) {
 		_ = writeJSON(c, resp{OK: false, Error: "negative size"})
 		return
 	}
+	leave := func() {}
 	if r.Root == "" {
-		leave, busy := volEnter(r.Path)
-		if busy != "" {
+		var busy string
+		if leave, busy = volEnter(r.Path); busy != "" {
 			_ = writeJSON(c, resp{OK: false, Error: busy})
 			return
 		}
@@ -1631,6 +1634,7 @@ func handleReplaceFile(c net.Conn, r req) {
 			return
 		}
 	}
+	leave() // the open temp file keeps the volume mounted, until after the rename
 	// Everything from here removes the temp file on the way out: the target has
 	// not been touched yet, and must stay untouched on every failure.
 	if r.Size > 0 {
@@ -1659,13 +1663,12 @@ func handleReplaceFile(c net.Conn, r req) {
 		fail(err)
 		return
 	}
-	if err := tmp.Close(); err != nil {
+	err = at.rename(tmpPath, r.Path)
+	if err != nil {
 		_ = at.remove(tmpPath)
-		fail(err)
-		return
 	}
-	if err := at.rename(tmpPath, r.Path); err != nil {
-		_ = at.remove(tmpPath)
+	tmp.Close() // its bytes are on the disk since the Sync
+	if err != nil {
 		fail(err)
 		return
 	}

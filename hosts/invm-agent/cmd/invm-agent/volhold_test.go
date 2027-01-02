@@ -1,10 +1,13 @@
 package main
 
 import (
+	"encoding/binary"
 	"errors"
+	"fmt"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -380,6 +383,176 @@ func TestVolPathBehindAVolumeThatWasAway(t *testing.T) {
 	defer leave()
 	if volBeginHold(b) {
 		t.Error("the pull may unmount the volume that the request goes to")
+	}
+}
+
+// A request ends also when what its path leads to is another place at every look,
+// and when one pull follows another.
+func TestVolEnterEnds(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	mp, link := filepath.Join(dir, "data"), filepath.Join(dir, "current")
+	elsewhere := mountEntry{mountPoint: filepath.Join(dir, "other"), fsType: "tmpfs", source: volHoldSource}
+	withAwaitBound(t, 200*time.Millisecond)
+	for _, tc := range []struct {
+		name, path, refused string
+		look                func(n int) []mountEntry
+	}{
+		{"a symlink that is swapped all the time", link + "/f", "", func(n int) []mountEntry {
+			_ = os.Remove(link)
+			if err := os.Symlink(fmt.Sprintf("release-%d", n), link); err != nil {
+				t.Error(err)
+			}
+			return []mountEntry{elsewhere}
+		}},
+		{"pull after pull", mp + "/f", volErrVolumeBusy, func(n int) []mountEntry {
+			time.Sleep(time.Millisecond)
+			if n%2 == 0 { // begun since the request looked
+				return []mountEntry{elsewhere, {mountPoint: mp, fsType: "tmpfs", source: volHoldSource}}
+			}
+			return []mountEntry{elsewhere}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			withMountinfo(t, nil)
+			var looks atomic.Int32
+			over := make(chan struct{})
+			volHoldMountinfo = func() ([]mountEntry, error) {
+				select {
+				case <-over:
+					return nil, nil
+				default:
+					return tc.look(int(looks.Add(1))), nil
+				}
+			}
+			answer := make(chan string, 1)
+			go func() {
+				leave, refused := volEnter(tc.path)
+				if leave != nil {
+					leave()
+				}
+				answer <- refused
+			}()
+			select {
+			case got := <-answer:
+				if close(over); !strings.HasPrefix(got, tc.refused) || tc.refused == "" && got != "" {
+					t.Errorf("it is answered %q, want %q", got, tc.refused)
+				}
+			case <-time.After(3 * time.Second):
+				close(over)
+				<-answer
+				t.Errorf("no answer after %d looks", looks.Load())
+			}
+		})
+	}
+}
+
+// The mount path can have a symlink on the way, and the mount table then has
+// another name for it. Its hold is found there all the same: one is enough, a
+// detach takes it away, and a request that waits is told.
+func TestVolHoldAtAPathWithASymlink(t *testing.T) {
+	dir, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(dir+"/real/vol", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("real", dir+"/link"); err != nil {
+		t.Fatal(err)
+	}
+	mp := dir + "/link/vol"
+	var mounts []mountEntry
+	set := swapMountinfo(t, nil)
+	prevMount, prevUnmount := volHoldMountFn, volHoldUnmountFn
+	t.Cleanup(func() { volHoldMountFn, volHoldUnmountFn = prevMount, prevUnmount })
+	volHoldMountFn = func(p string) error {
+		p, err := filepath.EvalSymlinks(p)
+		mounts = append(mounts, mountEntry{mountPoint: p, fsType: "tmpfs", source: volHoldSource})
+		set(slices.Clone(mounts))
+		return err
+	}
+	volHoldUnmountFn = func(string) error {
+		mounts = mounts[:len(mounts)-1]
+		set(slices.Clone(mounts))
+		return nil
+	}
+	for range 2 { // pulls
+		volBeginHold(mp)
+		if err := volPlaceHold(mp); err != nil {
+			t.Fatal(err)
+		}
+		volEndHold(mp)
+	}
+	if len(mounts) != 1 {
+		t.Errorf("%d holds", len(mounts))
+	}
+	withAwaitBound(t, 5*time.Second)
+	volAwaitRecheck = time.Hour
+	answer := make(chan string, 1)
+	go func() {
+		_, refused := volEnter(mp + "/f")
+		answer <- refused
+	}()
+	for waits := false; !waits; time.Sleep(time.Millisecond) {
+		volHoldMu.Lock()
+		waits = volAway[dir+"/real/vol"] != nil
+		volHoldMu.Unlock()
+	}
+	volDropHolds(mp)
+	if volDetached(mp); len(mounts) != 0 {
+		t.Errorf("the detach leaves %+v", mounts)
+	}
+	if got := <-answer; !strings.HasPrefix(got, volErrVolumeDetached) {
+		t.Errorf("the request that waited is answered %q", got)
+	}
+}
+
+// Once its file is open, an upload is no request that a pull waits for, however
+// long its bytes take: the open file keeps the volume mounted, also until a
+// replaced file has its name.
+func TestVolPullDoesNotWaitForAnUpload(t *testing.T) {
+	for name, handle := range map[string]func(net.Conn, req){"write": handleWriteFile, "replace": handleReplaceFile} {
+		t.Run(name, func(t *testing.T) {
+			mp := t.TempDir()
+			withMountinfo(t, nil)
+			prev := volUseBound
+			volUseBound = 20 * time.Millisecond
+			t.Cleanup(func() { volUseBound = prev; volEndHold(mp) })
+			watch, err := unix.InotifyInit1(unix.IN_NONBLOCK | unix.IN_CLOEXEC)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer unix.Close(watch)
+			if _, err := unix.InotifyAddWatch(watch, mp, unix.IN_CLOSE_WRITE|unix.IN_MOVED_TO); err != nil {
+				t.Fatal(err)
+			}
+			client, agent := net.Pipe()
+			go handle(agent, req{Path: mp + "/f", Size: 5})
+			if _, err := client.Write([]byte("h")); err != nil { // taken, so the file is open
+				t.Fatal(err)
+			}
+			if !volBeginHold(mp) {
+				t.Error("the pull waits for the upload")
+			}
+			go client.Write([]byte("ello"))
+			var r resp
+			if err := readJSON(client, &r, 5*time.Second); err != nil || !r.OK {
+				t.Fatalf("%+v, %v", r, err)
+			}
+			if b, err := os.ReadFile(mp + "/f"); string(b) != "hello" {
+				t.Errorf("the file has %q, %v", b, err)
+			}
+			buf := make([]byte, 4096)
+			if n, err := unix.Read(watch, buf); err != nil || n < 16 {
+				t.Fatalf("nothing seen: %d, %v", n, err)
+			}
+			if mask := binary.NativeEndian.Uint32(buf[4:]); name == "replace" && mask&unix.IN_MOVED_TO == 0 {
+				t.Errorf("the file is closed before it has its name: first event %#x", mask)
+			}
+		})
 	}
 }
 

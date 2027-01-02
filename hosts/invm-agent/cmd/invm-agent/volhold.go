@@ -150,31 +150,59 @@ type volUse struct {
 // unmounted between this check and the request's use of the path. That holds
 // for every volume the path goes through, also by a symlink.
 func volEnter(path string) (leave func(), refused string) {
-	for {
-		paths, _ := volWalk(path)
-		for _, p := range paths {
+	places, _ := volWalk(path)
+	for end := time.Now().Add(volAwaitBound); ; {
+		for _, p := range places {
 			if refused := volAwaitPath(p); refused != "" {
 				return nil, refused
 			}
 		}
-		u := &volUse{paths, make(chan struct{})}
-		volHoldMu.Lock()
-		volUsed[u] = struct{}{}
-		volHoldMu.Unlock()
+		u := &volUse{done: make(chan struct{})}
 		leave := sync.OnceFunc(func() {
 			volHoldMu.Lock()
 			delete(volUsed, u)
 			volHoldMu.Unlock()
 			close(u.done)
 		})
-		// Looked at again now that a pull would wait: one may have begun since.
-		// The path is walked again too. A volume that was away during the first
-		// walk hid its symlinks, and with them where the path goes from there.
-		busy := slices.ContainsFunc(paths, func(p string) bool { _, b := volBusyMount(p); return b })
-		if again, _ := volWalk(path); !busy && slices.Equal(again, paths) {
+		busy, again := u.pass(places, path)
+		if busy == "" {
 			return leave, ""
 		}
 		leave()
+		if time.Now().After(end) { // one pull after another
+			return nil, volBusyErr(busy)
+		}
+		places = again
+	}
+}
+
+// volPassLooks is how often pass follows a path that is another one each time.
+// A volume that was away can bring a few more symlinks. Beyond that it is a
+// program that keeps changing one, which it can do after the last look as well:
+// the request goes where the path leads then, as it would with no volume there.
+const volPassLooks = 8
+
+// pass makes u known at places, and then at those that path turns out to go
+// through. Each is looked at once a pull of it would wait for u: one may have
+// begun since. busy is the mount path of that one, and at the places it was
+// found at.
+//
+// The path is walked again each time, for a volume that was away during a walk
+// hid its symlinks, and with them where the path goes from there.
+func (u *volUse) pass(places []string, path string) (busy string, at []string) {
+	for look := 1; ; look++ {
+		volHoldMu.Lock()
+		u.paths = append(u.paths, places...)
+		volUsed[u] = struct{}{}
+		volHoldMu.Unlock()
+		for _, p := range places {
+			if mp, is := volBusyMount(p); is {
+				return mp, places
+			}
+		}
+		if places, _ = volWalk(path); look == volPassLooks || !slices.ContainsFunc(places, func(p string) bool { return !slices.Contains(u.paths, p) }) {
+			return "", nil
+		}
 	}
 }
 
@@ -239,7 +267,9 @@ func volEndHold(mountPath string) {
 }
 
 // volPlaceHold mounts a hold at mountPath unless one shows there already.
+// mountinfo has the directory it really is, which a symlink can lead to.
 func volPlaceHold(mountPath string) error {
+	_, mountPath = volWalk(mountPath)
 	if mounts, err := volHoldMountinfo(); err == nil && volHeldAt(mounts, mountPath) {
 		return nil
 	}
@@ -256,6 +286,7 @@ func volDropHolds(mountPath string) {
 	if mountPath == "" {
 		return
 	}
+	_, mountPath = volWalk(mountPath)
 	for i := 0; i < 4; i++ {
 		mounts, err := volHoldMountinfo()
 		if err != nil || !volHeldAt(mounts, mountPath) {
@@ -355,14 +386,18 @@ func volAwayAt(mountPath string) *volAwayWait {
 	return w
 }
 
-// volAwayEnd wakes the requests waiting at mountPath with err.
+// volAwayEnd wakes the requests waiting at mountPath with err. They wait at the
+// path as it is written, or at the directory it is, where the hold is.
 func volAwayEnd(mountPath, err string) {
+	_, dir := volWalk(mountPath)
 	volHoldMu.Lock()
 	defer volHoldMu.Unlock()
-	if w := volAway[mountPath]; w != nil {
-		w.err = err
-		close(w.done)
-		delete(volAway, mountPath)
+	for _, p := range []string{mountPath, dir} {
+		if w := volAway[p]; w != nil {
+			w.err = err
+			close(w.done)
+			delete(volAway, p)
+		}
 	}
 }
 
