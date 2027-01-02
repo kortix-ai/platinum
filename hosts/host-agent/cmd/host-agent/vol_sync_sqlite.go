@@ -656,6 +656,12 @@ func (g volGuestFS) statStaged(ctx context.Context, sets []*volSQLiteSet) ([]vol
 // inventory to 10s (plus 1s to kill it), inside the existing 60s guest budget.
 // Its output goes to a file, not a command-substitution pipe: a reader stuck
 // in the kernel must not keep that pipe open after timeout kills its group.
+// One cat reads up to 500 of a process's files: one for each file took longer
+// than the 10s where some 12,000 were open, and so no database was replaced.
+// A process whose files could not be listed (@cut) may hold any: that is a scan
+// that did not finish, unless the process is gone. A file it closed during the
+// listing only makes ls say 1, and if it was the only one, the next ls is fine.
+// The name of a file can have a line break and look like another line of ls.
 // Only absolute file targets can hold a SQLite inode. List the fd symlinks
 // without following them, then skip anonymous/socket/pipe fdinfo payloads:
 // those have descriptor-specific kernel readers unrelated to file holders.
@@ -669,21 +675,29 @@ if [ -n "$inventory" ] && command -v timeout >/dev/null 2>&1; then
     timeout -k 1 10 sh -c '
       for d in /proc/[0-9]*; do
         cat "$d/mountinfo" 2>/dev/null
-        for fd in $(ls -l "$d/fd" 2>/dev/null | awk "$1"); do
-          cat "$d/fdinfo/$fd" 2>/dev/null
+        for try in 1 2; do
+          fds=$(ls -l "$d/fd" 2>/dev/null)
+          case $?:$fds in 0:* | 1:*" -> "*) break ;; esac
+          [ -r "$d/fd" ] || break
+          [ $try = 1 ] || echo @cut
         done
+        printf "%s\n" "$fds" | awk -v p="$d/fdinfo/" "$1" |
+          while read -r files; do cat $files 2>/dev/null; done
         echo @@
       done | awk "$2"
     ' sh '
       { for (i = 2; i < NF; i++) if ($i == "->") {
-          if ($(i+1) ~ /^\//) print $(i-1)
+          if ($(i+1) ~ /^\// && $(i-1) ~ /^[0-9]+$/) printf "%s%s%s", p, $(i-1), ++n % 500 ? " " : "\n"
           break
       } }
+      END { if (n % 500) print "" }
     ' '
       $1 == "@@" { split("", m); f = ""; next }
+      $1 == "@cut" { cut = 1; next }
       $1 ~ /^[0-9]+$/ && $3 ~ /^[0-9]+:[0-9]+$/ { m[$1] = $3; next }
       $1 == "mnt_id:" { f = $2; next }
       $1 == "ino:" { if (f in m) print m[f] ":" $2; f = ""; next }
+      END { exit cut }
     ' >"$inventory" 2>/dev/null || scan=
   else
     scan=path
