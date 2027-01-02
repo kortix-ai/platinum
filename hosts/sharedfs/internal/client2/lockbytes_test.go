@@ -613,6 +613,92 @@ func TestRefusedPublishFindsItsBytesDropped(t *testing.T) {
 	}
 }
 
+// A save of bytes written without a lock is under way when the mount is cut off.
+// It names no lock, and arrives after another mount's change. What was written
+// under a lock meanwhile, over the version before that change, must not pass for
+// bytes that only this mount's own saves came after.
+func TestASaveUnderWayDoesNotHideAnothersChange(t *testing.T) {
+	for _, changed := range []bool{true, false} {
+		t.Run(fmt.Sprintf("changed %v", changed), func(t *testing.T) {
+			const size = 200 << 10
+			e := newLockHost(t, func(c *metad.Config) { c.LeaseTTL = 2 * time.Second })
+			a, px := e.host("hostA", true)
+			b, _ := e.host("hostB", false)
+			want := bytes.Repeat([]byte("."), size)
+			ino, errno := b.LibCreateFile(1, "f", want)
+			if errno != 0 || b.flushFor(ino) != 0 {
+				t.Fatal(errno)
+			}
+			h, plain, hb := openH(t, a, ino), openH(t, a, ino), openH(t, b, ino)
+			if _, errno := h.Read(bg, make([]byte, size), 0); errno != 0 {
+				t.Fatal(errno)
+			}
+			if errno := h.Setlkw(bg, 1, posixW(0, 9), 0); errno != 0 {
+				t.Fatal(errno)
+			}
+			gone := crash(px, false)
+			if _, errno := plain.Write(bg, []byte("PPPP"), 100<<10); errno != 0 {
+				t.Fatal(errno)
+			}
+			copy(want[100<<10:], "PPPP")
+			saved := make(chan syscall.Errno, 1)
+			go func() { saved <- plain.Fsync(bg, 0) }()
+			waitFor(t, func() bool {
+				h.fd.mu.Lock()
+				defer h.fd.mu.Unlock()
+				return len(h.fd.flights) > 0 && h.fd.flights[0].out
+			})
+			if errno := hwrite(h, "AAAA"); errno != 0 {
+				t.Fatal(errno)
+			}
+			time.Sleep(time.Until(gone.Add(e.ttl + 500*time.Millisecond)))
+			if changed {
+				if errno := hb.Setlkw(bg, 2, posixW(0, 9), 0); errno != 0 {
+					t.Fatal(errno)
+				}
+				if errno := hwrite(hb, "BBBB"); errno != 0 {
+					t.Fatal(errno)
+				}
+				if errno := hb.Setlk(bg, 2, posixU(0, 9), 0); errno != 0 {
+					t.Fatal(errno)
+				}
+				copy(want, "BBBB")
+			} else {
+				copy(want, "AAAA")
+			}
+			px.Heal()
+			if errno := <-saved; errno != 0 {
+				t.Errorf("the save under way: %v", errno)
+			}
+			if errno := h.Flush(bg); errno != syscall.EIO {
+				t.Errorf("the close of the one that lost its lock: %v, want EIO", errno)
+			}
+			if n := len(a.Losses()); n != map[bool]int{true: 1}[changed] {
+				t.Errorf("reported lost %d times", n)
+			}
+			for _, c := range []*Client{a, b} {
+				fd, err := c.file(ino)
+				if err != nil {
+					t.Fatal(err)
+				}
+				got := make([]byte, size+10)
+				var n int
+				for end := time.Now().Add(5 * time.Second); ; time.Sleep(20 * time.Millisecond) {
+					if n, err = fd.read(got, 0); err != nil {
+						t.Fatal(err)
+					}
+					if bytes.Equal(got[:n], want) || time.Now().After(end) {
+						break
+					}
+				}
+				if !bytes.Equal(got[:n], want) {
+					t.Errorf("%s reads %d bytes: %q and %q, want %q and %q", c.cfg.ID, n, got[:6], got[100<<10:100<<10+6], want[:6], want[100<<10:100<<10+6])
+				}
+			}
+		})
+	}
+}
+
 // Under a directory lease a mount counts the versions of its files itself, and
 // it publishes without asking metad. Neither may cost a byte that nobody else
 // has written over, nor undo one that somebody has.

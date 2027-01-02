@@ -78,7 +78,7 @@ func (fd *fileData) inDoubt(s *sentSave) {
 	fd.spans, fd.holes, fd.wlast, fd.pre = nil, nil, nil, nil
 	fd.sizeDirty, fd.grown, fd.fullNext = false, 0, false
 	s.locked, fd.locked = fd.locked, nil
-	s.doubt, s.req.Since = true, s.req.First
+	s.doubt = true
 	fd.doubt = s
 }
 
@@ -238,7 +238,7 @@ func (fd *fileData) asks() (ask, out bool) {
 // This one can not be done (no list has that name): ESTALE. Nor is req done later,
 // its deadline is over.
 func onlyIfDone(req wire2.Req) wire2.Req {
-	return wire2.Req{Op: wire2.OPublish, Ino: req.Ino, ID: req.ID, First: req.First, Since: req.Since,
+	return wire2.Req{Op: wire2.OPublish, Ino: req.Ino, ID: req.ID, First: req.First,
 		Size: 1, BaseRoot: "-", Patch: []wire2.PatchEnt{{}}}
 }
 

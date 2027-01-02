@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -165,6 +166,75 @@ func TestBytesUnderALockBesideAnOlderMetad(t *testing.T) {
 	}
 }
 
+// Nor is a byte refused whose lock stands. Two locks this mount has for sure, but
+// does not find among those that metad granted to the open file: one it serves
+// itself under the directory's lease, of a file that is saved at metad all the
+// same (it has two names), and one that outlives the open file that took it for a
+// moment, until the kernel's pages are here (releaseLater).
+func TestALockThatStandsBesideAnOlderMetad(t *testing.T) {
+	for _, size := range []int{100, 200 << 10} {
+		for _, how := range []string{"served here", "the open file is closed"} {
+			t.Run(fmt.Sprintf("%d bytes, %s", size, how), func(t *testing.T) {
+				e := newLockHost(t)
+				old := *e
+				old.ops = oldMetad(t, e.ops)
+				a, _ := old.host("hostA", false)
+				b, _ := e.host("hostB", false)
+				d := sharedMkdir(t, a, 1, "d")
+				want := bytes.Repeat([]byte("."), size)
+				ino, errno := a.LibCreateFile(d, "f", want)
+				if errno != 0 || a.flushFor(ino) != 0 {
+					t.Fatal(errno)
+				}
+				served := how == "served here"
+				if served {
+					if _, errno := a.linkEntry(ino, d, "g"); errno != 0 {
+						t.Fatal(errno)
+					}
+					a.requestLease(d, "test")
+					waitLease(t, a, d)
+				}
+				h := openH(t, a, ino)
+				if errno := h.Setlkw(bg, 1, flockW, fuse.FUSE_LK_FLOCK); errno != 0 {
+					t.Fatal(errno)
+				}
+				if h.served.Load() != served {
+					t.Fatalf("the lock is served under the directory's lease: %v", !served)
+				}
+				if errno := hwrite(h, "AAAA"); errno != 0 {
+					t.Fatal(errno)
+				}
+				copy(want, "AAAA")
+				if served {
+					if errno := h.Fsync(bg, 0); errno != 0 {
+						t.Errorf("fsync: %v", errno)
+					}
+				}
+				h.Release(bg)
+				if n := a.Losses(); len(n) != 0 {
+					t.Errorf("reported lost: %+v", n)
+				}
+				if errno := a.flushFor(ino); errno != 0 {
+					t.Fatal(errno)
+				}
+				in, errno := b.getattrAt(ino, true, true)
+				if errno != 0 {
+					t.Fatal(errno)
+				}
+				fd, err := b.file(ino)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fd.observe(in)
+				got := make([]byte, size+10)
+				if n, err := fd.read(got, 0); err != nil || !bytes.Equal(got[:n], want) {
+					t.Errorf("another mount reads %d bytes, %q, %v, want %d, %q", n, got[:6], err, size, want[:6])
+				}
+			})
+		}
+	}
+}
+
 // A metad from before cannot say what a lock request took that ended without an
 // answer, or whose program is told no. Nobody is left to wait for that lock.
 func TestALockNobodyHasBesideAnOlderMetad(t *testing.T) {
@@ -179,12 +249,15 @@ func TestALockNobodyHasBesideAnOlderMetad(t *testing.T) {
 		name   string
 		had    *fuse.FileLock // before
 		silent bool           // the request has no answer; else what comes before the grant fails
+		twice  bool           // it was sent twice, and the answer is the one of a copy that was refused
 		lost   bool
 	}{
-		{"nothing held, no answer", nil, true, false},
-		{"nothing held", nil, false, false},
-		{"another range held", posixW(20, 29), false, false},
-		{"a read lock held there", &fuse.FileLock{Typ: fRdlck, End: 4}, false, true},
+		{"nothing held, no answer", nil, true, false, false},
+		{"nothing held, sent twice", nil, false, true, false},
+		{"another range held, sent twice", posixW(20, 29), false, true, false},
+		{"nothing held", nil, false, false, false},
+		{"another range held", posixW(20, 29), false, false, false},
+		{"a read lock held there", &fuse.FileLock{Typ: fRdlck, End: 4}, false, false, true},
 	} {
 		t.Run(x.name, func(t *testing.T) {
 			ino, errno := r.LibCreateFile(1, fmt.Sprint("f", i), []byte("x"))
@@ -209,9 +282,12 @@ func TestALockNobodyHasBesideAnOlderMetad(t *testing.T) {
 				if q.Op == wire2.OLock && x.silent && refuse.Load() {
 					return nil, syscall.ETIMEDOUT
 				}
+				if q.Op == wire2.OLock && x.twice && refuse.Load() {
+					return &wire2.RespL{Resp: wire2.Resp{Errno: wire2.EAGAIN, Resent: true}}, syscall.EAGAIN
+				}
 				return a, errno
 			})
-			if !x.silent { // unsaved bytes, and a change by another that the grant has to look at
+			if !x.silent && !x.twice { // unsaved bytes, and a change by another that the grant has to look at
 				if errno := hwrite(plain, "abc"); errno != 0 {
 					t.Fatal(errno)
 				}
@@ -232,7 +308,7 @@ func TestALockNobodyHasBesideAnOlderMetad(t *testing.T) {
 			if errno != 0 {
 				t.Errorf("another mount's lock there: %v", errno)
 			}
-			if errno := r.setlk(bg, ino, 2, posixW(20, 29), 0, false); (errno == syscall.EAGAIN) != (x.name == "another range held") {
+			if errno := r.setlk(bg, ino, 2, posixW(20, 29), 0, false); (errno == syscall.EAGAIN) != strings.HasPrefix(x.name, "another range held") {
 				t.Errorf("another mount's lock on the other range: %v", errno)
 			}
 			r.dropLocks(ino, 2, "p")

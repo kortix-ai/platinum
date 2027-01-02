@@ -758,9 +758,9 @@ func (c *txc) heldF() Future {
 
 // lockHeld: no other client can have locked the file since bytes of it were
 // written under the lock this publish names, or none that did has changed it.
-// A version this client wrote itself after HeldVer is none of another's: its
-// publishes name the lock as long as it has such bytes. (Under a directory
-// lease it counts the versions itself, and may be behind.)
+// A version this client wrote itself after HeldVer is none of another's
+// (onlyOwn). (Under a directory lease it counts the versions itself, and may be
+// behind.)
 //
 // With more than half a TTL left the lease outlives this transaction, so the
 // snapshot of it is enough. Else the lock row is read as well: another
@@ -781,7 +781,7 @@ func (c *txc) lockHeld(in *wire2.Inode, lF Future) error {
 		return nil
 	}
 	why := fmt.Sprintf("it was written over version %d, the file is at %d", r.HeldVer, in.Ver)
-	if in.Ver == r.HeldVer || in.Writer == c.cid {
+	if in.Ver == r.HeldVer || c.onlyOwn(in, r.HeldVer) {
 		i := slices.IndexFunc(ls, func(l lockEnt) bool { return l.Cid != c.cid || l.Ep != c.ep })
 		if i < 0 {
 			return nil
@@ -790,6 +790,41 @@ func (c *txc) lockHeld(in *wire2.Inode, lF Future) error {
 	}
 	c.v.srv.stats.lateLocked.Add(1)
 	return &errnoErr{r: &wire2.Resp{Errno: wire2.ENOLCK, Detail: "publish under a lock that is gone: " + why, Inode: c.withBytes(in)}}
+}
+
+// onlyOwn: this client wrote every version of the file after ver. That it wrote
+// the last one does not say so: a request it sent before it had bytes under a
+// lock names none, and may arrive after another client's change. The history has
+// the writer of each version; a range read of it stops at ver.
+func (c *txc) onlyOwn(in *wire2.Inode, ver uint64) bool {
+	if in.Writer != c.cid {
+		return false
+	}
+	if !c.v.mvcc {
+		for v := in.Ver - 1; v > ver; v-- {
+			if h, _ := decInode(must(c.tx.Get(c.k.hist(in.Ino, v)))); h != nil && h.Writer != c.cid {
+				return false
+			}
+		}
+		return true
+	}
+	hp := c.k.vhist(kI, in.Ino)
+	for end, n := cat(hp, []byte{0xff}), 16; ; {
+		kvs := mustRange(c.tx.GetRangeRev(hp, end, n))
+		for _, kv := range kvs {
+			h, _ := decInode(kv.Value)
+			if h == nil || h.Ver <= ver {
+				return true
+			}
+			if h.Writer != c.cid {
+				return false
+			}
+		}
+		if len(kvs) < n { // what a fork began with is older than any client of it
+			return true
+		}
+		end = kvs[len(kvs)-1].Key
+	}
 }
 
 // lockRenew: what a renew of a client's locks did.

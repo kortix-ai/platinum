@@ -17,18 +17,24 @@ import "time"
 //
 // An append or a save without an answer is asked for again here too, also when
 // its file is closed by then: metad remembers for a limited time only what it did
-// (metad TrimOps). Of a closed file nothing else is saved here: another mount may
-// have saved it since (unsure.go).
+// (metad TrimOps). Nobody waits for the answer of a closed file, so each time it
+// does not come the next try waits longer. Of such a file nothing else is saved
+// here: another mount may have saved it since (unsure.go).
 
 const (
 	openPubAfter     = 2 * time.Second
 	openPubMaxChunks = 32 // 32 MiB of dirty data
+	askAgainMax      = time.Minute
 )
 
 func (c *Client) openPublisher() {
 	t := time.NewTicker(openPubAfter / 2)
 	defer t.Stop()
-	since := map[*fileData]time.Time{} // first seen dirty while open for writing
+	type turn struct {
+		since time.Time // seen dirty while open for writing, or without an answer
+		wait  time.Duration
+	}
+	turns := map[*fileData]turn{}
 	for {
 		select {
 		case <-c.stop:
@@ -42,7 +48,7 @@ func (c *Client) openPublisher() {
 		}
 		c.mu.Unlock()
 		now := time.Now()
-		seen := make(map[*fileData]time.Time, len(since))
+		seen := make(map[*fileData]turn, len(turns))
 		for _, fd := range files {
 			fd.mu.Lock()
 			ask, out := fd.asks()
@@ -52,12 +58,12 @@ func (c *Client) openPublisher() {
 			if !due {
 				continue
 			}
-			t0, ok := since[fd]
+			w, ok := turns[fd]
 			if !ok {
-				t0 = now
+				w = turn{now, openPubAfter}
 			}
-			if now.Sub(t0) < openPubAfter {
-				seen[fd] = t0
+			if now.Sub(w.since) < w.wait {
+				seen[fd] = w
 				continue
 			}
 			save := fd.publish
@@ -66,9 +72,12 @@ func (c *Client) openPublisher() {
 			}
 			if errno := save(); errno != 0 {
 				c.vlogf("open publish ino=%d: %v", fd.ino, errno)
-				seen[fd] = t0 // try again next tick
+				if !all {
+					w = turn{time.Now(), min(2*w.wait, askAgainMax)}
+				}
+				seen[fd] = w // open: try again next tick
 			}
 		}
-		since = seen
+		turns = seen
 	}
 }

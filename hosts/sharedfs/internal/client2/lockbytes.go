@@ -31,6 +31,7 @@ package client2
 
 import (
 	"fmt"
+	"maps"
 	"slices"
 	"syscall"
 	"time"
@@ -314,21 +315,31 @@ func (fd *fileData) journalOK(l *lease) bool {
 }
 
 // heldTill: until when this mount has every lock bs were written under for sure,
-// those served under l aside. Zero: it may have lost one. fd.mu held.
+// those served under l aside. Zero: it may have lost one. fd.mu held, and with l
+// that lease's too.
 func (fd *fileData) heldTill(bs []*lockedBytes, l *lease) time.Time {
 	t := &fd.c.locks
-	t.mu.Lock()
-	defer t.mu.Unlock()
 	all := time.Now().Add(time.Hour) // none
 	for _, b := range bs {
-		if l != nil && b.lease == l {
-			continue
-		}
 		var till time.Time
-		for k := range t.byH[b.h] {
-			if e := t.held[k]; e != nil && !e.lost && b.gen != 0 && e.gen == b.gen && e.until.After(till) {
-				till = e.until
+		switch {
+		case b.lease != nil && b.lease == l:
+			continue
+		case b.h.lockLost.Load():
+		case b.lease != nil:
+			if l == nil {
+				till = b.lease.heldTill()
 			}
+		case b.gen != 0:
+			t.mu.Lock()
+			// by its own key too: the open file may be closed, and the lock not yet
+			// let go of (releaseLater)
+			for _, k := range append(slices.Collect(maps.Keys(t.byH[b.h])), b.k) {
+				if e := t.held[k]; e != nil && !e.lost && e.gen == b.gen && e.until.After(till) {
+					till = e.until
+				}
+			}
+			t.mu.Unlock()
 		}
 		if till.Before(all) {
 			all = till
