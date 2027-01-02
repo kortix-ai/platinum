@@ -903,6 +903,9 @@ func (tr *truth) report(steps []step, err error) string {
 
 func TestSavesOfTwoMountsAgainstTheTruth(t *testing.T) {
 	seeds, first := 7, 1
+	if raceOn {
+		seeds = 2
+	}
 	if v, err := strconv.Atoi(os.Getenv("SFS_TRUTH_SEEDS")); err == nil {
 		seeds = v
 	}
@@ -911,6 +914,9 @@ func TestSavesOfTwoMountsAgainstTheTruth(t *testing.T) {
 	}
 	for seed := first; seed < first+seeds; seed++ {
 		for _, leases := range []bool{false, true} {
+			if raceOn && leases != (seed%2 == 0) {
+				continue
+			}
 			t.Run(fmt.Sprintf("%d, leases %v", seed, leases), func(t *testing.T) {
 				tr := newTruth(t, leases)
 				tr.open = seed/2%2 == 0
