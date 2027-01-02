@@ -2,6 +2,8 @@
 // Run: bun test src/apps/projects.int.test.ts
 import { afterAll, beforeAll, expect, setDefaultTimeout } from 'bun:test';
 import { Hono } from 'hono';
+import { RESPONSES } from '../openapi/registry';
+import { unlike } from '../openapi/unlike.fixture';
 import { cleanupOrg, makeOrg } from '../test/factories';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { Rig } from './testRig';
@@ -10,6 +12,17 @@ setDefaultTimeout(60_000);
 const pg = intPg(4);
 const rig = new Rig(pg);
 let other = '';
+
+/** Every answer of a project's routes, and every good one of an app that says something of its project, is as openapi/registry.ts describes it. */
+const asked = rig.call.bind(rig);
+rig.call = async (method, path, body) => {
+  const r = await asked(method, path, body), [a, b, c] = path.split('?')[0]!.split('/').filter(Boolean), ofProject = a === 'projects';
+  const op = `${method} /v1/apps${ofProject ? `/projects${b ? '/{id}' : ''}${c ? `/${c}` : ''}` : `${a ? '/{id}' : ''}${b ? `/${b}` : ''}${c ? '/{d}' : ''}`}`, by = RESPONSES[op];
+  if (by && (ofProject || (r.status < 300 && SAYS_PROJECT.includes(op)))) expect([op, r.status, by[r.status] ? unlike(by[r.status]!, r.body) : 'not described']).toEqual([op, r.status, []]);
+  return r;
+};
+const SAYS_PROJECT = ['POST /v1/apps', 'PATCH /v1/apps/{id}', 'POST /v1/apps/{id}/rollback', 'GET /v1/apps/{id}/deployments/{d}'];
+
 beforeAll(async () => {
   if (!DB_READY) return;
   await rig.up();

@@ -605,7 +605,7 @@ export interface AppInProject { id: string; slug: string; name: string | null; c
 export interface AppProject {
   id: string;
   name: string;
-  /** Shared by its apps; an app's own value wins. A secret's value never comes back. Absent, as `build_env` is: this API shares none yet. */
+  /** Given to each of its apps; an app's own value wins. A secret's value never comes back. This version of the SDK cannot set them. Absent, as `build_env` is: this API shares none yet. */
   runtime_env?: Record<string, AppEnvView>;
   build_env?: Record<string, AppEnvView>;
   created_at: string;
@@ -621,20 +621,9 @@ export type AppProjectSummary = Omit<AppProject, 'apps'> & { apps?: Array<Omit<A
 export interface AppProjectCreateOptions {
   /** A name no other project of the organization has, in capitals or not. */
   name: string;
-  /** Together with `build_env` at most 64 KiB. */
-  runtime_env?: Record<string, AppEnvValue>;
-  build_env?: Record<string, AppEnvValue>;
 }
 
-export interface AppProjectUpdateOptions {
-  /** A name no other project of the organization has, in capitals or not. */
-  name?: string;
-  /** Together with `build_env` at most 64 KiB. */
-  runtime_env?: Record<string, AppEnvEdit>;
-  build_env?: Record<string, AppEnvEdit>;
-  /** As `env_mode` of `apps.update`: `'replace'` is the API's default, `'merge'` changes only the keys named. */
-  env_mode?: 'replace' | 'merge';
-}
+export type AppProjectUpdateOptions = AppProjectCreateOptions;
 
 /** What `apps.projects.deploy()` did: a release for each app that an edit waited for, and those refused one, with why. */
 export interface AppProjectDeployed {
@@ -716,7 +705,7 @@ export function appEnvBody(env: Record<string, AppEnvEdit>, field: string): Reco
  * a plain object or null (a Map would arrive as {} and remove every mount),
  * everything else as given.
  */
-export function appBody(opts: AppCreateOptions | AppUpdateOptions | AppProjectCreateOptions | AppProjectUpdateOptions, what: string): Record<string, unknown> {
+export function appBody(opts: AppCreateOptions | AppUpdateOptions, what: string): Record<string, unknown> {
   if (!isPlainObject(opts)) throw refuse('options', `${what} needs a plain options object`);
   const body: Record<string, unknown> = {};
   for (const [k, v] of Object.entries(opts)) {
@@ -759,18 +748,10 @@ const UPDATE_FIELDS = new Set([
   'volumes', 'release_cmd', 'start_cmd', 'ports', 'health_cmd', 'project_id',
 ]);
 
-const PROJECT_FIELDS = new Set(['name', 'runtime_env', 'build_env']);
-
-/** The body of an edit that names something to change. */
-function editBody(opts: AppUpdateOptions | AppProjectUpdateOptions, what: string, fields: ReadonlySet<string>): Record<string, unknown> {
-  const body = appBody(opts, what);
-  if (body.env_mode !== undefined && body.env_mode !== 'replace' && body.env_mode !== 'merge') {
-    throw refuse('env_mode', "env_mode must be 'replace' or 'merge'");
-  }
-  // env_mode alone, or only fields this SDK does not know, changes nothing it can name.
-  if (!Object.keys(body).some((k) => fields.has(k))) throw refuse('options', `${what} needs at least one field to change`);
-  return body;
-}
+const projectBody = (opts: AppProjectCreateOptions, what: string): { name: string } => {
+  if (!isPlainObject(opts) || typeof opts.name !== 'string' || !opts.name.trim()) throw refuse('name', `${what} needs { name }`);
+  return opts;
+};
 
 const LOG_TARGETS = '/v1/apps/log-targets';
 const logTargetPath = (id: string) => `${LOG_TARGETS}/${resourceIdSegment(id, 'log target id')}`;
@@ -834,7 +815,13 @@ export class AppsClient {
    *  nothing is refused before any request. */
   async update(id: string, opts: AppUpdateOptions, reqOpts?: AppWaitOptions): Promise<AppMutation> {
     const path = this.base(id);
-    return this.change('PATCH', path, editBody(opts, 'apps.update', UPDATE_FIELDS), reqOpts);
+    const body = appBody(opts, 'apps.update');
+    if (body.env_mode !== undefined && body.env_mode !== 'replace' && body.env_mode !== 'merge') {
+      throw refuse('env_mode', "env_mode must be 'replace' or 'merge'");
+    }
+    // env_mode alone, or only fields this SDK does not know, changes nothing it can name.
+    if (!Object.keys(body).some((k) => UPDATE_FIELDS.has(k))) throw refuse('options', 'apps.update needs at least one field to change');
+    return this.change('PATCH', path, body, reqOpts);
   }
 
   /** DELETE /v1/apps/:id — the app, its releases and its VM. */
@@ -1058,16 +1045,14 @@ export class AppsClient {
     list: async (): Promise<AppProjectSummary[]> => this.read('/v1/apps/projects'),
     /** POST /v1/apps/projects — a name in use is a 409 `project_name_taken`. */
     create: async (opts: AppProjectCreateOptions): Promise<AppProject> => {
-      if (!isPlainObject(opts) || typeof opts.name !== 'string' || !opts.name.trim()) throw refuse('name', 'projects.create needs { name }');
-      return this.change('POST', '/v1/apps/projects', appBody(opts, 'projects.create'));
+      return this.change('POST', '/v1/apps/projects', projectBody(opts, 'projects.create'));
     },
     /** GET /v1/apps/projects/:id — with which of its apps wait for an edit. */
     get: async (id: string): Promise<AppProject> => this.read(this.project(id)),
-    /** PATCH /v1/apps/projects/:id — its name and shared variables. It deploys nothing: a release has what was shared when it
-     *  was made, and `deploy` makes one for each app that runs without the edit. */
+    /** PATCH /v1/apps/projects/:id — its name. */
     update: async (id: string, opts: AppProjectUpdateOptions): Promise<AppProject> => {
       const path = this.project(id);
-      return this.change('PATCH', path, editBody(opts, 'projects.update', PROJECT_FIELDS));
+      return this.change('PATCH', path, projectBody(opts, 'projects.update'));
     },
     /** DELETE /v1/apps/projects/:id — one that still has apps is a 409 `project_has_apps`, with their slugs in the error's body. */
     delete: async (id: string): Promise<{ id: string; deleted: true }> => this.change('DELETE', this.project(id)),

@@ -60,7 +60,7 @@ const APP_ENV: JSON = { type: 'object', additionalProperties: { type: 'object', 
 const PROJECT_NAME: JSON = { type: 'string', minLength: 1, maxLength: 64, description: 'Every project of the organization has another one.' };
 /** The project of an app: as it is shown, and as it is set (api/apps.ts ProjectIdZ). */
 const APP_PROJECT_ID: JSON = { type: ['string', 'null'], description: 'The project that it is in; null: none.' };
-const APP_PROJECT_ID_IN: JSON = { type: ['string', 'null'], minLength: 1, maxLength: 64, description: 'The project to put it in; null: none. Its releases from then on also get the variables that the project shares. Changed alone, it deploys nothing.' };
+const APP_PROJECT_ID_IN: JSON = { type: ['string', 'null'], minLength: 1, maxLength: 64, description: 'The project to put it in; null: none. Its releases from then on also get the variables that the project shares. Whoever can deploy an app of the organization can put one there, and its code can read them, the secret ones too. Changed alone, it deploys nothing.' };
 const SHARED_NAMES: JSON = { type: 'object', properties: { runtime_env: { type: 'array', items: { type: 'string' } }, build_env: { type: 'array', items: { type: 'string' } } }, required: ['runtime_env', 'build_env'] };
 
 const NO_LONGER_SHARED: JSON = { ...SHARED_NAMES, description: 'The variables, by name, that this release has from a project which does not give them to the app any more: the release after it is without them. Absent when there is none.' };

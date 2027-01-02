@@ -96,7 +96,6 @@ export const APP_ERROR_TEXT: Readonly<Record<string, string>> = {
   project_name_taken: 'another project of the organization has that name',
   project_limit_exceeded: 'the organization has the most projects it may have: delete one first',
   project_has_apps: 'the project still has apps: take each out with app_deploy and project_id null, or delete it, first',
-  project_env_too_large: 'the variables a project shares are too large together: at most 64 KiB',
   invalid_hostname: 'that is not a hostname an app can have',
   domain_taken: 'that hostname is verified for another app',
   domain_exists: 'that hostname is already added to this app',
@@ -432,7 +431,7 @@ export const appIdSchema = z.string().min(1).max(128).regex(ID_RE, 'invalid app 
 const deploymentIdSchema = z.string().min(1).max(128).regex(ID_RE, 'invalid deployment id').describe('Release id (dpl_…).');
 /** Names that reach an object's prototype instead of naming a variable. */
 const RESERVED_KEYS = ['__proto__', 'constructor', 'prototype'];
-export const envKey = z.string().min(1).max(256).regex(/^[A-Za-z_][A-Za-z0-9_]*$/, 'letters, digits and _ only, not starting with a digit')
+const envKey = z.string().min(1).max(256).regex(/^[A-Za-z_][A-Za-z0-9_]*$/, 'letters, digits and _ only, not starting with a digit')
   .refine((k) => !RESERVED_KEYS.includes(k), 'this name is reserved');
 const envValue = z.union([
   z.string().max(64 * 1024),
@@ -452,7 +451,7 @@ export const firstIssue = <T extends z.ZodType>(schema: T) => z.preprocess((v, c
   }
   return v;
 }, schema);
-export const envSet = firstIssue(z.record(envKey, envValue).refine((o) => Object.keys(o).length <= 200, 'at most 200 variables'));
+const envSet = firstIssue(z.record(envKey, envValue).refine((o) => Object.keys(o).length <= 200, 'at most 200 variables'));
 const repoSchema = z.string().min(1).max(512).superRefine((v, ctx) => {
   const problem = repoUrlProblem(v);
   if (problem) ctx.addIssue({ code: 'custom', message: problem });
@@ -920,7 +919,7 @@ export function registerAppTools(server: McpServer, client: Platinum, opts: { ca
       ports: portsSchema.optional().describe('A port beside the main one, by name: { "admin": 9000 }. The app answers on it at an address of its own '
         + '(app_get has it in port_urls), to whom it lets in on the main one. At most one. Left out, an app keeps the one it has. null: none.'),
       project_id: projectIdSchema.nullable().optional().describe('The project to put the app in, from app_projects_list. Its releases from then on also get the variables '
-        + 'the project shares. null takes it out.'),
+        + 'the project shares, and its code can read them, the secret ones too. null takes it out.'),
       wait: z.boolean().default(false),
     },
     outputSchema: { ...appOut, created: z.boolean(), deployment: refOut, env_keys: z.array(z.string()), truncated: z.boolean(), note: z.string().optional() },

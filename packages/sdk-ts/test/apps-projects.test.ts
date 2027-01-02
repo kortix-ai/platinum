@@ -15,19 +15,19 @@ function client(answer: unknown = {}, status = 200) {
 }
 
 describe('apps: projects', () => {
-  test('each call hits its route, and an edit sends variables as those of an app', async () => {
+  test('each call hits its route', async () => {
     const { pt, calls } = client();
     await pt.apps.projects.list();
-    await pt.apps.projects.create({ name: 'Shop', runtime_env: { A: '1' } });
+    await pt.apps.projects.create({ name: 'Shop' });
     await pt.apps.projects.get('prj_1');
-    await pt.apps.projects.update('prj_1', { env_mode: 'merge', runtime_env: { A: '1', T: { value: 's', secret: true }, OLD: null }, build_env: { B: '2' } });
+    await pt.apps.projects.update('prj_1', { name: 'Store' });
     await pt.apps.projects.delete('prj_1');
     await pt.apps.projects.deploy('prj_1');
     expect(calls).toEqual([
       { method: 'GET', path: P, body: undefined },
-      { method: 'POST', path: P, body: { name: 'Shop', runtime_env: { A: { value: '1' } } } },
+      { method: 'POST', path: P, body: { name: 'Shop' } },
       { method: 'GET', path: `${P}/prj_1`, body: undefined },
-      { method: 'PATCH', path: `${P}/prj_1`, body: { env_mode: 'merge', runtime_env: { A: { value: '1' }, T: { value: 's', secret: true }, OLD: null }, build_env: { B: { value: '2' } } } },
+      { method: 'PATCH', path: `${P}/prj_1`, body: { name: 'Store' } },
       { method: 'DELETE', path: `${P}/prj_1`, body: undefined },
       { method: 'POST', path: `${P}/prj_1/deploy`, body: {} },
     ]);
@@ -59,11 +59,10 @@ describe('apps: projects', () => {
     expect(calls.map((c) => c.path)).toEqual([`${P}/prj_1/deploy`, `${P}/prj_1/deploy?after=web`]);
   });
 
-  test('an edit that names nothing, a map that would arrive empty and a bad id are refused before any request', async () => {
+  test('one without a name and a bad id are refused before any request', async () => {
     const { pt, calls } = client();
     const p = pt.apps.projects;
-    for (const send of [() => p.update('prj_1', {}), () => p.update('prj_1', { env_mode: 'merge' }), () => p.update('prj_1', { runtime_env: new Map([['A', '1']]) as any }),
-      () => p.update('prj_1', { name: 'x', env_mode: 'other' as any }), () => p.create({ name: ' ' }), () => p.get('../x'), () => p.delete('a/b')]) {
+    for (const send of [() => p.update('prj_1', {} as any), () => p.create({ name: ' ' }), () => p.get('../x'), () => p.delete('a/b')]) {
       expect(await send().catch((e) => e)).toBeInstanceOf(ValidationError);
     }
     expect(calls).toEqual([]);

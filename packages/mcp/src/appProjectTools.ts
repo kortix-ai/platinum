@@ -3,15 +3,14 @@
 // its key and never its value, errors by code, answers within the budget, none
 // under --confine-sandbox. app_deploy's project_id puts an app in one.
 //
-// Groups: read = app_projects_list, app_project_get; write = app_project_env,
-// which deploys nothing; manage = app_project_save, app_project_deploy (makes
-// releases, which bill) and app_project_delete.
+// Groups: read = app_projects_list, app_project_get; manage = app_project_save,
+// app_project_deploy (makes releases, which bill) and app_project_delete.
 
 import type { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js';
 import { z } from 'zod';
 import { PlatinumError, type AppProject, type AppProjectSummary, type Platinum } from '@platinum-dev/sdk';
 import {
-  answer, appErrorText, envDelta, envKey, envKeys, envSet, errResult, firstIssue, keysLine, namesLine, projectIdSchema, refLine, refOf, refOut, refuse, type Permission,
+  answer, appErrorText, envKeys, errResult, keysLine, namesLine, projectIdSchema, refLine, refOf, refOut, refuse, type Permission,
 } from './appTools.js';
 
 const keysOut = z.record(z.string(), z.enum(['secret', 'plain']));
@@ -63,33 +62,6 @@ export function registerAppProjectTools(server: McpServer, client: Platinum, opt
     try {
       const v = view(await client.apps.projects.get(project_id));
       return answer([headLine(v), `runtime_env: ${keysLine(v.runtime_env)}`, `build_env: ${keysLine(v.build_env)}`, ...waitLines(v)], v, ['apps', 'runtime_env', 'build_env']);
-    } catch (e) { return failed(e); }
-  });
-
-  if (can('write')) server.registerTool('app_project_env', {
-    title: 'Set shared variables',
-    description:
-      'Set or remove the runtime (default) or build variables that every app of a project is given; only the keys named change, and an '
-      + "app's own value wins. It deploys NOTHING: an app has the edit from its next release on, and the answer names those that run "
-      + 'without it. Mark a value secret to store it encrypted: no tool or API answer ever shows a value again, only its key.',
-    inputSchema: {
-      project_id: projectIdSchema,
-      target: z.enum(['runtime', 'build']).default('runtime').describe('runtime_env (the running apps) or build_env (their builds).'),
-      set: envSet.optional(),
-      unset: firstIssue(z.array(envKey).max(200)).optional().describe('Keys to remove.'),
-    },
-    outputSchema: { project_id: z.string(), target: z.string(), keys: keysOut, not_deployed_to: z.array(z.string()), truncated: z.boolean() },
-    annotations: { destructiveHint: true, idempotentHint: true },
-  }, async ({ project_id, target, set, unset }) => {
-    try {
-      const both = (unset ?? []).filter((k) => set && Object.hasOwn(set, k));
-      if (both.length) throw refuse(`a key cannot be both set and unset: ${namesLine(both)}`);
-      const edit = envDelta(set, unset);
-      if (!Object.keys(edit).length) throw refuse('nothing to change: name at least one key in set or unset');
-      const field = target === 'build' ? 'build_env' : 'runtime_env';
-      const v = view(await client.apps.projects.update(project_id, { env_mode: 'merge', [field]: edit }));
-      return answer([`saved ${field} of ${v.name} (${project_id}); nothing was deployed`, `keys now: ${keysLine(v[field])}`, ...waitLines(v)],
-        { project_id, target, keys: v[field], not_deployed_to: v.apps.filter((a) => a.changes_not_deployed).map((a) => a.app_id) }, ['keys', 'not_deployed_to']);
     } catch (e) { return failed(e); }
   });
 

@@ -1,13 +1,12 @@
-// `pt app project`: apps that belong together, and the variables that all of them are given.
+// `pt app project`: apps that belong together.
 import { defineCommand } from 'citty';
 import { GLOBAL_ARGS, handler, note } from '../util';
 import { render, paint, termLines, type Column } from '../output';
 import { CliError } from '../context';
-import { ENV_ARGS, envEdit, saySet } from './appEnvFile';
 
 type AppIn = { id: string; slug: string; name: string | null; changes_not_deployed?: boolean };
-/** No `apps` from a server that takes no app into one yet, and no variables from one that shares none. */
-type Project = { id: string; name: string; apps?: AppIn[]; runtime_env?: Record<string, unknown>; build_env?: Record<string, unknown> };
+/** No `apps` from a server that takes no app into one yet. */
+type Project = { id: string; name: string; apps?: AppIn[] };
 type Deployed = { deployments: { app_id: string; slug: string; deployment: { seq: number } }[]; refused: { app_id: string; slug: string; error: string }[]; next?: string };
 
 const ID = { id: { type: 'positional', required: true, description: 'Project id, from `pt app project ls`' } } as const;
@@ -43,22 +42,8 @@ const rename = defineCommand({
     note(ctx, paint.green('✓') + ` it is ${p.name} now`);
   }),
 });
-const env = defineCommand({
-  meta: { name: 'env', description: 'Show, set or remove the variables that every app of a project is given. An app\'s own value wins. Deploys nothing: `pt app project deploy` does.' },
-  args: { ...GLOBAL_ARGS, ...ID, ...ENV_ARGS, build: { type: 'boolean', description: 'The variables of the build, in place of those of the running app' } },
-  run: handler(async (ctx, args) => {
-    const kind = args.build ? 'build_env' : 'runtime_env', edit = await envEdit(ctx, args, 'app project env PROJECT_ID --secret KEY');
-    const p: Project = await (edit ? ctx.client.patch(at(args.id), { env_mode: 'merge', [kind]: edit.env }) : ctx.client.get(at(args.id))).catch(orNoProjects);
-    if (!p[kind]) throw new CliError('this server cannot share variables in a project yet', 'update the server');
-    if (!edit) return render(p[kind], ctx.output);
-    const wait = (p.apps ?? []).filter((a) => a.changes_not_deployed);
-    note(ctx, paint.green('✓') + ' saved');
-    saySet(ctx, args, edit.fromFile, edit.env);
-    if (wait.length) note(ctx, paint.yellow('•') + ` not deployed yet to ${wait.map((a) => a.slug).join(', ')}: pt app project deploy ${p.id}`);
-  }),
-});
 const deploy = defineCommand({
-  meta: { name: 'deploy', description: 'Deploy the apps of a project that run without its last edit, each with the code it has. Stopped apps are left alone.' },
+  meta: { name: 'deploy', description: 'Deploy the apps of a project that run without a saved edit, each with the code it has. Stopped apps are left alone.' },
   args: { ...GLOBAL_ARGS, ...ID },
   run: handler(async (ctx, args) => {
     const all: Deployed = { deployments: [], refused: [] };
@@ -95,6 +80,6 @@ const rm = defineCommand({
 });
 
 export const project = defineCommand({
-  meta: { name: 'project', description: 'Group apps that belong together, and give them variables they share.' },
-  subCommands: { ls, list: ls, get, create, rename, env, deploy, rm, delete: rm },
+  meta: { name: 'project', description: 'Group apps that belong together, and deploy them in one go.' },
+  subCommands: { ls, list: ls, get, create, rename, deploy, rm, delete: rm },
 });

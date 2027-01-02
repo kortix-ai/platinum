@@ -1,6 +1,8 @@
 // What a project shares with its apps, in their releases, over the real routes and a real Postgres (apps/testRig.ts
 // says what stands in for a host). Run: bun test src/apps/projectEnv.int.test.ts
 import { afterAll, beforeAll, expect, setDefaultTimeout } from 'bun:test';
+import { RESPONSES } from '../openapi/registry';
+import { unlike } from '../openapi/unlike.fixture';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { Rig } from './testRig';
 
@@ -8,6 +10,16 @@ setDefaultTimeout(60_000);
 const pg = intPg(4);
 const rig = new Rig(pg);
 const { decryptEnv, sealEnv } = await import('./env');
+/** Every answer of a project's routes, and every good one of an app that says something of its project, is as openapi/registry.ts describes it. */
+const asked = rig.call.bind(rig);
+rig.call = async (method, path, body) => {
+  const r = await asked(method, path, body), [a, b, c] = path.split('?')[0]!.split('/').filter(Boolean), ofProject = a === 'projects';
+  const op = `${method} /v1/apps${ofProject ? `/projects${b ? '/{id}' : ''}${c ? `/${c}` : ''}` : `${a ? '/{id}' : ''}${b ? `/${b}` : ''}${c ? '/{d}' : ''}`}`, by = RESPONSES[op];
+  if (by && (ofProject || (r.status < 300 && SAYS_PROJECT.includes(op)))) expect([op, r.status, by[r.status] ? unlike(by[r.status]!, r.body) : 'not described']).toEqual([op, r.status, []]);
+  return r;
+};
+const SAYS_PROJECT = ['POST /v1/apps', 'PATCH /v1/apps/{id}', 'POST /v1/apps/{id}/rollback', 'GET /v1/apps/{id}/deployments/{d}'];
+
 
 beforeAll(async () => {
   if (!DB_READY) return;
@@ -141,33 +153,17 @@ dbTest('a rollback after a move to another project, or out of any, gives the app
   await done(a.id);
 });
 
-dbTest("a project's variables are edited and shown as an app's are, and changed at once both edits stay", async () => {
-  const made = await rig.call('POST', '/projects', { name: 'edits', runtime_env: { TOKEN: { value: 'made-secret', secret: true }, A: { value: '1' } }, build_env: { B: { value: 'b' } } });
-  expect([made.status, made.body.runtime_env, made.body.build_env, made.body.apps]).toEqual([201, { TOKEN: { secret: true }, A: { secret: false, value: '1' } }, { B: { secret: false, value: 'b' } }, []]);
-  const { id } = made.body, stored = async () => decryptEnv((await pg`SELECT runtime_env FROM app_projects WHERE id = ${id}`)[0]!.runtime_env);
-  // Sealed where it is kept.
-  expect(JSON.stringify(await pg`SELECT * FROM app_projects WHERE id = ${id}`)).not.toContain('made-secret');
-  // Replace keeps a secret it does not name, and drops a plain one. Merge changes what it names only.
-  await rig.call('PATCH', `/projects/${id}`, { runtime_env: { C: { value: '3' } } });
-  expect(await stored()).toEqual({ TOKEN: 'made-secret', C: '3' });
-  const both = await Promise.all(['X', 'Y', 'Z'].map((k) => rig.call('PATCH', `/projects/${id}`, { env_mode: 'merge', runtime_env: { [k]: { value: k } } })));
-  expect(both.map((r) => r.status)).toEqual([200, 200, 200]);
-  expect(await stored()).toEqual({ TOKEN: 'made-secret', C: '3', X: 'X', Y: 'Y', Z: 'Z' });
-  // A new name leaves them as they are.
-  expect((await rig.call('PATCH', `/projects/${id}`, { name: 'edits 2' })).body).toMatchObject({ name: 'edits 2', runtime_env: { TOKEN: { secret: true }, C: { value: '3' } }, build_env: { B: { value: 'b' } } });
-
-  const refused = async (body: object, code: string) => expect(await rig.call('PATCH', `/projects/${id}`, body)).toMatchObject({ status: 400, body: { code } });
-  await refused({ runtime_env: { NOPE: { keep: true } } }, 'env_key_not_stored');
-  await refused({ runtime_env: { 'not a name': { value: 'x' } } }, 'bad_request');
-  // Both kinds count, and what is there already.
-  const half = { value: 'x'.repeat(33_000) };
-  expect((await rig.call('PATCH', `/projects/${id}`, { env_mode: 'merge', runtime_env: { BIG: half } })).status).toBe(200);
-  await refused({ env_mode: 'merge', build_env: { BIG: half } }, 'project_env_too_large');
-  expect(await rig.call('POST', '/projects', { name: 'big', runtime_env: { BIG: half }, build_env: { BIG: half } })).toMatchObject({ status: 400, body: { code: 'project_env_too_large', max: 65536 } });
-  expect((await rig.call('GET', `/projects/${id}`)).body.build_env).toEqual({ B: { secret: false, value: 'b' } });
-  // Nor does a great many of names without a value: a release lists them once more.
-  const names = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`N${i}_`.padEnd(250, 'x'), { value: '' }]));
-  expect(await rig.call('POST', '/projects', { name: 'names', runtime_env: names })).toMatchObject({ status: 400, body: { code: 'project_env_too_large' } });
+dbTest('nobody can share a variable yet: each attempt is refused, and changes nothing', async () => {
+  const p = await project(), rows = () => pg`SELECT * FROM app_projects WHERE org_id = ${rig.org} ORDER BY id`, was = await rows(), env = { TOKEN: { value: 'not-to-be-told', secret: true } };
+  for (const [method, path, body] of [['POST', '/projects', { name: 'sharing' }], ['PATCH', `/projects/${p}`, { name: 'sharing' }], ['PATCH', `/projects/${p}`, {}]] as const) {
+    for (const more of [{ runtime_env: env }, { build_env: env }, { runtime_env: {} }, { runtime_env: { TOKEN: null }, env_mode: 'merge' }]) {
+      if (method === 'POST' && 'env_mode' in more) continue;
+      const r = await rig.call(method, path, { ...body, ...more });
+      expect([r.status, r.body.issues[0].message]).toEqual([400, 'not available yet; a project cannot share variables, so give them to each of its apps']);
+      expect(JSON.stringify(r.body)).not.toContain('not-to-be-told');
+    }
+  }
+  expect(await rows()).toEqual(was);
 });
 
 dbTest('which apps of a project an edit waits for: not one never deployed, one on its way, or one with its own value', async () => {
@@ -326,4 +322,67 @@ dbTest('credits that run out on the way stop the apps after that, and one call d
     await pg`UPDATE apps SET volumes = '{}' WHERE id = ${ids[0]!}`;
   } finally { DEPLOY.atOnce = atOnce; }
   for (const id of ids) await done(id);
+});
+
+dbTest('stopped apps are not asked, and each app that is asked counts, also one that needs nothing any more', async () => {
+  const { p, made, ids, deploy } = await threeWaiting(), { DEPLOY } = await import('../api/appProjects'), { atOnce } = DEPLOY;
+  const went = (r: any) => r.body.deployments.map((x: any) => x.app_id);
+  try {
+    // The second is stopped while the first is deployed: with those two asked, the third is for the next call.
+    DEPLOY.atOnce = 2;
+    await onRelease([ids[0]!], `UPDATE apps SET stopped_at = now() WHERE id = '${ids[1]}'`, async () => {
+      const r = await deploy();
+      expect([went(r), r.body.refused, r.body.not_asked, r.body.next]).toEqual([[ids[0]], [], 1, made[1]!.slug]);
+      await live(r.body.deployments[0].deployment.id);
+    });
+    // The first two are stopped and behind: neither takes the one place from the third.
+    DEPLOY.atOnce = 1;
+    await pg`UPDATE apps SET stopped_at = now() WHERE id = ${ids[0]!}`;
+    await share(p, { K: { value: '2' } });
+    const r = await deploy();
+    expect([went(r), r.body.not_asked, r.body.next]).toEqual([[ids[2]], undefined, undefined]);
+    await live(r.body.deployments[0].deployment.id);
+  } finally { DEPLOY.atOnce = atOnce; }
+  for (const id of ids) await done(id);
+});
+
+dbTest('what is shared as a secret is in no answer, log, error or audit record, and another organization gets at none of it', async () => {
+  const SECRET = 'shared-secret-value', BUILD = 'shared-build-value', p = await project();
+  await share(p, { TOKEN: { value: SECRET, secret: true } }, { NPM: { value: BUILD, secret: true } });
+  const answers: unknown[] = [], ask = async (method: string, path: string, body?: unknown) => { const r = await rig.call(method, path, body); answers.push(r.body); return r; };
+  rig.builds.set('docker.io/library/bad:1', { log: `npm token ${BUILD}\n`, fail: `could not log in with ${BUILD} and ${SECRET}` });
+  const a = await rig.create('web:1', 'one', { project_id: p }), b = await rig.create('bad:1', 'one', { project_id: p });
+  await live(a.d);
+  const failed = await rig.ended(b.d);
+  expect(failed.status).toBe('failed');
+  await pg`UPDATE apps SET volumes = ${pg.json({ '/data': { volume: 'vol_gone' } })} WHERE id = ${a.id}`;
+  await share(p, { TOKEN: { value: `${SECRET}-2`, secret: true } }, { NPM: { value: BUILD, secret: true } });
+  for (const [method, path, body] of [
+    ['GET', '/projects'], ['GET', `/projects/${p}`], ['PATCH', `/projects/${p}`, { name: 'told' }], ['POST', `/projects/${p}/deploy`], ['GET', '/'],
+    ...[a, b].flatMap(({ id, d }) => [['GET', `/${id}`], ['GET', `/${id}/deployments`], ['GET', `/${id}/deployments/${d}`], ['GET', `/${id}/previews`], ['GET', `/${id}/logs`], ['GET', `/${id}/deployments/${d}/logs`], ['PATCH', `/${id}`, { name: 'n' }]] as const),
+    ['PATCH', `/projects/${p}`, { name: 'x'.repeat(65) }], ['DELETE', `/projects/${p}`],
+  ] as [string, string, unknown?][]) await ask(method, path, body);
+  await pg`UPDATE apps SET volumes = '{}' WHERE id = ${a.id}`;
+  await live((await ask('POST', `/projects/${p}/deploy`)).body.deployments[0].deployment.id);
+  await live((await ask('POST', `/${a.id}/rollback`, { to_release: 1 })).body.deployment.id);
+  const kept = await pg`SELECT * FROM audit_events WHERE org_id = ${rig.org}`;
+  expect(kept.length).toBeGreaterThan(0);
+  const logs = await pg`SELECT l.* FROM app_deployment_logs l JOIN app_deployments d ON d.id = l.deployment_id WHERE d.org_id = ${rig.org}`;
+  const rows = [await pg`SELECT * FROM app_projects WHERE org_id = ${rig.org}`, await pg`SELECT * FROM apps WHERE org_id = ${rig.org}`, await pg`SELECT * FROM app_deployments WHERE org_id = ${rig.org}`];
+  for (const [where, it] of Object.entries({ answers, kept, logs, rows })) expect([where, JSON.stringify(it).match(/shared-(secret|build)-value/g)]).toEqual([where, null]);
+
+  // Somebody else's key: not the project, not a deploy of it, and no app of theirs in it.
+  const { appProjectsRoute } = await import('../api/appProjects'), { Hono } = await import('hono'), { cleanupOrg, makeOrg } = await import('../test/factories'), theirs = await makeOrg(pg);
+  const api = new Hono<{ Variables: { auth: any } }>();
+  api.use('*', async (c, next) => { c.set('auth', { orgId: theirs, role: 'org' }); await next(); });
+  api.route('/', appProjectsRoute);
+  await pg`INSERT INTO apps (id, org_id, slug, source, port) VALUES (${`app_${theirs}`}, ${theirs}, ${rig.slug()}, NULL, 80)`;
+  for (const [method, path] of [['GET', ''], ['PATCH', ''], ['DELETE', ''], ['POST', '/deploy']] as const) {
+    const r = await api.request(`/${p}${path}`, { method, headers: { 'content-type': 'application/json' }, ...(method === 'GET' ? {} : { body: JSON.stringify(method === 'PATCH' ? { name: 'mine' } : {}) }) });
+    expect([method, r.status, await r.json()]).toEqual([method, 404, { error: 'project not found', code: 'project_not_found' }]);
+  }
+  expect(await (await api.request('/')).json()).toEqual([]);
+  await pg`DELETE FROM apps WHERE org_id = ${theirs}`;
+  await cleanupOrg(pg, theirs);
+  for (const x of [a, b]) await done(x.id);
 });

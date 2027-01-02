@@ -67,6 +67,30 @@ dbTest('so do those that a project shares, where they are', async () => {
   expect(now[1]).toEqual(was[1]);
 }, 30_000);
 
+dbTest('stopped halfway with a write to a project in between, and run again, it leaves each under the new key, and the write is kept', async () => {
+  await pg`DELETE FROM app_projects WHERE org_id = ${rig.org}`;
+  const prj = (n: number) => `prj_rkh${n}_${process.pid}`, set = (sql: any, n: number, secret: string) => sql`UPDATE app_projects SET runtime_env = ${sql.json(env(secret) as any)} WHERE id = ${prj(n)}`;
+  for (const n of [1, 2, 3]) await pg`INSERT INTO app_projects (id, org_id, name, runtime_env) VALUES (${prj(n)}, ${rig.org}, ${`h${n}`}, ${pg.json(env(`h${n}`) as any)})`;
+  const now = async (keys = KEYS.settled) => (await pg`SELECT runtime_env FROM app_projects WHERE org_id = ${rig.org} ORDER BY id`).map((r) => read(r.runtime_env, keys));
+  projects.org = rig.org; (projects as any).role = (rig as any).role;
+  const hold = await pg.reserve();
+  try {
+    // It waits for the second, which somebody is editing, and is killed there.
+    await hold`BEGIN`;
+    await set(hold, 2, 'edited');
+    const c = projects.start([], KEYS.rotating, 1);
+    await projects.waits('app_projects');
+    c.kill('SIGKILL');
+    await c.exited;
+    await hold`COMMIT`;
+  } catch (e) { await hold`ROLLBACK`; throw e; } finally { hold.release(); }
+  expect([(await now())[0], (await now())[2], await now(KEYS.rotating)]).toEqual([plain('h1'), shut, ['h1', 'edited', 'h3'].map(plain)]);
+  // The one that was done is written by a control plane that seals with the old key still.
+  await set(pg, 1, 'later');
+  const r = await projects.run();
+  expect([r.code, r.err, r.n.previous, await now()]).toEqual([expect.any(Number), '', 0, ['later', 'edited', 'h3'].map(plain)]);
+}, 60_000);
+
 dbTest('so do those of its releases, where they are, and one that cannot be opened stays beside those that can', async () => {
   const lost = { n: Buffer.alloc(12).toString('base64'), c: Buffer.alloc(40).toString('base64') }, half = { ...env('half'), LOST: { secret: lost } };
   const add = (n: number, run: object | null, build: object | null) => pg`INSERT INTO app_deployments (id, app_id, org_id, seq, source, status, trigger, env_snapshot, build_env)

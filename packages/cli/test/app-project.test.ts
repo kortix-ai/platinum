@@ -1,7 +1,5 @@
 // `pt app project`, and `--project` on an app: what each command asks of the API and what it tells the user.
 import { afterAll, beforeAll, beforeEach, expect, test } from 'bun:test';
-import { mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 
 const MAIN = join(import.meta.dir, '..', 'src', 'main.ts');
@@ -61,25 +59,6 @@ test('ls, get, create and rename', async () => {
   expect((await pt(['project', 'get', 'prj_gone'])).err).toContain('project not found');
 });
 
-test('env sends only what is named, a secret from a pipe, and says which apps wait for it', async () => {
-  const r = await pt(['project', 'env', 'prj_1', '--set', 'A=1', '--secret', 'TOKEN', '--unset', 'OLD'], 'shh\n');
-  expect(calls).toEqual([{ method: 'PATCH', path: '/v1/apps/projects/prj_1', body: { env_mode: 'merge', runtime_env: { A: { value: '1' }, TOKEN: { value: 'shh', secret: true }, OLD: null } } }]);
-  expect(r.err).toContain('not deployed yet to api: pt app project deploy prj_1');
-  expect(r.err).not.toContain('shh');
-  await pt(['project', 'env', 'prj_1', '--build', '--set', 'ARG=2']);
-  expect(calls[1]!.body).toEqual({ env_mode: 'merge', build_env: { ARG: { value: '2' } } });
-  // From a file, as an app's are: each a secret.
-  const file = join(mkdtempSync(join(tmpdir(), 'pt-env-')), '.env');
-  writeFileSync(file, 'KEY=file-secret\n');
-  const from = await pt(['project', 'env', 'prj_1', '--env-file', file]);
-  expect([calls[2]!.body, from.err]).toEqual([{ env_mode: 'merge', runtime_env: { KEY: { value: 'file-secret', secret: true } } }, expect.stringContaining('KEY (secret)')]);
-  // With nothing to change it shows them.
-  expect([JSON.parse((await pt(['project', 'env', 'prj_1'], '', 'json')).out), JSON.parse((await pt(['project', 'env', 'prj_1', '--build'], '', 'json')).out)]).toEqual([shop.runtime_env, shop.build_env]);
-  calls = [];
-  expect((await pt(['project', 'env', 'prj_1', '--set', 'A'])).code).toBe(1);
-  expect(calls).toEqual([]);
-});
-
 test('deploy says what went and what was refused, and fails when any was', async () => {
   expect(await pt(['project', 'deploy', 'prj_1'])).toMatchObject({ code: 0, err: expect.stringContaining('nothing to deploy') });
   const went = { app_id: 'app_1', slug: 'api', deployment: { id: 'dpl_1', seq: 4, status: 'queued' } }, not = { app_id: 'app_2', slug: 'web', error: 'no such volume', code: 'volume_not_found' };
@@ -128,10 +107,9 @@ test('a rollback names what its release has from a project that does not share i
   expect([r.code, r.err.includes('any more')]).toEqual([0, false]);
 });
 
-test('a server that has projects and takes no app into one yet still lists them, and is told that it shares nothing', async () => {
+test('a server that has projects and takes no app into one yet still lists them', async () => {
   bare = true;
   expect((await pt(['project', 'ls'])).out).toMatch(/Shop\s+-\s+prj_1/);
-  expect(await pt(['project', 'env', 'prj_1'])).toMatchObject({ code: 1, err: expect.stringContaining('cannot share variables in a project yet') });
 });
 
 test('a server from before projects is told apart, and no app is made there', async () => {
