@@ -22,7 +22,7 @@
   `apps.domains.list` shows it.
 - `apps.logTargets`: send the log lines of your apps, or of one, to a service of yours (`create`, `update`, `delete`), see how that
   goes (`list`), and send one line now (`test`). The address and the headers can hold a token, so no answer has them.
-- `apps.crons`: run a command of an app on a schedule, in a VM of its own (`create`, `update`, `delete`, `run`), and see its jobs
+- `apps.crons`: run a command of an app on a schedule, in a VM of its own (`create`, `update`, `delete`, `run`, and `setForRelease` for those that go live with a release), and see its jobs
   and their runs (`list`, `runs`, `getRun`).
 - `start_cmd` on `apps.create` and `apps.update`: the program an app starts with and its arguments, in place of its image's
   command; `null` goes back to the image's. `apps.get` shows it. An API that cannot set it yet refuses it with a 400, `not available yet`.
