@@ -219,6 +219,7 @@ func (g volGuestFS) takeAway(ctx context.Context, ops []volGuardOp, locals map[s
 		cmd := append([]string{"sh", "-c", volTakeAwayScript, "sh", volAsideScript, strings.Join(inos, "\n")}, args...)
 		r, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: cmd, TimeoutMs: 30_000}, nil, 35*time.Second)
 		if err != nil {
+			g.held.unanswered(err)
 			return nil, err
 		}
 		lines := strings.Split(strings.TrimRight(r.Stdout, "\n"), "\n")
@@ -241,6 +242,7 @@ func (g volGuestFS) setAside(ctx context.Context, p string, ino uint64) (bool, e
 	cmd := append([]string{"sh", "-c", volAsideScript, "sh", fmt.Sprint(ino), g.abs(p)}, names...)
 	r, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: cmd, TimeoutMs: 5_000}, nil, 8*time.Second)
 	if err != nil {
+		g.held.unanswered(err)
 		return false, err
 	}
 	aside := r.ExitCode == 0 && slices.ContainsFunc(names, func(name string) bool { return r.Stdout == fmt.Sprintf("ASIDE %d %s\n", ino, name) })

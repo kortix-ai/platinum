@@ -575,6 +575,23 @@ func TestVolSetAside(t *testing.T) {
 
 // Only the script's own answer, for the file and a name it was given, says that
 // the file is gone from its path.
+func TestVolSetAsideNoAnswer(t *testing.T) {
+	const sbx = "sbx_mute"
+	fakeGuest(t, sbx, func(map[string]json.RawMessage, net.Conn) {}) // it ends the call, and may be at work still
+	for name, ask := range map[string]func(volGuestFS) error{
+		"a file to a folder": func(g volGuestFS) error { _, err := g.setAside(t.Context(), "x", 7); return err },
+		"a delete": func(g volGuestFS) error {
+			_, err := g.takeAway(t.Context(), []volGuardOp{{path: "x"}}, map[string]volLocal{"x": {exists: true, ino: 7}})
+			return err
+		},
+	} {
+		held := &volHeld{}
+		if err := ask(volGuestFS{sandboxID: sbx, root: "/data", held: held}); err == nil || !held.unsure.Load() {
+			t.Errorf("%s: %v, and the hold on commits is given back at once: %v", name, err, !held.unsure.Load())
+		}
+	}
+}
+
 func TestVolSetAsideAnswer(t *testing.T) {
 	const sbx = "sbx_says"
 	for _, tc := range []struct {
