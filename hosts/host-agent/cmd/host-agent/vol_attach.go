@@ -3051,7 +3051,7 @@ type volCloseEnd int
 
 const (
 	volCloseDone    volCloseEnd = iota // the daemon says that it is closed
-	volCloseGone                       // it is, and the daemon reports how it ended
+	volCloseGone                       // the daemon does not have it any more, and reports how it ended
 	volClosePending                    // it is, with writes that the daemon still saves
 	volCloseOpen                       // no answer: it may still be open
 )
@@ -3084,19 +3084,22 @@ func volCloseMount(c *vold.Client, sandboxID, mountID string, gen int, orphan, k
 	log.Printf("[host-agent] %s: close %s/g%d: %v", sandboxID, mountID, gen, err)
 	lctx, lcancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer lcancel()
+	var answer *vold.CodedError
 	switch now, lerr := c.Mount(lctx, mountID, gen); {
 	case lerr == nil && now.Closed:
 		return cr, volClosePending
 	case !errors.Is(lerr, vold.ErrNotFound):
 		return cr, volCloseOpen
-	case ctx.Err() != nil || errors.Is(err, vold.ErrNotFound):
-		log.Printf("[host-agent] %s: close %s: the daemon no longer holds it; its end is the daemon's report", sandboxID, mountID)
-		return cr, volCloseGone
+	case errors.As(err, &answer) && answer.Code == "commit_failed":
+		// Closed and settled, only its device did not stop as it should. The daemon has
+		// given that answer to this caller, and reports nothing.
+		cr.Flushed = true
+		return cr, volCloseDone
 	}
-	// Closed and settled, only its device did not stop as it should. The daemon has
-	// given that answer to this caller, and reports nothing.
-	cr.Flushed = true
-	return cr, volCloseDone
+	// Ended before this close or after this caller gave up, or a daemon that died in the
+	// close has not come back with it: with its writes lost, perhaps.
+	log.Printf("[host-agent] %s: close %s: the daemon no longer holds it; its end is the daemon's report", sandboxID, mountID)
+	return cr, volCloseGone
 }
 
 // volFinalCommitAndClose commits and closes what a VM had open that is down already. Its

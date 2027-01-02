@@ -113,19 +113,16 @@ const volHeldByVM = "the sandbox's VM has not ended yet; its volumes close once 
 
 // volTellHeld is for open mounts that a command cannot close: each is reported unflushed,
 // which keeps the volume from any other sandbox and from a fresh opening by the next start.
-// Whoever closes them reports their end. It returns what volCloseMounts would.
+// Whoever closes them reports their end, and the daemon that of one it has lost: nothing is
+// said of one that it has no longer. It returns what volCloseMounts would.
 func volTellHeld(sandboxID string, ms []vold.MountInfo, why string) []volUnflushedMount {
 	ms = slices.DeleteFunc(slices.Clone(ms), func(m vold.MountInfo) bool { return m.ReadOnly })
 	sort.Slice(ms, func(i, j int) bool { return ms[i].MountID < ms[j].MountID })
 	unflushed := make([]volUnflushedMount, len(ms))
 	volEachMount(ms, func(i int, m vold.MountInfo) {
 		unflushed[i] = volUnflushedMount{MountID: m.MountID, Generation: m.Generation, SandboxID: sandboxID, DirtyBytes: m.DirtyBytes, Error: why}
-		held := func() bool { return volDaemonHas(m.MountID, m.Generation) }
-		volReportWhile(sandboxID, m.MountID, vold.MountReport{State: "unflushed", Generation: m.Generation, DirtyBytes: m.DirtyBytes, Error: why}, held)
-		if !held() {
-			// Closed while this went out: its end was reported before this, and is the last word.
-			volReport(sandboxID, m.MountID, vold.MountReport{State: "unmounted", Generation: m.Generation})
-		}
+		volReportWhile(sandboxID, m.MountID, vold.MountReport{State: "unflushed", Generation: m.Generation, DirtyBytes: m.DirtyBytes, Error: why},
+			func() bool { return volDaemonHas(m.MountID, m.Generation) })
 	})
 	return unflushed
 }

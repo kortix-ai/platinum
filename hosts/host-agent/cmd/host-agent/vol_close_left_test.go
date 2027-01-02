@@ -53,6 +53,13 @@ type mountsVold struct {
 	silent bool                                 // to every question but a close
 }
 
+// voldDies is an answer that never comes: the daemon ends in the middle of the call.
+func voldDies(w http.ResponseWriter) {
+	if c, _, err := w.(http.Hijacker).Hijack(); err == nil {
+		_ = c.Close()
+	}
+}
+
 func openMount(sandboxID, id string, gen int) vold.MountInfo {
 	m := vold.MountInfo{MountPath: "/" + id}
 	m.MountID, m.SandboxID, m.Generation = id, sandboxID, gen
@@ -313,7 +320,7 @@ func TestAVolumeThatDoesNotCloseIsTriedOnceAMinute(t *testing.T) {
 func TestAMountIsReportedAsItsCloseCameOut(t *testing.T) {
 	const id, late, lateWait = "sbx_closes", "given up on, and done after that", 300 * time.Millisecond
 	fails := func(w http.ResponseWriter) {
-		http.Error(w, `{"error":"device did not stop"}`, http.StatusInternalServerError)
+		http.Error(w, `{"error":"device did not stop","code":"commit_failed","retryable":true}`, http.StatusInternalServerError)
 	}
 	for name, c := range map[string]struct {
 		answer  func(w http.ResponseWriter, m *vold.MountInfo)
@@ -345,6 +352,15 @@ func TestAMountIsReportedAsItsCloseCameOut(t *testing.T) {
 		late: {func(_ http.ResponseWriter, m *vold.MountInfo) {
 			time.Sleep(2 * lateWait)
 			m.MountID = ""
+		}, false, "", true, true},
+		"the daemon died in it, and the next one does not have it": {func(w http.ResponseWriter, m *vold.MountInfo) {
+			m.MountID = ""
+			voldDies(w)
+		}, false, "", true, true},
+		"the daemon died in it, and the next one has it": {func(w http.ResponseWriter, _ *vold.MountInfo) { voldDies(w) }, false, "unflushed", false, false},
+		"the daemon was recovering, and does not have it": {func(w http.ResponseWriter, m *vold.MountInfo) {
+			m.MountID = ""
+			http.Error(w, `{"error":"recovering","code":"unavailable","retryable":true}`, http.StatusConflict)
 		}, false, "", true, true},
 		"still open":  {func(w http.ResponseWriter, _ *vold.MountInfo) { fails(w) }, false, "unflushed", false, false},
 		"nobody says": {func(w http.ResponseWriter, _ *vold.MountInfo) { fails(w) }, true, "unflushed", false, false},
@@ -452,28 +468,39 @@ func TestAVMThatEndedByItselfTakesOnlyItsOwnVolumes(t *testing.T) {
 	})
 }
 
-// A volume that closes while it is said to be held: its end is the last word, and the
-// other is not said again.
+// That a volume is held is said until it has arrived, as long as the daemon has the volume or
+// cannot be asked. How one ended that it has no longer is the daemon's word: it may have been
+// lost.
 func TestTheEndOfAVolumeIsTheLastWord(t *testing.T) {
 	const id = "sbx_lastword"
-	v := newMountsVold(t, openMount(id, "vm_closing", 2))
-	report, again := volReportFn, volReportRetryDelays
-	t.Cleanup(func() { volReportFn, volReportRetryDelays = report, again })
-	volReportRetryDelays = []time.Duration{time.Millisecond, time.Millisecond}
-	var said []string
-	volReportFn = func(_ context.Context, mountID string, r vold.MountReport) error {
-		said = append(said, fmt.Sprintf("%s/g%d %s", mountID, r.Generation, r.State))
-		if r.State != "unflushed" {
-			return nil
-		}
-		v.mu.Lock()
-		v.mounts = nil
-		v.mu.Unlock()
-		return errors.New("no answer")
-	}
-	volTellHeld(id, []vold.MountInfo{openMount(id, "vm_closing", 2)}, "it still closes")
-	if want := []string{"vm_closing/g2 unflushed", "vm_closing/g2 unmounted"}; !slices.Equal(said, want) {
-		t.Fatalf("said %q, want %q", said, want)
+	for name, c := range map[string]struct {
+		meanwhile func(t *testing.T, v *mountsVold)
+		said      int
+	}{
+		"the daemon has it no longer": {func(_ *testing.T, v *mountsVold) { v.mounts = nil }, 1},
+		"the daemon has it":           {func(*testing.T, *mountsVold) {}, 3},
+		"the daemon does not answer":  {func(_ *testing.T, v *mountsVold) { v.silent = true }, 3},
+		"the daemon is away":          {func(t *testing.T, _ *mountsVold) { setVoldClient(t, nil) }, 3},
+	} {
+		t.Run(name, func(t *testing.T) {
+			v := newMountsVold(t, openMount(id, "vm_closing", 2))
+			report, again := volReportFn, volReportRetryDelays
+			t.Cleanup(func() { volReportFn, volReportRetryDelays = report, again })
+			volReportRetryDelays = []time.Duration{time.Millisecond, time.Millisecond}
+			var said []string
+			volReportFn = func(_ context.Context, mountID string, r vold.MountReport) error {
+				if said = append(said, fmt.Sprintf("%s/g%d %s", mountID, r.Generation, r.State)); len(said) == 1 {
+					v.mu.Lock()
+					defer v.mu.Unlock()
+					c.meanwhile(t, v)
+				}
+				return errors.New("no answer")
+			}
+			volTellHeld(id, []vold.MountInfo{openMount(id, "vm_closing", 2)}, "it still closes")
+			if want := slices.Repeat([]string{"vm_closing/g2 unflushed"}, c.said); !slices.Equal(said, want) {
+				t.Fatalf("said %q, want %q", said, want)
+			}
+		})
 	}
 }
 
