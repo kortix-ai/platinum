@@ -74,7 +74,7 @@ func TestVolPullAfterADeleteSyncsTheGuestAndCommits(t *testing.T) {
 	volClientV = vold.NewClient(sock)
 	volClientMu.Unlock()
 	vmsMu.Lock()
-	vms[sbx] = &vmEntry{apiSock: filepath.Join(t.TempDir(), "api.sock"), cpu: 1}
+	vms[sbx] = &vmEntry{apiSock: newDiskCH(t, "").sock, cpu: 1}
 	vmsMu.Unlock()
 	t.Cleanup(func() {
 		_ = srv.Close()
@@ -167,7 +167,7 @@ func TestVolPullNoopOnANewerBaseNeverOpensTheStaleHead(t *testing.T) {
 	volClientV = vold.NewClient(sock)
 	volClientMu.Unlock()
 	vmsMu.Lock()
-	vms[sbx] = &vmEntry{apiSock: filepath.Join(t.TempDir(), "api.sock"), cpu: 1}
+	vms[sbx] = &vmEntry{apiSock: newDiskCH(t, "").sock, cpu: 1}
 	vmsMu.Unlock()
 	t.Cleanup(func() {
 		_ = srv.Close()
@@ -248,7 +248,7 @@ func noopPullOpenedAt(t *testing.T, sbx, mount string, base, mounted, reqHead vo
 	volClientV = vold.NewClient(sock)
 	volClientMu.Unlock()
 	vmsMu.Lock()
-	vms[sbx] = &vmEntry{apiSock: filepath.Join(t.TempDir(), "api.sock"), cpu: 1}
+	vms[sbx] = &vmEntry{apiSock: newDiskCH(t, "").sock, cpu: 1}
 	vmsMu.Unlock()
 	t.Cleanup(func() {
 		_ = srv.Close()
@@ -360,7 +360,7 @@ func pullNoopOpensAt(t *testing.T, base vold.CommitRef, reqHead *vold.CommitRef,
 	volClientV = vold.NewClient(sock)
 	volClientMu.Unlock()
 	vmsMu.Lock()
-	vms[sbx] = &vmEntry{apiSock: filepath.Join(t.TempDir(), "api.sock"), cpu: 1}
+	vms[sbx] = &vmEntry{apiSock: newDiskCH(t, "").sock, cpu: 1}
 	vmsMu.Unlock()
 	t.Cleanup(func() {
 		_ = srv.Close()

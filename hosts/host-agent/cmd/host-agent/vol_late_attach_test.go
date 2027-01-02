@@ -110,7 +110,7 @@ func (v *lateAttachVold) counts() (opens, closes int) {
 func lateAttachSandbox(t *testing.T, sbx string) func() int {
 	t.Helper()
 	vmsMu.Lock()
-	vms[sbx] = &vmEntry{apiSock: filepath.Join(t.TempDir(), "api.sock"), cpu: 1}
+	vms[sbx] = &vmEntry{apiSock: newDiskCH(t, "").sock, cpu: 1}
 	vmsMu.Unlock()
 	var mu sync.Mutex
 	touched := 0

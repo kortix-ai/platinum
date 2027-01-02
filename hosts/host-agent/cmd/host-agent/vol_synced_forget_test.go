@@ -61,7 +61,7 @@ func TestVolSyncedGoesWithItsMount(t *testing.T) {
 	volClientV = vold.NewClient(sock)
 	volClientMu.Unlock()
 	vmsMu.Lock()
-	vms[sbx] = &vmEntry{apiSock: filepath.Join(t.TempDir(), "api.sock"), cpu: 1}
+	vms[sbx] = &vmEntry{apiSock: newDiskCH(t, "").sock, cpu: 1}
 	vmsMu.Unlock()
 	prevReport := volReportFn
 	volReportFn = func(context.Context, string, vold.MountReport) error { return nil }

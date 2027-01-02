@@ -1120,30 +1120,14 @@ func vmToStop(sandboxID, token string) (*vmEntry, error) {
 	// the VMM one probe with a generous budget and adopt it inline. Only a VMM
 	// that still does not answer gets the refusal.
 	if held != nil {
-		pv, err := entryFromDiskT(sandboxID, 10*time.Second)
-		if err != nil {
-			log.Printf("[host-agent] sandbox %s: stop arrived while recovery is still holding it and the VMM did not answer (%v); "+
-				"refusing the wedged verdict and letting adoption finish", sandboxID, err)
-			return nil, fmt.Errorf("sandbox %s is pending recovery adoption; retry the stop shortly", sandboxID)
-		}
-		if ghost, kerr := killIfGhost(sandboxID, pv, held); ghost {
-			if kerr != nil {
-				return nil, kerr
-			}
+		v, err := adoptHeldNow(sandboxID, "stop", held)
+		switch {
+		case errors.Is(err, errStillHeld):
+			return nil, fmt.Errorf("sandbox %s is %w; retry the stop shortly", sandboxID, err)
+		case v == nil && err == nil:
 			return nil, fmt.Errorf("%w: %s: the held hypervisor was the leftover of an earlier stop", errAlreadyStopped, sandboxID)
 		}
-		if adopt(sandboxID, pv, held) {
-			log.Printf("[host-agent] sandbox %s: stop arrived while recovery was holding it; VMM answered (state=%s) → adopted inline", sandboxID, pv.chState)
-			return pv, nil
-		}
-		// The retry loop has adopted it meanwhile, or is ending it.
-		vmsMu.Lock()
-		v = vms[sandboxID]
-		vmsMu.Unlock()
-		if v == nil {
-			return nil, fmt.Errorf("sandbox %s is pending recovery adoption; retry the stop shortly", sandboxID)
-		}
-		return v, nil
+		return v, err
 	}
 
 	jailDir := jailDirFor(sandboxID)
@@ -1457,6 +1441,12 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	releaseSnapSlot := acquireStopSnapSlot(sandboxID, v.ramMb, stopSnapSlots, stopSnapBigMB, stopSnapSlotWaitMax)
 	defer releaseSnapSlot()
 	timing.begin("quiesce")
+	// A detached volume's disk that the guest has not let go would be in the image, which no
+	// start may use then (vol_disks.go).
+	if err := volAwaitLetGo(sandboxID, v.apiSock, volLetGoStopWait); err != nil {
+		timing.mode = "disk_only"
+		return stopDiskOnly(sandboxID, v, "no memory image: "+err.Error()+" — cold-boot on next start", token)
+	}
 	volPause := volQuiesceForPause(sandboxID)
 	defer volPause.release()
 	// I/O QUIESCE GATE (2026-09-17, sbx_01M2KN2… on prod ams-3; the full account

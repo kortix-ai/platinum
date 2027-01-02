@@ -751,10 +751,8 @@ func volCmdShareDetach(ctx context.Context, payload json.RawMessage) (any, error
 			mountPath = a.MountPath
 		}
 	}
-	vmsMu.Lock()
-	_, running := vms[p.SandboxID]
-	vmsMu.Unlock()
-	if running && volGuestDataMount(mountPath) {
+	// A VM that this agent has not adopted has the share all the same, and its guest answers.
+	if volGuestDataMount(mountPath) && (volSandboxRunning(p.SandboxID) || vmMayRun(p.SandboxID)) {
 		r, err := volShareGuestFn(ctx, p.SandboxID, volGuestReq{Op: "vol_share_unmount", AttachmentID: p.AttachmentID, MountPath: mountPath}, 30*time.Second)
 		if err != nil {
 			return nil, err

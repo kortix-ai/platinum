@@ -1879,7 +1879,7 @@ func volViewSQLite(f *volSQLiteFam, src volSQLiteSrc, stage func(p string, e *vo
 func volPullView(ctx context.Context, sandboxID, mountID string) (map[string]any, error) {
 	out, err := volPullOpts(ctx, sandboxID, mountID, nil, true)
 	var ce *vold.CodedError
-	if errors.As(err, &ce) && ce.Code == "volume_busy" {
+	if errors.As(err, &ce) && ce.Code == "volume_busy" && ce != errVolNotLetGo {
 		// Said on the mount (its error) until a catch-up lands: without it
 		// the mount reads as mounted and current while it stays behind.
 		return nil, &vold.CodedError{Code: ce.Code, Holders: ce.Holders,

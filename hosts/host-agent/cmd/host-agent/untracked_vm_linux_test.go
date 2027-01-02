@@ -8,6 +8,7 @@ package main
 // serving for 9 s, and the last writes a volume had confirmed were lost.
 
 import (
+	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -44,6 +45,7 @@ type untrackedVM struct {
 	reports       func() map[string]vold.MountReport // the last one of each mount
 	aliveAtCommit *bool
 	asked         *sync.Map // every op its guest was asked for
+	disks         *diskCH   // its hypervisor, as to the disks it has
 }
 
 const untrackedIP = "10.42.1.7"
@@ -63,9 +65,7 @@ func newUntrackedVMLike(t *testing.T, id string, held bool, how string) untracke
 	})
 	withPool(t, dataRoot)
 	v := untrackedVM{id: id, jail: sweepTestJail(t, id), aliveAtCommit: new(bool), asked: asked}
-	if err := os.WriteFile(filepath.Join(v.jail, "api.sock"), nil, 0o600); err != nil {
-		t.Fatal(err)
-	}
+	v.disks = newDiskCH(t, filepath.Join(v.jail, "api.sock"), "vol-vm_"+id+"-g1")
 	writeStopMeta(t, dataRoot, id, untrackedIP) // it was resumed here once
 	v.cmd = startFakeCH(t, v.jail, how, jailCHArgs(untrackedIP)...)
 	v.pid = v.cmd.Process.Pid
@@ -761,6 +761,17 @@ func TestAVMThatIsBeingEndedIsNotAdopted(t *testing.T) {
 			answer()
 			<-probed
 		},
+		"by a stop from before its delete": func(t *testing.T, v untrackedVM) {
+			asked, answer := waitingCH(t, "PATH=${PATH#*:}\nexec ch-remote \"$@\"")
+			stopped := make(chan error, 1)
+			go func() { stopped <- pauseAndSave(v.id, "tok") }()
+			asked()
+			v.failedEnd(t)
+			answer()
+			if err := <-stopped; err == nil || errors.Is(err, errAlreadyStopped) {
+				t.Fatalf("stopped: %v", err)
+			}
+		},
 		"by a stop": func(t *testing.T, v untrackedVM) {
 			v.failedEnd(t)
 			if err := pauseAndSave(v.id, "tok"); err == nil || errors.Is(err, errAlreadyStopped) {
@@ -807,6 +818,52 @@ func TestAnAnswerIsAboutTheVMThatWasAsked(t *testing.T) {
 	}
 	if ghost, err := killIfGhost(v.id, answered, held); !ghost || !errors.Is(err, errVMMovedOn) || v.ended() {
 		t.Fatalf("the leftover of a stop: %v, %v, ended=%v", ghost, err, v.ended())
+	}
+}
+
+// The leftover of a stop is a hypervisor that was paused and saved, and not ended. Nothing runs
+// in it any more, so a stop or a detach that meets it ends it, as the retry loop would. Until it
+// has ended neither is done.
+func TestTheLeftoverOfAStopIsEndedByWhoeverMeetsIt(t *testing.T) {
+	for name, meets := range map[string]func(v untrackedVM) (done bool){
+		"a stop": func(v untrackedVM) bool { return errors.Is(pauseAndSave(v.id, "tok"), errAlreadyStopped) },
+		"a detach": func(v untrackedVM) bool {
+			_, why, _ := handleVolCommand(context.Background(), hostCommand{ID: "cmd_leftover", Op: "volume.unmount",
+				Payload: json.RawMessage(`{"sandboxId":"` + v.id + `","mountId":"vm_` + v.id + `"}`)})
+			return why == "" && strings.HasSuffix(strings.Join(v.calls(), ","), "close")
+		},
+	} {
+		leftover := func(t *testing.T) untrackedVM {
+			v := newUntrackedVM(t, "sbx_untrackedleftover", true)
+			forgetAttachState("vm_" + v.id)
+			t.Cleanup(func() { forgetAttachState("vm_" + v.id) })
+			answeringCH(t, v, "Paused")
+			launched := time.Now().Add(-time.Hour) // its stop-meta is newer
+			if err := os.Chtimes(filepath.Join(v.jail, "api.sock"), launched, launched); err != nil {
+				t.Fatal(err)
+			}
+			return v
+		}
+		t.Run(name, func(t *testing.T) {
+			v := leftover(t)
+			if !meets(v) {
+				t.Fatal("not done")
+			}
+			v.wantGone(t)
+		})
+		t.Run(name+", and it does not end at once", func(t *testing.T) {
+			v := leftover(t)
+			heal := withDeafKill(t)
+			if meets(v) {
+				t.Fatal("done, and it may still run")
+			}
+			v.wantKept(t)
+			heal()
+			followToItsEnd(t, v.id)
+			if v.wantGone(t); !meets(v) {
+				t.Fatal("not done once it has ended")
+			}
+		})
 	}
 }
 
@@ -1189,6 +1246,9 @@ func TestAVMThatIsSlowAtTheAgentsStartIsHeld(t *testing.T) {
 			told := slices.ContainsFunc(alerts.events, func(e *sentry.Event) bool { return e.Tags["where"] == "ip-reserve-unresolved" })
 			if c.own && !taken || c.own == told {
 				t.Errorf("its address kept from the stopped sandbox=%v, an alert about it=%v", taken, told)
+			}
+			if err := pauseAndSave(id, "tok"); err == nil || errors.Is(err, errAlreadyStopped) {
+				t.Errorf("a stop, while it does not answer: %v", err)
 			}
 		})
 	}
