@@ -80,6 +80,7 @@ contains. Paths are relative to `hosts/host-agent/cmd/host-agent/` unless shown 
 | Snapshot upload staging | `snap-upload/<sbx>` | `snapupload_stage.go:121`, `snapupload_stage.go:197` |
 | Archive and backup staging | `archive/`, `backups/` | `main.go:3614`, `main.go:3860`, `main.go:4381-4396` |
 | vold overlays (unsaved guest writes), state, chunk journals | `vol/mounts/<id>/g<gen>/` | `vol_daemon.go:209`, `internal/vold/daemon.go:342-343`, `internal/vold/layers.go:107-113`, `internal/vold/chunkjournal.go:74` |
+| The same, for a mount whose state cannot be read (7 days) | `vol/unreadable/<id>.g<gen>/` | `internal/vold/unread.go` |
 | vold L1 chunk cache | `vol-blocks/<org>/xx/<sha>` | `vol_daemon.go:382`, `internal/vold/l1.go:208` |
 | vold fast-ack pending blocks and metadata | `vol/s3pending`, `vol/metapending` | `internal/vold/fastack.go:213-218`, `internal/vold/metaflush.go:33` |
 | vold meta cache, index spill, gateway scratch | `vol/{meta-cache,index-spill,gw}` | `vol_daemon.go:445`, `vol_daemon.go:463`, `vol_gateway.go:66` |

@@ -491,12 +491,14 @@ func listDropped(root string) []droppedCopy {
 	return out
 }
 
-// sweepDroppedLoop runs sweepDropped now and every droppedSweep.
+// sweepDroppedLoop runs sweepDropped and sweepAside (unread.go) now and
+// every droppedSweep.
 func (d *Daemon) sweepDroppedLoop(root string) {
 	t := time.NewTicker(droppedSweep)
 	defer t.Stop()
 	for {
 		d.sweepDropped(root)
+		d.sweepAside()
 		select {
 		case <-d.ctx.Done():
 			return

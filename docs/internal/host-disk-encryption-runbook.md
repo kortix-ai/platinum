@@ -68,7 +68,9 @@ This step is the RPO gate. Do not wipe until it passes. On the host:
 
 - **No vold mount with unsaved writes.** Run `host-diagnostics.yml` with the host, or read
   `journalctl -u platinum-host-agent | grep -E 'vold.mount_stranded|root_volume_unsaved'`.
-  `ls /var/platinum/data/vol/mounts/` must hold no mount of a live sandbox.
+  `ls /var/platinum/data/vol/mounts/` must hold no mount of a live sandbox, and
+  `ls /var/platinum/data/vol/unreadable/` nothing: a mount whose state could not be read is
+  kept there for 7 days, and its unsaved writes are nowhere else.
 - **No stop snapshot waiting to be pushed:** `ls /var/platinum/data/vms/*/stop-snap 2>/dev/null`
   must be empty.
 - **No sharedfs client holding dirty data:** `ls /var/platinum/data/sharedfs/`, and the

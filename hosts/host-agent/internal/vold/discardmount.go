@@ -114,18 +114,16 @@ func (d *Daemon) Discard(ctx context.Context, mountID string, gen int, reason st
 			go func() {
 				defer d.retiring.Done()
 				if d.failDevice(key, st.DevID) {
-					_ = os.RemoveAll(dir)
-					removeMountParentIfEmpty(filepath.Dir(dir))
+					_ = removeGeneration(dir)
 				}
 			}()
 			d.logDiscard(key, st.VolumeID, res, reason)
 			return res, nil
 		}
 	}
-	if err := os.RemoveAll(dir); err != nil {
+	if err := removeGeneration(dir); err != nil {
 		return res, fmt.Errorf("vold discard %s: %w", key, err)
 	}
-	removeMountParentIfEmpty(filepath.Dir(dir))
 	d.logDiscard(key, st.VolumeID, res, reason)
 	return res, nil
 }

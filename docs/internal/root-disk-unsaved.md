@@ -57,6 +57,10 @@ answered `root_volume_busy`.
 - Where a stranded mount's data lives: `<data root>/vol/mounts/<mount id>/g<gen>`
   on the old host. `host-diagnostics.yml` with `mount=vm_...` prints its
   journal trail and what is on disk.
+- A mount whose state cannot be read when the volume daemon starts again
+  (alert `vold.mount_state_unreadable`) is reported `lost`, and its volume
+  goes on from its last commit. Its directory, with the unsaved writes, is
+  kept for 7 days: `<data root>/vol/unreadable/<mount id>.g<gen>`.
 - To save a stranded mount whose tree is still too large: raise
   `PT_VOL_WALK_MAX_MIB` on that host and restart the agent; the next
   retry commits it and the sandbox starts.

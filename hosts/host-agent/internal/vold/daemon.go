@@ -212,6 +212,8 @@ type Daemon struct {
 	// behindRuns: the runBehind goroutines in flight (startBehind), so a caller done with the data directory
 	// can wait out one still writing (a map segment it fetched into maps/, its markers).
 	behindRuns sync.WaitGroup
+	// asideReports: the set-aside directories being reported (unread.go).
+	asideReports sync.Map
 	// unreplay: the final journal replay verdicts of this host's volumes
 	// (unreplayable.go).
 	unreplay unreplayState
@@ -340,6 +342,11 @@ func New(cfg Config) (*Daemon, error) {
 	if cfg.MaxIO <= 0 {
 		cfg.MaxIO = 512 << 10
 	}
+	boot := BootID()
+	if boot == "" {
+		// Every mount of this boot would count as one from before a reset.
+		return nil, fmt.Errorf("vold: %s cannot be read", bootIDFile)
+	}
 	for _, d := range []string{cfg.DataDir, filepath.Join(cfg.DataDir, "mounts"), filepath.Join(cfg.DataDir, "maps"), filepath.Join(cfg.DataDir, "images"),
 		filepath.Join(cfg.DataDir, "s3pending"), filepath.Join(cfg.DataDir, "metapending")} {
 		if err := os.MkdirAll(d, 0o700); err != nil {
@@ -358,7 +365,7 @@ func New(cfg Config) (*Daemon, error) {
 	}
 	l1.passMax.Store(cfg.L1EvictPassBytes)
 	l1.admit = cfg.CacheAdmit
-	d := &Daemon{cfg: cfg, l1: l1, bootID: BootID(), mounts: map[string]*Mount{},
+	d := &Daemon{cfg: cfg, l1: l1, bootID: boot, mounts: map[string]*Mount{},
 		raSem: make(chan struct{}, 128), metaSem: make(chan struct{}, metaSlots(cfg.Parallelism)), s3Queue: make(chan fastAckPut, 4096), fa: map[string]*faCommit{},
 		metaQ: make(chan string, 1024), shares: NewShares(nodefs.Config{})}
 	d.ctx, d.cancel = context.WithCancel(context.Background())
@@ -380,9 +387,13 @@ func New(cfg Config) (*Daemon, error) {
 	return d, nil
 }
 
+// bootIDFile is a variable for tests.
+var bootIDFile = "/proc/sys/kernel/random/boot_id"
+
 // BootID is the kernel boot id; state from an earlier boot is discarded.
+// "" when it cannot be read.
 func BootID() string {
-	b, _ := os.ReadFile("/proc/sys/kernel/random/boot_id")
+	b, _ := readFileAgain(bootIDFile)
 	return strings.TrimSpace(string(b))
 }
 
@@ -605,13 +616,25 @@ func (d *Daemon) openGated(ctx context.Context, spec MountSpec, key string, rele
 	dir := d.mountDir(spec.MountID, spec.Generation)
 	var m *Mount
 	var err error
-	_, serr := os.Stat(filepath.Join(dir, "state.json"))
+	_, serr := statAgain(filepath.Join(dir, "state.json"))
+	if serr != nil && !errors.Is(serr, fs.ErrNotExist) {
+		// Whether the generation is there is not known: nothing is made in
+		// its place.
+		log.Printf("[vold] %s: open: %v", key, serr)
+		if old != nil {
+			d.reinstate(old)
+		}
+		return nil, nil, errStateUnread
+	}
 	if serr != nil && old != nil {
 		d.mu.Lock()
 		if d.mounts[key] == old {
 			delete(d.mounts, key)
 		}
 		d.mu.Unlock()
+	}
+	if serr != nil && d.keptAside(dir) && !spec.Reopen {
+		return nil, nil, fmt.Errorf("%w: its state could not be read, and what its guest wrote is set aside", ErrGenerationGone)
 	}
 	if serr != nil && spec.Reopen {
 		if spec.Fallback == nil || spec.Fallback.Reopen || spec.Fallback.MountID != spec.MountID || spec.Fallback.Generation <= spec.Generation {
@@ -908,12 +931,17 @@ func (d *Daemon) create(ctx context.Context, dir string, spec MountSpec) (*Mount
 	openTimingFrom(ctx).mark("image")
 	if spec.Replay != nil {
 		// What a replay that did not finish left: this one starts over.
-		if err := os.RemoveAll(dir); err != nil {
+		if err := removeGeneration(dir); err != nil {
 			return nil, err
 		}
 	}
 	if err := mkdirGeneration(dir); err != nil {
 		return nil, err
+	}
+	if spec.Replay != nil {
+		if err := writeFile(filepath.Join(dir, replayingMarker), nil); err != nil {
+			return nil, err
+		}
 	}
 	m := d.newMount(dir)
 	m.replaying.Store(spec.Replay != nil)
@@ -966,7 +994,7 @@ func (d *Daemon) create(ctx context.Context, dir string, spec MountSpec) (*Mount
 	if spec.Replay != nil {
 		if _, err := m.replayLostGeneration(ctx, spec.Replay); err != nil {
 			m.closeFiles()
-			_ = os.RemoveAll(dir)
+			_ = removeGeneration(dir)
 			return nil, err
 		}
 		m.replaying.Store(false)
@@ -975,6 +1003,7 @@ func (d *Daemon) create(ctx context.Context, dir string, spec MountSpec) (*Mount
 		m.closeFiles()
 		return nil, err
 	}
+	_ = os.Remove(filepath.Join(dir, replayingMarker))
 	m.fillBase()
 	return m, nil
 }
@@ -986,14 +1015,13 @@ func (d *Daemon) newMount(dir string) *Mount {
 
 // load rebuilds a mount from its state directory.
 func (d *Daemon) load(dir string) (*Mount, error) {
-	b, err := os.ReadFile(filepath.Join(dir, "state.json"))
+	st, err := stateIn(dir)
 	if err != nil {
 		return nil, err
 	}
+	_ = os.Remove(filepath.Join(dir, replayingMarker)) // the state is saved: the replay had finished
 	m := d.newMount(dir)
-	if err := json.Unmarshal(b, &m.st); err != nil {
-		return nil, fmt.Errorf("%s: %w", dir, err)
-	}
+	m.st = st
 	m.loadedAt.Store(monoclock.Now())
 	m.cold.Store(coldRecovered) // a recovered mount is not a cold start
 	m.rpoOn.Store(m.st.Policy.recordsFirstWrite())
@@ -1101,7 +1129,10 @@ func (d *Daemon) loadBase(dir string, st mountState) (*ImageMap, error) {
 	if raw, err := os.ReadFile(filepath.Join(d.cfg.DataDir, "images", st.BaseRef.ImageSha)); err == nil && sum(raw).String() == st.BaseRef.ImageSha {
 		desc, _ = ParseImageDesc(raw)
 	}
-	tag, terr := os.ReadFile(filepath.Join(dir, "base.tag"))
+	tag, terr := readFileAgain(filepath.Join(dir, "base.tag"))
+	if terr != nil && !errors.Is(terr, fs.ErrNotExist) {
+		return nil, terr // base.bin may be behind the last commit
+	}
 	if terr == nil && string(tag) != st.BaseRef.ImageSha && st.BaseRef.ImageSha != "" {
 		ctx, cancel := context.WithTimeout(d.ctx, 2*time.Minute)
 		defer cancel()
@@ -1477,55 +1508,77 @@ func (m *Mount) closeFiles() {
 // is waited for (up to deviceRecoverWait) without holding up the others.
 // Recover returns once every mount is back or given up on; until then the
 // daemon answers only its liveness and configuration calls (Server.SetRecovering),
-// so no caller reads a mount still recovering as absent.
+// so no caller reads a mount still recovering as absent. An error means that
+// it cannot tell which mounts there are: a daemon that served all the same
+// would have none, and fail the device of each as an orphan (devreap.go).
 func (d *Daemon) Recover(ctx context.Context) ([]*Mount, error) {
 	// Late indexes first: they read committed images, never a mount.
 	d.RecoverIndexJobs()
-	if _, err := os.Stat(droppedRoot(d)); err == nil {
-		// Kept epochs expire and go with their volumes from the start,
-		// not from the next drop (unreplayable.go).
-		d.startDroppedSweep()
+	for _, kept := range []string{droppedRoot(d), asideRoot(d)} {
+		if _, err := os.Stat(kept); err == nil {
+			// Kept epochs expire and go with their volumes from the start,
+			// not from the next drop (unreplayable.go).
+			d.startDroppedSweep()
+		}
 	}
-	ids, _ := os.ReadDir(filepath.Join(d.cfg.DataDir, "mounts"))
+	mounts := filepath.Join(d.cfg.DataDir, "mounts")
+	ids, err := readDirAgain(mounts)
+	if err != nil && !errors.Is(err, fs.ErrNotExist) {
+		return nil, fmt.Errorf("vold: list the mounts: %w", err)
+	}
 	var (
 		mu  sync.Mutex
 		out []*Mount
 		wg  sync.WaitGroup
 	)
-	for _, id := range ids {
-		gens, _ := os.ReadDir(filepath.Join(d.cfg.DataDir, "mounts", id.Name()))
-		for _, g := range gens {
-			dir := filepath.Join(d.cfg.DataDir, "mounts", id.Name(), g.Name())
-			if strings.Contains(g.Name(), ".retired.") {
-				_ = os.RemoveAll(dir)
-				continue
-			}
-			if _, err := os.Stat(filepath.Join(dir, unrecoveredMarker)); err == nil {
-				// A mount an earlier daemon gave up on: never revived.
-				d.retiring.Add(1)
-				go d.retireUnrecovered(dir)
-				continue
-			}
-			wg.Add(1)
-			go func() {
-				defer wg.Done()
-				m, err := d.recoverOne(dir)
-				if err != nil {
-					log.Printf("[vold] recover %s: %v", dir, err)
-					return
-				}
-				if m != nil {
-					mu.Lock()
-					out = append(out, m)
-					mu.Unlock()
-				}
-			}()
+	recoverGen := func(dir string) {
+		defer wg.Done()
+		if _, err := statAgain(filepath.Join(dir, unrecoveredMarker)); err == nil {
+			// A mount an earlier daemon gave up on: never revived.
+			d.retiring.Add(1)
+			go d.retireUnrecovered(dir)
+			return
 		}
+		m, err := d.recoverOne(dir)
+		if err != nil {
+			log.Printf("[vold] recover %s: %v", dir, err)
+			return
+		}
+		if m != nil {
+			mu.Lock()
+			out = append(out, m)
+			mu.Unlock()
+		}
+	}
+	for _, id := range ids {
+		if id.Type().IsRegular() {
+			continue
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			gens, err := readDirAgain(filepath.Join(mounts, id.Name()))
+			if err != nil {
+				// Its generations are neither served nor touched.
+				d.alert("vold.mount_state_unreadable", fmt.Errorf("the directory of mount %s cannot be read (%w): it is not served, and nothing of it was removed", id.Name(), err),
+					map[string]string{"mountId": id.Name()})
+			}
+			for _, g := range gens {
+				dir := filepath.Join(mounts, id.Name(), g.Name())
+				if strings.Contains(g.Name(), ".retired.") {
+					_ = os.RemoveAll(dir)
+				} else if !g.Type().IsRegular() {
+					wg.Add(1)
+					go recoverGen(dir)
+				}
+			}
+		}()
 	}
 	wg.Wait()
 	for _, id := range ids {
-		removeMountParentIfEmpty(filepath.Join(d.cfg.DataDir, "mounts", id.Name()))
+		removeMountParentIfEmpty(filepath.Join(mounts, id.Name()))
 	}
+	d.noteRecovered()
 	sort.Slice(out, func(i, j int) bool { return out[i].key() < out[j].key() })
 	return out, nil
 }
@@ -1553,10 +1606,8 @@ func (d *Daemon) unrecovered(dir string, st mountState, cause error) {
 // the next daemon to try again.
 func (d *Daemon) retireUnrecovered(dir string) {
 	defer d.retiring.Done()
-	b, err := os.ReadFile(filepath.Join(dir, "state.json"))
-	var st mountState
-	if err != nil || json.Unmarshal(b, &st) != nil {
-		_ = os.RemoveAll(dir)
+	st, ok := d.stateOrAside(dir)
+	if !ok {
 		return
 	}
 	cause, _ := os.ReadFile(filepath.Join(dir, unrecoveredMarker))
@@ -1581,8 +1632,7 @@ func (d *Daemon) retireUnrecovered(dir string) {
 		return
 	}
 	log.Printf("[vold] %s/g%d: unrecovered mount retired", st.MountID, st.Generation)
-	_ = os.RemoveAll(dir)
-	removeMountParentIfEmpty(filepath.Dir(dir))
+	_ = removeGeneration(dir)
 }
 
 // failDevice ends a device the daemon gave up recovering while its VM still
@@ -1638,25 +1688,8 @@ func (d *Daemon) failDevice(key string, id int) bool {
 }
 
 func (d *Daemon) recoverOne(dir string) (*Mount, error) {
-	b, err := os.ReadFile(filepath.Join(dir, "state.json"))
-	if err != nil {
-		_ = os.RemoveAll(dir)
-		return nil, nil
-	}
-	var st mountState
-	if err := json.Unmarshal(b, &st); err != nil {
-		// state.json is replaced by rename without an fsync, so a host
-		// reset can leave it empty or torn; a daemon crash cannot (the page
-		// cache survives it). Such a mount is from before the reset: its
-		// uncommitted data is gone, and the control plane must hear so, or
-		// the row stays "mounted" for good. (A closed mount's durable state
-		// is fsynced by makeDurable and is never torn.)
-		id, gen, ok := mountDirIdent(dir)
-		log.Printf("[vold] %s: unreadable state (%v); treating it as lost with the reset", dir, err)
-		_ = os.RemoveAll(dir)
-		if ok {
-			go d.reportLost(id, gen)
-		}
+	st, ok := d.stateOrAside(dir)
+	if !ok {
 		return nil, nil
 	}
 	rebooted := st.BootID != d.bootID
@@ -1664,7 +1697,7 @@ func (d *Daemon) recoverOne(dir string) (*Mount, error) {
 		// The VM died with the host; the volume is its last commit, and the
 		// control plane settles the mount with the sandbox.
 		log.Printf("[vold] %s/g%d: state from an earlier boot; uncommitted data is gone", st.MountID, st.Generation)
-		_ = os.RemoveAll(dir)
+		_ = removeGeneration(dir)
 		go d.reportLost(st.MountID, st.Generation)
 		return nil, nil
 	}
