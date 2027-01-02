@@ -2,6 +2,8 @@ package metad
 
 import (
 	"bytes"
+	"fmt"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -13,13 +15,18 @@ import (
 // the lock's lease runs, whatever others published meanwhile. After it, only
 // if no other client has a lock on the file and none has changed it. One that
 // names no lock (an older client, bytes written without one) applies as ever, and
-// one of them that comes late does not hide what others changed before it.
+// one of them that comes late does not hide what others changed before it. Nor does
+// the cleanup of the history: who wrote a version that is gone from it, nobody knows.
 func TestPublishUnderALockThatIsGone(t *testing.T) {
 	const ttl = time.Second
-	for _, kind := range []string{"inline", "chunks", "merge"} {
+	for _, kind := range []string{"inline", "chunks", "merge", "inline, no history", "chunks, no history", "merge, no history"} {
 		t.Run(kind, func(t *testing.T) {
 			t.Parallel()
 			e := newEnv(t, func(c *Config) { c.LeaseTTL = ttl })
+			kind, noHist := strings.CutSuffix(kind, ", no history")
+			if _, _, err := e.s.volumeOpt("lv", true, noHist); err != nil {
+				t.Fatal(err)
+			}
 			a, b := e.dial("lv", "A", false, ""), e.dial("lv", "B", false, "")
 			for _, c := range []struct {
 				name    string
@@ -33,6 +40,8 @@ func TestPublishUnderALockThatIsGone(t *testing.T) {
 				named   bool
 				gone    bool   // the client knows that its lock is gone
 				late    string // then an earlier request of A arrives, which names no lock
+				kept    bool   // a snapshot keeps the version A wrote over
+				cleaned string // the history goes: up to before the last change, or all of it
 				ok      bool
 			}{
 				{name: "held", named: true, ok: true},
@@ -57,7 +66,17 @@ func TestPublishUnderALockThatIsGone(t *testing.T) {
 				{name: "expired, nobody changed it, a late save", expired: true, late: "save", named: true, ok: true},
 				{name: "expired, nobody changed it, a late append", expired: true, late: "append", named: true, ok: true},
 				{name: "expired, nobody changed it, late saves, the version before is another's", expired: true, theirs: true, late: "save append save", named: true, ok: true},
+				{name: "expired, changed, a late save, cleaned", expired: true, changed: true, late: "save", cleaned: "all", named: true},
+				{name: "expired, changed, a late append, cleaned", expired: true, changed: true, late: "append", cleaned: "all", named: true},
+				{name: "expired, changed, a late append, cleaned but for a snapshot", expired: true, changed: true, kept: true, late: "append", cleaned: "all", named: true},
+				{name: "expired, changed, two late saves, cleaned up to the last", expired: true, changed: true, late: "save save", cleaned: "before the last", named: true},
+				{name: "expired, nobody changed it, two late saves, cleaned", expired: true, late: "save save", cleaned: "all", named: true},
+				{name: "expired, nobody changed it, cleaned", expired: true, theirs: true, cleaned: "all", named: true, ok: true},
+				{name: "expired, nobody changed it, a late append, cleaned", expired: true, theirs: true, late: "append", cleaned: "all", named: true, ok: true},
 			} {
+				if noHist && c.cleaned != "" {
+					continue
+				}
 				name := kind + c.name
 				f := a.ok(create(root, name)).Inode.Ino
 				size := int64(wire2.InlineMax) + 100
@@ -87,6 +106,16 @@ func TestPublishUnderALockThatIsGone(t *testing.T) {
 					writer = b
 				}
 				ver := writer.ok(first).Inode.Ver
+				if c.kept {
+					k, err := volKeys(e.kv, e.prefix, "lv", false)
+					if err != nil {
+						t.Fatal(err)
+					}
+					at := volHead(t, e, "lv")
+					if _, _, _, err := e.kv.Update(func(tx Tx) (any, error) { tx.Set(k.snap(name), at); return nil, nil }); err != nil {
+						t.Fatal(err)
+					}
+				}
 				g := a.doL(lockReq(f, wire2.LockPosix, "w", 0, 10, 1, false))
 				if g.Errno != 0 {
 					t.Fatalf("%s: lock: %+v", c.name, g.Resp)
@@ -112,7 +141,9 @@ func TestPublishUnderALockThatIsGone(t *testing.T) {
 				if c.cut {
 					now = b.ok(wire2.Req{Op: wire2.OSetattr, Ino: f, Set: wire2.SetSize, Size: size / 2}).Inode.Ver
 				}
+				var before []byte
 				for _, what := range strings.Fields(c.late) {
+					before = volHead(t, e, "lv")
 					switch what {
 					case "save":
 						now = a.ok(pub("a")).Inode.Ver
@@ -122,6 +153,14 @@ func TestPublishUnderALockThatIsGone(t *testing.T) {
 						now = a.ok(wire2.Req{Op: wire2.OSetattr, Ino: f, Set: wire2.SetSize, Size: size - 10}).Inode.Ver
 					case "change":
 						now = b.ok(pub("B")).Inode.Ver
+					}
+				}
+				if c.cleaned != "" {
+					if c.cleaned == "all" {
+						before = volHead(t, e, "lv")
+					}
+					if st, err := GC(e.kv, e.prefix, "lv", before, false); err != nil || st.Deleted+st.Collapsed == 0 {
+						t.Fatalf("%s: cleaned %+v, %v", c.name, st, err)
 					}
 				}
 				q := pub("A")
@@ -149,17 +188,107 @@ func TestPublishUnderALockThatIsGone(t *testing.T) {
 	}
 }
 
+// A client writes a file under a lock that is gone by then. Before that arrive another
+// client's change, and two requests it sent earlier itself, which name no lock. The
+// history is cleaned twice, and a snapshot keeps what is there at the time, in every
+// order. Its save is refused whenever the other one has changed the file. If not, it
+// is refused only where the history does not say so any more.
+func TestPublishUnderALockThatIsGoneInEveryOrder(t *testing.T) {
+	var orders [][]string
+	var order func(done, left []string)
+	order = func(done, left []string) {
+		if len(left) == 0 {
+			orders = append(orders, done)
+		}
+		for i, s := range left {
+			if !slices.Contains(left[:i], s) {
+				order(append(slices.Clone(done), s), slices.Delete(slices.Clone(left), i, i+1))
+			}
+		}
+	}
+	order(nil, []string{"change", "save", "append", "clean", "clean", "keep"})
+	order(nil, []string{"save", "append", "clean", "clean", "keep"})
+	order(nil, []string{"save", "append", "keep"})
+	for _, kind := range []string{"inline", "chunks", "merge"} {
+		t.Run(kind, func(t *testing.T) {
+			t.Parallel()
+			e := newEnv(t, nil)
+			a, b := e.dial("lv", "A", false, ""), e.dial("lv", "B", false, "")
+			k, err := volKeys(e.kv, e.prefix, "lv", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for n, order := range orders {
+				f := a.ok(create(root, fmt.Sprint(n))).Inode.Ino
+				size := int64(100)
+				if kind != "inline" {
+					size = wire2.InlineMax + 100
+				}
+				pub := func(ch string, late bool) wire2.Req {
+					q := wire2.Req{Op: wire2.OPublish, Ino: f, Size: size, Mtime: 1}
+					switch data := bytes.Repeat([]byte(ch), int(size)); {
+					case kind == "inline":
+						q.Data = data
+					case kind == "merge" && late:
+						q.Merge, q.Patch, q.Data = true, []wire2.PatchEnt{{I: 0, M: true, R: []int64{0, size}}}, data
+					default:
+						q.Chunks = []string{e.stored(data)}
+					}
+					return q
+				}
+				ver := a.ok(pub(".", false)).Inode.Ver
+				changed, cleaned := false, false
+				for _, s := range order {
+					switch s {
+					case "change":
+						b.ok(pub("B", false))
+						changed = true
+					case "save":
+						a.ok(pub("a", false))
+					case "append":
+						a.ok(wire2.Req{Op: wire2.OAppend, Ino: f, Size: 4, Data: []byte("tail")})
+					case "clean":
+						if _, err := GC(e.kv, e.prefix, "lv", volHead(t, e, "lv"), false); err != nil {
+							t.Fatal(err)
+						}
+						cleaned = true
+					case "keep":
+						at := volHead(t, e, "lv")
+						if _, _, _, err := e.kv.Update(func(tx Tx) (any, error) { tx.Set(k.snap(fmt.Sprint(n)), at); return nil, nil }); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				q := pub("A", true)
+				q.HeldVer = ver
+				if r := a.do(q); changed && r.Errno != wire2.ENOLCK || !changed && !cleaned && r.Errno != 0 || r.Errno != 0 && r.Errno != wire2.ENOLCK {
+					t.Errorf("%v: errno %d %s", order, r.Errno, r.Detail)
+				}
+			}
+		})
+	}
+}
+
 // Appends of two clients are one version in the history. To neither of them is
 // it its own.
 func TestPublishAfterAGroupOfAppendsOfTwoClients(t *testing.T) {
-	for _, by := range []string{"A B", "B A", "A A"} {
+	for _, by := range []string{"A B", "B A", "A A", "A B, no history", "A A, no history", "A B, in a fork", "A A, in a fork"} {
 		t.Run(by, func(t *testing.T) {
+			by, where, _ := strings.Cut(by, ", ")
 			e := newEnv(t, nil)
-			a := e.dial("lv", "A", false, "")
+			if _, _, err := e.s.volumeOpt("lv", true, where == "no history"); err != nil {
+				t.Fatal(err)
+			}
+			a, vol := e.dial("lv", "A", false, ""), "lv"
 			f := a.ok(create(root, "f")).Inode.Ino
 			pub := wire2.Req{Op: wire2.OPublish, Ino: f, Size: 3, Data: []byte("...")}
 			ver := a.ok(pub).Inode.Ver
-			v, _, err := e.s.volume("lv", false)
+			if where == "in a fork" {
+				vol = "lf"
+				a.fork(vol, "")
+				a = e.dial(vol, "A", false, "")
+			}
+			v, _, err := e.s.volume(vol, false)
 			if err != nil {
 				t.Fatal(err)
 			}
