@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -19,7 +20,8 @@ import (
 // link, so /proc/<pid>/exe names it as the agent expects) with
 // PT_TEST_FAKE_SHAREDFS set, `mount -h` prints help (with -cred when
 // PT_TEST_FAKE_SHAREDFS_CRED=1), and `mount` exits at once refused
-// ("fail") or serves until stopped ("sleep").
+// ("fail"), serves until stopped ("sleep"), or asks what is mounted at its
+// path, as soon as that is there ("asks").
 func init() {
 	mode := os.Getenv("PT_TEST_FAKE_SHAREDFS")
 	if mode == "" || len(os.Args) < 2 || os.Args[1] != "mount" {
@@ -37,6 +39,13 @@ func init() {
 	if mode == "fail" {
 		fmt.Fprintln(os.Stderr, "sharedfs mount: metad: access: a credential is required")
 		os.Exit(1)
+	}
+	for root := os.Args[len(os.Args)-1]; mode == "asks"; time.Sleep(time.Millisecond) {
+		if sharedfsMounted(root) {
+			var st syscall.Statfs_t
+			syscall.Statfs(root, &st)
+			break
+		}
 	}
 	time.Sleep(30 * time.Second)
 	os.Exit(0)
@@ -95,6 +104,7 @@ func sharedfsLoopRig(t *testing.T, withCred bool, mode string) {
 		for _, v := range sharedfsRunning() {
 			sharedfsStop(v)
 		}
+		sharedfsReattaching.Wait() // they read what is put back below
 		reset()
 		volClientMu.Lock()
 		volClientV = prevC

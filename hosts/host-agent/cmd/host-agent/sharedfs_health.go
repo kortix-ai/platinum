@@ -9,6 +9,9 @@ package main
 //              exiting is started again every 30 s, a restart loop.
 //   unmounted  volumes an attachment names whose serving client has not been
 //              mounted for over a minute: its sandboxes' mounts serve nothing.
+//   hung       volumes whose client is mounted and has left a question
+//              without an answer for over a minute, although metad can be
+//              reached: whoever touches such a mount waits.
 //   lost       acknowledged ops a client recorded as never applied (client2
 //              loss.go: <cache>/lost/*.jsonl, one line per op) in records
 //              written in the last 24 h.
@@ -101,12 +104,24 @@ func sharedfsMeasure(want map[string]bool) {
 		}
 	}
 	sharedfsHealthMu.Unlock()
+	up := sharedfsMetadUp(sharedfsMetad)
+	hung := 0
+	if up {
+		for v := range want {
+			// No wait for the answer: the next measurement finds the question
+			// still open.
+			if _, answered, since := sharedfsAsk(sharedfsRoot(v), 0); !answered && now.Sub(since) >= sharedfsDownGrace {
+				hung++
+			}
+		}
+	}
 	h := map[string]any{
 		"restarts":  restarts,
 		"unmounted": unmounted,
+		"hung":      hung,
 		"serving":   len(want),
 		"lost":      sharedfsLostOps(filepath.Join(dataRoot, "sharedfs"), now.Add(-sharedfsLostWindow)),
-		"metadUp":   sharedfsMetadUp(sharedfsMetad),
+		"metadUp":   up,
 		"at":        now.Unix(),
 	}
 	sharedfsHealthMu.Lock()

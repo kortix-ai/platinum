@@ -5,6 +5,7 @@
 //                reports sharedfsHealth in its heartbeat (host-agent
 //                sharedfs_health.go): client restarts in the last hour,
 //                volumes whose client has not been mounted for over a minute,
+//                volumes whose mounted client has not answered for as long,
 //                acknowledged ops lost in the last 24 h, and whether metad
 //                answers a connect from the host.
 //   2. metad   : the /stats of each metad named in PT_ALERT_SHAREDFS_METAD_STATS
@@ -25,6 +26,7 @@
 //                                     (txn.grv.p50_us, FDB's throttle shows here first) at or past
 //                                     its threshold while transactions ran (warning; critical 5x)
 //   sharedfs_mount_down:<host>        a volume an attachment names is not mounted (critical)
+//   sharedfs_mount_hung:<host>        a volume's client is mounted and does not answer (critical)
 //
 // A planned metad restart holds back the metad-is-away alerts for a bounded
 // window (MAINTENANCE_STATE_KEY below).
@@ -39,7 +41,7 @@ type Severity = 'critical' | 'warning';
 export interface SharedfsAlert { key: string; severity: Severity; message: string; count: number }
 
 export interface SharedfsHostHealth {
-  restarts: number; unmounted: number; serving?: number; lost: number; metadUp: boolean; at: number;
+  restarts: number; unmounted: number; hung?: number; serving?: number; lost: number; metadUp: boolean; at: number;
 }
 export interface SharedfsHostRow { id: string; health: SharedfsHostHealth | null }
 
@@ -116,6 +118,12 @@ export function sharedfsHostAlerts(rows: SharedfsHostRow[], nowS: number): Share
       out.push({ key: `sharedfs_mount_down:${r.id}`, severity: 'critical', count: h.unmounted,
         message: `host ${r.id}: ${h.unmounted} shared volume(s) its sandboxes mount have had no mounted client for over a minute; `
           + 'their mounts serve nothing. Check metad is reachable from the host and the client log.' });
+    }
+    if ((h.hung ?? 0) > 0) {
+      out.push({ key: `sharedfs_mount_hung:${r.id}`, severity: 'critical', count: h.hung!,
+        message: `host ${r.id}: the client of ${h.hung} shared volume(s) is mounted and has not answered for over a minute, though metad can be reached; `
+          + 'every program that touches such a volume there waits. Read <dataRoot>/sharedfs/<volume>/client.log; the host agent starts a client again once its process is killed. '
+          + 'If the log of the host agent says that nothing shows that the client served mount M, connection C, the agent leaves it: look who serves it, then write 1 to /sys/fs/fuse/connections/C/abort.' });
     }
   }
   const down = fresh.filter((r) => !r.health!.metadUp);
