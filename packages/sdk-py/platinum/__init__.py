@@ -34,7 +34,7 @@ import threading
 import time
 import warnings
 from dataclasses import dataclass, field
-from typing import Any, Dict, Iterator, List, Optional, Set, Tuple, Union, cast
+from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple, Union, cast
 from urllib.parse import quote as _url_quote
 
 import httpx
@@ -603,6 +603,11 @@ class Platinum:
         goes there."""
         return self._call(0, method, path, single=True, **kw)
 
+    def _request_unless(self, final: Callable[[PlatinumError], bool], method: str, path: str, **kw: Any) -> Any:
+        """As ``request``, but a failure that ``final`` says yes to is not
+        retried: for a call that goes on by itself after such an answer."""
+        return self._call(self._retries, method, path, final=final, **kw)
+
     def _call(self, tries: int, method: str, path: str, *,
                     json: Optional[dict[str, Any]] = None,
                     query: Optional[Dict[str, Any]] = None,
@@ -615,7 +620,8 @@ class Platinum:
                     timeout: Union[float, httpx.Timeout, None] = None,
                     anonymous: bool = False,
                     single: bool = False,
-                    redirects: bool = True) -> Any:
+                    redirects: bool = True,
+                    final: Optional[Callable[[PlatinumError], bool]] = None) -> Any:
 
         kwargs: dict[str, Any] = {}
         if json is not None:
@@ -684,7 +690,7 @@ class Platinum:
                         if verdict.resend and not once and runtime.now() < deadline:
                             origin = routes.home
                             continue
-                if attempt < tries and should_retry(e, method, path):
+                if attempt < tries and not (final and final(e)) and should_retry(e, method, path):
                     wait = retry_delay(e, attempt)
                     if runtime.now() + wait <= deadline:
                         runtime.sleep(wait)

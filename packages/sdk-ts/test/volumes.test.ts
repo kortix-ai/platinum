@@ -525,6 +525,53 @@ describe('detach still running', () => {
     expect(await fake(json(202, { ...RUNNING, note }), GONE, LIST, READ).mount.detach('/data')).toMatchObject({ commit: { commit_id: 'vc_3' }, note });
   });
 
+  // The detach goes on by itself: its host is lost, or it ended half done.
+  const GOES_ON = json(503, { code: 'unavailable', error: 'the detach goes on by itself', retryable: true, retry_after: 0 });
+  const deletes = (calls: string[]) => calls.filter((c) => c.startsWith('DELETE')).length;
+
+  test('a 503 that says the detach goes on is followed like a 202, with one DELETE', async () => {
+    const { mount, calls } = fake(GOES_ON, 'lost', 'lost', 'unmounting', GONE, LIST, READ);
+    expect((await mount.detach('/data')).commit!.commit_id).toBe('vc_3');
+    const look = 'GET sandboxes/sbx_1/volumes/vm_1';
+    expect(calls.slice(0, 5)).toEqual(['DELETE sandboxes/sbx_1/volumes/%2Fdata?commit=true', 'GET sandboxes/sbx_1/volumes/%2Fdata', look, look, look]);
+    // The one sent after the wait, as well.
+    const second = fake(json(202, RUNNING), 'mounted', GOES_ON, 'unmounting', 'unmounting', GONE, LIST, READ);
+    expect((await second.mount.detach('/data')).commit!.commit_id).toBe('vc_3');
+    expect(deletes(second.calls)).toBe(2);
+  });
+
+  test('after such a 503 a commit is named only when the mount got it later', async () => {
+    const saved = json(200, { ...RUNNING.mount, last_commit_id: 'vc_3' });
+    expect(await fake(GOES_ON, saved, GONE, LIST, READ).mount.detach('/data')).toEqual({ commit: null });
+    // Over before the first look: nothing tells which commit was its own.
+    const { mount, calls } = fake(GOES_ON, GONE);
+    expect(await mount.detach('/data')).toEqual({ commit: null });
+    expect(calls).toHaveLength(2);
+  });
+
+  test('after such a 503 a later start, a sandbox that is gone and the timeout end the wait as after a 202', async () => {
+    const anew = fake(GOES_ON, 'unmounting', json(200, { ...RUNNING.mount, state: 'mounted', generation: 3 }));
+    expect((await anew.mount.detach('/data').catch((x) => x)).code).toBe('detach_interrupted');
+    expect(deletes(anew.calls)).toBe(1);
+    expect((await fake(GOES_ON, json(404, { code: 'sandbox_not_found', error: 'no' })).mount.detach('/data').catch((x) => x)).code).toBe('sandbox_not_found');
+    const late = fake(GOES_ON, 'lost');
+    expect(await late.mount.detach('/data', { timeoutMs: 300 }).catch((x) => x)).toBeInstanceOf(PlatinumTimeoutError);
+    expect(deletes(late.calls)).toBe(1);
+  });
+
+  test('a 503 without a detach that runs stays an error', async () => {
+    // No object storage: not marked retryable. The client's own retries, then the error.
+    const off = json(503, { code: 'unavailable', error: 'volumes need object storage' });
+    const plain = fake(off);
+    expect((await plain.mount.detach('/data').catch((x) => x)).status).toBe(503);
+    expect(plain.calls.every((c) => c.startsWith('DELETE'))).toBe(true);
+    // The mount is there as before: sent again as often as the client retries.
+    const refused = fake(GOES_ON, 'mounted', GOES_ON, 'mounted', GOES_ON, 'mounted', GOES_ON, 'mounted');
+    expect((await refused.mount.detach('/data').catch((x) => x)).status).toBe(503);
+    expect(deletes(refused.calls)).toBe(4);
+    expect(await fake(GOES_ON, 'mounted', json(200, { commit: null })).mount.detach('/data')).toEqual({ commit: null });
+  });
+
   test("no request outlasts the caller's timeout, and none is sent after it", async () => {
     // Each answer takes `ms`, unless the client gives up first.
     const slow = (ms: number, ...answers: Response[]) => {

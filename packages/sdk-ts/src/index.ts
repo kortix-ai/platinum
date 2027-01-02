@@ -2067,7 +2067,13 @@ export class Platinum {
     return this.call<T>(method, path, body, opts, 0, true);
   }
 
-  private async call<T>(method: string, path: string, body: unknown, opts: RequestOptions | undefined, retries: number, single = false): Promise<T> {
+  /** @internal As request(), but a failure that `final` says yes to is not
+   *  retried: for a call that goes on by itself after such an answer. */
+  requestUnless<T = unknown>(final: (e: unknown) => boolean, method: string, path: string, opts?: RequestOptions): Promise<T> {
+    return this.call<T>(method, path, undefined, opts, this.retries, false, final);
+  }
+
+  private async call<T>(method: string, path: string, body: unknown, opts: RequestOptions | undefined, retries: number, single = false, final?: (e: unknown) => boolean): Promise<T> {
     const once = single || !resendable(opts?.rawBody);
     if (once) retries = 0;
     // The waits between attempts stay inside the request's own timeout.
@@ -2142,7 +2148,7 @@ export class Platinum {
           if (learned && !verdict?.resend && e instanceof PlatinumError && e.status >= 500) stands = true;
         }
         // A signal the caller already fired fails every resend at once: stop here.
-        if (!stands && attempt < retries && !opts?.signal?.aborted && shouldRetry(e, method, path)) {
+        if (!stands && attempt < retries && !opts?.signal?.aborted && !final?.(e) && shouldRetry(e, method, path)) {
           const wait = retryDelayMs(e, attempt++);
           if (retryRuntime.now() + wait <= deadline && await retryRuntime.sleep(wait, opts?.signal)) continue;
         }

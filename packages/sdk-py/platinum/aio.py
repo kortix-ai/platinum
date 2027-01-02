@@ -20,7 +20,7 @@ import asyncio
 import json as _json
 import os
 import time
-from typing import Any, AsyncIterator, Dict, List, Optional, Union, cast
+from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Union, cast
 
 import httpx
 
@@ -253,6 +253,11 @@ class AsyncPlatinum:
         goes there."""
         return await self._call(0, method, path, single=True, **kw)
 
+    async def _request_unless(self, final: Callable[[PlatinumError], bool], method: str, path: str, **kw: Any) -> Any:
+        """As ``request``, but a failure that ``final`` says yes to is not
+        retried: for a call that goes on by itself after such an answer."""
+        return await self._call(self._retries, method, path, final=final, **kw)
+
     async def _call(self, tries: int, method: str, path: str, *,
                           json: Optional[dict[str, Any]] = None,
                           query: Optional[Dict[str, Any]] = None,
@@ -265,7 +270,8 @@ class AsyncPlatinum:
                           timeout: Union[float, httpx.Timeout, None] = None,
                           anonymous: bool = False,
                           single: bool = False,
-                          redirects: bool = True) -> Any:
+                          redirects: bool = True,
+                          final: Optional[Callable[[PlatinumError], bool]] = None) -> Any:
 
         kwargs: dict[str, Any] = {}
         if json is not None:
@@ -332,7 +338,7 @@ class AsyncPlatinum:
                         if verdict.resend and not once and runtime.now() < deadline:
                             origin = routes.home
                             continue
-                if attempt < tries and should_retry(e, method, path):
+                if attempt < tries and not (final and final(e)) and should_retry(e, method, path):
                     wait = retry_delay(e, attempt)
                     if runtime.now() + wait <= deadline:
                         await runtime.asleep(wait)

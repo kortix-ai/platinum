@@ -2033,51 +2033,67 @@ export class SandboxVolume {
         throw e instanceof PlatinumTimeoutError && Date.now() >= deadline ? late() : e;
       }
     };
-    const send = (base: string) => within((timeoutMs) => this.client.request<Response>('DELETE', base, undefined,
+    const send = (base: string) => within((timeoutMs) => this.client.requestUnless<Response>(detachGoesOn, 'DELETE', base,
       { query: { commit: String(commit) }, timeoutMs, rawResponse: true }));
-    let res = await send(this.base);
-    if (res.status !== 202) return await res.json() as DetachResult;
-    // A 202 is the detach still running, and the mount says when it is over.
-    // The DELETE is not repeated meanwhile: an older API answers that one by
-    // ending the mount with its last writes still on their way.
+    const look = (base: string) => within((timeoutMs) => this.client.request<VolumeMount>('GET', base, undefined, { timeoutMs }));
+    const pause = () => sleep(Math.max(0, Math.min(DETACH_POLL_MS, deadline - Date.now())));
     let first: VolumeMount | undefined;
     let since: string | undefined;
     let note: string | undefined;
+    // Lost: its host does not answer, and may still hold the last writes. A
+    // DELETE now would end the mount without them.
+    const runs = (now: VolumeMount): boolean => {
+      // A later start of the sandbox mounted it anew: that mount holds writes
+      // made after this call, so it is not the caller's to end.
+      if (first && now.generation !== first.generation) {
+        throw new ConflictError(409, { mount: now, command_id: commandId }, `DELETE ${this.base}: the sandbox started again before the detach was over, and the volume is mounted in it; detach it again if it should go`, 'detach_interrupted');
+      }
+      return now.state === 'unmounting' || now.state === 'lost';
+    };
+    // A 202, and a 503 that says so, are the detach still running, and the
+    // mount says when it is over. The DELETE is not repeated meanwhile: an older
+    // API answers that one by ending the mount with its last writes still on
+    // their way.
+    let base = this.base;
+    let sent = false;
+    let refused = 0;
     try {
-      do {
-        const running = await res.json() as { mount: VolumeMount; command_id: string; started_at?: string; note?: string };
-        commandId = running.command_id;
-        if (!first) { first = running.mount; since = running.started_at; }
-        note = running.note;
-        const { base } = new SandboxVolume(this.client, this.sandboxId, first.id);
-        let now = running.mount;
-        do {
-          await sleep(Math.max(0, Math.min(DETACH_POLL_MS, deadline - Date.now())));
-          now = await within((timeoutMs) => this.client.request<VolumeMount>('GET', base, undefined, { timeoutMs }));
-          // Lost: its host does not answer, and may still hold the last writes.
-          // A DELETE now would end the mount without them.
-        } while ((now.state === 'unmounting' || now.state === 'lost') && now.generation === first.generation);
-        // A later start of the sandbox mounted it anew: that mount holds writes
-        // made after this call, so it is not the caller's to end.
-        if (now.generation !== first.generation) {
-          throw new ConflictError(409, { mount: now, command_id: commandId }, `DELETE ${this.base}: the sandbox started again before the detach was over, and the volume is mounted in it; detach it again if it should go`, 'detach_interrupted');
+      for (;;) {
+        try {
+          const res = await send(base);
+          sent = true;
+          const answer = await res.json() as DetachResult & { mount: VolumeMount; command_id: string; started_at?: string };
+          if (res.status !== 202 && (!first || answer.commit)) return answer;
+          note = answer.note;
+          if (res.status !== 202) break;
+          commandId = answer.command_id;
+          if (!first) { first = answer.mount; since = answer.started_at; }
+        } catch (e) {
+          if (!detachGoesOn(e)) throw e;
+          sent = true;
+          const now = await look(base);
+          if (!runs(now)) {
+            // No detach runs: a refusal like any other, retried as the client does.
+            if (refused++ >= this.client.retries) throw e;
+            await pause();
+            continue;
+          }
+          first ??= now;
         }
+        base = new SandboxVolume(this.client, this.sandboxId, first.id).base;
+        do await pause(); while (runs(await look(base)));
         // Mounted again: once more, to finish it or to say why.
-        res = await send(base);
-      } while (res.status === 202);
-      const ended = await res.json() as DetachResult;
-      if (ended.commit) return ended;
-      note = ended.note;
+      }
     } catch (e) {
       // Only the mount is out. A sandbox that is gone says nothing about it.
-      if (!(e instanceof NotFoundError) || e.code !== 'mount_not_found') throw e;
+      if (!sent || !(e instanceof NotFoundError) || e.code !== 'mount_not_found') throw e;
     }
-    return { commit: commit ? await this.detachCommit(first!, since, deadline) : null, ...(note === undefined ? {} : { note }) };
+    return { commit: commit && first ? await this.detachCommit(first, since, deadline) : null, ...(note === undefined ? {} : { note }) };
   }
 
   /**
    * The commit a detach that outlived its request made: this mount's newest
-   * one, if it was made since the detach began (`since`; an API that does not
+   * one, if it was made since the detach began (`since`; when the API did not
    * say: unless the mount already had it when the detach was under way). Null
    * when there is none, or when the time left or the key does not let it be read.
    */
@@ -2102,6 +2118,13 @@ export class SandboxVolume {
       throw e;
     }
   }
+}
+
+/** A detach's 503 that says the detach carries on by itself (its host is lost,
+ *  or it ended half done). One without `retryable` is an error like any other. */
+function detachGoesOn(e: unknown): boolean {
+  return e instanceof PlatinumError && e.status === 503 && e.code === 'unavailable'
+    && (e.body as { retryable?: unknown } | null)?.retryable === true;
 }
 
 /** How long attach keeps retrying a refused (429/503) or dropped request. */

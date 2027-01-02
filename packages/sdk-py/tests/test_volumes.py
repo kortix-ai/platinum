@@ -365,6 +365,52 @@ def test_detach_keeps_the_note_of_the_last_answer(detach):
     assert r["commit"]["commit_id"] == "vc_3" and r["note"] == note
 
 
+#: The detach goes on by itself: its host is lost, or it ended half done.
+_GOES_ON = (503, {"code": "unavailable", "error": "the detach goes on by itself", "retryable": True, "retry_after": 0})
+
+
+def _deletes(calls):
+    return len([c for c in calls if c.startswith("DELETE")])
+
+
+def test_detach_503_that_says_it_goes_on_is_followed_like_a_202(detach):
+    r, calls = detach([_GOES_ON, "lost", "lost", "unmounting", _GONE, _HISTORY, _READ])
+    look = "GET sandboxes/sbx_1/volumes/vm_1"
+    assert r["commit"]["commit_id"] == "vc_3"
+    assert calls[:5] == ["DELETE sandboxes/sbx_1/volumes/%2Fdata?commit=true", "GET sandboxes/sbx_1/volumes/%2Fdata",
+                         look, look, look]
+    # The one sent after the wait, as well.
+    r, calls = detach([_DETACHING, "mounted", _GOES_ON, "unmounting", "unmounting", _GONE, _HISTORY, _READ])
+    assert r["commit"]["commit_id"] == "vc_3" and _deletes(calls) == 2
+
+
+def test_detach_after_such_a_503_names_only_a_commit_the_mount_got_later(detach):
+    saved = (200, {**_LEAVING, "last_commit_id": "vc_3"})
+    assert detach([_GOES_ON, saved, _GONE, _HISTORY, _READ])[0] == {"commit": None}
+    # Over before the first look: nothing tells which commit was its own.
+    r, calls = detach([_GOES_ON, _GONE])
+    assert r == {"commit": None} and len(calls) == 2
+
+
+def test_detach_after_such_a_503_ends_the_wait_as_after_a_202(detach):
+    e, calls = detach([_GOES_ON, "unmounting", (200, {**_LEAVING, "state": "mounted", "generation": 3})])
+    assert isinstance(e, ConflictError) and e.code == "detach_interrupted" and _deletes(calls) == 1
+    e, _ = detach([_GOES_ON, (404, {"code": "sandbox_not_found", "error": "no"})])
+    assert isinstance(e, NotFoundError) and e.code == "sandbox_not_found"
+    e, calls = detach([_GOES_ON, "lost"], timeout=0.05)
+    assert isinstance(e, PlatinumTimeoutError) and _deletes(calls) == 1
+
+
+def test_detach_503_without_a_detach_that_runs_stays_an_error(detach):
+    # No object storage: not marked retryable. The client's own retries, then the error.
+    e, calls = detach([(503, {"code": "unavailable", "error": "volumes need object storage"})])
+    assert e.status == 503 and _deletes(calls) == len(calls)
+    # The mount is there as before: sent again as often as the client retries.
+    e, calls = detach([_GOES_ON, "mounted"] * 4)
+    assert e.status == 503 and _deletes(calls) == 4
+    assert detach([_GOES_ON, "mounted", (200, {"commit": None})])[0] == {"commit": None}
+
+
 def test_detach_sends_nothing_past_the_callers_timeout_and_no_request_outlasts_it(detach, monkeypatch):
     clock, waits = [1000.0], []
 
