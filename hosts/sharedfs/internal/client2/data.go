@@ -132,8 +132,10 @@ type fileData struct {
 	// an append publish whose response never came (timeout): it may have
 	// committed. It is resent with the SAME request id before anything else,
 	// so metad's idempotency record decides; unkLen = appendBuf bytes it held.
-	unk    *wire2.Req
-	unkLen int
+	// unkFinal: from then on it is not done any more.
+	unk      *wire2.Req
+	unkLen   int
+	unkFinal time.Time
 	// a save whose answer never came, of changes that have their place in the
 	// file: asked for again in the same way (unsure.go)
 	doubt *sentSave
@@ -1396,6 +1398,7 @@ func (fd *fileData) appendRound() syscall.Errno {
 	var r *wire2.Resp
 	var errno syscall.Errno
 	done, e := c.shared(c.parentOf(fd.ino), fd.ino)
+	at := time.Now()
 	if e == 0 {
 		r, errno = c.call(req)
 		done()
@@ -1415,7 +1418,7 @@ func (fd *fileData) appendRound() syscall.Errno {
 		// fresh id could apply it twice. Resent with the same id before
 		// anything else (resolveUnknown); metad's record decides.
 		cp := req
-		fd.unk, fd.unkLen = &cp, alen
+		fd.unk, fd.unkLen, fd.unkFinal = &cp, alen, c.final(at)
 		c.logf("append ino=%d: outcome unknown (%v, %s); will resend request %d", fd.ino, errno, detail(r), req.ID)
 		return errno
 	case errno == syscall.EFBIG:
@@ -2044,6 +2047,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		if mergeFull {
 			req.BaseVer = fd.ver
 		}
+		at := time.Now()
 		r, errno = c.call(req)
 		done()
 		switch {
@@ -2053,7 +2057,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 			return fd.forgotten(&req, "a save", r)
 		case fd.appendOnly && unsure(r, errno, false):
 			cp := req
-			fd.unk, fd.unkLen = &cp, len(fd.appendBuf)
+			fd.unk, fd.unkLen, fd.unkFinal = &cp, len(fd.appendBuf), c.final(at)
 			c.logf("publish ino=%d: outcome unknown (%v, %s); will resend request %d", fd.ino, errno, detail(r), req.ID)
 			return errno
 		case unsure(r, errno, false):
@@ -2304,7 +2308,8 @@ func (fd *fileData) forgotten(req *wire2.Req, what string, r *wire2.Resp) syscal
 // what was appended since. ESTALE: it never committed (a committed request
 // would have returned its stored result). Nothing else is done to the file
 // before: a write or a truncate made meanwhile would count as a part of the
-// append, and go when that turns out to be committed. fd.mu held.
+// append, and go when that turns out to be committed. Once the file is closed it is
+// only asked for, and not done now. fd.mu held.
 func (fd *fileData) resolveUnknown() syscall.Errno {
 	if fd.doubt != nil {
 		return fd.resolveSave()
@@ -2317,8 +2322,15 @@ func (fd *fileData) resolveUnknown() syscall.Errno {
 	if e != 0 {
 		return e
 	}
-	r, errno := c.call(*fd.unk)
+	q, ask, at := *fd.unk, fd.writers == 0, time.Now()
+	if ask { // its close has failed: as for a save (unsure.go)
+		q = onlyIfDone(q)
+	}
+	r, errno := c.call(q)
 	done()
+	if !ask {
+		fd.unkFinal = c.final(at)
+	}
 	if forgot(r) {
 		return fd.forgotten(fd.unk, fmt.Sprintf("%d appended bytes", fd.unkLen), r)
 	}
@@ -2331,6 +2343,9 @@ func (fd *fileData) resolveUnknown() syscall.Errno {
 	case syscall.ESTALE, syscall.EFBIG:
 		// never committed (a committed request returns its stored
 		// result): the bytes are still pending and go out again
+		if ask && r != nil && r.Resent && at.Before(fd.unkFinal) {
+			return syscall.ETIMEDOUT // but it may still be
+		}
 		fd.unk = nil
 		return 0
 	case syscall.ENOENT:

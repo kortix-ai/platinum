@@ -390,7 +390,7 @@ func TestAnAppendIsNotAskedForForEver(t *testing.T) {
 			var asked atomic.Int64 // since the close
 			var closed atomic.Bool
 			tap.onCall(func(q *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
-				if q.Op != wire2.OAppend {
+				if q.Op != wire2.OAppend && q.Op != wire2.OPublish { // once it is closed it is only asked for
 					return send()
 				}
 				if !closed.Load() {
