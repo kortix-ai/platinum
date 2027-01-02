@@ -118,6 +118,17 @@ func TestFUSEATruncateOfAFileThatCannotBeSaved(t *testing.T) {
 	both("before\x00")
 
 	putFile(t, fault, nil)
+	if err := os.Truncate(here, 3); err == nil {
+		t.Fatal("the truncate says that it has saved")
+	}
+	putFile(t, there, []byte("their longer one"))
+	os.Remove(fault)
+	if err := writeAt(t, here, "next", 6); err != nil {
+		t.Fatal(err)
+	}
+	both("their nexter one")
+
+	putFile(t, fault, nil)
 	if writeAt(t, here, "ours", 0) == nil {
 		t.Fatal("the close says that it has saved")
 	}

@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/hanwen/go-fuse/v2/fuse"
+
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
 )
 
@@ -446,5 +448,75 @@ func TestAnAppendOfAClosedFileIsDoneAfterItWasAskedFor(t *testing.T) {
 	}
 	if got := readAll(t, r, "f"); string(got) != "before;mine;next;" {
 		t.Errorf("the file has %q", got)
+	}
+}
+
+// The service has never had the append of a file that is closed by now, and can
+// still get it for a while. What a program there does to the file next waits until
+// then, and does not fail. The append comes before it, or is given up if the other
+// mount has saved the file.
+func TestWhatComesAfterAnAppendWithoutAnAnswer(t *testing.T) {
+	t.Parallel()
+	for _, cut := range []bool{false, true} {
+		for _, theirs := range []bool{false, true} {
+			t.Run(fmt.Sprintf("a truncate by path: %v, the other mount saves: %v", cut, theirs), func(t *testing.T) {
+				t.Parallel()
+				r, _, _ := realPair(t, nil)
+				var tap *callTap
+				a := mkLeases(t, r, "a", false, func(c *Client) {
+					tap = newCallTap(c)
+					c.cfg.ReqTimeout = 600 * time.Millisecond
+				})
+				ino := create(t, r, "f")
+				writeAll(t, r, ino, 0, []byte("before;"))
+				program := func(c *Client, s string) syscall.Errno {
+					f, errno := c.OpenName(wire2.RootIno, "f", true)
+					if errno != 0 {
+						t.Fatalf("open: %v", errno)
+					}
+					if _, err := f.fd.appendWrite([]byte(s)); err != nil {
+						t.Fatal(err)
+					}
+					return f.Close()
+				}
+				tap.onCall(func(q *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
+					if q.Op == wire2.OAppend {
+						q.First.Note(a.knownHead()) // it was sent
+						return nil, syscall.ETIMEDOUT
+					}
+					return send()
+				})
+				if errno := program(a, "mine;"); errno != syscall.ETIMEDOUT {
+					t.Fatalf("a close without an answer: %v", errno)
+				}
+				tap.onCall(func(q *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
+					return send()
+				})
+				want := "before;mine;"
+				if theirs {
+					want = "before;there;"
+					if errno := program(r, "there;"); errno != 0 {
+						t.Fatal(errno)
+					}
+				}
+				if cut {
+					want = want[:9]
+					sa := &fuse.SetAttrIn{SetAttrInCommon: fuse.SetAttrInCommon{Valid: fuse.FATTR_SIZE, Size: 9}}
+					if errno := (&node{c: a, ino: ino}).Setattr(bg, nil, sa, &fuse.AttrOut{}); errno != 0 {
+						t.Fatalf("the truncate: %v", errno)
+					}
+				} else {
+					want += "next;"
+					if errno := program(a, "next;"); errno != 0 {
+						t.Fatal(errno)
+					}
+				}
+				for _, c := range []*Client{a, r} {
+					if got := readAll(t, c, "f"); string(got) != want {
+						t.Errorf("%s reads %q, want %q", c.cfg.ID, got, want)
+					}
+				}
+			})
+		}
 	}
 }
