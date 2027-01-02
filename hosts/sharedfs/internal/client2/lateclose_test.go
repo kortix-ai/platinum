@@ -957,23 +957,27 @@ func TestACloseThatWaitedForAnothersAppend(t *testing.T) {
 }
 
 // A program puts a copy of a file into an empty one. Another one that has it open closes
-// it, and has changed nothing. What is unsaved is the first one's, and not late.
+// it, which fails, and has changed nothing. What is unsaved is the first one's, and not
+// late.
 func TestACopyIsNotLate(t *testing.T) {
 	t.Parallel()
 	x := newLateRig(t)
 	want := digits(3<<20 + 5000)
-	from, to := x.file(want), x.file([]byte("x"))
+	from, to := x.file(want), x.file(nil)
 	open := func(name string) *handle {
 		in, errno := x.a.lookup(x.dir, name)
 		x.must("lookup", errno)
 		return openH(t, x.a, in.Ino)
 	}
 	src, dst, other := open(from), open(to), open(to)
-	x.edit(dst, edit{"cut", 0, nil})
-	x.must("the save of the empty file", x.save(dst.fd))
 	if n, ok := cfrClone(src, dst, 0, 0, 1<<30); !ok || int(n) != len(want) {
 		t.Fatalf("the copy: %d bytes, %v", n, ok)
 	}
+	x.failing("no room")
+	if errno := other.Flush(bg); errno != syscall.ENOSPC {
+		t.Fatalf("the close: %v", errno)
+	}
+	x.failing("")
 	other.Release(bg)
 	x.must("the other mount's close", x.program(x.b, to, edit{"append", 0, []byte("theirs")}))
 	x.must("the close", dst.Flush(bg))
@@ -1029,7 +1033,8 @@ func TestSomebodyComesBeforeTheRelease(t *testing.T) {
 		defer fd.mu.Unlock()
 		fd.mergeWait()
 	}
-	round := func(x *lateRig, name string, fd *fileData) { // and a round of appends that runs again
+	syncs := func(x *lateRig, name string, fd *fileData) { fd.publish() } // any save, of a program that has changed nothing
+	round := func(x *lateRig, name string, fd *fileData) {                // and a round of appends that runs again
 		fd.mu.Lock()
 		defer fd.mu.Unlock()
 		fd.appendRound()
@@ -1052,6 +1057,7 @@ func TestSomebodyComesBeforeTheRelease(t *testing.T) {
 		{"reads", 5000, "append", "no room", syscall.ENOSPC, reads, false}, {"reads", 2<<20 + 5000, "append", "no room", syscall.ENOSPC, reads, false},
 		{"reads", 5000, "append", "it does not get there", syscall.ETIMEDOUT, reads, false}, {"reads", 2<<20 + 5000, "append", "it does not get there", syscall.ETIMEDOUT, reads, false},
 		{"waits", 2<<20 + 5000, "in place", "it does not get there", syscall.ETIMEDOUT, waits, false}, {"appends", 5000, "append", "no room", syscall.ENOSPC, round, false},
+		{"syncs", 5000, "in place", "no room", syscall.ENOSPC, syncs, false}, {"syncs", 2<<20 + 5000, "in place", "no room", syscall.ENOSPC, syncs, false},
 		{"saves", (mergeKick + 1) << 20, "in place", "no room", syscall.ENOSPC, saves, false}, {"saves after it", (mergeKick + 1) << 20, "in place", "no room", syscall.ENOSPC, saves, true},
 	} {
 		t.Run(fmt.Sprintf("%s, %d bytes, %s, %s", c.who, c.size, c.kind, c.fail), func(t *testing.T) {
