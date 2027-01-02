@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-projects",
   "pr": 5624,
-  "commit": "d0be0c0f85a34475945843033fcf36e89b9ff0a6",
+  "commit": "aa1cd2dc54e57cbf3443136053ac42b01d570d89",
   "claim": "Apps can be put in a project, and one call deploys those that wait for an edit, from the API, SDK, command line and MCP. Variables that a project shares are read everywhere and cannot be written yet.",
   "metrics": [
     {
@@ -89,6 +89,14 @@
       "without_change": "without rekey/kinds/projectEnv.ts: 4 pass, 2 fail, the variables that a project shares are not sealed again"
     },
     {
+      "id": "apps/api/src/apps/git.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/apps/git.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the code of 73e15c0cf7, which took the newest commit of a branch that the app had not got to: 22 pass, 1 fail, a project is deployed with the commits its apps have"
+    },
+    {
       "id": "packages/cli/test/app-project.test.ts",
       "kind": "unit",
       "command": "cd packages/cli && bun test ./test/app-project.test.ts",
@@ -116,9 +124,9 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "d0be0c0f85a34475945843033fcf36e89b9ff0a6",
+      "commit": "aa1cd2dc54e57cbf3443136053ac42b01d570d89",
       "result": "pass",
-      "detail": "5 of 5 passed: the first in 45.3 s, of which most is switching Apps on, the others in at most 1.4 s. The VM host was a stand-in, so no VM ran.",
+      "detail": "5 of 5 passed: the first in 45.4 s, of which most is switching Apps on, the others in at most 1.5 s. The VM host was a stand-in, so no VM ran.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.projects,apps.project_deploy,apps.cli_project,apps.sdk_ts_projects,apps.mcp_projects"
     }
   ],
