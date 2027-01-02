@@ -315,9 +315,8 @@ const patch = (id: string, body: Record<string, unknown>) => rig.call('PATCH', `
 const view = async (id: string) => (await rig.call('GET', `/${id}`)).body;
 
 dbTest('a minute in which one of its VMs says nothing of its CPU is kept as such, and no VM goes for it', async () => {
-  const a = await rig.create('web:1', 'v1', { autoscale: { min: 1, max: 3 }, replicas: 2 });
-  expect((await rig.ended(a.d)).status).toBe('live');
-  await rig.settled(a.id);
+  const a = await live({ replicas: 2 });
+  await rig.until('two VMs', async () => await serving(a.id) === 2);
   await cpu(a.id, 5);
   const [one] = await pg`SELECT sandbox_id AS id FROM app_vms WHERE app_id = ${a.id} ORDER BY id`;
   await pg`UPDATE sandboxes SET metadata = metadata - 'res' WHERE id = ${one!.id}`;
