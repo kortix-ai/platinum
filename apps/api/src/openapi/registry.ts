@@ -119,7 +119,7 @@ export const COMPONENTS: Record<string, JSON> = {
       build_env: { ...APP_ENV, description: 'The same, for their builds.' },
       apps: { type: 'array', description: 'By slug.', items: { type: 'object', properties: {
         id: { type: 'string' }, slug: { type: 'string' }, name: { type: ['string', 'null'] },
-        changes_not_deployed: { type: 'boolean', description: 'An edit of the app or of the project waits for its next release. Not in the list of projects.' },
+        changes_not_deployed: { type: 'boolean', description: 'An edit of the app or of the project waits for its next release. A changed time limit alone does not count. Not in the list of projects.' },
       }, required: ['id', 'slug', 'name'] } },
       created_at: { type: 'string', format: 'date-time' }, created_by: { type: ['string', 'null'] }, updated_at: { type: 'string', format: 'date-time' },
     },
@@ -3939,7 +3939,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'DELETE /v1/apps/{id}/alerts/{kind}': { '200': ref('AppAlert') },
   'GET /v1/apps/{id}': { '200': { type: 'object', description: 'The app, its latest releases and the VMs that serve it. It has more fields than the ones described here.', properties: {
     id: { type: 'string' }, slug: { type: 'string', description: 'Its name in its URL.' }, project_id: APP_PROJECT_ID,
-    changes_not_deployed: { type: 'boolean', description: 'An edit of the app or of its project waits for its next release.' },
+    changes_not_deployed: { type: 'boolean', description: 'An edit of the app or of its project waits for its next release. A changed time limit alone does not count.' },
     size: { type: ['object', 'null'], description: 'What each VM of its next release gets: its own cpu, ramMb and diskGb, and the platform\'s usual size for each of them that is null. Null for a static site, which has no VM.',
       properties: { cpu: { type: 'integer' }, ram_mb: { type: 'integer' }, disk_gb: { type: 'integer' } }, required: ['cpu', 'ram_mb', 'disk_gb'] },
     github_access: { ...ref('AppGithubAccess'), description: 'Absent for an app that is not built from a repository on GitHub.' },

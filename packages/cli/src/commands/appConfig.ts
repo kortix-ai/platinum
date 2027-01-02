@@ -13,6 +13,8 @@
 //   dockerfile = "Dockerfile"
 //   start_cmd = "node worker.js"     in place of the image's own command; both are run with sh -c
 //   release_cmd = "npm run migrate"  runs once a release, before it goes live
+//   start_timeout = 10         minutes it may take to start, 1-15; 0: the usual 3
+//   release_timeout = 20       minutes the release command may run, 1-30; 0: the usual 5
 //   volumes = ["uploads:/data", "assets:/srv/assets:ro"]    all of the app's; [] for none
 //   sleep = 15                 idle minutes before it sleeps; 0: always on
 //   access = "password"        "token", "public", or "none" for no address. The password itself is never here
@@ -33,6 +35,7 @@ const KEYS: Record<string, { flag: string; type: 'string' | 'number' | 'list' }>
   name: { flag: 'app', type: 'string' }, port: { flag: 'port', type: 'number' }, extra_port: { flag: 'extra-port', type: 'string' }, health_path: { flag: 'health-path', type: 'string' }, health_cmd: { flag: 'health-cmd', type: 'string' },
   cpu: { flag: 'cpu', type: 'number' }, ram: { flag: 'ram', type: 'number' }, replicas: { flag: 'replicas', type: 'number' }, region: { flag: 'region', type: 'string' }, dockerfile: { flag: 'dockerfile', type: 'string' },
   start_cmd: { flag: 'start-cmd', type: 'string' }, release_cmd: { flag: 'release-cmd', type: 'string' },
+  start_timeout: { flag: 'start-timeout', type: 'number' }, release_timeout: { flag: 'release-timeout', type: 'number' },
   volumes: { flag: 'volume', type: 'list' }, sleep: { flag: 'sleep-after', type: 'number' }, access: { flag: 'access', type: 'string' },
 };
 const TYPES = { string: 'must be text, in quotes', number: 'must be a whole number, without quotes', list: 'must be a list of texts, like ["uploads:/data"]' };
