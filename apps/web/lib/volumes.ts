@@ -318,23 +318,57 @@ export type VolApi = {
   put: (p: string, raw: any, o?: any) => Promise<any>;
 };
 
+/**
+ * Runs fn over items, width at a time. After a failure no new item starts, and
+ * the ones in flight finish before the first error is thrown, so a caller that
+ * plans again sees every block that did land.
+ */
 async function pool<T>(items: T[], width: number, fn: (it: T) => Promise<void>): Promise<void> {
   let next = 0;
-  const run = async () => { while (next < items.length) { const i = next++; await fn(items[i]); } };
+  const failed: unknown[] = [];
+  const run = async () => {
+    while (next < items.length && !failed.length) {
+      const i = next++;
+      try { await fn(items[i]); } catch (e) { failed.push(e); }
+    }
+  };
   await Promise.all(Array.from({ length: Math.min(width, items.length) }, run));
+  if (failed.length) throw failed[0];
 }
 
+/** The gateway no longer has the plan: it restarted, or the plan lapsed. Not one that another call committed. */
+const planLost = (e: any) => e?.status === 404 && e?.body?.code === 'not_found' && e.body.committed !== true;
+
 /**
- * One plan → blocks → commit round. Only the blocks the server says it is
- * missing are sent; a re-upload of known bytes sends none. Throws the API error
- * (err.body carries `code`, `paths`, `missing`).
+ * Plan → blocks → commit. Only the blocks the server says it is missing are
+ * sent; a re-upload of known bytes sends none. The gateway keeps a plan in its
+ * memory, so a restart loses it with the upload under way: that one is planned
+ * again, and the blocks already stored are not sent twice. As often as a plan
+ * has less left to send than the one before, and three times without that, as
+ * the SDKs do. Throws the API error (err.body carries `code`, `paths`,
+ * `missing`).
  */
 export async function uploadPlan(
   api: VolApi, vol: string, items: HashedItem[], dirs: string[], overwrite: boolean,
   onProgress?: (p: UploadPhase) => void,
 ): Promise<any> {
+  let left = Infinity;
+  for (let stale = 0; ;) {
+    const plan = await planUpload(api, vol, items, dirs, overwrite, onProgress);
+    const missing = plan?.missing?.length ?? 0;
+    stale = missing < left ? 0 : stale + 1;
+    left = missing;
+    try {
+      return await sendPlan(api, vol, plan, items, onProgress);
+    } catch (e) {
+      if (!planLost(e) || stale >= 3) throw e;
+    }
+  }
+}
+
+async function planUpload(api: VolApi, vol: string, items: HashedItem[], dirs: string[], overwrite: boolean, onProgress?: (p: UploadPhase) => void): Promise<any> {
   onProgress?.({ phase: 'planning', done: 0, total: items.length });
-  const plan = await api.post(volPath(vol, '/files/upload'), {
+  return api.post(volPath(vol, '/files/upload'), {
     overwrite,
     files: items.map(it => ({
       path: it.path, size: it.file.size, mode: 420,
@@ -343,6 +377,10 @@ export async function uploadPlan(
     })),
     dirs,
   }, { quiet: true });
+}
+
+/** The missing blocks of one plan, then its commit. */
+async function sendPlan(api: VolApi, vol: string, plan: any, items: HashedItem[], onProgress?: (p: UploadPhase) => void): Promise<any> {
   // First location of each sha; the same bytes in two files upload once.
   const where = new Map<string, { file: Blob; index: number }>();
   for (const it of items) it.blocks.forEach((sha, index) => { if (!where.has(sha)) where.set(sha, { file: it.file, index }); });
