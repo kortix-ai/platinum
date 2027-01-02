@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-autoscale-range",
   "pr": 5621,
-  "commit": "1e175b4dbdaef6e791d1a842918cf18b23c2f2e4",
+  "commit": "d2a948c2251a99db01e6808237ff4bb835fb54ee",
   "claim": "An app takes a range of VMs and a CPU target, from the API, the TypeScript SDK, the command line, MCP and the dashboard, and the platform keeps as many VMs as its CPU load needs.",
   "metrics": [
     {
@@ -171,16 +171,16 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "1e175b4dbdaef6e791d1a842918cf18b23c2f2e4",
+      "commit": "d2a948c2251a99db01e6808237ff4bb835fb54ee",
       "result": "pass",
-      "detail": "4 of 4 checks passed, run 20270102T030540-fc6ecf: apps.autoscale_range (45.4 s), apps.cli_set_replicas_range, apps.sdk_ts_autoscale, apps.mcp_autoscale. The head after it adds this file, and nothing else.",
+      "detail": "4 of 4 checks passed, run 20270102T091633-78b7d9: apps.autoscale_range (45.8 s), apps.cli_set_replicas_range, apps.sdk_ts_autoscale, apps.mcp_autoscale. The head after it merges main, which changes no file, and adds this file.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.autoscale_range,apps.sdk_ts_autoscale,apps.cli_set_replicas_range,apps.mcp_autoscale"
     }
   ],
   "not_measured": [
     {
-      "what": "more and fewer VMs on real VMs, on this head",
-      "why": "the build machine has no VM host. It was run on real VMs on the head of #5264, whose code this is, moved onto main"
+      "what": "more and fewer VMs on real VMs, as a number of this file",
+      "why": "it was run on real VMs on the head of #5264, whose code this is, moved onto main. A run on this head was started after this file was written: its result is in the PR"
     },
     {
       "what": "web.apps_pages on this head",
