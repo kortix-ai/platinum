@@ -706,7 +706,9 @@ func (c *Client) askLock(ctx context.Context, k lockKey, q wire2.ReqL, deadline 
 		if a.errno == syscall.EINTR {
 			a = <-got
 		}
-		if a.r == nil { // its time is up, but it may have been granted
+		// It may have been granted although its time is up, or a copy of it was
+		// refused. With nothing else locked there the owner loses nothing by it.
+		if a.r == nil || a.r.Resent && a.errno != 0 && len(c.hasLocked(k, q.LockStart, q.LockLen)) == 0 {
 			c.owe(k, end)
 		}
 		return a.r, a.errno
