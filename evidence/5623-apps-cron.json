@@ -2,44 +2,25 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-cron",
   "pr": 5623,
-  "commit": "4265c500209171385d0c19691f9f5b2d65298feb",
+  "commit": "0d2429c1c6eedb25125f3d2fd5fd8b288478aa8a",
   "claim": "An app runs a command on a schedule, each time in a VM of its own, set from the API, the command line, platinum.toml, the TypeScript SDK or MCP.",
   "metrics": [
     {
-      "name": "ways to have an app run a command on a schedule",
-      "unit": "ways",
+      "name": "live checks of cron jobs that pass: API, command line, TypeScript SDK, MCP",
+      "unit": "checks",
       "before": 0,
-      "after": 1,
-      "n": 6,
+      "after": 4,
+      "n": 4,
       "where": "local",
-      "source": "Measured in #5316 on the head it had then: the 6 tests of apps/api/src/api/apps.crons.int.test.ts, on real Postgres. Before: the code of #5300, which has no address to make a job"
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cron,apps.cli_cron,apps.sdk_ts_crons,apps.mcp_crons. A control plane with Postgres 17, its host and VMs played by apps/api/src/apps/standInHost.fixture.ts. After: run 20270102T003207-bffc1b. Before: the sources of main 77b64e608c with the same four checks, run 20270102T004129-13edd6"
     },
     {
-      "name": "time from when a job was due to its command being sent",
-      "unit": "s",
-      "before": null,
-      "after": 10.1,
-      "n": 2,
+      "name": "fixes of how a run is held that, undone alone, make a test fail",
+      "unit": "fixes",
+      "after": 13,
+      "n": 13,
       "where": "local",
-      "source": "Measured in #5316 on the head it had then: two runs by schedule on a real VM, app_cron_runs.scheduled_at and sent_at, in a test setup of one control plane and one VM host"
-    },
-    {
-      "name": "ways to set a cron job without calling the API by hand",
-      "unit": "ways",
-      "before": 0,
-      "after": 2,
-      "n": 7,
-      "where": "local",
-      "source": "Measured in #5317 on the head it had then: the 7 tests of packages/cli/test/app-cron.test.ts: pt app cron, and [[cron]] in platinum.toml. Before: the code of the API PR, where all 7 fail"
-    },
-    {
-      "name": "clients with cron jobs, of the SDK and MCP",
-      "unit": "clients",
-      "before": 0,
-      "after": 2,
-      "n": 2,
-      "where": "local",
-      "source": "Measured in #5318 on the head it had then: packages/sdk-ts/test/apps-crons.test.ts and packages/mcp/test/appCronTools.test.ts. Before: the code of the API PR, where they fail"
+      "source": "each of 13 fixes in apps/api/src/apps/cron.ts and apps/api/src/api/appCrons.ts undone in a copy of the sources, then bun test ./src/apps/cron.int.test.ts or ./src/api/apps.crons.int.test.ts"
     }
   ],
   "tests": [
@@ -49,15 +30,7 @@
       "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cron",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the sources of the server part alone: HTTP 404, want 400 bad_schedule"
-    },
-    {
-      "id": "apps/api/src/api/apps.crons.int.test.ts",
-      "kind": "integration",
-      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/api/apps.crons.int.test.ts",
-      "result": "pass",
-      "fails_without_change": true,
-      "without_change": "with the sources of the server part alone: 0 pass, 6 fail; every address of a job answers 404"
+      "without_change": "with the control plane and clients of main 77b64e608c: HTTP 404, want 400 bad_schedule"
     },
     {
       "id": "verify/giga/checks_apps_cron_cli.py::apps.cli_cron",
@@ -65,15 +38,7 @@
       "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_cron",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the sources of the server part alone: GET /v1/apps/ID/crons is a 404, no such route"
-    },
-    {
-      "id": "packages/cli/test/app-cron.test.ts",
-      "kind": "unit",
-      "command": "cd packages/cli && bun test ./test/app-cron.test.ts",
-      "result": "pass",
-      "fails_without_change": true,
-      "without_change": "with the sources of the server part alone: 0 pass, 7 fail"
+      "without_change": "with the control plane and clients of main 77b64e608c: GET /v1/apps/ID/crons answers 404, no such route"
     },
     {
       "id": "verify/giga/checks_apps_cron_clients.py::apps.sdk_ts_crons",
@@ -81,7 +46,7 @@
       "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_crons",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the sources of the server part alone: the script exits 1, for apps.crons is undefined"
+      "without_change": "with the control plane and clients of main 77b64e608c: the script exits 1, for apps.crons is undefined"
     },
     {
       "id": "verify/giga/checks_apps_cron_clients.py::apps.mcp_crons",
@@ -89,43 +54,64 @@
       "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.mcp_crons",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the sources of the server part alone: the tool app_cron_set is not found"
+      "without_change": "with the control plane and clients of main 77b64e608c: Tool app_cron_set not found"
+    },
+    {
+      "id": "apps/api/src/apps/cron.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:55731/t_cron bun test ./src/apps/cron.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the host's word not waited for: 15 pass, 9 fail; with the job's command read as the run starts: the run has the edited command, 1 fails"
+    },
+    {
+      "id": "apps/api/src/api/apps.crons.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:55731/t_crons bun test ./src/api/apps.crons.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the edit made on the job as it was first read: 7 pass, 1 fails"
+    },
+    {
+      "id": "packages/cli/test/app-cron.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test ./test/app-cron.test.ts",
+      "result": "pass",
+      "fails_without_change": false
     },
     {
       "id": "packages/sdk-ts/test/apps-crons.test.ts",
       "kind": "unit",
       "command": "cd packages/sdk-ts && bun test ./test/apps-crons.test.ts",
       "result": "pass",
-      "fails_without_change": true,
-      "without_change": "with the sources of the server part alone: 0 pass, 2 fail"
+      "fails_without_change": false
     },
     {
       "id": "packages/mcp/test/appCronTools.test.ts",
       "kind": "unit",
       "command": "cd packages/mcp && bun test ./test/appCronTools.test.ts",
       "result": "pass",
-      "fails_without_change": true,
-      "without_change": "with the sources of the server part alone: 0 pass, 3 fail"
+      "fails_without_change": false
     }
   ],
   "eval": [
     {
       "kind": "giga",
-      "commit": "4265c500209171385d0c19691f9f5b2d65298feb",
+      "commit": "0d2429c1c6eedb25125f3d2fd5fd8b288478aa8a",
       "result": "pass",
-      "detail": "4 of 4 passed: apps.cron in 125.8 s, the others in 45 to 47 s each. A stand-in answered for the VM host.",
+      "detail": "4 of 4 passed: apps.cron in 81.6 s, the others, which start no VM, in 0.1 to 1.2 s. A stand-in answered for the VM host.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cron,apps.cli_cron,apps.sdk_ts_crons,apps.mcp_crons"
     }
   ],
   "not_measured": [
     {
       "what": "a job on a real VM, on this head",
-      "why": "the build machine has no VM host. Six whole jobs were run on real VMs on the head of #5316, whose code this is, moved onto main"
+      "why": "the build machine has no VM host. Six whole jobs were run on real VMs on the head of #5316, before the changes to how a run is held"
     },
     {
       "what": "pre-prod gate run on this head",
       "why": "the release gate runs on staging's head after the merge, and runs the live checks named in tests"
     }
   ],
-  "rollback": "Revert a commit. The jobs that exist go on running until they are deleted; to stop them all, revert the server part as well."
+  "rollback": "Revert the commit. No job runs any more, a VM under way ends with its own lifetime, and the two tables stay, unread."
 }

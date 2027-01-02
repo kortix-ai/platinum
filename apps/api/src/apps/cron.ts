@@ -29,6 +29,7 @@
 // The database's clock says what is late, not this process's.
 import { and, desc, eq, isNotNull, isNull, ne, notInArray, sql, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
+import type { AuthCtx } from '../auth';
 import { appsEnabled, cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { dbGlobal } from '../db/global';
@@ -84,9 +85,9 @@ async function mayNotSpend(orgId: string, by: string | null): Promise<string | n
   return no && (no.body.code === 'insufficient_credits' ? 'insufficient credits: add some under Billing' : no.body.error);
 }
 
-/** Run it from this release, or do not and say why; null: the app runs nothing now, which is not worth a row. */
+/** Run it from this release, or do not and say why; null: the app runs nothing now, which is not worth a row. `auth`: who asks, if not the schedule; what its key may not mount is thrown. */
 export type Verdict = { release: DeploymentRow } | { skip: string } | null;
-export async function verdict(cron: Pick<CronRow, 'orgId' | 'createdBy'>, app: AppRow | null): Promise<Verdict> {
+export async function verdict(cron: Pick<CronRow, 'orgId' | 'createdBy'>, app: AppRow | null, auth: AuthCtx | null = null): Promise<Verdict> {
   if (!app || app.deletedAt || app.stoppedAt || !appsEnabled(cron.orgId)) return null;
   const release = await liveRelease(app);
   if (release?.status !== 'live') return null;
@@ -96,9 +97,9 @@ export async function verdict(cron: Pick<CronRow, 'orgId' | 'createdBy'>, app: A
   const broke = await mayNotSpend(cron.orgId, cron.createdBy);
   if (broke) return { skip: broke };
   // The same question a deploy asks. A disk that one VM alone can write is the app's, and is never taken from it.
-  try { await admitAppVolumes(cron.orgId, null, releaseConfig(release, app).volumes); }
+  try { await admitAppVolumes(cron.orgId, auth, releaseConfig(release, app).volumes); }
   catch (e) {
-    if (!(e instanceof AppVolumeRefusal)) throw e;
+    if (!(e instanceof AppVolumeRefusal) || e.status === 403) throw e;
     return { skip: e.body.code === 'volume_not_shared' ? `volume ${e.body.volume} can be written by one VM only, and the app has it` : e.body.error };
   }
   return { release };
@@ -128,9 +129,9 @@ async function startRun(tx: Tx, cron: CronRow, at: Date, release: DeploymentRow,
   return { not: !open || open.status === 'running' ? STILL_RUNS : NOT_GONE };
 }
 
-/** Run it now for `by`, whatever its schedule says: the run, or why there is none. */
-export async function runNow(cron: CronRow, by: string | null): Promise<{ run: CronRunRow } | { not: string }> {
-  const v = await verdict({ orgId: cron.orgId, createdBy: by }, await appOf(cron.appId));
+/** Run it now for who asks, whatever its schedule says: the run, or why there is none. */
+export async function runNow(cron: CronRow, auth: AuthCtx): Promise<{ run: CronRunRow } | { not: string }> {
+  const by = auth.userId ?? null, v = await verdict({ orgId: cron.orgId, createdBy: by }, await appOf(cron.appId), auth);
   if (!v) return { not: 'the app is stopped, or has no live release' };
   if ('skip' in v) return { not: v.skip };
   return db.transaction(async (tx) => {

@@ -8,11 +8,11 @@ import { CronError } from '../cronExpr';
 import { db } from '../db/client';
 import { CRON, runNow } from '../apps/cron';
 import { nextCronTime } from '../apps/cronClock';
-import { PreviewRefused, lockApp } from '../apps/deploys';
+import { PreviewRefused, liveRelease, lockApp, releaseConfig } from '../apps/deploys';
 import { appCronRuns, appCrons, isSite } from '../apps/schema';
 import { spendRefusal } from '../apps/spend';
 import type { AppRow, CronRow, CronRunRow } from '../apps/state';
-import { AppVolumeRefusal, admitAppVolumes } from '../apps/volumes';
+import { AppVolumeRefusal, admitAppVolumes, volumeScopeRefusal } from '../apps/volumes';
 import { ReleaseCmdZ, gate, loadApp, refusals } from './apps';
 
 const Fields = {
@@ -64,7 +64,10 @@ const withCron = (c: any, work: (h: Here & { cron: CronRow }) => Promise<Respons
 });
 const record = (c: any, action: string, app: AppRow, metadata: Record<string, unknown>) => audit(c, action, { resourceType: 'app', resourceId: app.id, metadata, sync: true });
 
-/** Whether this caller may have the app run a command, which can read and write what the app mounts. Throws what refuses it. */
+/**
+ * Whether this caller may have the app run a command. It reads and writes what the live release mounts, which can be more
+ * than what the app is to mount from its next one on. Throws what refuses it.
+ */
 async function mayRun({ app, auth }: Here): Promise<void> {
   if (app.previewOf) throw new PreviewRefused();
   try { await admitAppVolumes(app.orgId, auth, app.volumes); }
@@ -72,6 +75,8 @@ async function mayRun({ app, auth }: Here): Promise<void> {
     if (!(e instanceof AppVolumeRefusal) || e.body.code !== 'volume_not_shared') throw e;
     throw new AppVolumeRefusal(409, { ...e.body, error: `a cron job runs in a VM of its own, and volume ${e.body.volume} can be written by one VM only, which is the app's` });
   }
+  const live = await liveRelease(app), refused = live && volumeScopeRefusal(auth, releaseConfig(live, app).volumes);
+  if (refused) throw refused;
 }
 
 /** When it is next due; a Response, if the schedule or the time zone cannot be read. */
@@ -157,7 +162,7 @@ export const runCron = (c: any): Promise<Response> => withCron(c, async (h) => {
   await mayRun(h);
   const spend = await spendRefusal(app.orgId, auth.userId ?? null);
   if (spend) return c.json(spend.body, spend.status);
-  const r = await runNow(cron, auth.userId ?? null);
+  const r = await runNow(cron, auth);
   if ('not' in r) return c.json({ error: r.not, code: 'cron_not_run' }, 409);
   await record(c, 'app.cron.run', app, { cron: cron.id, name: cron.name, run: r.run.id });
   return c.json(runView(r.run), 202);

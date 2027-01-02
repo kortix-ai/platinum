@@ -344,7 +344,7 @@ describe('a cron job', () => {
     const id = await job(a.id);
     await pg`UPDATE app_crons SET created_by = 'user_made' WHERE id = ${id}`;
     await beat();
-    await cron.runNow({ id, appId: a.id, orgId: rig.org, createdBy: 'user_made' } as any, 'user_asked');
+    await cron.runNow({ id, appId: a.id, orgId: rig.org, createdBy: 'user_made' } as any, { orgId: rig.org, role: 'org', apiKeyId: null, userId: 'user_asked' } as any);
     await cron.driveRuns();
     const vms = await pg`SELECT r.created_by, s.created_by AS vm FROM app_cron_runs r JOIN sandboxes s ON s.id = r.sandbox_id WHERE r.cron_id = ${id} ORDER BY r.id`;
     expect(vms.map((v) => [v.created_by, v.vm])).toEqual([['user_made', 'user_made'], ['user_asked', 'user_asked']]);

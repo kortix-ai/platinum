@@ -147,6 +147,24 @@ dbTest('a key that may not mount the app\'s volumes cannot have a command read t
   for (const a of [id, of]) await rig.call('DELETE', `/${a}`);
 });
 
+dbTest('a volume taken from the app is still mounted by its live release, and so still asks for its scope', async () => {
+  const a = await rig.create('nginx:1', 'v1');
+  expect((await rig.ended(a.d)).status).toBe('live');
+  const one = `${crons(a.id)}/${(await rig.call('POST', crons(a.id), JOB)).body.id}`;
+  await pg`UPDATE app_deployments SET config = jsonb_set(config, '{volumes}', ${pg.json({ '/data': { volume: 'vol_none' } })}) WHERE id = ${a.d}`;
+  const { appsRoute } = await import('./apps'), { loopback } = await import('../apps/loopback');
+  const auth = { orgId: rig.org, role: 'org', apiKeyId: null, orgRole: 'owner', scopes: ['apps:write'] } as any;
+  for (const [m, p, body] of [['POST', crons(a.id), { ...JOB, name: 'other' }], ['PATCH', one, { command: ['cat', '/data/x'] }], ['POST', `${one}/run`]] as const) {
+    const r = await loopback(appsRoute, auth, m, p, { body });
+    expect([m, r.status, r.body.code, r.body.required]).toEqual([m, 403, 'insufficient_scope', 'volumes:write']);
+  }
+  // The release that is run is asked of, whichever was live as the request came.
+  const [row] = await pg`SELECT id, app_id AS "appId", org_id AS "orgId" FROM app_crons WHERE app_id = ${a.id}`;
+  await expect(cron.runNow(row as any, auth)).rejects.toThrow('mounting volumes needs the volumes:write scope');
+  await rig.call('DELETE', `/${a.id}`);
+  await rig.settled(a.id, 30_000);
+});
+
 dbTest('an edit goes by the job as it is when it is written, not as it was when it was asked for', async () => {
   const id = await newApp(), made = (await rig.call('POST', crons(id), JOB)).body, one = `${crons(id)}/${made.id}`;
   const waiting = () => rig.until('the edit to wait', async () => (await pg`SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query ILIKE '%app_crons%'`).length);
