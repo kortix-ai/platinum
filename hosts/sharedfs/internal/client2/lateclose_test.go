@@ -674,7 +674,7 @@ func TestLateSavesInEveryOrder(t *testing.T) {
 		}
 	}
 	order(nil, [4]int{3, 3, 3, 1})
-	for _, kind := range []string{"append", "in place"} {
+	for _, kind := range []string{"append", "in place", "both"} {
 		for _, size := range []int{5000, 2<<20 + 5000} {
 			for part := range 2 {
 				t.Run(fmt.Sprintf("%s, %d bytes, %d", kind, size, part), func(t *testing.T) {
@@ -782,7 +782,11 @@ func (x *lateRig) inOrder(kind string, size int, order []int, fails [3]bool) {
 				}
 			}
 		}
-		if n := bytes.Count(got, rec(who).data); want >= 0 && n != want || n > 1 {
+		n := bytes.Count(got, rec(who).data)
+		if kind == "both" { // there twice, or not at all
+			n = n/2 + 2*(n%2)
+		}
+		if want >= 0 && n != want || n > 1 {
 			x.Errorf("%v (0 and 1: one program, 2: another one, 3: the other mount), failing %v: the record of %d is there %d times, want %d: %.120q", order, fails, who, n, want, got)
 		}
 	}
