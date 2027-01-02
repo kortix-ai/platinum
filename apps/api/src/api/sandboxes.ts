@@ -14440,8 +14440,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const claim: StartClaim = { state: (resumeClaim as any[])[0].state, token: (resumeClaim as any[])[0].claim_token, archive: queuedArchive };
     const hotAtClaim = hotPauseHeld({ state: 'stopped', hotPausedUntil: (resumeClaim as any[])[0].hot_paused_until ?? null });
     invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
-    // Whatever fails from here on, a visit's claim is given back and the edge told to ask again.
-    if (byApp) holdStartClaim(c, id, claim, askAgain);
+    // Whatever fails from here on, a visit's claim is given back and the edge told to ask again. So is a claim that
+    // took an archive back: the archive waits again.
+    if (byApp || queuedArchive) holdStartClaim(c, id, claim, byApp ? askAgain : undefined);
     await settleArchivedTail(sbx, (resumeClaim as any[])[0]);
     // The row read at the top can be behind the claim: an archive ended in between, and the files are gone from the
     // host. Go on from the row the claim took, as /start does. 'unarchiving' was written only for an archived box.
@@ -14964,7 +14965,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // lands an archived box there and the unarchive completion never moves it.
     //
     // A visit's start is published only while its app still lets it, and in one
-    // transaction with its command: a Stop finds the claim, or the start.
+    // transaction with its command: a Stop finds the claim, or the start. So is the
+    // start that took an archive back: until its command is there, the claim can be given back.
     if (byApp && !(await byApp.stands())) {
       await dropStartClaim(id, claim);
       return notWoken();
@@ -14975,7 +14977,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
        WHERE id = ${id} AND ${startClaimHeld(claim)} AND deleted_at IS NULL
          AND extract(epoch from lifecycle_claimed_at)::text = ${claim.token} AND ${byApp ? byApp.claim() : sqlExpr`true`}
        RETURNING id`);
-    const stillOurs = byApp ? null : await publish(db);
+    const withCommand = !!byApp || queuedArchive;
+    const stillOurs = withCommand ? null : await publish(db);
     if (stillOurs && !(stillOurs as any[]).length) {
       invalidateSbx(id);
       console.warn(`[resume] ${id}: claim lost during unarchive wait (deleted or re-claimed) — not enqueueing start`);
@@ -15015,7 +15018,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
                  envVars: fresh!.envVars ?? {},
                  ...(snapRefs ? { snapRefs } : {}) },
     };
-    if (!byApp) await enqueueHostCommand(start);
+    if (!withCommand) await enqueueHostCommand(start);
     else {
       const published = await db.transaction(async (tx) => {
         if (!(await publish(tx as unknown as typeof db) as any[]).length) return false;
@@ -15023,7 +15026,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         return true;
       });
       invalidateSbx(id);
-      if (!published) { await dropStartClaim(id, claim); return notWoken(); }
+      if (!published) {
+        await dropStartClaim(id, claim);
+        return byApp ? notWoken() : err(c, 404, 'sandbox_not_found', 'sandbox not found');
+      }
       handOffStartClaim(c);
       wakeHost(fresh!.hostId!);
     }

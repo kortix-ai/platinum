@@ -2,15 +2,17 @@ import { afterAll, beforeAll, expect, spyOn } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { db } from '../db/client';
+import { hosts } from '../db/schema';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { ARCHIVE_OPEN_PER_ORG, ARCHIVE_RETRY_AFTER_S, cancelQueuedSandboxArchive, claimAndEnqueueSandboxArchive } from '../sandboxArchiveAdmission';
 import { claimHostCommands } from '../hostCommandClaim';
-import { purgeEndedHostCommands, reconcileStuckArchive } from '../reconciler';
+import { purgeEndedHostCommands, reconcileStuckArchive, reconcileStuckTransitions } from '../reconciler';
 import { LIFETIME_KEY } from '../browsers/lifetimeKey';
 import { billingSamplerCounters } from '../billingSamplerCounters';
 import { __setConfigValueForTest, K } from '../config';
 import * as policy from '../hostCommandPolicy';
+import * as orgPool from '../orgPool';
 import { hostsRoute } from './hosts';
 import { sandboxesRoute } from './sandboxes';
 
@@ -342,6 +344,54 @@ dbTest('a refused start gives its claim back and queues the archive again in one
     }
     expect(seen).toEqual(['starting','starting']);
   }finally{await pg!`UPDATE hosts SET cpu_total=64,ram_total_mb=262144,disk_total_gb=2000 WHERE id=${hostId}`;}
+});
+
+/** A box whose archive waits, with the stop it came from. */
+async function queuedBox(){
+  const id=await seed();await history(id,'sandbox.stop');
+  await pg!`UPDATE sandboxes SET started_at=now()-interval '1 hour' WHERE id=${id}`;
+  return {id,first:(await claimAndEnqueueSandboxArchive(db,{sandboxId:id,hostId}))!};
+}
+
+dbTest('a resume that fails once it has the sandbox puts the archive back in the queue, wherever it fails',async()=>{
+  const select=db.select.bind(db) as any,enqueue=policy.enqueueHostCommand,gone=()=>Promise.reject(new Error('write CONNECTION_CLOSED'));
+  for(const [where,fail] of [
+    ['the pool check',()=>spyOn(orgPool,'orgPoolViolation').mockImplementation(gone)],
+    ['the read of its host',()=>spyOn(db,'select').mockImplementation(((f:any)=>{
+      const q=select(f),from=q.from.bind(q);q.from=(t:any)=>!f&&t===hosts?{where:()=>({limit:gone})}:from(t);return q;
+    }) as any)],
+    ['the start command',()=>spyOn(policy,'enqueueHostCommand').mockImplementation((cmd,ex)=>cmd.op==='sandbox.start'?gone():enqueue(cmd,ex))],
+  ] as const){
+    const {id,first}=await queuedBox(),broken=fail();
+    try{expect([where,(await post(id,'resume')).status]).toEqual([where,500]);}finally{broken.mockRestore();}
+    expect([where,(await row(id)).state]).toEqual([where,'archiving']);
+    expect(await archives(id)).toMatchObject([{id:first,status:'cancelled'},{status:'pending',finished_at:null}]);
+    await pg!`UPDATE host_commands SET status='done',finished_at=now() WHERE sandbox_id=${id}`;
+  }
+});
+
+dbTest('a control plane that dies with the claim: the reconciler puts the archive back, and not once a move has begun',async()=>{
+  for(const moving of [false,true]){
+    const {id,first}=await queuedBox();
+    let die=()=>{};
+    const pool=spyOn(orgPool,'orgPoolViolation').mockImplementation(()=>new Promise((_,no)=>{die=()=>no(new Error('gone'));}));
+    const request=post(id,'resume');
+    try{
+      for(let i=0;i<500&&!pool.mock.calls.length;i++)await Bun.sleep(10);
+      expect((await row(id)).state).toBe('starting');
+      await reconcileStuckTransitions(id);
+      expect((await row(id)).state).toBe('starting');   // a claim this young is somebody's
+      await pg!`UPDATE sandboxes SET lifecycle_claimed_at=lifecycle_claimed_at-interval '20 minutes' WHERE id=${id}`;
+      await pg!`UPDATE host_commands SET finished_at=finished_at-interval '20 minutes',created_at=created_at-interval '20 minutes' WHERE id=${first}`;
+      if(moving)await pg!`UPDATE host_commands SET created_at=now()-interval '10 minutes' WHERE id=${await makeHostCommand(pg!,{hostId:otherHostId,sandboxId:id},{op:'sandbox.fetch_snap',status:'done',finishedAt:new Date(Date.now()-300_000)})}`;
+      await reconcileStuckTransitions(id);
+      expect((await row(id)).state).toBe(moving?'stopped':'archiving');
+    }finally{die();await request;pool.mockRestore();}
+    // The request itself, had it only been slow, changes nothing any more.
+    expect((await row(id)).state).toBe(moving?'stopped':'archiving');
+    expect(await archives(id)).toMatchObject([{id:first,status:'cancelled'},...(moving?[]:[{status:'pending',finished_at:null}])]);
+    await pg!`UPDATE host_commands SET status='done',finished_at=now() WHERE sandbox_id=${id}`;
+  }
 });
 
 dbTest('a start or a resume whose claim is refused never takes the archive back',async()=>{

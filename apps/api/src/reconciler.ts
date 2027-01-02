@@ -64,7 +64,7 @@ import { persistBrowserSandboxSql } from './browsers/persistSql';
 import { reapSandboxBudgets } from './sandboxBudget';
 import { metadataEnteringLost } from './hostState';
 import { HOST_COMMAND_TERMINAL_SQL } from './hostCommandStatus';
-import { claimAndEnqueueSandboxArchive } from './sandboxArchiveAdmission';
+import { claimAndEnqueueSandboxArchive, requeueAbandonedArchive } from './sandboxArchiveAdmission';
 import {
   BUILD_PRODUCING_OPS_SQL,
   BUILD_SECRET_PAYLOAD_FIELDS,
@@ -5503,6 +5503,10 @@ export async function reconcileStuckTransitions(sandboxId?: string): Promise<voi
     // and its CH then died on the first VM's rootfs lock. Enqueue failures roll
     // the claim back themselves; this is only a bounded backstop for a genuinely
     // abandoned claim.
+    if (shouldRevertStartWithoutCommand(row) && await requeueAbandonedArchive(db, id, START_CLAIM_GRACE_MS)) {
+      console.log(`[reconciler] starting w/ no start cmd, and its archive had been taken back → archiving: ${id}`);
+      continue;
+    }
     if (await revertStaleStartWithoutCommand(row)) {
       continue;
     }

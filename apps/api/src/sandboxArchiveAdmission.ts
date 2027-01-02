@@ -156,3 +156,24 @@ export async function cancelQueuedSandboxArchive(database: any, sandboxId: strin
     return true;
   });
 }
+
+/**
+ * Queue an archive again that a start took back before its control plane died: the claim is older than `graceMs` and
+ * nothing was queued since. Its archive is the one cancelled in the claim's own transaction, so both carry the same
+ * time. Once a move has begun (sandbox.fetch_snap), or for any other start: false, and nothing is written.
+ */
+export async function requeueAbandonedArchive(database: any, sandboxId: string, graceMs: number): Promise<boolean> {
+  return database.transaction(async (tx: any) => {
+    const [row] = await tx.execute(sql`
+      UPDATE ${sandboxes} s SET state = 'stopped'
+       WHERE s.id = ${sandboxId} AND s.state = 'starting' AND s.deleted_at IS NULL
+         AND s.lifecycle_claimed_at < NOW() - (${graceMs} || ' milliseconds')::INTERVAL
+         AND EXISTS (SELECT 1 FROM ${hostCommands} a WHERE a.sandbox_id = s.id AND a.op = 'sandbox.archive'
+                        AND a.status = 'cancelled' AND a.finished_at = s.lifecycle_claimed_at)
+         AND NOT EXISTS (SELECT 1 FROM ${hostCommands} n WHERE n.sandbox_id = s.id AND n.created_at >= s.lifecycle_claimed_at)
+       RETURNING s.host_id
+    `) as any[];
+    if (row?.host_id) await claimAndEnqueueSandboxArchive(tx, { sandboxId, hostId: row.host_id });
+    return !!row;
+  });
+}
