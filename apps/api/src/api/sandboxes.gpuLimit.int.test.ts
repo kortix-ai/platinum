@@ -306,6 +306,31 @@ dbTest('resize: its boot goes out between the reconciler\'s read and its write, 
   expect([await stateOf(id!), await commands(id!), await held()]).toEqual(['starting', 1, 1]);
 });
 
+for (const [what, lands] of [['landed', true], ['did not land', false]] as const) {
+  dbTest(`resize: the answer to its boot's commit is lost, and it ${what}: its room is ${lands ? 'kept' : 'given back'}`, async () => {
+    const [id] = await made(1, 'stopped');
+    const real = billing.finalizeInterval, transaction = db.transaction.bind(db) as any;
+    // The transaction after the billing flush is the one that queues the boot.
+    const flush = spyOn(billing, 'finalizeInterval').mockImplementation(async (args) => {
+      flush.mockRestore();
+      const flushed = await real(args);
+      const publish = spyOn(db, 'transaction').mockImplementationOnce((async (run: any, ...o: any[]) => {
+        publish.mockRestore();
+        const lost = () => { throw new Error('write CONNECTION_CLOSED'); };
+        await transaction(async (tx: any) => { const r = await run(tx); if (!lands) lost(); return r; }, ...o);
+        lost();
+      }) as any);
+      return flushed;
+    });
+    try {
+      const r = await post(`/${id}/resize`, { cpu: 2 });
+      expect([r.status, r.body.state ?? r.body.code]).toEqual(lands ? [200, 'starting'] : [500, 'resize_failed']);
+    } finally { flush.mockRestore(); }
+    expect([await stateOf(id!), await commands(id!), await held(), await booked()]).toEqual(lands ? ['starting', 1, 1, 1] : ['stopped', 0, 0, 0]);
+    expect((await pg`SELECT cpu FROM sandboxes WHERE id = ${id!}`)[0]!.cpu).toBe(lands ? 2 : 1);
+  });
+}
+
 dbTest('start of a root volume: held up past its claim, it boots nothing either', async () => {
   const [id] = await made(1, 'stopped');
   await onRootVolume(id!);

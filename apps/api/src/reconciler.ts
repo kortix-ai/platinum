@@ -5410,7 +5410,7 @@ export async function selectStuckTransitionRows(sandboxId?: string): Promise<any
            (h.last_heartbeat IS NOT NULL AND h.last_heartbeat > NOW() - INTERVAL '90 seconds') AS host_fresh,
            (l.finished_at IS NOT NULL AND l.finished_at < NOW() - INTERVAL '3 minutes')        AS cmd_settled
       FROM ${sandboxes} s
-      JOIN latest l ON l.sandbox_id = s.id
+      LEFT JOIN latest l ON l.sandbox_id = s.id
       LEFT JOIN ${hosts} h ON h.id = s.host_id
      WHERE s.state IN ('stopping','starting','resuming')
        AND s.deleted_at IS NULL
@@ -5420,7 +5420,10 @@ export async function selectStuckTransitionRows(sandboxId?: string): Promise<any
        -- → regionScope=true (no-op). rh: h is the LEFT JOIN used for host_fresh.
        AND (s.host_id IS NULL OR EXISTS (
              SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
-       AND l.status IN ${TERMINAL_STATUS_SQL}
+       -- Or no command at all: a start or a resize claims the row before it queues one, and the commands of a box that
+       -- lay still for 7 days are purged. Only 'starting' under a claim: a fork waits in 'resuming' without a command.
+       AND (l.status IN ${TERMINAL_STATUS_SQL}
+            OR (l.id IS NULL AND s.state = 'starting' AND s.lifecycle_claimed_at IS NOT NULL))
        ${onlySandbox}
   `) as any[];
   return rows;
@@ -5468,11 +5471,12 @@ async function ifUnchanged(row: any, act: (tx: any) => Promise<void>): Promise<b
 export async function revertStaleStartWithoutCommand(row: any): Promise<boolean> {
   if (!shouldRevertStartWithoutCommand(row)) return false;
   const id: string = row.id;
-  const msg = `reconcile: ${row.state} with no start command in existence (latest lifecycle cmd is a ${row.cmd_status} ${row.cmd_op}) — reverted, data intact`;
+  const last = row.cmd_id ? `${row.cmd_status} ${row.cmd_op}` : 'none';
+  const msg = `reconcile: ${row.state} with no start command in existence (latest lifecycle cmd: ${last}) — reverted, data intact`;
   const reverted = await ifUnchanged(row, async (tx) => {
     await tx.execute(sql`UPDATE ${sandboxes} SET state='stopped', error_message=COALESCE(error_message, ${msg}), stopped_at=NOW() WHERE id=${id}`);
   });
-  if (reverted) console.log(`[reconciler] ${row.state} w/ no start cmd (last was ${row.cmd_status} ${row.cmd_op}) → stopped (data intact, no delete): ${id}`);
+  if (reverted) console.log(`[reconciler] ${row.state} w/ no start cmd (last was ${last}) → stopped (data intact, no delete): ${id}`);
   return true;
 }
 

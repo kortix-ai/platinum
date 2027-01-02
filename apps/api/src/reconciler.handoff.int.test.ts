@@ -99,6 +99,29 @@ dbTest('an abandoned claim with no start command still reverts to stopped, as be
   expect(await stateOf(id)).toBe('stopped');
 });
 
+// A start or a resize claims the row before it queues anything. A box that lay
+// still for a week has no commands left either (they are purged), so one whose
+// control plane died in between had nothing the pass could join it to.
+dbTest('an abandoned claim of a box with no command at all reverts to stopped: no delete, no failed start', async () => {
+  const id = await claimedStart(91_000);
+  ping = 'guest-dead';
+  await reconcileStuckTransitions(id);
+  expect(await facts(id)).toMatchObject({ state: 'stopped', commands: [] });
+});
+
+dbTest('a box with no command at all is left alone while its claim is fresh, and a fork that waits for its parent always', async () => {
+  const fresh = await claimedStart(0), fork = await claimedStart(SETTLED);
+  await pg!`UPDATE sandboxes SET state = 'resuming' WHERE id = ${fork}`;
+  for (const id of [fresh, fork]) await reconcileStuckTransitions(id);
+  expect([await stateOf(fresh), await stateOf(fork)]).toEqual(['starting', 'resuming']);
+});
+
+dbTest('a box with no command at all whose start is queued once the pass has read it: it goes on', async () => {
+  const id = await claimedStart(91_000);
+  await passWith(id, () => makeHostCommand(pg!, { hostId: HOST, sandboxId: id }, { op: 'sandbox.start', status: 'pending', createdAt: new Date() }));
+  expect(await facts(id)).toMatchObject({ state: 'starting', commands: ['sandbox.start'] });
+});
+
 /** The pass over one sandbox, with `meanwhile` between its read and what it does about it. */
 async function passWith(id: string, meanwhile: () => Promise<unknown>): Promise<void> {
   const execute = dbControl.execute.bind(dbControl);
