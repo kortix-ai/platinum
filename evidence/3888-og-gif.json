@@ -1,0 +1,83 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "og-gif",
+ "pr": 3888,
+ "commit": "2b741719ea465a1d46ef91f4c60c95ac9d8f6a2f",
+ "claim": "Links to platinum.dev unfurl with an animated share image: og:image lists /og.gif first (0 to 1 GIF), a looping 1200x630 GIF of 1.97 MB, with the /og PNG second.",
+ "metrics": [
+  {
+   "name": "animated images in the home page's og:image tags",
+   "unit": "images",
+   "before": 0,
+   "after": 1,
+   "n": 1,
+   "where": "local",
+   "source": "verify/giga giga.py run --target lanesim --check web.og_gif on a next start build: a detached worktree of origin/main a739fc446 (run 20261201T084457-7f2e08, FAIL: og:image is ['/og'], /og.gif -> 404) vs this head 2b741719e (run 20261201T084427-fcb070, PASS)"
+  },
+  {
+   "name": "size of the served /og.gif",
+   "unit": "bytes",
+   "after": 1966100,
+   "n": 1,
+   "where": "local",
+   "source": "metric og_gif_bytes of web.og_gif in lanesim run 20261201T084427-fcb070; stat -f%z apps/web/public/og.gif reports 1966100 bytes, under the 5,000,000 bytes X and LinkedIn accept"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_web_og_gif.py::web.og_gif",
+   "kind": "giga",
+   "command": "cd verify/giga && GIGA_TARGETS=lanesim.json (api http://127.0.0.1:9, no public web) python3 -I giga.py run --target lanesim --check web.og_gif: builds this checkout with next build, serves it with next start on 127.0.0.1, PASS 24.2 s",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "the same lanesim run from a detached origin/main a739fc446 worktree with only checks_web_og_gif.py copied in (run 20261201T084457-7f2e08): FAIL web.og_gif, og:image is ['/og'], wanted ['/og.gif', '/og'] first; /og.gif -> 404, wanted 200"
+  },
+  {
+   "id": "verify/giga/test_web_og_gif.py",
+   "kind": "unit",
+   "command": "cd verify/giga && python3 -m unittest test_web_og_gif (6 pass)",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "apps/web/test/og-cards.test.ts",
+   "kind": "unit",
+   "command": "cd apps/web && bun test test (594 pass, 0 fail across 106 files)",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "2b741719ea465a1d46ef91f4c60c95ac9d8f6a2f",
+   "result": "pass",
+   "detail": "lanesim run 20261201T084427-fcb070 on a next start build of this head: web.og_gif 1 pass, 0 fail.",
+   "source": "verify/giga/giga.py run --target lanesim on feat/og-gif, macOS, bun and Next.js from apps/web/package.json"
+  },
+  {
+   "kind": "ci",
+   "commit": "2b741719ea465a1d46ef91f4c60c95ac9d8f6a2f",
+   "result": "pass",
+   "detail": "apps/web: bun test test 594 pass, 0 fail. verify/giga: python3 -m unittest test_web_og_gif 6 pass.",
+   "source": "feat/og-gif checkout on macOS"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "pre-prod gate run on this head",
+   "why": "a web-only change (apps/web, verify/giga, no apps/api/src, hosts or guest): the lane bench runs once the PR is labelled ready-for-test"
+  },
+  {
+   "what": "live unfurl in Discord, Slack, LinkedIn and X",
+   "why": "the PR is not merged, so no public origin serves /og.gif yet; web.og_gif runs against dev.platinum.dev once main deploys"
+  }
+ ],
+ "rollback": "Revert this PR on main and promote. og:image returns to the /og PNG alone and /og.gif is removed. No data or API change.",
+ "links": [
+  "https://github.com/kortix-ai/platinum/pull/3888",
+  "verify/giga/checks_web_og_gif.py",
+  "apps/web/public/og.gif",
+  "apps/web/scripts/build-og-square-variants.py"
+ ]
+}
