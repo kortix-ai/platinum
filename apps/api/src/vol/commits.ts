@@ -1983,9 +1983,11 @@ export async function onMergeCommandFailed(commandId: string, error: string | nu
 /**
  * Put a parked job back in the FIFO (admin). Its attempts start over, and it
  * keeps its seq: it goes ahead of every job still pending and merges onto the
- * head as it is now, so the files it changed overwrite whatever newer
- * versions landed since it was parked. A job its mount already committed
- * again (superseded) is refused: re-applying it could only bring old bytes back.
+ * head as it is now. In drive mode a file changed since it was parked keeps
+ * its newer version, and this one lands beside it as a conflict copy; on a
+ * git mode volume it overwrites the newer one. A job its mount already
+ * committed again (superseded) is refused: re-applying it could only bring
+ * old bytes back.
  */
 export async function retryFailedMergeJob(jobId: string): Promise<'ok' | 'not_found' | 'superseded' | 'exclusive' | 'purged'> {
   // Never under an exclusive mount: the merge would move the head its one

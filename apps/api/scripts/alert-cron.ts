@@ -3165,8 +3165,9 @@ export function evaluate(m: Metrics, cfg: Config, fleetStreak: number = Number.M
       message: `${m.volMergeFailed} volume merge job(s) parked as failed: committed data that is not on its volume's head. `
         + `The side commits are pinned, and a mount that is still live commits the same changes again on its own (which clears this). `
         + `The rest are from mounts that are gone. Read the reason (SELECT id, volume_id, error FROM volume_merge_jobs WHERE state = 'failed' `
-        + `AND superseded_at IS NULL), fix it, then POST /internal/admin/vol/merge-jobs/<id>/retry (it merges onto the current head, so its `
-        + `files overwrite newer versions of the same paths)` });
+        + `AND superseded_at IS NULL), fix it, then POST /internal/admin/vol/merge-jobs/<id>/retry (it merges onto the current head: a file `
+        + `changed since keeps its newer version and the older one lands beside it as a conflict copy; only a sync_mode 'git' volume has it `
+        + `overwritten). Steps: OPS.md section 5` });
   if (m.volMergeBacklogAgeSec > cfg.volMergeBacklogMin * 60)
     alerts.push({ key: 'vol_merge_backlog', severity: 'warning', count: Math.round(m.volMergeBacklogAgeSec / 60),
       message: `a volume's merges have made no progress for ${Math.round(m.volMergeBacklogAgeSec / 60)}m: writers on that volume do not see each other's commits. `
