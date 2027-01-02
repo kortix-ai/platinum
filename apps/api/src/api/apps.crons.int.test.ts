@@ -218,13 +218,13 @@ dbTest('the jobs a deploy brings go live with its release: not before, not if it
   expect(await jobs()).toEqual(is);
   expect((await rig.release(two)).config).not.toHaveProperty('crons');
   // One that fails changes no job. An edit of a variable ships the same code, and with it the jobs.
-  rig.builds.set('nginx:3', { fail: 'no such image' });
+  rig.builds.set('docker.io/library/nginx:3', { fail: 'no such image' });
   const three = await rig.deploy(a.id, 'nginx:3');
   expect((await bring(three, [{ ...NEW, command: ['three'] }])).status).toBe(200);
   expect((await rig.ended(three)).status).toBe('failed');
   expect(await jobs()).toEqual(is);
   expect((await bring(three, [NEW])).body.code).toBe('release_over');
-  rig.builds.delete('nginx:3');
+  rig.builds.delete('docker.io/library/nginx:3');
   const edit = await rig.call('PATCH', `/${a.id}`, { runtime_env: { RELEASE: { value: 'v3' } } });
   expect((await rig.ended(edit.body.deployment.id)).status).toBe('live');
   expect((await jobs())[1]).toEqual(['nightly', 'three', 'Asia/Kolkata']);

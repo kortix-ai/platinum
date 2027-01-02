@@ -211,11 +211,12 @@ describe('a cron job', () => {
     expect((await gone(run.sandbox_id)).state).toBe('deleted');
     const other = await job(a.id);
     await letGo(other);
-    await remove(a.id);
+    await rig.call('DELETE', `/${a.id}`);
     expect((await runs(other))[0]).toMatchObject({ status: 'cancelled', error: 'the app was deleted' });
     await pg`UPDATE app_cron_runs SET look_at = now() WHERE cron_id = ${other}`;
     await cron.driveRuns();
     expect((await runs(other))[0].look_at).toBeNull();
+    await rig.settled(a.id, 30_000);
   });
 
   dbTest('a run that was about to be admitted as the app was stopped is not: by its schedule, and asked for', async () => {
@@ -534,6 +535,7 @@ describe('a cron job', () => {
     const unsent = (await runs(never))[0].sandbox_id, deletes = async () => (await pg`SELECT status FROM host_commands WHERE sandbox_id = ${unsent} AND op = 'sandbox.delete' ORDER BY created_at, id`).map((c) => c.status);
     await pg`UPDATE app_cron_runs SET status = 'cancelled', finished_at = now() WHERE cron_id = ${never}`;
     expect(await waits(never)).toMatchObject({ status: 'skipped', error: 'the VM of the run before it had not ended' });
+    await pg`UPDATE host_commands SET status = 'done', finished_at = now() WHERE sandbox_id = ${unsent} AND op = 'sandbox.create'`;
     for (let i = 1; i < 3; i++) {
       await pg`UPDATE host_commands SET status = 'failed', finished_at = now() WHERE sandbox_id = ${unsent} AND op = 'sandbox.delete' AND status <> 'failed'`;
       await reconcileDriftedTombstones();
