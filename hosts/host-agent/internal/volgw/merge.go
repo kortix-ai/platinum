@@ -841,30 +841,30 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 		}
 		return sqliteSame(bImg, oneImage(s.img), be, live)
 	}
-	sameBytes := func(ctx context.Context, a, b volimg.FileRef) (bool, error) {
-		// Head's version is read where the batch has it now: an earlier job
-		// of the batch may have written it, in the session's own image. Its
-		// clean blocks carry their shas, so a version an earlier job shared
-		// in compares with this job's by sha, not by a read.
-		// A version the guard refuses (kept inside its inode, encrypted) is
-		// never taken as the same: it is not read by its extents here, and
-		// its put is refused (putFromSide).
-		file := func(r volimg.FileRef) (*volimg.ImageFile, error) {
-			if r.Side {
-				if err := guard.Content(r.E); err != nil {
-					return nil, err
-				}
-				return &volimg.ImageFile{Img: side, BlockSHA: sideMap.BlockSHA, Entry: r.E}, nil
-			}
-			e, err := s.fs.Stat(r.E.Path)
-			if err != nil || e.Type != volimg.TypeFile || e.Size != r.E.Size {
+	// Head's version is read where the batch has it now: an earlier job
+	// of the batch may have written it, in the session's own image. Its
+	// clean blocks carry their shas, so a version an earlier job shared
+	// in compares with this job's by sha, not by a read.
+	// A version the guard refuses (kept inside its inode, encrypted) is
+	// never taken as the same: it is not read by its extents here, and
+	// its put is refused (putFromSide).
+	file := func(r volimg.FileRef) (*volimg.ImageFile, error) {
+		if r.Side {
+			if err := guard.Content(r.E); err != nil {
 				return nil, err
 			}
-			if err := volimg.LayeredGuard(s.img).Content(e); err != nil {
-				return nil, err
-			}
-			return s.imageSource(e), nil
+			return &volimg.ImageFile{Img: side, BlockSHA: sideMap.BlockSHA, Entry: r.E}, nil
 		}
+		e, err := s.fs.Stat(r.E.Path)
+		if err != nil || e.Type != volimg.TypeFile || e.Size != r.E.Size {
+			return nil, err
+		}
+		if err := volimg.LayeredGuard(s.img).Content(e); err != nil {
+			return nil, err
+		}
+		return s.imageSource(e), nil
+	}
+	sameBytes := func(ctx context.Context, a, b volimg.FileRef) (bool, error) {
 		fa, err := file(a)
 		if err != nil || fa == nil {
 			return false, nil
@@ -875,6 +875,13 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 		}
 		return volimg.SameFileBytes(fa, fb, maxSameBytesRead)
 	}
+	isLog := func(ctx context.Context, r volimg.FileRef) (bool, error) {
+		f, err := file(r)
+		if err != nil || f == nil {
+			return true, nil // it goes by its name
+		}
+		return volimg.IsSQLiteLog(f)
+	}
 	var sameBytesOpt func(context.Context, volimg.FileRef, volimg.FileRef) (bool, error)
 	var removed []volimg.RemovedCopy
 	if job.KeepBoth {
@@ -883,7 +890,7 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 	}
 	opts := volimg.PlanOpts{
 		SideVid: volimg.VidOf(job.Side.CommitID), BaseVid: volimg.VidOf(job.Base.CommitID), OwnVids: ownVids(job),
-		KeepBoth: job.KeepBoth, SameSQLite: sameSQLite, SameSQLiteHead: sameSQLiteHead, SameBytes: sameBytesOpt, Given: givenTree, Removed: removed}
+		KeepBoth: job.KeepBoth, SameSQLite: sameSQLite, SameSQLiteHead: sameSQLiteHead, SameBytes: sameBytesOpt, IsLog: isLog, Given: givenTree, Removed: removed}
 	if in.fold != nil {
 		opts.SideVids, opts.Removed = in.fold.vids, in.fold.removed
 	}

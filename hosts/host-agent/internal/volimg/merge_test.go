@@ -809,7 +809,8 @@ func TestDriveKeepAsideNeverMovesOntoAnExistingName(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			plan, err := PlanJobOpts(ctx, h, b, m, changes, "", PlanOpts{SideVid: vidOf("S"), KeepBoth: true})
+			plan, err := PlanJobOpts(ctx, h, b, m, changes, "", PlanOpts{SideVid: vidOf("S"), KeepBoth: true,
+				SameBytes: func(_ context.Context, a, b FileRef) (bool, error) { return a.E.Vid == b.E.Vid, nil }})
 			if err != nil {
 				t.Fatal(err)
 			}
