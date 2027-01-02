@@ -1,6 +1,6 @@
 ---
-title: "Firecracker vs Cloud Hypervisor for agent sandboxes"
-description: "Cloud Hypervisor vs Firecracker for agent sandboxes: compare boot paths, devices, snapshots, memory overcommit, GPU passthrough, and provider APIs."
+title: "Firecracker vs Cloud Hypervisor: snapshots, GPUs, hotplug"
+description: "Firecracker v1.19 vs Cloud Hypervisor v55 in one table: boot, devices, snapshots, memory overcommit, live resize and GPU passthrough, each row linked to its source."
 date: "2026-11-18"
 author: "Platinum team"
 tags: [microvm, infrastructure, agents]
@@ -66,4 +66,4 @@ Before buying a service, test recovery from a failed memory restore, socket reco
 
 A monitor's boot time is not your agent's wait. Create can include placement, image fetch, guest initialization, and network latency. RAM restore skips initialization but can defer work to page faults; disk-only restore cold-boots. Compare first command completed on the same path, cold boot or RAM restore, rather than treating provider create medians as command latency.
 
-Related: [A sandbox for reinforcement learning, cloned per rollout](/blog/rl-environments-fork), [AI agent security: three controls a sandbox gives you](/blog/ai-agent-security-sandbox), [NVIDIA OpenShell alternatives: where each agent sandbox runs](/blog/nvidia-openshell-alternatives).
+Related: [Kata Containers vs Firecracker: runtime or VM monitor](/blog/kata-containers-vs-firecracker), [A sandbox for reinforcement learning, cloned per rollout](/blog/rl-environments-fork), [AI agent security: three controls a sandbox gives you](/blog/ai-agent-security-sandbox), [NVIDIA OpenShell alternatives: where each agent sandbox runs](/blog/nvidia-openshell-alternatives).
