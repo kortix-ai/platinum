@@ -431,7 +431,7 @@ func (vf *verifier) volume(prefix, name string) {
 		return
 	}
 	k := va.k
-	vf.points(tag+": head and record", [][]byte{k.head(), k.vol(), k.ialloc(), k.xused(), k.gcFloorKey(), k.logFloorKey(), k.gcAt(), va.famKey()})
+	vf.points(tag+": head and record", [][]byte{k.head(), k.vol(), k.ialloc(), k.xused(), k.gcFloorKey(), k.logFloorKey(), k.opFloor(), k.gcAt(), va.famKey()})
 	var dtags []string
 	for t := range deltaTags {
 		dtags = append(dtags, t)

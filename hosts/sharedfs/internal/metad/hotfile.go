@@ -707,9 +707,15 @@ func (v *Volume) hotTxn(rtx Tx, kind byte, ops []*hotOp, excluded map[*hotOp]boo
 		}
 		if len(apps) > 0 {
 			last := apps[len(apps)-1]
+			writer := last.c.cid
+			for _, a := range apps {
+				if a.c.cid != writer {
+					writer = "" // one record for versions of several clients: no one's own (onlyOwn)
+				}
+			}
 			in, content := t.in, t.content
 			prev, oldSize := in.Ver, in.Size
-			fin, err := cs[0].appendCommit(t, len(apps), last.o.req.Mtime, last.c.cid)
+			fin, err := cs[0].appendCommit(t, len(apps), last.o.req.Mtime, writer)
 			if err != nil {
 				return nil, err
 			}

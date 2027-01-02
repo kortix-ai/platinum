@@ -2,6 +2,7 @@ package metad
 
 import (
 	"bytes"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,7 +12,8 @@ import (
 // A publish that names the lock its bytes were written under applies while
 // the lock's lease runs, whatever others published meanwhile. After it, only
 // if no other client has a lock on the file and none has changed it. One that
-// names no lock (an older client, bytes written without one) applies as ever.
+// names no lock (an older client, bytes written without one) applies as ever, and
+// one of them that comes late does not hide what others changed before it.
 func TestPublishUnderALockThatIsGone(t *testing.T) {
 	const ttl = time.Second
 	for _, kind := range []string{"inline", "chunks", "merge"} {
@@ -29,7 +31,8 @@ func TestPublishUnderALockThatIsGone(t *testing.T) {
 				theirs  bool // the version A wrote over is the other client's
 				behind  bool // A counts a version less (it had a directory lease)
 				named   bool
-				gone    bool // the client knows that its lock is gone
+				gone    bool   // the client knows that its lock is gone
+				late    string // then an earlier request of A arrives, which names no lock
 				ok      bool
 			}{
 				{name: "held", named: true, ok: true},
@@ -45,6 +48,15 @@ func TestPublishUnderALockThatIsGone(t *testing.T) {
 				{name: "expired, locked by another", expired: true, locks: "w", named: true},
 				{name: "expired, locked for reading by another", expired: true, locks: "r", named: true},
 				{name: "expired, changed, no lock named", expired: true, changed: true, ok: true},
+				{name: "expired, changed, a late save", expired: true, changed: true, late: "save", named: true},
+				{name: "expired, changed, a late append", expired: true, changed: true, late: "append", named: true},
+				{name: "expired, changed, a late cut", expired: true, changed: true, late: "cut", named: true},
+				{name: "expired, changed twice, two late saves", expired: true, changed: true, late: "save change save", named: true},
+				{name: "expired, changed, many late saves", expired: true, changed: true, late: strings.Repeat("save ", 40), named: true},
+				{name: "expired, nobody changed it, many late saves", expired: true, theirs: true, late: strings.Repeat("save ", 40), named: true, ok: true},
+				{name: "expired, nobody changed it, a late save", expired: true, late: "save", named: true, ok: true},
+				{name: "expired, nobody changed it, a late append", expired: true, late: "append", named: true, ok: true},
+				{name: "expired, nobody changed it, late saves, the version before is another's", expired: true, theirs: true, late: "save append save", named: true, ok: true},
 			} {
 				name := kind + c.name
 				f := a.ok(create(root, name)).Inode.Ino
@@ -100,6 +112,18 @@ func TestPublishUnderALockThatIsGone(t *testing.T) {
 				if c.cut {
 					now = b.ok(wire2.Req{Op: wire2.OSetattr, Ino: f, Set: wire2.SetSize, Size: size / 2}).Inode.Ver
 				}
+				for _, what := range strings.Fields(c.late) {
+					switch what {
+					case "save":
+						now = a.ok(pub("a")).Inode.Ver
+					case "append":
+						now = a.ok(wire2.Req{Op: wire2.OAppend, Ino: f, Size: 4, Data: []byte("tail")}).Inode.Ver
+					case "cut":
+						now = a.ok(wire2.Req{Op: wire2.OSetattr, Ino: f, Set: wire2.SetSize, Size: size - 10}).Inode.Ver
+					case "change":
+						now = b.ok(pub("B")).Inode.Ver
+					}
+				}
 				q := pub("A")
 				if c.named {
 					q.HeldVer, q.HeldGen = ver, g.LockGen
@@ -119,6 +143,49 @@ func TestPublishUnderALockThatIsGone(t *testing.T) {
 				}
 				if v := a.ok(wire2.Req{Op: wire2.OGetattr, Ino: f}).Inode.Ver; !c.ok && v != now {
 					t.Errorf("%s: refused, and the file went from version %d to %d", c.name, now, v)
+				}
+			}
+		})
+	}
+}
+
+// Appends of two clients are one version in the history. To neither of them is
+// it its own.
+func TestPublishAfterAGroupOfAppendsOfTwoClients(t *testing.T) {
+	for _, by := range []string{"A B", "B A", "A A"} {
+		t.Run(by, func(t *testing.T) {
+			e := newEnv(t, nil)
+			a := e.dial("lv", "A", false, "")
+			f := a.ok(create(root, "f")).Inode.Ino
+			pub := wire2.Req{Op: wire2.OPublish, Ino: f, Size: 3, Data: []byte("...")}
+			ver := a.ok(pub).Inode.Ver
+			v, _, err := e.s.volume("lv", false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var ops []*hotOp
+			for i, cid := range strings.Fields(by) {
+				r := wire2.Req{Op: wire2.OAppend, ID: uint64(1000 + i), Ino: f, Size: 4, Data: []byte(cid + "..\n")}
+				ops = append(ops, &hotOp{cid: cid, ep: "e1", req: &r, opKey: v.k.op(cid, "e1", r.ID), done: make(chan struct{})})
+			}
+			v.runHot('a', ops)
+			for _, o := range ops {
+				if o.resp == nil || o.resp.Errno != 0 || o.resp.Inode.Ver != ver+2 {
+					t.Fatalf("append: %+v", o.resp)
+				}
+			}
+			want := 0
+			if by != "A A" {
+				want = wire2.ENOLCK
+			}
+			late := wire2.Req{Op: wire2.OAppend, Ino: f, Size: 4, Data: []byte("A..\n")}
+			for _, arrived := range []bool{false, true} {
+				if arrived {
+					a.ok(late)
+				}
+				pub.HeldVer = ver
+				if r := a.do(pub); r.Errno != want {
+					t.Errorf("a save over version %d, an append of its own after the group %v: errno %d %s, want %d", ver, arrived, r.Errno, r.Detail, want)
 				}
 			}
 		})
