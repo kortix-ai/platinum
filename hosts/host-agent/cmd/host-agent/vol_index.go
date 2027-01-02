@@ -694,8 +694,10 @@ func volAdoptMatches(e *volimg.Entry, a vold.AdoptEntry) bool {
 	switch {
 	case a.Gone:
 		return false
+	case a.Pending && a.Dir:
+		return e.Type == volimg.TypeDir
 	case a.Pending:
-		return !(a.Dir && e.Type != volimg.TypeDir || !a.Dir && (e.Type != volimg.TypeSymlink || int64(e.Size) != a.Size))
+		return e.Type == volimg.TypeSymlink && e.Target == a.Target
 	case a.Dir:
 		// A directory's times move with its children: the inode decides.
 		return e.Type == volimg.TypeDir && a.Ino != 0 && e.Ino == a.Ino

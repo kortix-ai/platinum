@@ -2,13 +2,17 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"slices"
+	"sync/atomic"
 	"testing"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
@@ -97,13 +101,14 @@ func TestVolAdoptOpsTakesDirectoriesByInode(t *testing.T) {
 }
 
 // A directory or link recorded before the sync made it (the host agent may
-// die before the record with its inode) takes head's vid by type alone, so
-// the mount's next commit never carries it as the mount's own.
+// die before the record with its inode) takes head's vid by type, and a link
+// by its target too, so the mount's next commit never carries it as the
+// mount's own.
 func TestVolAdoptOpsTakesCopiesRecordedAhead(t *testing.T) {
 	head := "01J0000000000000000000000A"
 	pending := []vold.AdoptEntry{
 		{Path: "d", Vid: head, Dir: true, Pending: true},
-		{Path: "ln", Vid: head, Size: 3, Pending: true},
+		{Path: "ln", Vid: head, Target: "a/b", Pending: true},
 		{Path: "f", Vid: head, Dir: true, Pending: true},
 	}
 	for _, c := range []struct {
@@ -114,12 +119,83 @@ func TestVolAdoptOpsTakesCopiesRecordedAhead(t *testing.T) {
 		{"a directory", &volimg.Entry{Path: "d", Type: volimg.TypeDir, Ino: 7}, true},
 		{"the link it recorded", &volimg.Entry{Path: "ln", Type: volimg.TypeSymlink, Target: "a/b", Size: 3, Ino: 9}, true},
 		{"a link repointed since", &volimg.Entry{Path: "ln", Type: volimg.TypeSymlink, Target: "a/bc", Size: 4, Ino: 9}, false},
+		{"another link of the same length", &volimg.Entry{Path: "ln", Type: volimg.TypeSymlink, Target: "a/c", Size: 3, Ino: 9}, false},
 		{"a file where it recorded a directory", &volimg.Entry{Path: "f", Type: volimg.TypeFile, Size: 1, Ino: 5}, false},
 	} {
 		t.Run(c.name, func(t *testing.T) {
 			volAdoptOps([]volimg.EntryOp{{Path: c.entry.Path, Entry: c.entry}}, pending, nil)
 			if got := volimg.VidString(c.entry.Vid) == head; got != c.adopt {
 				t.Fatalf("adopted = %v, want %v", got, c.adopt)
+			}
+		})
+	}
+}
+
+// A sync that ends after it recorded head's new link, and before it hears that
+// the link was made, has left either that link or none. A link that a program
+// makes there then is its own, also one of the same length: the next commit
+// brings it to head.
+func TestVolSyncEndsBeforeItsLink(t *testing.T) {
+	const sbx, mount, commit = "sbx_ahead", "vm_ahead", "vc_01J00000000000000000000009"
+	ctx := context.Background()
+	for _, tc := range []struct {
+		head, to string // where the link of head points, and the one that is there then
+		own      bool
+	}{
+		{"ab", "ab", false}, {"ab", "cd", true}, {"ab", "abc", true},
+		{"\xff", "\ufffd", false}, {"\xff", "\ufffda", true}, // the sync makes the first
+	} {
+		t.Run(fmt.Sprintf("%q %q", tc.head, tc.to), func(t *testing.T) {
+			to, own := tc.to, tc.own
+			d := newSwapDrive(t, sbx, mount)
+			root := &volimg.Entry{Type: volimg.TypeDir, Mode: 0o40755}
+			link := func(to string, vid [16]byte) *volimg.Entry {
+				return &volimg.Entry{Path: "x", Type: volimg.TypeSymlink, Mode: 0o120777, Size: uint64(len(to)), Target: to, Vid: vid}
+			}
+			head := link(tc.head, [16]byte{2})
+			d.base, d.head = d.commit("vc_base"), d.commit("vc_head", head)
+			var ended atomic.Bool
+			var records []vold.AdoptEntry
+			d.rig.adopt = func(r *http.Request) {
+				var b struct{ Adopt []vold.AdoptEntry }
+				_ = json.NewDecoder(r.Body).Decode(&b)
+				records = append(records, b.Adopt...)
+				ended.Store(true)
+			}
+			fakeGuest(t, sbx, func(req map[string]json.RawMessage, c net.Conn) {
+				switch {
+				case ended.Load():
+				case string(req["op"]) == `"exec"`:
+					volGuestExec(req, c)
+				default:
+					_ = writeJSON(c, volGuestResp{OK: true, Caps: []string{vold.GuestCap}})
+				}
+			})
+			if r, msg := d.rig.run(); msg == "" && r["deferred"] == nil || len(records) != 1 {
+				t.Fatalf("the sync went on: %v, recorded %+v", r, records)
+			}
+
+			e := link(to, volimg.VidOf(commit)) // what is there at the next commit
+			ops := []volimg.EntryOp{{Path: "x", Entry: e}}
+			volAdoptOps(ops, records, nil)
+			base, err := volimg.WriteIndex(ctx, d.st, "org_settle", nil, []volimg.EntryOp{{Entry: root}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if foreign, _ := volForeignOnly(ctx, base, ops, commit, records, true); foreign == own {
+				t.Errorf("settled without a merge: %v", foreign)
+			}
+			at := volimg.NewHeadView(volHeadMap{"": root, "x": head})
+			if _, err := volimg.PlanJobOpts(ctx, at, volHeadMap{"": root}, volHeadMap{"": root, "x": e}, []volimg.Change{{Path: "x", M: e}}, "",
+				volimg.PlanOpts{KeepBoth: true, SideVid: volimg.VidOf(commit)}); err != nil {
+				t.Fatal(err)
+			}
+			want := tc.head
+			if own {
+				want = to
+			}
+			if x, _, _ := at.Lookup(ctx, "x"); x == nil || x.Target != want {
+				t.Errorf("head has %+v, want a link to %q", x, want)
 			}
 		})
 	}
