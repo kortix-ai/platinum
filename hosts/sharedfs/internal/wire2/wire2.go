@@ -142,6 +142,9 @@ type HelloOK struct {
 	// locks (ReqL.LockDeleg, client2 dlocks.go): another client's lock or
 	// lock test on that file recalls the lease first.
 	LockDeleg bool `json:"ld,omitempty"`
+	// Tails: metad knows Req.Tail. Absent: appended bytes are sent by
+	// themselves.
+	Tails bool `json:"tls,omitempty"`
 	// Held: metad checks the lock a publish names (Req.HeldVer). Absent: it
 	// ignores it, and a client that may have that lock no more must not have
 	// it applied (client2 conn.go writeReq).
@@ -328,6 +331,10 @@ type Req struct {
 	// Mounts writing disjoint ranges of one chunk all keep their bytes, one
 	// round trip each. Older metads answer EINVAL (nothing done).
 	Merge bool `json:"mg,omitempty"`
+	// Tail (merge publish): the last Tail bytes of Data are appended: behind
+	// the version current at commit, and behind Size. Resp.Off says where that
+	// was. Older metads answer EINVAL, as for any bytes too many (nothing done).
+	Tail int64 `json:"tl,omitempty"`
 	// HeldVer, HeldGen (publish): the client has bytes of the file, in this
 	// publish or still to come, that were written under a write lock on it,
 	// over version HeldVer. HeldGen is the lock lease generation that lock
@@ -434,7 +441,7 @@ type Resp struct {
 	// Seq: the op's position among the committed ops of a hot-file group
 	// that share Stamp (their events are in this order); 0 otherwise.
 	Seq int `json:"sq,omitempty"`
-	// Off: OAppend: the file offset the request's bytes landed at.
+	// Off: OAppend, Tail: the file offset the appended bytes landed at.
 	Off int64 `json:"off,omitempty"`
 	// RetryMs: on EBUSY "shed" answers: wait about this long before
 	// resending (admission hint; nothing was done).

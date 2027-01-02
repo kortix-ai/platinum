@@ -9,6 +9,7 @@ import (
 	"math/rand"
 	"net/http"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -29,7 +30,8 @@ import (
 //   - what a save without an answer did is not done once more, over what the
 //     other mount has saved since;
 //   - appended bytes go behind what is there, never over what the other
-//     mount appended: what is unsaved beside them is saved first;
+//     mount appended. What is unsaved beside them is saved first, or in the
+//     same version;
 //   - a mount reads its own unsaved changes over one saved version, never over
 //     parts of two;
 //   - when nothing fails, no save and no read does.
@@ -173,25 +175,52 @@ type writer struct {
 // has: cs are all that is unsaved.
 func (w *writer) has(cs ...change) { w.pending, w.carry = cs, map[uint64][]int{} }
 
+// add: c is unsaved too. Appended bytes stay the last ones: they go behind
+// whatever else is saved with them.
+func (w *writer) add(c change) {
+	at := len(w.pending)
+	for c.kind != 'a' && at > 0 && w.pending[at-1].kind == 'a' {
+		at--
+	}
+	w.pending = slices.Insert(w.pending, at, c)
+	for _, is := range w.carry {
+		for k := range is {
+			if is[k] >= at {
+				is[k]++
+			}
+		}
+	}
+}
+
 // settle is what the saves of a step mean for w's pending changes: a request
-// takes along what no version has yet as it first goes out, and brings that when
+// takes along what no version has yet as it first goes out (an append: appended
+// bytes; a save of ranges: the other changes, and as many appended bytes as it
+// says; another one: the other changes, if there are any), and brings that when
 // it is done, then or as it is asked for again. It returns what got in, and with
 // what each version of vers that it made but was not looked at came to be.
 func (w *writer) settle(saves []sent, vers map[uint64][]byte) (in []change) {
 	for _, x := range saves {
 		if _, again := w.carry[x.req.ID]; !again {
 			var is []int
-			left := len(x.req.Data)
-			for i, c := range w.pending {
-				if c.in != 0 {
-					continue
-				}
-				if x.req.Op == wire2.OAppend {
-					if left -= len(c.data); left < 0 {
-						break
+			room := len(x.req.Data) // for appended bytes
+			if x.req.Merge {
+				room = int(x.req.Tail)
+			} else if x.req.Op == wire2.OPublish {
+				room = 1 << 40
+			}
+			for i, c := range w.pending { // appended bytes are the last ones
+				switch {
+				case c.in != 0:
+				case c.kind == 'a':
+					if room -= len(c.data); room >= 0 {
+						is = append(is, i)
+					}
+				case x.req.Op == wire2.OPublish:
+					is = append(is, i)
+					if !x.req.Merge {
+						room = 0
 					}
 				}
-				is = append(is, i)
 			}
 			w.carry[x.req.ID] = is
 		}
@@ -554,6 +583,9 @@ func (tr *truth) step(i int, s step) (int, error) {
 	}
 	w.fd.mu.Lock()
 	w.fd.unkFinal = time.Time{} // no request of an earlier step is still under way
+	for _, fl := range w.fd.flights {
+		fl.final = time.Time{}
+	}
 	w.fd.mu.Unlock()
 	w.l.begin(s.failAt, s.refused)
 	t0 := time.Now()
@@ -624,12 +656,15 @@ func (tr *truth) step(i int, s step) (int, error) {
 	}
 	todo := notIn(w.pending) // what a save has to bring
 	saves := s.do == "save"
-	if len(w.pending) > 0 { // appends and other changes are never unsaved together
-		switch appends := w.pending[0].kind == 'a'; s.do {
+	if n := len(w.pending); n > 0 {
+		// a write and an append may go beside what is unsaved of the other kind,
+		// else that is saved before them, like everything a truncate finds
+		first := fresh && bytes.Equal(now, play(before, todo))
+		switch appends, others := w.pending[n-1].kind == 'a', w.pending[0].kind != 'a'; s.do {
 		case "write":
-			saves = appends
+			saves = appends && first
 		case "append":
-			saves = !appends
+			saves = others && first
 		case "truncate":
 			saves = appends && s.n != size // else it changes nothing
 		}
@@ -679,9 +714,9 @@ func (tr *truth) step(i int, s step) (int, error) {
 	}
 	switch s.do {
 	case "write":
-		w.pending = append(w.pending, change{kind: 'w', off: s.off, data: data})
+		w.add(change{kind: 'w', off: s.off, data: data})
 	case "append":
-		w.pending = append(w.pending, change{kind: 'a', data: data})
+		w.add(change{kind: 'a', data: data})
 	case "truncate":
 		if s.n == int64(len(view)) {
 			break
@@ -691,9 +726,9 @@ func (tr *truth) step(i int, s step) (int, error) {
 			cut = cut || c.kind == 'c'
 		}
 		if cut {
-			w.pending = append(w.pending, change{kind: 'c', off: s.n})
+			w.add(change{kind: 'c', off: s.n})
 		} else {
-			w.pending = append(w.pending, change{kind: 'e', off: s.n})
+			w.add(change{kind: 'e', off: s.n})
 		}
 	case "read":
 		want := view[min(s.off, int64(len(view))):min(s.off+s.n, int64(len(view)))]
@@ -765,6 +800,27 @@ func randomSteps(r *rand.Rand, n int, leases bool) []step {
 			}
 			out = append(out, step{who: 1 - a, do: "write", off: other, n: min(n, size-other)}, step{who: 1 - a, do: "save"},
 				step{who: a, do: "write", off: off, n: min(n, size-off)}, step{who: a, do: "lease"}, step{who: a, do: "save"})
+		}
+		if r.Intn(5) == 0 { // one writes in place and appends by turns, and the other appends meanwhile
+			a := r.Intn(2)
+			for k, n := r.Intn(2), 2+r.Intn(3); n > 0; k, n = k+1, n-1 {
+				if k%2 == 0 {
+					out = append(out, step{who: a, do: "write", off: at(), n: []int64{60, 5000}[r.Intn(2)]})
+				} else {
+					out = append(out, step{who: a, do: "append", n: []int64{70, 5000, appendChunkMax - 90}[r.Intn(3)]})
+				}
+			}
+			if r.Intn(3) > 0 {
+				out = append(out, step{who: 1 - a, do: "append", n: 70}, step{who: 1 - a, do: "save"})
+			}
+			if r.Intn(3) == 0 {
+				out = append(out, step{who: a, do: "read", n: 1 << 30})
+			}
+			s := step{who: a, do: "save"}
+			if r.Intn(4) == 0 {
+				s.failAt, s.refused = 1+r.Intn(2), r.Intn(2) == 0
+			}
+			out = append(out, s)
 		}
 		s := step{who: r.Intn(2)}
 		switch k := r.Intn(21); {
@@ -866,6 +922,7 @@ func TestSavesOfTwoMountsAgainstTheTruth(t *testing.T) {
 				tr.open = seed/2%2 == 0
 				for _, w := range tr.w {
 					w.c.noMerge.Store(seed%2 == 0)
+					w.c.noTails.Store(seed%8 == 7)
 				}
 				r := rand.New(rand.NewSource(int64(seed)))
 				steps := randomSteps(r, 6+r.Intn(8), leases)

@@ -1,0 +1,216 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "write-append-together",
+  "pr": 5661,
+  "commit": "b80afd0b50112c215cabc547b507e5c155c2cae4",
+  "claim": "Writes in place and appends to one file by turns, beside another sandbox and without fsync, run at 247.5 rounds a second instead of 47.5 at the head of #5575.",
+  "metrics": [
+    {
+      "name": "a write in place and an append by turns, another sandbox in the directory, no fsync, median",
+      "unit": "rounds/s",
+      "before": 47.5,
+      "after": 247.5,
+      "n_before": 6,
+      "n_after": 6,
+      "where": "local",
+      "window": "2027-01-01, before: the head of #5575, 369c17232029; after: this commit",
+      "source": "load program in the sandbox, 8 s a run: pwrite of 40 bytes, then an O_APPEND write of 100 bytes, to one file; two host VMs, metadata on Postgres 17, the three builds by turns"
+    },
+    {
+      "name": "a write in place and an append by turns, another sandbox in the directory, no fsync, median, on main",
+      "unit": "rounds/s",
+      "before": 252.8,
+      "n": 6,
+      "where": "local",
+      "window": "2027-01-01, main 2bb01442f1",
+      "source": "load program in the sandbox, 8 s a run: pwrite of 40 bytes, then an O_APPEND write of 100 bytes, to one file; two host VMs, metadata on Postgres 17, the three builds by turns"
+    },
+    {
+      "name": "a write in place and an append by turns, another sandbox in the directory, fsync every round, median",
+      "unit": "rounds/s",
+      "before": 49.0,
+      "after": 88.9,
+      "n_before": 6,
+      "n_after": 6,
+      "where": "local",
+      "window": "2027-01-01, before: the head of #5575, 369c17232029; after: this commit",
+      "source": "load program in the sandbox, 8 s a run: pwrite of 40 bytes, then an O_APPEND write of 100 bytes, to one file; two host VMs, metadata on Postgres 17, the three builds by turns"
+    },
+    {
+      "name": "a write in place and an append by turns, another sandbox in the directory, fsync every round, median, on main",
+      "unit": "rounds/s",
+      "before": 87.7,
+      "n": 6,
+      "where": "local",
+      "window": "2027-01-01, main 2bb01442f1",
+      "source": "load program in the sandbox, 8 s a run: pwrite of 40 bytes, then an O_APPEND write of 100 bytes, to one file; two host VMs, metadata on Postgres 17, the three builds by turns"
+    },
+    {
+      "name": "a write in place and an append by turns, one sandbox alone in the directory, no fsync, median",
+      "unit": "rounds/s",
+      "before": 193.8,
+      "after": 207.1,
+      "n_before": 6,
+      "n_after": 6,
+      "where": "local",
+      "window": "2027-01-01, before: the head of #5575, 369c17232029; after: this commit",
+      "source": "load program in the sandbox, 8 s a run: pwrite of 40 bytes, then an O_APPEND write of 100 bytes, to one file; two host VMs, metadata on Postgres 17, the three builds by turns"
+    },
+    {
+      "name": "a write in place and an append by turns, one sandbox alone in the directory, no fsync, median, on main",
+      "unit": "rounds/s",
+      "before": 256.4,
+      "n": 6,
+      "where": "local",
+      "window": "2027-01-01, main 2bb01442f1",
+      "source": "load program in the sandbox, 8 s a run: pwrite of 40 bytes, then an O_APPEND write of 100 bytes, to one file; two host VMs, metadata on Postgres 17, the three builds by turns"
+    },
+    {
+      "name": "a write in place and an append by turns, one sandbox alone in the directory, fsync every round, median",
+      "unit": "rounds/s",
+      "before": 89.4,
+      "after": 100.5,
+      "n_before": 6,
+      "n_after": 6,
+      "where": "local",
+      "window": "2027-01-01, before: the head of #5575, 369c17232029; after: this commit",
+      "source": "load program in the sandbox, 8 s a run: pwrite of 40 bytes, then an O_APPEND write of 100 bytes, to one file; two host VMs, metadata on Postgres 17, the three builds by turns"
+    },
+    {
+      "name": "a write in place and an append by turns, one sandbox alone in the directory, fsync every round, median, on main",
+      "unit": "rounds/s",
+      "before": 97.6,
+      "n": 6,
+      "where": "local",
+      "window": "2027-01-01, main 2bb01442f1",
+      "source": "load program in the sandbox, 8 s a run: pwrite of 40 bytes, then an O_APPEND write of 100 bytes, to one file; two host VMs, metadata on Postgres 17, the three builds by turns"
+    },
+    {
+      "name": "additions to a number under a lock, one program on each of two hosts, median",
+      "unit": "additions/s",
+      "before": 67.2,
+      "after": 70.5,
+      "n_before": 8,
+      "n_after": 8,
+      "where": "local",
+      "window": "2027-01-01 to 02, UTC, before: the head of #5575, 369c17232029; after: this commit",
+      "source": "load program in the sandboxes, 8 s a run: lock, read, add one, write, unlock; two host VMs, metadata on Postgres 17, the three builds by turns; #5575 and this commit run with the host agent of #5576, 01a614daa7, main with its own"
+    },
+    {
+      "name": "additions to a number under a lock, one program on each of two hosts, median, on main",
+      "unit": "additions/s",
+      "before": 84.6,
+      "n": 8,
+      "where": "local",
+      "window": "2027-01-01 to 02, UTC, main 2bb01442f1; additions lost in these runs: 702 on main, 0 at #5575, 0 here",
+      "source": "load program in the sandboxes, 8 s a run: lock, read, add one, write, unlock; two host VMs, metadata on Postgres 17, the three builds by turns; #5575 and this commit run with the host agent of #5576, 01a614daa7, main with its own"
+    },
+    {
+      "name": "additions to a number under a lock with an fsync each, one program on each of two hosts, median",
+      "unit": "additions/s",
+      "before": 64.8,
+      "after": 64.5,
+      "n_before": 8,
+      "n_after": 8,
+      "where": "local",
+      "window": "2027-01-01 to 02, UTC, before: the head of #5575, 369c17232029; after: this commit",
+      "source": "load program in the sandboxes, 8 s a run: lock, read, add one, write, unlock; two host VMs, metadata on Postgres 17, the three builds by turns; #5575 and this commit run with the host agent of #5576, 01a614daa7, main with its own"
+    },
+    {
+      "name": "additions to a number under a lock with an fsync each, one program on each of two hosts, median, on main",
+      "unit": "additions/s",
+      "before": 81.9,
+      "n": 8,
+      "where": "local",
+      "window": "2027-01-01 to 02, UTC, main 2bb01442f1; additions lost in these runs: 1073 on main, 0 at #5575, 0 here",
+      "source": "load program in the sandboxes, 8 s a run: lock, read, add one, write, unlock; two host VMs, metadata on Postgres 17, the three builds by turns; #5575 and this commit run with the host agent of #5576, 01a614daa7, main with its own"
+    },
+    {
+      "name": "the dynamic check: rounds of its first sandbox while a second one appends to the file, fsync every 100 rounds, median",
+      "unit": "rounds/s",
+      "before": 39.8,
+      "after": 187.3,
+      "n_before": 3,
+      "n_after": 3,
+      "where": "local",
+      "window": "2027-01-01, before: the head of #5575, 369c17232029; after: this commit",
+      "source": "volume.shared.write_and_append_by_turns of verify/giga on a control plane with two host VMs, metadata on Postgres 17"
+    }
+  ],
+  "tests": [
+    {
+      "id": "hosts/sharedfs/internal/client2/together_test.go::TestWritesAndAppendsAreSavedTogether",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test ./internal/client2 -run '^TestWritesAndAppendsAreSavedTogether' -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With each kind saved before the other is taken: '5 saves before the program asked for one' and '0 saves took both, want 2'."
+    },
+    {
+      "id": "hosts/sharedfs/internal/metad/mergetail_test.go::TestMergePublishAppends",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test ./internal/metad -run '^TestMergePublishAppends' -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "The test does not compile without the change: the publish request has no field Tail."
+    },
+    {
+      "id": "hosts/sharedfs/internal/client2/together_test.go::TestSaveOfBothIsDoneAfterItWasAskedFor",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test ./internal/client2 -run '^TestSaveOfBothIsDoneAfterItWasAskedFor' -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Without the wait the 100 appended bytes are there twice: 'reader reads 102700 bytes, want 102600', and 'saved anew (errno 0) while the first one may still be done'."
+    },
+    {
+      "id": "hosts/sharedfs/internal/client2/together_test.go::TestSaveOfBothAtAnOlderService",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test ./internal/client2 -run '^TestSaveOfBothAtAnOlderService' -count=1",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "hosts/sharedfs/internal/client2/together_test.go::TestBothUnsavedWhenTheDirectoryChanges",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test ./internal/client2 -run '^TestBothUnsavedWhenTheDirectoryChanges' -count=1",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_sharedfs_write_append.py::volume.shared.write_and_append_by_turns",
+      "kind": "giga",
+      "command": "cd verify/giga && python3 giga.py run --target local --check volume.shared.write_and_append_by_turns --cost heavy",
+      "result": "pass",
+      "fails_without_change": false,
+      "without_change": "On main it fails in 3 of 3 runs: b appended 4679 records, 2911 are there."
+    }
+  ],
+  "eval": [
+    {
+      "kind": "load",
+      "commit": "b80afd0b50112c215cabc547b507e5c155c2cae4",
+      "result": "pass",
+      "source": "two host VMs with real sandboxes, metadata on Postgres 17, two volume clients on one shared volume",
+      "detail": "Random writes, appends and truncates of two sandboxes on 8 files with every byte compared (3 seeds of 45 s, and one of 130 s with the volume client killed on the way), records of several programs on one file (8 runs) and appends from two sandboxes (6 cases): 0 bytes lost, 0 torn, 0 twice."
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the pre-production gate on this head",
+      "why": "The PR is a draft; the gate runs on the order of the person who reviews it."
+    },
+    {
+      "what": "the production metadata store",
+      "why": "The numbers are from Postgres 17 as the metadata database on one build machine, and production was not touched."
+    },
+    {
+      "what": "more than two sandboxes at once",
+      "why": "The build machine holds two host VMs; the load ran from two sandboxes."
+    }
+  ],
+  "rollback": "Revert the commit, or roll back only the service or only the client: each works with the other one as it was. Nothing stored changes its form.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/5574",
+    "https://github.com/kortix-ai/platinum/pull/5575"
+  ]
+}

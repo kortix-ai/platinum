@@ -93,7 +93,7 @@ func (fd *fileData) publishClose(who any) syscall.Errno {
 	}
 	return fd.publishFor(who, func(errno syscall.Errno) {
 		t := &fd.told
-		t.errno, t.at, t.wseq, t.tail, t.size = errno, time.Now(), fd.wseq, len(fd.appendBuf), fd.size
+		t.errno, t.at, t.wseq, t.tail, t.size = errno, time.Now(), fd.wseq, len(fd.appendBuf)+len(fd.tail), fd.size
 		if errno != 0 && fd.unsaved() {
 			if fd.by == nil {
 				fd.by = map[any]part{}
@@ -115,7 +115,7 @@ func (fd *fileData) publishClose(who any) syscall.Errno {
 // fd.mu held.
 func (fd *fileData) closeFailed(who any) syscall.Errno {
 	t := &fd.told
-	if t.errno == 0 || fd.by[who] < told || t.wseq != fd.wseq || t.tail != len(fd.appendBuf) || t.size != fd.size || !fd.unsaved() || time.Since(t.at) >= openPubAfter {
+	if t.errno == 0 || fd.by[who] < told || t.wseq != fd.wseq || t.tail != len(fd.appendBuf)+len(fd.tail) || t.size != fd.size || !fd.unsaved() || time.Since(t.at) >= openPubAfter {
 		return 0
 	}
 	return t.errno
@@ -133,6 +133,13 @@ func (fd *fileData) publishLate() syscall.Errno {
 		// before anything of a version is fetched for it that may be gone by now.
 		if errno := fd.stillOurs(); errno != 0 {
 			return errno
+		}
+		if tail := fd.tail; len(tail) > 0 { // on this version its place is known
+			fd.tail = nil
+			if _, err := fd.writeLockedL(tail, fd.size, false, false); err != nil {
+				fd.tail = tail
+				return ioErrno(err)
+			}
 		}
 		if err := fd.fillAll(); err != nil {
 			fd.c.logf("publish ino=%d: fill: %v", fd.ino, err)
@@ -217,11 +224,26 @@ func (fd *fileData) settleLate(empties bool) syscall.Errno {
 	switch {
 	case errno == syscall.ESTALE && !fd.late:
 		return 0
-	case errno != 0 && fd.unk != nil && time.Now().Before(fd.unkFinal):
+	case errno != 0 && time.Now().Before(fd.final()):
 		fd.mu.Unlock() // metad may still be at it, and that ends soon
 		time.Sleep(200 * time.Millisecond)
 		fd.mu.Lock()
 		return 0
 	}
 	return errno
+}
+
+// final: from then on metad does no append any more that went out from here and has
+// no answer (lateCommit). fd.mu held.
+func (fd *fileData) final() time.Time {
+	t := time.Time{}
+	if fd.unk != nil {
+		t = fd.unkFinal
+	}
+	for _, fl := range fd.flights {
+		if fl.req.Tail > 0 && fl.final.After(t) {
+			t = fl.final
+		}
+	}
+	return t
 }

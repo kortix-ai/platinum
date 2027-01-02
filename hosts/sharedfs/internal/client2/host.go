@@ -309,7 +309,7 @@ func (c *Client) LeaseCount() int {
 func (f *File) Size() int64 {
 	f.fd.mu.Lock()
 	defer f.fd.mu.Unlock()
-	return f.fd.size
+	return f.fd.length()
 }
 
 // HelloHead is the stream start (head at the current connection's Hello).

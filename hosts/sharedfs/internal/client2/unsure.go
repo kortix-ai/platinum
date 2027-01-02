@@ -16,7 +16,9 @@ package client2
 //   - it was done: its bytes are in the file, and what others wrote over them
 //     since stays. Only what this mount wrote after it is still to be saved;
 //   - it was not: it is done now, or refused, and then its bytes are to be saved
-//     as if it had never gone out;
+//     as if it had never gone out. Appended ones only once it can not be done any
+//     more (lateCommit): the same bytes in their place do no harm, but twice
+//     behind the others they do;
 //   - no answer again: it stays in doubt, and the caller is told so.
 //
 // Once its close has failed, the service is only asked, and does not do it now or
@@ -202,7 +204,7 @@ func (fd *fileData) saved(s *sentSave, r *wire2.Resp) {
 		fd.mixed = true
 		c.notif.content(fd.ino) // the kernel's pages may be older than what others saved since
 	} else {
-		fd.nothingUnsaved()
+		fd.nothingPlaced()
 	}
 	fd.growPresent()
 	if !fd.isDirty() {

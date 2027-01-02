@@ -160,7 +160,7 @@ func (x *lateRig) late(name string) *fileData {
 
 // edit is what a program does to a file between its open and its close.
 type edit struct {
-	kind string // in place, append, rewrite, cut, extend
+	kind string // in place, append, both, rewrite, cut, extend
 	off  int64
 	data []byte
 }
@@ -175,6 +175,8 @@ func (e edit) play(b []byte) []byte {
 		copy(out[e.off:], e.data)
 	case "append":
 		out = append(out, e.data...)
+	case "both":
+		out = append(edit{"in place", e.off, e.data}.play(out), e.data...)
 	case "rewrite":
 		out = e.data
 	case "cut":
@@ -237,6 +239,10 @@ func (e edit) through(by any) (err error) {
 		_, err = fd.writeBy(by, e.data, e.off)
 	case "append":
 		_, err = fd.appendBy(by, e.data)
+	case "both":
+		if _, err = fd.writeBy(by, e.data, e.off); err == nil {
+			_, err = fd.appendBy(by, e.data)
+		}
 	case "rewrite":
 		if err = fd.truncateBy(by, 0); err == nil {
 			_, err = fd.writeBy(by, e.data, 0)
@@ -261,8 +267,11 @@ func TestLateSaves(t *testing.T) {
 	for _, size := range []int{5000, 2<<20 + 5000} {
 		at := int64(size - 3000)
 		for m, mine := range []edit{{"in place", at, fill('m', 700)}, {"in place", int64(size) + 100, fill('m', 700)}, {"append", 0, fill('m', 700)},
-			{"append", 0, fill('m', appendChunkMax+500)}, {"rewrite", 0, fill('m', 900)}, {"cut", at, nil}, {"extend", int64(size) + 2000, nil}} {
+			{"both", at, fill('m', 700)}, {"append", 0, fill('m', appendChunkMax+500)}, {"rewrite", 0, fill('m', 900)}, {"cut", at, nil}, {"extend", int64(size) + 2000, nil}} {
 			for f, fail := range []string{"it does not get there", "its answer is lost", "no room", "under a lease"} {
+				if mine.kind == "both" && (size == 5000 || fail == "under a lease") {
+					continue // one after the other
+				}
 				t.Run(fmt.Sprintf("%d bytes/%s %d at %d/%s", size, mine.kind, len(mine.data), mine.off, fail), func(t *testing.T) {
 					t.Parallel()
 					x := lateRigOf(t, fail == "under a lease", 600*time.Millisecond)
@@ -368,7 +377,10 @@ func TestLateSavesMeetAnotherSave(t *testing.T) {
 	x := newLateRig(t)
 	for _, size := range []int{5000, 2<<20 + 5000} {
 		for _, mine := range []edit{{"in place", 100, []byte("mine")}, {"in place", 2000, []byte("mine")}, {"rewrite", 0, []byte("mine")}, {"cut", 100, nil},
-			{"extend", int64(size) + 100, nil}, {"append", 0, []byte("mine")}} {
+			{"extend", int64(size) + 100, nil}, {"append", 0, []byte("mine")}, {"both", 100, []byte("mine")}} {
+			if mine.kind == "both" && size == 5000 {
+				continue // one after the other
+			}
 			for _, theirs := range []edit{{"in place", 2000, []byte("theirs")}, {"in place", 2000, digits(6)}} {
 				name := x.file(digits(size))
 				x.failing("no room")
@@ -692,8 +704,11 @@ func TestLateSavesInEveryOrder(t *testing.T) {
 		}
 		order(nil, left)
 	}
-	for _, kind := range []string{"append", "in place"} {
+	for _, kind := range []string{"append", "in place", "both"} {
 		for _, size := range []int{5000, 2<<20 + 5000} {
+			if kind == "both" && size == 5000 {
+				continue // a small file has never both unsaved
+			}
 			every, parts := 31, 2
 			if raceOn {
 				every = 101
@@ -749,7 +764,7 @@ func (x *lateRig) inOrder(kind string, size int, order []int, fails [3]bool, sam
 				return fd.target != nil && fd.target.Ver >= ver
 			})
 			if m.theirs = i; !same {
-				m.has = [3]bool{}
+				m.has, m.emptied = [3]bool{}, true
 			}
 			continue
 		}
@@ -790,7 +805,11 @@ func (x *lateRig) inOrder(kind string, size int, order []int, fails [3]bool, sam
 	m.settle(len(order) + 1)
 	got := x.read(x.b, name)
 	for who, want := range m.has {
-		if n := bytes.Count(got, rec(who).data); n > 1 || (n == 1) != want {
+		n := bytes.Count(got, rec(who).data)
+		if kind == "both" { // there twice, or not at all
+			n = n/2 + 2*(n%2)
+		}
+		if n > 1 || (n == 1) != want {
 			x.Errorf("%v (0 and 1: one program, 2: another one, 3: the other mount), failing %v, the same %v: the record of %d is there %d times, want %v: %.120q", order, fails, same, who, n, want, got)
 		}
 	}
@@ -810,6 +829,7 @@ type lateModel struct {
 	unsaved      [3]bool
 	by           map[int]part
 	late         bool
+	emptied      bool
 	undone       map[int]bool
 	opens        int
 	knew, theirs int // the step at which this mount took its version over, and the one of the other mount's save
@@ -856,6 +876,9 @@ func (m *lateModel) write(who, i int) {
 	}
 	if !m.dirty() && m.kind != "append" { // appended bytes need no newer version to be written
 		m.knew = i
+	}
+	if m.emptied && m.knew > m.theirs && m.kind == "both" { // a small file: what is unsaved is saved before its append
+		m.save(i)
 	}
 	m.unsaved[who], m.by[who] = true, changed
 }

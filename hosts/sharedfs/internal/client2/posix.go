@@ -52,7 +52,7 @@ func (c *Client) goneAttr(ino uint64) *wire2.Inode {
 	}
 	in := *fd.last
 	in.Nlink = 0
-	in.Size = fd.size
+	in.Size = fd.length()
 	if fd.mtime > 0 {
 		in.Mtime = fd.mtime
 	}
@@ -111,14 +111,14 @@ func (c *Client) blocks(in *wire2.Inode, size uint64) uint64 {
 	if !fd.shasKnown || fd.baseInline || fd.ver != in.Ver {
 		return (size + 511) / 512
 	}
-	clean := !fd.isDirty()
-	if clean && fd.blocksVer == fd.ver && fd.blocksSize == fd.size && fd.blocksN == len(fd.shas) {
+	clean, length := !fd.isDirty(), fd.length()
+	if clean && fd.blocksVer == fd.ver && fd.blocksSize == length && fd.blocksN == len(fd.shas) {
 		return fd.blocksVal // same committed version: same answer
 	}
 	var b int64
 	for i, s := range fd.shas {
 		ln := cs
-		if rem := fd.size - int64(i)*cs; rem < ln {
+		if rem := length - int64(i)*cs; rem < ln {
 			ln = rem
 		}
 		if ln > 0 && (fd.dirty[i] || s != zeroSha(ln)) {
@@ -126,7 +126,7 @@ func (c *Client) blocks(in *wire2.Inode, size uint64) uint64 {
 		}
 	}
 	if clean {
-		fd.blocksVer, fd.blocksSize, fd.blocksN, fd.blocksVal = fd.ver, fd.size, len(fd.shas), uint64(b+511)/512
+		fd.blocksVer, fd.blocksSize, fd.blocksN, fd.blocksVal = fd.ver, length, len(fd.shas), uint64(b+511)/512
 	}
 	return uint64(b+511) / 512
 }
@@ -634,7 +634,7 @@ func (h *handle) Allocate(ctx context.Context, off uint64, size uint64, mode uin
 	switch mode &^ fallocKeepSize {
 	case 0:
 		fd.mu.Lock()
-		cur := fd.size
+		cur := fd.length()
 		fd.mu.Unlock()
 		if mode&fallocKeepSize == 0 && end > cur {
 			if err := fd.truncateBy(h, end); err != nil {
@@ -668,7 +668,7 @@ const zeroRangeMax = 1 << 30
 func (h *handle) zeroRange(ctx context.Context, off, n int64, grow bool) syscall.Errno {
 	fd := h.fd
 	fd.mu.Lock()
-	size := fd.size
+	size := fd.length()
 	fd.mu.Unlock()
 	end := off + n
 	wend := min(end, size) // zeros written; past the size a grow extends
@@ -690,7 +690,7 @@ func (h *handle) zeroRange(ctx context.Context, off, n int64, grow bool) syscall
 	}
 	if grow {
 		fd.mu.Lock()
-		cur := fd.size
+		cur := fd.length()
 		fd.mu.Unlock()
 		if end > cur { // only ever extends (a write may have grown it meanwhile)
 			if err := fd.truncateBy(h, end); err != nil {
