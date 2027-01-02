@@ -166,7 +166,7 @@ func TestAHostSaysWhatItsLastCheckFound(t *testing.T) {
 		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		f.alive, f.torn = true, false
+		f.alive = true
 		return nil
 	}
 	f.logs = guestOutput("", `{"OK":true}`, 0)

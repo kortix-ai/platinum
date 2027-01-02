@@ -27,7 +27,7 @@ func TestBuildVMImageVersion(t *testing.T) {
 type fakeBuildVM struct {
 	mu             sync.Mutex
 	booted, killed []string
-	alive, torn    bool
+	alive          bool
 	immortal       bool
 	short          atomic.Bool // of disk
 	stdin          string
@@ -79,7 +79,7 @@ func newFakeBuildVM(t *testing.T) *fakeBuildVM {
 		}
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		f.booted, f.alive, f.torn = append(f.booted, id), true, false
+		f.booted, f.alive = append(f.booted, id), true
 		return nil
 	}
 	buildVMOps.ready = func(string) bool { return f.ready() }
@@ -87,15 +87,10 @@ func newFakeBuildVM(t *testing.T) *fakeBuildVM {
 	buildVMOps.kill = func(id string) bool {
 		f.mu.Lock()
 		defer f.mu.Unlock()
-		if f.alive && !f.torn { // as endVM does
-			f.torn = true
+		if f.alive && !f.immortal { // as endVM does, once nothing of the VM is left
 			ipMu.Lock()
 			for n := buildVMFirstIP; n <= buildVMLastIP; n++ {
-				if usedIPs[n] && f.immortal {
-					liveHeldIP[n] = struct{}{}
-				} else {
-					delete(usedIPs, n)
-				}
+				delete(usedIPs, n)
 			}
 			ipMu.Unlock()
 		}
