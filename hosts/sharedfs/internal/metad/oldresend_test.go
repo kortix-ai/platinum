@@ -3,6 +3,7 @@ package metad
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -285,15 +286,30 @@ func TestARequestThatWasAskedForIsNotDoneLater(t *testing.T) {
 						t.Fatalf("it comes later: %+v, state %s, was %s", r.Resp, state(), was)
 					}
 				}
-				// its record goes like the others, and the request is as good as forgotten
-				if n, err := TrimOps(e.kv, prefix, vol, func() []byte { h := cat(volHead(t, e, vol)); h[0]++; return h }()); err != nil || n == 0 {
-					t.Fatalf("deleted %d records, %v", n, err)
+				// Nothing has changed since. A client that knew the newest version is
+				// not known by what it says to have sent the request before that
+				// record, so it stays while that is so.
+				trim := func() {
+					t.Helper()
+					later := cat(volHead(t, e, vol))
+					later[0]++
+					if _, err := TrimOps(e.kv, prefix, vol, later); err != nil {
+						t.Fatal(err)
+					}
+				}
+				q.Since = known
+				for range 2 {
+					trim()
+					if r := b.sendIDData(q); r.Errno != wire2.ESTALE || state() != was {
+						t.Fatalf("it comes after the others' records are deleted: %+v, state %s, was %s", r.Resp, state(), was)
+					}
 				}
 				b.ok(wire2.Req{Op: wire2.OSetattr, Ino: ino, Set: wire2.SetMode, Mode: 0o600}) // the volume goes on
-				if _, err := TrimOps(e.kv, prefix, vol, volHead(t, e, vol)); err != nil {
-					t.Fatal(err)
+				trim()
+				if n := opRecords(t, e, vol); n != 0 {
+					t.Fatalf("%d records are left", n)
 				}
-				was, q.Since = state(), known
+				was = state()
 				if r := b.sendIDData(q); r.Errno != wire2.EFORGOT || state() != was {
 					t.Fatalf("it comes after its record is deleted: %+v, state %s, was %s", r.Resp, state(), was)
 				}
@@ -312,6 +328,103 @@ func TestARequestThatWasAskedForIsNotDoneLater(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A request without an answer is asked for, and two copies of it come, the first one
+// and one that was sent again, and old records are deleted, and the volume goes on, in
+// every order. It is done once at most, and not at all once the answer was that it is
+// not. The first copy does not say what its client knew. Once records of its time are
+// deleted, its deadline is over (OpRetain).
+func TestAskedForAndSentAgainInEveryOrder(t *testing.T) {
+	defer func(r time.Duration, hot bool, n int) { OpRetain, hotOn, sgroupMaxOps = r, hot, n }(OpRetain, hotOn, sgroupMaxOps)
+	OpRetain = 0
+	steps := []string{"ask", "first copy", "sent again", "delete", "delete", "go on"}
+	var orders [][]string
+	var order func(done, left []string)
+	order = func(done, left []string) {
+		if len(left) == 0 {
+			orders = append(orders, done)
+		}
+		for i, s := range left {
+			if !slices.Contains(left[:i], s) {
+				order(append(slices.Clone(done), s), slices.Delete(slices.Clone(left), i, i+1))
+			}
+		}
+	}
+	order(nil, steps)
+	for _, path := range []struct {
+		name string
+		hot  bool
+		n    int
+	}{{"in groups", true, 128}, {"in shared groups", false, 128}, {"one by one", false, 1}} {
+		for _, op := range []struct {
+			name string
+			req  wire2.Req
+		}{
+			{"append", wire2.Req{Op: wire2.OAppend, Data: []byte("one;")}},
+			{"save", wire2.Req{Op: wire2.OPublish, Size: 4, Data: []byte("one;")}},
+			{"truncate", wire2.Req{Op: wire2.OSetattr, Set: wire2.SetSize, Size: 1}},
+		} {
+			t.Run(path.name+"/"+op.name, func(t *testing.T) {
+				hotOn, sgroupMaxOps = path.hot, path.n
+				e := newEnv(t, nil)
+				a := e.dial("orders", "A", false, "")
+				for n, order := range orders {
+					f := a.ok(create(root, fmt.Sprint(n))).Inode.Ino
+					was := a.ok(wire2.Req{Op: wire2.OAppend, Ino: f, Data: []byte("zero;")}).Inode.Ver
+					q := wire2.ReqL{Req: op.req}
+					q.ID, q.Ino = uint64(100000+n), f
+					again, known := q, stampHex(volHead(t, e, "orders"))
+					again.Since, again.Dl = known, time.Now().Add(time.Hour).UnixNano()
+					ask := wire2.ReqL{Req: wire2.Req{ID: q.ID, Since: known, Op: wire2.OPublish, Ino: f, Void: true, Size: 1, BaseRoot: "-", Patch: []wire2.PatchEnt{{}}}}
+					q.Dl = again.Dl
+					done, notDone := false, false
+					for _, s := range order {
+						var r *wire2.RespL
+						switch s {
+						case "ask":
+							r = a.sendIDData(ask)
+							notDone = notDone || r.Void
+						case "first copy":
+							r = a.sendIDData(q)
+						case "sent again":
+							r = a.sendIDData(again)
+						case "delete":
+							later := cat(volHead(t, e, "orders"))
+							later[0]++
+							if _, err := TrimOps(e.kv, e.prefix, "orders", later); err != nil {
+								t.Fatal(err)
+							}
+							q.Dl = 1
+						case "go on":
+							a.ok(wire2.Req{Op: wire2.OSetattr, Ino: f, Set: wire2.SetMode, Mode: 0o600})
+						}
+						done = done || r != nil && r.Errno == 0
+						times := int(a.ok(wire2.Req{Op: wire2.OGetattr, Ino: f}).Inode.Ver - was)
+						if want := map[bool]int{true: 1}[done]; times != want || done && notDone {
+							t.Fatalf("%v: after %q: done %d times, its answers say done %v, not done %v", order, s, times, done, notDone)
+						}
+					}
+				}
+			})
+		}
+	}
+}
+
+func opRecords(t *testing.T, e *tenv, vol string) int {
+	t.Helper()
+	k, err := volKeys(e.kv, e.prefix, vol, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := e.kv.Read(func(tx Tx) (any, error) {
+		b, end := prefixRange(cat(k.p, pack("op")))
+		return len(mustRange(tx.GetRange(b, end, 0))), nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return r.(int)
 }
 
 // The two come to two metads at the same time. Either it was done, and the answer says
