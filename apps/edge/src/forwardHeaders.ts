@@ -37,9 +37,23 @@ export type ForwardTarget = { port: number; shortId: string };
 //
 // x-forwarded-* is deliberately NOT internal: it is the contract a guest reads
 // to learn the public scheme/host/client, set explicitly below.
+//
+// The one exception to the prefix: the headers on Platinum's own WEBHOOK
+// deliveries (apps/api/src/webhookEmitter.ts, documented in docs/webhooks.md).
+// They are not hop headers. The control plane sends them as an ordinary client
+// of the public preview URL, to a receiver the user runs in a sandbox, and that
+// receiver needs x-pt-signature to verify the body. With the prefix stripped
+// (2026-10-20 to 2026-11-16) every webhook receiver hosted on Platinum got the
+// body with no signature, event or delivery id. No hop of ours uses these four
+// names. A client can send them too, and that forges nothing: the signature is
+// an HMAC over the body under the hook's secret, which only the receiver checks.
 const INTERNAL_HEADER_EXACT = new Set(['x-daytona-preview-token']);
+export const WEBHOOK_DELIVERY_HEADERS: ReadonlySet<string> = new Set([
+  'x-pt-event', 'x-pt-delivery-webhook-id', 'x-pt-delivery-id', 'x-pt-signature',
+]);
 export function isInternalEdgeHeader(name: string): boolean {
   const n = name.toLowerCase();
+  if (WEBHOOK_DELIVERY_HEADERS.has(n)) return false;
   return n.startsWith('x-pt-') || INTERNAL_HEADER_EXACT.has(n);
 }
 
