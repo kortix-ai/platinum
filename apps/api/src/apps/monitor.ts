@@ -42,7 +42,7 @@ import { platformLine, type Wrong } from './platformLines';
 import type { AppMetricPoint } from './schema';
 import { autoscale } from './autoscale';
 import { sleepMinutesOf } from './sleep';
-import { spendRefusal } from './spend';
+import { spendRefusal, startRefusal } from './spend';
 import { COLD_RESTART, RESTARTING, isRestarting, passes, refreshAppState, refreshAppStates, type AppRow, type DeploymentRow } from './state';
 import { RUNTIME, agree, perVmOf, replaceVm, repoint, runtimePatch, unsettled, vmsAndSample, vmsNow, vmsOf, withHealth, withVms, type VmPatch, type VmRow } from './vms';
 import { appRouteChanged } from '../previewRouteCache';
@@ -307,7 +307,7 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
   await recover(seen, d, now, start, gone ? 'boot' : 'start', away ? 'host_lost' : gone ? 'gone' : 'down', wrong);
 }
 
-const HOST_LOST = 'the host of its VM is lost';
+export const HOST_LOST = 'the host of its VM is lost';
 /** What is `wrong`, with what the last recovery from it was refused with (recover), for as long as the same is wrong. */
 const stillSaid = (was: string | null, wrong: string): string => (was?.startsWith(`${wrong}, and `) ? was : wrong);
 /**
@@ -350,10 +350,12 @@ const bootAgain = (app: AppRow, d: DeploymentRow, v: Vm, away = false): Promise<
 
 /**
  * Stop this VM of the live release without its memory, once its program was asked to end (askToEnd.ts). 'asked' = it is
- * still at it: call again. NOT_OURS = the app is no longer to be `want`, also if that changed meanwhile.
+ * still at it: call again. To be `up` again it is not stopped while its start would be refused: that refusal. NOT_OURS = the app is no longer to be `want`, also if that changed meanwhile.
  */
 async function stopCold(app: AppRow, d: DeploymentRow, vm: string, want: 'up' | 'down'): Promise<LoopbackResult | 'asked' | typeof NOT_OURS> {
   if (await wanted(app.id, d) !== want) return NOT_OURS;
+  const no = want === 'up' ? await startRefusal(app.orgId) : null;
+  if (no) return { ...no, retryAfterS: null };
   if (!await on.askToEnd(vm)) return 'asked';
   return await wanted(app.id, d) === want ? on.stopVm(d, vm) : NOT_OURS;
 }

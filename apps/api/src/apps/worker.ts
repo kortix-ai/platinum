@@ -61,7 +61,7 @@ import type { AppSource, DeployErrorCode, DeployStepName, ReleaseConfig } from '
 import { vmSize } from './size';
 import { spendRefusal } from './spend';
 import { ACTIVE, PENDING, endedSteps, passes, refreshAppState, replicasOf, restorable, served, switchApp, withSteps, type AppRow, type DeploymentRow } from './state';
-import { backoffMs, HEALTH, markLive } from './monitor';
+import { backoffMs, HEALTH, HOST_LOST, markLive } from './monitor';
 import { NoSiteStorage, removeSite, sweepSites } from './siteStore';
 import { ReleaseLost, SiteUploadError, SiteUploadMissing, UnpackTooLong, sweepUploads, unpackSite } from './siteUpload';
 import { drain, drainsOf, keptApart, layOut, orphansOf, replaceVm, repoint, rowsOf, setVm, vmsOf, withVms, type VmRow } from './vms';
@@ -789,8 +789,8 @@ const NOT_APART = 'The VMs of this release were to run on different hosts, and o
 
 /**
  * One step of one VM: make it, see that it runs, ask it for its health path. `of`: how many VMs its release has.
- * `back`: the app has no VM, and this one brings it back: it is made whatever may be spent. Only one is at a time; the
- * app's others wait for as long as nothing more may be spent, and a deploy of anything else ends.
+ * `back`: the app has no VM that works (noneWorks), and this one brings it back: it is made whatever may be spent. Only
+ * one is at a time; the app's others wait for as long as nothing more may be spent, and a deploy of anything else ends.
  * Throws what makes it impossible now (NotYet), or for good (Refused).
  */
 async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow, of: number, back: boolean): Promise<Look> {
@@ -1001,6 +1001,16 @@ async function switchOver(c: Claim, app: AppRow): Promise<Next> {
 }
 
 /**
+ * Whether the live release has no VM that works or can still come back: one was given up on, or its host is lost. Not once
+ * a VM that was tried after another was given up has failed as well: then the app itself does, and a next one would too.
+ */
+function noneWorks(own: VmRow[]): boolean {
+  const spent = (v: VmRow) => v.restarts >= HEALTH.maxRecoveries, made = own.filter((v) => v.sandboxId);
+  const out = made.filter((v) => v.state === 'serving' && v.health === 'unhealthy' && (spent(v) || v.detail === HOST_LOST));
+  return out.length === made.length && !own.some((v) => spent(v) && out.some((o) => !!o.unhealthySince && o.unhealthySince < v.stateAt));
+}
+
+/**
  * The live release's VMs, brought to what the app wants: missing ones are made
  * and checked, those too many or replaced are deleted once they have drained.
  * A VM that cannot be made is tried again as often as a recovery is
@@ -1055,7 +1065,7 @@ async function tend(c: Claim, app: AppRow): Promise<Next> {
   const own = rows.filter((v) => v.deploymentId === c.d.id && v.state !== 'draining'), none = !own.some((v) => v.state === 'serving' && !v.unhealthySince);
   // How many can be made now: one for each free place. While none serves, one more than that is let on its way.
   let free = Math.min(Math.max(0, own.length - held) + (none ? 1 : 0), own.length + TUNING.maxExtra - held) - own.filter((v) => v.sandboxId).length;
-  let back = !own.some((v) => v.sandboxId);
+  let back = noneWorks(own);
   const looks = await Promise.allSettled(own.filter((v) => v.state !== 'serving').map(async (v) => {
     if (v.restarts >= HEALTH.maxRecoveries && !v.sandboxId) return; // given up on until its owner acts
     if (v.nextRestartAt && !v.sandboxId && v.nextRestartAt.getTime() > now) return void wait.push(v.nextRestartAt.getTime() - now);

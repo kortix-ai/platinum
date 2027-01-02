@@ -245,6 +245,72 @@ dbTest('a restart does not wait for a VM that waits for the limit: those that se
   await remove(a.id);
 });
 
+for (const why of ['given up on', 'on a host that is lost'] as const) {
+  dbTest(`the only VM that serves is ${why} while two more wait for the limit: one is made; where that is given up as well, no other is`, async () => {
+    const worker = await import('./worker'), { HEALTH } = await import('./monitor'), a = await live();
+    const [one] = await on(a.id, 1), { roomMs } = worker.TUNING, was = rig.answer, sick = new Set<string>();
+    worker.TUNING.roomMs = 100;
+    rig.answer = (vm) => (sick.has(vm) ? 500 : 200);
+    const fails = async (vm: string, restarts: number, detail: string) => {
+      sick.add(vm);
+      await pg`UPDATE app_vms SET health = 'unhealthy', detail = ${detail}, restarts = ${restarts}, unhealthy_since = now(), healthy_since = NULL WHERE sandbox_id = ${vm}`;
+    };
+    let lift: (() => Promise<void>) | null = null;
+    worker.__setAppsPauseForTests(async (at) => { if (at === 'vm:asked') lift ??= await spent('organization', a.d); });
+    try {
+      await patch(a.id, { replicas: 3 });
+      await rig.until('two to wait', async () => await waiting(a.id) === 2);
+      const before = await made(a.id), none = async () => { await Bun.sleep(500); return await made(a.id) - before; };
+      // Sick, and yet to be restarted once more: it can come back.
+      await fails(one!, HEALTH.maxRecoveries - 1, '/ answered 500');
+      expect(await none()).toBe(0);
+      await fails(one!, why === 'given up on' ? HEALTH.maxRecoveries : 0, why === 'given up on' ? '/ answered 500' : 'the host of its VM is lost');
+      const next = await rig.until('another to serve', async () => (await pg`SELECT sandbox_id AS id FROM app_vms WHERE app_id = ${a.id} AND state = 'serving' AND sandbox_id <> ${one!}`)[0]?.id as string);
+      expect([(await rig.visit(a.slug)).status, await none(), await waiting(a.id)]).toEqual([200, 1, 1]);
+      await fails(next, HEALTH.maxRecoveries, '/ answered 500');
+      expect([await none(), await waiting(a.id)]).toEqual([1, 1]);
+      // Once more may be spent the third is made like any other.
+      await lift!();
+      await rig.until('the third', async () => await made(a.id) - before === 2);
+    } finally { rig.answer = was; worker.__setAppsPauseForTests(null); worker.TUNING.roomMs = roomMs; await (lift as any)?.(); }
+    await remove(a.id);
+  });
+}
+
+for (const waits of [0, 1]) {
+  dbTest(`out of credits no VM is stopped to be started again, as its start would be refused: ${waits ? 'beside one that waits' : 'the only one'}`, async () => {
+    const { K, resetConfig, setConfig } = await import('../config'), { HEALTH } = await import('./monitor');
+    const worker = await import('./worker'), a = await live(), was = rig.answer, { roomMs } = worker.TUNING;
+    const [one] = await on(a.id, 1);
+    const credits = (n: number) => pg`UPDATE credit_accounts SET balance_micros = ${n} WHERE org_id = ${rig.org}`;
+    const stops = async () => (await pg`SELECT 1 FROM host_commands WHERE sandbox_id = ${one!} AND op = 'sandbox.stop'`).length;
+    worker.TUNING.roomMs = 100;
+    await setConfig(K.BILLING_ENFORCED, true, 'apps-rig');
+    let out = false;
+    worker.__setAppsPauseForTests(async (at) => { if (at === 'vm:asked' && !out) { out = true; await credits(0); } });
+    try {
+      if (waits) {
+        await patch(a.id, { replicas: 2 });
+        await rig.until('the second to wait', async () => (await pg`SELECT error FROM app_vms WHERE app_id = ${a.id} AND sandbox_id IS NULL`)[0]?.error?.includes('insufficient credits'));
+      } else await credits(0);
+      const r = await rig.call('POST', `/${a.id}/restart`);
+      expect([r.status, r.body.code, r.body.error]).toEqual([402, 'insufficient_credits', expect.stringContaining('the app could not be restarted')]);
+      await monitorPass(); await monitorPass();
+      expect([await stops(), (await rig.vms()).map((v) => [v.id, v.state]), (await rig.visit(a.slug)).status]).toEqual([0, [[one, 'running']], 200]);
+      // Nor as a recovery: it says why it is not restarted.
+      rig.answer = () => 500;
+      await monitorPass(); await monitorPass(new Date(Date.now() + HEALTH.unhealthyMs + 1_000));
+      const [{ said }] = await pg`SELECT COALESCE(v.detail, r.detail) AS said FROM app_vms v JOIN app_runtime r ON r.app_id = v.app_id WHERE v.sandbox_id = ${one!}` as any;
+      expect([await stops(), said]).toEqual([0, expect.stringContaining('insufficient credits')]);
+      rig.answer = was;
+      await credits(1_000_000_000_000);
+      expect((await rig.call('POST', `/${a.id}/restart`)).status).toBe(202);
+      await rig.until('the restart', async () => { await monitorPass(); return await stops() === 1 && (await rig.vms()).every((v) => v.state === 'running') && (await rig.visit(a.slug)).status === 200; });
+    } finally { rig.answer = was; worker.__setAppsPauseForTests(null); worker.TUNING.roomMs = roomMs; await credits(1_000_000_000_000); await resetConfig(K.BILLING_ENFORCED, 'apps-rig'); }
+    await remove(a.id);
+  });
+}
+
 dbTest('behind a pooler, or where it does not see its own name, nobody can tell: no', async () => {
   const { olderRuns } = await import('./vms'), { db } = await import('../db/client'), { drizzle } = await import('drizzle-orm/postgres-js');
   expect(await olderRuns()).toBe(false);
