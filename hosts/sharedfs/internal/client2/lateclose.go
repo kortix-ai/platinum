@@ -3,10 +3,10 @@ package client2
 // Files whose last close could not save them.
 //
 // A close that cannot save says so, and the bytes stay on this mount, where its
-// programs read them. Nothing tried again after that (openpub.go looks after files
-// that are open for writing): they were saved together with what the next program
-// here wrote to the file, or by the unmount, and were gone when the client died
-// before. Until then no other mount saw them.
+// programs read them. Nothing saved them after that (of a closed file, openpub.go
+// only asks what became of a save without an answer): they went along with what the
+// next program here wrote to the file, or with the unmount, and were gone when the
+// client died before. Until then no other mount saw them.
 //
 // Such a file is late now, and the mount goes on trying to save it:
 //
@@ -19,7 +19,7 @@ package client2
 //     their close had said that they are not saved. Appended bytes go behind what
 //     is there by now, and over nothing.
 //   - For the same reason a save that had no answer is not sent again when it is
-//     late, but only asked for (onlyIfDone).
+//     late, but only asked for (unsure.go).
 //   - It ends when the file is deleted, when metad says that this mount may not
 //     write (any more), and with the unmount, which saves what is left (drain).
 //   - Once a program here has opened the file for writing, what is late is a part
@@ -290,15 +290,6 @@ func (fd *fileData) giveUp(why string) {
 	if kn := fd.c.knode(fd.ino); kn != nil {
 		kn.pageVer.Store(0)
 	}
-}
-
-// onlyIfDone asks what became of req, and does nothing else. A request that metad
-// has done is answered as it was then, whatever comes with its id now. This one can
-// not be done (no list has that name): ESTALE. Nor is req done later, its deadline
-// is over.
-func onlyIfDone(req wire2.Req) wire2.Req {
-	return wire2.Req{Op: wire2.OPublish, Ino: req.Ino, ID: req.ID, First: req.First, Since: req.Since,
-		Size: 1, BaseRoot: "-", Patch: []wire2.PatchEnt{{}}}
 }
 
 // addWriter counts an open for writing. What is late comes before all that is
