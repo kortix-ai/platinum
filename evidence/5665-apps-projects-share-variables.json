@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-projects-share-variables",
   "pr": 5665,
-  "commit": "ce7c8e045b4bbffd39aa6bb042d0fd9a1c074ccc",
+  "commit": "8e3f8411cea7a4af4cc8e62a99397d9dd255752d",
   "claim": "A project can be given variables that each of its apps runs or builds with, secret or not, from the API, SDK, command line and MCP.",
   "metrics": [
     {
@@ -107,7 +107,7 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "ce7c8e045b4bbffd39aa6bb042d0fd9a1c074ccc",
+      "commit": "8e3f8411cea7a4af4cc8e62a99397d9dd255752d",
       "result": "pass",
       "detail": "7 of 7 passed: the first in 45.3 s, of which most is switching Apps on, apps.project_release in 8.3 s, the others in at most 1.8 s. The VM host was a stand-in, so no VM ran.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.projects,apps.project_env,apps.project_deploy,apps.project_release,apps.cli_project,apps.sdk_ts_projects,apps.mcp_projects"
