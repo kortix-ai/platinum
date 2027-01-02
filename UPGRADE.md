@@ -415,9 +415,11 @@ have a separate service, credential, health model, and no sandbox workload to dr
    placing new sandboxes there (`scheduler.ts` filters `state='ready'`).
 2. **Capacity pre-check:** confirm the rest of the fleet can absorb this host's
    VMs before moving anything.
-3. **Evacuate:** for each sandbox on the host, `POST /v1/sandboxes/:id/migrate?
-   target_host_id=…`. This is **stop → transfer (S3 CAS fast path) → start** —
-   the VM is briefly down for the move (not live migration). Volume-attached
+3. **Evacuate:** for each sandbox on the host: stop it, `POST
+   /v1/sandboxes/:id/migrate {"target_host_id":"…"}`, start it. The move takes
+   only a stopped sandbox (409 `sandbox_not_stopped`) and answers 409 until the
+   stop's snapshot is in S3: send it again then. The VM is down for the move
+   (not live migration). Volume-attached
    sandboxes can't migrate (single-host-pinned) — detach first or schedule their
    downtime explicitly.
 4. **Reboot / replace** the host. 5. **Uncordon:** `state=ready`.

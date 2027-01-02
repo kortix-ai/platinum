@@ -90,13 +90,15 @@ export async function scheduleAvoidingGuestIp(
   reqIn: Parameters<typeof schedule>[0],
   sbx: { id: string; internalIp?: string | null; hostId?: string | null; pool?: string | null; poolFallback?: string | null },
   tag: string,
+  /** How a host is taken: booked (schedule), or only chosen (scheduler.ts chooseHost). */
+  place: (req: Parameters<typeof schedule>[0]) => ReturnType<typeof schedule> = schedule,
 ): Promise<Awaited<ReturnType<typeof schedule>>> {
   // Every caller re-places an EXISTING sandbox, so it stays in that sandbox's
   // host pool (src/hostPools.ts) unless the caller already decided the pool.
   const req = reqIn.pool !== undefined ? reqIn : { ...reqIn, ...poolPlacementOf(sbx) };
   const holders = (await hostsHoldingGuestIp(sbx.internalIp, sbx.id)).filter((h) => h !== sbx.hostId);
   if (holders.length) {
-    const sched = await schedule({ ...req, excludeHostIds: [...(req.excludeHostIds ?? []), ...holders] });
+    const sched = await place({ ...req, excludeHostIds: [...(req.excludeHostIds ?? []), ...holders] });
     if (sched) {
       console.log(`[${tag}] ${sbx.id}: guest IP ${sbx.internalIp} is claimed on ${holders.length} other host(s) — `
         + `placed on ${sched.hostId}, which does not hold it`);
@@ -105,5 +107,5 @@ export async function scheduleAvoidingGuestIp(
     console.warn(`[${tag}] ${sbx.id}: every host with capacity claims guest IP ${sbx.internalIp} — `
       + `placing blind; the target may refuse and the next start bounces`);
   }
-  return schedule(req);
+  return place(req);
 }

@@ -81,20 +81,21 @@ const EDGES: Record<SandboxState, readonly SandboxState[]> = {
   // create completion, the reconciler's never-transitioned reap, failover
   provisioning: ['running', 'failed-start', 'stopped', 'provisioning'],
   // start completion, claim give-backs (to the state the claim came from),
-  // reapers, a root-volume start's cold boot (-> provisioning)
-  starting: ['running', 'stopped', 'archived', 'failed-start', 'starting', 'provisioning'],
+  // reapers, a root-volume start's cold boot (-> provisioning), a /resume that
+  // moves the box to another host first (-> migrating)
+  starting: ['running', 'stopped', 'archived', 'failed-start', 'starting', 'provisioning', 'migrating'],
   // clone/fork/snapshot-restore completion, reapers
   resuming: ['running', 'stopped', 'failed-start'],
   // restore completion, the restore-exhausted reap
   restoring: ['running', 'failed-start', 'stopped', 'provisioning'],
-  // stop admission, migration, crash detection, host completions
-  running: ['stopping', 'migrating', 'failed-start', 'running', 'stopped'],
+  // stop admission, crash detection, host completions
+  running: ['stopping', 'failed-start', 'running', 'stopped'],
   // stop completion; a failed stop leaves the guest running
   stopping: ['stopped', 'running', 'failed-start', 'stopping'],
   // /start, /resize, /resume claims, archive admission, migration; a late boot completion
   stopped: ['starting', 'archiving', 'migrating', 'running', 'failed-start', 'stopped'],
-  // migrateSandbox's writeLive and the 900 s reaper
-  migrating: ['migrating', 'stopped', 'starting', 'running', 'failed-start'],
+  // migrateSandbox's end and the 900 s reaper; a late boot completion
+  migrating: ['migrating', 'stopped', 'running', 'failed-start'],
   // archive completion and reaper
   archiving: ['archived', 'stopped'],
   // /start and /resume claims

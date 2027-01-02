@@ -110,12 +110,9 @@ const enqueued: any[] = [];
 mock.module('../hostCommandPolicy', () => ({
   enqueueHostCommand: async (args: any) => { enqueued.push(args); return 'cmd_test'; },
   policyFor: () => ({}),
-  // hostsRoute -> migration.ts statically imports stageCloneBudgetS; this mock
+  // vol/commits.ts statically imports mergeVisibilityTimeoutS (#2114); this mock
   // replaces the whole module, so the name must exist or the import fails to
-  // link with "Export named 'stageCloneBudgetS' not found in module".
-  stageCloneBudgetS: () => 0,
-  // vol/commits.ts statically imports mergeVisibilityTimeoutS (#2114); same
-  // reason as above, or the whole file fails to link.
+  // link with "Export named 'mergeVisibilityTimeoutS' not found in module".
   mergeVisibilityTimeoutS: () => 0,
   // vol/commits.ts and vol/hostApi.ts import the merge deadline cap.
   MERGE_VISIBILITY_MAX_S: 4 * 3600,

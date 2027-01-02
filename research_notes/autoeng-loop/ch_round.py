@@ -216,7 +216,7 @@ def round_on(api, h, hosts, a, log):
     sid = None
     # A box on this host: create until the scheduler places one here (extras are deleted at the end).
     # The scheduler prefers the emptiest host, so a busy host may never be picked: then an operator
-    # migrate (admin key) moves the last box there, the way an admin drain would.
+    # migrate (admin key) moves the last box there, stopped, the way an admin drain would.
     for _ in range(3):
         code, b = api.req("POST", "/v1/sandboxes", {"template": a.template, "cpu": a.cpu, "ram_mb": a.ram_mb, "disk_gb": a.disk_gb,
                                                      "wait": True, "metadata": {"giga_run": "ch-round"}})
@@ -231,12 +231,21 @@ def round_on(api, h, hosts, a, log):
         a.strays.append(b["id"])
     if not sid and a.strays and a.admin:
         cand = a.strays.pop()
-        code, b = a.admin.req("POST", f"/v1/sandboxes/{cand}/migrate", {"target_host_id": h.id}, timeout=300)
-        if code not in (200, 202, 504):  # 504: the edge gave up at ~100 s; the migrate keeps going
-            res["errors"].append(f"migrate {cand} -> HTTP {code}: {str(b)[:160]}")
         end = time.time() + 420
-        while time.time() < end and not (host_of(cand) == h.id and api.state(cand) == "running"):
-            time.sleep(3)
+        try:
+            stop(api, cand)
+            while True:
+                code, b = a.admin.req("POST", f"/v1/sandboxes/{cand}/migrate", {"target_host_id": h.id}, timeout=300)
+                if "cross-host snapshot" not in str(b) or time.time() > end:
+                    break
+                time.sleep(5)  # the stop's snapshot is still on its way to S3
+            if code not in (200, 504):  # 504: the edge gave up at ~100 s; the migrate keeps going
+                raise Fail(f"HTTP {code}: {str(b)[:160]}")
+            while time.time() < end and not (host_of(cand) == h.id and api.state(cand) == "stopped"):
+                time.sleep(3)
+            start(api, cand)
+        except Fail as e:
+            res["errors"].append(f"migrate {cand}: {e}")
         if host_of(cand) == h.id:
             sid = cand
             res["placed_by"] = "migrate"

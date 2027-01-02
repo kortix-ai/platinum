@@ -333,7 +333,7 @@ describe('/start stateful relocation', () => {
     expect(await ops(src)).toEqual([]);
   }, 20_000);
 
-  // migrateSandbox (rebalance, drain, fast migrate) moves STOPPED boxes too.
+  // migrateSandbox (rebalance, drain, an operator's move) moves STOPPED boxes.
   dbTest('a stopped box migrated off a refusing host starts on its new host, not back on the refuser', async () => {
     const fam = family();
     const src = await host(fam);
@@ -347,7 +347,7 @@ describe('/start stateful relocation', () => {
     });
     const finish = fakeFetch(tgt, 'done');
     try {
-      const out = await migrateSandbox(id, { targetHostId: tgt, keepStopped: true });
+      const out = await migrateSandbox(id, { targetHostId: tgt });
       expect(out).toMatchObject({ ok: true, targetHostId: tgt });
     } finally {
       await finish();

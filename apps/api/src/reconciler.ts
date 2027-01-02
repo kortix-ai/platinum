@@ -3471,7 +3471,7 @@ export async function rebalanceFleet(opts: { force?: boolean } = {}): Promise<{
         continue;
       }
       attempted++;
-      await migrateSandbox(s.id as string, { targetHostId: pick.target.id, keepStopped: true });
+      await migrateSandbox(s.id as string, { targetHostId: pick.target.id });
       moved++;
       console.log(`[reconciler] rebalance: ${s.id} ${plan.source.publicIp ?? plan.source.id} → ${pick.target.publicIp ?? pick.target.id} (${plan.spreadPct.toFixed(0)}pp)`
         + (pick.avoided ? ` [avoided IP-holder ${plan.target.publicIp ?? plan.target.id}]` : ''));
@@ -4456,7 +4456,7 @@ export async function reconcileDrainingHosts(): Promise<void> {
         if (pick.avoided) {
           console.log(`[reconciler] drain ${dh.id}: ${s.id} guest IP ${s.internal_ip} is claimed on ${kernelTargets[0].id} — target ${pick.target.id} instead`);
         }
-        await migrateSandbox(s.id as string, { targetHostId: pick.target.id, keepStopped: true });
+        await migrateSandbox(s.id as string, { targetHostId: pick.target.id });
         // moved off the draining host → the maintenance notice is fulfilled.
         await db.update(sandboxes).set({ metadata: sql`${sandboxes.metadata} - 'maintenance'` })
           .where(eq(sandboxes.id, s.id as string)).catch(() => {});

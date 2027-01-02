@@ -2502,6 +2502,24 @@ export async function placeReserved(row: { id: string; pool: string }, tx?: DBOr
   return { hostId: row.id, vsockCid: await allocVsockCid(row.id, tx), pool: row.pool };
 }
 
+/**
+ * The host that `place` (schedule, scheduleOnHost) would take now, with nothing booked on it: the booking is undone with
+ * its transaction. For a move between hosts, whose copy may take minutes: the room is booked once, in the transaction
+ * that starts the sandbox there (reserveCapacity). `excludeSandboxId`: see ScheduleRequest.capacityReconcileExcludeSandboxId.
+ */
+export async function chooseHost(
+  place: (tx: DBOrTx, deferCapacityReconcile: CapacityReconcileDeferral) => Promise<Placement | null>, excludeSandboxId: string,
+): Promise<Placement | null> {
+  const undo = new Error('chosen only');
+  for (let again = false; ; again = true) {
+    const deferral = newCapacityReconcileDeferral();
+    let chosen: Placement | null = null;
+    await db.transaction(async (tx) => { chosen = await place(tx, deferral); throw undo; }).catch((e) => { if (e !== undo) throw e; });
+    if (chosen || again || !deferral.wanted) return chosen;
+    await reconcileHostCapacity(excludeSandboxId).catch(() => {});
+  }
+}
+
 // Place a sandbox on a SPECIFIC host (capacity-checked) — used by the warm
 // pool to build its snapshot template on every ready host, not just whichever
 // the scheduler happened to pick. Returns null if the host can't fit the
