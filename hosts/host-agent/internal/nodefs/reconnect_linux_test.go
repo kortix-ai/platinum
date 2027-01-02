@@ -87,11 +87,11 @@ func TestADormantSessionReopensFilesByPath(t *testing.T) {
 	a.link.down.Store(true)
 	a.link.kill(false)
 	waitFor(t, "dormancy", 5*time.Second, a.sess.Dormant)
-	// The lock went with the host fd.
+	// The lock goes with the host fd, once what the guest wrote is saved.
 	fb := mustOpen(t, b.path("keep"), unix.O_RDONLY)
-	if err := unix.Flock(fb, unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		t.Fatalf("B cannot lock what dormant A held: %v", err)
-	}
+	waitFor(t, "the lock that dormant A held", 5*time.Second, func() bool {
+		return unix.Flock(fb, unix.LOCK_EX|unix.LOCK_NB) == nil
+	})
 	unix.Flock(fb, unix.LOCK_UN)
 	unix.Close(fb)
 	if err := os.Remove(filepath.Join(root, "gone")); err != nil {
