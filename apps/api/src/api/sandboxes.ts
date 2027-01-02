@@ -2392,14 +2392,11 @@ type StartClaim = { state: 'starting' | 'unarchiving'; token: string;
   /** This claim took back an archive that was waiting: given back without a start, the box is queued for it again. */
   archive?: boolean };
 
-/** The requests whose claim took a queued archive back (claimOverArchive). */
-const tookArchive = new WeakSet<object>();
-
 /**
  * A start's claim of a box whose archive still waits for a host: archive taken back and box claimed in one transaction,
  * or neither. No row when a host has the archive by now, another start has the box, or the claim is refused.
  */
-async function claimOverArchive(c: object, sbx: { id: string; orgId: string; gpus: number | null }, claim: ReturnType<typeof sqlExpr>): Promise<{ claimed: any[]; refusal: PoolRefusal | null }> {
+async function claimOverArchive(sbx: { id: string; orgId: string; gpus: number | null }, claim: ReturnType<typeof sqlExpr>): Promise<{ claimed: any[]; refusal: PoolRefusal | null }> {
   const neither = new Error('archive not taken back');
   const both = async (tx: any): Promise<any[]> => {
     const rows = await cancelQueuedSandboxArchive(tx, sbx.id) ? await tx.execute(claim) as any[] : [];
@@ -2407,9 +2404,7 @@ async function claimOverArchive(c: object, sbx: { id: string; orgId: string; gpu
     return rows;
   };
   try {
-    const out = sbx.gpus ? await claimWithinGpuLimit({ ...sbx, gpus: sbx.gpus }, both) : { claimed: await db.transaction(both), refusal: null };
-    if (out.claimed.length) tookArchive.add(c);
-    return out;
+    return sbx.gpus ? await claimWithinGpuLimit({ ...sbx, gpus: sbx.gpus }, both) : { claimed: await db.transaction(both), refusal: null };
   } catch (e) {
     if (e === neither) return { claimed: [], refusal: null };
     throw e;
@@ -2481,12 +2476,18 @@ async function dropHotStartClaim(id: string, claim: StartClaim): Promise<boolean
 
 /** Give the claim back (default: to 'stopped'). false = the row is no longer ours; nothing was written. */
 async function dropStartClaim(id: string, claim: StartClaim, to: SandboxState = 'stopped'): Promise<boolean> {
-  const dropped = await transitionSandboxState(db, id, { from: claim.state, to, claimToken: claim.token });
-  if (dropped && claim.archive && to === 'stopped') {
-    await db.select({ hostId: sandboxes.hostId }).from(sandboxes).where(eq(sandboxes.id, id)).limit(1)
-      .then(([row]) => (row?.hostId ? claimAndEnqueueSandboxArchive(db, { sandboxId: id, hostId: row.hostId }) : null))
-      .catch((e: any) => console.warn(`[start] ${id}: its archive was not queued again: ${e?.message ?? e}`));
-  }
+  // The archive this claim took back waits again, in the one transaction that gives the claim back.
+  let archiveOn = null as string | null;
+  const give = async (tx: any) => {
+    const ours = await transitionSandboxState(tx, id, { from: claim.state, to, claimToken: claim.token });
+    if (ours && claim.archive && to === 'stopped') {
+      const [row] = await tx.select({ hostId: sandboxes.hostId }).from(sandboxes).where(eq(sandboxes.id, id)).limit(1);
+      if (row?.hostId && await claimAndEnqueueSandboxArchive(tx, { sandboxId: id, hostId: row.hostId })) archiveOn = row.hostId;
+    }
+    return ours;
+  };
+  const dropped = claim.archive ? await db.transaction(give) : await give(db);
+  if (archiveOn) wakeHost(archiveOn); // once more, now that it is committed
   invalidateSbx(id);
   return dropped;
 }
@@ -11860,8 +11861,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       // audit row are /resume's): here, by this handler.
       if (!asResume) { servedAsResume.add(c); asResume = true; }
     }
-    // A resume of an archived or GPU box goes /resume's own way (servedAsResume).
-    if (asResume && (sbx.state === 'archived' || sbx.gpus)) return resumeTheOwnWay(c);
+    // A resume of an archived or GPU box goes /resume's own way (servedAsResume). So does one that takes an archive
+    // back: handed over after the claim (handBack), the archive would wait again and its host could take it.
+    if (asResume && (queuedArchive || sbx.state === 'archived' || sbx.gpus)) return resumeTheOwnWay(c);
     // Would /resume start it on its host? Read with the opening (else now), judged before the claim.
     let staysHere = asResume ? resumeStaysOnItsHost(id, sbx, settled ? undefined : opening?.resumeReads, hotFast) : null;
     staysHere?.catch(() => {}); // a refusal before the claim never reads it
@@ -11992,7 +11994,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const readyAt = Date.now();
     // A box with GPUs claims them within the org's limit, or is not claimed at all.
     // One whose archive still waits takes that back with its claim.
-    const gpuClaim = queuedArchive ? await claimOverArchive(c, sbx, claimStatement)
+    const gpuClaim = queuedArchive ? await claimOverArchive(sbx, claimStatement)
       : sbx.gpus ? await claimWithinGpuLimit(sbx, claimStatement) : undefined;
     if (gpuClaim?.refusal) return c.json(poolExceededBody(gpuClaim.refusal), 429);
     const residentBatch = !gpuClaim && sbx.state !== 'archived' && is(db, PgDatabase)
@@ -12015,12 +12017,11 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         ?? c.json({ error: 'start already in progress', code: 'in_progress' }, 409);
     }
     invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
-    let claim: StartClaim = { state: (claimed as any[])[0].state, token: (claimed as any[])[0].claim_token, archive: tookArchive.has(c) };
+    let claim: StartClaim = { state: (claimed as any[])[0].state, token: (claimed as any[])[0].claim_token, archive: queuedArchive };
     // A resume this handler serves, at a point where /start would go a way /resume does not (an unarchive, a
     // move off the host, a host that cannot book it): the claim goes back, then /resume's own handler runs.
     const handBack = async () => {
-      // An archive it took back stays taken: that handler claims the box at once, and gives it back if it refuses.
-      await dropStartClaim(id, { ...claim, archive: false }, claim.state === 'unarchiving' ? 'archived' : 'stopped');
+      await dropStartClaim(id, claim, claim.state === 'unarchiving' ? 'archived' : 'stopped');
       handOffStartClaim(c);
       return resumeTheOwnWay(c);
     };
@@ -14421,7 +14422,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
                  -- landed after the load above has given its room back, and a resume that still skipped the room
                  -- check would overcommit the host. Once claimed, a later report gives nothing back.
                  hot_paused_until`;
-    const resumeClaim = queuedArchive ? (await claimOverArchive(c, sbx, resumeStatement)).claimed : await db.execute(resumeStatement);
+    const resumeClaim = queuedArchive ? (await claimOverArchive(sbx, resumeStatement)).claimed : await db.execute(resumeStatement);
     if (!(resumeClaim as any[]).length) {
       // The browsers expiry sweep holds its delete (browsers/lifetimeKey.ts): not a resume in flight.
       if (await browserDeleting(db, id)) return c.json(SANDBOX_DELETING, 409);
@@ -14436,7 +14437,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
         ?? (await takenBack() ? notWoken() : null)
         ?? c.json({ error: 'resume already in progress', code: 'in_progress' }, 409);
     }
-    const claim: StartClaim = { state: (resumeClaim as any[])[0].state, token: (resumeClaim as any[])[0].claim_token, archive: tookArchive.has(c) };
+    const claim: StartClaim = { state: (resumeClaim as any[])[0].state, token: (resumeClaim as any[])[0].claim_token, archive: queuedArchive };
     const hotAtClaim = hotPauseHeld({ state: 'stopped', hotPausedUntil: (resumeClaim as any[])[0].hot_paused_until ?? null });
     invalidateSbx(id);   // the claim moved the row — see invalidateSbx()
     // Whatever fails from here on, a visit's claim is given back and the edge told to ask again.

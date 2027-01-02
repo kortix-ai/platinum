@@ -10,6 +10,7 @@ import { purgeEndedHostCommands, reconcileStuckArchive } from '../reconciler';
 import { LIFETIME_KEY } from '../browsers/lifetimeKey';
 import { billingSamplerCounters } from '../billingSamplerCounters';
 import { __setConfigValueForTest, K } from '../config';
+import * as policy from '../hostCommandPolicy';
 import { hostsRoute } from './hosts';
 import { sandboxesRoute } from './sandboxes';
 
@@ -310,7 +311,8 @@ dbTest('a start or a resume that is refused once it has the sandbox puts the arc
   // Nowhere has room: known only after the claim.
   await pg!`UPDATE hosts SET cpu_total=0,ram_total_mb=0,disk_total_gb=0 WHERE id=${hostId}`;
   try{
-    for(const verb of ['start','resume']){
+    for(const [verb,viaStart] of [['start',false],['resume',false],['resume',true]] as const){
+      __setConfigValueForTest(K.RESUME_VIA_START,viaStart);
       const id=await seed();
       await pg!`UPDATE sandboxes SET started_at=now()-interval '1 hour' WHERE id=${id}`;
       const first=(await claimAndEnqueueSandboxArchive(db,{sandboxId:id,hostId}))!;
@@ -319,6 +321,26 @@ dbTest('a start or a resume that is refused once it has the sandbox puts the arc
       expect(await archives(id)).toMatchObject([{id:first,status:'cancelled'},{status:'pending',finished_at:null}]);
       await pg!`UPDATE host_commands SET status='done',finished_at=now() WHERE sandbox_id=${id}`;
     }
+  }finally{__setConfigValueForTest(K.RESUME_VIA_START,undefined);await pg!`UPDATE hosts SET cpu_total=64,ram_total_mb=262144,disk_total_gb=2000 WHERE id=${hostId}`;}
+});
+
+dbTest('a refused start gives its claim back and queues the archive again in one step: never stopped without it',async()=>{
+  await pg!`UPDATE hosts SET cpu_total=0,ram_total_mb=0,disk_total_gb=0 WHERE id=${hostId}`;
+  const enqueue=policy.enqueueHostCommand,seen:string[]=[];
+  try{
+    for(const verb of ['start','resume']){
+      const id=await seed();
+      await pg!`UPDATE sandboxes SET started_at=now()-interval '1 hour' WHERE id=${id}`;
+      await claimAndEnqueueSandboxArchive(db,{sandboxId:id,hostId});
+      // What everybody else, and a control plane that comes up after this one died here, sees.
+      const queue=spyOn(policy,'enqueueHostCommand').mockImplementation(async(cmd,ex)=>{
+        if(cmd.op==='sandbox.archive'&&cmd.sandboxId===id)seen.push((await row(id)).state);return enqueue(cmd,ex);
+      });
+      try{expect((await post(id,verb)).status).toBe(503);}finally{queue.mockRestore();}
+      expect((await row(id)).state).toBe('archiving');
+      await pg!`UPDATE host_commands SET status='done',finished_at=now() WHERE sandbox_id=${id}`;
+    }
+    expect(seen).toEqual(['starting','starting']);
   }finally{await pg!`UPDATE hosts SET cpu_total=64,ram_total_mb=262144,disk_total_gb=2000 WHERE id=${hostId}`;}
 });
 
