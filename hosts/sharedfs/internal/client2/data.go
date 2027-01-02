@@ -466,8 +466,10 @@ func (fd *fileData) reopenIdle() {
 // Without a version here, appended bytes that are pending are laid behind the
 // newest one. That may have those of an append whose answer is not here: one
 // that is out is waited for (read), one without an answer is asked for again.
+// If their close has failed they are not laid on any other version either: what
+// comes before its release waits for that (read), and then they are late.
 func (fd *fileData) ensureCurrent() error {
-	if !fd.have && fd.appending {
+	if !fd.have && (fd.appending || fd.leaving(nil)) {
 		return syscall.EAGAIN
 	}
 	if !fd.have && fd.unk != nil {
@@ -798,8 +800,9 @@ func (fd *fileData) read(dest []byte, off int64) (int, error) {
 	defer fd.mu.Unlock()
 	var end int64
 	for try := 0; ; try++ {
-		if !fd.have {
+		for !fd.have && (fd.appending || fd.leaving(nil)) {
 			fd.waitAppend()
+			fd.awaitLeaving(nil)
 		}
 		if err := fd.ensureCurrent(); err != nil {
 			return 0, err

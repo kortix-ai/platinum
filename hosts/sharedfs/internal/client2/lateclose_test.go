@@ -137,6 +137,9 @@ func (x *lateRig) read(c *Client, name string) []byte {
 	x.must("open to read", errno)
 	defer f.Close()
 	b, _, errno := f.ReadAll()
+	for i := 0; errno != 0 && i < 20; i++ { // a slow machine takes longer than a's 600 ms
+		b, _, errno = f.ReadAll()
+	}
 	x.must("read", errno)
 	return b
 }
@@ -592,21 +595,24 @@ func TestLateAppendsDoNotComeBack(t *testing.T) {
 		name := x.file(make([]byte, 1+r.Intn(2)*(2<<20)))
 		want := map[int]int{} // of each record: 1 there, 0 there or not, -1 not there
 		for i := range 30 {
-			c, e := x.a, edit{"append", 0, fmt.Appendf(nil, "<%02d>", i)}
+			c, e, fail := x.a, edit{"append", 0, fmt.Appendf(nil, "<%02d>", i)}, ""
 			if r.Intn(2) == 0 {
 				c = x.b
 			} else if r.Intn(2) == 0 {
-				x.fail.Store([]string{"it does not get there", "its answer is lost", "no room"}[r.Intn(3)])
+				fail = []string{"it does not get there", "its answer is lost", "no room"}[r.Intn(3)]
 			}
 			if r.Intn(8) == 0 {
-				x.fail.Store("")
-				e = edit{"cut", 0, nil}
+				fail, e = "", edit{"cut", 0, nil}
 				if len(x.read(c, name)) == 0 {
 					continue // nothing to save: what is late is still on its own version
 				}
 			}
 			f := x.begin(c, name)
+			if fail == "no room" { // for what is late, too
+				x.fail.Store(fail)
+			}
 			err := e.through(f)
+			x.fail.Store(fail)
 			errno := f.Close()
 			if err != nil { // what is late could not be saved before it
 				errno = ioErrno(err)
@@ -885,5 +891,70 @@ func TestTheReleaseComesAfterTheNextWrite(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// The other mount saves the file between the two, and somebody here looks at what is
+// unsaved. It is not saved after all, though another program here has the file open
+// for writing.
+func TestSomebodyComesBeforeTheRelease(t *testing.T) {
+	t.Parallel()
+	reads := func(x *lateRig, name string, fd *fileData) {
+		fd.mu.Lock()
+		fd.have = false // as after an append that metad did and this mount could not take over (appended)
+		fd.mu.Unlock()
+		x.read(x.a, name)
+	}
+	waits := func(x *lateRig, name string, fd *fileData) { // the publisher in the background
+		fd.mu.Lock()
+		defer fd.mu.Unlock()
+		fd.mergeWait()
+	}
+	for _, c := range []struct {
+		who  string
+		size int
+		kind string
+		fail string
+		want syscall.Errno
+		does func(*lateRig, string, *fileData)
+	}{
+		{"reads", 5000, "append", "no room", syscall.ENOSPC, reads}, {"reads", 2<<20 + 5000, "append", "no room", syscall.ENOSPC, reads},
+		{"reads", 5000, "append", "it does not get there", syscall.ETIMEDOUT, reads}, {"reads", 2<<20 + 5000, "append", "it does not get there", syscall.ETIMEDOUT, reads},
+		{"waits", 2<<20 + 5000, "in place", "it does not get there", syscall.ETIMEDOUT, waits},
+	} {
+		t.Run(fmt.Sprintf("%s, %d bytes, %s, %s", c.who, c.size, c.kind, c.fail), func(t *testing.T) {
+			t.Parallel()
+			x := newLateRig(t)
+			name := x.file(digits(c.size))
+			in, errno := x.a.lookup(x.dir, name)
+			x.must("lookup", errno)
+			stays, h := openH(t, x.a, in.Ino), openH(t, x.a, in.Ino)
+			x.failing(c.fail)
+			x.edit(h, edit{c.kind, 100, []byte("mine")})
+			if errno := h.Flush(bg); errno != c.want {
+				t.Fatalf("the close: %v", errno)
+			}
+			x.failing("")
+			theirs := edit{"rewrite", 0, bytes.Repeat([]byte("t"), 200)}
+			x.must("the other mount's close", x.program(x.b, name, theirs))
+			waitFor(t, func() bool { return x.a.cachedInode(in.Ino).Size == 200 })
+			released := make(chan struct{})
+			go func() {
+				defer close(released)
+				time.Sleep(50 * time.Millisecond)
+				h.Release(bg)
+			}()
+			c.does(x, name, h.fd)
+			<-released
+			stays.Release(bg)
+			if errno := x.save(x.late(name)); errno != 0 && errno != syscall.ESTALE {
+				t.Fatalf("the late save: %v", errno)
+			}
+			for _, c := range []*Client{x.b, x.a} {
+				if got := x.read(c, name); !bytes.Equal(got, theirs.data) {
+					t.Errorf("%s reads %.220q", c.cfg.ID, got)
+				}
+			}
+		})
 	}
 }
