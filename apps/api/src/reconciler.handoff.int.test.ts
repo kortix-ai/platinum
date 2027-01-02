@@ -105,8 +105,11 @@ dbTest('an abandoned claim with no start command still reverts to stopped, as be
 dbTest('an abandoned claim of a box with no command at all reverts to stopped: no delete, no failed start', async () => {
   const id = await claimedStart(91_000);
   ping = 'guest-dead';
+  // It never ran: its snapshot, uploaded after the last stop, must still read as that stop's.
+  const [{ at }] = await pg!`UPDATE sandboxes SET stopped_at = now() - interval '8 days' WHERE id = ${id} RETURNING stopped_at AS at` as any;
   await reconcileStuckTransitions(id);
   expect(await facts(id)).toMatchObject({ state: 'stopped', commands: [] });
+  expect((await pg!`SELECT stopped_at AS at FROM sandboxes WHERE id = ${id}`)[0]!.at).toEqual(at);
 });
 
 dbTest('a box with no command at all is left alone while its claim is fresh, and a fork that waits for its parent always', async () => {

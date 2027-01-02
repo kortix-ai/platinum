@@ -5474,7 +5474,7 @@ export async function revertStaleStartWithoutCommand(row: any): Promise<boolean>
   const last = row.cmd_id ? `${row.cmd_status} ${row.cmd_op}` : 'none';
   const msg = `reconcile: ${row.state} with no start command in existence (latest lifecycle cmd: ${last}) — reverted, data intact`;
   const reverted = await ifUnchanged(row, async (tx) => {
-    await tx.execute(sql`UPDATE ${sandboxes} SET state='stopped', error_message=COALESCE(error_message, ${msg}), stopped_at=NOW() WHERE id=${id}`);
+    await tx.execute(sql`UPDATE ${sandboxes} SET state='stopped', error_message=COALESCE(error_message, ${msg}), stopped_at=COALESCE(stopped_at, NOW()) WHERE id=${id}`);
   });
   if (reverted) console.log(`[reconciler] ${row.state} w/ no start cmd (last was ${last}) → stopped (data intact, no delete): ${id}`);
   return true;
