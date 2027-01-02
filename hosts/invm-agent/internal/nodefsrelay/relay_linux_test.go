@@ -52,6 +52,7 @@ type stub struct {
 	refuse   bool              // Reject every resume
 	down     bool              // refuse to connect at all
 	sessions int
+	file     func(op uint32, unique uint64, p []byte) bool // answers a request itself, or says no
 }
 
 func newStub() *stub {
@@ -145,12 +146,16 @@ func (s *stub) reply(unique uint64, errno syscall.Errno, body []byte) {
 func (s *stub) handle(p []byte) {
 	op := binary.LittleEndian.Uint32(p[4:])
 	unique := binary.LittleEndian.Uint64(p[8:])
+	if s.file != nil && s.file(op, unique, p) {
+		return
+	}
 	switch op {
 	case opInit:
 		out := make([]byte, 64)
 		binary.LittleEndian.PutUint32(out[0:], 7)  // major
 		binary.LittleEndian.PutUint32(out[4:], 31) // minor
 		binary.LittleEndian.PutUint32(out[8:], 128<<10)
+		binary.LittleEndian.PutUint32(out[12:], 1)        // FUSE_ASYNC_READ
 		binary.LittleEndian.PutUint16(out[16:], 16)       // max_background
 		binary.LittleEndian.PutUint16(out[18:], 12)       // congestion_threshold
 		binary.LittleEndian.PutUint32(out[20:], MaxWrite) // max_write
@@ -191,11 +196,15 @@ func (s *stub) cut() {
 
 func mountStub(t *testing.T, window time.Duration) (*Relay, *stub, string) {
 	t.Helper()
+	return mountOn(t, newStub(), window)
+}
+
+func mountOn(t *testing.T, s *stub, window time.Duration) (*Relay, *stub, string) {
+	t.Helper()
 	mnt := filepath.Join(t.TempDir(), "mnt")
 	if err := os.Mkdir(mnt, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	s := newStub()
 	r, err := Mount(Options{Target: mnt, Attachment: "a", Dial: s.dial, ReconnectWindow: window})
 	if err != nil {
 		t.Fatal(err)
