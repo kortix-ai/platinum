@@ -1,7 +1,7 @@
 // A host for a control plane that has none, so that the live checks of verify/giga can deploy apps on it: testRig.ts's
 // host as a program of its own. A build is a word; a VM is a log file, a boot id and the guest agent's socket. What the
 // app in it is asked for over HTTP it prints as a web server does, and answers 200 at / and 404 anywhere else. An exec runs here,
-// so point nothing but the checks at it. Its program runs for good, unless the app is started with the command `true`.
+// with the variables of the app, so point nothing but the checks at it. Its program runs for good, unless the app is started with the command `true`.
 //
 // It proves nothing about a build, a boot or a real guest. It is the control plane, the telemetry process and the store
 // that are real.
@@ -28,7 +28,7 @@ class Vm {
   private boot: string = crypto.randomUUID();
   private dir: string; readonly log: string;
   private sock: { stop(force?: boolean): void } | null = null;
-  constructor(readonly id: string, private startCmd: string | null) { this.dir = join(root, id); this.log = join(this.dir, 'pt-app.log'); mkdirSync(this.dir, { recursive: true }); writeFileSync(this.log, ''); }
+  constructor(readonly id: string, private env: Record<string, string>) { this.dir = join(root, id); this.log = join(this.dir, 'pt-app.log'); mkdirSync(this.dir, { recursive: true }); writeFileSync(this.log, ''); }
   up(cold: boolean): void {
     if (this.sock) return;
     if (cold) { this.boot = crypto.randomUUID(); writeFileSync(this.log, ''); }
@@ -53,9 +53,9 @@ class Vm {
     if (q.op === 'exec' && q.cmd.includes('/proc/net/tcp')) return [{ ok: true, exit_code: 0, stdout: '   0: 00000000:0050 00000000:0000 0A 00000000:00000000\n', stderr: '' }, none];
     if (q.op === 'exec') {
       // What the platform runs around a command of the app's (health.ts, releaseCmd.ts) reads what only a real VM has.
-      if (q.cmd[3] === 'pt-alive') return [{ ok: true, exit_code: 0, stdout: this.startCmd === "'true'" ? 'ended' : 'up', stderr: '' }, none];
+      if (q.cmd[3] === 'pt-alive') return [{ ok: true, exit_code: 0, stdout: this.env.PT_APP_CMD === "'true'" ? 'ended' : 'up', stderr: '' }, none];
       const cmd: string[] = q.cmd[3] === 'pt-release' ? q.cmd.slice(4) : q.cmd;
-      const p = Bun.spawn(cmd.map((x: string) => x.replaceAll(LOG, this.log)), { stdout: 'pipe', stderr: 'pipe' });
+      const p = Bun.spawn(cmd.map((x: string) => x.replaceAll(LOG, this.log)), { env: { ...process.env, ...this.env }, stdout: 'pipe', stderr: 'pipe' });
       const [stdout, stderr] = await Promise.all([new Response(p.stdout).text(), new Response(p.stderr).text()]);
       return [{ ok: true, exit_code: await p.exited, stdout, stderr }, none];
     }
@@ -81,9 +81,9 @@ rig.builds.set('docker.io/library/nginx:giga-no-such-tag', { fail: 'manifest unk
 rig.builds.set('https://github.com/kortix-ai/platinum', { log: 'STEP 1/2: FROM nginx:1.27-alpine\nSTEP 2/2: EXPOSE 80\n' });
 await rig.upHost(org, Number(process.env.PT_EDGE_PORT));
 setInterval(async () => {
-  const rows = await pg`SELECT s.id, s.state, s.deleted_at, s.env_vars->>'PT_APP_CMD' AS start_cmd, (SELECT payload->>'discardMemory' FROM host_commands c WHERE c.sandbox_id = s.id AND c.op = 'sandbox.stop' ORDER BY c.created_at DESC LIMIT 1) AS cold FROM sandboxes s WHERE s.host_id = ${rig.host}`;
+  const rows = await pg`SELECT s.id, s.state, s.deleted_at, COALESCE(s.env_vars, '{}') AS env, (SELECT payload->>'discardMemory' FROM host_commands c WHERE c.sandbox_id = s.id AND c.op = 'sandbox.stop' ORDER BY c.created_at DESC LIMIT 1) AS cold FROM sandboxes s WHERE s.host_id = ${rig.host}`;
   for (const s of rows) {
-    if (s.state === 'running' && !s.deleted_at) { if (!vms.has(s.id)) vms.set(s.id, new Vm(s.id, s.start_cmd)); vms.get(s.id)!.up(s.cold === 'true'); }
+    if (s.state === 'running' && !s.deleted_at) { if (!vms.has(s.id)) vms.set(s.id, new Vm(s.id, s.env)); vms.get(s.id)!.up(s.cold === 'true'); }
     else if (['stopped', 'deleted'].includes(s.state)) { vms.get(s.id)?.down(); if (s.state === 'deleted') { vms.delete(s.id); rmSync(join(root, s.id), { recursive: true, force: true }); } }
   }
 }, 100);
