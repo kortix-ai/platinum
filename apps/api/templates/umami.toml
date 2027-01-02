@@ -1,0 +1,16 @@
+# Behind a password: a new one has a first login that everybody knows.
+name = "Umami"
+about = "Visitor statistics for your sites, without cookies"
+docs = "https://docs.umami.is"
+image = "ghcr.io/umami-software/umami:3.5.1"
+port = 3000
+health_path = "/api/heartbeat"
+cpu = 1
+ram = 1024
+sleep = 15
+access = "password"
+note = "Sign in as admin with the password umami and change it at once. Your sites can only send visits when the app is public, so open it after that."
+
+[env]
+DATABASE_URL = { ask = "An empty Postgres database: postgresql://user:password@host:5432/name" }
+APP_SECRET = { generate = "hex32" }
