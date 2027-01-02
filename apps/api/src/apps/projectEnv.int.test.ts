@@ -280,6 +280,24 @@ const threeWaiting = async () => {
   made.sort((x, y) => (x.slug < y.slug ? -1 : 1));
   return { p, made, ids: made.map((x) => x.id), deploy: (after?: string) => rig.call('POST', `/projects/${p}/deploy${after ? `?after=${after}` : ''}`) };
 };
+dbTest('a deploy of the project leaves the number of VMs of each app as it is, and the range of one that has one', async () => {
+  const p = await project(), range = { min: 1, max: 4, cpu: 70 };
+  const [ranged, fixed] = [await rig.create('web:1', 'one', { project_id: p, autoscale: range, start_timeout_minutes: 10 }), await rig.create('web:1', 'one', { project_id: p, replicas: 2 })];
+  for (const a of [ranged, fixed]) { await live(a.d); await rig.settled(a.id, 30_000); }
+  // The platform went up to 3 (autoscale.ts writes the number alone).
+  await pg`UPDATE apps SET replicas = 3 WHERE id = ${ranged.id}`;
+  await share(p, { K: { value: '1' } });
+  const r = await rig.call('POST', `/projects/${p}/deploy`);
+  expect([r.status, r.body.deployments.length, r.body.refused]).toEqual([202, 2, []]);
+  for (const { deployment } of r.body.deployments) expect(await inVm(await live(deployment.id))).toMatchObject({ K: '1' });
+  for (const [a, vms, kept] of [[ranged, 3, { autoscale: range, start_timeout_minutes: 10 }], [fixed, 2, { autoscale: null, start_timeout_minutes: null }]] as const) {
+    await rig.settled(a.id, 30_000);
+    expect((await rig.call('GET', `/${a.id}`)).body).toMatchObject({ project_id: p, replicas: vms, ...kept });
+    expect((await pg`SELECT 1 FROM app_vms WHERE app_id = ${a.id} AND state = 'serving'`).length).toBe(vms);
+    await done(a.id);
+  }
+});
+
 const audited = async (p: string) => (await pg`SELECT resource_id FROM audit_events WHERE action = 'app.deploy' AND metadata->>'project' = ${p}`).map((x: any) => x.resource_id).sort();
 
 for (const when of ['BEFORE', 'AT COMMIT']) dbTest(`one app that fails for no reason of its own, ${when.toLowerCase()} its release, keeps none of the others from it`, async () => {
