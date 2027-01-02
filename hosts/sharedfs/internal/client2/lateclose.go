@@ -13,10 +13,13 @@ package client2
 // it is saved, or given up, before a program here changes the file again (ready). If
 // it cannot be saved then either, that change fails. The unmount saves it, too.
 //
-//   - It is late once nobody here who has the file open has a part in what is
-//     unsaved (by). If somebody has, all of it is theirs, and goes with their save.
-//   - The release comes after the close that failed, and the next program may be
-//     there before it: it waits (leaving).
+//   - It is late once everybody here who has the file open and a part in what is
+//     unsaved (by) has been told so by a close. If somebody has not, all of it is
+//     theirs, and goes with their save.
+//   - Nobody waits for the release. It comes some time after the close, or not at all:
+//     another process may have the same open file. If that one writes on before the
+//     file is saved, what is unsaved is its own again. If it was given up by then, the
+//     next fsync or close says so (undone).
 //   - A request that had no answer is only asked for (unsure.go).
 
 import (
@@ -24,6 +27,16 @@ import (
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
+)
+
+// part is what an open file has to do with the unsaved bytes of its file.
+type part byte
+
+const (
+	_       part = iota
+	changed      // some are its own, and no close of it has failed since
+	told         // some are its own, and its close has failed
+	none         // its close has failed, and they are all others'
 )
 
 // unsaved: the file has bytes here that metad does not have, or not for sure.
@@ -42,15 +55,26 @@ func (fd *fileData) changes(who any) {
 		return
 	}
 	if fd.by == nil {
-		fd.by = map[any]bool{}
+		fd.by = map[any]part{}
 	}
-	fd.by[who] = false
+	fd.by[who] = changed
 }
 
 // left: who is done with the file, and has saved what it could. fd.mu held.
 func (fd *fileData) left(who any) {
 	delete(fd.by, who)
-	fd.late = fd.unsaved() && (fd.writers == 0 || len(fd.by) == 0)
+	delete(fd.undone, who)
+	fd.late = fd.unsaved() && (fd.writers == 0 || fd.allTold())
+}
+
+// allTold: the closes of all who have a part in what is unsaved have failed. fd.mu held.
+func (fd *fileData) allTold() bool {
+	for _, p := range fd.by {
+		if p == changed {
+			return false
+		}
+	}
+	return true
 }
 
 // dropWriter: who had the file open for writing. fd.mu held.
@@ -72,9 +96,14 @@ func (fd *fileData) publishClose(who any) syscall.Errno {
 		t.errno, t.at, t.wseq, t.tail, t.size = errno, time.Now(), fd.wseq, len(fd.appendBuf), fd.size
 		if errno != 0 && fd.unsaved() {
 			if fd.by == nil {
-				fd.by = map[any]bool{}
+				fd.by = map[any]part{}
 			}
-			fd.by[who] = true
+			if fd.by[who] == changed {
+				fd.by[who] = told
+			} else if fd.by[who] == 0 {
+				fd.by[who] = none
+			}
+			fd.late = fd.allTold()
 		}
 	})
 }
@@ -86,40 +115,15 @@ func (fd *fileData) publishClose(who any) syscall.Errno {
 // fd.mu held.
 func (fd *fileData) closeFailed(who any) syscall.Errno {
 	t := &fd.told
-	if t.errno == 0 || !fd.by[who] || t.wseq != fd.wseq || t.tail != len(fd.appendBuf) || t.size != fd.size || !fd.unsaved() || time.Since(t.at) >= openPubAfter {
+	if t.errno == 0 || fd.by[who] < told || t.wseq != fd.wseq || t.tail != len(fd.appendBuf) || t.size != fd.size || !fd.unsaved() || time.Since(t.at) >= openPubAfter {
 		return 0
 	}
 	return t.errno
 }
 
-// leaving: somebody else than who has just been told that its close could not save,
-// and its release is on the way. If none comes for a while, another process has the
-// same open file still, and what is unsaved stays its own. fd.mu held.
-func (fd *fileData) leaving(who any) bool {
-	if fd.told.errno == 0 || time.Since(fd.told.at) >= openPubAfter || !fd.unsaved() {
-		return false
-	}
-	for o, told := range fd.by {
-		if told && o != who {
-			return true
-		}
-	}
-	return false
-}
-
-// awaitLeaving waits until nobody else than who is leaving. fd.mu held, and released
-// meanwhile.
-func (fd *fileData) awaitLeaving(who any) {
-	for fd.leaving(who) {
-		fd.mu.Unlock()
-		time.Sleep(time.Millisecond)
-		fd.mu.Lock()
-	}
-}
-
 // onlyAsks: a request without an answer is not done any more if it was not yet: its
 // close has failed. fd.mu held.
-func (fd *fileData) onlyAsks() bool { return fd.late || fd.writers == 0 || fd.leaving(nil) }
+func (fd *fileData) onlyAsks() bool { return fd.late || fd.writers == 0 }
 
 // publishLate saves what is late, if nobody else has saved the file since. Nothing
 // is out. fd.mu held.
@@ -128,9 +132,8 @@ func (fd *fileData) publishLate() syscall.Errno {
 		fd.late = false
 		return 0
 	}
-	// The save itself is refused on another version, too (publishOnce). A patch is
-	// only refused on another content: this is for the one that saved again what was
-	// there.
+	// The save itself is refused on another version, too (publishOnce). This is before
+	// anything of a version is fetched for it that may be gone by now.
 	if errno := fd.stillOurs(); errno != 0 {
 		return errno
 	}
@@ -166,10 +169,19 @@ func (fd *fileData) stillOurs() syscall.Errno {
 	return errno
 }
 
-// giveUp drops what is unsaved. All of it is late. fd.mu held.
+// giveUp drops what is unsaved. All of it is late. Whoever has the file open still and
+// a part in it is told at the next fsync or close. fd.mu held.
 func (fd *fileData) giveUp(why string) syscall.Errno {
 	fd.c.logf("ino=%d: what its last close could not save is given up: %s", fd.ino, why)
-	fd.late = false
+	if fd.undone == nil {
+		fd.undone = map[any]bool{}
+	}
+	for who, p := range fd.by {
+		if p == told {
+			fd.undone[who] = true
+		}
+	}
+	fd.by, fd.late = nil, false
 	fd.nothingUnsaved()
 	fd.have, fd.present, fd.known = false, nil, nil // what the cache holds is no version of it
 	fd.c.notif.content(fd.ino)                      // nor are the kernel's pages
@@ -191,6 +203,7 @@ func (fd *fileData) settleLate(empties bool) syscall.Errno {
 		return 0
 	}
 	if errno == 0 && empties && fd.unsaved() {
+		fd.by = nil // as if it had been saved first
 		fd.giveUp("the file is emptied")
 		return 0
 	}

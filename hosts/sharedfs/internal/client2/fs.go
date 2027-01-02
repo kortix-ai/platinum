@@ -1023,9 +1023,9 @@ func (h *handle) Release(ctx context.Context) syscall.Errno {
 	fd := h.fd
 	if h.write {
 		fd.mu.Lock()
-		told := fd.by[h] // the program knows, and it is late from now on
+		knows := fd.late || fd.by[h] >= told || fd.undone[h]
 		fd.mu.Unlock()
-		if !told {
+		if !knows {
 			if errno := fd.publishFor(h, nil); errno != 0 {
 				h.n.c.logf("release ino=%d: publish failed: %d (data kept dirty)", fd.ino, errno)
 			}

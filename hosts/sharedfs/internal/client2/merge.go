@@ -343,7 +343,7 @@ func (fd *fileData) bgMerge() {
 	defer fd.mu.Unlock()
 	defer func() { fd.bgRun-- }()
 	var errno syscall.Errno
-	for !fd.dropped && fd.mergeOK() && !fd.leaving(nil) && len(fd.dirty) >= mergeKick {
+	for !fd.dropped && fd.mergeOK() && len(fd.dirty) >= mergeKick {
 		if errno != 0 {
 			fd.c.vlogf("background publish ino=%d: %v", fd.ino, errno)
 			return
@@ -593,7 +593,7 @@ func (fd *fileData) mergeSend(fl *mflight, hold bool) syscall.Errno {
 		if errno == syscall.ENOENT && r != nil {
 			return fd.dropGone(r)
 		}
-		if errno == syscall.ESTALE && ask { // it was never done
+		if errno == syscall.ESTALE && (ask || r != nil && r.Void) { // it was never done
 			return 0
 		}
 		c.logf("publish ino=%d size=%d (merge): errno %d %s", fd.ino, fd.size, errno, detail(r))
