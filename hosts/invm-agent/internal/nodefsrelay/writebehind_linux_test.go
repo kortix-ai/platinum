@@ -26,6 +26,9 @@ func newWBRelay(t *testing.T) *wbRelay {
 	}
 	r := &Relay{done: make(chan struct{}), notes: make(chan []byte, 1024)}
 	r.wb.init()
+	if err := r.own.init(); err != nil {
+		t.Fatal(err)
+	}
 	r.wb.on.Store(true)
 	r.dev = p[1]
 	r.wg.Add(2)
@@ -327,5 +330,55 @@ func TestWriteBehindHoldsUpOnlyItsOwnFile(t *testing.T) {
 		case <-time.After(2 * time.Second):
 			t.Fatalf("request %d still held once the write was answered", i)
 		}
+	}
+}
+
+// A READ asked for before a write may bring bytes from before it into its page,
+// so the write is not answered here. One asked for after it waits for it.
+func TestWriteBehindLeavesAWriteWithAReadOutToTheServer(t *testing.T) {
+	w := newWBRelay(t)
+	open := make([]byte, nodefswire.FuseInHeaderLen+8)
+	binary.LittleEndian.PutUint32(open[4:], opOpen)
+	binary.LittleEndian.PutUint64(open[8:], 100)
+	binary.LittleEndian.PutUint64(open[16:], wbNode)
+	binary.LittleEndian.PutUint32(open[nodefswire.FuseInHeaderLen:], unix.O_RDWR)
+	w.own.request(open)
+	opened := make([]byte, nodefswire.FuseOutHeaderLen+16)
+	binary.LittleEndian.PutUint64(opened[8:], 100)
+	binary.LittleEndian.PutUint64(opened[nodefswire.FuseOutHeaderLen:], wbFh)
+	w.own.opened(opened)
+	read := func(unique, off uint64) []byte {
+		m := make([]byte, nodefswire.FuseInHeaderLen+40)
+		binary.LittleEndian.PutUint32(m[4:], opRead)
+		binary.LittleEndian.PutUint64(m[8:], unique)
+		binary.LittleEndian.PutUint64(m[16:], wbNode)
+		binary.LittleEndian.PutUint64(m[nodefswire.FuseInHeaderLen+8:], off)
+		binary.LittleEndian.PutUint32(m[nodefswire.FuseInHeaderLen+16:], 4096)
+		return m
+	}
+
+	out := w.start()
+	w.own.request(read(102, 1<<20)) // elsewhere in the file
+	if !w.writeLocally(wbWrite(6, 8192, 4096)) {
+		t.Fatal("a READ elsewhere in the file kept a write from being answered here")
+	}
+	w.own.request(read(104, 12288))
+	done := w.async(wbWrite(8, 12288, 4096))
+	notYet(t, done, "a write")
+	w.reply(out, 0)
+	w.reply(w.waitOut(), 0)
+	if <-done {
+		t.Fatal("answered here, with a READ of its page out")
+	}
+	w.own.request(wbWrite(8, 12288, 4096)) // the server answers it
+	w.own.readDone(104)
+	p := make([]byte, nodefswire.FuseOutHeaderLen+8)
+	binary.LittleEndian.PutUint64(p[8:], 8)
+	binary.LittleEndian.PutUint32(p[4:], ^uint32(uint32(syscall.EIO))+1)
+	if w.holdWrite(p) {
+		t.Fatal("the answer to a write that failed was held")
+	}
+	if !w.writeLocally(wbWrite(10, 16384, 4096)) {
+		t.Fatal("the write after it was not answered here")
 	}
 }

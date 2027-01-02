@@ -52,10 +52,13 @@ type stub struct {
 	refuse   bool              // Reject every resume
 	down     bool              // refuse to connect at all
 	sessions int
+	conns    int
+	answers  chan int                                      // the connection each answer of the kernel to a question came on
+	file     func(op uint32, unique uint64, p []byte) bool // answers a request itself, or says no
 }
 
 func newStub() *stub {
-	return &stub{sent: make(map[uint64][]byte), lookups: make(chan uint64, 16)}
+	return &stub{sent: make(map[uint64][]byte), lookups: make(chan uint64, 16), answers: make(chan int, 16)}
 }
 
 func (s *stub) dial(ctx context.Context) (net.Conn, error) {
@@ -101,6 +104,7 @@ func (s *stub) serve(c net.Conn) {
 		s.conn.Close()
 	}
 	s.conn = c
+	s.conns++
 	w := nodefswire.WelcomeMsg{Session: 7, Epoch: 1, Resumed: m.Session != 0}
 	c.Write(nodefswire.AppendFrame(nil, nodefswire.Welcome, 0, s.recvSeq, w.Encode()))
 	for seq := m.Recv + 1; seq <= s.sendSeq; seq++ {
@@ -145,16 +149,20 @@ func (s *stub) reply(unique uint64, errno syscall.Errno, body []byte) {
 func (s *stub) handle(p []byte) {
 	op := binary.LittleEndian.Uint32(p[4:])
 	unique := binary.LittleEndian.Uint64(p[8:])
+	if s.file != nil && s.file(op, unique, p) {
+		return
+	}
 	switch op {
 	case opInit:
 		out := make([]byte, 64)
 		binary.LittleEndian.PutUint32(out[0:], 7)  // major
 		binary.LittleEndian.PutUint32(out[4:], 31) // minor
 		binary.LittleEndian.PutUint32(out[8:], 128<<10)
-		binary.LittleEndian.PutUint16(out[16:], 16)       // max_background
-		binary.LittleEndian.PutUint16(out[18:], 12)       // congestion_threshold
-		binary.LittleEndian.PutUint32(out[20:], MaxWrite) // max_write
-		binary.LittleEndian.PutUint32(out[24:], 1)        // time_gran
+		binary.LittleEndian.PutUint32(out[12:], 1<<5|1<<22) // FUSE_BIG_WRITES, FUSE_MAX_PAGES
+		binary.LittleEndian.PutUint16(out[16:], 16)         // max_background
+		binary.LittleEndian.PutUint16(out[18:], 12)         // congestion_threshold
+		binary.LittleEndian.PutUint32(out[20:], MaxWrite)   // max_write
+		binary.LittleEndian.PutUint32(out[24:], 1)          // time_gran
 		binary.LittleEndian.PutUint16(out[28:], MaxWrite/4096)
 		s.reply(unique, 0, out)
 	case opGetattr:
@@ -174,6 +182,10 @@ func (s *stub) handle(p []byte) {
 		if answer {
 			s.reply(unique, syscall.ENOENT, nil)
 		}
+	case opNotifyReply:
+		s.mu.Lock()
+		s.answers <- s.conns
+		s.mu.Unlock()
 	case opForget, opBForget:
 	default:
 		s.reply(unique, syscall.ENOSYS, nil)

@@ -32,6 +32,9 @@
 // joined to the ones that follow it (writebehind_linux.go,
 // nodefswire.FeatureWriteBehind).
 //
+// The answer to a WRITE waits, if need be, until the kernel holds no older
+// bytes where it wrote (ownwrites_linux.go).
+//
 // Notifications are written to the kernel from a goroutine of their own,
 // except one that only invalidates an inode's attributes and a store of a
 // file's bytes, which are written in line, before any reply after them
@@ -148,7 +151,10 @@ type Relay struct {
 	flushBehinds atomic.Uint64
 	behindOK     atomic.Bool // the server takes FLUSHes answered here (WelcomeMsg.FlushBehind)
 
-	wb writeBehind // small WRITEs answered here (writebehind_linux.go)
+	wb  writeBehind // small WRITEs answered here (writebehind_linux.go)
+	own ownWrites   // answers to WRITEs that wait (ownwrites_linux.go)
+
+	sizes sizes // told ahead of an answer (sizes_linux.go)
 
 	wg       sync.WaitGroup
 	failOnce sync.Once
@@ -204,6 +210,10 @@ func Mount(opts Options) (*Relay, error) {
 	}
 	r.leaseInit()
 	r.wb.init()
+	r.sizes.init()
+	if err := r.own.init(); err != nil {
+		return nil, fmt.Errorf("nodefsrelay: %w", err)
+	}
 	conn, w, err := r.connect()
 	if err != nil {
 		return nil, err
@@ -409,7 +419,7 @@ func (r *Relay) trim(ack uint64) {
 	r.rmu.Lock()
 	i := 0
 	for i < len(r.retained) && r.retained[i].seq <= ack {
-		if b := r.retained[i].msg[:cap(r.retained[i].msg)]; len(b) == bufSize {
+		if b := r.retained[i].msg[:cap(r.retained[i].msg)]; len(b) == bufSize && !r.own.keeps(b) {
 			bufPool.Put(&b)
 		}
 		r.retained[i] = retainedReq{}
@@ -505,6 +515,9 @@ func (r *Relay) toServer() {
 			return
 		}
 		msg := buf[:n]
+		if r.own.answered(bp, msg) {
+			continue // the buffer goes with it
+		}
 		if r.writeLocally(msg) {
 			bufPool.Put(bp)
 			continue
@@ -525,6 +538,10 @@ func (r *Relay) toServer() {
 			bufPool.Put(bp)
 			bp = nil
 		}
+		if r.answerStat(msg) {
+			continue
+		}
+		r.own.request(msg)
 		r.writeBarrier(msg)
 		if r.flushBehind(msg) {
 			continue // sent: the message is retained
@@ -536,6 +553,7 @@ func (r *Relay) toServer() {
 			continue
 		}
 		r.leaseTrack(msg)
+		r.sizes.request(msg)
 		r.send(msg)
 	}
 }
@@ -561,6 +579,16 @@ func (r *Relay) send(msg []byte) {
 		return
 	}
 	r.ackedRecv.Store(ack)
+}
+
+// disconnect drops the connection: the reader sees it and reconnects.
+func (r *Relay) disconnect() {
+	r.wmu.Lock()
+	defer r.wmu.Unlock()
+	if r.conn != nil {
+		r.conn.Close()
+		r.conn = nil
+	}
 }
 
 // answerLocally replies without asking the server to a GETXATTR outside
@@ -616,6 +644,7 @@ func (r *Relay) readLoop(conn net.Conn) error {
 		r.trim(h.Ack)
 		switch h.Type {
 		case nodefswire.Reply:
+			r.sizes.seen.Add(1)
 		case nodefswire.Ack:
 			continue
 		case nodefswire.Note:
@@ -642,6 +671,9 @@ func (r *Relay) readLoop(conn net.Conn) error {
 				// handle open on (FeatureOrderedStore), so no READ or WRITE
 				// holds them. ENOENT: the kernel no longer has the inode.
 				r.waitNotes()
+				if b := p[nodefswire.FuseOutHeaderLen:]; nodefswire.IsStore(p) {
+					r.sizes.grew(binary.LittleEndian.Uint64(b), binary.LittleEndian.Uint64(b[8:])+uint64(binary.LittleEndian.Uint32(b[16:])))
+				}
 				if writeDev(r.dev, p) == unix.ENODEV {
 					return &RejectedError{Code: nodefswire.RejectClosed, Msg: "fuse connection ended"}
 				}
@@ -657,29 +689,19 @@ func (r *Relay) readLoop(conn net.Conn) error {
 		if h.Seq != last+1 || len(p) < nodefswire.FuseOutHeaderLen {
 			return &RejectedError{Code: nodefswire.RejectMalformed, Msg: fmt.Sprintf("reply %d after %d", h.Seq, last)}
 		}
-		if r.writeReply(p) || r.behindReply(p) {
+		if r.writeReply(p) || r.behindReply(p) || r.holdWrite(p) {
 			r.recvSeq.Store(h.Seq)
 			r.kickAck()
 			continue
 		}
-		if _, ok := r.lockReqs.LoadAndDelete(binary.LittleEndian.Uint64(p[8:])); ok {
+		unique := binary.LittleEndian.Uint64(p[8:])
+		if _, ok := r.lockReqs.LoadAndDelete(unique); ok {
 			r.lockReply()
 		}
 		r.leaseReply(p)
-		err = writeDev(r.dev, p)
-		switch err {
-		case nil, unix.ENOENT:
-			// ENOENT: a reply to a request the kernel already gave up on
-			// (interrupted). Nothing to do.
-		case unix.ENODEV:
+		r.own.opened(p)
+		if !r.holdSize(p) && r.toKernel(p) == unix.ENODEV {
 			return &RejectedError{Code: nodefswire.RejectClosed, Msg: "fuse connection ended"}
-		default:
-			// The kernel refused the reply. If it refused it before
-			// matching it to its request (a length or errno it does not
-			// take), that request would wait for an answer forever: answer
-			// it EIO. If the kernel had matched it (and failed it EIO
-			// itself), this write finds no request (ENOENT) and does nothing.
-			_ = writeDev(r.dev, eioReply(p))
 		}
 		r.recvSeq.Store(h.Seq)
 		r.kickAck() // the acker waits a moment for more to coalesce
@@ -778,6 +800,25 @@ func eioReply(p []byte) []byte {
 	return b
 }
 
+// toKernel gives the kernel answer p of the server.
+func (r *Relay) toKernel(p []byte) error {
+	err := writeDev(r.dev, p)
+	switch err {
+	case nil, unix.ENODEV, unix.ENOENT:
+		// ENOENT: a reply to a request the kernel already gave up on
+		// (interrupted). Nothing to do.
+	default:
+		// The kernel refused the reply. If it refused it before
+		// matching it to its request (a length or errno it does not
+		// take), that request would wait for an answer forever: answer
+		// it EIO. If the kernel had matched it (and failed it EIO
+		// itself), this write finds no request (ENOENT) and does nothing.
+		_ = writeDev(r.dev, eioReply(p))
+	}
+	r.own.readDone(binary.LittleEndian.Uint64(p[8:]))
+	return err
+}
+
 func writeDev(dev int, msg []byte) error {
 	for {
 		_, err := unix.Write(dev, msg)
@@ -797,12 +838,22 @@ func (r *Relay) notifications() {
 			return
 		case msg := <-r.notes:
 			err := writeDev(r.dev, msg)
-			r.notesW.Add(1) // handled: lockWait waits for it either way
+			if f := r.own.testNote; f != nil {
+				err = f(msg)
+			}
 			if err != nil && err != unix.ENOENT {
 				r.notesErr.Add(1)
+				if binary.LittleEndian.Uint32(msg[4:]) == notifyInvalInode {
+					// The kernel may still hold pages that the server believes
+					// dropped once a question it sent behind this is answered.
+					// What was sent on a connection that broke counts as lost,
+					// and the server sends it again.
+					r.disconnect()
+				}
 			}
+			r.notesW.Add(1) // handled: lockWait waits for it either way
 			if err == unix.ENODEV {
-				r.fail(errors.New("nodefsrelay: fuse connection ended"))
+				r.fail(errClosedDev)
 				return
 			}
 		}
