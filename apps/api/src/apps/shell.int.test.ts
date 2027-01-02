@@ -10,7 +10,7 @@ beforeAll(async () => {
   await p.exited;
   tail = err.slice(-1500);
   said = new Map(out.split('\n').filter((l) => l.startsWith('PROBE ')).map((l) => { const { label, v } = JSON.parse(l.slice(6)); return [label, v]; }));
-}, 180_000);
+}, 300_000);
 const of = (label: string) => { if (!said.has(label)) throw new Error(`no ${label}; the end of the child's stderr:\n${tail}`); return said.get(label); };
 
 dbTest('it says which VM and release it is in before anything else, carries bytes both ways, and ends with the shell', () => {
@@ -60,6 +60,14 @@ dbTest('and when whoever opened it may not any more', () => {
   // Its organization has Apps no more, or nobody has.
   expect(of('withoutApps')).toEqual([ended, { status: 404, code: 'not_found', state: null }, ended]);
   expect(of('noAnswer')).toEqual(['opened']);
+});
+
+dbTest('and by itself: unused, open for too long, or with nobody to say that it may go on', () => {
+  const HOUR = 3_600_000, stays = [null, -2];
+  expect(of('limits')).toEqual([{ idleMs: HOUR, wholeMs: 12 * HOUR, uncheckedMs: 120_000 }, ['idle', 1000],
+    // What is typed keeps it, and so does what is shown; neither for ever.
+    stays, stays, ['too_long', 1000]]);
+  expect(of('unchecked')).toEqual([['opened', 'unchecked', 'closed'], ['unchecked', 1000]]);
 });
 
 dbTest('a guest that has gone closes it once, and without a reason when the database does not give one in time', () => {

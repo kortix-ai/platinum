@@ -560,6 +560,8 @@ const SHELL_ENDED: Record<string, (release: number | null, now?: number) => stri
   vm_replaced: () => 'the app goes on in another VM than the one this shell was in',
   sleeping: () => 'the app fell asleep: nobody visited it, and nothing was typed here',
   stopped: () => 'the app was stopped', deleted: () => 'the app was deleted', vm_down: () => 'the VM this shell was in is down',
+  idle: () => 'nothing was typed or shown in it for an hour', too_long: () => 'it was open for 12 hours, the longest a shell stays open',
+  unchecked: () => 'the API could not check for a while whether it may stay open',
   access: () => 'the key or account it was opened with may not open one any more',
 };
 const shell = defineCommand({

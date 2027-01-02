@@ -25,6 +25,7 @@ beforeAll(() => {
         ws.send(new TextEncoder().encode('$ '));
         if (ws.data.app === 'app_replaced') { ws.send(JSON.stringify({ type: 'ended', reason: 'replaced', release: 13 })); ws.close(1000); }
         if (ws.data.app === 'app_revoked') { ws.send(JSON.stringify({ type: 'ended', reason: 'access' })); ws.close(1000); }
+        if (/^app_(idle|too_long|unchecked)$/.test(ws.data.app)) { ws.send(JSON.stringify({ type: 'ended', reason: ws.data.app.slice(4) })); ws.close(1000); }
         if (ws.data.app === 'app_failed') ws.close(1011, 'no host');
         if (ws.data.app === 'app_restarts') ws.close(1012, 'server restarting');
         if (ws.data.app === 'app_lost') setTimeout(() => ws.terminate(), 300);
@@ -67,6 +68,10 @@ test('when the app ends it, it says why and does not exit as if the shell had', 
   expect(r.err).toContain('the shell has ended: release 13 is live now, and this was a shell in release 12   (pt app shell app_replaced)');
   const revoked = await pt(['app_revoked']);
   expect([revoked.code, revoked.err.trimEnd().endsWith('the shell has ended: the key or account it was opened with may not open one any more')]).toEqual([1, true]);
+  for (const [reason, why] of [['idle', 'nothing was typed or shown in it for an hour'], ['too_long', 'it was open for 12 hours, the longest a shell stays open'], ['unchecked', 'the API could not check for a while whether it may stay open']]) {
+    const r = await pt([`app_${reason}`]);
+    expect([r.code, r.err.trimEnd().split('\n').at(-1)]).toEqual([1, `• the shell has ended: ${why}   (pt app shell app_${reason})`]);
+  }
   // A reason that a newer API gives.
   const later = await pt(['app_later']);
   expect([later.code, later.err.includes('the shell has ended: the app no longer uses the VM')]).toEqual([1, true]);

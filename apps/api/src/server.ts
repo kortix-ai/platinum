@@ -34,7 +34,7 @@ import { drainWaiters, wakeLocal } from './commandWake';
 import { installPeerWake } from './peerWake';
 import { installBootHintDbWake, installHostDbWake, installSandboxEventsDbWake, onDbWake, publishDbWake, startDbWake, stopDbWake } from './dbWake';
 import { installAccessChangeWake } from './apps/accessChange';
-import { shellClosed, shellCutOff, shellOpened } from './apps/shell';
+import { shellClosed, shellCutOff, shellOpened, shellUsed } from './apps/shell';
 import { hostConfinementDenial } from './hostConfinement';
 import { cacheConfinementDenial } from './cacheConfinement';
 import { preAuthGate, rateLimitCounters } from './rateLimit';
@@ -4698,6 +4698,7 @@ const server = Bun.serve(scopeServe({
               // streaming output (e.g. a long build the user is watching) is
               // not idle. Throttled 30s; only flows while the WS/tab is open.
               touchActivity(sandboxId);
+              shellUsed(wsRef.data);
               try {
                 const st = (ws.data as any) || {};
                 if (!st.upgradedSeen) {
@@ -4799,6 +4800,7 @@ const server = Bun.serve(scopeServe({
       // Terminal keystrokes keep the idle clock fresh so an interactive
       // session isn't auto-stopped under the user. Throttled 30s.
       touchActivity((ws.data as any).sandboxId);
+      shellUsed(ws.data);
       const bytes = typeof message === 'string'
         ? new TextEncoder().encode(message)
         : (message instanceof ArrayBuffer ? new Uint8Array(message) : new Uint8Array(message as any));

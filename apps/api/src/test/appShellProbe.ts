@@ -16,18 +16,19 @@ execFileSync('openssl', ['req', '-x509', '-newkey', 'ec', '-pkeyopt', 'ec_paramg
 writeFileSync(join(dir, 'ca.pem'), readFileSync(join(dir, 'host.crt')));
 
 /** Every tunnel that was opened: the VM it is to, and its socket, to end the shell from the guest's side. */
-const tunnels: { vm: string; end(): void }[] = [];
+const tunnels: { vm: string; end(): void; show(): void }[] = [];
 const host = Bun.listen<{ head: string; up: boolean }>({
   hostname: '127.0.0.1', port: 0, tls: { cert: readFileSync(join(dir, 'host.crt')), key: readFileSync(join(dir, 'host.key')) },
   socket: {
     open(s) { s.data = { head: '', up: false }; },
     data(s, chunk) {
       const text = new TextDecoder().decode(chunk);
+      if (s.data.up && text === 'quiet') return;
       if (s.data.up) { s.write(`<${text}>`); return; }
       s.data.head += text;
       if (!s.data.head.includes('\r\n\r\n')) return;
       s.data.up = true;
-      tunnels.push({ vm: /vsock-rpc-pty\/(\S+)/.exec(s.data.head)?.[1] ?? '', end: () => s.end() });
+      tunnels.push({ vm: /vsock-rpc-pty\/(\S+)/.exec(s.data.head)?.[1] ?? '', end: () => s.end(), show: () => { s.write('.'); } });
       const ack = new TextEncoder().encode('{"ok":true,"exit_code":0}'), frame = new Uint8Array(4 + ack.length);
       new DataView(frame.buffer).setUint32(0, ack.length); frame.set(ack, 4);
       s.write('HTTP/1.1 101 Switching Protocols\r\nUpgrade: aec-pty\r\nConnection: Upgrade\r\n\r\n'); s.write(frame); s.write('$ ');
@@ -85,8 +86,9 @@ const { cookie } = await person();
 
 type Seen = { notices: any[]; bytes: string; code: number; ms: number; first: string };
 /** Open the shell, do `then` once its prompt is there, and tell what came until it ended or `max` was over. */
-const shell = (path: string, as: string | { cookie: string }, then: () => unknown = () => {}, max = 12_000, typed = 'ls\n') => new Promise<Seen>((resolve) => {
+const shell = (path: string, as: string | { cookie: string }, then: () => unknown = () => {}, max = 12_000, typed = 'ls\n', got: (ws: WebSocket) => void = () => {}) => new Promise<Seen>((resolve) => {
   const ws = new WebSocket(`ws://127.0.0.1:${srv.port}${path}`, { headers: typeof as === 'string' ? { authorization: `Bearer ${as}` } : as } as any), at = Date.now();
+  got(ws);
   const seen: Seen = { notices: [], bytes: '', code: 0, ms: 0, first: '' };
   let did = false;
   const over = (code: number) => { clearTimeout(stop); resolve({ ...seen, code, ms: Date.now() - at }); };
@@ -177,12 +179,34 @@ oauth.push(await mayStillOpen(o, ORG));
 await pg`UPDATE bauth_oauth_client SET disabled = false WHERE id = ${CLIENT}`; await pg`DELETE FROM bauth_session WHERE id = ${app2.session}`;
 say('oauth', [...oauth, await mayStillOpen(o, ORG)]);
 // A look that the database does not answer (it takes no NUL) ends nobody's.
-const { shellClosed, shellCutOff, shellOpened } = await import('../apps/shell');
+const { SHELL_ENDS, shellClosed, shellCutOff, shellOpened } = await import('../apps/shell');
 const heard: string[] = [], ws = { data: { shell: { app: g.id, vm: g.vm, others: 0, deployment: `dpl_${g.id}_12`, release: 12, opener: { by: 'key', key: '\0' } } }, send: (t: string) => heard.push(t), close: () => heard.push('closed') };
 shellOpened(ws as any); await Bun.sleep(5_600); shellClosed(ws.data);
 say('noAnswer', heard.map((t) => (t === 'closed' ? t : JSON.parse(t).type)));
-// The guest has gone, and the database does not answer why: closed as a shell that ended by itself, and not much later.
+// `apps` cannot be read until it is let go.
 const locked = () => { let free!: () => void; const held = new Promise<void>((r) => { free = r; }); return new Promise<() => void>((ready) => { void pg.begin(async (tx) => { await tx`LOCK TABLE apps IN ACCESS EXCLUSIVE MODE`; ready(free); await held; }); }); };
+// But not for long, whether it fails or stays silent.
+const usual = { ...SHELL_ENDS }, lastOf = (r: Seen) => [r.notices.at(-1)?.reason ?? null, r.code];
+SHELL_ENDS.uncheckedMs = 8_000;
+const unheard: string[] = [], ws3 = { data: { shell: { ...ws.data.shell } }, send: (t: string) => unheard.push(JSON.parse(t).reason ?? 'opened'), close: () => unheard.push('closed') };
+shellOpened(ws3 as any); await Bun.sleep(11_000); shellClosed(ws3.data);
+let unlock = () => {};
+const mute = await shell(`/v1/apps/${g.id}/shell`, full, async () => { unlock = await locked(); }, 25_000); unlock();
+say('unchecked', [unheard, lastOf(mute)]);
+// Nobody types and nothing is shown; something is typed; something is shown; and both, but for too long. All in seconds here.
+const every = (then: () => void) => { const t = setInterval(then, 1_500); setTimeout(() => clearInterval(t), 11_000); };
+const spell = async (then?: (send: (t: string) => void, show: () => void) => void, max = 12_000) => {
+  const at = tunnels.length; let live!: WebSocket;
+  const r = shell(`/v1/apps/${g.id}/shell`, full, () => { const t = tunnels[at]!; then?.((x) => live.send(new TextEncoder().encode(x)), t.show); }, max, 'ls\n', (w) => { live = w; });
+  return lastOf(await r);
+};
+Object.assign(SHELL_ENDS, usual, { idleMs: 4_000 });
+const spells = [await spell(), await spell((send) => every(() => send('quiet'))), await spell((_, show) => every(show))];
+Object.assign(SHELL_ENDS, usual, { wholeMs: 7_000 });
+spells.push(await spell((_, show) => every(show)));
+Object.assign(SHELL_ENDS, usual);
+say('limits', [usual, ...spells]);
+// The guest has gone, and the database does not answer why: closed as a shell that ended by itself, and not much later.
 let free = () => {}, wentAt = 0;
 const silent = await shell(`/v1/apps/${g.id}/shell`, full, async () => { free = await locked(); wentAt = Date.now(); lastTunnel().end(); });
 say('noReason', [silent.notices.length, silent.code, Date.now() - wentAt < 4_500]); free();
