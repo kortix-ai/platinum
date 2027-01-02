@@ -51,6 +51,7 @@ type foldInput struct {
 	paths     map[string]*foldPath
 	removed   []volimg.RemovedCopy
 	removedBy map[string]int
+	dbs       map[string][]*dbChange // by databaseOf, one for each job that changed it
 	b1        *volimg.Index
 	b1Img     imageAt
 	// imgOf is where an eff entry's content lives (its job's base image).
@@ -59,7 +60,7 @@ type foldInput struct {
 
 func newFold(in jobInput) *foldInput {
 	return &foldInput{paths: map[string]*foldPath{}, removedBy: map[string]int{}, imgOf: map[*volimg.Entry]imageAt{},
-		b1: in.b, b1Img: in.bImg}
+		dbs: map[string][]*dbChange{}, b1: in.b, b1Img: in.bImg}
 }
 
 func (f *foldInput) own(v [16]byte) bool {
@@ -73,9 +74,10 @@ func (f *foldInput) own(v [16]byte) bool {
 
 // fits reports whether a job's changes compose with the chain's so far into
 // the change merging them one by one would make. A path whose type changes
-// across the chain's jobs, and a removed copy (PlanOpts.Removed) on a path
-// another of the chain's jobs changed, do not.
-func (f *foldInput) fits(job MergeJob, in jobInput) bool {
+// across the chain's jobs, a removed copy (PlanOpts.Removed) on a path another
+// of the chain's jobs changed, and a SQLite database that is not only written
+// (keepsDatabases) do not.
+func (f *foldInput) fits(ctx context.Context, job MergeJob, in jobInput, dbs map[string]*dbChange, vol foldVolume) bool {
 	for _, c := range in.changes {
 		if _, ok := f.removedBy[c.Path]; ok {
 			return false
@@ -101,10 +103,11 @@ func (f *foldInput) fits(job MergeJob, in jobInput) bool {
 			return false
 		}
 	}
-	return true
+	ok, err := f.keepsDatabases(ctx, dbs, vol)
+	return ok && err == nil // merged on its own, the job meets the error again and reports it
 }
 
-func (f *foldInput) add(job MergeJob, in jobInput) {
+func (f *foldInput) add(job MergeJob, in jobInput, dbs map[string]*dbChange) {
 	pos := len(f.vids)
 	f.vids = append(f.vids, volimg.VidOf(job.Side.CommitID))
 	for _, c := range in.changes {
@@ -121,6 +124,9 @@ func (f *foldInput) add(job MergeJob, in jobInput) {
 			f.imgOf[p.eff] = p.effImg
 		}
 		p.m, p.last = c.M, pos
+	}
+	for db, c := range dbs {
+		f.dbs[db] = append(f.dbs[db], c)
 	}
 	for _, r := range removedCopies(job.Removed) {
 		f.removed = append(f.removed, r)
@@ -202,11 +208,7 @@ func footprint(job MergeJob, sub string, in jobInput) map[string]bool {
 	}
 	out := make(map[string]bool, len(in.changes))
 	add := func(p string) {
-		p = volimg.Join(sub, p)
-		if db, ok := volimg.SQLiteSidecar(p); ok {
-			p = db
-		}
-		out[p] = true
+		out[databaseOf(volimg.Join(sub, p))] = true
 	}
 	for _, c := range in.changes {
 		if c.M != nil && !own[c.M.Vid] {
@@ -271,7 +273,7 @@ func chained(jobs []MergeJob, subs []string, ins []jobInput, c, j int) bool {
 
 // foldJobs groups a batch into its applies, in the order they run: each
 // job alone, or a chain of one mount's jobs folded at its first job's place.
-func (g *Gateway) foldJobs(ctx context.Context, jobs []MergeJob, subs []string, ins []jobInput) []mergeUnit {
+func (g *Gateway) foldJobs(ctx context.Context, head *volimg.Index, jobs []MergeJob, subs []string, ins []jobInput) []mergeUnit {
 	n := len(jobs)
 	owner := make([]int, n) // the batch index of the unit a job runs in; -1 unassigned
 	for i := range owner {
@@ -295,6 +297,15 @@ func (g *Gateway) foldJobs(ctx context.Context, jobs []MergeJob, subs []string, 
 			continue
 		}
 		chain := []int{i}
+		vol := foldVolume{head: head, sub: subs[i], changed: func(p string) bool {
+			at := map[string]bool{p: true}
+			for x := range jobs {
+				if owner[x] >= 0 && owner[x] != i && overlaps(at, print(x)) {
+					return true
+				}
+			}
+			return false
+		}}
 		var f *foldInput
 		for j := i + 1; j < n; j++ {
 			if owner[j] >= 0 || !chained(jobs, subs, ins, chain[len(chain)-1], j) {
@@ -302,9 +313,10 @@ func (g *Gateway) foldJobs(ctx context.Context, jobs []MergeJob, subs []string, 
 			}
 			if f == nil {
 				f = newFold(ins[i])
-				f.add(jobs[i], ins[i])
+				f.add(jobs[i], ins[i], dbChanges(jobs[i], ins[i]))
 			}
-			ok := f.fits(jobs[j], ins[j])
+			dbs := dbChanges(jobs[j], ins[j])
+			ok := f.fits(ctx, jobs[j], ins[j], dbs, vol)
 			// j moves up past every job between that runs after i.
 			for x := i + 1; ok && x < j; x++ {
 				if owner[x] < 0 && overlaps(print(j), print(x)) {
@@ -314,7 +326,7 @@ func (g *Gateway) foldJobs(ctx context.Context, jobs []MergeJob, subs []string, 
 			if !ok {
 				break // only j could continue the chain
 			}
-			f.add(jobs[j], ins[j])
+			f.add(jobs[j], ins[j], dbs)
 			chain = append(chain, j)
 			owner[j] = i
 		}
