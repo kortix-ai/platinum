@@ -247,7 +247,9 @@ func TestRestoreAndForkExact(t *testing.T) {
 // A snapshot taken while writers publish is a crash-consistent point: each
 // writer's files are a prefix of what it wrote (never a gap, since each
 // file is written after the previous one's publish returned), and every
-// file's bytes are whole (one version, never a mix).
+// file's bytes are whole (one version, never a mix). A file this long is
+// made and then published (client2 LibCreateFile), so the one a writer is
+// at may still be empty; none before it may.
 func TestSnapshotDuringWritesIsConsistent(t *testing.T) {
 	r, _, _ := histRig(t)
 	const writers = 4
@@ -290,7 +292,7 @@ func TestSnapshotDuringWritesIsConsistent(t *testing.T) {
 	stop.Store(true)
 	wg.Wait()
 	for _, s := range snaps {
-		got := map[int][]int{}
+		got, empty := map[int][]int{}, map[int][]int{}
 		x := r.do("GET", "vc", "list", url.Values{"path": {"/"}, "recursive": {"1"}, "at": {s.Stamp}}, nil)
 		for p, e := range entries(t, x.json(t)) {
 			if e["type"] != "file" {
@@ -301,7 +303,9 @@ func TestSnapshotDuringWritesIsConsistent(t *testing.T) {
 				t.Fatalf("unexpected path %s", p)
 			}
 			b := r.do("GET", "vc", "read", url.Values{"path": {p}, "at": {s.Stamp}}, nil).body
-			if string(b) != string(content(w, k)) {
+			if len(b) == 0 && e["size"] == 0.0 {
+				empty[w] = append(empty[w], k)
+			} else if string(b) != string(content(w, k)) {
 				t.Fatalf("snapshot %s: %s is torn (%d bytes)", s.Name, p, len(b))
 			}
 			got[w] = append(got[w], k)
@@ -312,6 +316,11 @@ func TestSnapshotDuringWritesIsConsistent(t *testing.T) {
 			for i, k := range ks {
 				if k != i {
 					t.Fatalf("snapshot %s: writer %d has a gap: %v", s.Name, w, ks)
+				}
+			}
+			for _, k := range empty[w] {
+				if k != len(ks)-1 {
+					t.Fatalf("snapshot %s: writer %d wrote %d files, and file %d is empty", s.Name, w, len(ks), k)
 				}
 			}
 			total += len(ks)
