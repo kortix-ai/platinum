@@ -8945,13 +8945,14 @@ export interface operations {
                             kept_days: number;
                             /** Format: date-time */
                             kept_since: string;
+                            /** @description `org`: of all apps of the organization. Left out for an API key that is bound to this app. */
                             stored: {
                                 app: {
                                     rows: number;
                                     /** @description As JSON, with the names of its fields. */
                                     bytes: number;
                                 };
-                                org: {
+                                org?: {
                                     rows: number;
                                     /** @description As JSON, with the names of its fields. */
                                     bytes: number;
