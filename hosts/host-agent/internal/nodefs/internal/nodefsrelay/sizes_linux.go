@@ -60,6 +60,11 @@ const (
 	// a program of this guest is in the middle of a write that makes it longer.
 	sizeTries = 20
 
+	// sizeAsks is how many programs' answers wait for the relay's questions at a
+	// time: each takes a thread and a descriptor. The others go on as they are.
+	// No more descriptors than that are kept either.
+	sizeAsks = 256
+
 	// handleIdle is how long a file's descriptor is kept after the file was found
 	// changed: it will change again, and for each new one the kernel has the
 	// file's name looked up again.
@@ -76,6 +81,7 @@ type sizes struct {
 	stats map[uint32]sizeAnswer // the relay's own questions, by thread
 
 	handles map[uint64]*sizeHandle // by node
+	asking  atomic.Int32           // answers that wait
 
 	// seen counts what the kernel hears: all that the server sends, and the
 	// WRITEs answered here.
@@ -248,6 +254,11 @@ func (r *Relay) holdSize(p []byte) bool {
 	if size == f.size && z.handles[a.node] == nil {
 		return false // if it has been changing, better look
 	}
+	if z.asking.Load() == sizeAsks {
+		z.has(a.node, noSize) // it may take the answer
+		return false
+	}
+	z.asking.Add(1)
 	p = append([]byte(nil), p...)
 	var own sizeAnswer
 	if seen := z.seen.Load(); seen == a.seen+1 { // p itself
@@ -257,6 +268,7 @@ func (r *Relay) holdSize(p []byte) bool {
 	go func() {
 		defer r.wg.Done()
 		r.statAnew(a.node, f.gen, size, own)
+		z.asking.Add(-1)
 		if !r.stopped() && r.toKernel(p) == unix.ENODEV {
 			r.fail(errClosedDev)
 		}
@@ -279,13 +291,17 @@ func (r *Relay) statAnew(node uint64, gen uint32, size uint64, own sizeAnswer) {
 	z := &r.sizes
 	if has != size {
 		z.anew.Add(1)
-		h.timer.Reset(handleIdle)
 		// The kernel says which thread asks: this question is no program's.
 		runtime.LockOSThread()
 		defer runtime.UnlockOSThread()
 		tid := uint32(unix.Gettid())
 		z.mu.Lock()
 		z.stats[tid] = own
+		if h.timer == nil {
+			h.timer = time.AfterFunc(handleIdle, func() { z.closeHandle(node, h) })
+		} else {
+			h.timer.Reset(handleIdle)
+		}
 		z.mu.Unlock()
 		defer func() {
 			z.mu.Lock()
@@ -316,7 +332,7 @@ type sizeHandle struct {
 	once  sync.Once
 	fd    int
 	err   error
-	timer *time.Timer // closes it
+	timer *time.Timer // closes it, if the file was found changed
 	users int
 }
 
@@ -332,9 +348,7 @@ func (r *Relay) useHandle(node uint64, gen uint32) *sizeHandle {
 	h.users++
 	z.mu.Unlock()
 	h.once.Do(func() {
-		if h.fd, h.err = r.openNode(node, gen); h.err == nil {
-			h.timer = time.AfterFunc(handleIdle, func() { z.closeHandle(node, h) })
-		}
+		h.fd, h.err = r.openNode(node, gen)
 	})
 	return h
 }
@@ -342,8 +356,12 @@ func (r *Relay) useHandle(node uint64, gen uint32) *sizeHandle {
 func (z *sizes) putHandle(node uint64, h *sizeHandle) {
 	z.mu.Lock()
 	defer z.mu.Unlock()
-	if h.users--; h.users == 0 && h.err != nil {
-		delete(z.handles, node)
+	if h.users--; h.users > 0 || h.timer != nil && len(z.handles) <= sizeAsks {
+		return
+	}
+	delete(z.handles, node)
+	if h.err == nil {
+		unix.Close(h.fd)
 	}
 }
 
