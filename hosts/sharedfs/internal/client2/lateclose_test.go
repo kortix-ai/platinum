@@ -672,7 +672,7 @@ func TestLateSavesInEveryOrder(t *testing.T) {
 						if i%2 != part {
 							continue
 						}
-						for _, fails := range [][3]bool{{first: true}, {first: true, other: true}, {other: true, second: i%4 < 2}} {
+						for _, fails := range [][3]bool{{first: true}, {second: true}, {first: true, other: true}, {other: true, second: i%4 < 2}} {
 							x.T = t
 							x.inOrder(kind, size, o, fails)
 							if t.Failed() {

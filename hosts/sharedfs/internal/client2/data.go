@@ -1295,8 +1295,11 @@ func (fd *fileData) publish() syscall.Errno { return fd.publishFor(nil, nil) }
 func (fd *fileData) publishFor(who any, said func(syscall.Errno)) syscall.Errno {
 	fd.mu.Lock()
 	fd.awaitLeaving(who)
-	ver := fd.ver
+	ver, late := fd.ver, fd.late
 	errno := fd.publishOne()
+	if errno == syscall.ESTALE && late && who != nil {
+		errno = 0 // given up, and nothing of it was who's
+	}
 	first := errno == 0 && fd.sharedNew && fd.ver != ver
 	if first {
 		fd.sharedNew = false
