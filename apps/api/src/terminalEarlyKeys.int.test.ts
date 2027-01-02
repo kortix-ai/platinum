@@ -70,3 +70,9 @@ dbTest('a 1 MiB paste arrives whole', () => {
   expect(p.pasteDelivered, 'the tail of a paste larger than one socket write was dropped').toBe(true);
   expect(p.lateDelivered).toBe(true);
 });
+
+dbTest('the size of the caller\'s window goes to the host, and one that no window has opens no shell', () => {
+  const asked = (label: string) => probeFor(label).request.replace(/^GET \/v1\/vsock-rpc-pty\/[^? ]+/, '');
+  expect([asked('sized'), asked('same-tick')]).toEqual(['?rows=50&cols=180 HTTP/1.1', ' HTTP/1.1']);
+  expect(probeFor('bad-size').tunnel).toBe(false);
+});

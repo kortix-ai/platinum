@@ -1454,12 +1454,18 @@ export function terminalWsUrl(ctx: Pick<Ctx, 'apiUrl' | 'token'>, id: string, sb
   return origin.replace(/\/+$/, '').replace(/^http/, 'ws') + `/v1/sandboxes/${id}/terminal`;
 }
 
+/** For the end of a terminal's URL: the shell starts in the size of this window. An API or a guest that does not know it starts it at 80x24. */
+export function windowSize(): string {
+  const { isTTY, rows, columns } = process.stdout, side = (n: number) => Math.min(n, 1000);
+  return isTTY && rows && columns ? `?rows=${side(rows)}&cols=${side(columns)}` : '';
+}
+
 /** Attach this terminal to a running sandbox's PTY until the shell exits.
  *  `beforeExit` runs after the terminal is restored and before the process
  *  exits (pt shell uses it to commit and clean up). */
 export async function openTerminal(ctx: Ctx, id: string, sb: any, beforeExit?: () => Promise<void>): Promise<void> {
   const { default: WebSocket } = await import('ws');
-  const wsUrl = terminalWsUrl(ctx, id, sb);
+  const wsUrl = terminalWsUrl(ctx, id, sb) + windowSize();
   const ws = new WebSocket(wsUrl, { headers: { authorization: `Bearer ${ctx.token}` } });
 
   const stdin = process.stdin as NodeJS.ReadStream & { setRawMode?: (v: boolean) => void };

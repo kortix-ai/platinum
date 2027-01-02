@@ -1,0 +1,90 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "terminal-size",
+  "pr": 5568,
+  "commit": "f8de5702947ebaf0c4c8ab6791c380fe58c8d427",
+  "claim": "GET /v1/sandboxes/{id}/terminal?rows=50&cols=180 opens a shell of 50 rows and 180 columns, pt sandbox ssh asks for the size of its own window, and a terminal closes when its shell ends.",
+  "metrics": [
+    {
+      "name": "rows of a shell whose caller asked for 50 rows and 180 columns",
+      "unit": "rows",
+      "before": 24,
+      "after": 50,
+      "n": 1,
+      "source": "stty size, typed first in a terminal of /v1/sandboxes/{id}/terminal?rows=50&cols=180; before: the host and guest agents of main; after: those of this PR, whose guest part was then a PR of its own (#5567)",
+      "where": "local"
+    },
+    {
+      "name": "time until a terminal closes after `sleep 300 & seq 3000; exit`",
+      "unit": "ms",
+      "before": 15000,
+      "after": 170,
+      "n": 1,
+      "where": "local",
+      "source": "typed in a terminal of a sandbox on a real VM. Before: the guest agent of main, still open after 15 s, when it was given up. After: the guest agent of #5567, whose commits are now part of this PR; all 3,000 lines were there and the job still ran"
+    },
+    {
+      "name": "HTTP status of a terminal with ?rows=0",
+      "unit": "HTTP status",
+      "before": 101,
+      "after": 400,
+      "n": 1,
+      "source": "pty.terminal_size against a control plane of main, and against this one",
+      "where": "local"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_deep_process.py::pty.terminal_size",
+      "without_change": "against a control plane of main: a terminal with ?rows=0 -> HTTP 101, want 400",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match pty.terminal_size",
+      "result": "pass",
+      "fails_without_change": true,
+      "kind": "giga"
+    },
+    {
+      "id": "hosts/invm-agent/cmd/invm-agent/pty_test.go",
+      "kind": "unit",
+      "command": "cd hosts/invm-agent && go test -race -count=2 -run PTY ./cmd/invm-agent",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main.go of main four of the five tests fail: the size, a job in the background, a slow caller, a job that writes for ever"
+    },
+    {
+      "id": "verify/giga/test_terminal_size.py",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_terminal_size",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "the live check skipped a guest that knows sizes but opened at 80x24, and did not look at the end of a terminal"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "f8de5702947ebaf0c4c8ab6791c380fe58c8d427",
+      "result": "pass",
+      "detail": "pty.terminal_size passed on a control plane with one VM host that ran the host agent of that commit and the guest agent of #5567, in 25.6 s. Since then main and #5567 were brought in and the check became stricter: it skips only a guest that neither knows a size nor ends with its shell. The stricter check has not run on a VM; verify/giga/test_terminal_size.py holds its judgement.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match pty.terminal_size"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a window that is resized while the shell runs",
+      "why": "it is not part of this change; the size is the one at the start"
+    },
+    {
+      "what": "the dashboard's terminal",
+      "why": "it sets its size itself and does not use the parameter"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "the stricter live check on a real VM",
+      "why": "it was written after the run above; its two parts were each seen on a real VM, and the release gate runs it"
+    }
+  ],
+  "rollback": "Revert the commit. The parameters are then ignored and every terminal starts at 80x24. No migration."
+}

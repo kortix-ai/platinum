@@ -1,7 +1,7 @@
 // /terminal refuses with an HTTP status before the upgrade — the unit half.
 // terminalGate.int.test.ts drives the same answers through a real server.
 import { describe, expect, test } from 'bun:test';
-import { terminalPreflight, type TerminalRow } from './terminalPreflight';
+import { terminalPreflight, terminalSize, type TerminalRow } from './terminalPreflight';
 
 const ORG = { role: 'org', orgId: 'org_a' };
 const row = (over: Partial<TerminalRow> = {}): TerminalRow =>
@@ -49,4 +49,10 @@ describe('terminalPreflight', () => {
   test('an unknown runtime fails open, like every other gated route', () => {
     expect(terminalPreflight('sbx_a', row({ runtime: 'from-the-future' }), ORG, 'websocket')).toBeNull();
   });
+});
+
+test('a terminal is asked for in a size that a window has, and a side that is not named is not passed on', () => {
+  const size = (q: string) => terminalSize(new URLSearchParams(q));
+  expect([size('rows=50&cols=180&token=x'), size('cols=0120'), size('token=x')]).toEqual(['?rows=50&cols=180', '?cols=120', '']);
+  for (const bad of ['rows=0', 'cols=1001', 'rows=50&cols=wide', 'rows=', 'cols=-1', 'rows=1e2']) expect((size(bad) as Response).status, bad).toBe(400);
 });

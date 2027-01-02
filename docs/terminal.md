@@ -78,7 +78,11 @@ curl "$PT_API_URL/v1/sandboxes/$ID/terminal" -H "Authorization: Bearer $PT_TOKEN
 
 Send the key in the `Authorization` header. A browser cannot set headers on a WebSocket, so it can pass `?token=` in the URL instead. Only this route accepts `?token=`. A scoped key needs `sandboxes:write`.
 
-The shell opens at 80×24 and cannot be resized. It ends when the socket closes, and the socket closes when the shell exits. For a terminal that resizes and survives a reconnect, start a [managed process](processes.md#choose-pipes-or-a-pty) with `pty: true`.
+The shell opens at 80×24. Ask for another size with `?rows=50&cols=180`, each a whole number from 1 to 1000. `pt sandbox ssh` asks for the size of its own window. The size does not change while the shell runs.
+
+The shell ends when the socket closes, and the socket closes when the shell exits. A job left in the background goes on running, without a terminal. A sandbox from an older template can still open at 80×24 and stay open until such a job ends.
+
+For a terminal that resizes and survives a reconnect, start a [managed process](processes.md#choose-pipes-or-a-pty) with `pty: true`.
 
 Keystrokes and output count as activity for the idle timer. An open terminal with no traffic does not keep the sandbox running.
 
@@ -120,7 +124,7 @@ The keys are useful only to an SSH server. Install and start `openssh-server` in
 
 | Limit | Value |
 | --- | --- |
-| Terminal size | 80×24, fixed |
+| Terminal size | 80×24, or `rows` and `cols` from 1 to 1000, fixed once the shell runs |
 | Shells per connection | 1 |
 | Open terminals | Count toward 32 long-held calls per sandbox and 256 per organization |
 | Input before the shell starts | 64 KiB |
@@ -135,6 +139,7 @@ A refusal comes before the upgrade, as an HTTP status:
 
 | Status | `code` | Cause |
 | --- | --- | --- |
+| `400` | `bad_request` | `rows` or `cols` is not a whole number from 1 to 1000 |
 | `401` | | No key, or a key that is not valid |
 | `403` | | A key without `sandboxes:write`, or a key scoped to another sandbox |
 | `404` | `sandbox_not_found` | No such sandbox in your organization |
