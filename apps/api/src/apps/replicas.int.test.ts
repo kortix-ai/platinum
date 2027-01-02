@@ -115,6 +115,60 @@ dbTest('its organization loses Apps: what serves stays, and it gets no more unti
   await remove(a.id);
 });
 
+/** Spend more than the organization, or the member who deploys, may; `lift` takes the limit away. */
+async function spent(by: 'organization' | 'member', d: string) {
+  const { ulid } = await import('ulid'), limits = await import('../spendLimits'), members = await import('../userSpendLimits');
+  const user = (await rig.release(d)).created_by as string | null, id = `bill_${ulid()}`;
+  await pg`INSERT INTO billing_events (id, org_id, sandbox_id, user_id, event_type, size_class, storage_tier, quantity, unit_price_micros, ts)
+    VALUES (${id}, ${rig.org}, ${`sbx_spent_${ulid()}`}, ${user}, 'sandbox.uptime', 'cpu', NULL, 50000, 1, now())`;
+  const set = (limit: number | null) => (by === 'member' ? members.setUserLimit(rig.org, user!, limit) : limits.setUsageLimits(rig.org, limit, null));
+  await set(1_000);
+  return async () => { await set(null); await pg`DELETE FROM billing_events WHERE id = ${id}`; };
+}
+const MAY_SPEND = { organization: 'usage limit reached', member: 'personal spend cap' } as const;
+for (const by of ['organization', 'member'] as const) {
+  dbTest(`the ${by}'s spending limit is reached before the VM is made: it waits, those that serve go on, and it comes once more may be spent`, async () => {
+    const worker = await import('./worker'), a = await live();
+    const [one] = await on(a.id, 1), { roomMs } = worker.TUNING;
+    await pg`UPDATE app_deployments SET created_by = ${`usr_deploys_${process.pid}`} WHERE id = ${a.d}`;
+    worker.TUNING.roomMs = 100;
+    let lift: (() => Promise<void>) | null = null;
+    worker.__setAppsPauseForTests(async (at) => { if (at === 'vm:asked') lift ??= await spent(by, a.d); });
+    try {
+      expect((await patch(a.id, { replicas: 2 })).status).toBe(200);
+      const error = () => pg`SELECT error, restarts FROM app_vms WHERE app_id = ${a.id} AND sandbox_id IS NULL`.then((r) => r[0]);
+      await rig.until('the second VM to wait', async () => (await error())?.error?.includes(MAY_SPEND[by]));
+      // Asked again and again, for longer than a VM has to start: still none, and no try of it is spent.
+      const { bootMaxMs } = worker.TUNING;
+      worker.TUNING.bootMaxMs = 300;
+      await Bun.sleep(1_200);
+      worker.TUNING.bootMaxMs = bootMaxMs;
+      expect([(await rig.vms()).map((v) => v.id), (await error())!.restarts, (await view(a.id)).replicas, (await rig.visit(a.slug)).status]).toEqual([[one], 0, 2, 200]);
+      const [{ log }] = await pg`SELECT build_log AS log FROM app_deployment_logs WHERE deployment_id = ${a.d}` as any;
+      expect(log.split('Another VM of this app waits').length).toBe(2);
+      await lift!();
+      await on(a.id, 2);
+    } finally { worker.__setAppsPauseForTests(null); worker.TUNING.roomMs = roomMs; await (lift as any)?.(); }
+    await remove(a.id);
+  });
+}
+
+dbTest('and before a deploy\'s VM is made: the deploy fails and says so; a live release that lost its VM gets another', async () => {
+  const worker = await import('./worker'), a = await live();
+  const [one] = await on(a.id, 1);
+  let lift: (() => Promise<void>) | null = null;
+  worker.__setAppsPauseForTests(async (at) => { if (at === 'vm:asked') lift ??= await spent('organization', a.d); });
+  try {
+    const d = await rig.ended(await rig.deploy(a.id, 'web:2'));
+    expect([d.status, d.error.code, d.error.message]).toEqual(['failed', 'quota', expect.stringContaining(MAY_SPEND.organization)]);
+    await rig.settled(a.id);
+    expect((await rig.vms()).map((v) => v.id)).toEqual([one]);
+    await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${one}`;
+    await rig.until('another VM', async () => { await monitorPass(); const [v] = await rig.vms(); return v?.state === 'running' && v.id !== one; });
+  } finally { worker.__setAppsPauseForTests(null); await (lift as any)?.(); }
+  await remove(a.id);
+});
+
 dbTest('behind a pooler, or where it does not see its own name, nobody can tell: no', async () => {
   const { olderRuns } = await import('./vms'), { db } = await import('../db/client'), { drizzle } = await import('drizzle-orm/postgres-js');
   expect(await olderRuns()).toBe(false);
