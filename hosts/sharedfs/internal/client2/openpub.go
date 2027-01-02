@@ -17,7 +17,8 @@ import "time"
 //
 // An append or a save without an answer is asked for again here too, also when
 // its file is closed by then: metad remembers for a limited time only what it did
-// (metad TrimOps).
+// (metad TrimOps). Of a closed file nothing else is saved here: another mount may
+// have saved it since (unsure.go).
 
 const (
 	openPubAfter     = 2 * time.Second
@@ -45,8 +46,8 @@ func (c *Client) openPublisher() {
 		for _, fd := range files {
 			fd.mu.Lock()
 			ask, out := fd.asks()
-			few := len(fd.dirty) <= openPubMaxChunks
-			due := (fd.writers > 0 && few || ask) && fd.isDirty() && !fd.lost && !fd.gone && !fd.pubRunning && !out
+			all := fd.writers > 0 && len(fd.dirty) <= openPubMaxChunks
+			due := (all || ask) && fd.isDirty() && !fd.lost && !fd.gone && !fd.pubRunning && !out
 			fd.mu.Unlock()
 			if !due {
 				continue
@@ -60,7 +61,7 @@ func (c *Client) openPublisher() {
 				continue
 			}
 			save := fd.publish
-			if !few {
+			if !all {
 				save = fd.askAgain
 			}
 			if errno := save(); errno != 0 {

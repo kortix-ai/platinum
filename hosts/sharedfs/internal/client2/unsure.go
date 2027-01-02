@@ -19,6 +19,10 @@ package client2
 //     as if it had never gone out;
 //   - no answer again: it stays in doubt, and the caller is told so.
 //
+// When no program here has the file open for writing any more, the service is only
+// asked, and does not do it now (onlyIfDone): its close has failed, and another
+// mount may have saved the file since. The bytes stay unsaved here then.
+//
 // Programs go on writing meanwhile, a truncate waits. Under a lease the journal
 // does the same for the whole queue (lease.go), and an append has a request of
 // its own (resolveUnknown).
@@ -90,7 +94,11 @@ func (fd *fileData) resolveSave() syscall.Errno {
 		return e
 	}
 	fd.nameLock(&s.req) // as it is now: the lock may be gone since the last try
-	r, errno := c.call(s.req)
+	req := s.req
+	if fd.writers == 0 {
+		req = onlyIfDone(req)
+	}
+	r, errno := c.call(req)
 	done()
 	switch {
 	case forgot(r):
@@ -223,6 +231,15 @@ func (fd *fileData) asks() (ask, out bool) {
 		ask, out = ask || !fl.out, out || fl.out
 	}
 	return ask, out
+}
+
+// onlyIfDone asks what became of the save req, and does nothing else. A request
+// that metad has done is answered as it was then, whatever comes with its id now.
+// This one can not be done (no list has that name): ESTALE. Nor is req done later,
+// its deadline is over.
+func onlyIfDone(req wire2.Req) wire2.Req {
+	return wire2.Req{Op: wire2.OPublish, Ino: req.Ino, ID: req.ID, First: req.First, Since: req.Since,
+		Size: 1, BaseRoot: "-", Patch: []wire2.PatchEnt{{}}}
 }
 
 // askAgain settles what has no answer yet, and saves nothing else.
