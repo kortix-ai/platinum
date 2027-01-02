@@ -221,7 +221,7 @@ test('create: a taken profile, or a line that is not read whole, makes nothing',
   });
 });
 
-test('create --save-profile says what was made when the key is missing or cannot be saved', async () => {
+test('create --save-profile says what was made when the API gave no key, and makes nothing when no key can be stored', async () => {
   answers['POST /v1/auth/orgs'] = () => Response.json(MADE);   // an API from before api_key drops the field
   await withHome(async (env) => {
     const r = await ptEnv(env, 'org', 'create', 'Side Project', '--save-profile', 'side');
@@ -234,7 +234,8 @@ test('create --save-profile says what was made when the key is missing or cannot
   writeFileSync(file, '');
   const r = await ptEnv({ XDG_CONFIG_HOME: file }, 'org', 'create', 'Side Project', '--save-profile', 'side');
   expect(r.code).toBe(1);
-  expect(r.err).toContain('created org_N, but its key could not be saved');
+  expect(r.err).toContain('the stored keys could not be read');
+  expect(seen).toHaveLength(1);   // refused before a second organization was made
   expect(r.out + r.err).not.toContain('thesecretpart');
 });
 
