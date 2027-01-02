@@ -2472,13 +2472,16 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
     // A held optional mount has no device and no decided share: the retry
     // loop attaches it once the sandbox runs, through the attach path
     // (optionalMounts.ts). A stop parked it; this boot makes it due now.
-    if (isHeld(row)) {
+    // So is one that failed for good (the guest could not take it): booted
+    // with, it would open the volume with no look at who has it since.
+    const failedForGood = row.state === 'failed' && !isHeld(row);
+    if (isHeld(row) || failedForGood) {
       // Parked by a stop, or lost with a host: pending again, due now. Sent
       // with the other mounts' re-points, not awaited one at a time: a stopped
       // Kortix box's optional drives are all held (prod 2026-11-04: 282 parked
       // optional mounts), and each awaited UPDATE was a round trip of its own
       // in every start's enqueue.
-      const held = row.state !== 'pending' && row.state !== 'failed'
+      const held = failedForGood || (row.state !== 'pending' && row.state !== 'failed')
         ? ex.update(volumeMounts).set({ state: 'pending', hostId, retryAt: new Date(), updatedAt: new Date() })
             .where(and(eq(volumeMounts.id, row.id), eq(volumeMounts.state, row.state), isNull(volumeMounts.unmountedAt)))
         : row.hostId !== hostId
