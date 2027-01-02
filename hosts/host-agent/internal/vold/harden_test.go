@@ -123,8 +123,7 @@ func TestHandleSurvivesUnmappedEpoch(t *testing.T) {
 		t.Fatalf("write = %d", got)
 	}
 	bm := m.ls.Load().active.bm
-	old, n := bm.mem, len(bm.mem)
-	if err := syscall.Munmap(old); err != nil { // the slices into it stay, as after a racing close
+	if err := unmapped(bm.mem); err != nil {
 		t.Fatal(err)
 	}
 	r := &ublk.Request{Ctx: ctx, Op: ublk.OpRead, Off: 0, Len: UnitSize, Buf: make([]byte, UnitSize)}
@@ -135,12 +134,10 @@ func TestHandleSurvivesUnmappedEpoch(t *testing.T) {
 		t.Fatal("a fault in the live epoch's mapping did not fence the mount")
 	}
 	// The address is mapped again: no fault now, so only the fence keeps
-	// the read from being served from the new mapping's zeros.
-	fresh, err := syscall.Mmap(-1, 0, n, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_ANON|syscall.MAP_PRIVATE)
-	if err != nil {
+	// the read from being served from what is there.
+	if err := syscall.Mprotect(bm.mem, syscall.PROT_READ|syscall.PROT_WRITE); err != nil {
 		t.Fatal(err)
 	}
-	bm.mem = fresh // the cleanup unmaps the replacement
 	for _, op := range []uint8{ublk.OpRead, ublk.OpWrite} {
 		r := &ublk.Request{Ctx: ctx, Op: op, Off: 0, Len: UnitSize, Buf: make([]byte, UnitSize)}
 		if got := m.handle(r); got != -int32(syscall.EIO) {
@@ -166,17 +163,9 @@ func TestRootRequestThatFaultsIsHeld(t *testing.T) {
 	if got := m.handle(w); got != int32(UnitSize) {
 		t.Fatalf("write = %d", got)
 	}
-	bm := m.ls.Load().active.bm
-	n := len(bm.mem)
-	if err := syscall.Munmap(bm.mem); err != nil {
+	if err := unmapped(m.ls.Load().active.bm.mem); err != nil {
 		t.Fatal(err)
 	}
-	t.Cleanup(func() {
-		// The cleanup unmaps a replacement, never the unmapped range.
-		if fresh, err := syscall.Mmap(-1, 0, n, syscall.PROT_READ|syscall.PROT_WRITE, syscall.MAP_ANON|syscall.MAP_PRIVATE); err == nil {
-			bm.mem = fresh
-		}
-	})
 	dev, stop := context.WithCancel(ctx)
 	got := make(chan int32, 1)
 	go func() {
@@ -204,13 +193,11 @@ func TestRootRequestThatFaultsIsHeld(t *testing.T) {
 // safely runs (prefetch, the commit's helpers) is an error, not a crash.
 func TestStaleFaultDoesNotFenceTheMount(t *testing.T) {
 	m := newTestMount(t, 4*BlockSize)
-	gone, err := syscall.Mmap(-1, 0, 4096, syscall.PROT_READ, syscall.MAP_ANON|syscall.MAP_PRIVATE)
+	gone, err := syscall.Mmap(-1, 0, 4096, syscall.PROT_NONE, syscall.MAP_ANON|syscall.MAP_PRIVATE)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := syscall.Munmap(gone); err != nil {
-		t.Fatal(err)
-	}
+	t.Cleanup(func() { _ = syscall.Munmap(gone) })
 	var p any
 	func() {
 		defer faultsAsPanics()()
@@ -267,11 +254,9 @@ func TestPlannerFaultFencesTheMount(t *testing.T) {
 	m.st.Policy.Format = FormatChunked
 	var e *epoch
 	m.d.cfg.Chunks = chunkerFunc(func(ctx context.Context, r ChunkedReq) (ChunkedResult, error) {
-		bm := e.bm
-		if err := syscall.Munmap(bm.mem); err != nil {
+		if err := unmapped(e.bm.mem); err != nil {
 			return ChunkedResult{}, err
 		}
-		bm.mem = nil // already unmapped: the cleanup must not unmap it again
 		err := volimg.Safely(func() error { r.Dirty(0); return nil })
 		if err == nil {
 			t.Error("the planner's read of an unmapped epoch did not fault")
@@ -302,11 +287,9 @@ type unmapOnFreeze struct {
 }
 
 func (g *unmapOnFreeze) Freeze(ctx context.Context, sb, serial string, hold time.Duration) error {
-	bm := g.m.ls.Load().active.bm
-	if err := syscall.Munmap(bm.mem); err != nil {
+	if err := unmapped(g.m.ls.Load().active.bm.mem); err != nil {
 		return err
 	}
-	bm.mem = nil // already unmapped: the cleanup must not unmap it again
 	return g.fakeGuest.Freeze(ctx, sb, serial, hold)
 }
 
@@ -314,6 +297,12 @@ func (g *unmapOnFreeze) Thaw(context.Context, string, string) error {
 	g.thaws++
 	return nil
 }
+
+// unmapped makes every access to mem fault, like a mapping closed under its
+// reader, and keeps the address. Given back, it goes to the next mapping of
+// this process (an epoch of an earlier test's mount, whose loop still runs),
+// and the read that is meant to fault reads that one.
+func unmapped(mem []byte) error { return syscall.Mprotect(mem, syscall.PROT_NONE) }
 
 // faultSink keeps a read the test means to fault from being optimized away.
 var faultSink uint64
