@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-time-limits",
   "pr": 5618,
-  "commit": "1fecb95a21aa77e171c2eed551ece9ea2f6a4bb0",
+  "commit": "d4cee0b9aaadc3e262e81a6d582f5b9cbcbcc5f5",
   "claim": "The owner of an app sets how long it may take to start (1 to 15 min) and its release command may run (1 to 30 min), and it has its time to start at every start, not only on a deploy.",
   "metrics": [
     {
@@ -72,6 +72,64 @@
       "n": 1,
       "where": "local",
       "source": "curl -X POST straight to the server. Before, 06bc8f3077: cut by the server at 59.8 s. After, 1fecb95a21: still open when curl gave up at 400 s, twice. One whose build took 300 s was answered 200 at 301.8 s"
+    },
+    {
+      "name": "time from the wake to a restart, of a well app with one bad answer before a sleep that the monitor did not see",
+      "unit": "s",
+      "before": 5,
+      "after": 55,
+      "n": 1,
+      "where": "local",
+      "source": "A script over the public API on 2 January 2027: a control plane at d4cee0b9aa and a real host agent of their own in a throwaway machine, nginx in a VM that sleeps and wakes. The monitor made no pass from before the sleep of 150 s until after the wake. It had answered badly for 12 s before it slept, and did so after. Before: the control plane of main 77b64e608c"
+    },
+    {
+      "name": "restarts of that app when it is well again 25 s after the monitor looks at it",
+      "unit": "restarts",
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "A script over the public API on 2 January 2027: a control plane at d4cee0b9aa and a real host agent of their own in a throwaway machine, nginx in a VM that sleeps and wakes. The same run"
+    },
+    {
+      "name": "time from the wake to a restart, of a well app with one bad answer before a sleep that the monitor saw",
+      "unit": "s",
+      "before": 68,
+      "after": 68,
+      "n": 1,
+      "where": "local",
+      "source": "A script over the public API on 2 January 2027: a control plane at d4cee0b9aa and a real host agent of their own in a throwaway machine, nginx in a VM that sleeps and wakes. Asleep for 120 s, with its memory. Before: the control plane of main 77b64e608c"
+    },
+    {
+      "name": "restarts of an app that needs 150 s to start and was put to sleep three times on the way",
+      "unit": "restarts",
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "A script over the public API on 2 January 2027: a control plane at d4cee0b9aa and a real host agent of their own in a throwaway machine, nginx in a VM that sleeps and wakes. Each sleep 90 s, with its memory, after 35 s awake. Well after 150 s awake"
+    },
+    {
+      "name": "the same with three sleeps and wakes that the monitor did not see",
+      "unit": "restarts",
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "A script over the public API on 2 January 2027: a control plane at d4cee0b9aa and a real host agent of their own in a throwaway machine, nginx in a VM that sleeps and wakes. The pass was off from 11 s before each sleep of 90 s until 3 s after the wake, at about 30, 60 and 90 s awake. Well after 151 s awake"
+    },
+    {
+      "name": "time awake until the one restart of an app that never gets well and was put to sleep three times as it started",
+      "unit": "s",
+      "after": 206,
+      "n": 1,
+      "where": "local",
+      "source": "A script over the public API on 2 January 2027: a control plane at d4cee0b9aa and a real host agent of their own in a throwaway machine, nginx in a VM that sleeps and wakes. It has 180 s. The time between the last look before a sleep and the wake is not counted, and it is looked at every 10 s"
+    },
+    {
+      "name": "restarts of an app with one bad answer, woken without its memory, that needs 100 s to start",
+      "unit": "restarts",
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "A script over the public API on 2 January 2027: a control plane at d4cee0b9aa and a real host agent of their own in a throwaway machine, nginx in a VM that sleeps and wakes. The control: well after 107 s awake"
     }
   ],
   "tests": [
@@ -89,7 +147,7 @@
       "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55981/q bun test src/apps/limits.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the monitor of 0e46111ff7 the test of short wakes fails, as an app never well gets its full time at each short wake; also when the time asleep counts, or a wake without memory does not begin it anew. With 60 s for an app with no limit set: 3 fail"
+      "without_change": "with the monitor.ts of 260003c25e the test of a well app fails: restarted at its first look after the wake. Without the time asleep taken off, the test of an app that was never well fails. With 60 s for an app with no limit set: 3 fail"
     },
     {
       "id": "apps/api/src/api/apps.limits.int.test.ts",
@@ -97,7 +155,7 @@
       "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55981/q bun test src/api/apps.limits.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "one test fails with each of these taken out: the limits in NOT_IN_RELEASE, the idle time set anew while a request waits, the field in the hint of a failed health command"
+      "without_change": "fails without wait_ms, and with a wait_ms that does not go by the limits of the release. One test fails with each of these taken out: the limits in NOT_IN_RELEASE, the idle time set anew while a request waits, the field in the hint of a failed health command"
     },
     {
       "id": "packages/sdk-ts/test/apps-wait.test.ts",
@@ -105,7 +163,7 @@
       "command": "cd packages/sdk-ts && bun test test/apps-wait.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the apps.ts of 0e46111ff7: 8 of 9 fail; the change is sent with ?wait_for_state=live and the release is never read"
+      "without_change": "with the apps.ts of 260003c25e 3 of 10 fail: the wait goes by the settings of the app, an abort in the last read is a success, and an answer without an app is taken. With that of 0e46111ff7, 8 of the 9 there were then fail"
     },
     {
       "id": "packages/mcp/test/appTimeLimits.test.ts",
@@ -163,16 +221,16 @@
       "why": "it was asked for through the sandbox API; the host and the monitor then take the same path as for any start without memory"
     },
     {
-      "what": "real VMs at the head of this pull request",
-      "why": "they ran at 7b75412b52 and before, as each number says; what changed in the monitor after is the time of an app that was never well and wakes with its memory, covered by limits.int.test.ts on a real Postgres"
-    },
-    {
       "what": "the dashboard in a browser against a real API",
       "why": "its tests answer for the API"
     },
     {
       "what": "pre-prod gate run on this head",
       "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "the crash, the two long starts and the live check on real VMs at the head",
+      "why": "they ran at 7b75412b52 and before, as each number says; what runs at d4cee0b9aa on real VMs is every case of an app that sleeps and wakes"
     }
   ],
   "rollback": "Revert the merge. No migration. Limits that are stored stay stored and are still used by the server part that was on main before."
