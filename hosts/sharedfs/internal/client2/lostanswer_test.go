@@ -156,8 +156,8 @@ func TestASaveWithoutAnAnswerIsNotDoneTwice(t *testing.T) {
 
 // A save went out and had no answer, its close failed, and nobody has the file open
 // there any more. The save had never arrived. It is not done later by itself: that
-// would undo what the other mount has saved meanwhile. It stays unsaved, until a
-// program there saves the file again.
+// would undo what the other mount has saved meanwhile. It is given up, and the mount
+// reads the other's (lateclose.go).
 func TestASaveOfAClosedFileIsNotDoneLate(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -225,8 +225,8 @@ func TestASaveOfAClosedFileIsNotDoneLate(t *testing.T) {
 					t.Fatal("nobody asks what became of it")
 				}
 			}
-			if !starts(a, "here") {
-				t.Error("the mount has dropped what it could not save")
+			if !starts(a, "there") {
+				t.Error("the mount does not read what the other one has saved")
 			}
 			if errno := program(a, "anew"); errno != 0 || !starts(b, "anew") {
 				t.Errorf("the next program's save: %v", errno)

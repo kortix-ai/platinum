@@ -295,6 +295,9 @@ func (fd *fileData) fillAll() error {
 // ones. errMergeOff: metad refused merge publishes, nothing done (the caller
 // publishes the classic way). fd.mu held.
 func (fd *fileData) publishMerge() syscall.Errno {
+	if fd.c.pubFault() {
+		return syscall.EIO // as in publishOnce
+	}
 	start := fd.wseq
 	for {
 		var idx []int

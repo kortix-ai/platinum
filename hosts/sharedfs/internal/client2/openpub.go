@@ -19,7 +19,7 @@ import "time"
 // its file is closed by then: metad remembers for a limited time only what it did
 // (metad TrimOps). Nobody waits for the answer of a closed file, so each time it
 // does not come the next try waits longer. Of such a file nothing else is saved
-// here: another mount may have saved it since (unsure.go).
+// here: another mount may have saved it since (lateclose.go).
 
 const (
 	openPubAfter     = 2 * time.Second
