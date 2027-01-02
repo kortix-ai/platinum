@@ -12,7 +12,7 @@ import { dockerfileOf, exposedPort, isFolder, isFolderHere, mustBeFolder, mustBe
 import { APP_FILE, readAppFile } from './appConfig';
 import { appLogTarget } from './appLogTarget';
 import { orNoProjects, project } from './appProject';
-import { changesTo, checkSettings, entriesOf, isProtected, parseEnv, pathNeedsPort, settingsOf, settingsOfExisting, type EnvIn, type Mounts } from './appSettings';
+import { changesTo, checkSettings, entriesOf, isProtected, parseEnv, pathNeedsPort, settingsOf, settingsOfExisting, settleReplicas, type EnvIn, type Mounts } from './appSettings';
 import { envFileOf, setFrom } from './appEnvFile';
 
 // Flags are read strictly here (../flags.ts): each command takes what its `args` declare and refuses anything else.
@@ -110,7 +110,10 @@ const WAIT_ARG = { wait: { type: 'boolean', description: 'Follow the build and w
 
 const SLEEP_ARG = { 'sleep-after': { type: 'string', description: 'Sleep after this many idle minutes (1-1440; 0: always on); the next request wakes it' } } as const;
 const WATCH_ARG = { 'watch-path': { type: 'string', repeatable: true, description: 'With --repo: a folder or file, from the top of the repository, that a push has to change to be deployed. Repeatable (at most 20). None: every push deploys' } } as const;
-const REPLICAS_ARG = { replicas: { type: 'string', description: 'How many VMs run the app (1-10), each of its whole size and billed as one' } } as const;
+const REPLICAS_ARG = {
+  replicas: { type: 'string', description: 'How many VMs run the app (1-10), each of its whole size and billed as one; or a range such as 1-5: as many as its CPU load needs' },
+  'replicas-cpu': { type: 'string', description: 'With a range of --replicas: the CPU load, in percent, to stay under (10-90, default 70)' },
+} as const;
 const VOLUME_ARG = { volume: { type: 'string', alias: 'v', repeatable: true, description: 'Mount a volume: NAME:/mount[:ro][:subdir=/path]. Repeatable. Writing needs a shared volume' } } as const;
 const ENV_FILE_ARGS = {
   'env-file': { type: 'string', description: 'A .env file: every variable in it is set, each as a secret. A flag that sets the same one wins' },
@@ -137,7 +140,7 @@ const RUNTIME_ARGS = {
 /** Settings that came later, and what an API from before one does not support. */
 const LATER = [
   ['release_cmd', 'release commands'], ['start_cmd', 'start commands'], ['ports', 'an extra port'], ['health_cmd', 'health commands'],
-  ['start_timeout_minutes', '--start-timeout'], ['release_timeout_minutes', '--release-timeout'],
+  ['start_timeout_minutes', '--start-timeout'], ['release_timeout_minutes', '--release-timeout'], ['autoscale', 'a range of --replicas'],
 ] as const;
 /** The address of each port beside the main one. */
 const sayPorts = (ctx: Ctx, app: { port_urls?: Record<string, string> } | null | undefined): void => {
@@ -150,13 +153,18 @@ const sayPorts = (ctx: Ctx, app: { port_urls?: Record<string, string> } | null |
  * An app with an access rule or a setting of LATER is created empty, and `source`
  * is not even called before the answer shows it: an API from before one ignores it,
  * and would put the app online for anyone, without its migration, running something
- * else, without its other address, giving up on it too early, or restarting it for want of an answer over HTTP. An app
+ * else, without its other address, on one VM for good, giving up on it too early, or restarting it for want of an answer over HTTP. An app
  * whose first release could not be queued is deleted again; it never ran.
  *
- * One with no port is made in one request: only a server that knows all of these takes it.
+ * One with no port is made in one request: only a server that knows all of these but the range takes it.
  */
 async function createApp(ctx: Ctx, settings: Record<string, unknown>, source: () => Promise<unknown>): Promise<any> {
-  if (settings.port === undefined || (settings.access_secret === undefined && LATER.every(([k]) => settings[k] === undefined))) return ctx.client.post('/v1/apps', { ...settings, source: await source() });
+  settleReplicas(settings, null);
+  if (settings.port === undefined || (settings.access_secret === undefined && LATER.every(([k]) => settings[k] === undefined))) {
+    const made = await ctx.client.post('/v1/apps', { ...settings, source: await source() });
+    if (settings.autoscale && !made.autoscale) note(ctx, paint.yellow('•') + ' this server does not support a range of --replicas: the app runs on one VM');
+    return made;
+  }
   const app = await ctx.client.post('/v1/apps', settings);
   try {
     if (settings.access_secret !== undefined && (app.access_mode !== settings.access_mode || app.has_access_secret !== true)) {
@@ -218,7 +226,7 @@ const create = defineCommand({
     render(r, ctx.output);
   }),
 });
-const FOLDER_ONLY = ['port', 'health-path', 'health-cmd', 'env', 'secret', 'env-file', 'plain', 'build-env', 'release-cmd', 'start-cmd', 'extra-port', 'start-timeout', 'release-timeout', 'cpu', 'ram', 'replicas', 'sleep-after', 'volume', 'access', 'access-secret'] as const;
+const FOLDER_ONLY = ['port', 'health-path', 'health-cmd', 'env', 'secret', 'env-file', 'plain', 'build-env', 'release-cmd', 'start-cmd', 'extra-port', 'start-timeout', 'release-timeout', 'cpu', 'ram', 'replicas', 'replicas-cpu', 'sleep-after', 'volume', 'access', 'access-secret'] as const;
 
 /** The mounts as the API keeps them: a volume by its id, so that the same one given by name is no change. One that is not
  *  there is told before anything is uploaded. */
@@ -236,7 +244,7 @@ async function keptMounts(ctx: Ctx, mounts: Mounts, at: string): Promise<Mounts>
 }
 
 /** Options that configure a process: a static site runs none. */
-const NOT_STATIC = ['dockerfile', 'port', 'health-path', 'health-cmd', 'env-file', 'plain', 'env', 'secret', 'build-env', 'release-cmd', 'start-cmd', 'extra-port', 'start-timeout', 'release-timeout', 'cpu', 'ram', 'replicas', 'sleep-after', 'volume'] as const;
+const NOT_STATIC = ['dockerfile', 'port', 'health-path', 'health-cmd', 'env-file', 'plain', 'env', 'secret', 'build-env', 'release-cmd', 'start-cmd', 'extra-port', 'start-timeout', 'release-timeout', 'cpu', 'ram', 'replicas', 'replicas-cpu', 'sleep-after', 'volume'] as const;
 /** The API asks an app for a port until it has a source that needs none. */
 const UNUSED_PORT = 80;
 /** What an app deploys from, for a refusal to replace it. */
@@ -252,6 +260,8 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
   if (flags.spa && !flags.static) throw new CliError('--spa goes with --static', 'to serve this folder\'s files as a single-page app: --static --spa');
   mustBeFolder(dir);
   const file = readAppFile(dir), args: Record<string, any> = { ...file.args, ...flags };
+  // The file's percent goes with its range, not with a number a flag gives.
+  if (flags.replicas !== undefined && !flags.replicas.includes('-') && flags['replicas-cpu'] === undefined) delete args['replicas-cpu'];
   /** Where the file sets this, when no flag does. */
   const written = (flag: string) => (flags[flag] === undefined && !(flag === 'env' && (flags.secret || flags['env-file'])) ? file.at(flag) : '');
   const slug = args.app ?? slugOf(dir);
@@ -267,6 +277,7 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
   const app = (await allApps(ctx)).find((a: any) => a.slug === slug || (flags.app && a.id === flags.app));
   if (app) {
     settings = settingsOfExisting(args, file.env, fromFile);
+    settleReplicas(settings, app);
     // Left empty by a first deploy that was interrupted.
     const empty = app.source?.kind === 'image' && !app.source.image;
     // An app that deploys from elsewhere and only shares the folder's name is not replaced by accident. The file does
@@ -294,7 +305,7 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
     settings.access_secret = await promptHidden(paint.dim(`the ${settings.access_mode} that opens ${slug} (not echoed): `));
   }
   // All that will be sent; of an app that exists, what differs is.
-  const FLAG: Record<string, string> = { slug: 'app', health_path: 'health-path', health_cmd: 'health-cmd', ram_mb: 'ram', sleep_after_minutes: 'sleep-after', access_mode: 'access', volumes: 'volume', start_cmd: 'start-cmd', release_cmd: 'release-cmd', ports: 'extra-port', source: 'dockerfile', start_timeout_minutes: 'start-timeout', release_timeout_minutes: 'release-timeout' };
+  const FLAG: Record<string, string> = { slug: 'app', health_path: 'health-path', health_cmd: 'health-cmd', ram_mb: 'ram', sleep_after_minutes: 'sleep-after', access_mode: 'access', volumes: 'volume', start_cmd: 'start-cmd', release_cmd: 'release-cmd', ports: 'extra-port', autoscale: 'replicas', source: 'dockerfile', start_timeout_minutes: 'start-timeout', release_timeout_minutes: 'release-timeout' };
   const body = checkSettings(app ? { ...settings, source: from } : { slug, ...(port === undefined ? {} : { port }), ...settings, source: from }, (k) => written(FLAG[k] ?? k));
   if (!app && noPort) pathNeedsPort(body, written('health-path') || undefined);
   if (settings.volumes) settings.volumes = (body as Record<string, unknown>).volumes = await keptMounts(ctx, settings.volumes as Mounts, written('volume'));
@@ -438,7 +449,8 @@ const set = defineCommand({
     if (args['clear-image-login']) body.source = { kind: 'image', token: null };
     if (!Object.keys(body).length) throw new CliError('nothing to change', `give ${Object.keys(SET_ARGS).map((k) => `--${k}`).join(', ')}`);
     // Asked first: one from before one of these would save the rest of the edit, and deploy it without.
-    const later = LATER.filter(([k]) => k in body), app = later.length ? await ctx.client.get(`/v1/apps/${args.id}`) : null;
+    const later = LATER.filter(([k]) => k in body), app = later.length || 'replicas' in body ? await ctx.client.get(`/v1/apps/${args.id}`) : null;
+    settleReplicas(body, app);
     for (const [k, what] of later) if (app[k] === undefined) throw new CliError(`this server does not support ${what}, so nothing was changed`, 'update the server');
     const r = await ctx.client.patch(`/v1/apps/${args.id}`, body).catch((e) => {
       // One from before asks for the image, and refuses the whole edit.
@@ -454,7 +466,7 @@ const set = defineCommand({
     if (body.volumes && r?.source?.kind === 'git') note(ctx, paint.yellow('•') + ` if this changed the mounts, the push webhook has a new secret: \`pt app get ${args.id}\` shows it, and the repository's webhook needs it`);
     if (body.ports) sayPorts(ctx, r);
     if (r?.redeploy_queued) return queued(ctx, args, args.id, r.deployment, 'saved, deploying');
-    const now = Object.keys(body).every((k) => ['name', 'project_id', 'replicas', 'sleep_after_minutes', 'watch_paths', 'access_mode', 'access_secret'].includes(k));
+    const now = Object.keys(body).every((k) => ['name', 'project_id', 'replicas', 'autoscale', 'sleep_after_minutes', 'watch_paths', 'access_mode', 'access_secret'].includes(k));
     note(ctx, paint.green('✓') + (now ? ' saved; no redeploy needed' : ' saved; it takes effect with the next deploy'));
     if ('project_id' in body) note(ctx, paint.dim('  the variables a project shares come and go with the next deploy'));
     // A stopped app neither sleeps nor wakes on a request until it is started.

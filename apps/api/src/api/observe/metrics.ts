@@ -60,7 +60,7 @@ async function recent(app: AppRow, range: '1h' | '24h', signal: AbortSignal): Pr
   ]);
   const step_s = RANGES[range][1], disks = new Map(steps.map((s) => [s.t_s, s]));
   return {
-    points: metricPoints(rt?.points ?? [], range, Math.floor(Date.now() / 1000)).map((p) => {
+    points: metricPoints(rt?.points ?? [], range, Math.floor(Date.now() / 1000)).map(({ cpu_missing: _, ...p }) => {
       // Of the same minute, or quarter of an hour, or not known: an older one says nothing about this one.
       const d = disks.get(Math.floor(p.t / step_s) * step_s);
       return { ...p, disk_used_mb: d?.disk_most ?? null, disk_limit_mb: d?.disk_most_of ?? null };
