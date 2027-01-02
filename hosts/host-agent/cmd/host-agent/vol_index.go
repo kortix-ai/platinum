@@ -565,6 +565,9 @@ func (a *volAdopter) op(op volimg.EntryOp) {
 	if len(a.byPath) == 0 {
 		return
 	}
+	// A file that only reads like a record's path settles nothing: the removal
+	// that the record is of can be in a later save. What a sync brings has the
+	// record's name as it is.
 	path := volimg.RecordPath(op.Path)
 	if op.Entry != nil {
 		path = op.Entry.Path

@@ -710,6 +710,8 @@ export async function givenRemovedCopies(tx: Tx, volumeId: string, mountId: stri
   if (rest.length && given.driveLogReadSeq != null) {
     // Versions the change log handed this writer: a row at the path with
     // that version, at or before its read mark (volume_drive_log_path_idx).
+    // The log's paths are the volume's, and a sub_path mount's are not: the
+    // log is never applied to one (fanOutLogApply), so it has nothing here.
     const logged = await tx.execute(sql`
       SELECT DISTINCT l.path, l.vid FROM volume_drive_log l
         JOIN jsonb_to_recordset(${JSON.stringify(rest)}::jsonb) AS t(path text, vid text) ON l.path = t.path AND l.vid = t.vid

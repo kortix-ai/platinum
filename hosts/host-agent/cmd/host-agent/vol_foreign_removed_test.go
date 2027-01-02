@@ -275,4 +275,9 @@ func TestVolForeignRemovedNames(t *testing.T) {
 	if got := volAdoptOps(del("bad\xff"), gone("bad\uFFFD"), nil); !slices.Equal(got, []string{"bad\uFFFD"}) {
 		t.Errorf("settled %q", got)
 	}
+	// Another file that reads the same does not: the removal is still to come.
+	made := []volimg.EntryOp{{Path: "bad\xff", Entry: &volimg.Entry{Path: "bad\xff", Type: volimg.TypeFile}}}
+	if got := volAdoptOps(made, gone("bad\uFFFD"), nil); len(got) > 0 {
+		t.Errorf("settled %q by another file", got)
+	}
 }
