@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // Merge reasons (contract 4.1 CommitResult).
@@ -911,14 +912,29 @@ func conflictBase(name string) (stem, ext string) {
 	}
 }
 
+// ConflictCopyName is the path of the copy of p that label ("conflict
+// 2026-09-27 1412") names, with room bytes left for what is put after it.
+func ConflictCopyName(p, label string, room int) string {
+	stem, ext := conflictBase(BaseOf(p))
+	suffix := " (" + label + ")" + ext
+	// Shorten the stem, never the suffix: the suffix is what makes the name
+	// unique. Between characters: half of one does not come through JSON.
+	if over := len(stem) + len(suffix) + room - 255; over > 0 {
+		n := max(len(stem)-over, 0)
+		for k := 0; k < utf8.UTFMax-1 && n > 0 && !utf8.RuneStart(stem[n]); k++ {
+			n--
+		}
+		stem = stem[:n]
+	}
+	return Join(ParentOf(p), stem+suffix)
+}
+
 // conflictCopyPath names the copy of a conflicting file: "notes (conflict
 // 2026-09-27 1412).md" next to the original, dated by the version's commit
 // (so a rerun picks the same name), numbered when that name is taken, and
 // never nested. With sidecars (a SQLite database's), the name plus each
 // suffix must be free too.
 func conflictCopyPath(ctx context.Context, h *HeadView, p string, vid [16]byte, sidecars []string) (cp string, err error) {
-	dir := ParentOf(p)
-	stem, ext := conflictBase(BaseOf(p))
 	tag := conflictTag(vid)
 	for n := 1; ; n++ {
 		label := "conflict " + tag
@@ -934,14 +950,7 @@ func conflictCopyPath(ctx context.Context, h *HeadView, p string, vid [16]byte, 
 		case n > 1:
 			label += fmt.Sprintf(" %d", n)
 		}
-		suffix := " (" + label + ")" + ext
-		// Shorten the stem, never the suffix: the suffix is what makes the
-		// name unique.
-		st := stem
-		if over := len(st) + len(suffix) + maxLen(sidecars) - 255; over > 0 {
-			st = st[:max(len(st)-over, 0)]
-		}
-		cp = Join(dir, st+suffix)
+		cp = ConflictCopyName(p, label, maxLen(sidecars))
 		if cp == p {
 			// p is itself a copy carrying this name: its copy needs another.
 			continue

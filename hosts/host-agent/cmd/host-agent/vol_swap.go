@@ -63,6 +63,18 @@ func (h *volHeld) take(hold func(time.Duration) error, d time.Duration) error {
 // extend notes that vold was asked at at for d, and gave it.
 func (h *volHeld) extend(at int64, d time.Duration) { h.until.Store(at + int64(d)) }
 
+// unanswered reports whether err says that the agent was asked and did not
+// answer, and notes it: the hold is not given up before it lapses.
+func (h *volHeld) unanswered(err error) bool {
+	if err == nil || errors.Is(err, errVolNotAsked) {
+		return false
+	}
+	if h != nil {
+		h.unsure.Store(true)
+	}
+	return true
+}
+
 // left is how long a call that starts now may take. nil: under no hold.
 func (h *volHeld) left() time.Duration {
 	if h == nil {
@@ -159,7 +171,7 @@ func (g volGuestFS) swapFiles(ctx context.Context, files []volSwapReq) ([]volSwa
 		part := files[i:min(i+volSyncChunkFiles, len(files))]
 		for j := range part {
 			at := volSwapStateOf(g.mountID, part[j].Path).busySince
-			part[j].Force = !at.IsZero() && time.Since(at) >= volSwapBusyFor
+			part[j].Force = !g.leaveOpen && !at.IsZero() && time.Since(at) >= volSwapBusyFor
 		}
 		r, err := g.swapCall(ctx, volGuestFileReq{Op: "swap_files", Swaps: part, Label: volSwapLabel()})
 		if err != nil {
@@ -188,13 +200,10 @@ func (g volGuestFS) swapCall(ctx context.Context, req volGuestFileReq) (volGuest
 	ctx, cancel := context.WithTimeout(ctx, g.held.left())
 	defer cancel()
 	r, err := g.call(ctx, req, nil, volSwapTimeout)
-	if err != nil && !errors.Is(err, errVolNotAsked) {
+	if g.held.unanswered(err) {
 		// The agent may have ended half way: the next sync looks for what
 		// it left (volSweepTempsDue).
 		volTempSwept.Delete(g.mountID)
-		if g.held != nil {
-			g.held.unsure.Store(true)
-		}
 	}
 	return r, err
 }
