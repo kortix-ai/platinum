@@ -154,7 +154,7 @@ test('only a host whose agent advertises cpuBurstV bakes or is sent a burst capt
   expect(abort.indexOf('if (isBurstCapture(cfg)) {')).toBeGreaterThan(-1);
   expect(abort.indexOf('if (isBurstCapture(cfg)) {')).toBeLessThan(abort.indexOf("set({ capture: 'none'"));
   const hosts = readFileSync(join(import.meta.dir, 'api', 'hosts.ts'), 'utf8');
-  const reg = hosts.slice(hosts.indexOf('const registrationMetadataUpdate'), hosts.indexOf('const registrationMetadataUpdate') + 400);
+  const reg = hosts.slice(hosts.indexOf('const registrationMetadataUpdate')).split(';\n')[0]!; // the statement, however long
   expect(reg.match(/- 'cpuBurstV'/g)?.length).toBe(2);
 });
 

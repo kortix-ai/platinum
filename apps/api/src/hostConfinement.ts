@@ -65,6 +65,8 @@ const ALLOWED: Route[] = [
   // The login of the image this host is pulling for an app (apps/imageLogin.ts). Pinned to the caller by hostSelfGuard,
   // and to a build it runs.
   'POST /internal/hosts/:hostId/build-login',
+  // Where this host puts the site it built for an app (apps/siteFolder.ts). The same two pins.
+  'POST /internal/hosts/:hostId/build-folder',
   // Snapshot/CAS bookkeeping for sandboxes this host holds.
   'POST /internal/hosts/:hostId/sandboxes/:sandboxId/snap-refs',
   'POST /internal/hosts/:hostId/sandboxes/:sandboxId/replica-arrived',

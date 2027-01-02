@@ -40,8 +40,8 @@ describe('build host liveness tiers', () => {
   });
 });
 
-test('register drops railpackV, ownStoreV, registryLoginV, repoTokenV and vmBuildV, so an agent rolled back below one is no longer sent the builds that need it', () => {
+test('register drops railpackV, ownStoreV, registryLoginV, repoTokenV, siteFolderV and vmBuildV, so an agent rolled back below one is no longer sent the builds that need it', () => {
   const src = readFileSync(join(import.meta.dir, 'api', 'hosts.ts'), 'utf8');
-  const reg = src.slice(src.indexOf('const registrationMetadataUpdate')).slice(0, 640);
-  for (const key of ['railpackV', 'ownStoreV', 'registryLoginV', 'repoTokenV', 'vmBuildV']) expect(reg.split(`- '${key}'`).length - 1, key).toBe(2);
+  const reg = src.slice(src.indexOf('const registrationMetadataUpdate')).split(';\n')[0]!; // the statement, however long
+  for (const key of ['railpackV', 'ownStoreV', 'registryLoginV', 'repoTokenV', 'siteFolderV', 'vmBuildV']) expect(reg.split(`- '${key}'`).length - 1, key).toBe(2);
 });

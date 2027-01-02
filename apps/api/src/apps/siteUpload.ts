@@ -2,6 +2,7 @@
 //
 //   upload   POST /v1/apps/static/presign hands out a PUT URL for
 //            static-bundles/<org>/<ulid>.tar.gz; the client puts the folder there.
+//            Or a host does, with a site it built (apps/siteFolder.ts).
 //   unpack   the deploy worker reads it once (unpackSite) into a new site
 //            (apps/siteStore.ts): every regular file checked, hashed, stored.
 //   expire   an upload is deleted a day after it was handed out, deployed or not
@@ -75,6 +76,8 @@ const uploadOf = (key: string): string => key.replace(/\.refused$/, '.tar.gz');
 
 /** Where `orgId` uploads a site. The org is in the key, so a key names who may deploy it. */
 export const uploadKey = (orgId: string, id: string = ulid()): string => `${orgUploadsPrefix(orgId)}${id}.tar.gz`;
+/** Where the build of a release puts the site it made of a repository (apps/siteFolder.ts): its own key, whichever try it is. */
+export const builtKey = (d: { orgId: string; id: string }): string => uploadKey(d.orgId, d.id.slice('dpl_'.length));
 export const uploadKeyField = () =>
   z.string().min(1).max(256).regex(UPLOAD_RE, 'must be a key from POST /v1/apps/static/presign');
 
@@ -103,8 +106,8 @@ export async function sweepUploads(now = Date.now()): Promise<number> {
     const page = await st.list(UPLOADS, { after });
     const old = page.keys.filter((k) => bornBefore(k, now - ABANDONED_MS));
     if (old.length) {
-      const wanted = new Set((await db.execute(sql`SELECT source->>'bundle_s3_key' AS key FROM app_deployments
-        WHERE status IN ('queued', 'building', 'checking') AND source->>'kind' = 'static'`) as any[]).map((r) => r.key));
+      const wanted = new Set((await db.execute(sql`SELECT id, org_id AS "orgId", source->>'bundle_s3_key' AS key FROM app_deployments
+        WHERE status IN ('queued', 'building', 'booting', 'checking') AND (source->>'kind' = 'static' OR source ? 'static_dir')`) as any[]).map((r) => r.key ?? builtKey(r)));
       for (const k of old) {
         if (wanted.has(uploadOf(k))) continue;
         try {

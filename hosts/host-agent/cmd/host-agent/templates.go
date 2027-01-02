@@ -732,7 +732,7 @@ func buildTemplateFromContext(ctx context.Context, templateID, cacheScope, name,
 	}
 	if err := missingDockerfile(dfPath, df, "the uploaded context"); err != nil {
 		if railpack != nil { // an app's folder (build_railpack.go)
-			return bakeWithRailpack(railpack, store, templateID, name, work, ctxDir, "", env, sizeMb, maxSizeMb, rootfsPath, "", sink)
+			return bakeWithRailpack(railpack, store, templateID, name, work, ctxDir, "", env, nil, sizeMb, maxSizeMb, rootfsPath, "", sink)
 		}
 		return err.Error(), err
 	}
@@ -873,7 +873,7 @@ func missingDockerfile(dfPath, name, where string) error {
 // nixpacks (framework auto-detect → generated Dockerfile), or for an app to
 // Railpack (build_railpack.go). Everything from the podman build onward is identical to from-context. No S3 needed to BUILD (the
 // CAS chunk-upload afterwards still needs S3, same as every other build path).
-func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, repo, ref, commit, subdir, dockerfile string, repoTok repoToken, railpack *railpackBuild, store *buildStore, env buildEnv, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
+func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, repo, ref, commit, subdir, dockerfile string, repoTok repoToken, site *siteFolder, railpack *railpackBuild, store *buildStore, env buildEnv, sizeMb, maxSizeMb int, rootfsPath string) (string, error) {
 	if railpack != nil && (dockerfile == railpackFence || dockerfile == railpackTrialFence) {
 		dockerfile = ""
 	}
@@ -925,6 +925,16 @@ func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, rep
 	repoDir := filepath.Join(work, "repo")
 	sink := buildLogSink(templateID)
 	logs := redact("---- git clone (" + repo + ") ----\n") // a token can be in the URL itself
+	var keep func(tag, logs string) (string, error)        // instead of making a template
+	if site != nil {
+		keep = func(tag, logs string) (string, error) {
+			said, err := site.keep(asking, templateID, tag, work, store, siteSecrets(env, token), sink)
+			if logs += said; len(logs) > 32*1024 {
+				logs = "…(truncated)…\n" + logs[len(logs)-32*1024:]
+			}
+			return logs, err
+		}
+	}
 	for _, args := range gitSourceCommands(repo, ref, commit, repoDir) {
 		ccmd := lowPrioBuildCommand(args...)
 		ccmd.Env = append(ccmd.Env, cloneEnv...)
@@ -978,7 +988,7 @@ func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, rep
 	if _, serr := os.Stat(dfPath); serr != nil {
 		// An app's: Railpack builds it or nothing does (build_railpack.go).
 		if railpack != nil {
-			return bakeWithRailpack(railpack, store, templateID, name, work, repoDir, subdir, env, sizeMb, maxSizeMb, rootfsPath, logs, sink)
+			return bakeWithRailpack(railpack, store, templateID, name, work, repoDir, subdir, env, keep, sizeMb, maxSizeMb, rootfsPath, logs, sink)
 		}
 		nixpacks, nerr := exec.LookPath("nixpacks")
 		if nerr != nil {
@@ -1059,20 +1069,27 @@ func buildTemplateFromGit(ctx context.Context, templateID, cacheScope, name, rep
 		return logs, podmanBuildError(berr, logs)
 	}
 
+	if keep != nil {
+		return keep(localTag, logs)
+	}
 	return bakeGitImage(store, templateID, localTag, name, sizeMb, maxSizeMb, rootfsPath, logs, sink)
 }
 
 // bakeWithRailpack is the rest of the build of an app at dir/subdir that has no
-// Dockerfile. logs is the build's log so far.
-func bakeWithRailpack(railpack *railpackBuild, store *buildStore, templateID, name, work, dir, subdir string, env buildEnv, sizeMb, maxSizeMb int, rootfsPath, logs string, sink func([]byte)) (string, error) {
+// Dockerfile. logs is the build's log so far. keep is what a build does with its image
+// that makes no template of it, else nil.
+func bakeWithRailpack(railpack *railpackBuild, store *buildStore, templateID, name, work, dir, subdir string, env buildEnv, keep func(tag, logs string) (string, error), sizeMb, maxSizeMb int, rootfsPath, logs string, sink func([]byte)) (string, error) {
 	tag := localBuildTag(name)
-	rlogs, err := buildWithRailpack(railpack, templateID, work, dir, subdir, tag, env, store, sink)
+	rlogs, err := buildWithRailpack(railpack, templateID, work, dir, subdir, tag, env, store, keep != nil, sink)
 	logs += rlogs
 	if err != nil {
 		if len(logs) > 32*1024 {
 			logs = logs[len(logs)-32*1024:]
 		}
 		return logs, err
+	}
+	if keep != nil {
+		return keep(tag, logs)
 	}
 	return bakeGitImage(store, templateID, tag, name, sizeMb, maxSizeMb, rootfsPath, logs, sink)
 }
