@@ -20,7 +20,7 @@ import { capsEvidenceTemplate, endGhostUnflushed, ensureSubimage, HOST_LOST_ERRO
 const TEMPLATE_LACKS_VOL = 'template_lacks_volume_support';
 import { recordEmptyImage, splitOverwritten } from './service';
 import { appliedKey, headKey, mountKey, notifyVol, subimageKey, waitUntil } from './events';
-import { fenceSql, guardedMountUpdate, type MountState } from './volumeMountState';
+import { fenceSql, guardedMountUpdate, type MountFence, type MountState } from './volumeMountState';
 import { hostReportedMetaFlushed, loadMetaBody, MetaRejected, META_INLINE_MAX_BYTES, META_INLINE_MAX_ENTRIES, META_KINDS, sha256Hex, verifyInlineMeta, type MetaKind } from './meta';
 import { blocksFlushed, blocksFlushedUnscoped, onFlushL2Complete, PENDING_BLOCKS_MAX, settleFlushed } from './fastack';
 import { clearSubCurrent, scheduleFolderSync, scheduleMountSync } from './driveSync';
@@ -1620,13 +1620,15 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
           const [got] = await mountedByCompletion(db, cmd, body, null);
           await afterMountedByCompletion(mountId, got);
         } else {
-          // Only the device this command was to attach: a stop and a start
-          // since then gave the row a newer one, on this host or another.
-          const tried = { hostId: cmd.hostId, generation: p.mount.generation };
+          // Only while the row still waits for this command: a stop parked it
+          // for the next start, or a start since then gave it a newer device,
+          // on this host or another. A host marked lost meanwhile took the
+          // waiting row to lost, and its answer still ends the attempt.
+          const tried: MountFence = { hostId: cmd.hostId, generation: p.mount.generation, commandId: cmd.id, state: ['pending', 'lost'] };
           if (!(await (await import('./optionalMounts')).holdAfterHostFailure(mountId, { code: r.code, error: body.errorMessage }, tried))) {
-            // A detach in flight owns the row: its own completion ends it.
+            // A detach in flight owns the row (its own state and command): its completion ends it.
             await db.update(volumeMounts).set({ state: 'failed', error: body.errorMessage ?? r.code ?? 'mount failed', unmountedAt: now, updatedAt: now })
-              .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt), ne(volumeMounts.state, 'unmounting'), ...fenceSql(tried)));
+              .where(and(eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt), ...fenceSql(tried)));
           }
         }
         if (body.status === 'done') await unmountUnwantedAttach(cmd, mountId);

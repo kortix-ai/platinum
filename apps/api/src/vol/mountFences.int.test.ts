@@ -210,6 +210,31 @@ dbTest('an attach that failed, written after the sandbox was stopped and started
   }
 });
 
+dbTest('an attach that failed, written once its mount stopped waiting for that attach, leaves the mount as it is, at the same host and generation too', async () => {
+  const { onVolCommandComplete } = await import('./hostApi');
+  const failed = { status: 'failed' as const, errorMessage: 'vold: open: no such device', result: { code: 'device_open_failed' } };
+  const { got, want }: Record<'got' | 'want', Record<string, unknown>> = { got: {}, want: {} };
+  for (const required of [false, true]) {
+    for (const [name, state, own, kept] of [
+      ['the host reported it mounted', 'mounted', true, true],
+      ['its sandbox was stopped', 'parked', true, true],
+      ['it waits for a later attach', 'pending', false, true],
+      ['its host was marked lost', 'lost', true, false],
+      ['it still waits', 'pending', true, false],
+    ] as const) {
+      const cmd = await makeHostCommand(pg, { hostId: hostA }, { op: 'volume.mount', status: 'failed' });
+      const later = own ? cmd : await makeHostCommand(pg, { hostId: hostA }, { op: 'volume.mount', status: 'in_progress' });
+      const m = await mountOn(state, { required, commandId: later });
+      await onVolCommandComplete({ id: cmd, op: 'volume.mount', hostId: hostA, sandboxId: m.sandboxId, payload: { sandboxId: m.sandboxId, mount: { mountId: m.id, generation: 3 } } }, failed, null);
+      const r = await row(m.id), h = await held(m.id);
+      got[`${name}, required ${required}`] = [r.state, r.command_id, r.unmounted_at !== null, h.retry_at !== null, h.error_code];
+      want[`${name}, required ${required}`] = kept ? [state, later, false, false, null]
+        : required ? ['failed', cmd, true, false, null] : ['pending', null, false, true, 'device_open_failed'];
+    }
+  }
+  expect(got).toEqual(want);
+});
+
 dbTest('a shared volume\'s attach that failed, written after the sandbox was stopped and started again, leaves the share its guest has', async () => {
   const { onSandboxState, reportMount, volMountsForCommand } = await import('./mounts');
   const { onVolCommandComplete } = await import('./hostApi');

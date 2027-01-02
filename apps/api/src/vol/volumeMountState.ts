@@ -78,8 +78,8 @@ export type MountFence = {
   generationAtMost?: number | null;
   /** The command the row must still name (an attach or a detach in flight). */
   commandId?: string | null;
-  /** The one state the row must still be in, for a write that names no from-states. */
-  state?: MountState;
+  /** The state (or one of the states) the row must still be in, for a write that names no from-states. */
+  state?: MountState | readonly MountState[];
 };
 
 /** The conditions of `fence`, for a WHERE. */
@@ -89,7 +89,7 @@ export function fenceSql(fence: MountFence): SQL[] {
   if (fence.generation !== undefined && fence.generation !== null) where.push(eq(volumeMounts.generation, fence.generation));
   if (fence.generationAtMost !== undefined && fence.generationAtMost !== null) where.push(lte(volumeMounts.generation, fence.generationAtMost));
   if (fence.commandId !== undefined) where.push(fence.commandId === null ? isNull(volumeMounts.commandId) : eq(volumeMounts.commandId, fence.commandId));
-  if (fence.state !== undefined) where.push(eq(volumeMounts.state, fence.state));
+  if (fence.state !== undefined) where.push(typeof fence.state === 'string' ? eq(volumeMounts.state, fence.state) : inArray(volumeMounts.state, [...fence.state]));
   return where;
 }
 
