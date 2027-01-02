@@ -76,25 +76,23 @@ func (f *file) gateEnter(ctx context.Context, h *hostFile, wait bool) syscall.Er
 }
 
 func (f *file) gateTry(h *hostFile) syscall.Errno {
-	r := f.n.s.rootGet()
-	defer r.put()
 	g := &f.n.gate
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	if f.cur.Load() != h {
 		return syscall.EBADF // closed meanwhile, and the lock would go with it
 	}
-	return f.gateTake(h, r)
+	return f.gateTake(h)
 }
 
 // gateRegain takes the gate for h, which is not f's host fd yet. turn is the one
 // that began with it, if one did.
-func (f *file) gateRegain(h *hostFile, r *rootRef) (turn uint64, errno syscall.Errno) {
+func (f *file) gateRegain(h *hostFile) (turn uint64, errno syscall.Errno) {
 	g := &f.n.gate
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	was := g.held
-	if errno = f.gateTake(h, r); errno == 0 && !was {
+	if errno = f.gateTake(h); errno == 0 && !was {
 		turn = g.turn
 	}
 	return turn, errno
@@ -108,22 +106,23 @@ func (g *shmGate) isClean(turn uint64) {
 	g.clean = max(g.clean, turn)
 }
 
-// gateTake makes f a user of the gate, which it takes on r if the guest does not
-// have it. g.mu is held.
-func (f *file) gateTake(h *hostFile, r *rootRef) syscall.Errno {
+// gateTake makes f a user of the gate, which it takes if the guest does not have
+// it, on the file that h is open on: a lock request holds h open, and a Reroot
+// waits for it, so it must not ask for the root, which waits for the Reroot.
+// g.mu is held.
+func (f *file) gateTake(h *hostFile) syscall.Errno {
 	g := &f.n.gate
 	if !g.held {
+		if f.id != f.n.id() {
+			return syscall.ESTALE // another file than the one the guest's others are on
+		}
 		fd := -1
-		errno := f.n.withFdAt(r, true, func(pfd int, st *syscall.Stat_t) syscall.Errno {
-			if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
-				return syscall.ESTALE
+		errno := h.withHostFd(func(hfd int) (errno syscall.Errno) {
+			var err error
+			if fd, err = unix.Open(procFd(hfd), unix.O_RDWR|unix.O_CLOEXEC, 0); err != nil {
+				errno = fs.ToErrno(err)
 			}
-			h, err := unix.Open(procFd(pfd), unix.O_RDWR|unix.O_CLOEXEC, 0)
-			if err != nil {
-				return fs.ToErrno(err)
-			}
-			fd = h
-			return 0
+			return errno
 		})
 		if errno != 0 {
 			return errno

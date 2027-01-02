@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -149,6 +150,37 @@ func TestALockLetGoUnderAProgram(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// The old mount cannot say what a file was like when its lock went: that does not
+// change, so the program hears of it at once.
+func TestALockOfAMountThatIsGoneIsLostAtOnce(t *testing.T) {
+	if ownNamespace(t) {
+		return
+	}
+	needFuse(t)
+	hub, g, a, b, _, fd := shmOnTwoMounts(t, Config{})
+	if err := unix.Flock(fd, unix.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	testLetGoHook.Store(g.sess, func() {
+		g.sess.lockMu.Lock()
+		defer g.sess.lockMu.Unlock()
+		for set := range g.sess.away {
+			set.bad = syscall.ENOTCONN // as from look
+		}
+	})
+	defer testLetGoHook.Delete(g.sess)
+	begin := time.Now()
+	if st, err := hub.Reroot(a, b, 5*time.Second); err != nil || st.Moved != 1 {
+		t.Errorf("reroot: %+v, %v", st, err)
+	}
+	if took := time.Since(begin); took > regainLimit/2 {
+		t.Errorf("the Reroot took %v", took)
+	}
+	if _, err := unix.Pwrite(fd, []byte("x"), 0); err != unix.EIO {
+		t.Errorf("the program's next write: %v, want %v", err, unix.EIO)
 	}
 }
 

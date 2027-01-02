@@ -384,7 +384,7 @@ func (set *awaySet) take(r *rootRef) taken {
 	}
 	for i, a := range set.files {
 		if on.errno == 0 && len(on.locks[i]) > 0 && a.f.n.isShm() && !set.s.opts.ReadOnly {
-			turns[i], on.errno = a.f.gateRegain(on.hs[i], r)
+			turns[i], on.errno = a.f.gateRegain(on.hs[i])
 		}
 		for _, l := range on.locks[i] {
 			if on.errno == 0 {
@@ -424,7 +424,7 @@ func (set *awaySet) decide(on taken, late bool) bool {
 		return true // the next guestIsBack
 	}
 	if on.errno != 0 {
-		if on.errno != syscall.ESTALE && !late {
+		if on.errno != syscall.ESTALE && set.bad == 0 && !late {
 			return false
 		}
 		set.endLocked(syscall.EIO)

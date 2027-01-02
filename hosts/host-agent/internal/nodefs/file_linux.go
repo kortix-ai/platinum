@@ -394,9 +394,6 @@ func (f *file) gate(ctx context.Context, h *hostFile, lk *fuse.FileLock, wait bo
 // gone by then.
 func (f *file) setlk(ctx context.Context, owner uint64, lk *fuse.FileLock, flags uint32, wait bool) syscall.Errno {
 	for {
-		if m := f.n.s.moving.Load(); m != nil {
-			<-m.open // gate would wait for it, and it for this op's end
-		}
 		h, done, errno := f.use()
 		if wait {
 			// A blocking lock does not hold off a Reroot (it may wait for
@@ -425,13 +422,15 @@ func (f *file) setlk(ctx context.Context, owner uint64, lk *fuse.FileLock, flags
 			continue
 		}
 		f.parks(ctx)
-		if errno != 0 {
+		// EBADF: the host fd closed before the lock was asked for on it.
+		closed := errno == syscall.EBADF && h != nil && f.cur.Load() != h
+		if errno != 0 && !closed {
 			// The relay would hold this answer, and every one behind it, for
 			// the notifications sent before it: hold it here instead.
 			f.n.s.settled(f.n.s.note(), time.Now().Add(lateNotes))
 			return errno
 		}
-		fresh := f.fresh(h, asked, time.Now().Add(dropLimit))
+		fresh := !closed && f.fresh(h, asked, time.Now().Add(dropLimit))
 		if !fresh && f.cur.Load() == h {
 			f.lose()
 			return syscall.ESTALE
