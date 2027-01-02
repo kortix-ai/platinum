@@ -482,6 +482,10 @@ dbTest('a stopped sandbox\'s exclusive mount that reads busy long after the stop
     [m] = await pg`SELECT state, error FROM volume_mounts WHERE id = ${mount}`;
     expect([m!.state, m!.error], status).toEqual([state, null]);
   }
+  // A backup of its files, still open, opens nothing.
+  await pg`UPDATE volume_mounts SET state = 'pending', updated_at = now() - interval '10 minutes' WHERE id = ${mount}`;
+  await pg`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status) VALUES (gen_random_uuid()::text, ${hostA}, ${sbx}, 'sandbox.backup', '{}', 'in_progress')`;
+  expect(await settleStrandedExclusiveMounts(sbx, { ask: async () => ({ known: false, onDisk: [] }) })).toBe('released');
 });
 
 /** A starting sandbox whose exclusive mount a start pointed at `host`, generation 2; `boot`: what became of that start's command. */
@@ -508,8 +512,10 @@ dbTest('a pending exclusive mount is released as lost when a host was handed its
       ['an earlier generation was', { picked: true, generation: 1 }, false],
       ['its boot was handed out', { picked: true }, true],
       ['its boot was handed out and queued again', { attempts: 1 }, true],
+      ['its boot is so old that its command is deleted', undefined, true],
     ] as const) {
       const m = await pointedAt(lost, {}, boot);
+      if (name.includes('so old')) await pg`UPDATE volume_mounts SET updated_at = now() - interval '8 days' WHERE id = ${m.mount}`;
       expect(await settleStrandedExclusiveMounts(m.sbx, { ask: async () => null }), name).toBe('released');
       const r = await m.now();
       expect([r.state, !!r.error?.startsWith('lost:'), r.losses?.length ?? 0], name).toEqual(['parked', told, told ? 1 : 0]);
