@@ -90,6 +90,8 @@ describe('apps: waitForLive', () => {
       [[{ status: 'checking' }], appView(), 20, /^release 2 \(dpl_2\) did not go live: checking: it was still under way after 20 minutes$/],
       // As long as this release may take, whatever its app is set to by now or whether that can be read.
       [[{ status: 'checking', wait_ms: 45 * 60_000 }], appView(), 45, /after 45 minutes$/],
+      // The longest there is.
+      [[{ status: 'checking', wait_ms: 57 * 60_000 }], appView(), 57, /after 57 minutes$/],
       [[{ status: 'checking', wait_ms: 45 * 60_000 }], json({ error: 'x' }, 500), 45, /after 45 minutes$/],
       [[{ status: 'checking', wait_ms: 20 * 60_000 }], appView({ start_timeout_minutes: 15, release_timeout_minutes: 30 }), 20, /after 20 minutes$/],
       // An API that does not say: the usual, also where it says no time at all.
