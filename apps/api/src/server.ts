@@ -15,7 +15,7 @@ import { Hono } from 'hono';
 import type { Server } from 'bun';
 import { authBodyLimit } from './auth/bodyLimit';
 import { jsonBodyCap } from './jsonBodyCap';
-import { isAdminCrossSiteRead, isPreviewCsrf, isPreviewTerminalHijack } from './auth/previewCsrf';
+import { isAdminCrossSiteRead, isForeignSocket, isPreviewCsrf } from './auth/previewCsrf';
 import { PLANTED_SESSION_HEADER, logPlantedSessionCookies, plantedSessionCookies, plantedSessionExpiry, type PlantedSessionCookies } from './auth/plantedSessionCookie';
 import { db, dbControl, sql, preflightDB, sqlControl, stallOverflowMetricsLines, startPoolFloor, startPoolMonitor } from './db/client';
 import { applyWarmCap, seedWarmFromSnapshot, warmSnapshotPath, writeWarmSnapshot, WARM_SNAPSHOT_EVERY_MS } from './db/warmOnOpen';
@@ -4513,26 +4513,26 @@ const server = Bun.serve(scopeServe({
       // an overload would surface as an unhandled rejection, not a retryable
       // status, and the dashboard terminal would look permanently broken.
       let auth: AuthCtx | null;
+      // The session opens a terminal from the dashboard's own pages only
+      // (auth/previewCsrf.ts): a WebSocket is outside CORS and this branch runs
+      // before authMiddleware. On any other page the cookie is not read, so a
+      // `?token=` there stands on its own and a junk one opens nothing.
+      const foreign = isForeignSocket(req.headers);
+      const token = url.searchParams.get('token');
       try {
-        auth = await authenticateRequest(
+        auth = (foreign ? null : await authenticateRequest(
           req.headers.get('authorization') ?? undefined,
           req.headers.get('cookie') ?? undefined,
           req,
-        ) ?? (url.searchParams.get('token') ? await authenticate(url.searchParams.get('token')!) : null);
+        )) ?? (token ? await authenticate(token) : null);
       } catch (e: any) {
         if (e instanceof AuthOverloadedError || e?.name === 'AuthOverloadedError') {
           return new Response('overloaded', { status: 503, headers: { 'retry-after': '1' } });
         }
         throw e;
       }
+      if (!auth && foreign) return new Response("forbidden: your session opens a terminal from the dashboard's own pages only", { status: 403 });
       if (!auth) return new Response('unauthorized', { status: 401 });
-      // A preview page riding the visitor's session cookie (auth/previewCsrf.ts):
-      // a WebSocket is outside CORS and this branch runs before authMiddleware.
-      // A `?token=` exempts nothing: the cookie is tried first, so a junk token
-      // would still ride the session.
-      if (isPreviewTerminalHijack(req.headers)) {
-        return new Response('forbidden: a sandbox preview cannot open a terminal with your session', { status: 403 });
-      }
       // Host confinement. This branch short-circuits BEFORE app.fetch(), so the
       // authMiddleware check never runs here — enforce it explicitly. A host
       // credential has no business opening an interactive PTY: /terminal is not

@@ -76,7 +76,7 @@ curl "$PT_API_URL/v1/sandboxes/$ID/terminal" -H "Authorization: Bearer $PT_TOKEN
 # {"error":"use websocket upgrade","code":"upgrade_required"}
 ```
 
-Send the key in the `Authorization` header. A browser cannot set headers on a WebSocket, so it can pass `?token=` in the URL instead. Only this route accepts `?token=`. A scoped key needs `sandboxes:write`.
+Send the key in the `Authorization` header. A browser cannot set headers on a WebSocket, so it can pass `?token=` in the URL instead. Only this route accepts `?token=`. A signed-in browser session opens a terminal only from the dashboard's own pages. A scoped key needs `sandboxes:write`.
 
 The shell opens at 80×24 and cannot be resized. It ends when the socket closes, and the socket closes when the shell exits. For a terminal that resizes and survives a reconnect, start a [managed process](processes.md#choose-pipes-or-a-pty) with `pty: true`.
 

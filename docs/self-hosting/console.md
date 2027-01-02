@@ -103,7 +103,7 @@ Google and GitHub sign-in appear when `GOOGLE_CLIENT_*` or `GITHUB_CLIENT_*` is 
 | Symptom | Fix |
 |---|---|
 | Sign-in fails with an origin error | Set `PT_PUBLIC_APP_ORIGIN` to the exact origin in the address bar, or add it to `PT_AUTH_TRUSTED_ORIGINS`. |
-| The terminal never connects | Set `PT_COOKIE_DOMAIN` to the parent domain of the console and the API. |
+| The terminal never connects | Set `PT_COOKIE_DOMAIN` to the parent domain of the console and the API. Its origin must also be `PT_PUBLIC_APP_ORIGIN` or in `PT_AUTH_TRUSTED_ORIGINS`, as for sign-in. |
 | No verification email | Set an email provider. Without one, the server logs `[email] no provider configured` and sends nothing. |
 
 ## Turn off the console

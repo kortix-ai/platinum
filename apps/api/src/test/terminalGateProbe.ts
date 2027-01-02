@@ -11,6 +11,8 @@
 import postgres from 'postgres';
 
 process.env.PORT = '0'; // let the kernel pick — CI runs suites concurrently
+process.env.PT_BAUTH_SECRET = 'terminalgate-session-secret-0123456789abcdef';
+process.env.PT_AUTH_TRUSTED_ORIGINS = 'https://console.example.test';
 const pg = postgres(process.env.DATABASE_URL!, { max: 4 });
 const { makeOrg, makeTemplate, makeHost, makeSandbox, cleanupOrg } = await import('./factories');
 
@@ -55,6 +57,16 @@ const K = {
   otherOrg:  await mintKey(OTHER_ORG, ['sandboxes:write'], 'xorg'),
 };
 
+// A member of ORG, signed in: the cookie as Better Auth signs it, `<token>.<HMAC of the token>`.
+const USER = `usr_tg${Math.random().toString(36).slice(2, 12)}`, SESSION = crypto.randomUUID().replaceAll('-', '');
+await pg`INSERT INTO bauth_user (id, name, email, email_verified, created_at, updated_at)
+         VALUES (${USER}, 'Gate', ${USER + '@example.test'}, true, now(), now())`;
+await pg`INSERT INTO bauth_member (id, organization_id, user_id, role, created_at) VALUES (${'mem_' + USER}, ${ORG}, ${USER}, 'owner', now())`;
+await pg`INSERT INTO bauth_session (id, user_id, token, expires_at, active_organization_id, created_at, updated_at)
+         VALUES (${'ses_' + USER}, ${USER}, ${SESSION}, now() + interval '1 day', ${ORG}, now(), now())`;
+const COOKIE = `pt.session_token=${encodeURIComponent(
+  `${SESSION}.${new Bun.CryptoHasher('sha256', process.env.PT_BAUTH_SECRET).update(SESSION).digest('base64')}`)}`;
+
 const srv = (await import('../server')).default as { port: number };
 await Bun.sleep(1500);
 
@@ -89,11 +101,14 @@ await probe(VM, 'microvm');
 // The three guards that refuse BEFORE the upgrade: their answer is an HTTP
 // status, so drive them with a real upgrade request and read it directly.
 async function httpProbe(token: string, id: string, label: string, upgrade = true) {
+  await probeWith({ authorization: `Bearer ${token}` }, id, label, upgrade);
+}
+async function probeWith(credentials: Record<string, string>, id: string, label: string, upgrade = true, query = '') {
   await keepRunning();
-  const res = await fetch(`http://127.0.0.1:${srv.port}/v1/sandboxes/${id}/terminal`, {
+  const res = await fetch(`http://127.0.0.1:${srv.port}/v1/sandboxes/${id}/terminal${query}`, {
     signal: AbortSignal.timeout(8000),
     headers: {
-      authorization: `Bearer ${token}`,
+      ...credentials,
       ...(upgrade ? {
         connection: 'Upgrade', upgrade: 'websocket',
         'sec-websocket-version': '13', 'sec-websocket-key': btoa('0123456789abcdef'),
@@ -120,6 +135,21 @@ await httpProbe(K.writeOk, 'sbx_00000000000000000000000000', 'unknown-sandbox');
 await httpProbe(K.writeOk, STOPPED, 'stopped');
 await httpProbe(K.writeOk, VM, 'no-upgrade-header', false);
 
+// The session, from the pages that may and may not spend it.
+const own = `http://127.0.0.1:${srv.port}`, elsewhere = 'https://elsewhere.example.test';
+await probeWith({ cookie: COOKIE, origin: 'https://console.example.test' }, VM, 'session-console');
+await probeWith({ cookie: COOKIE, origin: own }, VM, 'session-own-host');
+await probeWith({ cookie: COOKIE }, VM, 'session-no-origin');
+await probeWith({ cookie: COOKIE, origin: elsewhere }, VM, 'session-elsewhere');
+await probeWith({ cookie: COOKIE, origin: 'null' }, VM, 'session-opaque');
+await probeWith({ cookie: COOKIE, origin: elsewhere }, VM, 'session-elsewhere-junk-token', true, '?token=junk');
+await probeWith({ cookie: COOKIE, origin: elsewhere }, VM, 'token-elsewhere', true, `?token=${K.writeOk}`);
+await probeWith({ origin: elsewhere }, VM, 'token-elsewhere-no-session', true, `?token=${K.writeOk}`);
+await probeWith({ cookie: COOKIE, origin: elsewhere, authorization: `Bearer ${K.writeOk}` }, VM, 'bearer-elsewhere');
+
+await pg`DELETE FROM bauth_session WHERE user_id = ${USER}`;
+await pg`DELETE FROM bauth_member WHERE user_id = ${USER}`;
+await pg`DELETE FROM bauth_user WHERE id = ${USER}`;
 await pg`DELETE FROM api_keys WHERE org_id IN (${ORG}, ${OTHER_ORG})`;
 await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id IN (${CELL}, ${VM}, ${STOPPED})`;
 await pg`DELETE FROM sandboxes WHERE org_id = ${ORG}`;

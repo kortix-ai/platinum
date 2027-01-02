@@ -104,6 +104,22 @@ dbTest('an org cannot terminal into another org\'s sandbox — and cannot tell i
   expect(foreign.reason).toBe(missing.reason);
 });
 
+dbTest("a session opens a terminal from the dashboard's own pages", () => {
+  for (const label of ['session-console', 'session-own-host', 'session-no-origin']) expect(probeFor(label).code, label).toBe(101);
+});
+
+dbTest('a session opens none from any other page, also beside a junk token', () => {
+  for (const label of ['session-elsewhere', 'session-opaque', 'session-elsewhere-junk-token']) {
+    const p = probeFor(label);
+    expect(p.code, label).toBe(403);
+    expect(p.reason).toContain("the dashboard's own pages only");
+  }
+});
+
+dbTest('a key opens a terminal from any page: in a header, or in `?token=`', () => {
+  for (const label of ['token-elsewhere', 'token-elsewhere-no-session', 'bearer-elsewhere']) expect(probeFor(label).code, label).toBe(101);
+});
+
 // giga pty.terminal_refusals_are_http
 dbTest('a stopped sandbox is a 409 before the upgrade', () => {
   const p = probeFor('stopped');

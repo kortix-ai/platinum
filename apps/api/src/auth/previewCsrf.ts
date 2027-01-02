@@ -100,27 +100,37 @@ export function isAdminCrossSiteRead(
   return site === 'same-site' || site === 'cross-site';
 }
 
-/**
- * The terminal WebSocket upgrade, cookie-authenticated, from a page that is a
- * sandbox preview or has an opaque origin. A WebSocket is outside CORS and the
- * upgrade runs before the /v1 middleware (server.ts), so without this a
- * preview page could open `wss://api…/v1/sandboxes/<id>/terminal` with the
- * visitor's session and drive a root shell.
- */
-export function isPreviewTerminalHijack(headers: Headers, env: NodeJS.ProcessEnv = process.env): boolean {
-  if (headers.get('authorization') || !headers.get('cookie')) return false;
-  const origin = headers.get('origin');
-  if (origin === null) return false;               // not a browser
-  if (origin.trim().toLowerCase() === 'null') return true;
-  return isSandboxPreviewUrl(origin, env);
+// The hosted dashboards (infra/scripts/web-lanes.sh, lib/runtime-origin.ts in apps/web). The lanes trust
+// `https://*.platinum.dev` for sign-in, which says nothing about whose page a name under it serves.
+const HOSTED_DOMAIN = /(?:^|\.)platinum\.dev$/;
+const HOSTED_DASHBOARD = /^https:\/\/(?:(?:www|app|dev|preview|staging)\.)?platinum\.dev$/;
+
+/** A PT_AUTH_TRUSTED_ORIGINS pattern, matched as Better Auth does: against the host when it names no scheme. */
+function matchesPattern(origin: URL, pattern: string): boolean {
+  const body = pattern.replace(/[.+^${}()|[\]\\]/g, '\\$&').replace(/\*/g, '[^/]*').replace(/\?/g, '[^/]');
+  return new RegExp(`^${body}$`).test(pattern.includes('://') ? origin.origin : origin.host);
 }
 
 /**
- * A WebSocket that a page opens with a visitor's session, and the page is not of ours. Stricter than the checks above:
- * it goes by the Origin alone, which every browser sends with a WebSocket. Not every one sends Sec-Fetch-Site with it.
+ * Is `origin` a page of the dashboard: a configured origin, a page this control plane serves itself (`host`, the
+ * request's Host), a hosted dashboard, or a name an operator's own wildcard covers? A sandbox preview never is.
  */
-export function isForeignSocket(headers: Headers, firstParty: () => readonly string[] = () => firstPartyOrigins()): boolean {
+export function isDashboardPage(origin: string, host: string | null, env: NodeJS.ProcessEnv = process.env): boolean {
+  let url: URL;
+  try { url = new URL(origin); } catch { return false; }   // `null`, an opaque origin, is no URL
+  if (isSandboxPreviewUrl(origin, env)) return false;
+  if (firstPartyOrigins(env).includes(origin) || url.host === host?.toLowerCase()) return true;
+  if (HOSTED_DOMAIN.test(url.hostname)) return HOSTED_DASHBOARD.test(origin);
+  return baseTrustedOrigins(env).some((p) => /[*?]/.test(p) && matchesPattern(url, p));
+}
+
+/**
+ * A WebSocket upgrade that carries a visitor's session from a page that is not the dashboard. A WebSocket is outside
+ * CORS, and a shell's upgrade is a GET, so neither CORS nor isPreviewCsrf stops one. It goes by the Origin, which every
+ * browser sends with a WebSocket; not every one sends Sec-Fetch-Site. The CLI and the SDKs send a bearer and no Origin.
+ */
+export function isForeignSocket(headers: Headers, env: NodeJS.ProcessEnv = process.env): boolean {
   if (headers.get('authorization') || !headers.get('cookie')) return false;
   const origin = headers.get('origin');
-  return origin !== null && !firstParty().includes(origin);
+  return origin !== null && !isDashboardPage(origin, headers.get('host'), env);
 }
