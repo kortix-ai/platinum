@@ -3,6 +3,7 @@
 // nothing) is health.int.test.ts.
 import { describe, expect, mock, test } from 'bun:test';
 import type { HealthFacts, IntentFact, JobFact, MountFact } from './health';
+import { DETACH_HALF_DONE } from './volumeMountState';
 // judgeHealth needs no database: the client module is stubbed so importing
 // health.ts opens no connection (its import-time pool probe would otherwise
 // reach whatever DATABASE_URL names, or the default local Postgres).
@@ -152,6 +153,8 @@ describe('judgeHealth', () => {
     expect(codes(at('pulling', HEALTH_LIMITS.mountPullingS))).toEqual(['mount_stuck_pulling']);
     expect(codes(at('unmounting', HEALTH_LIMITS.mountUnmountingS - 1))).toEqual([]);
     expect(codes(at('unmounting', HEALTH_LIMITS.mountUnmountingS))).toEqual(['mount_stuck_unmounting']);
+    const half = facts({ mounts: { total: 1, rows: [mount({ state: 'unmounting', updatedAt: ago(600), error: DETACH_HALF_DONE })] } });
+    expect(judgeHealth(half, NOW).reasons[0]!.message).toContain(DETACH_HALF_DONE);
     expect(judgeHealth(at('unflushed', 5), NOW)).toMatchObject({ status: 'degraded', reason: 'mount_unflushed' });
     expect(judgeHealth(at('lost', 5), NOW)).toMatchObject({ status: 'degraded', reason: 'mount_lost' });
     expect(codes(at('parked', 99_999))).toEqual([]);

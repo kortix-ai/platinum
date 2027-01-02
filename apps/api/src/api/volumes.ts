@@ -31,7 +31,7 @@ import { runtimeRefusal } from '../runtimeGate';
 import { suspendServerIdleTimeout } from '../responseStream';
 import { COMMIT_ID_RE, TAG_NAME_RULE, VolPathError, apiPath, normalizeSubdir, normalizeVolPath, validTagName, volumeNameProblem, newMountId, validateGuestMountPath, volumeMountPathsOverlap } from '../vol/paths';
 import { withVolumeWriteSlot } from '../vol/writeSlots';
-import { detachOf, guardedMountUpdate } from '../vol/volumeMountState';
+import { DETACH_HALF_DONE, detachAwaited, detachHalfDone, guardedMountUpdate } from '../vol/volumeMountState';
 import { takeVolumeFileToken } from '../vol/fileRate';
 import { VolConflict, commitById, refOf, type CommitRecord, type VolumeRecord } from '../vol/commits';
 import { GatewayError } from '../vol/gateway';
@@ -2765,22 +2765,36 @@ export const sandboxVolumesRoute = new Hono<Env>()
     // decision made on the state before it.
     const sent = await db.transaction(async (tx: any) => {
       await leaveMove(tx, m);
-      const [row] = await tx.select({ state: volumeMounts.state, hostId: volumeMounts.hostId, generation: volumeMounts.generation, commandId: volumeMounts.commandId, now: sql<Date | string>`now()` }).from(volumeMounts)
+      const [row] = await tx.select({ state: volumeMounts.state, hostId: volumeMounts.hostId, generation: volumeMounts.generation, commandId: volumeMounts.commandId, error: volumeMounts.error, now: sql<Date | string>`now()` }).from(volumeMounts)
         .where(and(eq(volumeMounts.id, m.id), isNull(volumeMounts.unmountedAt))).limit(1).for('update');
       // A second detach waits for the one that runs and gives the same answer,
-      // also once the sandbox has stopped. Ended here instead, the row said
-      // detached while the host still saved the last writes: a new mount of the
-      // volume opened without them, and a detach the host then refused had no
-      // mount to go back to. One that has failed is sent again. Whether the
-      // changes are saved is the first caller's word until the detach has ended:
-      // one that asks for the other is refused, not joined, and never sent in
-      // its place. Once it is done, that one finds no mount.
-      const last = row?.state === 'unmounting' ? await detachOf(tx, row.commandId) : null;
+      // also once the sandbox has stopped and its stop has parked the mount.
+      // Ended here instead, the row said detached while the host still saved
+      // the last writes: a new mount of the volume opened without them, and a
+      // detach the host then refused had no mount to go back to. One that has
+      // failed is sent again. Whether the changes are saved is the first
+      // caller's word until the detach has ended: one that asks for the other
+      // is refused, not joined, and never sent in its place. Once it is done,
+      // that one finds no mount.
+      const last = row ? await detachAwaited(tx, row) : null;
+      const half = !!last && detachHalfDone(last);
       const otherWay = !!last && m.shareEffective !== 'node' && ((last.payload as any).commit !== false) !== commit;
-      if (otherWay && (last!.status === 'failed' ? inGuest : last!.status !== 'done')) {
+      if (otherWay && (last!.status === 'failed' ? inGuest || half : last!.status !== 'done')) {
         throw new VolConflict(409, 'detach_in_progress', `a detach that ${commit ? 'drops this mount\'s changes (commit=false)' : 'saves this mount\'s changes'} is under way; one that ${commit ? 'saves' : 'drops'} them is refused until it has ended`);
       }
-      if (last && last.status !== 'failed') return { cmdId: last.id, since: last.createdAt, joined: true, gone: otherWay };
+      if (last && last.status !== 'failed') return { cmdId: last.id, since: last.createdAt, from: row.state, sentTo: null, joined: true, gone: otherWay };
+      // One that is half done is its host's to finish, whatever became of the
+      // sandbox and also where that host is lost: nobody else knows whether all
+      // of the mount is saved. It keeps the time since when (health.ts).
+      if (half) {
+        const [h] = await tx.select({ state: hosts.state }).from(hosts).where(eq(hosts.id, row.hostId!)).limit(1);
+        if (!h || h.state === 'lost' || h.state === 'gone') {
+          throw new VolConflict(503, 'unavailable', 'the host of this mount has stopped answering; the detach goes on by itself once it is back, or ends when the host is given up', { retryable: true, retry_after: 30 });
+        }
+        const id = await enqueueTx(row.hostId!, sbx.id, 'volume.unmount', { sandboxId: sbx.id, mountId: m.id, commit, unmounted: true }, tx);
+        await tx.update(volumeMounts).set({ state: 'unmounting', commandId: id, error: DETACH_HALF_DONE }).where(eq(volumeMounts.id, m.id));
+        return { cmdId: id, since: new Date(row.now), from: 'unmounting', sentTo: row.hostId!, joined: false, gone: false };
+      }
       if (!row && !inGuest) return null;
       if (!row || row.state !== m.state || row.hostId !== m.hostId || row.generation !== m.generation) {
         throw new VolConflict(409, 'mount_state_changed', 'the mount changed state while the detach was deciding; retry', { retryable: true });
@@ -2807,14 +2821,14 @@ export const sandboxVolumesRoute = new Hono<Env>()
       // commandId names the detach: a late 'unmounted' report of this mount
       // ends it (mounts.ts detachRequested) instead of parking it.
       await tx.update(volumeMounts).set({ state: 'unmounting', commandId: id, updatedAt: new Date() }).where(eq(volumeMounts.id, m.id));
-      return { cmdId: id, since: new Date(row.now), joined: false, gone: false };
+      return { cmdId: id, since: new Date(row.now), from: 'unmounting', sentTo: sbx.hostId!, joined: false, gone: false };
     });
     if (!sent) {
       await audit(c, 'sandbox.volume.detach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id } });
       return c.json({ commit: null });
     }
-    const { cmdId, since, joined, gone } = sent;
-    if (!joined) wakeHost(sbx.hostId!);
+    const { cmdId, since, from, sentTo, joined, gone } = sent;
+    if (sentTo) wakeHost(sentTo);
     if (!gone) await audit(c, 'sandbox.volume.detach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id, commit, joined } });
     const cmd = await waitForCommand(cmdId, DETACH_WAIT_MS);
     if (!cmd) {
@@ -2830,10 +2844,17 @@ export const sandboxVolumesRoute = new Hono<Env>()
     // detach answered 200 beside the same row. Answer once the row has settled, bounded: past
     // the bound the answer is the same, the row just has not caught up. A done detach ends its
     // mount here as well, should the control plane that took the completion be gone.
-    if (cmd.status === 'done') await (await import('../vol/hostApi')).onVolCommandComplete(cmd, { status: 'done', result: cmd.result }, null);
-    else await rowLeft(m.id, cmdId, 'unmounting', DETACH_SETTLE_MS);
+    if (cmd.status === 'done') {
+      await (await import('../vol/hostApi')).onVolCommandComplete(cmd, { status: 'done', result: cmd.result }, null);
+      // A sandbox that stopped and started again while the detach ran has the volume back, with
+      // writes made since. Not for a client to retry by itself: with commit=false it would drop them.
+      const [row] = await db.select({ endedAt: volumeMounts.unmountedAt }).from(volumeMounts).where(eq(volumeMounts.id, m.id)).limit(1);
+      if (row && !row.endedAt) throw new VolConflict(409, 'detach_interrupted', 'the sandbox started again before the detach was over, and the volume is mounted in it; detach it again if it should go');
+    } else await rowLeft(m.id, cmdId, from, DETACH_SETTLE_MS);
     if (gone) return err(c, 404, 'mount_not_found', `sandbox ${sbx.id} has no volume mount ${JSON.stringify(mountParam(c))}`);
-    if (cmd.status === 'failed') throw hostFailure(cmd, 'commit_failed');
+    if (cmd.status === 'failed') {
+      throw (cmd.result as any)?.code !== 'commit_failed' && detachHalfDone(cmd) ? new VolConflict(503, 'unavailable', DETACH_HALF_DONE, { retryable: true, retry_after: 10 }) : hostFailure(cmd, 'commit_failed');
+    }
     const final = await hostCommitToApi(m.volumeId, (cmd.result as any)?.finalCommit);
     return c.json({ commit: final ?? (commit ? null : await commitLandedSince(m, since)) });
   }))

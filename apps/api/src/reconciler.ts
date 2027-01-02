@@ -267,7 +267,7 @@ export function heardSilenceFor(ms: number, nowMs: number = Date.now()): boolean
 /** Test-only: set when this CP "started listening" (null = never gate). */
 export function __setListeningSinceForTest(ms: number | null): void { listeningSinceMs = ms; }
 
-/** Step 1.49, the volumes' half: a lost host gives up the single-writer mounts deleted sandboxes left on it (vol/mounts.ts). */
+/** Step 1.49, the volumes' half: a lost host gives up the single-writer mounts deleted sandboxes left on it, and the detaches half done there (vol/mounts.ts). */
 export async function endMountsLeftOnLostHosts(): Promise<number> {
   if (!heardSilenceFor(HOST_LOST_GRACE_MS)) return 0;
   return (await import('./vol/mounts')).endSoleMountsOnLostHosts(HOST_LOST_GRACE_MS, regionScope(sql`h.region`));

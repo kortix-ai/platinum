@@ -38,6 +38,7 @@ import { VOL_BOOT_OPS } from '../hostCommandPolicy';
 import { newsToMount, shownJoins, shownSeq } from './staleSql';
 import { readFencedDrops, type FencedDrop } from './fencedDrops';
 import { hostLostWritesMessage, readHostLostWrites, type HostLostWrites } from './hostLostWrites';
+import { DETACH_HALF_DONE } from './volumeMountState';
 import { EXT4_UNREAD, ext4Notices, readExt4Features, type Ext4Report } from './ext4Features';
 
 /** Thresholds, in seconds. Each is the point past which the normal path would have ended the state. */
@@ -254,7 +255,7 @@ export function judgeHealth(f: HealthFacts, now: number): { status: HealthStatus
       // caller sees (code, retry_at), not a stuck transition.
       add('mount_held', 'notice', `optional mount ${mt.id} (${mt.mountPath} on ${mt.sandboxId}) is ${mt.state}, held by the control plane: ${mt.heldCode}${mt.error ? `: ${mt.error}` : ''}`, mt.updatedAt, { ...ref, code: mt.heldCode });
     } else if (limit !== undefined && (now - mt.updatedAt.getTime()) / 1000 >= limit) {
-      const by = mt.command ? `its ${mt.command.op} command is ${mt.command.status}` : 'no host command is working on it';
+      const by = mt.command ? `its ${mt.command.op} command is ${mt.command.status}` : mt.error === DETACH_HALF_DONE ? mt.error : 'no host command is working on it';
       add(`mount_stuck_${mt.state}`, 'stuck', `mount ${mt.id} (${mt.mountPath} on ${mt.sandboxId}) has been ${mt.state} for ${ageS(mt.updatedAt, now)} s; ${by}`, mt.updatedAt, ref);
     } else if (mt.state === 'unflushed' || mt.state === 'lost' || mt.state === 'failed') {
       const what = mt.state === 'unflushed' ? 'has committed changes that are not on the head yet' : mt.state === 'lost' ? 'lost its device' : 'failed';

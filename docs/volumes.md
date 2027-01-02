@@ -395,6 +395,7 @@ A full volume behaves like a full disk inside the sandbox. The other limits are 
 | `retention_mismatch` | 409 | An open named a `retention` other than the existing volume's. Change it with `PATCH`, or open without it. |
 | `sandbox_not_running` | 409 | Attach, commit and pull need a running sandbox. |
 | `detach_in_progress` | 409 | A detach of this mount is running with the other choice of `commit`. It goes on as it was asked. |
+| `detach_interrupted` | 409 | The sandbox started again before the detach was over, and the volume is mounted in it. Detach it again if it should go. |
 | `sharedfs_writers_full` | 409 | The Drive is at its limit of live read/write mounts. Mount it read-only, or retry when a mount ends. |
 | `template_lacks_shared_volume_support` | 409 | The template is too old to mount a Drive. Build a new template from any image (see [Templates](templates.md)). |
 | `template_lacks_volume_support` | 409 | The template is too old to mount volumes. Build a new template. |

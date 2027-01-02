@@ -16,7 +16,7 @@ import { newMountId, VOLUME_ID_RE, normalizeSubdir, validateGuestMountPath, volu
 import { commitById, mergeInputsLive, refOf, VolConflict, type CommitRecord, type VolumeRecord } from './commits';
 import { subPathImageMaxBytes } from './limits';
 import { growOnDemand, liveVolumeWhere, resolveRef, resolveVolume, volumeFormat, VOL_FORMAT_CHUNKED } from './service';
-import { canMoveMount, guardedMountUpdate, HOST_LOSABLE_STATES, isMountState, type MountState } from './volumeMountState';
+import { canMoveMount, detachHalfDone, detachIsHalfDone, detachOf, guardedMountUpdate, halfDetached, HOST_LOSABLE_STATES, HOST_LOST_ERROR, isMountState, type MountState } from './volumeMountState';
 import { clearSubCurrent, DRIVE_SYNC_MIN_VOL_V } from './driveSync';
 import { createPhaseClock, type PhaseClock } from '../createPhaseClock';
 import type { CommitRef } from './format';
@@ -2483,6 +2483,13 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
     // A detach in flight owns the row (its completion ends it): re-pointed
     // here, the detach was undone and the volume booted again.
     if (row.state === 'unmounting') continue;
+    // Nor is one that was half done when it was lost: the user took it off,
+    // and its host still has the last word. It ends here only if that host
+    // has said itself that the mount is gone.
+    if (row.state === 'lost' && await detachRequested(row, ex, true)) {
+      if (row.error !== HOST_LOST_ERROR) await guardedMountUpdate(ex, row.id, ['lost'], { state: 'unmounted', unmountedAt: new Date(), updatedAt: new Date() });
+      continue;
+    }
     if (row.needsShared && vinfo?.fsType !== 'sharedfs') throw notShared(row.volumeId);
     if (row.shareEffective === 'node' && vinfo?.fsType === 'sharedfs') {
       // A shared volume: always a share, from this host's client mount.
@@ -2606,8 +2613,10 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
     // rejection behind; Promise.all below still reports the failure.
     // Only the row as read (state and generation): one a detach, stop or
     // report moved since is no longer this boot's to re-point, and is left out.
+    // It no longer names the detach that a stop overtook: what becomes of that
+    // one says nothing about this generation.
     repoints.push(startQuery(guardedMountUpdate(ex, row.id, [row.state as MountState], {
-      ...keepGivenOnRepoint(), state: 'pending', hostId, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: at.base,
+      ...keepGivenOnRepoint(), state: 'pending', hostId, commandId: null, generation: sql`${volumeMounts.generation} + 1`, baseCommitId: at.base,
       mountedCommitId: at.ref.commitId, subCurrentCommitId: clearSubCurrent(at.ref.commitId), error: null, updatedAt: new Date(),
     }, { generation: Number(row.generation) }) as PromiseLike<MountRow[]>).then(([updated]) => {
       if (updated) out[slot] = withReplay(volMountPayload(updated, at.ref, volV, mode, format, vinfo?.durability, vinfo?.fork), updated, vinfo?.head);
@@ -3241,23 +3250,29 @@ export function hostMountsWith(h: HostVolFacts, fingerprint: string | null): boo
  * mount parks (its final commit ran on the host; a failed one was reported
  * unflushed and stays so). Deleted: mounts end, except unflushed ones, which
  * the host keeps flushing as orphans and reports unmounted when done.
- * failed-start: pending mounts park so the next start remounts them.
+ * failed-start: pending mounts park so the next start remounts them. Whatever
+ * the state, a detach that is half done goes on (volumeMountState.ts), and its
+ * host is asked again at once.
  */
 export async function onSandboxState(sandboxId: string, state: string): Promise<void> {
   const now = new Date();
-  let changed: Array<{ id: string; volumeId: string }> = [];
+  const goesOn = halfDetached('volume_mounts');
+  const moved = { id: volumeMounts.id, volumeId: volumeMounts.volumeId, state: volumeMounts.state };
+  let changed: Array<{ id: string; volumeId: string; state: string }> = [];
   if (state === 'stopped' || state === 'paused' || state === 'archived' || state === 'failed-start') {
-    changed = await db.update(volumeMounts).set({ state: 'parked', updatedAt: now })
+    changed = await db.update(volumeMounts).set({ state: sql`CASE WHEN ${goesOn} THEN 'unmounting' ELSE 'parked' END`, updatedAt: now })
       .where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt),
         inArray(volumeMounts.state, ['pending', 'mounted', 'pulling', 'unmounting'])))
-      .returning({ id: volumeMounts.id, volumeId: volumeMounts.volumeId });
+      .returning(moved);
   } else if (state === 'deleted') {
-    changed = await db.update(volumeMounts).set({ state: 'unmounted', unmountedAt: now, updatedAt: now })
+    changed = await db.update(volumeMounts).set({ state: sql`CASE WHEN ${goesOn} THEN 'unmounting' ELSE 'unmounted' END`,
+      unmountedAt: sql`CASE WHEN NOT ${goesOn} THEN now() END`, updatedAt: now })
       .where(and(eq(volumeMounts.sandboxId, sandboxId), isNull(volumeMounts.unmountedAt),
         notInArray(volumeMounts.state, ['unflushed'])))
-      .returning({ id: volumeMounts.id, volumeId: volumeMounts.volumeId });
+      .returning(moved);
     reapOwnedNow(changed.map((r) => r.volumeId));
   }
+  if (changed.some((r) => r.state === 'unmounting')) await import('./hostApi').then((h) => h.resendHalfDoneDetaches(sandboxId));
   // A drive mount reports itself mounted while the sandbox is still
   // starting, so that report's catch-up finds no running sandbox and the
   // head moves it missed while stopped waited for the minute reconcile.
@@ -3295,11 +3310,11 @@ const VMLESS_SANDBOX_STATES: readonly string[] = ['stopped', ...ARCHIVE_SANDBOX_
  * the record of what was lost), and a device-held row with nothing unsaved
  * (dirty_bytes 0) that is neither a root disk nor an exclusive mount. Left: an
  * unflushed row (its host is still saving it), a held optional mount
- * (retry_at), and a root or exclusive row still marked device-held or
- * unsaved: a second generation must never open next to its device, and the
- * start asks its host first (rootVolume.ts settleStrandedRootMount,
- * settleStrandedExclusiveMounts). Only rows no report touched for
- * ARCHIVED_SETTLE, of a box archived at least that long.
+ * (retry_at), a detach that is half done (volumeMountState.ts), and a root or
+ * exclusive row still marked device-held or unsaved: a second generation must
+ * never open next to its device, and the start asks its host first
+ * (rootVolume.ts settleStrandedRootMount, settleStrandedExclusiveMounts). Only
+ * rows no report touched for ARCHIVED_SETTLE, of a box archived at least that long.
  * The hand migration 2026-11-29-volume-mounts-archived-park.sql runs the same
  * statement once. Returns the rows parked.
  */
@@ -3310,7 +3325,7 @@ export function parkArchivedMountsSql(limit: number): SQL {
       SELECT m.id FROM volume_mounts m JOIN sandboxes s ON s.id = m.sandbox_id
        WHERE m.unmounted_at IS NULL AND s.state = 'archived' AND s.deleted_at IS NULL
          AND COALESCE(s.archived_at, s.stopped_at, 'epoch'::timestamptz) < now() - ${ARCHIVED_SETTLE}::interval
-         AND m.updated_at < now() - ${ARCHIVED_SETTLE}::interval
+         AND m.updated_at < now() - ${ARCHIVED_SETTLE}::interval AND NOT ${detachIsHalfDone()}
          AND (m.state = 'lost'
            OR ((m.state IN ('mounted', 'pulling', 'unmounting') OR (m.state = 'pending' AND m.retry_at IS NULL))
                AND m.mount_path <> '/' AND NOT m.exclusive AND m.dirty_bytes = 0))
@@ -3378,22 +3393,15 @@ export async function markUnflushedOnDelete(hostId: string, sandboxId: string, l
  * row's commandId (a busy refusal clears it again). When the device later
  * closes (an unflushed overlay drains, or the host finishes a detach whose
  * command the control plane already gave up on) the mount ends: parking it
- * would remount a volume the user detached.
+ * would remount a volume the user detached. `half`: and its guest had let go of
+ * it (a detach that was not half done may have come to nothing).
  */
-async function detachRequested(m: MountRow, ex: Tx = db): Promise<boolean> {
-  if (!m.commandId) return false;
-  const [cmd] = await ex.execute(sql`SELECT op FROM host_commands WHERE id = ${m.commandId}`) as any[];
-  return cmd?.op === 'volume.unmount';
+async function detachRequested(m: MountRow, ex: Tx = db, half = false): Promise<boolean> {
+  const cmd = m.commandId ? await detachOf(ex, m.commandId) : null;
+  return cmd?.op === 'volume.unmount' && (!half || detachHalfDone(cmd));
 }
 
-/**
- * Why markHostMountsLost marked a row lost. Only such a row (or one marked
- * before it said so, error null) comes back to mounted when its host lists
- * it again with the sandbox still running there (hostVolSave): every other
- * lost row (its host restarted, its replica or fast-acked data was lost)
- * names what was lost, and stays lost.
- */
-export const HOST_LOST_ERROR = 'its host stopped answering; the mount is lost unless the host comes back with it';
+export { HOST_LOST_ERROR };
 
 /**
  * Mounts on a host that was declared lost: uncommitted data is gone; the
@@ -3415,7 +3423,10 @@ export async function markHostMountsLost(hostId: string): Promise<number> {
   // the next reaper pass marks them (and records them) again.
   const rows = await db.transaction((tx: any) => takeLostHostMounts(tx, hostId,
     sql`m.state IN (${sql.join(HOST_LOSABLE_STATES.map((s) => sql`${s}`), sql`, `)})`,
-    sql`state = 'lost', error = ${HOST_LOST_ERROR}, updated_at = now()`));
+    // A mount in use may still name a detach that an older control plane gave up:
+    // lost, it would be taken for one that was being detached.
+    sql`state = 'lost', error = ${HOST_LOST_ERROR}, updated_at = now(),
+        command_id = CASE WHEN m.state = 'unmounting' OR NOT ${detachIsHalfDone()} THEN m.command_id END`));
   for (const r of rows) notifyVol(mountKey(r.id));
   return rows.length;
 }
@@ -3444,7 +3455,7 @@ async function takeLostHostMounts(tx: any, hostId: string, which: SQL, set: SQL)
   return lost;
 }
 
-/** The error a deleted sandbox's root disk or exclusive mount ends with when its host is lost. */
+/** The error a mount ends with when its host is given up (endSoleMountsOnLostHosts). */
 const ENDED_ON_LOST_HOST = 'its host was lost; what it had not saved by then is gone, and the volume is at its last commit';
 
 /**
@@ -3454,25 +3465,30 @@ const ENDED_ON_LOST_HOST = 'its host was lost; what it had not saved by then is 
  * silence). An unflushed one too, and one whose delete is still queued to that
  * host: nobody waits for the machine any longer, and until the row ends the
  * volume has no writer. Should the host come back, the save it still sends is
- * never merged over a later writer's (commits.ts endedSoleWriter).
+ * never merged over a later writer's (commits.ts endedSoleWriter). So ends
+ * every mount whose detach is half done there (volumeMountState.ts): the user
+ * took it off, and only that host could say whether all of it is saved. Such a
+ * mount was no lock on its volume: what the host still saves, should it come
+ * back, is merged as any late save is.
  */
 export async function endSoleMountsOnLostHosts(graceMs: number, scope: SQL = sql`TRUE`): Promise<number> {
   const lost = sql`h.state IN ('lost', 'gone') AND ${scope}
     AND (h.last_heartbeat IS NULL OR h.last_heartbeat < now() - make_interval(secs => ${graceMs / 1000}))`;
-  const sole = sql`(m.mount_path = '/' OR m.exclusive) AND NOT EXISTS (SELECT 1 FROM sandboxes s WHERE s.id = m.sandbox_id AND s.deleted_at IS NULL)`;
+  const left = sql`((m.mount_path = '/' OR m.exclusive) AND NOT EXISTS (SELECT 1 FROM sandboxes s WHERE s.id = m.sandbox_id AND s.deleted_at IS NULL)
+    OR ${halfDetached()})`;
   const found = await db.execute(sql`
     SELECT h.id FROM hosts h
-     WHERE ${lost} AND EXISTS (SELECT 1 FROM volume_mounts m WHERE m.host_id = h.id AND m.unmounted_at IS NULL AND ${sole})`) as unknown as Array<{ id: string }>;
+     WHERE ${lost} AND EXISTS (SELECT 1 FROM volume_mounts m WHERE m.host_id = h.id AND m.unmounted_at IS NULL AND ${left})`) as unknown as Array<{ id: string }>;
   let ended = 0;
   for (const { id } of found) {
     const rows = await db.transaction(async (tx: any) => {
       // The verdict again, with the host's row held: a heartbeat writes that
       // row, so one that came meanwhile is seen here, and the next one waits.
       const [still] = await tx.execute(sql`SELECT 1 FROM hosts h WHERE h.id = ${id} AND ${lost} FOR SHARE`) as any[];
-      return still ? takeLostHostMounts(tx, id, sole, sql`state = 'unmounted', unmounted_at = now(), error = ${ENDED_ON_LOST_HOST}, updated_at = now()`) : [];
+      return still ? takeLostHostMounts(tx, id, left, sql`state = 'unmounted', unmounted_at = now(), error = ${ENDED_ON_LOST_HOST}, updated_at = now()`) : [];
     });
     for (const r of rows) {
-      console.warn(`[vol] mount ${r.id} (${r.mountPath}, volume ${r.volumeId}, deleted sandbox ${r.sandboxId}) ended: host ${id} is lost`);
+      console.warn(`[vol] mount ${r.id} (${r.mountPath}, volume ${r.volumeId}, sandbox ${r.sandboxId}) ended: host ${id} is lost`);
       notifyVol(mountKey(r.id));
       notifyVol(headKey(r.volumeId));
     }
@@ -3599,7 +3615,12 @@ async function reportMountOnce(hostId: string, mountId: string, r: Parameters<ty
     return true;
   }
   const now = new Date();
-  let state: string = r.state;
+  // What a detach that is half done leaves open on its host can fail to save
+  // and save after all. Neither says that the disk is closed: taken as the
+  // mount's state, the first was the last that anybody asked of the host, and
+  // the second showed a volume the guest no longer had.
+  const goesOn = (r.state === 'mounted' || r.state === 'unflushed') && (row.m.state === 'unmounting' || row.m.state === 'lost') && await detachRequested(row.m, db, true);
+  let state: string = goesOn ? row.m.state : r.state;
   if (r.state === 'unmounted' && row.m.state !== 'unmounting' && !row.sbxDeleted && !(await detachRequested(row.m))) state = 'parked';
   // A host that restarted reports the mounts whose uncommitted data went
   // with it: the volume is its last commit (contract 2.3). A gone sandbox
@@ -3612,6 +3633,7 @@ async function reportMountOnce(hostId: string, mountId: string, r: Parameters<ty
   // reason, volumeMountState.ts HOST_LOSABLE_STATES).
   else if (r.state === 'lost' && row.m.state === 'parked' && VMLESS_SANDBOX_STATES.includes(row.sbxState ?? '')) state = 'parked';
   const set: Record<string, unknown> = { state, dirtyBytes: Math.max(0, Number(r.dirtyBytes ?? 0)), updatedAt: now, error: r.error ?? null };
+  if (goesOn) { delete set.updatedAt; delete set.error; }
   // An unflushed report is a failed commit: its data is still on the host.
   // One that says 0 (a host-agent close or stop report that does not carry
   // the figure) keeps what the row knows; the heartbeat's volSave or the
