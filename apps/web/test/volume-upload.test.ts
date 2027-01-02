@@ -1,4 +1,5 @@
-import { expect, test } from 'bun:test';
+import test from 'node:test';
+import assert from 'node:assert/strict';
 import { uploadPlan, type HashedItem, type VolApi } from '../lib/volumes';
 
 const item = (path: string, blocks: string[]): HashedItem => ({ path, blocks, file: new File([new Uint8Array(blocks.length)], path) }) as HashedItem;
@@ -23,7 +24,7 @@ function gateway(o: { put?: (n: number) => unknown; commit?: (plan: number) => u
     put: async (p) => {
       sent.push(p);
       const e = o.put?.(sent.length);
-      await Bun.sleep(1);
+      await new Promise((done) => setTimeout(done, 1));
       if (e) throw e;
       stored.add(p.split('/').at(-1)!);
     },
@@ -34,24 +35,24 @@ const blocks = Array.from({ length: 40 }, (_, i) => `b${i}`);
 
 test('an upload whose plan the gateway lost is planned again and sends only what is not stored', async () => {
   const g = gateway({ put: (n) => (n === 20 ? lost() : null) });
-  expect(await uploadPlan(g.api, 'data', [item('a', blocks)], [], false)).toEqual({ commit_id: 'vc_1', plan: 'up_2' });
-  expect(g.plans()).toBe(2);
+  assert.deepEqual(await uploadPlan(g.api, 'data', [item('a', blocks)], [], false), { commit_id: 'vc_1', plan: 'up_2' });
+  assert.equal(g.plans(), 2);
   // No block started after the failure, and none that landed is sent again.
-  expect(g.asked[1]!.length).toBeGreaterThan(0);
-  expect(g.sent.length).toBe(blocks.length + 1);
+  assert.ok(g.asked[1]!.length > 0);
+  assert.equal(g.sent.length, blocks.length + 1);
 
   const c = gateway({ commit: (plan) => (plan === 1 ? lost() : null) });
-  expect(await uploadPlan(c.api, 'data', [item('a', blocks)], [], false)).toMatchObject({ plan: 'up_2' });
-  expect(c.sent.length).toBe(blocks.length);
+  assert.deepEqual(await uploadPlan(c.api, 'data', [item('a', blocks)], [], false), { commit_id: 'vc_1', plan: 'up_2' });
+  assert.equal(c.sent.length, blocks.length);
 });
 
 test('it gives up after three plans with nothing new stored, and never plans again for another refusal', async () => {
   const stuck = gateway({ commit: () => lost() });
-  expect(await uploadPlan(stuck.api, 'data', [item('a', blocks)], [], false).catch((e) => e.status)).toBe(404);
-  expect(stuck.plans()).toBe(5); // the blocks went with the first, and the second had less left
+  await assert.rejects(uploadPlan(stuck.api, 'data', [item('a', blocks)], [], false), { status: 404 });
+  assert.equal(stuck.plans(), 5); // the blocks went with the first, and the second had less left
   for (const o of [{ plan: () => lost() }, { commit: () => lost({ committed: true }) }, { commit: () => Object.assign(new Error('exists'), { status: 409, body: { code: 'path_exists' } }) }]) {
     const g = gateway(o);
-    expect(await uploadPlan(g.api, 'data', [item('a', ['x'])], [], false).catch((e) => e)).toBeInstanceOf(Error);
-    expect(g.plans()).toBe(1);
+    await assert.rejects(uploadPlan(g.api, 'data', [item('a', ['x'])], [], false), Error);
+    assert.equal(g.plans(), 1);
   }
 });
