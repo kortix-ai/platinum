@@ -439,8 +439,9 @@ export async function shipEdit(x: Acting, by: AuthCtx, moved: boolean): Promise<
   // An app that never deployed waits for its first deploy; a stopped one for its start.
   if (!last || x.app.stoppedAt) return { d: null, kept: false };
   const live = await liveRelease(x.app, x.tx);
-  // While an app runs, a change of its source makes a release. None is there any more: that was long ago.
-  const code = moved ? null : await codeOf(x) ?? (live && kept(live));
+  // While an app runs, a change of its source makes a release. None is there any more: that was long ago, and what its
+  // branch holds now is not for an edit to ship. An image or an upload has no such commit.
+  const code = moved ? null : await codeOf(x) ?? (live && x.app.source.kind === 'git' ? kept(live) : null);
   // With the saved source left out, or each edit would differ from what runs, also one that changes nothing.
   const edited = editedSince(last, code?.kept ? { ...x.app, source: last.source } : x.app, x.shared);
   return { d: edited ? await queueEdited(x, by, by.userId ?? null, code) : null, kept: !!code?.kept };
