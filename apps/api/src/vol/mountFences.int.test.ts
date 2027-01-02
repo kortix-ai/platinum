@@ -211,6 +211,55 @@ dbTest('a save that lands during a detach leaves the mount to the detach', async
   expect((await row(kept.id)).state).toBe('mounted');
 });
 
+dbTest('a save that fails and lands while a detach waits to be sent again neither gives the mount back nor drops the detach', async () => {
+  const { onSandboxState, reportMount } = await import('./mounts');
+  const { onVolCommandComplete } = await import('./hostApi');
+  const fails = { state: 'unflushed' as const, generation: 3, dirtyBytes: 9, error: 'the store does not answer' };
+  const landed = { state: 'mounted' as const, generation: 3, dirtyBytes: 0 };
+  const ended = async (code: string, ago = '0 seconds') => {
+    const cmd = await makeHostCommand(pg, { hostId: hostA }, { op: 'volume.unmount', status: 'failed' });
+    const m = await mountOn('unmounting', { commandId: cmd });
+    await pg`UPDATE host_commands SET result = ${pg.json({ code })}, finished_at = now() - ${ago}::interval WHERE id = ${cmd}`;
+    return { ...m, cmd, refused: () => onVolCommandComplete(unmountCmd(cmd, m), { status: 'failed', result: { code } }, null) };
+  };
+  const resent = (m: { id: string; cmd: string }) => pg`SELECT id, status FROM host_commands WHERE op = 'volume.unmount' AND payload->>'mountId' = ${m.id} AND id <> ${m.cmd}`;
+  process.env.PT_DETACH_RESEND_DELAY_MS = '300';
+  try {
+    // The volume daemon was away: the detach goes again in a moment, whatever the mount reads by then.
+    const both = await ended('volume_unavailable'), only = await ended('volume_unavailable');
+    await Promise.all([both.refused(), only.refused()]);
+    for (const m of [both, only]) await reportMount(hostA, m.id, fails);
+    await reportMount(hostA, both.id, landed);
+    expect([(await row(both.id)).state, (await row(only.id)).state]).toEqual(['unmounting', 'unflushed']);
+    for (const m of [both, only]) {
+      let sent = await resent(m);
+      for (let i = 0; i < 100 && !sent.length; i++) { await Bun.sleep(30); sent = await resent(m); }
+      expect(sent.map((c: any) => c.status)).toEqual(['pending']);
+      expect(await row(m.id)).toMatchObject({ state: 'unmounting', command_id: sent[0]!.id, unmounted_at: null });
+    }
+  } finally { delete process.env.PT_DETACH_RESEND_DELAY_MS; }
+  // Nobody sent it again: the save that lands says the mount is there.
+  const over = await ended('volume_unavailable', '2 minutes');
+  await reportMount(hostA, over.id, fails);
+  await reportMount(hostA, over.id, landed);
+  expect((await row(over.id)).state).toBe('mounted');
+  // Refused while the mount read unflushed: the detach is over, and a stop parks the mount for the next start.
+  const busy = await ended('volume_busy');
+  await reportMount(hostA, busy.id, fails);
+  await busy.refused();
+  expect(await row(busy.id)).toMatchObject({ state: 'unflushed', command_id: null });
+  await reportMount(hostA, busy.id, landed);
+  await reportMount(hostA, busy.id, { state: 'unmounted', generation: 3 });
+  expect(await row(busy.id)).toMatchObject({ state: 'parked', unmounted_at: null });
+  // A final commit that failed left it unflushed: it still ends once that is saved.
+  const left = await ended('commit_failed');
+  await reportMount(hostA, left.id, fails);
+  await left.refused();
+  await onSandboxState(left.sandboxId, 'stopped');
+  await reportMount(hostA, left.id, { state: 'unmounted', generation: 3 });
+  expect((await row(left.id)).state).toBe('unmounted');
+});
+
 dbTest('a mount still unmounting two minutes after its own detach was done is ended, not given back', async () => {
   const { runReapers } = await import('./gc');
   const { headKey, waitUntil } = await import('./events');

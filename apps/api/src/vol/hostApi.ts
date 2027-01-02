@@ -4,7 +4,7 @@
 // route requires volume_mounts.host_id = the caller, a gateway route requires
 // volumes.gateway_host_id = the caller. Anything else is a 403.
 
-import { and, eq, isNotNull, isNull, ne, sql, type SQL } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull, isNull, ne, sql, type SQL } from 'drizzle-orm';
 import { z } from 'zod';
 import { decodeTime } from 'ulid';
 import { db } from '../db/client';
@@ -1389,6 +1389,9 @@ export async function afterVolCommandsDiedWithAgent(hostId: string, dead: Array<
  * A detach the host agent died in the middle of: send it again, to the agent
  * that replaced it, under a new command the mount row names.
  *
+ * A save that failed meanwhile reads the mount 'unflushed': it is being
+ * detached all the same.
+ *
  * Rig 2026-11-02 (vvsmall, allen-metal): the agent restarted 2 min into a
  * volume.unmount. The restarted agent gave the claim back failed, the mount
  * stayed 'unmounting' until settleStuckMountCommands put it back to mounted
@@ -1410,7 +1413,7 @@ async function resumeDetach(hostId: string, deadCmdId: string, p: Record<string,
   }
   const sent = await db.transaction(async (tx: any) => {
     const [m] = await tx.select({ sandboxId: volumeMounts.sandboxId }).from(volumeMounts).where(and(
-      eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt), eq(volumeMounts.state, 'unmounting'),
+      eq(volumeMounts.id, mountId), isNull(volumeMounts.unmountedAt), inArray(volumeMounts.state, ['unmounting', 'unflushed']),
       eq(volumeMounts.commandId, deadCmdId), eq(volumeMounts.hostId, hostId))).limit(1).for('update');
     if (!m) return null;
     const [sbx] = await tx.select({ id: sandboxes.id }).from(sandboxes).where(and(
@@ -1418,7 +1421,7 @@ async function resumeDetach(hostId: string, deadCmdId: string, p: Record<string,
     if (!sbx) return null;
     const id = await enqueueHostCommand({ hostId, sandboxId: m.sandboxId, op: 'volume.unmount',
       payload: { ...p, detachResumes: resumes + 1 } } as any, tx);
-    await tx.update(volumeMounts).set({ commandId: id, updatedAt: new Date() }).where(eq(volumeMounts.id, mountId));
+    await tx.update(volumeMounts).set({ state: 'unmounting', commandId: id, updatedAt: new Date() }).where(eq(volumeMounts.id, mountId));
     return id;
   });
   if (!sent) return;
@@ -1658,6 +1661,11 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
           await guardedMountUpdate(db, mountId, ['unmounting', 'parked'], { state: 'unflushed', commandId: cmd.id, error: body.errorMessage ?? 'final commit failed', updatedAt: now },
             { hostId: cmd.hostId, commandId: cmd.id });
         } else {
+          // A mount that a failed save reads unflushed meanwhile stays so, but
+          // no longer names this detach: once the save lands it is mounted, and
+          // the next stop would end it. (One that died without a code may have
+          // closed the device.)
+          if (r.code) await guardedMountUpdate(db, mountId, ['unflushed'], { commandId: null }, { hostId: cmd.hostId, commandId: cmd.id });
           // Busy or refused: the device is still attached and serving, and
           // the detach is over (commandId no longer names it).
           await db.update(volumeMounts).set({ state: 'mounted', commandId: null, error: body.errorMessage ?? r.code ?? null, updatedAt: now })

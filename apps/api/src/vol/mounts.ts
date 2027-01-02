@@ -3386,9 +3386,13 @@ async function detachRequested(m: MountRow, ex: Tx = db): Promise<boolean> {
   return cmd?.op === 'volume.unmount';
 }
 
-/** Is that detach still under way? */
+/**
+ * Is that detach still under way? Also one its host answered volume_unavailable: it is sent again within
+ * seconds (hostApi.ts resumeDetach), or, should nobody be left to send it, not any more after a minute.
+ */
 async function detachRunning(m: MountRow): Promise<boolean> {
-  const cmds = await db.execute(sql`SELECT 1 FROM host_commands WHERE id = ${m.commandId} AND op = 'volume.unmount' AND status IN ('pending', 'in_progress')`) as any[];
+  const cmds = await db.execute(sql`SELECT 1 FROM host_commands WHERE id = ${m.commandId} AND op = 'volume.unmount' AND (status IN ('pending', 'in_progress')
+    OR (status = 'failed' AND result->>'code' = 'volume_unavailable' AND finished_at > now() - interval '1 minute'))`) as any[];
   return cmds.length > 0;
 }
 
