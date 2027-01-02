@@ -51,7 +51,7 @@ import {
 import { contentResponse } from '../vol/files';
 import {
   MAX_MOUNTS_PER_SANDBOX, privateMountRefusal, runsPrivate, ensureSubimage, findSandboxMount, hostMountsWith, hostServesSharedfs, hostVolFacts, landedMountOf, mountsWithNames, prepareMounts, prepareMountSet,
-  mayWriteVolumes, mountRef, mountScopeAllowed, volMountPayload, volumeDurabilityEffective, heldRowValues, holdFor, isHeld, mountedImages, mountedImagesChecks, type HeldMount, type MountSpec, type PreparedMount,
+  mayWriteVolumes, mountRef, mountScopeAllowed, volMountPayload, volumeDurabilityEffective, heldRowValues, holdFor, isHeld, mountedImages, mountedImagesChecks, WRITTEN_AT, type HeldMount, type MountSpec, type PreparedMount,
 } from '../vol/mounts';
 import { withHoldCode } from '../vol/mountHolds';
 import { headKey, mountKey, waitUntil } from '../vol/events';
@@ -2606,7 +2606,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
       const nb = beside.queries.length;
       const nw = nb + release.length + (writers?.queries.length ?? 0);
       const writes = privateFull ? [] : [
-        tx.insert(volumeMounts).values(values).returning(),
+        tx.insert(volumeMounts).values({ ...values, createdAt: WRITTEN_AT }).returning(),
         enq.insert,
         tx.update(volumeMounts).set({ commandId: cmd }).where(eq(volumeMounts.id, values.id)),
       ];

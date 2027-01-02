@@ -31,7 +31,7 @@ import { retentionOpts, sameRetention, type RetentionOpts, type VolumeRetention 
 import { volS3, commitDir, commitTrashKey, commitTrashRoot, objKey, platformObjKey, platformTrashKey, trashKey, orgPrefix, PLATFORM_ORG, getObject, getObjectRange, putObject, listObjects, statObject, copyObject, deleteObject, isNotFound, objectBytesLost, isTransientS3Error, withS3Retry, type ListedObject, type ObjKind, type VolS3 } from './s3';
 import { captureMessage } from '../observability';
 import { isInfrastructureDbError } from '../dbErrors';
-import { VolConflict, mergeInputsLive, resubmitOf, type CommitRecord, type VolumeRecord } from './commits';
+import { ROW_EOL_DAYS, VolConflict, mergeInputsLive, resubmitOf, type CommitRecord, type VolumeRecord } from './commits';
 import { mapSegmentRaw, parseImageJson, parseIndexRoot, parseMapSegment, recipePacksRaw, recipeRefsRaw } from './format';
 import { forgetPacks } from './chunks';
 import { reapRecipeBundles, volBundleReapIO } from './bundles';
@@ -627,8 +627,7 @@ export async function alertStaleParkedJobs(now: number): Promise<string[]> {
   return rows.map((j) => j.id);
 }
 
-/** Days a finished row (purged commit, finished intent or merge job, ended mount) is kept for forensics. */
-export const ROW_EOL_DAYS = 30;
+export { ROW_EOL_DAYS };
 
 /**
  * Days a parked job that was never superseded is kept. Its side commit is

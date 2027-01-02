@@ -207,6 +207,41 @@ afterAll(async () => {
   await pg.end();
 });
 
+// What a lost host still sends is judged by who has had the volume since (vol/commits.ts keptLateSave).
+dbTest('a mount is dated when it is written, not when its transaction began', async () => {
+  const { writeCreateMounts } = await import('../vol/createMounts');
+  const { prepareMounts } = await import('../vol/mounts');
+  const { db } = await import('../db/client');
+  const { sql } = await import('drizzle-orm');
+  const vol = await blockVolume();
+  const clock = async () => (await pg`SELECT clock_timestamp() AS t`)[0]!.t as Date;
+  const dated = async (sbx: string) => (await pg`SELECT created_at FROM volume_mounts WHERE sandbox_id = ${sbx}`)[0]!.created_at as Date;
+
+  const made = await sandbox();
+  const prepared = await prepareMounts(ORG, [{ mountPath: '/data', volume: vol.name, readOnly: false, subdir: '' } as any], { subimageWaitMs: 0, mayCreateSubdirs: false });
+  let from = new Date(0);
+  await db.transaction(async (tx: any) => {
+    await tx.execute(sql`SELECT 1`);
+    await Bun.sleep(30);
+    from = await clock();
+    await writeCreateMounts(tx, made, ORG, HOST, prepared, TPL, [], false);
+  });
+  expect((await dated(made)).getTime()).toBeGreaterThanOrEqual(from.getTime());
+
+  // The attach waits for the lock that a sandbox with the volume to itself holds.
+  const late = await sandbox();
+  let answer!: Promise<Response>;
+  await pg.begin(async (tx) => {
+    await tx`SELECT pg_advisory_xact_lock(hashtext(${`rootvol:${vol.id}`}))`;
+    answer = attach(late, { volume: vol.name });
+    await parkedOn(`rootvol:${vol.id}`);
+    await Bun.sleep(30);
+    from = await clock();
+  });
+  expect((await answer).status).toBeLessThan(300);
+  expect((await dated(late)).getTime()).toBeGreaterThanOrEqual(from.getTime());
+});
+
 dbTest('a delete that commits while the attach waits on the volume lock refuses the attach and leaves no mount row', async () => {
   const vol = await blockVolume();
   const sbx = await sandbox();

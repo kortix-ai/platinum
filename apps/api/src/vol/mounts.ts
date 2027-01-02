@@ -1632,6 +1632,14 @@ export function hostMeetsVol(host: { volV?: number | null; volConfigFingerprint?
  * volume did not resolve gets no row (volume_mounts.volume_id): the caller
  * answers it from the hold itself (serializeUnresolvedHold).
  */
+/**
+ * When a mount's row is written, not when its transaction began: that one may
+ * have hung while another sandbox had the volume to itself and was lost, and
+ * that one's last save must see this mount (commits.ts keptLateSave). One time
+ * for all rows of a statement, so the path still orders a create's mounts.
+ */
+export const WRITTEN_AT = sql`statement_timestamp()`;
+
 /** The fresh row shape, shared by ordinary insertion and terminal plan validation. */
 export function freshMountRow(p: PreparedMount, sandboxId: string, orgId: string, hostId: string, share: Partial<ShareColumns> = {}) {
   return {
@@ -1639,6 +1647,7 @@ export function freshMountRow(p: PreparedMount, sandboxId: string, orgId: string
     readOnly: p.readOnly, generation: 1, baseCommitId: p.sharedfs ? null : p.baseCommitId, mountedCommitId: p.sharedfs ? null : p.commit.commitId, state: 'pending',
     pinnedCommitId: p.pinnedCommitId ?? null, exclusive: p.exclusive === true,
     ...(p.optional ? { required: false } : {}), ...(p.needsShared ? { needsShared: true } : {}), ...share,
+    createdAt: WRITTEN_AT,
   };
 }
 
@@ -1832,6 +1841,7 @@ export function heldRowValues(h: HeldMount, sandboxId: string, orgId: string, ho
     // A failed hold is looked at again only when its head or cap changed;
     // a pending one after the first backoff step.
     retryAt: new Date(Date.now() + (h.state === 'pending' ? holdBackoffMs(0) : 0)), attempts: 0,
+    createdAt: WRITTEN_AT,
   };
 }
 
@@ -2462,13 +2472,16 @@ export async function volMountsForCommand(ex: Tx, sandboxId: string, hostId: str
     // A held optional mount has no device and no decided share: the retry
     // loop attaches it once the sandbox runs, through the attach path
     // (optionalMounts.ts). A stop parked it; this boot makes it due now.
-    if (isHeld(row)) {
+    // So is one that failed for good (the guest could not take it): booted
+    // with, it would open the volume with no look at who has it since.
+    const failedForGood = row.state === 'failed' && !isHeld(row);
+    if (isHeld(row) || failedForGood) {
       // Parked by a stop, or lost with a host: pending again, due now. Sent
       // with the other mounts' re-points, not awaited one at a time: a stopped
       // Kortix box's optional drives are all held (prod 2026-11-04: 282 parked
       // optional mounts), and each awaited UPDATE was a round trip of its own
       // in every start's enqueue.
-      const held = row.state !== 'pending' && row.state !== 'failed'
+      const held = failedForGood || (row.state !== 'pending' && row.state !== 'failed')
         ? ex.update(volumeMounts).set({ state: 'pending', hostId, retryAt: new Date(), updatedAt: new Date() })
             .where(and(eq(volumeMounts.id, row.id), eq(volumeMounts.state, row.state), isNull(volumeMounts.unmountedAt)))
         : row.hostId !== hostId
