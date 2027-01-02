@@ -1407,7 +1407,7 @@ func (fd *fileData) appendRound() syscall.Errno {
 	alen := len(buf)
 	mt := fd.mtime
 	req := wire2.Req{Op: wire2.OAppend, Ino: fd.ino, Size: int64(alen), Mtime: mt, Data: buf}
-	req.ID, req.First = c.k.nextID.Add(1), c.knownHead()
+	req.ID, req.First = c.k.nextID.Add(1), new(wire2.Sent)
 	fd.appending = true
 	fd.mu.Unlock()
 	var r *wire2.Resp
@@ -2069,7 +2069,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		if e != 0 {
 			return e
 		}
-		req.ID, req.First = c.k.nextID.Add(1), c.knownHead()
+		req.ID, req.First = c.k.nextID.Add(1), new(wire2.Sent)
 		if mergeFull {
 			req.BaseVer = fd.ver
 		}
@@ -2352,7 +2352,6 @@ func (fd *fileData) resolveUnknown() syscall.Errno {
 	if e != 0 {
 		return e
 	}
-	fd.unk.Since = fd.unk.First
 	r, errno := c.call(*fd.unk)
 	done()
 	if forgot(r) {
@@ -2369,6 +2368,11 @@ func (fd *fileData) resolveUnknown() syscall.Errno {
 		// result): the bytes are still pending and go out again
 		fd.unk = nil
 		return 0
+	case syscall.ENOENT:
+		if r != nil {
+			fd.unk = nil
+			return fd.dropGone(r)
+		}
 	}
 	return errno
 }

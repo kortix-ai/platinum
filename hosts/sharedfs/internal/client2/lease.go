@@ -1547,18 +1547,17 @@ func (c *Client) sendAround(l *lease, id uint64, ops []wire2.Req, seqs, touched 
 	// ours with a batch in flight, which shared() does not see from here
 	c.metadOrdered.Store(op.ID, struct{}{})
 	defer c.metadOrdered.Delete(op.ID)
-	op.First = c.knownHead()
+	op.First = new(wire2.Sent)
 	var r *wire2.Resp
 	var errno syscall.Errno
 	for try := 0; ; try++ {
 		r, errno = c.call(op)
-		op.Since = op.First
 		if forgot(r) {
 			// The records of a lease holder are kept (metad TrimOps): if l has been
 			// ours all the time, there never was one, and the op was not applied.
 			switch c.stillHeld(l) {
 			case nil:
-				op.First, op.Since = c.knownHead(), ""
+				op.First = new(wire2.Sent)
 				continue
 			case errStopped:
 				r = nil // not known: asked again below
