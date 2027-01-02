@@ -386,7 +386,7 @@ func listVolumes(s *vside, prefix string) (map[string]bool, error) {
 
 // rowTags: the volume's rows that no read op returns whole, compared as rows.
 var rowTags = []string{"lease", "lgen", "lsub", "lby", "cool", "rq", "rqt", "lk", "lkby", "snap", "snapm", "child",
-	"qh", "clk", "lmap", "lland", "lstage", "op", "opfloor", "w", "log"}
+	"qh", "clk", "lmap", "lland", "lstage", "op", "w", "log"}
 
 func (vf *verifier) volume(prefix, name string) {
 	tag := prefix + "/" + name
@@ -431,7 +431,7 @@ func (vf *verifier) volume(prefix, name string) {
 		return
 	}
 	k := va.k
-	vf.points(tag+": head and record", [][]byte{k.head(), k.vol(), k.ialloc(), k.xused(), k.gcFloorKey(), k.logFloorKey(), k.gcAt(), va.famKey()})
+	vf.points(tag+": head and record", [][]byte{k.head(), k.vol(), k.ialloc(), k.xused(), k.gcFloorKey(), k.logFloorKey(), k.opFloor(), k.gcAt(), va.famKey()})
 	var dtags []string
 	for t := range deltaTags {
 		dtags = append(dtags, t)

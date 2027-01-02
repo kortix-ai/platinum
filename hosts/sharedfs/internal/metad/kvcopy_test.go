@@ -394,6 +394,27 @@ func cloneMem(kv *memKV) *memKV {
 	return c
 }
 
+// Rows that no read returns are compared too: of a copy without one of them a
+// metad serves everything, and does not know what the row was there to say.
+func TestVerifyComparesTheRowsNoReadReturns(t *testing.T) {
+	e := newEnvOn(t, NewMemKV(), "sfs", nil)
+	a := e.dial("v", "A", false, "")
+	a.ok(create(root, "f"))
+	v, _, err := e.s.volume("v", false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	src := cloneMem(e.kv.(*memKV))
+	for name, key := range map[string][]byte{"opfloor": v.k.opFloor()} {
+		dst := cloneMem(src)
+		dst.Update(func(tx Tx) (any, error) { tx.Set(key, []byte("x")); return nil, nil })
+		rep, err := VerifyStores(src, dst, VerifyOptions{NoFork: true})
+		if !errors.Is(err, errStoresDiffer) || !sampled(rep, hex.EncodeToString([]byte(name))) {
+			t.Errorf("a row %q in one of them: %v, samples %v", name, err, rep.Samples)
+		}
+	}
+}
+
 // TestCopyFromPgRefusesKvdOnlyLoss: a counter that only ever had deltas
 // (no kv row) is copied with its folded value.
 func TestCopyFromPgRefusesKvdOnlyLoss(t *testing.T) {
