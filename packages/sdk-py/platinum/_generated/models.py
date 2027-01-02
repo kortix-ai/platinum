@@ -85,6 +85,37 @@ class AppAlertEvent(BaseModel):
     notices: list[Notice] = Field(..., description='What was told of it.')
 
 
+class RuntimeEnv(BaseModel):
+    secret: bool
+    value: str | None = Field(None, description='Absent for a secret.')
+
+
+class BuildEnv(BaseModel):
+    secret: bool
+    value: str | None = Field(None, description='Absent for a secret.')
+
+
+class App(BaseModel):
+    id: str
+    slug: str
+    name: str | None
+    changes_not_deployed: bool | None = Field(None, description='An edit of the app or of the project waits for its next release. Not in the list of projects.')
+
+
+class AppProject(BaseModel):
+    """
+    Apps that belong together, and the variables that each of them is given.
+    """
+    id: str
+    name: str
+    runtime_env: dict[str, RuntimeEnv] = Field(..., description="What each of its apps runs with beside its own variables. An app's own of the same name wins.")
+    build_env: dict[str, BuildEnv] = Field(..., description='The same, for their builds.')
+    apps: list[App] = Field(..., description='By slug.')
+    created_at: AwareDatetime
+    created_by: str | None
+    updated_at: AwareDatetime
+
+
 class Format(Enum):
     otlp = 'otlp'
     jsonl = 'jsonl'
@@ -1201,7 +1232,7 @@ class Browser1(BaseModel):
     profile_id: str | None = Field(..., description='The saved profile (bpf_…) the browser started from; null when none.')
 
 
-class App(BaseModel):
+class App1(BaseModel):
     """
     Only with include=app: the app whose VM the charge is for, deleted apps included; null for any other sandbox, a build and a volume. A deleted VM still names its app for 30 days.
     """
@@ -1225,7 +1256,7 @@ class BillingEvent(BaseModel):
     ts: AwareDatetime = Field(..., description='When the charge settled.')
     resource: BillingEventResource | None = Field(..., description='Set on `volume.storage` events; null on the others.')
     browser: Browser1 | None = Field(None, description='Only with include=browser: the browser whose sandbox the charge is for, with its owner tags and saved profile; null for any other sandbox.')
-    app: App | None = Field(None, description='Only with include=app: the app whose VM the charge is for, deleted apps included; null for any other sandbox, a build and a volume. A deleted VM still names its app for 30 days.')
+    app: App1 | None = Field(None, description='Only with include=app: the app whose VM the charge is for, deleted apps included; null for any other sandbox, a build and a volume. A deleted VM still names its app for 30 days.')
 
 
 class BillingEventPage(BaseModel):
@@ -2505,16 +2536,6 @@ class PausedBy(Enum):
     moved = 'moved'
     disconnected = 'disconnected'
     NoneType_None = None
-
-
-class RuntimeEnv(BaseModel):
-    secret: bool
-    value: str | None = Field(None, description='Absent for a secret.')
-
-
-class BuildEnv(BaseModel):
-    secret: bool
-    value: str | None = Field(None, description='Absent for a secret.')
 
 
 class Missing(BaseModel):
