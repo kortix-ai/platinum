@@ -190,22 +190,6 @@ func (o *ownWrites) request(msg []byte) {
 	}
 }
 
-// mayWrite says whether a handle of this guest may write to node, or is being
-// opened for it. A mapping keeps its handle.
-func (o *ownWrites) mayWrite(node uint64) bool {
-	o.mu.Lock()
-	defer o.mu.Unlock()
-	if o.files[node] != nil {
-		return true
-	}
-	for _, n := range o.opens {
-		if n == node {
-			return true
-		}
-	}
-	return false
-}
-
 // touches: a READ since the last WRITE was answered has a page of [off, end).
 // mu held.
 func (f *writableFile) touches(off, end uint64) bool {
@@ -311,7 +295,7 @@ func (r *Relay) holdWrite(p []byte) bool {
 	}
 	if end == w.off || !w.f.touches(w.off, end) {
 		if end > w.off {
-			r.sizes.wrote(w.node, end)
+			r.sizes.grew(w.node, end)
 		}
 		o.answerWrite(unique, w)
 		o.mu.Unlock()
@@ -331,7 +315,7 @@ func (r *Relay) holdWrite(p []byte) bool {
 		c := &check{r: r, w: w, end: end, step: time.NewTicker(cmp.Or(r.own.testStep, checkStep)), left: checkSteps}
 		defer c.step.Stop()
 		if c.older(wait) {
-			r.sizes.wrote(w.node, end)
+			r.sizes.grew(w.node, end)
 		} else {
 			p = eioReply(p)
 		}
@@ -362,9 +346,6 @@ func (o *ownWrites) answerWrite(unique uint64, w *fileWrite) {
 // askTries is how often the kernel is asked, or told to drop a page, until the
 // write fails: for some 60 ms, if it answers.
 const askTries = 6
-
-// askPages is how many pages it is asked for at most, some 30 ms.
-const askPages = 1 << 10
 
 // checkSteps times checkStep is how long all of a check may take. It is counted
 // in steps, for the clock goes on while a sandbox is stopped.
@@ -490,52 +471,35 @@ func (w *fileWrite) wrote(b []byte, off uint64) bool {
 }
 
 // drop drops the page of [at, next), which holds other bytes than the write's
-// there. A READ that asks for it afterwards says that it is gone; what that one
-// brings is newer than the write.
+// there, and reports whether it is gone. The kernel does not say so, so it is
+// asked again. A READ that asks for the page meanwhile says it too; what that
+// one brings is newer than the write.
 func (c *check) drop(at, next uint64) bool {
 	o, w := &c.r.own, c.w
 	o.mu.Lock()
 	w.f.dropping, w.f.readAgain = at&^(pageSize-1), false
 	o.mu.Unlock()
-	return c.evict(at, next, pageSize, func(left []byte) bool {
-		o.mu.Lock()
-		defer o.mu.Unlock()
-		return w.f.readAgain || w.wrote(left, at)
-	})
-}
-
-// evict has the kernel drop its pages from the one of at on, as many bytes as
-// size, or all if that is 0. It reports whether those of [at, next) are gone,
-// which the kernel does not say: gone is asked about what it still shows of one.
-// Only a page that a program changes through a mapping can stay, so if none can,
-// nothing is asked. false also: they are too many to ask for.
-func (c *check) evict(at, next, size uint64, gone func(left []byte) bool) bool {
-	msg := invalPages(c.w.node, at&^(pageSize-1), size)
+	msg := invalPages(w.node, at&^(pageSize-1), pageSize)
 	for try := range askTries {
 		if try > 0 {
 			c.tryLater(try)
-		}
-		stays := c.r.own.mayWrite(c.w.node)
-		if stays && next-at > askPages*pageSize {
-			return false
 		}
 		err, ok := await(c, c.aside(func() error { return c.r.notifyKernel(msg, nil) }))
 		if !ok {
 			return false
 		}
-		if err == nil && !stays && !c.r.own.mayWrite(c.w.node) {
-			return true
+		var left heldPages
+		if err == nil {
+			left, err = c.pages(at, uint32(next-at))
 		}
-		for page := at; page < next && err == nil && ok; {
-			end := min(page&^(pageSize-1)+pageSize, next)
-			var got heldPages
-			if got, err = c.pages(page, uint32(end-page)); got.buf != nil {
-				ok = len(got.data) == 0 || gone(got.data)
-				bufPool.Put(got.buf)
-			}
-			page = end
+		gone := err == nil && (len(left.data) == 0 || w.wrote(left.data, at)) || err == unix.ENOENT
+		if left.buf != nil {
+			bufPool.Put(left.buf)
 		}
-		if err == unix.ENOENT || err == nil && ok {
+		o.mu.Lock()
+		gone = gone || err == nil && w.f.readAgain
+		o.mu.Unlock()
+		if gone {
 			return true
 		}
 	}

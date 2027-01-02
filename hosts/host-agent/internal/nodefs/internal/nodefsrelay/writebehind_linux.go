@@ -250,7 +250,7 @@ func (r *Relay) writeLocally(msg []byte) bool {
 	w.ends[fh] = run.end
 	w.mu.Unlock()
 	w.taken.Add(1)
-	r.sizes.wrote(node, off+uint64(size))
+	r.sizes.grew(node, off+uint64(size))
 	var out [8]byte // fuse_write_out
 	binary.LittleEndian.PutUint32(out[:], size)
 	r.answer(unique, 0, out[:])

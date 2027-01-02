@@ -538,6 +538,9 @@ func (r *Relay) toServer() {
 			bufPool.Put(bp)
 			bp = nil
 		}
+		if r.answerStat(msg) {
+			continue
+		}
 		r.own.request(msg)
 		r.writeBarrier(msg)
 		if r.flushBehind(msg) {
@@ -641,6 +644,7 @@ func (r *Relay) readLoop(conn net.Conn) error {
 		r.trim(h.Ack)
 		switch h.Type {
 		case nodefswire.Reply:
+			r.sizes.seen.Add(1)
 		case nodefswire.Ack:
 			continue
 		case nodefswire.Note:
@@ -668,7 +672,7 @@ func (r *Relay) readLoop(conn net.Conn) error {
 				// holds them. ENOENT: the kernel no longer has the inode.
 				r.waitNotes()
 				if b := p[nodefswire.FuseOutHeaderLen:]; nodefswire.IsStore(p) {
-					r.sizes.stored(binary.LittleEndian.Uint64(b), binary.LittleEndian.Uint64(b[8:])+uint64(binary.LittleEndian.Uint32(b[16:])))
+					r.sizes.grew(binary.LittleEndian.Uint64(b), binary.LittleEndian.Uint64(b[8:])+uint64(binary.LittleEndian.Uint32(b[16:])))
 				}
 				if writeDev(r.dev, p) == unix.ENODEV {
 					return &RejectedError{Code: nodefswire.RejectClosed, Msg: "fuse connection ended"}

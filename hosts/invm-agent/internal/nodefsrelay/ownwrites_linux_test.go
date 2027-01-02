@@ -67,7 +67,7 @@ func (f *stubFile) handle(op uint32, unique uint64, p []byte) bool {
 	case op == opGetattr && node == fileNode:
 		f.answerSize(unique, len(f.data))
 	case op == opSetattr && node == fileNode:
-		if binary.LittleEndian.Uint32(body)&fattrSize != 0 {
+		if binary.LittleEndian.Uint32(body)&(1<<3) != 0 /* FATTR_SIZE */ {
 			n := int(binary.LittleEndian.Uint64(body[16:]))
 			f.data = append(f.data, make([]byte, max(n-len(f.data), 0))...)[:n]
 		} else if f.asks != nil {
@@ -175,15 +175,20 @@ func newOwnWriteGuest(t *testing.T, size int) *ownWriteGuest {
 		t.Fatal(err)
 	}
 	g := &ownWriteGuest{t: t, r: r, f: f, mnt: mnt}
+	if os.Getenv("NODEFSRELAY_OWN_NS") != "" { // a handle is for root only
+		g.openAs(func() (int, error) { return unix.Open(filepath.Join(mnt, "f"), unix.O_PATH, 0) })
+	}
 	for _, fd := range []*int{&g.writer, &g.reader} {
 		if *fd, err = unix.Open(filepath.Join(mnt, "f"), unix.O_RDWR, 0); err != nil {
 			t.Fatal(err)
 		}
 	}
 	t.Cleanup(func() {
-		r.Close()
+		// The programs first: where fusectl is not mounted, a connection ends
+		// with its last user only.
 		unix.Close(g.writer)
 		unix.Close(g.reader)
+		r.Close()
 	})
 	g.read(g.writer, 0, size)
 	return g
@@ -607,6 +612,9 @@ func TestACheckEndsInTime(t *testing.T) {
 	} {
 		for _, closed := range []bool{false, true} {
 			t.Run(c.name+map[bool]string{true: ", and the relay ends"}[closed], func(t *testing.T) {
+				if closed {
+					needAbort(t)
+				}
 				var g *ownWriteGuest
 				var wrote chan struct{}
 				var err *error
@@ -671,6 +679,17 @@ func TestADropTheKernelDidNotTake(t *testing.T) {
 				s.conn.Write(nodefswire.AppendFrame(nil, nodefswire.Reply, 0, s.recvSeq, m))
 			}
 			s.mu.Unlock()
+			for from := time.Now(); fails == unix.ENOMEM && len(s.answers) == 0 && time.Since(from) < 5*time.Second; time.Sleep(time.Millisecond) {
+				s.mu.Lock()
+				again := s.conns > 1
+				if again { // the question may be lost with the connection: a server sends it again
+					s.conn.Write(nodefswire.AppendFrame(nil, nodefswire.Reply, 0, s.recvSeq, ask))
+				}
+				s.mu.Unlock()
+				if again {
+					break
+				}
+			}
 			select {
 			case on := <-s.answers:
 				if again := on > 1; again != (fails == unix.ENOMEM) {
@@ -735,6 +754,36 @@ func TestAPageThatIsNotDropped(t *testing.T) {
 	}
 }
 
+// The page is dropped, and another program reads it again: what it shows then
+// need not be the write's bytes, for another client writes there too.
+func TestAPageThatIsReadAgain(t *testing.T) {
+	if ownNamespace(t) {
+		return
+	}
+	g := newOwnWriteGuest(t, 4096)
+	question, drop := isNotify(notifyRetrieve), isNotify(notifyInvalInode)
+	var drops atomic.Int64
+	g.r.own.testNotify = func(m []byte) (error, bool) {
+		if drop(m) {
+			drops.Add(1)
+		} else if question(m) && drops.Load() > 0 {
+			g.f.mu.Lock()
+			copy(g.f.data, "another client's")
+			g.f.mu.Unlock()
+			g.read(g.reader, 0, 4096)
+		}
+		return nil, false
+	}
+	wrote, err, _ := g.overtaken(true)
+	g.await(wrote, "the write")
+	if *err != nil || drops.Load() != 1 {
+		t.Errorf("the write ends with %v, and the page was dropped %d times", *err, drops.Load())
+	}
+	if got := g.read(g.writer, 0, 7); string(got) != "another" {
+		t.Errorf("the program reads %q", got)
+	}
+}
+
 // The kernel does not take the size a write makes the file, so it does not say
 // what it holds there: the program is not told that its write is done.
 func TestASizeTheKernelDoesNotTake(t *testing.T) {
@@ -764,8 +813,8 @@ func TestASizeTheKernelDoesNotTake(t *testing.T) {
 			if want := map[bool]error{true: unix.EIO}[fails]; err != want {
 				t.Errorf("the write ends with %v, want %v, and the program reads %q", err, want, g.read(g.writer, 100, 50))
 			}
-			if want := map[bool]uint64{false: 150, true: 100}[fails]; g.least().least != want {
-				t.Errorf("the kernel is taken to have %d bytes of the file, want %d", g.least().least, want)
+			if want := map[bool]uint64{false: 150, true: 100}[fails]; g.known() != want {
+				t.Errorf("the kernel is taken to have %d bytes of the file, want %d", g.known(), want)
 			}
 		})
 	}
