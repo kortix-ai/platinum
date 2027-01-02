@@ -377,38 +377,42 @@ func TestAnAppendIsNotAskedForForEver(t *testing.T) {
 			t.Parallel()
 			r, _, _ := realPair(t, nil)
 			var tap *callTap
-			c := mkLeases(t, r, "c", false, func(c *Client) { tap = newCallTap(c) })
+			c := mkLeases(t, r, "c", false, func(c *Client) {
+				tap = newCallTap(c)
+				c.cfg.ReqTimeout = 500 * time.Millisecond
+			})
 			ino := create(t, r, "f")
 			waitFor(t, func() bool { _, e := c.getattr(ino, true); return e == 0 })
 			h := openAppend(t, c, ino)
 			if _, errno := h.Write(bg, []byte("a;"), 0); errno != 0 || h.Fsync(bg, 0) != 0 {
 				t.Fatal(errno)
 			}
-			var asked atomic.Int64
+			var asked atomic.Int64 // since the close
+			var closed atomic.Bool
 			tap.onCall(func(q *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
 				if q.Op != wire2.OAppend {
 					return send()
 				}
-				switch {
-				case asked.Add(1) == 1:
+				if !closed.Load() {
 					q.First.Note(c.knownHead())
 					return nil, syscall.ETIMEDOUT
-				case why == syscall.ENOENT: // the mount has not heard of it yet
+				}
+				if asked.Add(1); why == syscall.ENOENT { // the mount has not heard of it yet
 					return &wire2.Resp{Errno: wire2.ENOENT}, why
 				}
 				return &wire2.Resp{Errno: int(why)}, why
 			})
-			c.cfg.ReqTimeout = 10 * time.Millisecond
 			if _, errno := h.Write(bg, []byte("b;"), 2); errno != 0 {
 				t.Fatal(errno)
 			}
 			if errno := h.Flush(bg); errno != syscall.ETIMEDOUT {
 				t.Fatalf("the close: %v", errno)
 			}
+			closed.Store(true)
 			closeH(h, 1)
 			time.Sleep(13 * time.Second)
-			if n, most := asked.Load(), map[syscall.Errno]int64{syscall.ENOENT: 2, syscall.EROFS: 5}[why]; n < 2 || n > most {
-				t.Errorf("sent %d times in 13 s, want at most %d", n, most)
+			if n, most := asked.Load(), map[syscall.Errno]int64{syscall.ENOENT: 1, syscall.EROFS: 4}[why]; n < 1 || n > most {
+				t.Errorf("sent %d more times in 13 s, want at most %d", n, most)
 			}
 		})
 	}
