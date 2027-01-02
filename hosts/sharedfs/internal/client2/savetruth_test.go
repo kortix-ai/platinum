@@ -415,7 +415,9 @@ func (tr *truth) run(steps []step) (reqs []int, err error) {
 		w.c.settle(r.Stamp) // it has heard of the file before it does anything
 		w.fd, _ = w.c.file(tr.ino)
 		if tr.open {
+			w.fd.mu.Lock() // the mount looks at its files meanwhile
 			w.fd.writers = 1
+			w.fd.mu.Unlock()
 		}
 		w.fd.observe(r.Inode)
 	}
