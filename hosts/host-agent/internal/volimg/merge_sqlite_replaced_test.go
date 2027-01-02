@@ -61,6 +61,9 @@ func TestDriveDatabaseWhoseNameIsAFolderNowIsKeptWhole(t *testing.T) {
 			[]string{"x.db->there", cp + "=71", cp + "-wal=70"}},
 		{"head has an older link, the job's -wal has grown", link(other, 6), wal(base, 1, 11), wal(side, 7, 70),
 			[]string{cp + "->there", "x.db=10", "x.db-wal=70"}},
+		// Left where it is, the file would be gone when SQLite next opens the database.
+		{"head has an older link and a file named like a -journal, the job's database has a -wal", spec{"x.db": link(other, 6)["x.db"], "x.db-journal": f(other, 6, 52)}, wal(base, 1, 11), db(side, 7, 71, 70),
+			[]string{cp + "->there", cp + "-journal=52", "x.db=71", "x.db-wal=70"}},
 		{"head has a folder named like the -wal, the job's -wal has grown", spec{"x.db": f(base, 1, 10), "x.db-wal": "d:" + other, "x.db-wal/f": f(other, 1, 1)}, wal(base, 1, 11), wal(side, 7, 70),
 			[]string{"x.db-wal/f=1", "x.db=10", cp + "-wal=70"}},
 		{"the job makes a folder, head's file has a folder named like a -wal", spec{"x.db": f(other, 6, 0), "x.db-wal": "d:" + other, "x.db-wal/f": f(other, 6, 60)}, spec{}, folder(side),

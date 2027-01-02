@@ -24,7 +24,7 @@ func TestConflictCopyNeverTakesTheNameOfAnotherVersion(t *testing.T) {
 	base, other, side := at(1, "base"), at(6, "other"), at(9, "side")
 	f := func(vid string, mtime, size int) string { return fmt.Sprintf("f:%s@%d:%d", vid, mtime, size) }
 	newer := 1 << 62 // than every write of the job's
-	long := strings.Repeat("n", 240)
+	long, wide := strings.Repeat("n", 240), strings.Repeat("é", 120)
 	for _, c := range []struct {
 		name    string
 		sub     string
@@ -176,6 +176,14 @@ func TestConflictCopyNeverTakesTheNameOfAnotherVersion(t *testing.T) {
 			want: []string{long + "1.db=60", long + "2.db=61",
 				long[:244-len(tag)] + tag + ".db=70", long[:244-len(tag)] + tag + ".db-wal=80",
 				long[:244-len(tag2)] + tag2 + ".db=71", long[:244-len(tag2)] + tag2 + ".db-wal=81"},
+		},
+		{
+			name: "a name of two-byte characters that is cut to the length of a copy's",
+			H:    spec{"x" + wide: f(other, newer, 60), wide + ".db": f(other, newer, 61)},
+			B:    spec{"x" + wide: f(base, 1, 10), wide + ".db": f(base, 1, 11)},
+			M:    spec{"x" + wide: f(side, 7, 70), wide + ".db": f(side, 7, 71), wide + ".db-wal": f(side, 7, 81)},
+			want: []string{"x" + wide + "=60", wide + ".db=61", "x" + wide[:226] + tag + "=70",
+				wide[:216] + tag + ".db=71", wide[:216] + tag + ".db-wal=81"},
 		},
 		{
 			name: "a commit writes into a folder that is a file at head, with the name of a copy",
