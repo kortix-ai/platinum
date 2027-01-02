@@ -494,7 +494,7 @@ func attachTAPBridge(tapName string, binds ...l2iso.Binding) error {
 // order. A start's or resume's own TAP cleanup (a stale TAP before setupTAP,
 // a start that fails before its VM is registered) uses it, so that cleanup
 // never waits behind other starts. A start that fails after registering is
-// stopped through teardownVM, which yields: that create has already failed.
+// stopped through endVM, which yields: that create has already failed.
 func teardownTAP(tapName string) { teardownTAPOrdered(tapName, false) }
 
 // teardownTAPBehindStarts is teardownTAP for a VM that is going away (a

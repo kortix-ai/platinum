@@ -20,32 +20,21 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/vold"
 )
 
-// voldLists says whether recordingVold's daemon lists its mounts (func() bool),
-// voldCommitFails whether its commits fail.
-var (
-	voldLists       atomic.Value
-	voldCommitFails atomic.Bool
-)
-
 // recordingVold answers the calls a teardown makes for one read/write mount
 // and records them in order: "commit" (or "commit without a freeze"), "hold",
-// "close". onCommit, if any, runs while the commit is on its way.
+// "close", and an "open" of any mount. onCommit, if any, runs while the commit is on its
+// way.
 func recordingVold(t *testing.T, sandboxID, mountID string, onCommit ...func()) func() []string {
 	t.Helper()
-	voldLists.Store(func() bool { return true })
-	voldCommitFails.Store(false)
 	var mu sync.Mutex
 	var calls []string
 	closed := false
-	var mi vold.MountInfo
-	mi.MountID, mi.SandboxID, mi.Generation, mi.Device.CHID = mountID, sandboxID, 1, "vol-1"
 	sock := filepath.Join(t.TempDir(), "vold.sock")
 	ln, err := net.Listen("unix", sock)
 	if err != nil {
@@ -58,17 +47,16 @@ func recordingVold(t *testing.T, sandboxID, mountID string, onCommit ...func()) 
 		defer mu.Unlock()
 		switch {
 		case p == "mounts":
-			if !voldLists.Load().(func() bool)() {
-				http.Error(w, `{"error":"busy"}`, http.StatusInternalServerError)
-				return
-			}
 			out := []vold.MountInfo{}
 			if !closed {
+				var mi vold.MountInfo
+				mi.MountID, mi.SandboxID, mi.Generation = mountID, sandboxID, 1
 				out = append(out, mi)
 			}
 			_ = json.NewEncoder(w).Encode(out)
-		case p == "mounts/"+mountID && !closed:
-			_ = json.NewEncoder(w).Encode(mi)
+		case p == "open":
+			calls = append(calls, p)
+			_, _ = w.Write([]byte(`{}`))
 		case strings.HasPrefix(p, "mounts/"+mountID+"/"):
 			action := strings.TrimPrefix(p, "mounts/"+mountID+"/")
 			call := action
@@ -84,10 +72,6 @@ func recordingVold(t *testing.T, sandboxID, mountID string, onCommit ...func()) 
 			calls = append(calls, call)
 			switch action {
 			case "commit":
-				if voldCommitFails.Load() {
-					http.Error(w, `{"error":"the store is away"}`, http.StatusInternalServerError)
-					return
-				}
 				_ = json.NewEncoder(w).Encode(vold.CommitResult{Outcome: "noop"})
 			case "close":
 				closed = true

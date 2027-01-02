@@ -37,8 +37,10 @@ func volIsRootMount(m vold.MountInfo) bool { return m.MountPath == "/" }
 
 // volHasRootMount reports whether a running sandbox boots from a volume.
 func volHasRootMount(sandboxID string) bool {
-	for _, m := range volSandboxMounts(sandboxID) {
-		if volIsRootMount(m) {
+	_, ms := volTeardownMounts(sandboxID, volWaitStop)
+	for _, m := range ms {
+		// One whose state cannot be read does not say where it is mounted (volMountsOnDisk).
+		if volIsRootMount(m) || m.MountPath == "" && volRootBootMarked(sandboxID) {
 			return true
 		}
 	}
@@ -51,6 +53,9 @@ func volHasRootMount(sandboxID string) bool {
 // commit failed keeps its overlay and keeps retrying, crash-consistently,
 // with the VM gone). Nothing of the sandbox stays on this host.
 func stopRootVolume(sandboxID string) error {
+	// All of that goes by the sandbox alone. Should its VM end by itself meanwhile, the
+	// next one waits here, and is not taken for it.
+	defer lockSnapLifecycle(sandboxID)()
 	running := vmMayRun(sandboxID)
 	if hung, why := stopTakesHungPath(sandboxID, running); hung {
 		return stopRootVolumeHung(sandboxID, why)
@@ -214,6 +219,8 @@ func (h hungStop) commitAndClose(sandboxID string, deadline time.Time) (failed m
 		return failed, commitAt, true
 	case <-time.After(remainingBudget(deadline, time.Second)):
 		log.Printf("[host-agent] %s: hung-guest stop: the devices are still closing at the %s budget; the close finishes on its own and reports itself", sandboxID, h.budget)
+		_, ms := volTeardownMounts(sandboxID, volWaitStop)
+		volTellHeld(sandboxID, ms, "its device is still closing")
 		return failed, commitAt, false
 	}
 }

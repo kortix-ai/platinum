@@ -175,6 +175,11 @@ func stageSnapForUpload(sandboxID, jailDir string) (string, func(), error) {
 // fence leaked here is a sandbox that can never be started again on this host.
 func stageSnapUnderFence(sandboxID, jailDir string, mu *sync.Mutex) (string, func(), error) {
 	defer mu.Unlock()
+	if !rootDiskFree(jailDir) {
+		// The disk would not be the one that the memory image belongs to. Nor may
+		// this wait for it: a start waits for this fence.
+		return "", nil, errors.New("snap-upload staging deferred: a last write of its VM to the root disk is still under way")
+	}
 	staging := snapUploadStagingDir(sandboxID)
 	cleanup := func() {
 		if err := os.RemoveAll(staging); err != nil {

@@ -679,7 +679,7 @@ func hotSpillEntry(sandboxID string, e *hotEntry, why string, retry bool) error 
 				log.Printf("[hot-pause] %s: the disk-only stop failed too: %v", sandboxID, derr)
 			}
 		}
-		if isPendingRecovery(sandboxID) {
+		if hotVM(sandboxID) == nil && vmMayRun(sandboxID) {
 			// Not a stop that rolled back: its kill has not ended the VM.
 			return hotEndUntracked(sandboxID, e.marker, e.failedStops, why)
 		}
@@ -722,12 +722,12 @@ func hotRepause(sandboxID string, e *hotEntry, stopErr error, at time.Time, fail
 	return true
 }
 
-// hotEndUntracked ends a hot pause whose VM is not in vms[] any more, once that
-// VM has ended (hotEndGone). While this host still ends it (endLater), nothing is
-// reported, so the control plane keeps the room for it; the pause is looked at
-// again after hotEndingGap, and a command that needs the sandbox stopped fails.
+// hotEndUntracked ends a hot pause whose VM is off this host's books, once that VM
+// cannot run any more (hotEndGone). Until then nothing is reported, so the control
+// plane keeps the room for it; the pause is looked at again after hotEndingGap, and
+// a command that needs the sandbox stopped fails.
 func hotEndUntracked(sandboxID string, m hotMarker, failedStops int, why string) error {
-	if !isPendingRecovery(sandboxID) {
+	if !vmMayRun(sandboxID) {
 		hotEndGone(sandboxID, m, why)
 		return nil
 	}
@@ -779,7 +779,7 @@ func hotEndGone(sandboxID string, m hotMarker, why string) {
 }
 
 // hotDiscard ends a hot pause for a delete without letting the guest run
-// again: the delete then kills the paused hypervisor (teardownVM signals it,
+// again: the delete then kills the paused hypervisor (endVM signals it,
 // no guest call). A guest that ran again would have its network while the
 // control plane counts it gone. Nothing is reported: the delete owns what
 // follows.
@@ -920,7 +920,8 @@ func hotRelievePressure() int {
 // still holds (its probe not answered yet) is decided once recovery has: it is
 // adopted, or recovery gives it up (recovery.PendingMaxHeld). Calling a held
 // VM gone earlier would write a disk-only stop-meta that makes recovery kill a
-// live, paused VM as the leftover of a stop.
+// live, paused VM as the leftover of a stop. Nor before one that is ending here has
+// stopped running.
 func hotPauseAdoptAtStartup() {
 	if n := hotResendEndsAtStartup(); n > 0 {
 		log.Printf("[hot-pause] %d end report(s) an earlier agent left are sent again", n)
@@ -938,9 +939,12 @@ func hotPauseAdoptAtStartup() {
 		if !ok {
 			continue
 		}
-		if hotVM(id) == nil && isPendingRecovery(id) {
+		undecided := func() bool {
+			return hotVM(id) == nil && (isPendingRecovery(id) || vmEnding(id) && vmMayRun(id))
+		}
+		if undecided() {
 			go func() {
-				for end := time.Now().Add(recovery.PendingMaxHeld + time.Minute); time.Now().Before(end) && hotVM(id) == nil && isPendingRecovery(id); {
+				for end := time.Now().Add(recovery.PendingMaxHeld + time.Minute); time.Now().Before(end) && undecided(); {
 					time.Sleep(2 * time.Second)
 				}
 				hotAdoptOne(id, m)

@@ -13,10 +13,10 @@ func TestRenameToFreshNameSkipsSiblingLeases(t *testing.T) {
 	a := e.client("a", "", false, 2*time.Second)
 	d := leasedDir(t, a, "sib")
 	sharedMkdir(t, a, 1, "S")
+	entered, release := holdBatches(t, d) // before the create: its batch leaves by itself soon
 	if _, errno := lcreate(t, a, d, "f", "x"); errno != 0 {
 		t.Fatal(errno)
 	}
-	entered, release := holdBatches(t, d)
 	go a.flushFor(d)
 	waitClosed(t, entered, "batch parked")
 	res := make(chan error, 1)

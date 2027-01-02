@@ -175,7 +175,7 @@ describe('what is built', () => {
 describe('who builds it', () => {
   dbTest('Railpack, with the build variables, unless the app names a Dockerfile or the host was not rolled', async () => {
     const { RAILPACK_FENCE } = await import('../api/templates');
-    const { NO_RAILPACK_HOST } = await import('../buildRetry');
+    const { NO_OWN_STORE_HOST, NO_RAILPACK_HOST, NO_ROOM_HOST } = await import('../buildRetry');
     const rolled = (yes: boolean) => pg`UPDATE hosts SET metadata = (metadata - 'railpackV') || ${pg.json(yes ? { railpackV: 1 } : {})} WHERE id = ${rig.host}`;
     const sent = (d: any) => { const p = rig.built.get(d.template_id); return [p.op, p.builder, p.dockerfile, p.buildEnv]; };
     const build_env = { MODE: { value: 'prod' }, KEY: { value: 'k', secret: true } }, env = { MODE: 'prod', KEY: 'k' };
@@ -199,6 +199,12 @@ describe('who builds it', () => {
       rig.builds.set(`${repo}/repo`, { fail: NO_RAILPACK_HOST });
       const failed = await rig.ended((await rig.call('PATCH', `/${a.id}`, { build_env: { MODE: { value: 'x' } } })).body.deployment.id);
       expect(failed.error).toMatchObject({ code: 'build_failed', message: 'the app has no Dockerfile, and no host can build without one yet', hint: expect.stringContaining('Add a Dockerfile') });
+      // Nor is it when no host had room for the build, or a store to give it.
+      for (const [fail, message] of [[NO_ROOM_HOST, 'no host has room for this build right now'], [NO_OWN_STORE_HOST, 'no host can take this build right now']] as const) {
+        rig.builds.set(`${repo}/repo`, { fail });
+        const d = await rig.ended((await rig.call('POST', `/${a.id}/deploy`)).body.deployment.id);
+        expect(d.error).toMatchObject({ code: 'build_failed', message, hint: expect.stringContaining('Nothing is wrong with the app') });
+      }
       await rig.call('DELETE', `/${a.id}`);
     } finally { rig.builds.delete(`${repo}/repo`); await rolled(false); }
   });
@@ -225,6 +231,25 @@ describe('the commit is of the source that is deployed', () => {
     expect((await rig.call('PATCH', `/${a.id}`, { source: { kind: 'git', repo: `${repo}/repo`, ref: 'feature/x' } })).body.redeploy_queued).toBe(false);
     const d = await rig.ended((await rig.call('POST', `/${a.id}/start`)).body.deployment.id);
     expect([d.status, d.commit.sha, d.template_id === first.template_id]).toEqual(['live', git('rev-parse', 'feature/x'), false]);
+    await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+  });
+
+  dbTest('a variable sent along with the source and the token the app has ships the commit that is live, and leaves a rollback\'s pause', async () => {
+    const source = { kind: 'git', repo: `${repo}/private`, ref: 'trunk', token: TOKEN }, a = await rig.create('unused', 'same-token', { source });
+    const first = await rig.ended(a.d), was = first.commit.sha;
+    commit('nobody deployed this');
+    const edit = async (body: object) => rig.ended((await rig.call('PATCH', `/${a.id}`, body)).body.deployment.id);
+    const d = await edit({ source, env_mode: 'merge', runtime_env: { ONE: { value: '1' } } });
+    expect([d.status, d.trigger, d.commit.sha, d.template_id]).toEqual(['live', 'env', was, first.template_id]);
+    // By itself it is no edit at all.
+    expect((await rig.call('PATCH', `/${a.id}`, { source })).body.redeploy_queued).toBe(false);
+    await rig.ended((await rig.call('POST', `/${a.id}/rollback`, { to_release: 1 })).body.deployment.id);
+    const paused = async () => (await rig.app(a.id)).auto_deploy_hold;
+    const after = await edit({ source, env_mode: 'merge', runtime_env: { TWO: { value: '2' } } });
+    expect([after.trigger, after.commit.sha, await paused()]).toEqual(['env', was, 'rollback']);
+    // Another branch is another source: it goes to that commit, and ends the pause.
+    const moved = await edit({ source: { ...source, ref: 'feature/x' } });
+    expect([moved.trigger, moved.commit.sha, await paused()]).toEqual(['manual', git('rev-parse', 'feature/x'), null]);
     await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
   });
 

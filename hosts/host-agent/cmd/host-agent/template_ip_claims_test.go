@@ -71,7 +71,7 @@ func TestTemplateIPClaimsFollowTheTemplatesOnDisk(t *testing.T) {
 func TestSnapshotTemplateClaimsTheBakedAddressBeforeStoppingItsSource(t *testing.T) {
 	fn := funcBody(t, readSource(t, "snapshot.go"), "func snapshotTemplate(")
 	claim := strings.Index(fn, "claimTemplateIP(v.ip)")
-	stop := strings.Index(fn, "\n\t_ = stopVM(sandboxID)\n") // the teardown of a source that was captured
+	stop := strings.Index(fn, "// Source no longer needed — kill it so its IP/TAP get released.\n\tstopVM(sandboxID)")
 	if claim < 0 || stop < 0 || claim > stop {
 		t.Fatalf("snapshotTemplate must claim its baked address before stopVM releases the source's address (claim at %d, stop at %d)", claim, stop)
 	}

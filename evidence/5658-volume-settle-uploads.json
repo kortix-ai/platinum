@@ -1,0 +1,139 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "volume-settle-uploads",
+  "pr": 5658,
+  "commit": "ba642db217eca96e0ac9179ea49e86dfe162952d",
+  "claim": "With volSettleUploads, a 64 MiB save that stored 11,994 bytes counts 11,994 bytes against the stored-bytes budgets once its blocks are in object storage.",
+  "metrics": [
+    {
+      "name": "stored bytes counted for one settled 64-block save",
+      "unit": "bytes",
+      "before": 67108864,
+      "after": 11994,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55432/platinum_test bun test src/vol/settleUploads.int.test.ts; before: the same test with fastack.ts, commits.ts and hostApi.ts from main (Expected: 11994, Received: 67108864); 11994 is a synthetic host report"
+    },
+    {
+      "name": "stored bytes counted for a save with 1 MiB of new random data, real sandbox",
+      "unit": "bytes",
+      "before": 20971520,
+      "after": 1065569,
+      "n": 1,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --check volume.settle_uploads --parallel 1; one run at this commit on a KVM host with its own control plane, Postgres 16, object store and cache node; before: the whole count the same save was recorded with; two earlier runs of the same code counted 1064615 and 1064346"
+    },
+    {
+      "name": "stored bytes counted after 1.2 GiB of compressible rewrites under a 1 GiB client maximum",
+      "unit": "bytes",
+      "before": 1281359872,
+      "after": 364887,
+      "n": 1,
+      "where": "local",
+      "source": "throwaway check on the same host, not in this PR: three 400 MiB saves of distinct padded blocks, then PUT files/content; before: grant off, the PUT answered 403; after: grant on, 201"
+    },
+    {
+      "name": "flush report p50, run 1",
+      "unit": "ms",
+      "before": 0.752,
+      "after": 0.866,
+      "n": 1500,
+      "where": "local",
+      "source": "local A/B script on Postgres 16: blocksFlushed of one 64-block commit, reports with and without storedBytes alternating in one process, first 100 discarded, DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55432/platinum_test; run 1 of 3; p95 1.507 ms without, 1.684 ms with"
+    },
+    {
+      "name": "flush report p50, run 2",
+      "unit": "ms",
+      "before": 0.711,
+      "after": 0.747,
+      "n": 1500,
+      "where": "local",
+      "source": "local A/B script on Postgres 16: blocksFlushed of one 64-block commit, reports with and without storedBytes alternating in one process, first 100 discarded, DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55432/platinum_test; run 2 of 3; p95 1.402 ms without, 1.627 ms with"
+    },
+    {
+      "name": "flush report p50, run 3",
+      "unit": "ms",
+      "before": 0.97,
+      "after": 1.029,
+      "n": 1500,
+      "where": "local",
+      "source": "local A/B script on Postgres 16: blocksFlushed of one 64-block commit, reports with and without storedBytes alternating in one process, first 100 discarded, DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55432/platinum_test; run 3 of 3; p95 2.444 ms without, 2.477 ms with"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_volume_settle_uploads.py::volume.settle_uploads",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --check volume.settle_uploads --parallel 1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the host-agent of main f5749f8f4 and this control plane it fails: 20 s after a save recorded with 20971520 bytes the volume still counts 20971520 of them. The control plane of main refuses the grant with 400."
+    },
+    {
+      "id": "apps/api/src/vol/settleUploads.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55659/platinum_test bun test src/vol/settleUploads.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "0 pass, 9 fail with fastack.ts, commits.ts and hostApi.ts from main: the commit still counts 67108864 bytes, expected 11994. With only the follow-up delete not settling, 2 of 9 fail: split reports leave 8388608 bytes counted, expected 500."
+    },
+    {
+      "id": "hosts/host-agent/internal/vold/settle_test.go",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -race -count=2 -run 'TestBehindReports|TestBehindOther|TestBehindSeeded|TestSetFormat' ./internal/vold/",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the marks for guest flushes, flush copies, write-behind uploads and folds removed, all 4 cases of TestBehindOtherUploadsReportNoStoredBytes fail: the host reports 187705 or 375336 bytes where it must report nothing."
+    },
+    {
+      "id": "hosts/host-agent/internal/vold/replay_test.go",
+      "kind": "unit",
+      "command": "cd hosts/host-agent && go test -run Replay ./internal/vold/",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With the replay mark removed TestReplayAfterHostLossKeepsEveryAckedFlush fails: the replayed epoch may report what it stored."
+    },
+    {
+      "id": "verify/giga/test_volume_settle_uploads.py",
+      "kind": "unit",
+      "command": "cd verify/giga && python3 -m unittest test_volume_settle_uploads",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "ba642db217eca96e0ac9179ea49e86dfe162952d",
+      "result": "pass",
+      "detail": "volume.settle_uploads on a real sandbox VM at this commit: with the grant off a save keeps its whole count of 20971520 bytes or more for 20 s, with it on the count becomes 1065569 bytes, and every file reads back from object storage with the guest's sha256.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --check volume.settle_uploads --parallel 1"
+    },
+    {
+      "kind": "bench",
+      "commit": "ba642db217eca96e0ac9179ea49e86dfe162952d",
+      "result": "pass",
+      "detail": "335 control-plane volume, database, config and override test files against Postgres 16, one process per file, all pass; the 9 integration tests of settlement are among them.",
+      "source": "cd apps/api && scripts/test-files.sh logs 4"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "pre-prod gate on the PR head",
+      "why": "Not run: it needs the bench and production host keys and rolls the shared load lane to this commit."
+    },
+    {
+      "what": "live-dev eval",
+      "why": "Development runs main, so this commit's host-agent and control plane are not there before the merge."
+    },
+    {
+      "what": "how much real saves shrink once settled",
+      "why": "No production or customer volume was read; 11994 bytes is a synthetic figure taken from the issue."
+    }
+  ],
+  "rollback": "PATCH /internal/admin/org-overrides/{orgId} with {\"unset\":[\"volSettleUploads\"]}; commits already recorded with it still settle. Reverting the commits restores the whole count for new saves; the nullable column volume_pending_commits.provisional_bytes of migration 0308 can stay.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/issues/5647",
+    "https://github.com/kortix-ai/platinum/pull/5658"
+  ]
+}

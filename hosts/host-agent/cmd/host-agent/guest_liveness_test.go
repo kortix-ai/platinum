@@ -70,10 +70,8 @@ func TestGuestHungNeverAnsweredWaitsOutBoot(t *testing.T) {
 }
 
 func TestTeardownForgetsGuestLiveness(t *testing.T) {
-	src := srcOf(t, "main.go")
-	td := funcBody(t, src, "func teardownVM(sandboxID string, keepDisk bool) error {")
-	if !strings.Contains(td, "forgetGuestLiveness(sandboxID)") {
-		t.Fatal("teardownVM must forget the guest's liveness record")
+	if !strings.Contains(funcBody(t, srcOf(t, "vm_end.go"), "func endVMWithin("), "forgetGuestLiveness(sandboxID)") {
+		t.Fatal("endVM must forget the guest's liveness record")
 	}
 	hb := srcOf(t, "main.go")
 	if !strings.Contains(hb, "noteGuestProbe(id, alive)") {

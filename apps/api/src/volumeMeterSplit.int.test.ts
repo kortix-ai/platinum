@@ -401,7 +401,10 @@ dbTest('the outbox ships in order and stops at the first failure, across batches
   const { sampleVolumeBilling } = await import('./volumeMetering');
   const { shipPendingSettlements } = await import('./billingSettlementShip');
   const org = await newOrg();
-  const T0 = Math.ceil((await epochAt() + HOUR) / 1000) * 1000;
+  // Always cross a month: this assertion failed only near month-end in CI,
+  // when one batch contained several period settlements with the same created_at.
+  const epoch = new Date(await epochAt());
+  const T0 = Date.UTC(epoch.getUTCFullYear(), epoch.getUTCMonth() + 1, 1) - HOUR;
   for (let i = 0; i < 12; i++) await volume(org, `o${String(i).padStart(2, '0')}`, GIB, T0);
   let unlock = () => {};
   let locked = () => {};
@@ -419,16 +422,21 @@ dbTest('the outbox ships in order and stops at the first failure, across batches
     unlock();
     await holder;
   }
+  // A batch can span periods. All its rows share created_at; sort the periods
+  // as the writer does, then accrual before debit WITHIN that settlement.
   const rows = await pg!`SELECT key, target, shipped_at, attempts, created_at FROM billing_settlement_outbox
-                          WHERE org_id = ${org} AND kind = 'volume' ORDER BY created_at, (target = 'debit')` as any[];
+                          WHERE org_id = ${org} AND kind = 'volume'
+                          ORDER BY created_at, period_start, (target = 'debit'), key` as any[];
+  const settlement = (key: string) => key.replace(/#org$/, '');
   const batches = [...new Set(rows.map((r) => r.key.split(':')[1]))];
   expect(batches.length).toBeGreaterThanOrEqual(2);
-  const first = rows.filter((r) => r.key.split(':')[1] === batches[0]);
+  const firstKey = settlement(rows[0].key);
+  const first = rows.filter((r) => settlement(r.key) === firstKey);
   expect(first.find((r) => r.target === 'org').shipped_at).not.toBeNull();
   const debit = first.find((r) => r.target === 'debit');
   expect(debit.shipped_at).toBeNull();
   expect(debit.attempts).toBeGreaterThan(0);
-  for (const r of rows.filter((r) => r.key.split(':')[1] !== batches[0])) {
+  for (const r of rows.filter((r) => settlement(r.key) !== firstKey)) {
     expect(r.shipped_at).toBeNull();
     expect(r.attempts).toBe(0);
   }

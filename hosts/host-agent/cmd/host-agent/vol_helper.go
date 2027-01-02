@@ -510,14 +510,13 @@ func volMountIDsOnDisk() map[string]bool {
 }
 
 // volReconcileStartup takes back the mounts a daemon serves after this agent
-// (re)started: their VMs' helper sockets, the mounts of VMs that died while
-// no agent ran, and guest remounts an interrupted pull left pending. With
-// only set, it considers only those mounts.
+// (re)started: their VMs' helper sockets, and guest remounts an interrupted
+// pull left pending. With only set, it considers only those mounts. Those of VMs
+// that died while no agent ran are closed as any others that no VM has
+// (volCloseLeft).
 func volReconcileStartup(only map[string]bool) {
 	seen := map[string]bool{}
 	var remount []vold.MountInfo
-	chProcs, chOK := scanCHProcs()
-	deadVMs := map[string]bool{}
 	all := volAllMounts()
 	if all != nil {
 		// The change-log records of read-only views whose mounts ended
@@ -536,16 +535,6 @@ func volReconcileStartup(only map[string]bool) {
 		_, running := vms[m.SandboxID]
 		vmsMu.Unlock()
 		if !running {
-			// A mount whose VM died while the agent was down: nothing will
-			// ever freeze it again, and its commits would fail on the
-			// freeze for good. It is closed crash-consistently like the
-			// mounts of a VM that dies under a running agent
-			// (releaseDeadVM): its last writes land if it is still the
-			// writer, and a root disk's are fenced if the sandbox has been
-			// started elsewhere since.
-			if chOK && !isPendingRecovery(m.SandboxID) && chProcs[filepath.Join(jailDirFor(m.SandboxID), "api.sock")] == 0 {
-				deadVMs[m.SandboxID] = true
-			}
 			continue
 		}
 		remount = append(remount, m)
@@ -553,10 +542,6 @@ func volReconcileStartup(only map[string]bool) {
 			seen[m.SandboxID] = true
 			volEnsureHelperListener(m.SandboxID)
 		}
-	}
-	for id := range deadVMs {
-		log.Printf("[host-agent] %s: volumes of a VM that died while the agent was down: closing them crash-consistently", id)
-		go volFinalCommitAndClose(id, false, false)
 	}
 	// A host agent that died inside a pull (between its guest unmount and
 	// remount) left that guest without the volume, writing into an empty

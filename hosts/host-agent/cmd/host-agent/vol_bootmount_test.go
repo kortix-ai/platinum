@@ -82,6 +82,13 @@ func TestVolAfterBootRefusesABootWhoseMountFails(t *testing.T) {
 		if g.attempts["/d"] != 1+len(volMountRetryDelays) {
 			t.Fatalf("attempts at /d = %d, want %d", g.attempts["/d"], 1+len(volMountRetryDelays))
 		}
+		if len(g.reports) != 0 {
+			t.Fatalf("reported %v while its VM is up: the next sandbox gets the volume", g.reports)
+		}
+		// The control plane ends the mounts of a create that answers so.
+		if res, why := refused.createFailed(nil); res.(map[string]any)["volumeMountFailed"] != true || why != refused.Error() {
+			t.Fatalf("the create answers %v, %q", res, why)
+		}
 		for _, id := range []string{"vm_d", "vm_e"} {
 			if r := g.reports[id]; r.State != "failed" {
 				t.Fatalf("report %s = %+v, want failed", id, r)
@@ -103,6 +110,7 @@ func TestVolAfterBootRefusesABootWhoseMountFails(t *testing.T) {
 		if g.attempts["/tmp"] != 1 {
 			t.Fatalf("attempts = %d, want 1", g.attempts["/tmp"])
 		}
+		refused.closeDisks(nil)
 		if r := g.reports["vm_tmp"]; r.State != "unmounted" || r.Code != "mount_path_in_use" {
 			t.Fatalf("start report = %+v, want unmounted (parked for the next start)", r)
 		}

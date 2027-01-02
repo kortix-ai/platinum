@@ -63,7 +63,7 @@ func TestStopWedgedForceKillsAndTerminalizes(t *testing.T) {
 	// reserved it.
 	const ip = "10.42.7.9"
 	ipIdx := (7 << 8) | 9
-	pid := startJailCH(t, jail, ip)
+	pid := startJailCH(t, jail, jailCHArgs(ip)...)
 	ipMu.Lock()
 	usedIPs[ipIdx] = true
 	liveHeldIP[ipIdx] = struct{}{}
@@ -78,7 +78,7 @@ func TestStopWedgedForceKillsAndTerminalizes(t *testing.T) {
 	if errors.Is(err, errAlreadyStopped) {
 		t.Fatalf("a wedged VM (api.sock present) must not resolve via the already-stopped sentinel")
 	}
-	if !decoyKilledByOthers(pid) {
+	if !processGone(pid) {
 		t.Fatalf("the wedged hypervisor still runs")
 	}
 	// The leaked IP slot must be reclaimed — no stuck resources.
@@ -98,47 +98,35 @@ func TestStopWedgedForceKillsAndTerminalizes(t *testing.T) {
 // TestStopTransientRecoveryRetries proves the retry loop that fixes the observed
 // transient-under-load failure (sbx_01KX3PPS): a single ch-remote info returning
 // exit 1 must not immediately declare the box unstoppable. This asserts the
-// retry+backoff scaffolding is present in pauseAndSave (3 attempts, ~750ms) so a
+// retry+backoff scaffolding is present in vmToStop (3 attempts, ~750ms) so a
 // transient probe failure gets a real chance to recover before any force-kill.
 func TestStopTransientRecoveryRetries(t *testing.T) {
 	src, err := os.ReadFile("pause.go")
 	if err != nil {
 		t.Fatalf("read pause.go: %v", err)
 	}
-	body := string(src)
-	i := strings.Index(body, "func pauseAndSave(")
-	if i < 0 {
-		t.Fatalf("pauseAndSave not found")
-	}
-	// Slice the whole function rather than a fixed byte window: the window was
-	// 4000 bytes, and a few added comment lines were enough to push the
-	// force-kill call out of it, which would have let this guard pass on code
-	// that no longer force-kills at all.
-	seg := body[i:]
-	if j := strings.Index(seg[1:], "\nfunc "); j >= 0 {
-		seg = seg[:j+1]
-	}
+	seg := funcBody(t, string(src), "func vmToStop(")
 	if !strings.Contains(seg, "attempt <= 3") {
-		t.Fatalf("pauseAndSave recovery must retry (3 attempts) before declaring a box unstoppable")
+		t.Fatalf("a stop's recovery must retry (3 attempts) before declaring a box unstoppable")
 	}
 	if !strings.Contains(seg, "time.Sleep(750 * time.Millisecond)") {
-		t.Fatalf("pauseAndSave retry must back off (~750ms) between attempts")
+		t.Fatalf("a stop's retry must back off (~750ms) between attempts")
 	}
-	if !strings.Contains(seg, "forceKillWedgedCHFromDisk(sandboxID)") {
-		t.Fatalf("pauseAndSave must force-terminate (not hard-error) a genuinely wedged CH after retries")
+	if !strings.Contains(seg, "endVM(sandboxID, true,") {
+		t.Fatalf("a stop must force-terminate (not hard-error) a genuinely wedged CH after retries")
 	}
 	// ...but "force-terminate, don't hard-error" holds only when the kill
 	// actually killed it. A hypervisor that outlives SIGKILL leaves the VM
 	// RUNNING, and reporting 'stopped' there is what frees a live VM's address
 	// into the pool. The force-kill's error must be propagated, not discarded.
-	if !strings.Contains(seg, "return killErr") {
-		t.Fatalf("pauseAndSave must return the force-kill's error when the hypervisor survived SIGKILL, " +
+	if !strings.Contains(seg, "return nil, kerr") {
+		t.Fatalf("a stop must return the force-kill's error when the hypervisor survived SIGKILL, " +
 			"instead of reporting a stop that did not happen")
 	}
 	// The genuinely-gone (no api.sock) path must still be the idempotent sentinel,
 	// not a force-kill — guard we didn't regress the errAlreadyStopped no-op.
 	if !strings.Contains(seg, "errAlreadyStopped") {
-		t.Fatalf("pauseAndSave must keep the already-stopped sentinel for a truly-gone box")
+		t.Fatalf("a stop must keep the already-stopped sentinel for a truly-gone box")
 	}
 }
 

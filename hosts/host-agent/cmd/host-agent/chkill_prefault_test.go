@@ -5,7 +5,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync/atomic"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -20,13 +19,18 @@ import (
 func ondemandJail(t *testing.T, marker func(string) string) string {
 	t.Helper()
 	jail := t.TempDir()
+	startPrefault(t, jail, marker)
+	return jail
+}
+
+func startPrefault(t *testing.T, jail string, marker func(string) string) {
+	t.Helper()
 	if err := os.WriteFile(marker(jail), nil, 0644); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(jail, "ch.log"), []byte("cloud-hypervisor: restoring\n"), 0644); err != nil {
 		t.Fatal(err)
 	}
-	return jail
 }
 
 func finishPrefault(t *testing.T, jail string) {
@@ -168,72 +172,59 @@ func TestKillGateDoesNotWaitOnACHThatCannotLogThePrefault(t *testing.T) {
 	}
 }
 
-// End to end through killCHAndWait, with a real process group standing in for
-// the hypervisor: it must still be running while the prefault is, and be dead
-// and reaped after.
-func TestKillCHAndWaitHoldsTheSignalUntilThePrefaultFinishes(t *testing.T) {
-	withPrefaultSeams(t, "30")
-	withReapTimings(t, 2*time.Second, 5*time.Second, func(p *os.Process) { _, _ = p.Wait() })
-	jail := ondemandJail(t, uffdSessionMarkerPath)
-	cmd := startProcessGroup(t)
-
-	var aliveAtDone atomic.Bool
-	go func() {
-		time.Sleep(400 * time.Millisecond)
-		aliveAtDone.Store(syscall.Kill(cmd.Process.Pid, 0) == nil)
-		finishPrefault(t, jail)
-	}()
-	survivors := runBounded(t, 10*time.Second, func() ([]int, error) { return killCHAndWait(cmd, jail) })
-	if len(survivors) != 0 {
-		t.Fatalf("survivors %v", survivors)
-	}
-	if !aliveAtDone.Load() {
-		t.Fatal("the process was signalled before its prefault finished")
-	}
-	if _, err := os.Stat(uffdSessionMarkerPath(jail)); !os.IsNotExist(err) {
-		t.Fatalf("uffd-session marker still present after the session ended: %v", err)
+// End to end: the hypervisor must still be running while its prefault is, whoever ends
+// it, and be gone after.
+func TestTheEndOfAVMWaitsForItsPrefault(t *testing.T) {
+	const id = "sbx_prefaulting"
+	for name, tracked := range map[string]bool{"tracked": true, "found by the sweep": false} {
+		t.Run(name, func(t *testing.T) {
+			withPrefaultSeams(t, "30")
+			cmd, jail := trackedVM(t, id, withVCPU)
+			startPrefault(t, jail, uffdSessionMarkerPath)
+			end := func() error { return stopVMKeepDisk(id) }
+			if !tracked {
+				vmsMu.Lock()
+				delete(vms, id)
+				vmsMu.Unlock()
+				onlyThese(t, map[int]string{cmd.Process.Pid: inScopeOf(id)})
+				end = func() error { sweepOrphanCH(); return nil }
+			}
+			var goneAtDone atomic.Bool
+			go func() {
+				time.Sleep(400 * time.Millisecond)
+				goneAtDone.Store(processGone(cmd.Process.Pid))
+				finishPrefault(t, jail)
+			}()
+			if err := end(); err != nil {
+				t.Fatal(err)
+			}
+			if goneAtDone.Load() {
+				t.Fatal("the hypervisor was signalled before its prefault finished")
+			}
+			if !processGone(cmd.Process.Pid) || !vmGone(id) {
+				t.Fatal("not ended once it had")
+			}
+			if isThere(uffdSessionMarkerPath(jail)) {
+				t.Fatal("uffd-session marker still present after the session ended")
+			}
+		})
 	}
 }
 
-func TestKillCHAndWaitKillsOnTimeoutAnyway(t *testing.T) {
+func TestTheEndOfAVMDoesNotWaitForItsPrefaultForever(t *testing.T) {
+	const id = "sbx_prefaultlong"
 	withPrefaultSeams(t, "1")
-	withReapTimings(t, 2*time.Second, 5*time.Second, func(p *os.Process) { _, _ = p.Wait() })
-	jail := ondemandJail(t, ondemandMarkerPath)
-	cmd := startProcessGroup(t)
+	cmd, jail := trackedVM(t, id, withVCPU)
+	startPrefault(t, jail, ondemandMarkerPath)
 	start := time.Now()
-	survivors := runBounded(t, 10*time.Second, func() ([]int, error) { return killCHAndWait(cmd, jail) })
-	if len(survivors) != 0 {
-		t.Fatalf("survivors %v", survivors)
+	if err := stopVMKeepDisk(id); err != nil {
+		t.Fatal(err)
 	}
 	if took := time.Since(start); took < time.Second {
 		t.Fatalf("killed after %s, before the 1s prefault budget", took)
 	}
-	if syscall.Kill(cmd.Process.Pid, 0) == nil {
-		t.Fatal("process still alive after the budget ran out: a prefault must never make a kill impossible")
-	}
-}
-
-func TestOrphanSweepDefersAMidPrefaultKillForOneBudget(t *testing.T) {
-	pauses := withPrefaultSeams(t, "30")
-	jail := ondemandJail(t, ondemandMarkerPath)
-	const pid = 999999
-	t.Cleanup(func() { orphanPrefaultSeen.Delete(pid) })
-	now := time.Now()
-	if !deferOrphanKill(pid, jail, now) {
-		t.Fatal("first sighting mid prefault was killed")
-	}
-	if !deferOrphanKill(pid, jail, now.Add(10*time.Second)) {
-		t.Fatal("killed inside the budget")
-	}
-	if deferOrphanKill(pid, jail, now.Add(31*time.Second)) {
-		t.Fatal("still deferred past the budget: the sweep must kill it eventually")
-	}
-	if pauses.Load() != 1 {
-		t.Fatalf("pauses = %d, want 1 (on first sighting)", pauses.Load())
-	}
-	finishPrefault(t, jail)
-	if deferOrphanKill(pid, jail, now) {
-		t.Fatal("deferred a hypervisor whose prefault is done")
+	if !processGone(cmd.Process.Pid) {
+		t.Fatal("still alive after the budget ran out: a prefault must never make a kill impossible")
 	}
 }
 

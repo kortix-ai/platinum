@@ -148,11 +148,13 @@ func ensureBuildGuard() error {
 // cgroup with the slice's CPU and IO limits. The unit has no [Install]: after a
 // reboot nothing starts it until the first build's systemd-run. Idempotent on
 // an active slice. A seam for tests.
-var startBuildSlice = func() error {
+var startBuildSlice = func() error { return startSlice("pt-builds.slice") }
+
+var startSlice = func(slice string) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	if out, err := exec.CommandContext(ctx, "systemctl", "start", "pt-builds.slice").CombinedOutput(); err != nil {
-		return fmt.Errorf("systemctl start pt-builds.slice: %w: %s", err, bytes.TrimSpace(out))
+	if out, err := exec.CommandContext(ctx, "systemctl", "start", slice).CombinedOutput(); err != nil {
+		return fmt.Errorf("systemctl start %s: %w: %s", slice, err, bytes.TrimSpace(out))
 	}
 	return nil
 }

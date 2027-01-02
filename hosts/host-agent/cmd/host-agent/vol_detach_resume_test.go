@@ -23,9 +23,9 @@ import (
 // What the re-sent detach meets depends on where the first one died: the guest
 // path may already be unmounted, the disk already gone from the VM. Neither
 // stops it: the guest unmount of a path that is no longer mounted answers OK,
-// a disk that is out already counts as removed, and the commit, close and
-// report run as on any detach. Sent once more after that (its completion lost),
-// the daemon no longer holds the mount and the detach answers at once.
+// a failed remove-device is logged, and the commit, close and report run as on
+// any detach. Sent once more after that (its completion lost), the daemon no
+// longer holds the mount and the detach answers at once.
 func TestVolDetachSentAgainAfterAnAgentRestartFinishes(t *testing.T) {
 	const sbx, mount = "sbx_detachresume", "vm_detachresume"
 	forgetAttachState(mount)
@@ -86,8 +86,8 @@ func TestVolDetachSentAgainAfterAnAgentRestartFinishes(t *testing.T) {
 	volClientV = vold.NewClient(sock)
 	volClientMu.Unlock()
 
-	// No hypervisor runs for it here, so no disk of it is left either
-	// (TestDetachIsDoneOnceTheDiskIsOut has one that answers).
+	// The VM is up; its API socket answers nothing, as after a remove-device
+	// the first agent already made (the failed remove is logged, not fatal).
 	vmsMu.Lock()
 	vms[sbx] = &vmEntry{apiSock: filepath.Join(t.TempDir(), "api.sock"), cpu: 1}
 	vmsMu.Unlock()

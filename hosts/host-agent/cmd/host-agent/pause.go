@@ -300,8 +300,8 @@ func validateStopOwnershipAfterWait(sandboxID string, expected *vmEntry) error {
 		return nil
 	}
 	if current == nil {
-		if vmRunsUntracked(sandboxID) {
-			return fmt.Errorf("sandbox %s: the command this one waited for has not ended the VM; this host goes on ending it", sandboxID)
+		if vmMayRun(sandboxID) {
+			return fmt.Errorf("sandbox %s: the command that this stop waited for has not ended its VM yet; this host goes on ending it", sandboxID)
 		}
 		return fmt.Errorf("%w: %s stop completed while this command waited", errAlreadyStopped, sandboxID)
 	}
@@ -817,7 +817,7 @@ func stopDiskOnly(sandboxID string, v *vmEntry, reason string, captureToken ...s
 		return err
 	}
 	if err := stopVMKeepDisk(sandboxID); err != nil {
-		return err // it may still write: not stopped, and its volumes stay open
+		return err
 	}
 	volCloseAll(sandboxID, false)
 	_ = os.Remove(ondemandMarkerPath(v.jailDir)) // VM is down; provenance resets
@@ -895,7 +895,7 @@ func stopWedgedDiskOnly(sandboxID string, v *vmEntry, reason, token string) erro
 	return stopKilledDiskOnly(sandboxID, v, reason, token, currentHungStop().killKeepDisk, func() {
 		// The VMM is gone: a crash-consistent final commit (no guest freeze; the
 		// journal is replayed in userspace), then the devices close.
-		volFinalCommitAndClose(sandboxID, false, false)
+		volFinalCommitAndClose(sandboxID)
 	})
 }
 
@@ -919,20 +919,23 @@ func stopHungDiskOnly(sandboxID string, v *vmEntry, why, token string) error {
 
 // stopKilledDiskOnly kills the VM (disk kept), runs commitClose for its
 // volumes, and leaves the jail as a disk-only stop. A VM that outlives the kill
-// is not stopped: its volumes stay open, and the stop-meta stays for the start
-// after the host has ended it (endLater).
+// is not stopped, and its volumes stay open. The jail is left the same way: the
+// start after its end cold-boots the kept disk.
 func stopKilledDiskOnly(sandboxID string, v *vmEntry, reason, token string, kill func(string) error, commitClose func()) error {
 	snapDir := filepath.Join(v.jailDir, "stop-snap")
 	metaErr := errors.New("vm entry has no cpu/ram to cold-boot with")
 	if v.cpu > 0 && v.ramMb > 0 {
 		metaErr = writeDiskOnlyStopMeta(sandboxID, v, snapDir, v.cpu, v.ramMb, token)
 	}
-	if err := kill(sandboxID); err != nil {
-		return err
+	kerr := kill(sandboxID)
+	if metaErr != nil {
+		_ = os.RemoveAll(snapDir)
+	}
+	if kerr != nil {
+		return kerr
 	}
 	commitClose()
 	if metaErr != nil {
-		_ = os.RemoveAll(snapDir)
 		log.Printf("[host-agent] sandbox %s: %s; torn down with NO stop snapshot (disk-only meta: %v)", sandboxID, reason, metaErr)
 		if perr := postStoppedWithoutSnapshot(sandboxID, reason+", so it was torn down without a snapshot"); perr != nil {
 			log.Printf("[host-agent] sandbox %s: could not report the missing stop-snapshot: %v", sandboxID, perr)
@@ -1095,17 +1098,17 @@ func guestWedged(sandboxID string) (bool, error) {
 	return false, nil
 }
 
-func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
-	// Where a stop's time goes, one event per stop (resume_timing.go).
-	timing := newStopPhaseRecorder(sandboxID, "upload_lock")
-	defer func() { timing.emit(retErr) }()
-	token := ""
-	if len(captureToken) > 0 {
-		token = captureToken[0]
-	}
+// vmToStop is the VM that a stop is about. One that this agent does not have in vms[]
+// is put there first, if its hypervisor answers. Without a VM (nil) the stop is over and
+// err its outcome: the sandbox was stopped already, or its hypervisor did not answer and
+// was ended here (no error).
+func vmToStop(sandboxID, token string) (*vmEntry, error) {
 	vmsMu.Lock()
-	v, ok := vms[sandboxID]
+	v, held := vms[sandboxID], pendingEntry(sandboxID)
 	vmsMu.Unlock()
+	if v != nil {
+		return v, nil
+	}
 	// A VM the recovery path is deliberately HOLDING (live CH found, probe not
 	// yet answering) must not be judged by the short 3-attempt loop below. The
 	// pending registry exists precisely because a transient probe failure is
@@ -1116,109 +1119,115 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	// But refusing outright failed the stop (sandbox.stop runs once), so give
 	// the VMM one probe with a generous budget and adopt it inline. Only a VMM
 	// that still does not answer gets the refusal.
-	//
-	// Not for one that a kill has already failed on: that one is killed again.
-	if !ok && isAdoptable(sandboxID) {
-		ghost, aerr := adoptHeldNow(sandboxID, "stop")
-		if ghost != nil {
-			if _, kerr := killIfGhost(sandboxID, ghost); kerr != nil {
-				return kerr
-			}
-			if err := closeVolumesOfKilledVM(sandboxID); err != nil {
-				return err
-			}
-			return fmt.Errorf("%w: %s: the held hypervisor was the leftover of an earlier stop", errAlreadyStopped, sandboxID)
-		}
-		if aerr != nil {
+	if held != nil {
+		pv, err := entryFromDiskT(sandboxID, 10*time.Second)
+		if err != nil {
 			log.Printf("[host-agent] sandbox %s: stop arrived while recovery is still holding it and the VMM did not answer (%v); "+
-				"refusing the wedged verdict and letting adoption finish", sandboxID, aerr)
-			return fmt.Errorf("sandbox %s is pending recovery adoption; retry the stop shortly", sandboxID)
+				"refusing the wedged verdict and letting adoption finish", sandboxID, err)
+			return nil, fmt.Errorf("sandbox %s is pending recovery adoption; retry the stop shortly", sandboxID)
 		}
-		// Adopted here or, concurrently, by the retry loop.
+		if ghost, kerr := killIfGhost(sandboxID, pv, held); ghost {
+			if kerr != nil {
+				return nil, kerr
+			}
+			return nil, fmt.Errorf("%w: %s: the held hypervisor was the leftover of an earlier stop", errAlreadyStopped, sandboxID)
+		}
+		if adopt(sandboxID, pv, held) {
+			log.Printf("[host-agent] sandbox %s: stop arrived while recovery was holding it; VMM answered (state=%s) → adopted inline", sandboxID, pv.chState)
+			return pv, nil
+		}
+		// The retry loop has adopted it meanwhile, or is ending it.
 		vmsMu.Lock()
-		v, ok = vms[sandboxID]
+		v = vms[sandboxID]
 		vmsMu.Unlock()
-		if !ok {
-			return fmt.Errorf("sandbox %s is pending recovery adoption; retry the stop shortly", sandboxID)
+		if v == nil {
+			return nil, fmt.Errorf("sandbox %s is pending recovery adoption; retry the stop shortly", sandboxID)
+		}
+		return v, nil
+	}
+
+	jailDir := jailDirFor(sandboxID)
+	// stopped: no VM of it runs here, nor has one since its last stop. One that has
+	// ended by itself since (its socket is the newer file) is stopped below all the
+	// same: nothing is left to kill, but a memory image from before it ran must not
+	// be resumed over its disk.
+	stopped := func() bool {
+		return !vmMayRun(sandboxID) &&
+			!mtimeOf(filepath.Join(jailDir, "api.sock")).After(mtimeOf(filepath.Join(jailDir, "stop-snap", "stop-meta.json")))
+	}
+	if stopped() {
+		// Idempotent no-op. The stop handler unwraps this to state='stopped'
+		// without emitting cmd_failed.
+		return nil, fmt.Errorf("%w: %s", errAlreadyStopped, sandboxID)
+	}
+	// vms map lost the entry across a host-agent restart and recoverRunningVMs
+	// missed it. Try to recover-on-demand from disk: if the sandbox dir + a live
+	// api.sock are present, reconstruct the vmEntry from CH info and proceed.
+	//
+	// recoverOneFromDisk → entryFromDisk runs a SINGLE `ch-remote info`. Under
+	// heavy host load that call can return exit 1 TRANSIENTLY on a perfectly
+	// healthy VM (observed prod 2026-07-22, sbx_01KX3PPS: info failed mid-stop
+	// under load, the handler declared "recovery failed" and errored, but the
+	// VM was fine 8 min later — Running, ch-remote working). A one-shot probe is
+	// too brittle to base an unstoppable-box decision on. Retry a few times with
+	// short backoff first — this alone fixes the transient-under-load case.
+	err := errors.New("an earlier kill has not ended it yet")
+	for attempt := 1; attempt <= 3 && !vmEnding(sandboxID); attempt++ {
+		if v, err = recoverOneFromDisk(sandboxID); err == nil {
+			return v, nil
+		}
+		// No hypervisor, or no api.sock to ask it by: retrying can't help.
+		if _, statErr := os.Stat(filepath.Join(jailDir, "api.sock")); os.IsNotExist(statErr) || !vmMayRun(sandboxID) {
+			break
+		}
+		if attempt < 3 {
+			log.Printf("[host-agent] sandbox %s: recover-for-stop attempt %d/3 failed (%v); retrying", sandboxID, attempt, err)
+			time.Sleep(750 * time.Millisecond)
 		}
 	}
-	if !ok {
-		// vms map lost the entry across a host-agent restart and recoverRunningVMs
-		// missed it. Try to recover-on-demand from disk: if the sandbox dir + a live
-		// api.sock are present, reconstruct the vmEntry from CH info and proceed.
-		//
-		// recoverOneFromDisk → entryFromDisk runs a SINGLE `ch-remote info`. Under
-		// heavy host load that call can return exit 1 TRANSIENTLY on a perfectly
-		// healthy VM (observed prod 2026-07-22, sbx_01KX3PPS: info failed mid-stop
-		// under load, the handler declared "recovery failed" and errored, but the
-		// VM was fine 8 min later — Running, ch-remote working). A one-shot probe is
-		// too brittle to base an unstoppable-box decision on. Retry a few times with
-		// short backoff first — this alone fixes the transient-under-load case.
-		jailDir := jailDirFor(sandboxID)
-		var recovered *vmEntry
-		err := errors.New("an earlier kill has not ended it yet")
-		for attempt := 1; attempt <= 3 && !isPendingRecovery(sandboxID); attempt++ {
-			recovered, err = recoverOneFromDisk(sandboxID)
-			if err == nil {
-				break
-			}
-			// No hypervisor, or no api.sock to ask it by: retrying can't help.
-			if _, statErr := os.Stat(filepath.Join(jailDir, "api.sock")); os.IsNotExist(statErr) || !jailMayHaveCH(jailDir) {
-				break
-			}
-			if attempt < 3 {
-				log.Printf("[host-agent] sandbox %s: recover-for-stop attempt %d/3 failed (%v); retrying", sandboxID, attempt, err)
-				time.Sleep(750 * time.Millisecond)
-			}
-		}
-		if err != nil {
-			// Distinguish "genuinely stopped" from "genuinely wedged CH". Both make
-			// recoverOneFromDisk fail, and only the process itself tells them apart:
-			// it goes on when its socket's name is gone, and the socket's file stays
-			// when the hypervisor was killed. One that is held was not stopped yet.
-			//
-			// A VM that ended by itself after the last stop (its socket is the newer
-			// file) goes on below as well: nothing is left to kill, but a memory image
-			// from before it ran must not be resumed over its disk.
-			byItself := mtimeOf(filepath.Join(jailDir, "api.sock")).After(mtimeOf(filepath.Join(jailDir, "stop-snap", "stop-meta.json")))
-			if !isPendingRecovery(sandboxID) && !jailMayHaveCH(jailDir) && !byItself {
-				// VM truly gone → idempotent no-op. The stop handler unwraps
-				// this to state='stopped' without emitting cmd_failed.
-				return fmt.Errorf("%w: %s: %v", errAlreadyStopped, sandboxID, err)
-			}
-			// It is there but ch-remote STILL fails after retries → the VMM is
-			// genuinely wedged (kernel-paniced guest, blocked kthread, hung VMM). A
-			// dead VMM cannot be snapshotted (no clean memory dump), so we can't
-			// produce a resumable stop-snap — but we MUST NOT leave the box stuck-
-			// unstoppable leaking a tap/ip/CH. Force it down: SIGKILL the CH for this
-			// jail, tear down its TAP, release its IP. Then report 'stopped' (the box
-			// IS down; disk is preserved). No stop-snap means a later /start fails
-			// cleanly rather than the VM leaking capacity forever. This is the honest
-			// outcome the CP handles cleanly (releases capacity, converges the row),
-			// versus a hard error that strands the row 'stopping'/'running'.
-			//
-			// That reasoning holds ONLY when the force-kill actually killed it.
-			// If the hypervisor outlived SIGKILL the box is NOT down, and
-			// returning nil here is what tells the control plane to converge the
-			// row to 'stopped' and free capacity for a VM that is still running.
-			// Report the failure instead and let the CP's stop retry escalate.
-			log.Printf("[host-agent] sandbox %s: CH wedged (ch-remote failing after retries: %v); force-terminating (disk kept, no resumable snapshot)", sandboxID, err)
-			held := pendingCopy(sandboxID)
-			if killErr := forceKillWedgedCHFromDisk(sandboxID); killErr != nil {
-				return killErr
-			}
-			stamp := func() error { return stampForceTerminatedStop(jailDir, token) }
-			if held != nil && held.saved {
-				// The stop before this one gave up on the kill with its whole
-				// memory image there: this one completes it.
-				stamp = func() error { return writeLocalStopCapture(filepath.Join(jailDir, "stop-snap"), token) }
-			}
-			if stampErr := stamp(); stampErr != nil {
-				log.Printf("[host-agent] sandbox %s: force-terminated stop could not restamp its local capture: %v", sandboxID, stampErr)
-			}
-			return closeVolumesOfKilledVM(sandboxID)
-		}
-		v = recovered
+	// It is there but ch-remote STILL fails after retries → the VMM is
+	// genuinely wedged (kernel-paniced guest, blocked kthread, hung VMM). A
+	// dead VMM cannot be snapshotted (no clean memory dump), so we can't
+	// produce a resumable stop-snap — but we MUST NOT leave the box stuck-
+	// unstoppable leaking a tap/ip/CH. End it, and report 'stopped' (the box
+	// IS down; disk is preserved). If it outlived SIGKILL the box is NOT down:
+	// report the failure instead and let the CP's stop retry escalate.
+	//
+	// Under the lifecycle fence, and looked at once more: the probes took seconds,
+	// in which the sandbox may have been stopped, or started with another VM.
+	unlock := lockSnapLifecycle(sandboxID)
+	defer unlock()
+	if stopped() {
+		return nil, fmt.Errorf("%w: %s", errAlreadyStopped, sandboxID)
+	}
+	wedged := vmMayRun(sandboxID)
+	kerr := endVM(sandboxID, true, "a stop that its hypervisor did not answer", func(now reportedVM) bool { return now == reportedVM{} })
+	if errors.Is(kerr, errVMMovedOn) {
+		return nil, fmt.Errorf("%w: %s", errStopSuperseded, sandboxID)
+	}
+	if kerr != nil {
+		return nil, kerr
+	}
+	if wedged {
+		log.Printf("[host-agent] sandbox %s: ch-remote failing after retries (%v) → force-terminated wedged CH (disk kept, no resumable snapshot)", sandboxID, err)
+	}
+	if err := stampForceTerminatedStop(jailDir, token); err != nil {
+		log.Printf("[host-agent] sandbox %s: force-terminated stop could not restamp its local capture: %v", sandboxID, err)
+	}
+	return nil, nil
+}
+
+func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
+	// Where a stop's time goes, one event per stop (resume_timing.go).
+	timing := newStopPhaseRecorder(sandboxID, "upload_lock")
+	defer func() { timing.emit(retErr) }()
+	token := ""
+	if len(captureToken) > 0 {
+		token = captureToken[0]
+	}
+	v, err := vmToStop(sandboxID, token)
+	if v == nil {
+		return err
 	}
 
 	// Serialize with any in-flight S3 upload for this sandbox before we
@@ -1510,7 +1519,7 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	if out, err := chRemote(30*time.Second, "pause"); err != nil {
 		// Can't pause → the VMM is wedged; a graceful snapshot is impossible and
 		// the VM is unusable. Force it down (bounded SIGTERM→SIGKILL via
-		// killCHAndWait) so the host frees the slot and the row converges to
+		// endVM) so the host frees the slot and the row converges to
 		// 'stopped' instead of stranding 'stopping'. The disk is kept and the
 		// stop becomes disk-only, so the next /start cold-boots it.
 		log.Printf("[host-agent] sandbox %s: pause failed (%v: %s); force-tearing down wedged VM (disk kept)", sandboxID, err, out)
@@ -1567,8 +1576,14 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 
 	timing.begin("teardown")
 	// Tear down the CH process and TAP. The rootfs file stays where it is so
-	// loadAndResume can find it. The IP slot is held for that start.
-	if err := endSavedVM(sandboxID); err != nil {
+	// loadAndResume can find it. The IP slot is freed; we'll re-reserve it on start.
+	if err := stopVMKeepDisk(sandboxID); err != nil {
+		// Its guest may go on from here, and its volumes have no last commit: no
+		// start may resume the image. The next one cold-boots the kept disk.
+		timing.mode = "disk_only"
+		if serr := stampForceTerminatedStop(jailDirSnap, token); serr != nil {
+			log.Printf("[host-agent] sandbox %s: the memory image of a stop that failed could not be marked disk-only: %v", sandboxID, serr)
+		}
 		return err
 	}
 	timing.begin("volume_finish")
@@ -1627,35 +1642,6 @@ func pauseAndSave(sandboxID string, captureToken ...string) (retErr error) {
 	}
 	return nil
 }
-
-// endSavedVM ends a VM whose memory image is complete. Paused as it is, it can
-// still have a write of the guest on its way to a disk, and that is what keeps a
-// hypervisor alive after a kill. So the stop goes on once it has ended, not
-// before, and waits for that while the command has time. Past that the stop
-// fails with its image, its address and its volumes kept, and the host goes on
-// ending the VM (endLater).
-func endSavedVM(sandboxID string) error {
-	err := stopVMKeepDisk(sandboxID)
-	if err == nil {
-		return nil
-	}
-	noteSaved(sandboxID)
-	for wait := time.Now().Add(savedKillWait); jailMayHaveCH(jailDirFor(sandboxID)); time.Sleep(200 * time.Millisecond) {
-		by := wait
-		if until, ok := firstHoldEnds(sandboxID); ok {
-			by = until.Add(-savedKillReserve)
-		}
-		if !time.Now().Before(by) {
-			return err
-		}
-	}
-	return stopVMKeepDisk(sandboxID) // what it ran on goes back
-}
-
-// savedKillReserve is what endSavedVM leaves of the command's time for the
-// volumes' last commits, and savedKillWait how long it waits when no command is
-// running (the end of a hot pause).
-var savedKillReserve, savedKillWait = 15 * time.Second, 30 * time.Second
 
 // Test seam; production callers use the *WithLifecycleFence forms (pauseAndSave,
 // and startSnapPushForCapture for retries and control-plane re-pushes).
@@ -1834,29 +1820,6 @@ func clearStaleSnapRefs(sandboxID, why string, captureToken ...string) {
 	}
 }
 
-// forceKillWedgedCHFromDisk is the last-resort teardown for a sandbox whose CH
-// is GENUINELY wedged — api.sock present on disk but ch-remote unresponsive even
-// after pauseAndSave's retries — and which is NOT tracked in the vms map (so the
-// normal teardownVM path, which reads tap/ip from the vmEntry, can't run). A
-// wedged VMM can't be paused/snapshotted, but it MUST NOT be left stuck-
-// unstoppable leaking a tap/ip/CH. This reclaims everything from what's readable
-// off disk / /proc:
-//   - the CH process's kernel+device args carry the tap name (--net tap=…) and
-//     guest IP (pt_ip=… in --cmdline), still readable via /proc/<pid>/cmdline
-//     even while the VMM's API socket is dead — that's the reclaim source.
-//   - SIGKILL every CH bound to this jailDir, CONFIRM it died, and only then
-//     tear down the TAP and release the IP slot.
-//
-// It returns an error when the hypervisor OUTLIVES the kill. That is not a
-// pedantic distinction: freeing the address of a VM that is still running is
-// how a duplicate guest IP is minted, and the caller must report a failed stop
-// rather than let the row converge to 'stopped'.
-//
-// keepDisk semantics: the jailDir (rootfs + any stop-snap) is left intact — this
-// is a stop, not a delete. No new stop-snap is produced (a dead VMM has no clean
-// memory image), so a later /start fails cleanly rather than resuming garbage.
-// Idempotent + fail-safe: every step is best-effort; a missing pid / already-dead
-// CH / absent tap all no-op.
 // stampForceTerminatedStop makes the jail's local stop capture describe the
 // stop that just force-terminated a wedged hypervisor. That stop completes as
 // 'stopped' with its own command id as the row's capture token, but it wrote
@@ -1879,121 +1842,6 @@ func stampForceTerminatedStop(jailDir, captureToken string) error {
 		return err
 	}
 	return writeLocalStopCapture(snapDir, captureToken)
-}
-
-func forceKillWedgedCHFromDisk(sandboxID string) error {
-	return forceKillUntracked(sandboxID, takePending(sandboxID))
-}
-
-// forceKillUntracked is forceKillWedgedCHFromDisk for the held entry (nil: it
-// was not held) that the caller took out of pendingVMs. That entry knows the TAP
-// and address also of a VM whose files say nothing of them any more, and whoever
-// took it is the only one to give them back, once, when the VM is gone.
-func forceKillUntracked(sandboxID string, held *pendingVM) error {
-	jailDir := jailDirFor(sandboxID)
-	gpuClaim := gpuClaimOf(sandboxID) // of the VM killed below, not of a later one
-	if held == nil {
-		// Read off the wedged CH itself BEFORE we kill it.
-		held = unheldVM(sandboxID, findCHPidForSock(filepath.Join(jailDir, "api.sock")))
-	}
-	vm := *held
-
-	// SIGKILL every CH process bound to this jailDir (there may be a ghost from a
-	// prior botched pause holding the rootfs flock too), then CONFIRM they died.
-	// This is the same jailDir-scoped killer teardownVM uses; it doesn't need a
-	// tracked Cmd handle.
-	if survivors, alive := killCHForJailVerified(jailDir); alive != nil {
-		// The VM may STILL BE RUNNING. Everything below this point — freeing the
-		// address, deleting the TAP — describes a machine that is gone, and
-		// doing any of it to a live VM is how a duplicate guest IP is minted
-		// and how a running guest loses its NIC.
-		//
-		// So: hold the address, leave the TAP alone, and report a failure. A
-		// stop that says "stopped" here is the lie the whole incident rests on:
-		// the control plane converges the row, capacity is released, and the
-		// next create is handed an address a live VM is answering ARP for.
-		where := "force-kill"
-		if vm.ending {
-			where = "repeated force-kill" // the first one raised the alert
-		}
-		holdGuestIPForSurvivingCH(sandboxID, vm.ip, survivors, where)
-		endLater(sandboxID, &vm)
-		return fmt.Errorf("sandbox %s: %w; guest IP %q and tap %q NOT released", sandboxID, alive, vm.ip, vm.tap)
-	}
-	releaseGPUs(gpuClaim)
-	// Reclaim the network resources the dead CH was holding.
-	vm.release()
-	// The VMM is down; clear any ondemand provenance so a later /start reasons
-	// about a clean slate.
-	_ = os.Remove(ondemandMarkerPath(jailDir))
-	log.Printf("[host-agent] sandbox %s force-terminated wedged CH (tap=%q ip=%q released, disk kept)", sandboxID, vm.tap, vm.ip)
-	return nil
-}
-
-// closeVolumesOfKilledVM commits and closes what a VM left open that a stop
-// killed unpaused: nobody else would before the agent's next start. Not when a
-// start had the sandbox first and its VM runs, or was killed and has not ended:
-// the open mounts are that one's, and the error says so.
-func closeVolumesOfKilledVM(sandboxID string) error {
-	defer lockSnapLifecycle(sandboxID)()
-	if err := validateStopOwnershipAfterWait(sandboxID, nil); !errors.Is(err, errAlreadyStopped) {
-		return err
-	}
-	volFinalCommitAndClose(sandboxID, false, false)
-	return nil
-}
-
-// holdGuestIPForSurvivingCH keeps a guest address reserved when the hypervisor
-// holding it outlived SIGKILL.
-//
-// SIGKILL cannot be caught, so a kill reads as certain — but it does not take
-// effect while the task sits in uninterruptible (D) sleep, and this fleet wedges
-// there routinely (cp --reflink inside XFS AGF buffer-lock contention, tens of
-// minutes at a time). The address must therefore be treated as OCCUPIED, which
-// means three things, not one:
-//
-//   - usedIPs, so allocIP cannot hand it out;
-//   - liveHeldIP, so reserveIPsFromStoppedSnaps will not record a stopped owner
-//     for an address a live VM is sitting on;
-//   - and stoppedIPOwner CLEARED, because an owner entry is an EXEMPTION from
-//     the duplicate-IP refusal — reclaimGuestIP's "this is being held FOR me"
-//     branch. While a live process is on this address nobody may be exempt, and
-//     the sandbox most likely to hold such a claim is this one.
-//
-// It reports off-host rather than only logging: an unkillable VMM is not
-// self-correcting, and the address stays out of the pool until it dies.
-func holdGuestIPForSurvivingCH(sandboxID, ip string, survivors []int, where string) {
-	noteWedgedVMM(sandboxID, survivors, where) // reported off-host on every heartbeat (wedged_vmm.go)
-	var hi, lo int
-	if n, _ := fmt.Sscanf(ip, "10.42.%d.%d", &hi, &lo); n == 2 {
-		oct := (hi << 8) | lo
-		ipMu.Lock()
-		usedIPs[oct] = true
-		liveHeldIP[oct] = struct{}{}
-		delete(stoppedIPOwner, oct)
-		ipMu.Unlock()
-	}
-	what := fmt.Sprintf("cloud-hypervisor pid(s) %v survived SIGKILL", survivors)
-	if len(survivors) == 0 {
-		what = "nothing proves that its cloud-hypervisor has ended"
-	}
-	log.Printf("[host-agent] sandbox %s: %s (%s) — guest IP %q stays reserved; the VM may still run",
-		sandboxID, what, where, ip)
-	if len(survivors) == 0 {
-		// One process makes every such look on this host uncertain: one alert
-		// about it, not one for each VM that waits for it.
-		if pid := chUnreadPid.Load(); chUnreadTold.Swap(pid) != pid {
-			captureErr(fmt.Errorf("pid %d cannot be read and may be a cloud-hypervisor: this host cannot tell which VMs have ended, and their deletes and stops wait", pid),
-				"ch-unreadable", map[string]string{"host": hostID, "sandbox": sandboxID, "where": where})
-		}
-		return
-	}
-	// Teardown and stale reap already register killed PIDs with the diagnostic
-	// watchdog. Force-kill uses a separate verifier; retain its direct alert.
-	if where == "force-kill" {
-		captureErr(fmt.Errorf("%s for sandbox %s; guest IP %q remains held", what, sandboxID, ip),
-			"ch-survived-sigkill", map[string]string{"host": hostID, "sandbox": sandboxID, "where": where})
-	}
 }
 
 // reclaimGuestIP re-reserves the guest address a stopped sandbox is resuming
@@ -2385,7 +2233,8 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire, fetchedWar
 			volReportRootWhileBooting(sandboxID) // as in sandbox.create
 			timing.begin("guest_ready")
 			if !waitForGuestReady(sandboxID, gpuReadyTimeout(meta.Gpus, meta.RamMb)) {
-				return "", failedBoot(errGuestNotReadyDiskOnly, stopVMKeepDisk(sandboxID))
+				stopVMKeepDisk(sandboxID)
+				return "", errGuestNotReadyDiskOnly
 			}
 			return ip, nil
 		}
@@ -2411,9 +2260,8 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire, fetchedWar
 		if refused := volAfterBoot(context.Background(), sandboxID, volBootFailStart); refused != nil && refused.mountFailed {
 			// Never run with an empty directory where a volume should be; the
 			// mounts are parked for the next start.
-			kerr := stopVMKeepDisk(sandboxID)
-			refused.closeDisks()
-			return "", failedBoot(fmt.Errorf("disk-only resume: %w", refused.CodedError), kerr)
+			refused.closeDisks(stopVMKeepDisk(sandboxID))
+			return "", fmt.Errorf("disk-only resume: %w", refused.CodedError)
 		}
 		_ = os.Remove(src)
 		// A start pulls each mount to the volume's latest version. These
@@ -2434,6 +2282,13 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire, fetchedWar
 		return ip, nil
 	}
 	timing.mode = "memory_snapshot"
+	// The volumes are open for this VM from here on. A start that fails closes them before
+	// it answers, once its VM has ended: the next one opens them anew, beside any left open.
+	defer func() {
+		if retErr != nil {
+			volCloseAll(sandboxID, false)
+		}
+	}()
 
 	t := time.Now()
 	// Per-step breadcrumb: each step logs elapsed-from-t0 so the next
@@ -2641,7 +2496,8 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire, fetchedWar
 	// HttpApiClient(MissingProtocol). Poll with ping until 2xx.
 	timing.begin("hypervisor_api_ready")
 	if err := waitCHAPIReady(sandboxID, apiSock, filepath.Join(jailDir, "ch.log"), cmd.Process.Pid); err != nil {
-		return "", failedBoot(err, stopVMKeepDisk(sandboxID))
+		stopVMKeepDisk(sandboxID)
+		return "", err
 	}
 	step("api-pingable")
 	if paused {
@@ -2650,7 +2506,8 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire, fetchedWar
 		timing.begin("memory_pagecache_warm")
 		err := resumeAfterWarm(apiSock, syncWarmDone, afterWarm, func() { timing.begin("hypervisor_resume") })
 		if err != nil {
-			return "", failedBoot(err, stopVMKeepDisk(sandboxID))
+			stopVMKeepDisk(sandboxID)
+			return "", err
 		}
 	} else if out, err := func() ([]byte, error) {
 		timing.begin("hypervisor_resume")
@@ -2661,7 +2518,8 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire, fetchedWar
 		// and would strand 'resuming'. A non-timeout "already running / not paused"
 		// is benign (idempotent resume) and stays a warning.
 		if strings.Contains(err.Error(), "VMM wedged") {
-			return "", failedBoot(fmt.Errorf("resume: %w", err), stopVMKeepDisk(sandboxID))
+			stopVMKeepDisk(sandboxID)
+			return "", fmt.Errorf("resume: %w", err)
 		}
 		if !strings.Contains(string(out), "VM is not Paused") && !strings.Contains(string(out), "Running") {
 			log.Printf("[host-agent] resume warn: %s", out)
@@ -2679,7 +2537,8 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire, fetchedWar
 		// times out and leaks another VM — a death spiral that saturates the
 		// host (observed: 5+ failed-start kortix VMs at 150% CPU each, load 23
 		// on a 12-core box). Keep the stop-snap on disk so /start can retry.
-		return "", failedBoot(errors.New("guest not ready post-resume"), stopVMKeepDisk(sandboxID))
+		stopVMKeepDisk(sandboxID)
+		return "", fmt.Errorf("guest not ready post-resume")
 	}
 	if resumeReadaheadAfterReady() {
 		warmStopSnapMemoryAsync(sandboxID, snapDir)
@@ -2700,9 +2559,8 @@ func loadAndResumeLocked(sandboxID string, egress *egresspolicy.Wire, fetchedWar
 	volTogether := volResumeTogether(sandboxID, volReadMetas(snapDir))
 	volThawBeforeMountCheck(sandboxID, snapDir, volTogether)
 	if err := volEnsureMountedAfterRestore(sandboxID, snapDir, volTogether); err != nil {
-		kerr := stopVMKeepDisk(sandboxID)
-		volCloseAll(sandboxID, false)
-		return "", failedBoot(fmt.Errorf("resume: %w", err), kerr)
+		stopVMKeepDisk(sandboxID)
+		return "", fmt.Errorf("resume: %w", err)
 	}
 	if meta.FsFrozen {
 		// The snapshot was taken with the root fs frozen (stop_quiesce.go). Thaw
@@ -2833,15 +2691,6 @@ func resumeAfterWarm(apiSock string, warmDone <-chan struct{}, afterWarm, before
 		return nil
 	}
 	return fmt.Errorf("resume a VM restored paused: %w: %s", err, strings.TrimSpace(string(out)))
-}
-
-// failedBoot is why a boot failed, with what the kill of its VM answered: an
-// answer that leaves out that the VM may still run reads as if it had ended.
-func failedBoot(why, kill error) error {
-	if kill == nil {
-		return why
-	}
-	return fmt.Errorf("%w; its VM has not ended either: %v", why, kill)
 }
 
 // errGuestNotReadyDiskOnly: a disk-only resume's guest did not come ready.

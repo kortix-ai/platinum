@@ -60,7 +60,7 @@ returns 409 rather than recreating the subscription; its key becomes reusable at
 
 `auth_invalidations` (credential-cache invalidations, `apps/api/src/authInvalidation.ts`) is such a table. Until it is published, a regional control plane learns of a key revoked or a member removed in another region only through the 30 s auth-cache TTL, and logs the `auth.invalidation.unreplicated` capability loss at startup. Once it is published, the revoke and its invalidation row apply in one replica transaction, and the regional cache drops the credential within about one poll (1 s) of the replica applying the revoke.
 
-`app_pull_requests` (the pull requests an organization's app previews are made for, `apps/api/src/apps/schema.ts`) is global and needs no publishing: like `webhook_create_receipts` it is read and written through `dbGlobal` only, here by the home region alone. A preview is a row in `apps`, made in one transaction with its row in this table.
+`app_pull_requests` (the pull requests an organization's app previews are made for, `apps/api/src/apps/schema.ts`) is global and needs no publishing: like `webhook_create_receipts` it is read and written through `dbGlobal` only, here by the home region alone. A preview is a row in `apps`, made in one transaction with its row in this table. `app_log_targets` (where an organization wants the log lines of its apps sent) is the same: every region reads it through `dbGlobal`.
 
 PlanetScale Postgres documents publications and replication slots (outbound). It does not document acting as a subscriber. Until that is confirmed with them, the regional database must be one that can run `CREATE SUBSCRIPTION` (RDS/Aurora, Neon, Crunchy, self-managed). Fallback if a subscriber is impossible: read global tables through `dbGlobal` with the existing caches (auth, templates, config, webhooks), at one home round trip per cache miss.
 
@@ -215,6 +215,26 @@ alert-cron tick checks all three, and the warning
 Postgres 16 there is neither the column nor the setting, so nothing is
 reported there. After the parameters change, confirm that a standby holds the
 slot with `synced = true`.
+
+**It happened again on 2027-01-01.** The PS-80 → PS-160 resize started a new
+primary at 20:47:27Z and `pt_us_east` was gone: the slot read `failover = false`
+before the click (the 2026-12-11 setting had not survived the slot's
+re-creation), and both parameters were still `off`. us-east's global tables
+stood still until `global-replication-repair.sh --yes` rebuilt it (43 tables in
+554 s, 20:57–21:07Z, no read outage, no 5xx on either API). The new slot is a
+failover slot again, but with both parameters still `off` the standbys hold no
+synced copy (`synced = false`), so the next failover drops it too.
+
+**Before any resize, upgrade or parameter change that restarts the home
+database** (read-only, a minute):
+
+1. `SELECT slot_name, active, failover, synced FROM pg_replication_slots WHERE slot_type = 'logical'` on the home database.
+2. `SELECT name, setting FROM pg_settings WHERE name IN ('sync_replication_slots', 'hot_standby_feedback')`.
+3. If the slot is not `failover = true` with a standby copy `synced = true`, or
+   either parameter is `off`: expect the slot to be lost. Watch for the new
+   primary (`pg_postmaster_start_time()`), then run
+   `sudo bash infra/scripts/global-replication-repair.sh` on us-cp (preflight
+   refuses while the slot exists) and `--yes` once it is gone.
 
 Not covered: Postgres also recommends `synchronized_standby_slots` on the
 primary, so that a subscriber never applies a change the promoted standby has

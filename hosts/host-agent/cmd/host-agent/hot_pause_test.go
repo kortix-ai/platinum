@@ -690,11 +690,11 @@ func TestHotPauseEndsOnlyOnceItsVMHas(t *testing.T) {
 	hotStop = func(string, string, bool) error {
 		vmsMu.Lock()
 		delete(vms, id)
+		endingVMs[id] = &endingVM{sandboxID: id, turn: make(chan struct{}, 1)}
 		vmsMu.Unlock()
-		addPending(id, &pendingVM{jailDir: jailDirFor(id)})
-		return errors.New("survived SIGKILL")
+		return errors.New("outlived SIGKILL")
 	}
-	t.Cleanup(func() { dropPending(id) })
+	t.Cleanup(dropEndings)
 	if err := hotPauseVM(id, "cmd_p7", 30*time.Second, false, noRefusal); err != nil {
 		t.Fatal(err)
 	}
@@ -710,7 +710,7 @@ func TestHotPauseEndsOnlyOnceItsVMHas(t *testing.T) {
 	if _, _, reports := r.snapshot(); len(reports) != 0 {
 		t.Fatalf("reported %v while the VM may still run", reports)
 	}
-	dropPending(id) // it has ended
+	dropEndings() // it has ended
 	r.timers[id]()
 	r.waitReports(1)
 	if isHotPaused(id) {
@@ -762,6 +762,27 @@ func TestHotPauseAdoptedAfterAnAgentRestart(t *testing.T) {
 	if rep[0].sandbox != "sbx_hotG" || rep[0].saved {
 		t.Fatalf("report = %+v; the gone VM's pause ends disk-only", rep[0])
 	}
+}
+
+// Nor is the pause of a VM that is being ended here a disk-only stop before that VM has
+// stopped running.
+func TestHotPauseAdoptWaitsForAVMThatIsBeingEnded(t *testing.T) {
+	r := newHotRig(t)
+	v := newUntrackedVM(t, "sbx_hotEnding", true)
+	heal := withDeafKill(t)
+	v.failedEnd(t)
+	if err := writeHotMarker(v.jail, hotMarker{Token: "cmd_ending", DeadlineMs: time.Now().Add(time.Minute).UnixMilli(), IP: untrackedIP, Cpu: 2, RamMb: 1024}); err != nil {
+		t.Fatal(err)
+	}
+	hotPauseAdoptAtStartup()
+	time.Sleep(100 * time.Millisecond) // for a report that must not come
+	if _, _, got := r.snapshot(); len(got) != 0 {
+		t.Errorf("reported %v while its VM may run", got)
+	}
+	heal()
+	followToItsEnd(t, v.id)
+	soon(t, "its end is reported", func() bool { _, _, got := r.snapshot(); return len(got) == 1 })
+	hotSendersWG.Wait()
 }
 
 // isHotPausedUnlocked reads the registry from inside hotAfterFunc, which
@@ -1340,7 +1361,7 @@ func TestVMScopesStopAfterTheAgent(t *testing.T) {
 	if !strings.Contains(args, "--property=Before=platinum-host-agent.service") {
 		t.Fatalf("scope args %q order nothing after the agent", args)
 	}
-	props, err := nativeVMScopeProperties(1, 2, 2, 1024)
+	props, err := nativeVMScopeProperties("pt-vm-sbx_a-1.scope", 1, 2, 2, 1024)
 	if err != nil {
 		t.Fatal(err)
 	}

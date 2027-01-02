@@ -10,16 +10,19 @@ import { cleanupOrg, makeOrg } from '../test/factories';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 
 setDefaultTimeout(60_000);
+process.env.PT_SECRETS_KEY ||= '0'.repeat(64);
 let home = true;
 const region = { ...await import('../cpRegion') };
 mock.module('../cpRegion', () => ({ ...region, isHomeRegion: () => home }));
 const pg = intPg(4), WEB = 700, INSTALLED = 90, SECOND = 1_000, MINUTE = 60 * SECOND, HOUR = 60 * MINUTE;
 const [A, B, C] = ['a', 'b', 'c'].map((x) => x.repeat(40)) as [string, string, string];
 const { db } = await import('../db/client');
+const { dbGlobal } = await import('../db/global');
 const { onEnqueued } = await import('./deploys');
 const { PASS, cleanUp, pass, startPreviews } = await import('./previewPass');
 const { PREVIEWS, deletePreview, erasePreviews, previewMessage } = await import('./previews');
 const { previewSlug } = await import('./previewName');
+const { encrypt } = await import('../secrets');
 const { K, __setConfigValueForTest: set } = await import('../config');
 const { appsRoute } = await import('../api/apps');
 const { apiOnError } = await import('../apiOnError');
@@ -776,6 +779,13 @@ dbTest('who may open an app may open its previews, and nobody else, from the nex
     await cleanUp();
     expect([await its(), told.length]).toEqual([now, 1]);
   }
+  // The same password sealed again is the same: nothing is written, and nobody who has the preview open is cut off.
+  const sealed = () => pg.json(encrypt('the password') as any);
+  await change(web, { access_mode: 'password', access_secret_enc: sealed() }); await cleanUp();
+  const now = await its();
+  told.length = 0;
+  await change(web, { access_secret_enc: sealed() }); await cleanUp();
+  expect([await its(), told]).toEqual([now, []]);
   expect(await previews(web)).toEqual(['a live']);
 });
 
@@ -836,6 +846,57 @@ dbTest('a look that GitHub keeps waiting holds up no other, and there are only s
   answer(undefined);
   await Promise.all([waits, ...more]);
   expect(asked.sort()).toEqual([1, 2, 3, 4, 5, 6].map((n) => `700 ${n}`));
+});
+
+/** The database does what it is asked next in this way, `n` times, and does not answer until `comes()`. `asked` is when it was asked. */
+function unanswered(way: 'select' | 'update' | 'execute', n = 1) {
+  let comes!: () => void, was!: () => void;
+  const answer = new Promise<void>((ok) => { comes = ok; }), asked = new Promise<void>((ok) => { was = ok; });
+  const ask = (dbGlobal as any)[way].bind(dbGlobal), spy = spyOn(dbGlobal, way);
+  const late = (q: any): any => new Proxy(q, { get: (t, k) => (typeof t[k] !== 'function' ? t[k]
+    : (...a: any[]) => (k === 'then' ? t.then(async (r: unknown) => { await answer; return r; }).then(...a) : late(t[k](...a)))) });
+  while (n--) spy.mockImplementationOnce(((...q: any[]) => { was(); return late(ask(...q)); }) as any);
+  return { asked, comes: () => { comes(); spy.mockRestore(); } };
+}
+
+dbTest('what the database never answers holds up nothing for more than two minutes, and does nothing more when it is answered after all', async () => {
+  const web = await app(), now = Date.now, all = [1, 2, 3], held: { comes: () => void }[] = [];
+  const hold = (...a: Parameters<typeof unanswered>) => { const h = unanswered(...a); held.push(h); return h; };
+  let on = 0;
+  const clock = spyOn(Date, 'now').mockImplementation(() => now() + on);
+  // The database has a clock of its own.
+  const twoMinutes = async () => { on += 2 * MINUTE; await pg`UPDATE app_pull_requests SET lease_until = now() WHERE org_id = ${acme}`; };
+  PREVIEWS.atWork = 100;
+  try {
+    // Which pull requests are due.
+    await does(1);
+    const due = hold('update'), looks = pass();
+    await does(2); await pass();
+    expect(asked).toEqual([]);
+    await twoMinutes(); await pass();
+    expect([asked.toSorted(), await line(web, 1, 2)]).toEqual([['700 1', '700 2'], ['a queued', 'a queued']]);
+    due.comes(); await looks;
+    expect(asked.length).toBe(2);
+
+    // What is in line.
+    await does(3);
+    const inLine = hold('execute'), starts = pass();
+    await Promise.race([inLine.asked, starts]); await pass();
+    expect(await line(web, 3)).toEqual(['turn']);
+    await twoMinutes(); await pass();
+    expect(await line(web, 3)).toEqual(['a queued']);
+    inLine.comes(); await starts;
+
+    // Which previews there are, asked in two parts.
+    await change(web, { previews: null });
+    const there = hold('select', 2), sweep = cleanUp();
+    await cleanUp();
+    expect(await line(web, ...all)).toEqual(all.map(() => 'a queued'));
+    await twoMinutes(); await cleanUp();
+    expect(await Promise.all(all.map((n) => previews(web, n)))).toEqual(all.map(() => ['gone: a cancelled']));
+    there.comes(); await sweep;
+    expect([asked.length, warned]).toEqual([3, []]);
+  } finally { for (const h of held) h.comes(); clock.mockRestore(); }
 });
 
 dbTest('two leaders at once, as one takes over from the other, do it once', async () => {

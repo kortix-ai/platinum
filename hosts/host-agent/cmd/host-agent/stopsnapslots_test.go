@@ -101,8 +101,8 @@ func TestPauseAndSaveTakesTheSlotAroundTheSnapshotOnly(t *testing.T) {
 	if !(acquire < freeze && freeze < pause && pause < snap && snap < release) {
 		t.Fatalf("order wrong: acquire %d freeze %d pause %d snapshot %d release %d", acquire, freeze, pause, snap, release)
 	}
-	wedged := body[at("snapshot AND resume failed; force-tearing down"):]
-	if i := strings.Index(wedged, `timing.mode = "disk_only"`); i < 0 || i > strings.Index(wedged, "return stopWedgedDiskOnly(") {
+	wedged := body[at(`"the snapshot failed and the VM could not be resumed (VMM wedged)"`):]
+	if i := strings.Index(wedged, `timing.mode = "disk_only"`); i < 0 || i > strings.Index(wedged, "return nil") {
 		t.Fatal("a wedged snapshot's stop must report mode disk_only in [stop-timing]")
 	}
 }

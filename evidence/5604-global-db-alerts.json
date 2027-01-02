@@ -1,0 +1,114 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "global-db-alerts",
+  "pr": 5604,
+  "commit": "3256f91eb02c17b28e9eee8ff1c5e5019aa66ec8",
+  "claim": "A control plane whose global database circuit stays open 2 min now pages, saying wedged or unreachable (prod 12-29: 9,950 s, no page); a starting shipper sends link-held settlements at once.",
+  "metrics": [
+    {
+      "name": "seconds one control-plane process refused every global-database call before an alert was raised",
+      "unit": "s",
+      "before": 9950,
+      "after": 121,
+      "n_before": 1,
+      "n_after": 1,
+      "where_before": "prod",
+      "where_after": "local",
+      "source": "before: us-east us-cp journal, PID 2818835, circuit OPEN 21:12:49Z to the restart 23:58:39Z, with no alert on any channel. after: a control plane of commit 3256f91eb whose PT_DATABASE_URL_GLOBAL is a blackholed TCP port; GET /health read global_db circuit=open open_s=121 and globalDbCheck (apps/api/src/globalDbAlert.ts) raised critical global_db_unreachable:local-cp-3992, worded 'unreachable from here' with the probe to the blackhole and 'THIS PROCESS is refusing it' with a reachable probe URL (answered in 13 ms)"
+    },
+    {
+      "name": "seconds from the link to the global database coming back to the circuit reading closed",
+      "unit": "s",
+      "after": 25,
+      "n": 1,
+      "where": "local",
+      "source": "the same control plane: the blackholed port replaced by a forwarder to the database at 01:59:04Z; GET /health polled each second read circuit=closed 25 s later, the journal said 'global database reachable again - circuit closed' and the held audit rows shipped (2 -> 0)"
+    },
+    {
+      "name": "oldest unshipped settlement row in us-east, with no alert raised",
+      "unit": "s",
+      "before": 11586,
+      "n_before": 1,
+      "where_before": "prod",
+      "source": "read-only on the us-east database, 2026-12-30 00:25Z: SELECT count(*), extract(epoch from now()-min(created_at)) FROM billing_settlement_outbox WHERE shipped_at IS NULL -> 1652 rows, oldest 11586 s"
+    },
+    {
+      "name": "settlement rows held by a link failure still unshipped after the shipper started",
+      "unit": "rows",
+      "before": 1558,
+      "after": 0,
+      "n_before": 1,
+      "n_after": 3,
+      "where_before": "prod",
+      "where_after": "local",
+      "source": "before: read-only us-east query at 00:25Z, after the 23:58:39Z restart. Rows with attempts 6-8 and last_error 'global database is unreachable - circuit open for another 0ms' were due 00:25-00:58Z. after: src/settlementStartDrain.int.test.ts, 3 link-held rows (an accrual, and an accrual with its waiting debit) shipped at start"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_db_global_breaker.py::db.global_breaker_health",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check db.global_breaker_health",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "on Development (main): FAIL, GET /health has no global_db"
+    },
+    {
+      "id": "apps/api/src/settlementStartDrain.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/settlementStartDrain.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with main's billingSettlementShip.ts the 3 link-held rows stayed unshipped (Expected true, Received false, three times)"
+    },
+    {
+      "id": "apps/api/src/globalDbAlert.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/globalDbAlert.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/scripts/alert-cron.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test scripts/alert-cron.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/health.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/health.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "3256f91eb02c17b28e9eee8ff1c5e5019aa66ec8",
+      "result": "pass",
+      "detail": "A control plane of this commit with a separate, reachable global database URL (the same local Postgres under localhost): GET /health read global_db separate=true, circuit=closed, open_s=0, and db.global_breaker_health passed.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check db.global_breaker_health (run 20261230T015643-f5f447)"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "the pre-prod gate on this commit",
+      "why": "the gate runs on staging's head after a release; the giga check it adds runs there from then on"
+    },
+    {
+      "what": "an alert delivered from a prod node",
+      "why": "only an outage of the global database or a wedged process raises it, and none has happened since this change"
+    },
+    {
+      "what": "dynamic test of a breaker opening and closing on the lane",
+      "why": "the lane's control plane has no separate global database; db.global_breaker_recovers covers it once the lane names one"
+    }
+  ],
+  "rollback": "Revert the commit. No migration and no setting. The alert thresholds are constants in apps/api/src/globalDbAlert.ts.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/5590",
+    "https://github.com/kortix-ai/platinum/pull/5601"
+  ]
+}
