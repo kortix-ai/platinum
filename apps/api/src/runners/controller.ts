@@ -417,8 +417,11 @@ async function spawn(row: Vm, l: Label, tpl: SpawnTemplate, repo: Repo): Promise
   let lease: Lease | null = null;
   try {
     stillLeader();
-    // The repository's sticky disk, as this VM's own fork (null: none, or none now).
-    lease = await leaseFor(vm.orgId, { fullName: vm.repo, repoId: vm.repoId ?? repo.repoId }, vm.runnerName, stickyVolumes);
+    // The repository's sticky disk, as this VM's own fork (null: none, or none now). Only for a runner
+    // that registers at the repository: leaseFor reads the setting again, and a VM of this pass that
+    // registers at the organization starts without the disk when the setting was switched on meanwhile.
+    lease = repo.scope.kind === 'repo'
+      ? await leaseFor(vm.orgId, { fullName: vm.repo, repoId: vm.repoId ?? repo.repoId }, vm.runnerName, stickyVolumes) : null;
     const create = (vols: Lease['volumes'] | null) =>
       sbx(vm.orgId, 'POST', '/', sandboxSpec(tpl.templateId, l, vm.runnerName, vm.repo, runnerPool(vm.orgId), vols, tpl.extraDiskGb,
         vm.spawnWhy === 'warm' ? 'none' : runnerPoolFallback()), CREATE_TIMEOUT_MS);
@@ -430,7 +433,8 @@ async function spawn(row: Vm, l: Label, tpl: SpawnTemplate, repo: Repo): Promise
       lease = null;
       res = await create(null);
     }
-    if (PACED.has(res.status)) throw new Paced(answerOf(res));
+    // 402: no credits. A job's spawn records it as the job's failure; a refill is for no job, and waits.
+    if (PACED.has(res.status) || (res.status === 402 && vm.spawnWhy === 'warm')) throw new Paced(answerOf(res));
     sandboxId = typeof res.body?.id === 'string' ? res.body.id : null;
     if (res.status >= 400 || !sandboxId) throw new Error(`the sandbox create answered ${answerOf(res)}`);
     span(vm.traceId, 'sandbox.create.answered', Date.now(), { orgId: vm.orgId, attrs: { sandbox: sandboxId } });
@@ -923,7 +927,7 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
   if (wants.length && left > 0) {
     const hosts = await hostRoom(runnerPool(orgId)).catch(() => []);
     // Every VM on its way takes its room first, whatever its label or org: those being created, and this pass's.
-    const taken = [...await roomBeingTaken(), ...plan.flatMap((p) => Array(p.n).fill(parseLabel(p.label)!.size))];
+    const taken = [...await roomBeingTaken(runnerPool(orgId)), ...plan.flatMap((p) => Array(p.n).fill(parseLabel(p.label)!.size))];
     warmPlan = planWarm(wants, new Map(plan.map((p) => [p.pool, p.n])), left, hosts, taken, warmCfg.reserveSlots);
   }
   grantSpawns(orgId, planned + warmPlan.reduce((n, p) => n + p.n, 0));

@@ -24,6 +24,7 @@ const calls: Call[] = [];
 const stdin = new Map<string, string>();                  // sandbox id → what run-job.sh was fed
 let refuseStdin = false;
 let refuseDisk = false;
+let noCredits = false;                                      // creates answer 402
 let paceCreates = 0;                                       // the next N creates answer 429 pool_exceeded                                    // a create that asks for a volume answers 409 template_lacks_volume_support
 const exited = new Set<string>();                          // sandbox ids whose run-job.sh has exited 0
 const guestTrace = new Map<string, () => string>();        // sandbox id → what the start trace's exec prints
@@ -34,6 +35,7 @@ mock.module('../compat/core/dispatch', () => ({
     calls.push({ method, path, body });
     const id = path.split('/')[1] ?? '';
     if (method === 'POST' && path === '/') {
+      if (noCredits) return { status: 402, body: { error: 'out of credits', code: 'insufficient_credits' } };
       if (paceCreates > 0) { paceCreates--; return { status: 429, body: { error: 'org resource pool exhausted', code: 'pool_exceeded' } }; }
       if (refuseDisk && body.volumes) return { status: 409, body: { error: 'no volumes on this template', code: 'template_lacks_volume_support' } };
       const sid = await makeSandbox(pg, { orgId: auth.orgId, templateId: body.template }, { state: 'running' });
@@ -1049,6 +1051,35 @@ dbTest('an organization pool\'s warm VM starts from the label\'s template, never
     await pg`DELETE FROM sandboxes WHERE template_id = ${warmTpl}`;
     await pg`DELETE FROM templates WHERE id = ${warmTpl}`;
   }
+}, 30_000);
+
+dbTest('a VM whose runner registers at the organization never mounts one repository\'s disk, also when the disk is switched on during the pass', async () => {
+  await seedRepos('Organization');
+  await ran('acme/api');
+  await withWarmPool(1, 10, async () => {
+    const z = parseLabel(LABEL)!.size;
+    // Read by the pass after the repositories were: the disk is switched on in between.
+    setRoomProbeForTest(async () => { await sticky(); return Array(10).fill({ vcpu: z.vcpu, ramMb: z.ramMb }); });
+    calls.length = 0;
+    await pass();
+    expect([...registered.values()].map((r) => r.at)).toEqual(['orgs/acme']);
+    expect(createBodies().map((b: any) => b.volumes)).toEqual([undefined]);
+    expect(await leases()).toHaveLength(0);
+  });
+}, 30_000);
+
+dbTest('a warm refill of an org without credits waits, and is no spawn failure', async () => {
+  await ran();
+  noCredits = true;
+  try {
+    await withWarmPool(1, 10, async () => {
+      calls.length = 0;
+      await pass(); await pass();
+      expect(createBodies()).toHaveLength(1);
+      expect(await pg`SELECT 1 FROM runner_spawn_failures WHERE org_id = ${org}`).toHaveLength(0);
+      expect(await live()).toHaveLength(0);
+    });
+  } finally { noCredits = false; }
 }, 30_000);
 
 dbTest('a job\'s start trace: the webhook, the controller, the host command, the host\'s and the guest\'s spans, each clock aligned', async () => {

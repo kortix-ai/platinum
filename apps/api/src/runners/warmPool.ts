@@ -31,7 +31,9 @@ import { K, RUNNER_WARM_POOL_DEFAULT, cfgJson, validateRunnerWarmPool, type Runn
 import { GENERAL_POOL } from '../hostPools';
 import { cpuAllocRatio, hostHealthGate, hostRunnerKindGate, ramAllocRatioSql } from '../scheduler';
 import { DEFAULT_RUNTIME } from '../runtimes';
+import { regionScope } from '../regionSql';
 import { runnerJobs, runnerRepos, runnerVms } from './schema';
+import { runnerPool } from './image';
 import { parseLabel } from './labels';
 import type { Room } from './vm';
 import { sameRepo } from './jobs';
@@ -79,7 +81,7 @@ const readHosts: RoomProbe = async (pool) => {
     SELECT cpu_total * ${cpuAllocRatio()}::float8 - cpu_allocated AS vcpu,
            ram_total_mb * ${ramAllocRatioSql()} - ram_allocated_mb AS ram_mb
       FROM hosts
-     WHERE state = 'ready' AND pool = ${pool ?? GENERAL_POOL}
+     WHERE state = 'ready' AND pool = ${pool ?? GENERAL_POOL} AND ${regionScope(sql`region`)}
        AND extract(epoch from now() - last_heartbeat) < 30
        AND ${hostHealthGate()} AND ${hostRunnerKindGate(DEFAULT_RUNTIME)}`) as any[];
   return rows.map((r) => ({ vcpu: Math.max(0, Number(r.vcpu)), ramMb: Math.max(0, Number(r.ram_mb)) }));
@@ -91,12 +93,13 @@ export const hostRoom: RoomProbe = (pool) => probe(pool);
 export function setRoomProbeForTest(p: RoomProbe | null): void { probe = p ?? readHosts; }
 
 /**
- * The size of every runner VM being created, of any org: its host may not
+ * The size of every runner VM being created that may land on `pool`, of any org (null, the
+ * general fleet, takes what another pool has no room for, so all of them): its host may not
  * count it yet, and the org passes before this one may just have started it.
  * One that is counted already is taken twice for that moment, so a warm VM
  * waits for the next pass rather than taking a queued job's room.
  */
-export async function roomBeingTaken(): Promise<Room[]> {
-  const rows = await db.select({ label: runnerVms.label }).from(runnerVms).where(eq(runnerVms.state, 'creating'));
-  return rows.flatMap((r) => { const l = parseLabel(r.label); return l ? [{ vcpu: l.size.vcpu, ramMb: l.size.ramMb }] : []; });
+export async function roomBeingTaken(pool: string | null): Promise<Room[]> {
+  const rows = await db.select({ orgId: runnerVms.orgId, label: runnerVms.label }).from(runnerVms).where(eq(runnerVms.state, 'creating'));
+  return rows.filter((r) => pool === null || runnerPool(r.orgId) === pool).flatMap((r) => { const l = parseLabel(r.label); return l ? [{ vcpu: l.size.vcpu, ramMb: l.size.ramMb }] : []; });
 }
