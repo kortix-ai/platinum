@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-cron",
   "pr": 5623,
-  "commit": "61a91c77247f127e70bcbdb92c9681b6a0f238fe",
+  "commit": "fc3cbe9297906d7f9a5d48cbf24477d32cc0e338",
   "claim": "An app runs a command on a schedule, each time in a VM of its own, set from the API, the command line, platinum.toml, the TypeScript SDK or MCP.",
   "metrics": [
     {
@@ -12,23 +12,23 @@
       "after": 4,
       "n": 4,
       "where": "local",
-      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cron,apps.cli_cron,apps.sdk_ts_crons,apps.mcp_crons. After: a control plane, a host agent and real VMs on one throwaway machine, run 20270102T033320-f351b0. Before: the sources of main 77b64e608c with the same four checks and a stand-in VM host, run 20270102T004129-13edd6"
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cron,apps.cli_cron,apps.sdk_ts_crons,apps.mcp_crons. After: a control plane, a host agent and real VMs on one throwaway machine, run 20270102T044052-1cb98d. Before: the sources of main 77b64e608c with the same four checks and a stand-in VM host, run 20270102T004129-13edd6"
     },
     {
       "name": "parts of how a run is held and recorded that, undone alone, make a test fail",
       "unit": "parts",
-      "after": 39,
-      "n": 39,
+      "after": 41,
+      "n": 41,
       "where": "local",
-      "source": "each of 39 parts under apps/api/src undone in a copy of the sources, then bun test of ./src/apps/cron.int.test.ts, ./src/api/apps.crons.int.test.ts, ./src/apps/expose.int.test.ts or ./src/api/hosts.complete-one-trip.int.test.ts. The 11 parts of when the jobs of a release are taken, their limit and the start of a stopped app on 14ebd9ba0a, the others before"
+      "source": "each of 41 parts under apps/api/src undone in a copy of the sources, then bun test of ./src/apps/cron.int.test.ts, ./src/api/apps.crons.int.test.ts, ./src/apps/expose.int.test.ts or ./src/api/hosts.complete-one-trip.int.test.ts. The 12 parts of how no job is taken beside an older control plane, when the jobs of a release are taken, their limit and the start of a stopped app on this commit, the others before"
     },
     {
       "name": "VMs of cron jobs left on the host after the runs on real VMs",
       "unit": "VMs",
       "after": 0,
-      "n": 31,
+      "n": 23,
       "where": "local",
-      "source": "31 VMs made by the real-VM cases and the live checks. Counted for each: its row, its hypervisor process and its folder on the host"
+      "source": "23 VMs made by the real-VM cases and the live checks. Counted for each: its row, its hypervisor process and its folder on the host"
     }
   ],
   "tests": [
@@ -78,7 +78,7 @@
       "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/t_crons bun test ./src/api/apps.crons.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the sources of 068d19878a: 11 pass, 6 fail, among them jobs left by an older control plane, which were never taken, and a failed release whose jobs went with a later one"
+      "without_change": "with the check for an older control plane taken out of one of the three places that ask: a job is taken beside one, 1 fails each time"
     },
     {
       "id": "apps/api/src/apps/expose.int.test.ts",
@@ -122,17 +122,13 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "61a91c77247f127e70bcbdb92c9681b6a0f238fe",
+      "commit": "fc3cbe9297906d7f9a5d48cbf24477d32cc0e338",
       "result": "pass",
-      "detail": "4 of 4 passed on real VMs: apps.cron in 130.5 s, the others, which start no VM, in 0.0 to 0.5 s.",
+      "detail": "4 of 4 passed on real VMs: apps.cron in 156.5 s, the others, which start no VM, in 0.0 to 0.5 s.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cron,apps.cli_cron,apps.sdk_ts_crons,apps.mcp_crons"
     }
   ],
   "not_measured": [
-    {
-      "what": "real VMs on the newest commit",
-      "why": "the live checks ran on 61a91c772. What came after, in 14ebd9ba0a, is when a release's jobs are taken, their limit, the start of a stopped app and one request of the command line: tested on Postgres, with the state that the worker of main leaves"
-    },
     {
       "what": "a host that is lost for good during a run, on real machines",
       "why": "the test machine had one VM host. The case has a test with a stand-in host"
