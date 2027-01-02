@@ -39,6 +39,7 @@ import { newsToMount, shownJoins, shownSeq } from './staleSql';
 import { readFencedDrops, type FencedDrop } from './fencedDrops';
 import { hostLostWritesMessage, readHostLostWrites, type HostLostWrites } from './hostLostWrites';
 import { EXT4_UNREAD, ext4Notices, readExt4Features, type Ext4Report } from './ext4Features';
+import { ownersMergeError, ownersMountError } from './ownersError';
 
 /** Thresholds, in seconds. Each is the point past which the normal path would have ended the state. */
 export const HEALTH_LIMITS = {
@@ -326,7 +327,7 @@ async function readIntents(vol: VolumeRecord): Promise<HealthFacts['intents']> {
 
 const jobOf = (r: any): JobFact | null => (r?.id ? {
   id: r.id, seq: num(r.seq), state: r.state, createdAt: toDate(r.created_at)!, attempts: num(r.attempts), failures: num(r.failures),
-  notBefore: toDate(r.not_before), error: r.error ?? null, commandId: r.command_id ?? null,
+  notBefore: toDate(r.not_before), error: ownersMergeError(r.error), commandId: r.command_id ?? null,
 } : null);
 
 async function readMerge(volumeId: string): Promise<HealthFacts['merge']> {
@@ -400,7 +401,7 @@ async function readMounts(volumeId: string): Promise<HealthFacts['mounts']> {
     rows: rows.map((r) => ({
       id: r.id, sandboxId: r.sandbox_id, hostId: r.host_id ?? null, mountPath: r.mount_path, state: r.state, readOnly: r.read_only === true,
       mountedCommitId: r.mounted_commit_id ?? null, pinnedCommitId: r.pinned_commit_id ?? null, lastCommitAt: toDate(r.last_commit_at),
-      updatedAt: toDate(r.updated_at)!, error: r.error ?? null, shareEffective: r.share_effective ?? null, heldCode: r.held_code ?? null,
+      updatedAt: toDate(r.updated_at)!, error: ownersMountError(r), shareEffective: r.share_effective ?? null, heldCode: r.held_code ?? null,
       behind: r.pinned_commit_id || r.mounted_seq === null || r.mounted_seq === undefined ? null : num(r.behind),
       behindSince: toDate(r.behind_since),
       command: r.cmd_id ? { id: r.cmd_id, op: r.cmd_op, status: r.cmd_status, createdAt: toDate(r.cmd_created)!, pickedAt: toDate(r.cmd_picked) } : null,

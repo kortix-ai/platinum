@@ -38,6 +38,7 @@ import { startQuery } from '../db/startQuery';
 import type { CommitRef } from './format';
 import type { PreparedMount } from './mounts';
 import { eachLimit } from './sweep';
+import { ownersMountError } from './ownersError';
 import { captureMessage } from '../observability';
 
 type Tx = any;
@@ -650,7 +651,7 @@ function unsavedRootRefusal(row: {
     `They are kept on host ${row.hostId ?? 'unknown'} and the save keeps retrying; the sandbox starts once they are saved. ` +
     `To keep working now, fork the sandbox (it boots from the last save).`,
     { retry_after: 60, host_id: row.hostId, dirty_bytes: Number(row.dirtyBytes ?? 0),
-      last_commit_at: row.lastCommitAt ? row.lastCommitAt.toISOString() : null, last_commit_id: row.lastCommitId, detail: row.error });
+      last_commit_at: row.lastCommitAt ? row.lastCommitAt.toISOString() : null, last_commit_id: row.lastCommitId, detail: ownersMountError(row) });
 }
 
 /** How long a stopped sandbox's root mount may read busy after its last
@@ -915,7 +916,7 @@ export async function repointExclusiveMounts(tx: Tx, sandboxId: string, hostId: 
       throw new VolConflict(409, 'exclusive_volume_unsaved',
         `the last session's changes to ${row.mountPath} (${(Number(row.dirtyBytes ?? 0) / 1e9).toFixed(1)} GB) could not be saved yet; ` +
         `they are kept on host ${row.hostId ?? 'unknown'} and the save keeps retrying; the sandbox starts once they are saved`,
-        { ...extra, retry_after: 60, dirty_bytes: Number(row.dirtyBytes ?? 0), detail: row.error });
+        { ...extra, retry_after: 60, dirty_bytes: Number(row.dirtyBytes ?? 0), detail: ownersMountError(row) });
     }
     if (row.state === 'unflushed') {
       throw new VolConflict(409, 'exclusive_volume_flushing', `the last session's writes to ${row.mountPath} are still being saved; retry shortly`, { ...extra, retry_after: 5 });
@@ -981,7 +982,7 @@ export function exclusiveBootRefusal(row: {
     return new VolConflict(409, 'exclusive_volume_unsaved',
       `the last session's changes to ${row.mountPath} (${(Number(row.dirtyBytes ?? 0) / 1e9).toFixed(1)} GB) could not be saved yet; ` +
       `they are kept on host ${row.hostId ?? 'unknown'} and the save keeps retrying; the sandbox starts once they are saved`,
-      { ...extra, retry_after: 60, dirty_bytes: Number(row.dirtyBytes ?? 0), detail: row.error });
+      { ...extra, retry_after: 60, dirty_bytes: Number(row.dirtyBytes ?? 0), detail: ownersMountError(row) });
   }
   // On its own host an unflushed generation is reopened, overlays and all.
   if (row.state === 'unflushed' && row.hostId !== hostId) {

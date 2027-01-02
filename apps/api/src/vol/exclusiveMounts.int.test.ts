@@ -87,6 +87,8 @@ const commitArgs = (vid: string, base: string, extra: Record<string, unknown>) =
   indexSha: sha('a'), sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox' as const, ...extra,
 });
 const code = async (p: Promise<unknown>) => p.then(() => 'ok', (e: any) => e?.code ?? String(e));
+/** As its host reports it; the refusals leave the path out. */
+const TOO_LARGE = 'tree_too_large: walk budget: open /var/platinum/data/vol/mounts/vm_1/g3/paths: too many open files';
 const sideCommits = async (vid: string) => Number((await pg`SELECT count(*)::int AS n FROM volume_commits WHERE volume_id = ${vid} AND on_head = false`)[0]!.n);
 const mergeJobs = async (vid: string) => Number((await pg`SELECT count(*)::int AS n FROM volume_merge_jobs WHERE volume_id = ${vid}`)[0]!.n);
 
@@ -406,11 +408,12 @@ dbTest('the host an exclusive mount\'s sandbox left gets no authority over it, a
 dbTest('a start re-points an exclusive mount at head, next generation, only once its last session is saved', async () => {
   const { repointExclusiveMounts } = await import('./rootVolume');
   const { db } = await import('../db/client');
-  const repoint = (sbx: string, host: string) => code(db.transaction(async (tx: any) => repointExclusiveMounts(tx, sbx, host)));
+  const repointed = (sbx: string, host: string) => db.transaction(async (tx: any) => repointExclusiveMounts(tx, sbx, host));
+  const repoint = (sbx: string, host: string) => code(repointed(sbx, host));
 
   for (const [state, error, want] of [
-    ['unflushed', 'tree_too_large: walk budget', 'exclusive_volume_unsaved'],
-    ['mounted', 'tree_too_large: walk budget', 'exclusive_volume_unsaved'],
+    ['unflushed', TOO_LARGE, 'exclusive_volume_unsaved'],
+    ['mounted', TOO_LARGE, 'exclusive_volume_unsaved'],
     ['unflushed', null, 'exclusive_volume_flushing'],
     ['mounted', null, 'exclusive_volume_busy'],
     ['unmounting', null, 'exclusive_volume_busy'],
@@ -418,7 +421,8 @@ dbTest('a start re-points an exclusive mount at head, next generation, only once
   ] as const) {
     const v = await volume();
     const { sbx, mount } = await workSandbox(v.id, v.head, hostA, { state, error, sbxState: 'stopped', generation: 3, dirty: 5e9 });
-    expect(await repoint(sbx, hostB), `${state} ${error}`).toBe(want);
+    const refused = await repointed(sbx, hostB).then(() => null, (e: any) => e);
+    expect([refused?.code, refused?.extra?.detail], `${state} ${error}`).toEqual([want, error ? 'tree_too_large: walk budget' : undefined]);
     const [m] = await pg`SELECT generation, host_id, state FROM volume_mounts WHERE id = ${mount}`;
     expect([m!.generation, m!.host_id, m!.state]).toEqual([3, hostA, state]);
   }
@@ -524,13 +528,13 @@ dbTest('a template sandbox\'s exclusive mount boots only when its last session l
     ['unmounting', null, hostA, 'exclusive_volume_busy'],
     ['pending', null, hostB, 'exclusive_volume_busy'],
     ['unflushed', null, hostB, 'exclusive_volume_flushing'],
-    ['unflushed', 'tree_too_large: walk budget', hostA, 'exclusive_volume_unsaved'],
+    ['unflushed', TOO_LARGE, hostA, 'exclusive_volume_unsaved'],
   ] as const) {
     const v = await volume({ syncMode: 'git' });
     const { sbx, mount } = await workSandbox(v.id, v.head, hostA, { state, error, sbxState: 'stopped', generation: 3 });
     const err = await boot(sbx, host, 'sandbox.start').then(() => null, (e: any) => e);
     expect(err?.code, `${state} ${error}`).toBe(want);
-    expect(err?.extra?.retry_after, `${state}`).toBe(want === 'exclusive_volume_unsaved' ? 60 : 5);
+    expect([err?.extra?.retry_after, err?.extra?.detail], `${state}`).toEqual(error ? [60, 'tree_too_large: walk budget'] : [5, undefined]);
     const [m] = await pg`SELECT generation, host_id, state FROM volume_mounts WHERE id = ${mount}`;
     expect([m!.generation, m!.host_id, m!.state]).toEqual([3, hostA, state]);
   }

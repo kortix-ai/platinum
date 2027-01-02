@@ -36,7 +36,7 @@ answered `root_volume_busy`.
 3. **The next start never boots without them.** `repointRootMount` refuses a
    start whose root mount still holds unsaved writes:
    - `root_volume_unsaved` (409) when the cause is a tree too large to index,
-     with `dirty_bytes`, `last_commit_at`, `host_id` and the raw error. The
+     with `dirty_bytes`, `last_commit_at`, `host_id` and the host's reason. The
      writes stay on the old host and keep retrying; fork the sandbox to keep
      working from the last save meanwhile.
    - `root_volume_flushing` / `root_volume_busy` (409) otherwise, as before.
@@ -50,7 +50,9 @@ answered `root_volume_busy`.
    answer (host down, older agent) changes nothing.
 5. **Degraded is loud.** The sandbox API carries the root mount's state and
    error (`root_disk.warning`), and `ptxp ls/status` and the box's
-   `/run/pt/context.md` show it.
+   `/run/pt/context.md` show it. The API gives the error in words for the
+   owner (`vol/ownersError.ts`); the row and the admin page keep the host's
+   own text, and so does the host's log.
 
 ## Operator notes
 
