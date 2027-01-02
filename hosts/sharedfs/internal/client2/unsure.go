@@ -247,6 +247,9 @@ func onlyIfDone(req wire2.Req) wire2.Req {
 func (fd *fileData) askAgain() syscall.Errno {
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
+	if errno := fd.closeFailed(); errno != 0 {
+		return errno
+	}
 	if errno := fd.waitOut(); errno != 0 {
 		return errno
 	}

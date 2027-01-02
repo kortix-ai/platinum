@@ -1014,7 +1014,7 @@ func (h *handle) Flush(ctx context.Context) syscall.Errno {
 	case h.n.c.cfg.AsyncClose:
 		go h.fd.publish()
 	default:
-		errno = h.fd.publish()
+		errno = h.fd.publishFor(aClose)
 	}
 	if errno == 0 && h.writeLost() {
 		return syscall.EIO // a program may ask no other time
@@ -1052,7 +1052,13 @@ func (h *handle) Release(ctx context.Context) syscall.Errno {
 	fd := h.fd
 	var errno syscall.Errno
 	if h.write {
-		if errno = fd.publish(); errno != 0 {
+		fd.mu.Lock()
+		if fd.writers == 1 {
+			errno = fd.toldUnsaved() // late from now on
+		}
+		fd.mu.Unlock()
+		if errno != 0 {
+		} else if errno = fd.publish(); errno != 0 {
 			h.n.c.logf("release ino=%d: publish failed: %d (data kept dirty)", fd.ino, errno)
 		}
 	}

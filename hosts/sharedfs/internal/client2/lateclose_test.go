@@ -173,20 +173,34 @@ func (x *lateRig) program(c *Client, name string, e edit) syscall.Errno {
 	x.Helper()
 	f, errno := c.OpenName(x.dir, name, true)
 	x.must("open to write", errno)
+	x.edit(f.fd, e)
+	return f.Close()
+}
+
+func (x *lateRig) edit(fd *fileData, e edit) {
+	x.Helper()
+	var err error
 	switch e.kind {
 	case "in place":
-		errno = f.WriteAt(e.data, e.off)
+		_, err = fd.write(e.data, e.off)
 	case "append":
-		errno = f.Append(e.data)
+		_, err = fd.appendWrite(e.data)
 	case "rewrite":
-		if errno = f.Truncate(0); errno == 0 {
-			errno = f.WriteAt(e.data, 0)
+		if err = fd.truncate(0); err == nil {
+			_, err = fd.write(e.data, 0)
 		}
 	case "cut", "extend":
-		errno = f.Truncate(e.off)
+		err = fd.truncate(e.off)
 	}
-	x.must(e.kind, errno)
-	return f.Close()
+	if err != nil {
+		x.Fatalf("%s: %v", e.kind, err)
+	}
+}
+
+func (fd *fileData) isLate() bool {
+	fd.mu.Lock()
+	defer fd.mu.Unlock()
+	return fd.late
 }
 
 // The last close of a file on a could not save it. Then b saves the file, or
@@ -318,6 +332,74 @@ func TestLateSavesMeetAnotherSave(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// A sandbox's program closes its file, which cannot be saved. Right behind come the
+// host's own close and the release, and the mount's background saves whenever they
+// get a turn. None of them tries once more: the other mount may have saved the file
+// by then. It is late from the program's close on.
+func TestAFileIsLateFromTheCloseThatFailed(t *testing.T) {
+	t.Parallel()
+	x := newLateRig(t)
+	open := func(name string, e edit) *handle {
+		in, errno := x.a.lookup(x.dir, name)
+		x.must("lookup", errno)
+		h := openH(t, x.a, in.Ino)
+		x.failing("it does not get there")
+		x.edit(h.fd, e)
+		if errno := h.Flush(bg); errno != syscall.ETIMEDOUT {
+			t.Fatalf("the program's close: %v", errno)
+		}
+		return h
+	}
+	for _, size := range []int{5000, 2<<20 + 5000} {
+		for _, mine := range []edit{{"in place", 100, []byte("mine")}, {"rewrite", 0, []byte("mine")}, {"cut", 100, nil}, {"append", 0, []byte("mine")}} {
+			name := x.file(digits(size))
+			h := open(name, mine)
+			theirs := edit{"in place", 50, bytes.Repeat([]byte("t"), 100)}
+			x.must("the other mount's close", x.program(x.b, name, theirs))
+			x.failing("")
+			for who, save := range map[string]func() syscall.Errno{
+				"the background saves": func() syscall.Errno { return h.fd.publishFor(background) },
+				"the background asks":  h.fd.askAgain,
+				"the host's close":     func() syscall.Errno { return h.Flush(bg) },
+			} {
+				if errno := save(); errno != syscall.ETIMEDOUT {
+					t.Errorf("%d bytes, %s: %s: %v", size, mine.kind, who, errno)
+				}
+			}
+			h.Release(bg)
+			want := theirs.play(digits(size))
+			if mine.kind == "append" {
+				want = mine.play(want)
+			}
+			inTime(t, func() bool { return !x.a.fileIf(h.fd.ino).isLate() })
+			for _, c := range []*Client{x.a, x.b} {
+				if got := x.read(c, name); !bytes.Equal(got, want) {
+					t.Errorf("%d bytes, %s, %s: %s", size, mine.kind, c.cfg.ID, diff(got, want))
+				}
+			}
+		}
+	}
+	// A file that is written after the close that failed is saved by the next one,
+	// and so is one that a program closes again later.
+	for _, more := range []bool{true, false} {
+		name := x.file(digits(5000))
+		want := edit{"in place", 100, []byte("mine")}
+		h := open(name, want)
+		x.failing("")
+		if more {
+			want.data = []byte("more")
+			x.edit(h.fd, want)
+		} else {
+			time.Sleep(openPubAfter)
+		}
+		x.must("the next close", h.Flush(bg))
+		if got := x.read(x.b, name); !bytes.Equal(got, want.play(digits(5000))) {
+			t.Errorf("written since %v: %s", more, diff(got, want.play(digits(5000))))
+		}
+		h.Release(bg)
 	}
 }
 

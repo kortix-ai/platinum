@@ -106,6 +106,14 @@ type fileData struct {
 	// late: the last close could not save it, and nobody here has it open for
 	// writing since (lateclose.go)
 	late bool
+	// told: the last close that could not save it
+	told struct {
+		errno syscall.Errno
+		at    time.Time
+		wseq  uint64
+		tail  int // of appendBuf
+		size  int64
+	}
 	gone bool // unlinked (last link) locally: publishes are no-ops
 	// sharedNew: created here in shared mode (not an O_EXCL lock file:
 	// createEntry) and not published since: metad holds the name with no
@@ -1268,12 +1276,29 @@ func (fd *fileData) waitOut() syscall.Errno {
 // that opens it after the close would read it empty until the batch
 // commits). Files created under the lease need no wait: their create
 // commits together with this publish (atomic create, lease.go).
-func (fd *fileData) publish() syscall.Errno {
+func (fd *fileData) publish() syscall.Errno { return fd.publishFor(anything) }
+
+const (
+	anything   = iota
+	aClose     // a program's, or the host's behind it
+	background // openpub.go
+)
+
+// publishFor: publish, for what. Right behind a close that failed, another one and
+// the background leave it at that (closeFailed).
+func (fd *fileData) publishFor(what int) syscall.Errno {
 	fd.mu.Lock()
+	if errno := fd.closeFailed(); errno != 0 && what != anything {
+		fd.mu.Unlock()
+		return errno
+	}
 	ver := fd.ver
 	errno := fd.publishOne()
 	if fd.late {
 		errno = fd.triedLate(errno)
+	}
+	if t := &fd.told; what == aClose { // before anybody else has the file
+		t.errno, t.at, t.wseq, t.tail, t.size = errno, time.Now(), fd.wseq, len(fd.appendBuf), fd.size
 	}
 	first := errno == 0 && fd.sharedNew && fd.ver != ver
 	if first {

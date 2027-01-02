@@ -65,6 +65,30 @@ func (fd *fileData) unsaved() bool {
 	return !fd.gone && !fd.lost && (fd.isDirty() || len(fd.appendBuf) > 0 || fd.unk != nil || len(fd.flights) > 0)
 }
 
+// closeFailed: a close could not save the file, just now, and there is nothing new
+// to save since. When a sandbox's program closes its last descriptor, more closes
+// come here right behind: of the other processes that have it, and of the host's
+// own. They say the same at once, and the background does not try in between
+// (publishFor). Each of them used to try for as long as the first. The file was not
+// late before the last one, nor given up when another mount saved it meanwhile.
+// fd.mu held.
+func (fd *fileData) closeFailed() syscall.Errno {
+	if time.Since(fd.told.at) > openPubAfter {
+		return 0
+	}
+	return fd.toldUnsaved()
+}
+
+// toldUnsaved: what the last close said, if it could not save the file, and there
+// is nothing new to save since. fd.mu held.
+func (fd *fileData) toldUnsaved() syscall.Errno {
+	t := &fd.told
+	if t.wseq != fd.wseq || t.tail != len(fd.appendBuf) || t.size != fd.size || !fd.unsaved() {
+		return 0
+	}
+	return t.errno
+}
+
 // leftUnsaved: a save ended with errno. When nobody here has the file open for
 // writing any more, it is late. fd.mu held.
 func (fd *fileData) leftUnsaved(errno syscall.Errno) {

@@ -1,6 +1,9 @@
 package client2
 
-import "time"
+import (
+	"syscall"
+	"time"
+)
 
 // Open-file publish. A file is published at close and fsync (close-to-open),
 // so what a program writes to a file it keeps open (a simulation's
@@ -59,7 +62,7 @@ func (c *Client) openPublisher() {
 				seen[fd] = t0
 				continue
 			}
-			save := fd.publish
+			save := func() syscall.Errno { return fd.publishFor(background) }
 			if !all {
 				save = fd.askAgain
 			}
