@@ -1,6 +1,7 @@
 package metad
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -795,7 +796,10 @@ func (c *txc) lockHeld(in *wire2.Inode, lF Future) error {
 // onlyOwn: this client wrote every version of the file after ver. That it wrote
 // the last one does not say so: a request it sent before it had bytes under a
 // lock names none, and may arrive after another client's change. The history has
-// the writer of each version; a range read of it stops at ver.
+// the writer of each version; a range read of it stops at ver. What it has no more
+// (GC), another client may have written. A group of appends is one row for several
+// versions, so only from a row that GC has passed on a missing version is a gap.
+// On a volume without a history GC deletes none of them.
 func (c *txc) onlyOwn(in *wire2.Inode, ver uint64) bool {
 	if in.Writer != c.cid {
 		return false
@@ -808,20 +812,28 @@ func (c *txc) onlyOwn(in *wire2.Inode, ver uint64) bool {
 		}
 		return true
 	}
-	hp := c.k.vhist(kI, in.Ino)
+	hp, floor := c.k.vhist(kI, in.Ino), must(c.tx.SnapGet(c.k.gcFloorKey()))
+	last, whole := in.Ver, false // the version looked at last, and if the row before it is there for sure
 	for end, n := cat(hp, []byte{0xff}), 16; ; {
 		kvs := mustRange(c.tx.GetRangeRev(hp, end, n))
 		for _, kv := range kvs {
 			h, _ := decInode(kv.Value)
-			if h == nil || h.Ver <= ver {
+			if h == nil || h.Ver+1 < last && !whole {
+				return false
+			}
+			if h.Ver <= ver {
 				return true
 			}
 			if h.Writer != c.cid {
 				return false
 			}
+			if h.Ver == ver+1 {
+				return true
+			}
+			last, whole = h.Ver, bytes.Compare(kv.Key[len(kv.Key)-stampLen:], floor) > 0
 		}
 		if len(kvs) < n { // what a fork began with is older than any client of it
-			return true
+			return whole
 		}
 		end = kvs[len(kvs)-1].Key
 	}

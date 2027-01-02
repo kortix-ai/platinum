@@ -103,13 +103,15 @@ type fileData struct {
 	// metad's answer that some of them must not be published (lockbytes.go)
 	locked  []*lockedBytes
 	refused *refusal
-	// by: who has changed the file since it was all saved and has it open still, and
-	// whether its close has said that this could not be saved. late: nobody of them is
-	// left, and something is unsaved. told: what the last close said, and about what.
+	// by: who has the file open and has changed it since it was all saved, or has
+	// closed it since, in vain. late: something is unsaved, and the closes of all who
+	// have a part in it have failed. undone: whose part in it was given up since, and
+	// who was not told of that yet. told: what the last close said, and about what.
 	// (lateclose.go)
-	by   map[any]bool
-	late bool
-	told struct {
+	by     map[any]part
+	late   bool
+	undone map[any]bool
+	told   struct {
 		errno syscall.Errno
 		at    time.Time
 		wseq  uint64
@@ -473,10 +475,9 @@ func (fd *fileData) reopenIdle() {
 // Without a version here, appended bytes that are pending are laid behind the
 // newest one. That may have those of an append whose answer is not here: one
 // that is out is waited for (read), one without an answer is asked for again.
-// If their close has failed they are not laid on any other version either: what
-// comes before its release waits for that (read), and then they are late.
+// If their close has failed they are late, and not laid on any other version either.
 func (fd *fileData) ensureCurrent() error {
-	if !fd.have && (fd.appending || fd.leaving(nil)) {
+	if !fd.have && fd.appending {
 		return syscall.EAGAIN
 	}
 	if !fd.have && fd.unk != nil {
@@ -816,9 +817,8 @@ func (fd *fileData) read(dest []byte, off int64) (int, error) {
 	defer fd.mu.Unlock()
 	var end int64
 	for try := 0; ; try++ {
-		for !fd.have && (fd.appending || fd.leaving(nil)) {
+		for !fd.have && fd.appending {
 			fd.waitAppend()
-			fd.awaitLeaving(nil)
 		}
 		if err := fd.ensureCurrent(); err != nil {
 			return 0, err
@@ -988,8 +988,8 @@ func (fd *fileData) ready(in intent) syscall.Errno {
 	for {
 		var errno syscall.Errno
 		switch {
-		case fd.leaving(in.who):
-			fd.awaitLeaving(in.who)
+		case fd.late && fd.by[in.who] == told && !in.empties: // it writes on
+			fd.late, fd.by[in.who] = false, changed
 		case fd.late:
 			errno = fd.settleLate(in.empties)
 		case fd.turning && !turn, fd.appending && !in.appends:
@@ -1329,12 +1329,16 @@ func (fd *fileData) publish() syscall.Errno { return fd.publishFor(nil, nil) }
 // with fd.mu held since.
 func (fd *fileData) publishFor(who any, said func(syscall.Errno)) syscall.Errno {
 	fd.mu.Lock()
-	fd.awaitLeaving(who)
 	ver := fd.ver
-	_, its := fd.by[who]
 	errno := fd.publishOne()
-	if errno == syscall.ESTALE && who != nil && !its {
-		errno = 0 // what was late is given up, and nothing of it was who's
+	if errno == syscall.ESTALE && who != nil && !fd.unsaved() {
+		errno = 0 // what was late is given up, which is not for everybody to hear
+	}
+	if fd.undone[who] {
+		delete(fd.undone, who)
+		if errno == 0 {
+			errno = syscall.ESTALE
+		}
 	}
 	first := errno == 0 && fd.sharedNew && fd.ver != ver
 	if first {
@@ -1466,7 +1470,6 @@ const appendChunkMax = 64 << 10
 // (released while the request is out).
 func (fd *fileData) appendRound() syscall.Errno {
 	c := fd.c
-	fd.awaitLeaving(nil)
 	if errno := fd.resolveUnknown(); errno != 0 {
 		return errno
 	}
@@ -2161,7 +2164,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 			return e
 		}
 		req.ID, req.First = c.k.nextID.Add(1), new(wire2.Sent)
-		if mergeFull {
+		if mergeFull || fd.late { // a patch, too: its list is as good on a version that says the same again
 			req.BaseVer = fd.ver
 		}
 		if !fd.appendOnly {

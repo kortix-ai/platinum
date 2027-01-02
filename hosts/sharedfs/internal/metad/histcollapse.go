@@ -404,7 +404,10 @@ var OpRetain = 5 * time.Minute
 // Done (an older client) keeps all its records. Up to where records may be
 // deleted is noted first (opFloor), for a request that is sent again later still
 // (forgotten); also when there is none to delete, as a metad that notes nothing
-// may have been here before. Returns the number deleted.
+// may have been here before. None goes that is younger than the volume's last
+// change: a client sends what it knows of these with its request, and cannot know
+// of a younger record. (It is one that says "not done", Req.Void: what a volume
+// without changes has of them stays until its next one.) Returns the number deleted.
 func TrimOps(kv KV, prefix, vol string, cutoff []byte) (int64, error) {
 	k, err := volKeys(kv, prefix, vol, false)
 	if err != nil {
@@ -419,19 +422,20 @@ func TrimOps(kv KV, prefix, vol string, cutoff []byte) (int64, error) {
 			cutoff = floor
 		}
 	}
-	if _, _, _, err := kv.Update(func(tx Tx) (any, error) {
-		// not past the head: a request that knew it is younger than all of them
+	fl, _, _, err := kv.Update(func(tx Tx) (any, error) {
 		fl := cutoff
 		if head := must(tx.SnapGet(k.head())); bytes.Compare(head, fl) < 0 {
-			fl = head
+			fl = append([]byte(nil), head...)
 		}
 		if bytes.Compare(must(tx.Get(k.opFloor())), fl) < 0 {
 			tx.Set(k.opFloor(), fl)
 		}
-		return nil, nil
-	}); err != nil {
+		return fl, nil
+	})
+	if err != nil {
 		return 0, err
 	}
+	cutoff = fl.([]byte)
 	opP := cat(k.p, pack("op"))
 	type holder struct {
 		leased bool
