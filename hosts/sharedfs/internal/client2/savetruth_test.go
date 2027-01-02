@@ -579,6 +579,11 @@ func (tr *truth) step(i int, s step) (int, error) {
 	if v, err := tr.view(w); err == nil {
 		size = int64(len(v))
 	}
+	w.fd.mu.Lock()
+	for _, fl := range w.fd.flights {
+		fl.final = time.Time{} // no request of an earlier step is still under way
+	}
+	w.fd.mu.Unlock()
 	w.l.begin(s.failAt, s.refused)
 	t0 := time.Now()
 	switch s.do {
