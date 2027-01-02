@@ -299,6 +299,14 @@ export interface CommitResult {
   duration_ms: number;
 }
 
+/** The answer to a detach. */
+export interface DetachResult {
+  /** The commit it made, or null. */
+  commit: CommitResult | null;
+  /** What is left to do in the sandbox, when there is something: the command that opens a folder that still refuses writes. */
+  note?: string;
+}
+
 export interface VolumeCommit {
   id: string;
   volume_id: string;
@@ -607,6 +615,8 @@ const COMMIT_WAIT_BUDGET_MS = 15 * 60_000;
 const COMMIT_POLL_WAIT_S = 20;
 /** One publish request: a server that does not answer 202 holds it up to 55 s. */
 const PUBLISH_CALL_MS = 70_000;
+/** Between two looks at a mount whose detach outlived its request. */
+const DETACH_POLL_MS = 2_000;
 
 const VOLUME_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,62}$/;
 const VOLUME_ID = /^vol_[0-9A-HJKMNP-TV-Z]{26}$/;
@@ -1996,11 +2006,125 @@ export class SandboxVolume {
     });
   }
 
-  /** Unmount, committing first unless `commit: false`. */
-  async detach(opts?: { commit?: boolean }): Promise<{ commit: CommitResult | null }> {
-    return this.client.request('DELETE', this.base, undefined,
-      { query: { commit: opts?.commit === false ? 'false' : 'true' }, timeoutMs: LONG_CALL_MS });
+  /**
+   * Unmount, committing first unless `commit: false`, and wait until the
+   * volume is out of the sandbox. A detach still running after 20 s is
+   * followed until it is over, for up to `timeoutMs` (default 15 min) in all;
+   * past that a `PlatinumTimeoutError` names its `command_id` when it is
+   * known, and the detach carries on. `commit` is the commit the detach made;
+   * null when it made none, or for one that took longer than 20 s when that
+   * cannot be told. Throws `VolumeBusyError` (with `holders`) while a process
+   * holds a file open, and a `ConflictError` (`detach_interrupted`) when the
+   * sandbox started again meanwhile, with the volume mounted anew. `note`, when
+   * there is one, says what is left to do in the sandbox.
+   */
+  async detach(opts?: { commit?: boolean; timeoutMs?: number }): Promise<DetachResult> {
+    const deadline = Date.now() + (opts?.timeoutMs ?? COMMIT_WAIT_BUDGET_MS);
+    const commit = opts?.commit !== false;
+    let commandId: string | undefined;
+    const late = () => new PlatinumTimeoutError({ command_id: commandId }, `DELETE ${this.base}: the detach is still running after the caller's timeout (command ${commandId ?? 'unknown'}); it continues on the host`);
+    // No request goes out past the deadline, and none waits longer than it.
+    const within = async <T>(call: (timeoutMs: number) => Promise<T>): Promise<T> => {
+      const left = deadline - Date.now();
+      if (left <= 0) throw late();
+      try {
+        return await call(Math.min(LONG_CALL_MS, left));
+      } catch (e) {
+        throw e instanceof PlatinumTimeoutError && Date.now() >= deadline ? late() : e;
+      }
+    };
+    const send = (base: string) => within((timeoutMs) => this.client.requestUnless<Response>(detachGoesOn, 'DELETE', base,
+      { query: { commit: String(commit) }, timeoutMs, rawResponse: true }));
+    const look = (base: string) => within((timeoutMs) => this.client.request<VolumeMount>('GET', base, undefined, { timeoutMs }));
+    const pause = () => sleep(Math.max(0, Math.min(DETACH_POLL_MS, deadline - Date.now())));
+    let first: VolumeMount | undefined;
+    let since: string | undefined;
+    let note: string | undefined;
+    // Lost: its host does not answer, and may still hold the last writes. A
+    // DELETE now would end the mount without them.
+    const runs = (now: VolumeMount): boolean => {
+      // A later start of the sandbox mounted it anew: that mount holds writes
+      // made after this call, so it is not the caller's to end.
+      if (first && now.generation !== first.generation) {
+        throw new ConflictError(409, { mount: now, command_id: commandId }, `DELETE ${this.base}: the sandbox started again before the detach was over, and the volume is mounted in it; detach it again if it should go`, 'detach_interrupted');
+      }
+      return now.state === 'unmounting' || now.state === 'lost';
+    };
+    // A 202, and a 503 that says so, are the detach still running, and the
+    // mount says when it is over. The DELETE is not repeated meanwhile: an older
+    // API answers that one by ending the mount with its last writes still on
+    // their way.
+    let base = this.base;
+    let sent = false;
+    let refused = 0;
+    try {
+      for (;;) {
+        try {
+          const res = await send(base);
+          sent = true;
+          const answer = await res.json() as DetachResult & { mount: VolumeMount; command_id: string; started_at?: string };
+          if (res.status !== 202 && (!first || answer.commit)) return answer;
+          note = answer.note;
+          if (res.status !== 202) break;
+          commandId = answer.command_id;
+          if (!first) { first = answer.mount; since = answer.started_at; }
+        } catch (e) {
+          if (!detachGoesOn(e)) throw e;
+          sent = true;
+          const now = await look(base);
+          if (!runs(now)) {
+            // No detach runs: a refusal like any other, retried as the client does.
+            if (refused++ >= this.client.retries) throw e;
+            await pause();
+            continue;
+          }
+          first ??= now;
+        }
+        base = new SandboxVolume(this.client, this.sandboxId, first.id).base;
+        do await pause(); while (runs(await look(base)));
+        // Mounted again: once more, to finish it or to say why.
+      }
+    } catch (e) {
+      // Only the mount is out. A sandbox that is gone says nothing about it.
+      if (!sent || !(e instanceof NotFoundError) || e.code !== 'mount_not_found') throw e;
+    }
+    return { commit: commit && first ? await this.detachCommit(first, since, deadline) : null, ...(note === undefined ? {} : { note }) };
   }
+
+  /**
+   * The commit a detach that outlived its request made: this mount's newest
+   * one, if it was made since the detach began (`since`; when the API did not
+   * say: unless the mount already had it when the detach was under way). Null
+   * when there is none, or when the time left or the key does not let it be read.
+   */
+  private async detachCommit(m: VolumeMount, since: string | undefined, deadline: number): Promise<CommitResult | null> {
+    const read = <T>(path: string, query?: Record<string, string>) => {
+      const left = deadline - Date.now();
+      if (left <= 0) throw new PlatinumTimeoutError(null, `GET ${path}: no time left`);
+      return this.client.request<T>('GET', `/v1/volumes/${m.volume_id}/commits${path}`, undefined, { query, timeoutMs: Math.min(LONG_CALL_MS, left) });
+    };
+    try {
+      const { commits } = await read<{ commits: VolumeCommit[] }>('', { limit: '200', include_side: 'true' });
+      const own = commits.find((x) => x.author.mount_id === m.id);
+      if (!own || (since ? Date.parse(own.created_at) < Date.parse(since) : own.id === m.last_commit_id)) return null;
+      // The list leaves out which paths a commit replaced or skipped.
+      const c = await read<VolumeCommit & { overwritten?: VolumeOverwrite[]; skipped?: VolumeSkip[] }>(`/${own.id}`);
+      return {
+        commit_id: c.id, outcome: c.on_head ? 'fast' : 'queued', head_commit_id: (commits.find((x) => x.on_head) ?? c).id,
+        overwritten: c.overwritten ?? [], skipped: c.skipped ?? [], overwritten_count: c.overwritten_count, duration_ms: c.stats?.duration_ms ?? 0,
+      };
+    } catch (e) {
+      if (e instanceof PlatinumError) return null;
+      throw e;
+    }
+  }
+}
+
+/** A detach's 503 that says the detach carries on by itself (its host is lost,
+ *  or it ended half done). One without `retryable` is an error like any other. */
+function detachGoesOn(e: unknown): boolean {
+  return e instanceof PlatinumError && e.status === 503 && e.code === 'unavailable'
+    && (e.body as { retryable?: unknown } | null)?.retryable === true;
 }
 
 /** How long attach keeps retrying a refused (429/503) or dropped request. */
@@ -2027,7 +2151,8 @@ export class SandboxVolumes {
       { ...spec, mount_path: absPath(path, 'mount path') }, { timeoutMs: Math.max(this.client.timeoutMs, 60_000) }), ATTACH_RETRY_BUDGET_MS, undefined, 3);
   }
 
-  async detach(path: string, opts?: { commit?: boolean }): Promise<{ commit: CommitResult | null }> {
+  /** Unmount the volume at `path`; see `SandboxVolume.detach`. */
+  async detach(path: string, opts?: { commit?: boolean; timeoutMs?: number }): Promise<DetachResult> {
     return new SandboxVolume(this.client, this.sandboxId, path).detach(opts);
   }
 

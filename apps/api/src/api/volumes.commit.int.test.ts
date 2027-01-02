@@ -127,6 +127,25 @@ dbTest('a commit still running answers 202, and every repeat joins the one comma
   expect((await commitCommands(sbx)).length).toBe(2);
 }, 90_000);
 
+dbTest('a detach still running after 20 s answers 202 with when it began, before a commit it has already made', async () => {
+  const sbx = await mountedSandbox();
+  const asked = app.request(`/v1/sandboxes/${sbx}/volumes/%2Fdata`, { method: 'DELETE' });
+  while (!(await pg`SELECT 1 FROM host_commands WHERE sandbox_id = ${sbx} AND op = 'volume.unmount'`).length) await Bun.sleep(20);
+  // The final commit lands while the host still takes the disk out.
+  const own = newCommitId();
+  const [m] = await pg`UPDATE volume_mounts SET last_commit_id = ${own} WHERE sandbox_id = ${sbx} RETURNING id`;
+  const [c] = await pg`INSERT INTO volume_commits (id, volume_id, org_id, on_head, kind, author_kind, mount_id, image_sha, index_sha, size_bytes, s3_written)
+    VALUES (${own}, ${volId}, ${ORG}, false, 'side', 'sandbox', ${m!.id}, ${sha('2')}, ${sha('e')}, 1073741824, true) RETURNING created_at`;
+  const r = await asked;
+  expect(r.status).toBe(202);
+  const body = await r.json() as any;
+  expect([body.commit, body.mount.state, body.mount.last_commit_id]).toEqual([null, 'unmounting', own]);
+  expect(Date.parse(body.started_at)).toBeLessThanOrEqual(c!.created_at.getTime());
+  expect(Date.parse(body.started_at)).toBeGreaterThan(Date.now() - 40_000);
+  await pg`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${body.command_id}`;
+  await pg`UPDATE volume_mounts SET state = 'unmounted', unmounted_at = now() WHERE id = ${m!.id}`;
+}, 60_000);
+
 // A commit the host has picked may already have frozen the guest: a write
 // made after that is not in it, so a later request must not be handed it.
 dbTest('a commit already running is not joined: one follow-up starts after the request, and later requests join that', async () => {

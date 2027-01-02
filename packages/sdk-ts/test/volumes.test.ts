@@ -1,6 +1,6 @@
 // Volumes: the upload protocol (a wrong block offset or a skipped missing block
 // is silent data loss), the mount-spec wire shape, and the typed errors.
-import { describe, test, expect } from 'bun:test';
+import { afterAll, beforeAll, describe, test, expect } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -415,6 +415,193 @@ describe('pull still running', () => {
     expect(e).toBeInstanceOf(PlatinumTimeoutError);
     expect(e.body.command_id).toBe('cmd_9');
     expect(reqs[0].prefer).toBe('respond-async, wait=1');
+  });
+});
+
+describe('detach still running', () => {
+  const RUNNING = { commit: null, mount: { id: 'vm_1', volume_id: VOL.id, state: 'unmounting', generation: 2, last_commit_id: 'vc_2' }, command_id: 'cmd_7' };
+  const GONE = json(404, { code: 'mount_not_found', error: 'mount not found' });
+  // Newest first: another sandbox's commit on the head, this mount's beside it, and an older one of this mount.
+  const HISTORY = [['vc_4', true, 'vm_2'], ['vc_3', false, 'vm_1'], ['vc_2', true, 'vm_1']].map(([id, on_head, mount_id]) => (
+    { id, on_head, author: { kind: 'sandbox', id: 'sbx_1', mount_id }, overwritten_count: 3, stats: { duration_ms: 30_000 } }));
+  const LIST = json(200, { commits: HISTORY, next_cursor: null });
+  const REPLACED = [{ path: '/a', reason: 'newer_remote_replaced' }];
+  const READ = json(200, { ...HISTORY[1], overwritten: REPLACED, skipped: [] });
+  /** Answers each request with the next of `answers`: a mount state, or a whole answer. */
+  function fake(...answers: Array<string | Response>) {
+    const calls: string[] = [];
+    const fetch = (async (u: any, init?: any) => {
+      calls.push(`${init?.method ?? 'GET'} ${String(u).replace('http://t/v1/', '')}`);
+      const a = answers.length > 1 ? answers.shift()! : answers[0]!;
+      return typeof a === 'string' ? json(200, { ...RUNNING.mount, state: a }) : a.clone();
+    }) as typeof fetch;
+    return { mount: new Sandbox(new Platinum({ token: 't', apiUrl: 'http://t', fetch }), 'sbx_1').volumes, calls };
+  }
+  // The 2 s between two looks at the mount take no time here.
+  const real = globalThis.setTimeout;
+  beforeAll(() => { globalThis.setTimeout = ((f: any, ms?: number) => real(f, ms === 2_000 ? 0 : ms)) as any; });
+  afterAll(() => { globalThis.setTimeout = real; });
+
+  test('a 202 is followed until the volume is out, with one DELETE, and names the last commit', async () => {
+    const { mount, calls } = fake(json(202, RUNNING), 'unmounting', 'unmounting', GONE, LIST, READ);
+    expect(await mount.detach('/data')).toEqual({ commit: {
+      commit_id: 'vc_3', outcome: 'queued', head_commit_id: 'vc_4', overwritten: REPLACED, skipped: [], overwritten_count: 3, duration_ms: 30_000 } } as any);
+    expect(calls).toEqual([
+      'DELETE sandboxes/sbx_1/volumes/%2Fdata?commit=true',
+      'GET sandboxes/sbx_1/volumes/vm_1', 'GET sandboxes/sbx_1/volumes/vm_1', 'GET sandboxes/sbx_1/volumes/vm_1',
+      `GET volumes/${VOL.id}/commits?limit=200&include_side=true`, `GET volumes/${VOL.id}/commits/vc_3`]);
+  });
+
+  test('a mount that says mounted meanwhile: the DELETE sent for it ends the detach, and the commit is still named', async () => {
+    // The first try saved vc_3, so the mount already has it when the second one is under way.
+    const again = json(202, { ...RUNNING, mount: { ...RUNNING.mount, last_commit_id: 'vc_3' } });
+    const { mount, calls } = fake(json(202, RUNNING), 'mounted', again, 'mounted', json(200, { commit: null }), LIST, READ);
+    expect((await mount.detach('/data')).commit!.commit_id).toBe('vc_3');
+    expect(calls.filter((c) => c.startsWith('DELETE'))).toHaveLength(3);
+    const merged = { commit_id: 'vc_5', outcome: 'merged' };
+    expect(await fake(json(202, RUNNING), 'mounted', json(200, { commit: merged })).mount.detach('/data')).toEqual({ commit: merged } as any);
+  });
+
+  test('one that did not go through is sent once more, and says why', async () => {
+    const { mount, calls } = fake(json(202, RUNNING), 'unmounting', 'mounted',
+      json(409, { code: 'volume_busy', holders: [{ pid: 7, comm: 'vim', kind: 'fd', path: '/data/a' }] }));
+    const e: any = await mount.detach('/data').catch((x) => x);
+    expect(e).toBeInstanceOf(VolumeBusyError);
+    expect(e.holders[0].pid).toBe(7);
+    expect(calls.filter((c) => c.startsWith('DELETE'))).toEqual([
+      'DELETE sandboxes/sbx_1/volumes/%2Fdata?commit=true', 'DELETE sandboxes/sbx_1/volumes/vm_1?commit=true']);
+  });
+
+  test("the caller's timeout ends the wait with the command id", async () => {
+    const { mount } = fake(json(202, RUNNING), 'unmounting');
+    const e: any = await mount.detach('/data', { timeoutMs: 300 }).catch((x) => x);
+    expect(e).toBeInstanceOf(PlatinumTimeoutError);
+    expect(e.body.command_id).toBe('cmd_7');
+  });
+
+  test('a mount that a later start of the sandbox made is not detached', async () => {
+    for (const commit of [true, false]) {
+      const { mount, calls } = fake(json(202, RUNNING), json(200, { ...RUNNING.mount, state: 'mounted', generation: 3 }));
+      const e: any = await mount.detach('/data', { commit }).catch((x) => x);
+      expect(e).toBeInstanceOf(ConflictError);
+      expect(e.code).toBe('detach_interrupted');
+      expect(calls.filter((c) => c.startsWith('DELETE'))).toHaveLength(1);
+    }
+  });
+
+  test('a commit the mount made before the detach is not named as its own', async () => {
+    const saved = { ...RUNNING, mount: { ...RUNNING.mount, last_commit_id: 'vc_3' } };
+    const { mount, calls } = fake(json(202, saved), GONE, LIST, READ);
+    expect(await mount.detach('/data')).toEqual({ commit: null });
+    expect(calls).toHaveLength(3);
+  });
+
+  test('a commit that landed before the 202 is the detach\'s own when it is no older than the detach', async () => {
+    // As the API answers after 20 s: the mount already names it, whoever made it.
+    const began = { ...RUNNING, mount: { ...RUNNING.mount, last_commit_id: 'vc_3' }, started_at: '2027-01-02T10:00:00.500Z' };
+    const made = (at: string) => json(200, { commits: HISTORY.map((c) => ({ ...c, created_at: at })), next_cursor: null });
+    expect((await fake(json(202, began), GONE, made('2027-01-02T10:00:00.500Z'), READ).mount.detach('/data')).commit!.commit_id).toBe('vc_3');
+    expect(await fake(json(202, began), GONE, made('2027-01-02T10:00:00.499Z'), READ).mount.detach('/data')).toEqual({ commit: null });
+    // Sent again: what the first try saved counts as well.
+    const again = json(202, { ...began, started_at: '2027-01-02T10:05:00.000Z' });
+    expect((await fake(json(202, began), 'mounted', again, GONE, made('2027-01-02T10:01:00.000Z'), READ).mount.detach('/data')).commit!.commit_id).toBe('vc_3');
+  });
+
+  test('a sandbox that is gone says nothing about the volume: it is thrown, not read as detached', async () => {
+    const e: any = await fake(json(202, RUNNING), json(404, { code: 'sandbox_not_found', error: 'no' })).mount.detach('/data').catch((x) => x);
+    expect(e.code).toBe('sandbox_not_found');
+  });
+
+  test('a mount whose host is lost is waited for, with no second DELETE', async () => {
+    const { mount, calls } = fake(json(202, RUNNING), 'unmounting', 'lost', 'lost', 'unmounting', GONE, LIST, READ);
+    expect((await mount.detach('/data')).commit!.commit_id).toBe('vc_3');
+    expect(calls.filter((c) => c.startsWith('DELETE'))).toHaveLength(1);
+  });
+
+  test('the note of the last answer comes along, with a commit and without one', async () => {
+    const note = 'run as root in the sandbox: chattr -i /data';
+    expect(await fake(json(202, RUNNING), 'mounted', json(200, { commit: null, note }), json(200, { commits: [], next_cursor: null })).mount.detach('/data')).toEqual({ commit: null, note });
+    expect(await fake(json(202, { ...RUNNING, note }), GONE).mount.detach('/data', { commit: false })).toEqual({ commit: null, note });
+    expect(await fake(json(202, { ...RUNNING, note }), GONE, LIST, READ).mount.detach('/data')).toMatchObject({ commit: { commit_id: 'vc_3' }, note });
+  });
+
+  // The detach goes on by itself: its host is lost, or it ended half done.
+  const GOES_ON = json(503, { code: 'unavailable', error: 'the detach goes on by itself', retryable: true, retry_after: 0 });
+  const deletes = (calls: string[]) => calls.filter((c) => c.startsWith('DELETE')).length;
+
+  test('a 503 that says the detach goes on is followed like a 202, with one DELETE', async () => {
+    const { mount, calls } = fake(GOES_ON, 'lost', 'lost', 'unmounting', GONE, LIST, READ);
+    expect((await mount.detach('/data')).commit!.commit_id).toBe('vc_3');
+    const look = 'GET sandboxes/sbx_1/volumes/vm_1';
+    expect(calls.slice(0, 5)).toEqual(['DELETE sandboxes/sbx_1/volumes/%2Fdata?commit=true', 'GET sandboxes/sbx_1/volumes/%2Fdata', look, look, look]);
+    // The one sent after the wait, as well.
+    const second = fake(json(202, RUNNING), 'mounted', GOES_ON, 'unmounting', 'unmounting', GONE, LIST, READ);
+    expect((await second.mount.detach('/data')).commit!.commit_id).toBe('vc_3');
+    expect(deletes(second.calls)).toBe(2);
+  });
+
+  test('after such a 503 a commit is named only when the mount got it later', async () => {
+    const saved = json(200, { ...RUNNING.mount, last_commit_id: 'vc_3' });
+    expect(await fake(GOES_ON, saved, GONE, LIST, READ).mount.detach('/data')).toEqual({ commit: null });
+    // Over before the first look: nothing tells which commit was its own.
+    const { mount, calls } = fake(GOES_ON, GONE);
+    expect(await mount.detach('/data')).toEqual({ commit: null });
+    expect(calls).toHaveLength(2);
+  });
+
+  test('after such a 503 a later start, a sandbox that is gone and the timeout end the wait as after a 202', async () => {
+    const anew = fake(GOES_ON, 'unmounting', json(200, { ...RUNNING.mount, state: 'mounted', generation: 3 }));
+    expect((await anew.mount.detach('/data').catch((x) => x)).code).toBe('detach_interrupted');
+    expect(deletes(anew.calls)).toBe(1);
+    expect((await fake(GOES_ON, json(404, { code: 'sandbox_not_found', error: 'no' })).mount.detach('/data').catch((x) => x)).code).toBe('sandbox_not_found');
+    const late = fake(GOES_ON, 'lost');
+    expect(await late.mount.detach('/data', { timeoutMs: 300 }).catch((x) => x)).toBeInstanceOf(PlatinumTimeoutError);
+    expect(deletes(late.calls)).toBe(1);
+  });
+
+  test('a 503 without a detach that runs stays an error', async () => {
+    // No object storage: not marked retryable. The client's own retries, then the error.
+    const off = json(503, { code: 'unavailable', error: 'volumes need object storage' });
+    const plain = fake(off);
+    expect((await plain.mount.detach('/data').catch((x) => x)).status).toBe(503);
+    expect(plain.calls.every((c) => c.startsWith('DELETE'))).toBe(true);
+    // The mount is there as before: sent again as often as the client retries.
+    const refused = fake(GOES_ON, 'mounted', GOES_ON, 'mounted', GOES_ON, 'mounted', GOES_ON, 'mounted');
+    expect((await refused.mount.detach('/data').catch((x) => x)).status).toBe(503);
+    expect(deletes(refused.calls)).toBe(4);
+    expect(await fake(GOES_ON, 'mounted', json(200, { commit: null })).mount.detach('/data')).toEqual({ commit: null });
+  });
+
+  test("no request outlasts the caller's timeout, and none is sent after it", async () => {
+    // Each answer takes `ms`, unless the client gives up first.
+    const slow = (ms: number, ...answers: Response[]) => {
+      const calls: string[] = [];
+      const fetch = ((_u: any, init?: any) => new Promise((done, fail) => {
+        calls.push(init?.method ?? 'GET');
+        const a = answers[Math.min(calls.length, answers.length) - 1]!.clone();
+        const t = real(() => done(a), ms);
+        init?.signal?.addEventListener('abort', () => { clearTimeout(t); fail(init.signal.reason); });
+      })) as typeof globalThis.fetch;
+      return { mount: new Sandbox(new Platinum({ token: 't', apiUrl: 'http://t', fetch }), 'sbx_1').volumes, calls };
+    };
+    const hung = slow(5_000, json(202, RUNNING));
+    const from = Date.now();
+    expect(await hung.mount.detach('/data', { timeoutMs: 200 }).catch((x) => x)).toBeInstanceOf(PlatinumTimeoutError);
+    expect(Date.now() - from).toBeLessThan(2_000);
+    // The deadline passes between the DELETE's answer and the next look at the mount.
+    const { mount, calls } = slow(50, json(202, RUNNING), json(200, { ...RUNNING.mount, state: 'mounted' }));
+    const e: any = await mount.detach('/data', { timeoutMs: 200 }).catch((x) => x);
+    expect(e).toBeInstanceOf(PlatinumTimeoutError);
+    expect(e.body.command_id).toBe('cmd_7');
+    expect(calls).toEqual(['DELETE']);
+  });
+
+  test('no commit is named without one asked for, or when the history cannot be read', async () => {
+    const quiet = fake(json(202, RUNNING), GONE);
+    expect(await quiet.mount.detach('/data', { commit: false })).toEqual({ commit: null });
+    expect(quiet.calls).toHaveLength(2);
+    expect(await fake(json(202, RUNNING), GONE, json(403, { code: 'forbidden' })).mount.detach('/data')).toEqual({ commit: null });
+    expect(await fake(json(202, RUNNING), GONE, LIST, json(403, { code: 'forbidden' })).mount.detach('/data')).toEqual({ commit: null });
   });
 });
 

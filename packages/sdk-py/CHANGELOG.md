@@ -23,6 +23,12 @@
   an address of its own, which `get` shows in `port_urls`. `None` takes it off. An API that cannot set it yet refuses it with a 400.
 
 ### Fixed
+- `volumes.detach` on a sandbox (sync and `platinum.aio`) returns once the volume is out of it. A detach that took longer
+  than 20 s, as with much left to save, returned `{"commit": None}` while it was still running, also when it failed later.
+  It now waits for up to 15 minutes (`timeout`), names the commit the detach made (`None` when that cannot be told), and
+  raises what a failed detach answers (`VolumeBusyError`). If the sandbox started again meanwhile it raises a
+  `ConflictError` (`detach_interrupted`) and leaves the new mount alone. While the mount is `lost` (its host does not
+  answer) it waits and sends nothing. The answer carries the API's `note` when it has one.
 - `platinum.inspect_ai`: a command that ended right after its start could be reported as timed out, once its whole
   `timeout` had passed.
 
