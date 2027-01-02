@@ -140,27 +140,20 @@ func TestResumeWithAFailedReopenColdBoots(t *testing.T) {
 func TestResumeOfAnImageWithVolumeDevicesButNoVolMetaColdBoots(t *testing.T) {
 	setVoldClient(t, nil)
 	snap := t.TempDir()
-	cfg := `{"disks":[{"path":"/jail/rootfs.ext4","id":"_disk0"},{"path":"/jail/vol/vm_a.g2","id":"vol-vm_a-g2"}]}`
-	if err := os.WriteFile(filepath.Join(snap, "config.json"), []byte(cfg), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	disks := []string{"_disk0", "vol-vm_a-g2", "vol-vm_b-g1"}
+	writeImage(t, snap, disks[:2], disks[:2])
 	cold, why := volPrepareForRestore(context.Background(), "sbx_resume_nometa", snap)
 	if !cold || !strings.Contains(why, "vol-vm_a-g2") {
 		t.Fatalf("cold=%v why=%q; want a cold boot naming the volume device", cold, why)
 	}
 	// One that names another volume and not this one is no better.
 	part := writeVolMetas(t, []volMeta{{Mount: vold.VolMount{MountID: "vm_b", Generation: 1}, Portable: true}})
-	cfg = `{"disks":[{"path":"/jail/vol/vm_a.g2","id":"vol-vm_a-g2"},{"path":"/jail/vol/vm_b.g1","id":"vol-vm_b-g1"}]}`
-	if err := os.WriteFile(filepath.Join(part, "config.json"), []byte(cfg), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeImage(t, part, disks, disks)
 	if cold, why := volPrepareForRestore(context.Background(), "sbx_resume_partmeta", part); !cold || !strings.Contains(why, "(vol-vm_a-g2)") {
 		t.Fatalf("cold=%v why=%q; want a cold boot naming the volume device that is left out", cold, why)
 	}
 	plain := t.TempDir()
-	if err := os.WriteFile(filepath.Join(plain, "config.json"), []byte(`{"disks":[{"path":"/jail/rootfs.ext4","id":"_disk0"}]}`), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	writeImage(t, plain, disks[:1], disks[:1])
 	if cold, why := volPrepareForRestore(context.Background(), "sbx_resume_novol", plain); cold {
 		t.Fatalf("an image without volumes cold-boots: %q", why)
 	}

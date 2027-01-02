@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -51,6 +52,9 @@ type mountsVold struct {
 	answer func(w http.ResponseWriter, m *vold.MountInfo)
 	hold   func(r *http.Request, action string) // before it acts; not at all if its caller has gone by then
 	silent bool                                 // to every question but a close
+	// commitFails: no commit is made. note is told of each call.
+	commitFails bool
+	note        func(call string)
 }
 
 // voldDies is an answer that never comes: the daemon ends in the middle of the call.
@@ -91,9 +95,13 @@ func (v *mountsVold) serve(w http.ResponseWriter, r *http.Request) {
 		Gen                       int
 		Opts                      vold.CommitOpts
 		Orphan, NoGuest, KeepView bool
+		Discard                   bool
 		vold.MountSpec
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
+	if gen, err := strconv.Atoi(r.URL.Query().Get("gen")); err == nil {
+		req.Gen = gen
+	}
 	v.mu.Lock()
 	hold := v.hold
 	v.mu.Unlock()
@@ -107,7 +115,9 @@ func (v *mountsVold) serve(w http.ResponseWriter, r *http.Request) {
 	if r.URL.Path == "/v1/open" && v.device != nil {
 		m := openMount(req.SandboxID, req.MountID, req.Generation)
 		m.ReadOnly, m.View, m.Device = req.ReadOnly, req.View, *v.device
-		v.mounts, v.calls = append(v.mounts, m), append(v.calls, m.MountID+" open")
+		m.Device.CHID, m.Device.Serial, _ = vold.DeviceNames(req.MountID, req.Generation, "")
+		v.mounts = append(v.mounts, m)
+		v.called(m.MountID + " open")
 		_ = json.NewEncoder(w).Encode(m)
 		return
 	}
@@ -128,13 +138,15 @@ func (v *mountsVold) serve(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	call := id + " " + action
-	for what, asked := range map[string]bool{" without a freeze": req.Opts.NoFreeze, " orphan": req.Orphan, " kept for a resume": req.KeepView} {
+	for what, asked := range map[string]bool{" without a freeze": req.Opts.NoFreeze, " orphan": req.Orphan, " kept for a resume": req.KeepView, " thrown away": req.Discard} {
 		if asked {
 			call += what
 		}
 	}
-	v.calls = append(v.calls, call)
+	v.called(call)
 	switch {
+	case action == "commit" && v.commitFails:
+		http.Error(w, `{"error":"no answer from the store"}`, http.StatusInternalServerError)
 	case action == "commit":
 		_ = json.NewEncoder(w).Encode(vold.CommitResult{Outcome: "noop"})
 	case action == "close" && v.answer != nil:
@@ -145,6 +157,13 @@ func (v *mountsVold) serve(w http.ResponseWriter, r *http.Request) {
 		_ = json.NewEncoder(w).Encode(vold.CloseResult{Flushed: true})
 	default:
 		_, _ = w.Write([]byte(`{}`))
+	}
+}
+
+func (v *mountsVold) called(call string) {
+	v.calls = append(v.calls, call)
+	if v.note != nil {
+		v.note(call)
 	}
 }
 
@@ -265,6 +284,8 @@ func TestAFailedStartFromMemoryClosesItsVolumes(t *testing.T) {
 		t.Fatal(err)
 	}
 	writeRestoreTestFile(t, filepath.Join(snap, volMetaFile), string(metas))
+	disks := []string{"_disk0", "vol-vm_data-g3", "vol-vm_view-g1"}
+	writeImage(t, snap, disks, disks)
 	installTapNetFake(t, 0).fail["createLink"] = errors.New("no bridge")
 	v := newMountsVold(t)
 	v.device = &vold.Device{NodePath: node, Major: unix.Major(uint64(st.Rdev)), Minor: unix.Minor(uint64(st.Rdev))}

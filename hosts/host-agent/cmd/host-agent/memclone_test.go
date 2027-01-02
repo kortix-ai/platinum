@@ -19,7 +19,7 @@ func stoppedSource(t *testing.T, id string, meta stopSnapMeta) string {
 	}
 	mb, _ := json.Marshal(meta)
 	for name, body := range map[string][]byte{
-		"stop-meta.json": mb, "config.json": []byte(`{"net":[{"mac":"` + meta.Mac + `"}]}`),
+		"stop-meta.json": mb, "config.json": []byte(`{"net":[{"mac":"` + meta.Mac + `"}],"disks":[{"id":"_disk0"}]}`),
 		"state.json": []byte("{}"), "memory-ranges": []byte("guest memory"),
 	} {
 		if err := os.WriteFile(filepath.Join(stop, name), body, 0o644); err != nil {

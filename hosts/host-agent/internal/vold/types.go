@@ -1160,6 +1160,9 @@ type CodedError struct {
 	// GuestCaps go with template_lacks_volume_support: what the guest's
 	// agent said it can do.
 	GuestCaps []string
+	// Unmounted goes with volume_unavailable: a detach that is half done. The
+	// guest has unmounted the volume, and the rest is still to do.
+	Unmounted bool
 }
 
 func (e *CodedError) Error() string { return e.Code + ": " + e.Msg }

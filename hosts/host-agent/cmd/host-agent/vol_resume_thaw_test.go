@@ -63,6 +63,12 @@ func writeVolMetas(t *testing.T, metas []volMeta) string {
 	if err := os.WriteFile(filepath.Join(dir, volMetaFile), b, 0o600); err != nil {
 		t.Fatal(err)
 	}
+	disks := []string{"_disk0"}
+	for _, m := range metas {
+		id, _, _ := vold.DeviceNames(m.Mount.MountID, m.Mount.Generation, "")
+		disks = append(disks, id)
+	}
+	writeImage(t, dir, disks, disks)
 	return dir
 }
 

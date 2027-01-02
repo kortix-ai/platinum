@@ -34,6 +34,7 @@ var (
 	errMemoryCloneSourceRunning = errors.New("memory_clone: the source sandbox is running on this host; stop it first")
 	errMemoryCloneNoImage       = errors.New("memory_clone: the source's last stop saved only its disk, so there is no memory image to clone")
 	errMemoryCloneNotLocal      = errors.New("memory_clone: the source's memory image is not on this host any more")
+	errMemoryCloneVolume        = errors.New("memory_clone: the source's memory image holds the disk of a volume, which a clone cannot have; fork the disk instead")
 )
 
 // memoryClonePinMaxWait bounds how long a pinned image may wait for its clone's
@@ -88,6 +89,11 @@ func pinStopImage(sourceID, childID string) (cloneImage, stopSnapMeta, error) {
 	}
 	if _, err := os.Stat(rootfs); err != nil {
 		return cloneImage{}, meta, errMemoryCloneNotLocal
+	}
+	// Detached volumes too, whose disks the source's guest had not let go (vol_disks.go).
+	if disks, err := volDisksIn(stopDir); err != nil || len(disks.named)+len(disks.there) > 0 {
+		log.Printf("[host-agent] memory_clone %s from %s refused: volumes' disks in the image: %v %v (%v)", childID, sourceID, disks.named, disks.there, err)
+		return cloneImage{}, meta, errMemoryCloneVolume
 	}
 
 	dir := memoryCloneDir(sourceID, childID)

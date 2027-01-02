@@ -241,6 +241,17 @@ func isVolumeBusyRefusal(result any) bool {
 	return ok && r["code"] == "volume_busy"
 }
 
+// isDetachGoingOn: a detach sent again because it is half done: the control plane says so
+// in its command (volCmdUnmount said it first). It fails every two minutes until the
+// sandbox lets go of the disk, and pages for the first time only. The mirror of
+// isDetachGoingOn in apps/api/src/buildRetry.ts.
+func isDetachGoingOn(op string, payload json.RawMessage) bool {
+	var p struct {
+		Unmounted bool `json:"unmounted"`
+	}
+	return op == "volume.unmount" && json.Unmarshal(payload, &p) == nil && p.Unmounted
+}
+
 // volCallerRefusalCodes: guest refusals of the mount path the caller chose,
 // and a sub_path folder too large to mount. The CP answers the caller
 // 409/400/422 and files the failure benign; nothing on the host is broken,

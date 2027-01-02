@@ -846,6 +846,11 @@ func snapshotTemplate(sandboxID, templateName string, keepPageCache, densify, co
 	if c, cerr := chComputeOf(v.apiSock); cerr == nil && (c.MaxVcpus > c.BootVcpus || c.VirtioMem) {
 		return nil, fmt.Errorf("template snapshot refused: the builder booted with live-resize headroom (max %d vCPU, virtio-mem %v); boot it with liveResize:false", c.MaxVcpus, c.VirtioMem)
 	}
+	// Nor with the disk of a volume, mounted or detached: every clone would have it, and
+	// none could open it. A builder has no volumes.
+	if disks, derr := volDisksOf(v.apiSock); derr != nil || len(disks.named)+len(disks.there) > 0 {
+		return nil, fmt.Errorf("template snapshot refused: the builder has volumes' disks, or does not say: %v %v (%v)", disks.named, disks.there, derr)
+	}
 
 	// With flags.guest_kvm, the guest's kvm module is loaded before its memory is
 	// captured, so every restore of it has /dev/kvm (guest_kvm.go templateCaptureKVM).

@@ -380,6 +380,35 @@ func adopt(sandboxID string, v *vmEntry, was *pendingVM) bool {
 	return ok
 }
 
+// errStillHeld: recovery holds the VM, and nothing can be asked of it yet.
+var errStillHeld = errors.New("pending recovery adoption")
+
+// adoptHeldNow is for a command that needs a held VM now: one probe with a generous
+// budget, then what the retry loop would have done with the answer. No VM and no
+// error: it was the leftover of an earlier stop, and has ended.
+func adoptHeldNow(sandboxID, op string, held *pendingVM) (*vmEntry, error) {
+	v, err := entryFromDiskT(sandboxID, 10*time.Second)
+	if err != nil {
+		log.Printf("[host-agent] sandbox %s: %s arrived while recovery is still holding it and the VMM did not answer (%v); "+
+			"refusing the wedged verdict and letting adoption finish", sandboxID, op, err)
+		return nil, errStillHeld
+	}
+	if ghost, err := killIfGhost(sandboxID, v, held); ghost {
+		return nil, err
+	}
+	if adopt(sandboxID, v, held) {
+		log.Printf("[host-agent] sandbox %s: %s arrived while recovery was holding it; VMM answered (state=%s) → adopted inline", sandboxID, op, v.chState)
+		return v, nil
+	}
+	// The retry loop has adopted it meanwhile, or is ending it.
+	vmsMu.Lock()
+	defer vmsMu.Unlock()
+	if v = vms[sandboxID]; v == nil {
+		return nil, errStillHeld
+	}
+	return v, nil
+}
+
 // --- background re-adoption ----------------------------------------------
 
 // pendingRetryLoop re-probes held VMs off the startup path, on the backoff in

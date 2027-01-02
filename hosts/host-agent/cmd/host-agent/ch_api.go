@@ -58,12 +58,20 @@ func chAPIRequestBody(apiSock string, timeout time.Duration, method, endpoint st
 		return nil, err
 	}
 	defer resp.Body.Close()
-	out, _ := io.ReadAll(io.LimitReader(resp.Body, 64<<10))
+	out, rerr := io.ReadAll(io.LimitReader(resp.Body, chAPIAnswerMax+1))
 	if resp.StatusCode/100 != 2 {
 		return out, fmt.Errorf("cloud-hypervisor %s: %s: %s", endpoint, resp.Status, bytes.TrimSpace(out))
 	}
+	if method == http.MethodGet && (rerr != nil || len(out) > chAPIAnswerMax) {
+		// What a GET asked for is its answer, and half of one says something else.
+		return nil, fmt.Errorf("cloud-hypervisor %s: its answer is not whole after %d bytes: %v", endpoint, len(out), rerr)
+	}
 	return out, nil
 }
+
+// chAPIAnswerMax bounds an answer. vm.info has 5 KB without a volume, and about 1 KB more
+// for each.
+const chAPIAnswerMax = 4 << 20
 
 func isNetTimeout(err error) bool {
 	var ne net.Error
