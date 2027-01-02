@@ -269,7 +269,8 @@ describe('the commit is of the source that is deployed', () => {
       // To another branch, and neither release got there.
       rig.builds.set(`${repo}/repo`, { ms: 8000 });
       const given = await move(cancelled);
-      expect((await rig.call('POST', `/${cancelled.id}/deployments/${given}/cancel`)).status).toBe(200);
+      expect((await rig.call('POST', `/${cancelled.id}/deployments/${given}/cancel`)).status).toBe(202);
+      expect((await rig.ended(given)).status).toBe('cancelled');
       rig.builds.set(`${repo}/repo`, { fail: 'no' });
       expect((await rig.ended(await move(failed))).status).toBe('failed');
       // This one is still on its way there.
