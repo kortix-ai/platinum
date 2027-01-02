@@ -1494,7 +1494,7 @@ class ScratchDisk(BaseModel):
 class RootDiskWarning(BaseModel):
     code: str = Field(..., description="Machine-readable: the host error's leading token (e.g. tree_too_large), commit_failed, unflushed, or unsaved_age (changes older than the RPO limit are not saved yet).")
     message: str = Field(..., description='A sentence for humans that leads with the consequence and says how to recover.')
-    detail: str | None = Field(..., description='The raw error the host reported.')
+    detail: str | None = Field(..., description='The reason the host gave; a plain sentence where its own error says nothing a reader can use.')
 
 
 class ExecResponse(BaseModel):

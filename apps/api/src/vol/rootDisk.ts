@@ -37,6 +37,7 @@ import { hosts, sandboxes, volumeMounts } from '../db/schema';
 import { diskAutogrowMaxGb as autogrowMaxGb, rootDiskCapGb, volRpoEnabled } from '../config';
 import { rpoPolicy } from './policy';
 import { VOL_V_ASYNC_INDEX } from './meta';
+import { FREEZE_RE, ownersMountError, WRITING_HARD_RE } from './ownersError';
 
 /** The mount row fields root_disk is derived from. */
 type RootMountLike = {
@@ -112,19 +113,6 @@ const REMEDY: Record<string, { reason: string; remedy: string }> = {
  */
 const GENERIC_REMEDY = 'saving retries by itself; stopping or restarting the box is safe: it starts again only once its disk has saved';
 
-/**
- * A guest that cannot be frozen for a save (vold commit.go: a freeze that
- * timed out, a thaw that never answered): the box is not answering. A restart
- * saves the disk from the host as it stands (crash-consistent) and boots again;
- * PTXP boxes do it by themselves after a while (boxRestart.ts).
- */
-const FREEZE_RE = /could not be frozen|freeze|thaw/i;
-/**
- * The guest writes faster than its device takes them, so vold does not freeze
- * it for a save (#2615: a freeze then stalled every writer for minutes,
- * 2026-11-04). The box answers; saving catches up when the burst ends.
- */
-const WRITING_HARD_RE = /writing[_ ]hard|writes faster than its device/i;
 const WRITING_HARD_REMEDY = 'the box is writing faster than its disk can be saved (an install or a build); saving catches up by itself once that burst ends, and stopping or restarting is safe';
 const FREEZE_REMEDY = 'the box is not answering, so it cannot be paused for a save; it heals by itself, or `ptxp restart` now saves the disk as it stands and starts it again (running programs restart)';
 
@@ -187,12 +175,13 @@ export function rootDiskWarning(m: Pick<RootMountLike, 'state' | 'lastCommitAt' 
   }
   const code = error.match(CODE_RE)?.[1] ?? 'commit_failed';
   const known = REMEDY[code];
-  const reason = known?.reason ?? reasonOf(error);
+  const shown = ownersMountError({ state: m.state, error })!;
+  const reason = known?.reason ?? reasonOf(shown);
   const remedy = known?.remedy ?? (WRITING_HARD_RE.test(error) ? WRITING_HARD_REMEDY : FREEZE_RE.test(error) ? FREEZE_REMEDY : GENERIC_REMEDY);
   return {
     code,
     message: `This box's ${what} is not being saved: ${reason}; ${since}${size} are not saved — ${remedy}.`,
-    detail: error,
+    detail: shown,
   };
 }
 

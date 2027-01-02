@@ -10,8 +10,13 @@ import { afterAll, beforeAll, expect } from 'bun:test';
 import { Hono } from 'hono';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
+import { useFakeObjectStorage } from '../test/objectStorage';
 import { sandboxesRoute } from '../api/sandboxes';
-import { newCommitId, newMountId, newVolumeId } from './paths';
+import { sandboxVolumesRoute } from '../api/volumes';
+import { volumeHealth } from './health';
+import { awaitMerge } from './files';
+import { newCommitId, newMergeJobId, newMountId, newVolumeId } from './paths';
+import { resolveVolume } from './service';
 
 const pg = intPg();
 const sha = (c: string) => c.repeat(64).slice(0, 64);
@@ -21,8 +26,9 @@ let ORG = '', HOST = '', TPL = '', ROOT = '', PLAIN = '', PARKED = '';
 const vols: string[] = [];
 
 const app = new Hono<{ Variables: { auth: any } }>();
-app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: ORG, orgRole: 'owner', apiKeyId: 'key_rootdisk', userId: null, scopes: ['sandboxes:read'] }); await next(); });
+app.use('*', async (c, next) => { c.set('auth', { role: 'org', orgId: ORG, orgRole: 'owner', apiKeyId: 'key_rootdisk', userId: null, scopes: ['sandboxes:read', 'volumes:read'] }); await next(); });
 app.route('/v1/sandboxes', sandboxesRoute);
+app.route('/v1/sandboxes', sandboxVolumesRoute);
 
 async function rootMount(sandboxId: string, state: string, error: string | null): Promise<{ volumeId: string; mountId: string }> {
   const volumeId = newVolumeId();
@@ -61,6 +67,7 @@ afterAll(async () => {
   try {
     for (const v of vols) {
       await pg`DELETE FROM volume_mounts WHERE volume_id = ${v}`;
+      await pg`DELETE FROM volume_merge_jobs WHERE volume_id = ${v}`;
       await pg`UPDATE volumes SET head_commit_id = NULL WHERE id = ${v}`;
       await pg`DELETE FROM volume_commits WHERE volume_id = ${v}`;
       await pg`DELETE FROM volumes WHERE id = ${v}`;
@@ -162,4 +169,31 @@ dbTest('work_disk: a box\'s exclusive /work mount, in GET and in the list; null 
   const rows = (list.body.data ?? list.body.sandboxes ?? list.body) as any[];
   const mine = rows.find((x: any) => x.id === ROOT);
   expect(mine?.work_disk?.mount_id).toBe(mountId);
+});
+
+dbTest("the store's address stays in the row: no answer carries it", async () => {
+  const key = `bucket/volumes/vol_1/packs/${sha('a')}`;
+  const raw = `final commit failed; retrying: commit_failed: chunked blocks: put pack ${sha('a')}: Put "https://store.example/${key}": dial tcp 192.0.2.7:443: connect: connection refused`;
+  const box = await makeSandbox(pg, { orgId: ORG, templateId: TPL, hostId: HOST }, { state: 'stopped' });
+  const { volumeId, mountId } = await rootMount(box, 'unflushed', raw);
+  const job = newMergeJobId();
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state, error, finished_at) VALUES (${job}, ${volumeId}, ${newCommitId()}, 'failed', ${raw}, now())`;
+  const shown = "the last save has not reached the volume yet; it is tried again by itself, and the writes are kept on the sandbox's host";
+
+  const one = await get(`/v1/sandboxes/${box}`);
+  expect(one.body.root_disk.warning).toEqual({
+    code: 'commit_failed', detail: shown,
+    message: "This box's disk is not being saved: the last save has not reached the volume yet; changes since 2026-10-27 00:43 UTC (14.6 GB) are not saved — saving retries by itself; stopping or restarting the box is safe: it starts again only once its disk has saved.",
+  });
+  const health = await volumeHealth((await resolveVolume(ORG, volumeId))!, { probe: false });
+  expect(health.mounts.items[0]).toMatchObject({ mount_id: mountId, state: 'unflushed', error: shown });
+  const volumesOff = useFakeObjectStorage();
+  const mounts = await get(`/v1/sandboxes/${box}/volumes`).finally(volumesOff);
+  expect(mounts.body.mounts[0]).toMatchObject({ id: mountId, state: 'unflushed', error: shown });
+  const merge = await awaitMerge(volumeId, job, newCommitId(), 1_000).catch((e) => e);
+  expect(merge.message).toBe('merging the commit failed: the merge did not complete on its host');
+  const answers = JSON.stringify([one, mounts, await get('/v1/sandboxes?limit=50'), health]);
+  expect(answers).toContain('not on the head: the merge did not complete on its host');
+  for (const internal of ['store.example', '192.0.2.7', sha('a')]) expect(answers).not.toContain(internal);
+  expect((await pg`SELECT error FROM volume_mounts WHERE id = ${mountId}`)[0]!.error).toBe(raw);
 });

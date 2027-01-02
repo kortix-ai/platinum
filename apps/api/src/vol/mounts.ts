@@ -34,6 +34,7 @@ import { parseShare, parseShareFallback, requestedShare, shareColumns, type Shar
 import { classifyMountFailure, DERIVE_RETRY_S, holdBackoffMs, withHoldCode, type HoldDecision } from './mountHolds';
 import { admitSharedfsWriter, hostSharedfsV, isSharedfs, sharedfsBootEntry, sharedfsSpecProblem, SHAREDFS_SHARE_COLUMNS, type VolSharedfsMount } from './sharedfs';
 import { heldUnsavedWrites, recordHostLostWrites, type LostMountRow } from './hostLostWrites';
+import { ownersMountError } from './ownersError';
 
 type Tx = any;
 export type MountRow = typeof volumeMounts.$inferSelect;
@@ -3010,7 +3011,7 @@ export function serializeMount(m: MountRow, volumeName: string | null, stale = f
     read_only: m.readOnly, subdir: m.subPath ? apiPath(m.subPath) : '/', state: m.state, generation: m.generation,
     base_commit_id: m.baseCommitId, mounted_commit_id: m.mountedCommitId, pinned_commit_id: m.pinnedCommitId ?? null, last_commit_id: m.lastCommitId,
     last_commit_at: iso(m.lastCommitAt), dirty_bytes: Number(m.dirtyBytes), unflushed: m.state === 'unflushed',
-    error: m.error ?? null,
+    error: ownersMountError(m),
     share: requestedShare(m.shareRequested), share_effective: m.shareEffective === 'node' ? 'node' : 'private',
     share_fallback_reason: m.shareFallbackReason ?? null,
     stale, durability: dur.durability, durability_fallback_reason: dur.reason, exclusive: m.exclusive === true,

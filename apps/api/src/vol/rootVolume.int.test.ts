@@ -241,13 +241,14 @@ dbTest('a root disk whose last session could not be saved refuses the start with
   const { db } = await import('../db/client');
   const v = await volume({ root: true });
   const { sbx, mount } = await rootSandbox(v.id, v.head, hostA, 'unflushed', 3, 'stopped');
+  const why = 'tree_too_large: degraded: the folder tree is too large to save; changes since the last commit are not saved (delete files to recover): index: delta: volimg: over 256 MiB of paths';
   await pg`UPDATE volume_mounts SET dirty_bytes = 14600000000, last_commit_at = '2026-10-27T00:43:18Z', last_commit_id = ${v.head},
-             error = 'tree_too_large: degraded: the folder tree is too large to save; changes since the last commit are not saved (delete files to recover): index: delta: volimg: over 256 MiB of paths'
+             error = ${`${why}: open /var/platinum/data/vol/mounts/${mount}/g3/paths: no space left on device`}
            WHERE id = ${mount}`;
   const e: any = await db.transaction(async (tx: any) => repointRootMount(tx, sbx, hostB)).catch((x) => x);
   expect(e?.code).toBe('root_volume_unsaved');
   expect(e.message).toContain('14.6 GB');
-  expect(e.extra.host_id).toBe(hostA);
+  expect(e.extra).toMatchObject({ host_id: hostA, detail: why });
   const [m] = await pg`SELECT state, generation, host_id FROM volume_mounts WHERE id = ${mount}`;
   expect([m.state, m.generation, m.host_id]).toEqual(['unflushed', 3, hostA]);
 });
