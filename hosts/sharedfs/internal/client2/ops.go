@@ -388,7 +388,7 @@ func (c *Client) renameEntryIf(p1 uint64, n1 string, p2 uint64, n2 string, flags
 			movedIno = r.Inode.Ino
 		}
 		c.applyLate(r.Stamp, func() {
-			c.applyRename(p1, n1, p2, n2, flags, movedIno, r.Inode, r.Inode2, true) // r: the records after the rename
+			c.applyRename(p1, n1, p2, n2, flags, movedIno, r.Inode, r.Inode2, true, r.Stamp) // r: the records after the rename
 		})
 	}
 	done()

@@ -146,6 +146,10 @@ type lease struct {
 	// subtree. firstLen: entries in its dir's first listing (loadDir1).
 	readEarned bool
 	firstLen   int
+	// asOf: dir's own load has every change up to this position of the volume's
+	// log. So has each load of a dir below it: under the lease nobody else
+	// changes anything there.
+	asOf string
 	// tree delete (rmtree.go): dir ino → absolute queue positions of queued
 	// ops naming it as a parent; queued ops that are removals; the trash dir
 	byParent   map[uint64][]int
@@ -737,14 +741,26 @@ func (c *Client) loadDir(l *lease, dir uint64) syscall.Errno {
 func (c *Client) loadDir1(l *lease, dir uint64) syscall.Errno {
 	v0 := c.dvers.get(dir) // an event in dir applied after this point makes the listing stale
 	gen := c.evGen.Load()
+	l.mu.Lock()
+	asOf := l.asOf
+	l.mu.Unlock()
+	var din *wire2.Inode
+	if dir == l.dir { // read before its listing: that one has all that is before r.At
+		r, errno := c.call(wire2.Req{Op: wire2.OGetattr, Ino: dir})
+		if errno != 0 {
+			return errno
+		}
+		din, asOf = r.Inode, r.At
+	}
 	all, plus, noXa, errno := c.readdirPlus(dir)
 	if errno != 0 {
 		return errno
 	}
 	c.cacheRead(gen, func() { c.xc.put(nil, noXa...) })
-	din, errno := c.getattr(dir, true)
-	if errno != 0 {
-		return errno
+	if din == nil {
+		if din, errno = c.getattr(dir, true); errno != 0 {
+			return errno
+		}
 	}
 	inodes := make([]*wire2.Inode, len(all))
 	for i := range plus {
@@ -781,7 +797,7 @@ func (c *Client) loadDir1(l *lease, dir uint64) syscall.Errno {
 	if h := testLoadHook.Load(); h != nil {
 		(*h)(c, dir)
 	}
-	dc := &dirc{ents: make(map[string]wire2.Dirent, len(all)), complete: true}
+	dc := &dirc{ents: make(map[string]wire2.Dirent, len(all)), complete: true, asOf: asOf}
 	// Install only if no event in dir was applied since the listing was
 	// read (fillMu: none lands between this check and the install). A
 	// recall can end the grant while it loads; the recalling client's
@@ -802,7 +818,7 @@ func (c *Client) loadDir1(l *lease, dir uint64) syscall.Errno {
 	}
 	l.loaded[dir] = true
 	if dir == l.dir {
-		l.firstLen = len(all)
+		l.firstLen, l.asOf = len(all), asOf
 	}
 	c.mu.Lock()
 	if old := c.inodes[dir]; old == nil || old.Ver <= din.Ver {
