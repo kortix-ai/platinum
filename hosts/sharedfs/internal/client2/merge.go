@@ -132,7 +132,13 @@ type mflight struct {
 	sent   bool          // it went out once
 	tries  int           // how often no answer came
 	errno  syscall.Errno // the last time
+	final  time.Time     // from then on metad does none of the copies that went out
+	asked  bool          // one was refused: from now on it is only asked for
 }
+
+// lateCommit: metad does a save this long after its deadline at the latest (a
+// transaction's 5 s, and what its clock and ours differ).
+const lateCommit = 10 * time.Second
 
 // mergeDepth: merge publishes of one file out at once from this mount
 // (metad runs them in order; the next one's bytes travel while the one
@@ -543,7 +549,7 @@ func (fd *fileData) mergeSend(fl *mflight, hold bool) syscall.Errno {
 		fl.req.ID, fl.req.First = c.k.nextID.Add(1), new(wire2.Sent)
 	}
 	fd.nameLock(&fl.req) // as it is now: the lock may be gone since the last try
-	req, ask := fl.req, fd.writers == 0 && fl.tries > 0
+	req, ask := fl.req, fl.tries > 0 && (fd.writers == 0 || fl.asked)
 	if ask {
 		req = onlyIfDone(req)
 	}
@@ -552,7 +558,7 @@ func (fd *fileData) mergeSend(fl *mflight, hold bool) syscall.Errno {
 	}
 	var r *wire2.Resp
 	var errno syscall.Errno
-	sent := false
+	sent, at := false, time.Time{}
 	if len(fl.snap) > 0 {
 		if err := c.uploadSnap(fl.snap, nil); err != nil {
 			errno = fd.upErr(err)
@@ -561,6 +567,7 @@ func (fd *fileData) mergeSend(fl *mflight, hold bool) syscall.Errno {
 	if errno == 0 {
 		done, e := c.shared(c.parentOf(fd.ino), fd.ino)
 		if errno = e; e == 0 {
+			at = time.Now()
 			r, errno = c.call(req)
 			done()
 			sent = true
@@ -572,6 +579,17 @@ func (fd *fileData) mergeSend(fl *mflight, hold bool) syscall.Errno {
 	fl.out, fl.snap, fl.sent = false, nil, fl.sent || sent
 	if fd.mergeCond != nil {
 		fd.mergeCond.Broadcast()
+	}
+	if sent && !ask {
+		fl.final = at.Add(c.cfg.ReqTimeout + lateCommit)
+	}
+	if errno != 0 && fl.req.Tail > 0 && r != nil && r.Resent && errno != syscall.ENOENT && !forgot(r) && at.Before(fl.final) {
+		// Refused, or not done yet: an earlier copy may still be. Under another id
+		// the appended bytes would be there twice then.
+		if fl.asked = true; ask {
+			errno = syscall.ETIMEDOUT
+		}
+		r = nil
 	}
 	if fl.sent && unsure(r, errno, fl.tries > 0) && !fd.gone && !fd.lost {
 		c.logf("publish ino=%d (merge): no answer (%v); request %d is asked for again", fd.ino, errno, fl.req.ID)

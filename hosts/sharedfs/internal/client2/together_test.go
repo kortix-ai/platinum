@@ -278,6 +278,78 @@ func TestSaveOfBothWithoutItsAnswerIsNotDoneTwice(t *testing.T) {
 	}
 }
 
+// The service is still at the save when the mount asks for it, and has no record of
+// it yet, or has no room for it when it comes again. That does not mean that it is
+// never done: the appended bytes are saved under no other request until it can not
+// be done any more.
+func TestSaveOfBothIsDoneAfterItWasAskedFor(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		refused, done bool
+	}{{"asked for, then done", false, true}, {"asked for, never done", false, false},
+		{"refused, then done", true, true}, {"refused, never done", true, false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := newBoth(t, 100<<10)
+			writers := func(n int) {
+				b.fd.mu.Lock()
+				b.fd.writers = n
+				b.fd.mu.Unlock()
+			}
+			b.write(100, 40)
+			b.append(100)
+			var first func() (*wire2.Resp, syscall.Errno)
+			b.tap.onCall(func(q *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
+				switch {
+				case q.Op != wire2.OPublish:
+				case first == nil:
+					q.First.Note(b.c.knownHead()) // it was sent
+					first = send
+					return nil, syscall.ETIMEDOUT
+				case tc.refused && q.Tail > 0:
+					return &wire2.Resp{Errno: wire2.ENOSPC, Resent: true}, syscall.ENOSPC
+				}
+				return send()
+			})
+			if errno := b.fd.publish(); errno == 0 {
+				t.Fatal("the answer was not lost")
+			}
+			if tc.refused { // an open file's is sent again, and not only asked for
+				writers(1)
+				if errno := b.fd.publish(); errno != syscall.ENOSPC {
+					t.Errorf("the save there is no room for: %v", errno)
+				}
+				writers(0)
+			}
+			b.fd.askAgain()
+			if tc.done {
+				if _, errno := first(); errno != 0 {
+					t.Fatal(errno)
+				}
+				b.want, b.tail = append(b.want, b.tail...), nil
+			}
+			b.theirs(70)
+			b.tap.onCall(b.count)
+			if !tc.done {
+				if errno := b.fd.publish(); errno == 0 || b.tails.Load() > 0 {
+					t.Errorf("saved anew (%v) while the first one may still be done", errno)
+				}
+				b.fd.mu.Lock()
+				for _, fl := range b.fd.flights {
+					fl.final = time.Now()
+				}
+				b.fd.mu.Unlock()
+			}
+			if errno := b.fd.askAgain(); errno != 0 {
+				t.Fatal(errno)
+			}
+			writers(1)
+			b.append(30)
+			b.write(5, 10)
+			b.saved(0)
+		})
+	}
+}
+
 // A metad that does not know of it refuses, and the two go one after the other
 // from then on. It may take the place of one that does while both are unsaved.
 func TestSaveOfBothAtAnOlderService(t *testing.T) {

@@ -16,7 +16,9 @@ package client2
 //   - it was done: its bytes are in the file, and what others wrote over them
 //     since stays. Only what this mount wrote after it is still to be saved;
 //   - it was not: it is done now, or refused, and then its bytes are to be saved
-//     as if it had never gone out;
+//     as if it had never gone out. Appended ones only once it can not be done any
+//     more (lateCommit): the same bytes in their place do no harm, but twice
+//     behind the others they do;
 //   - no answer again: it stays in doubt, and the caller is told so.
 //
 // When no program here has the file open for writing any more, the service is only
@@ -235,8 +237,8 @@ func (fd *fileData) asks() (ask, out bool) {
 
 // onlyIfDone asks what became of the save req, and does nothing else. A request
 // that metad has done is answered as it was then, whatever comes with its id now.
-// This one can not be done (no list has that name): ESTALE. Nor is req done later,
-// its deadline is over.
+// This one can not be done (no list has that name): ESTALE. But req may be done
+// later, until metad has ended what it began before the deadline (lateCommit).
 func onlyIfDone(req wire2.Req) wire2.Req {
 	return wire2.Req{Op: wire2.OPublish, Ino: req.Ino, ID: req.ID, First: req.First,
 		Size: 1, BaseRoot: "-", Patch: []wire2.PatchEnt{{}}}
