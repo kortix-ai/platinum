@@ -1,0 +1,72 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-shell",
+  "pr": 5626,
+  "commit": "1d49725b0cec3ca1d3e29673867e7236f0c1859a",
+  "claim": "Whoever may run a command in an app can open a shell in it; it ends with its release, with the access it was opened with, after 1 hour unused and after 12 hours.",
+  "metrics": [
+    {
+      "name": "live checks of a shell in an app that pass: API and command line",
+      "unit": "checks",
+      "before": 0,
+      "after": 2,
+      "n": 2,
+      "where": "local",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.shell,apps.cli_shell. A control plane with Postgres 17, its host and VMs played by apps/api/src/apps/standInHost.fixture.ts, whose shell is one of the machine it runs on. After: commit 1d49725b0c, run 20270102T032115-31588c. Before: the same checks with the API of main 77b64e608c, run 20270102T021200-0d69eb"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_shell.py::apps.shell",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.shell",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with a control plane of main 77b64e608c: GET /v1/apps/:id/shell answered 404 Not Found, want an upgrade"
+    },
+    {
+      "id": "verify/giga/checks_apps_shell_cli.py::apps.cli_shell",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_shell",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with a control plane of main 77b64e608c and this command line: pt app shell exits 1 and says that this API has no shells in apps yet"
+    },
+    {
+      "id": "apps/api/src/apps/shell.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=a-test-database bun test src/apps/shell.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with apps/shellAccess.ts and api/apps.ts of e92185ac63, before the last fixes: 3 fail; a page of another origin opens a shell when the browser sends no Sec-Fetch-Site, and a token that has ended keeps its shell. Without the call that counts what is typed as use, a shell that is typed in ends as idle; the same for what is shown"
+    },
+    {
+      "id": "apps/api/src/oauth-flow.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=a-test-database bun test src/oauth-flow.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with apps/shellAccess.ts of e92185ac63: the shell of a client without a refresh token is still open after its token has ended"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "1d49725b0cec3ca1d3e29673867e7236f0c1859a",
+      "result": "pass",
+      "detail": "2 of 2 checks passed, run 20270102T032115-31588c: apps.shell (59.5 s) and apps.cli_shell (8.9 s). The head after it changes this file, and nothing else.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.shell,apps.cli_shell"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a shell in a real VM",
+      "why": "the VM host was a stand-in. The way to the guest is the one that the terminal of a sandbox has"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live checks named in tests"
+    }
+  ],
+  "rollback": "Revert the merge. No migration. The API without it answers 404, and pt app shell says so."
+}

@@ -285,6 +285,10 @@ describe('agent OAuth flow', () => {
     const ctx = await authenticateRequest(`Bearer ${tokens.access_token}`, undefined, mcpRequest(tokens.access_token));
     expect(ctx?.role).toBe('org');
     expect(ctx?.scopes).toEqual(expect.arrayContaining(['sandboxes:write', 'volumes:write', 'browsers:write']));
+    // A shell in an app, opened with this token (apps/shellAccess.ts), looks every few seconds whether it still may be.
+    const { mayStillOpen, openerOf } = await import('./apps/shellAccess');
+    const first = openerOf(ctx!, tokens.access_token), open = (o: typeof first) => mayStillOpen(o, ctx!.orgId);
+    expect(await open(first)).toBe(true);
 
     // The connector's next access token, 15 minutes on.
     const refresh = async (refresh_token: string) => {
@@ -295,8 +299,20 @@ describe('agent OAuth flow', () => {
       });
       return { status: res.status, ...await res.json() as any };
     };
+    // It goes on while the token is renewed, whenever it looks.
+    let renewed = false;
+    const looks: boolean[] = [], looking = (async () => { while (!renewed) looks.push(await open(first)); })();
     const next = await refresh(tokens.refresh_token);
+    renewed = true; await looking;
     expect(next.status).toBe(200);
+    expect([looks.length > 1, looks.every(Boolean), await open(first), await open(openerOf(ctx!, next.access_token))]).toEqual([true, true, true, true]);
+    // The used one is ended and the next is not there yet: a moment in every renewal. It is no moment when it stays so.
+    await pg`UPDATE bauth_oauth_refresh_token SET session_id = NULL WHERE client_id = ${clientId} AND revoked IS NULL`;
+    expect(await open(first)).toBe(true);
+    await pg`UPDATE bauth_oauth_refresh_token SET rotated_at = rotated_at - interval '2 minutes' WHERE client_id = ${clientId} AND revoked IS NOT NULL`;
+    expect(await open(first)).toBe(false);
+    await pg`UPDATE bauth_oauth_refresh_token SET session_id = ${payload.sid} WHERE client_id = ${clientId} AND revoked IS NULL`;
+    expect(await open(first)).toBe(true);
     expect(next.access_token).not.toBe(tokens.access_token);
     expect((await authenticateRequest(`Bearer ${next.access_token}`, undefined, mcpRequest(next.access_token)))?.orgId).toBe(ctx?.orgId);
 
@@ -313,5 +329,30 @@ describe('agent OAuth flow', () => {
     await purgeExpiredTokens();
     expect((await refresh(next.refresh_token)).status).toBe(400);
     expect(await refresh(last.refresh_token)).toMatchObject({ status: 400, error: 'invalid_grant' });
+    expect(await open(first)).toBe(false);
+
+    // Signed in twice more from the same browser, and one of the two is revoked. Its shell ends, also when the token was renewed just before.
+    const again = async () => {
+      const at = await fetch(authorize, { headers: { cookie }, redirect: 'manual' });
+      const res = await request('/oauth2/token', {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({ grant_type: 'authorization_code', client_id: clientId, redirect_uri: redirectUri, code: new URL(at.headers.get('location')!, base).searchParams.get('code')!, code_verifier: verifier, resource }),
+      });
+      expect(res.status).toBe(200);
+      return await res.json() as any;
+    };
+    const one = await again();
+    await Bun.sleep(1_100); // two sign-ins of the same client are told apart by the second they began in
+    const other = await again(), renewedOne = await refresh(one.refresh_token);
+    const both = [openerOf(ctx!, one.access_token), openerOf(ctx!, other.access_token)];
+    expect(await Promise.all(both.map(open))).toEqual([true, true]);
+    const revoked = await request('/oauth2/revoke', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ client_id: clientId, token: renewedOne.refresh_token, token_type_hint: 'refresh_token' }) });
+    expect(revoked.status).toBe(200);
+    expect(await Promise.all(both.map(open))).toEqual([false, true]);
+    // One that asked for no refresh token opens none for longer than it lives itself.
+    const { exp, ...claims } = JSON.parse(Buffer.from(other.access_token.split('.')[1]!, 'base64url').toString());
+    const unrenewed = (exp: number) => openerOf(ctx!, `h.${Buffer.from(JSON.stringify({ ...claims, exp, scope: 'apps:write' })).toString('base64url')}.s`);
+    expect([await open(unrenewed(exp)), await open(unrenewed(Math.floor(Date.now() / 1000) - 1))]).toEqual([true, false]);
   });
 });

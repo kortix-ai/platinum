@@ -15,7 +15,7 @@ import { Hono } from 'hono';
 import type { Server } from 'bun';
 import { authBodyLimit } from './auth/bodyLimit';
 import { jsonBodyCap } from './jsonBodyCap';
-import { isAdminCrossSiteRead, isPreviewCsrf, isPreviewTerminalHijack } from './auth/previewCsrf';
+import { isAdminCrossSiteRead, isForeignSocket, isPreviewCsrf } from './auth/previewCsrf';
 import { PLANTED_SESSION_HEADER, logPlantedSessionCookies, plantedSessionCookies, plantedSessionExpiry, type PlantedSessionCookies } from './auth/plantedSessionCookie';
 import { db, dbControl, sql, preflightDB, sqlControl, stallOverflowMetricsLines, startPoolFloor, startPoolMonitor } from './db/client';
 import { applyWarmCap, seedWarmFromSnapshot, warmSnapshotPath, writeWarmSnapshot, WARM_SNAPSHOT_EVERY_MS } from './db/warmOnOpen';
@@ -34,6 +34,7 @@ import { drainWaiters, wakeLocal } from './commandWake';
 import { installPeerWake } from './peerWake';
 import { installBootHintDbWake, installHostDbWake, installSandboxEventsDbWake, onDbWake, publishDbWake, startDbWake, stopDbWake } from './dbWake';
 import { installAccessChangeWake } from './apps/accessChange';
+import { shellClosed, shellCutOff, shellOpened, shellUsed } from './apps/shell';
 import { hostConfinementDenial } from './hostConfinement';
 import { cacheConfinementDenial } from './cacheConfinement';
 import { preAuthGate, rateLimitCounters } from './rateLimit';
@@ -180,7 +181,7 @@ import { isOverLimit, spendGateDiagnostics, spendSweepStats, SPEND_SWEEP_BUDGET_
 import { spendReducingWrite } from './spendGatePolicy';
 import { isOrgTombstoned } from './orgTombstone';
 import { getOrgSuspension } from './orgSuspension';
-import { tombstoneAllows, suspensionAllows } from './writeGatePolicy';
+import { gatedMethod, tombstoneAllows, suspensionAllows } from './writeGatePolicy';
 import { isUserOverLimit, userSpendGateDiagnostics } from './userSpendLimits';
 import { STREAMED_BODY_MAX_BYTES, SERVER_IDLE_TIMEOUT_S } from './limits';
 import { cappedChunkedBody, declaredBodyRefusal } from './requestBodyCap';
@@ -2229,7 +2230,7 @@ const VOL_UPLOAD_BLOCK_RE = /^\/v1\/volumes\/[^/]+\/files\/upload\/[^/]+\/blocks
 // Both allowlists live in writeGatePolicy.ts so they can be asserted without
 // booting the control plane. See that module for why each entry is there.
 app.use('/v1/*', async (c: any, next: any) => {
-  const method = c.req.method;
+  const method = gatedMethod(c.req.method, c.req.path);
   const auth = c.get('auth') as AuthCtx | undefined;
   // sandboxRegionRouter's host-region read starts now, beside the org gates
   // below, instead of after them (one sequential DB round trip fewer per
@@ -4512,26 +4513,34 @@ const server = Bun.serve(scopeServe({
       // an overload would surface as an unhandled rejection, not a retryable
       // status, and the dashboard terminal would look permanently broken.
       let auth: AuthCtx | null;
+      // The session opens a terminal from the dashboard's own pages only
+      // (auth/previewCsrf.ts): a WebSocket is outside CORS and this branch runs
+      // before authMiddleware. On any other page the cookie is not read, so a
+      // key there, in the header or in `?token=`, stands on its own and a junk
+      // one opens nothing.
+      const foreign = isForeignSocket(req.headers);
+      let asked: Request = req;
+      if (foreign) {
+        const headers = new Headers(req.headers);
+        headers.delete('cookie');
+        asked = new Request(req.url, { headers });
+        bindServerRequest(asked, req);
+      }
+      const token = url.searchParams.get('token');
       try {
-        auth = await authenticateRequest(
-          req.headers.get('authorization') ?? undefined,
-          req.headers.get('cookie') ?? undefined,
-          req,
-        ) ?? (url.searchParams.get('token') ? await authenticate(url.searchParams.get('token')!) : null);
+        auth = (await authenticateRequest(
+          asked.headers.get('authorization') ?? undefined,
+          asked.headers.get('cookie') ?? undefined,
+          asked,
+        )) ?? (token ? await authenticate(token) : null);
       } catch (e: any) {
         if (e instanceof AuthOverloadedError || e?.name === 'AuthOverloadedError') {
           return new Response('overloaded', { status: 503, headers: { 'retry-after': '1' } });
         }
         throw e;
       }
+      if (!auth && foreign) return new Response("forbidden: your session opens a terminal from the dashboard's own pages only", { status: 403 });
       if (!auth) return new Response('unauthorized', { status: 401 });
-      // A preview page riding the visitor's session cookie (auth/previewCsrf.ts):
-      // a WebSocket is outside CORS and this branch runs before authMiddleware.
-      // A `?token=` exempts nothing: the cookie is tried first, so a junk token
-      // would still ride the session.
-      if (isPreviewTerminalHijack(req.headers)) {
-        return new Response('forbidden: a sandbox preview cannot open a terminal with your session', { status: 403 });
-      }
       // Host confinement. This branch short-circuits BEFORE app.fetch(), so the
       // authMiddleware check never runs here — enforce it explicitly. A host
       // credential has no business opening an interactive PTY: /terminal is not
@@ -4642,6 +4651,7 @@ const server = Bun.serve(scopeServe({
       // after the connect was not enough. Created before the first await, because
       // message() can run while open() is still awaiting.
       (ws.data as any).upstream = new TerminalUpstream();
+      shellOpened(ws);
       try {
         const { db } = await import('./db/client');
         const { sandboxes } = await import('./db/schema');
@@ -4696,6 +4706,7 @@ const server = Bun.serve(scopeServe({
               // streaming output (e.g. a long build the user is watching) is
               // not idle. Throttled 30s; only flows while the WS/tab is open.
               touchActivity(sandboxId);
+              shellUsed(wsRef.data);
               try {
                 const st = (ws.data as any) || {};
                 if (!st.upgradedSeen) {
@@ -4760,7 +4771,8 @@ const server = Bun.serve(scopeServe({
                 wsRef.send(data);
               } catch {}
             },
-            close() { try { wsRef.close(1000, 'remote closed'); } catch {} },
+            // A shell of an app says first why its VM went, if it did (apps/shell.ts).
+            async close() { if (!await shellCutOff(wsRef)) try { wsRef.close(1000, 'remote closed'); } catch {} },
             drain() { (wsRef.data as any)?.upstream?.drain(); },
             error(_s, err) { try { wsRef.close(1011, String(err)); } catch {} },
             open(s) {
@@ -4781,6 +4793,10 @@ const server = Bun.serve(scopeServe({
           },
         });
         (ws.data as any).sock = sock;
+        // The client went while this was connecting: close() has run, found no
+        // socket to end, and will not run again. Left open, the guest's shell
+        // would stay, with its slot already given back.
+        if (ws.readyState !== WebSocket.OPEN) sock.end();
       } catch (e) {
         try { ws.close(1011, String(e)); } catch {}
       }
@@ -4796,6 +4812,7 @@ const server = Bun.serve(scopeServe({
       // Terminal keystrokes keep the idle clock fresh so an interactive
       // session isn't auto-stopped under the user. Throttled 30s.
       touchActivity((ws.data as any).sandboxId);
+      shellUsed(ws.data);
       const bytes = typeof message === 'string'
         ? new TextEncoder().encode(message)
         : (message instanceof ArrayBuffer ? new Uint8Array(message) : new Uint8Array(message as any));
@@ -4819,6 +4836,7 @@ const server = Bun.serve(scopeServe({
       // The terminal's long-held slot (upgradeUnderHold). Idempotent, and a
       // no-op on every other kind of socket.
       releaseSocketHold(ws.data);
+      shellClosed(ws.data);
       // Paired with the keepalive interval started in open(). Must run for EVERY
       // kind (including the early-return sandbox-proxy path) — a surviving timer
       // pins its ws forever and leaks one interval per closed connection.

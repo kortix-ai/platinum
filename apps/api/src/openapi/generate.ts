@@ -187,6 +187,8 @@ const SUMMARIES: Record<string, string> = {
   'GET /v1/apps/{id}/requests':            'Requests, errors and latency of an app over time',
   'GET /v1/apps/{id}/telemetry':           'How long an app\'s logs and metrics are kept, and what was left out today',
   'POST /v1/apps/{id}/vms/{vm}/exec':      'Run a command in this VM of an app',
+  'GET /v1/apps/{id}/shell':              'Open a shell in one of an app\'s VMs (WebSocket)',
+  'GET /v1/apps/{id}/vms/{vm}/shell':     'Open a shell in this VM of an app (WebSocket)',
   'GET /v1/apps/{id}/vms/{vm}/logs':       'Read the end of what an app printed in this VM',
   'GET /v1/apps/{id}/metrics':             'Get an app\'s CPU (average over its VMs), memory (their sum) and disk (the fullest)',
   'GET /v1/apps/{id}/traces':              'List the requests an app\'s traces tell of',
