@@ -230,6 +230,8 @@ export interface AppMutation extends AppInfo {
   deployment?: AppDeploymentRef;
   redeploy_queued?: boolean;
   redeployed?: boolean;
+  /** The app keeps the code it runs: its saved source is not live, as its deploy was cancelled, and an edit does not deploy it. `apps.deploy()` does. */
+  source_not_live?: true;
 }
 
 export interface AppCreateOptions {
@@ -374,6 +376,8 @@ export interface AppOpResult {
   op: 'stop' | 'start' | 'restart';
   state: AppState | null;
   deployment?: AppDeploymentRef;
+  /** Started with the code it ran: the deploy of its saved source was cancelled. `apps.deploy()` deploys that. */
+  source_not_live?: true;
   /** The release this ended had sent its release command, which may have run. */
   release_cmd_may_have_run?: true;
   [k: string]: unknown;

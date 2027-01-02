@@ -401,6 +401,14 @@ test('a release command shows its step, and a cancel, a stop and a rollback say 
   assert.deepEqual(posts, ['deployments/dpl_3/cancel', 'rollback', 'rollback', 'rollback']);
 });
 
+test('a start says that the saved source is not live', async () => {
+  const app: App = { ...APP, state: 'stopped' };
+  await mount({ get: reads(() => app), post: async () => ({ id: app.id, op: 'start', state: 'running', source_not_live: true, hint: 'h' }) }, <AppPage key="app_1" route={{ page: 'app', id: 'app_1', tab: 'logs' }} />, async ({ press, toasts }) => {
+    await press(/^Start$/);
+    assert.equal(toasts.length, 1); assert.match(toasts[0]!, /saved source is not live\. Redeploy to deploy it/);
+  });
+});
+
 test('an added domain shows its records at once, and is asked about until it is verified', async () => {
   let listed: AppCustomDomain[] = [];
   await mount({ get: domains(() => listed), post: async () => (listed = [dom('pending')])[0] }, page('overview'), async ({ node, text, polls, type, press }) => {

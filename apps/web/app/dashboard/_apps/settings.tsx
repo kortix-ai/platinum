@@ -11,7 +11,7 @@ import { Checkbox, Switch } from '@/components/ui/choice';
 import { Field, Input, Textarea } from '@/components/ui/field';
 import { NumberField } from '@/components/ui/number-input';
 import {
-  accessForm, accessPatch, accessProblem, afterDeployHref, errText, fmtMem, fromFolder, hasSecret, pathLines, cmdWords, cmdLine, cmdProblem, RELEASE_MAY_HAVE_RUN, extraPortProblem, portForm, portNameProblem, portsValue, portUrl, sleepForm, sleepProblem, sleepValue, SLEEP_MAX, SLEEP_PRESETS, usualSize, volumeRows, volumesChanged, volumesProblem, volumesValue, withAnswer, type AccessForm, type App, type PortForm, type VolumeRow,
+  accessForm, accessPatch, accessProblem, afterDeployHref, errText, fmtMem, fromFolder, hasSecret, pathLines, cmdWords, cmdLine, cmdProblem, RELEASE_MAY_HAVE_RUN, SOURCE_NOT_LIVE, extraPortProblem, portForm, portNameProblem, portsValue, portUrl, sleepForm, sleepProblem, sleepValue, SLEEP_MAX, SLEEP_PRESETS, usualSize, volumeRows, volumesChanged, volumesProblem, volumesValue, withAnswer, type AccessForm, type App, type PortForm, type VolumeRow,
 } from '@/lib/apps';
 import { API_ORIGIN } from '@/lib/site';
 import { Ago, Copy, go, SourceMark, useApps, type Change, type Draft } from './parts';
@@ -106,6 +106,7 @@ export function Settings({ app, form, change: send }: { app: App; form: Draft<Se
       form.refuse(MOVED);
       return;
     }
+    if (r?.source_not_live) ui.toast.info(SOURCE_NOT_LIVE);
     if (r?.deployment?.id || r?.redeploy_queued) go(afterDeployHref(app.id, r));
     else if (r) ui.toast.success('Saved');
   };

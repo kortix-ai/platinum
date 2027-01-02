@@ -2,7 +2,7 @@
 
 // An app's variables. Saving starts a deployment, because a running app keeps the values it started with.
 
-import { afterDeployHref, buildRows, envChanged, envProblem, envValues, runtimePatch, runtimeRows, withAnswer, type App, type EnvRow } from '@/lib/apps';
+import { SOURCE_NOT_LIVE, afterDeployHref, buildRows, envChanged, envProblem, envValues, runtimePatch, runtimeRows, withAnswer, type App, type EnvRow } from '@/lib/apps';
 import { go, useApps, type Draft } from './parts';
 import { EnvEditor } from './env-editor';
 import { Fields, SaveBar } from './settings';
@@ -27,6 +27,7 @@ export function Variables({ app, form }: { app: App; form: Draft<EnvDraft> }) {
         ...(envChanged(run, base.run) ? { runtime_env: runtimePatch(from.runtime_env, run) } : {}),
         ...(envChanged(build, base.build) ? { build_env: from.build_env ? runtimePatch(from.build_env, build) : envValues(build) } : {}),
       }, { quiet: true }), withAnswer) as any;
+    if (r?.source_not_live) ui.toast.info(SOURCE_NOT_LIVE);
     if (r?.deployment?.id || r?.redeploy_queued) go(afterDeployHref(app.id, r));
     else if (r) ui.toast.success('Saved. The next deployment uses these values.');
   };

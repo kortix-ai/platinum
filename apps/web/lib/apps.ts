@@ -152,7 +152,7 @@ export const isAsleep = (a: Pick<App, 'state' | 'health'>) => a.state === 'sleep
  *  the answer says of the request itself is not part of the app. An answer that is not about the app changes nothing. */
 export function withAnswer(app: App | undefined, answer: any): App | undefined {
   if (!app || answer?.id !== app.id) return app;
-  const { op: _op, sandbox: _sandbox, deployment: _deployment, redeploy_queued: _queued, redeployed: _redeployed, release_cmd_may_have_run: _ran, ...now } = answer;
+  const { op: _op, sandbox: _sandbox, deployment: _deployment, redeploy_queued: _queued, redeployed: _redeployed, release_cmd_may_have_run: _ran, source_not_live: _kept, hint: _hint, ...now } = answer;
   return { ...app, ...now };
 }
 
@@ -428,6 +428,8 @@ export function cmdProblem(what: string, cmd?: string[] | null): string | null {
 }
 /** Said when a deploy was ended after its release command had been sent (`release_cmd_may_have_run`). */
 export const RELEASE_MAY_HAVE_RUN = 'The cancelled deployment’s release command may already have run.';
+/** What an edit or a start says of a source whose deploy was cancelled. Redeploy deploys it. */
+export const SOURCE_NOT_LIVE = 'The app keeps the code it runs: its saved source is not live. Redeploy to deploy it.';
 
 /* ── volumes ──────────────────────────────────────────────────────────────── */
 

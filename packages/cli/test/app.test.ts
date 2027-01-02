@@ -68,6 +68,7 @@ beforeAll(() => {
     if (notYet && body?.start_cmd) return Response.json({ error: 'start_cmd: not available yet; the app starts with the command its image names', code: 'bad_request' }, { status: 400 });
     if (notYet && body?.ports) return Response.json({ error: 'ports: not available yet; the app answers on its main port', code: 'bad_request' }, { status: 400 });
     if (refusal && req.method === 'PATCH') return Response.json({ error: refusal, code: 'bad_request' }, { status: 400 });
+    if (sourceKept && (req.method === 'PATCH' || u.pathname.endsWith('/start'))) return Response.json({ id: 'app_1', source_not_live: true, ...(req.method === 'PATCH' ? { redeploy_queued: false } : {}) });
     if (broken.includes(`${req.method} ${u.pathname}`)) return Response.json({ error: 'it broke' }, { status: 400 });
     if (u.pathname === '/v1/apps' && req.method === 'GET') {
       if (!pages) return Response.json(mine);   // an API from before the list had pages
@@ -132,8 +133,9 @@ beforeAll(() => {
 });
 afterAll(() => server?.stop(true));
 let noAddress = false;
+let sourceKept = false; // the API says the app's saved source is not live
 let refusal = ''; // what an edit is refused with
-beforeEach(() => { noAddress = false; refusal = ''; calls = []; end = { status: 'live' }; mine = []; uploaded = null; stopped = false; old = false; broken = []; verify = 'missing'; sentCmd = false; notYet = false; hooked = null; traced = {}; previews = {}; pages = false; source = undefined; });
+beforeEach(() => { noAddress = false; sourceKept = false; refusal = ''; calls = []; end = { status: 'live' }; mine = []; uploaded = null; stopped = false; old = false; broken = []; verify = 'missing'; sentCmd = false; notYet = false; hooked = null; traced = {}; previews = {}; pages = false; source = undefined; });
 /** The last call of this method: a port scanner on the machine may ask this server a GET of its own. */
 const last = (method: string) => calls.filter((c) => c.method === method).at(-1)!;
 
@@ -262,6 +264,14 @@ describe('pt app', () => {
     calls = [];
     expect(JSON.parse((await pt('env', 'app_1')).out)).toEqual({ TOKEN: { secret: true }, MODE: { secret: false, value: 'a' } });
     expect(calls.filter((c) => c.path.startsWith('/v1/apps')).map((c) => c.method)).toEqual(['GET']);
+  });
+
+  test('an edit and a start say that the saved source is not live, and what deploys it', async () => {
+    for (const kept of [true, false]) {
+      sourceKept = kept;
+      for (const args of [['env', 'app_1', '--set', 'NEW=1'], ['set', 'app_1', '--name', 'n'], ['start', 'app_1']])
+        expect([args[0], (await ptRun({}, args)).err.includes('its saved source is not live. To deploy that: pt app deploy app_1')]).toEqual([args[0], kept]);
+    }
   });
 
   test('env --secret KEY reads the value from a pipe as it is, and never prints it', async () => {
