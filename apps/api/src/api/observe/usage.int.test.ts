@@ -39,6 +39,14 @@ storeTest('what an app and its organization stored today, a row stored twice onc
   expect(of.samples).toMatchObject({ stored: { app: { rows: 0, bytes: 0 }, org: { rows: 0, bytes: 0 } }, left_out: [], resumes_at: null });
 });
 
+storeTest('a key that is bound to the app is told of that app, and not what the organization stored', async () => {
+  const app = await on.app(), other = await on.app(), t = midnight();
+  await on.store.insert('usage', [row(app, t, { rows: 2, bytes: 20 }), row(other, t, { rows: 5, bytes: 50 })]);
+  const stored = async (scopes?: string[]) => { on.scopes = scopes; try { return (await read(app)).of.logs!.stored; } finally { on.scopes = undefined; } };
+  for (const scopes of [[`app:${app}`], [`app:${app}:read`]]) expect(await stored(scopes)).toEqual({ app: { rows: 2, bytes: 20 } });
+  for (const scopes of [undefined, ['*'], ['apps:read']]) expect(Object.keys(await stored(scopes))).toEqual(['app', 'org']);
+});
+
 storeTest('what was left out says since when, why and how much; only a limit of the day says when it ends', async () => {
   const app = await on.app(), t = midnight();
   await on.store.insert('usage', [

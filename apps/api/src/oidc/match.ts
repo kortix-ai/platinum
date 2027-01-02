@@ -13,6 +13,8 @@
 // say) is one tenant already, and needs only a subject or claim with some
 // literal text.
 
+import { boundApp } from '../appScope';
+
 export const GITHUB_ISSUER = 'https://token.actions.githubusercontent.com';
 export const GITLAB_ISSUER = 'https://gitlab.com';
 export const BUILDKITE_ISSUER = 'https://agent.buildkite.com';
@@ -125,7 +127,7 @@ export function trustProblem(t: TrustShape): string | null {
   return null;
 }
 
-export type TrustRow = TrustShape & { id: string; orgId: string; createdAt: Date };
+export type TrustRow = TrustShape & { id: string; orgId: string; createdAt: Date; scopes?: string[] };
 
 /** Does this trust admit these (verified) claims? Issuer is matched by the caller's lookup. */
 export function trustAdmits(t: TrustRow, claims: Record<string, unknown>): boolean {
@@ -172,8 +174,10 @@ export type Pick<T extends TrustRow> =
 /**
  * The trust a token logs in with. Matching trusts of more than one organization
  * are ambiguous unless `orgId` names one. Within an organization the most
- * specific trust wins, then the oldest, then the lowest id, so the answer never
- * depends on row order.
+ * specific trust wins, then one whose key is bound to an app (and of those one
+ * that only reads it), then the oldest, then the lowest id, so the answer never
+ * depends on row order. Without the second rule an old `*` trust would win over
+ * the one that was made later for one app. Other scopes are not compared.
  */
 export function pickTrust<T extends TrustRow>(trusts: T[], claims: Record<string, unknown>, orgId?: string): Pick<T> {
   let hits = trusts.filter((t) => trustAdmits(t, claims));
@@ -181,7 +185,9 @@ export function pickTrust<T extends TrustRow>(trusts: T[], claims: Record<string
   if (!hits.length) return { ok: false, code: 'no_matching_trust' };
   const orgs = [...new Set(hits.map((t) => t.orgId))];
   if (orgs.length > 1) return { ok: false, code: 'ambiguous_org', orgs };
+  const width = (t: T) => { const app = boundApp(t.scopes); return !app ? 2 : app.may === 'write' ? 1 : 0; };
   hits.sort((a, b) => specificity(b) - specificity(a)
+    || width(a) - width(b)
     || a.createdAt.getTime() - b.createdAt.getTime()
     || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
   return { ok: true, trust: hits[0] };

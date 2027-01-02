@@ -3969,7 +3969,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     signals: { type: 'array', items: { type: 'object', properties: {
       signal: { type: 'string', enum: ['logs', 'requests', 'samples'], description: '`samples`: CPU, memory and disk of the VMs.' },
       kept_days: { type: 'integer' }, kept_since: { type: 'string', format: 'date-time' },
-      stored: { type: 'object', properties: { app: TELEMETRY_AMOUNT, org: TELEMETRY_AMOUNT }, required: ['app', 'org'] },
+      stored: { type: 'object', description: '`org`: of all apps of the organization. Left out for an API key that is bound to this app.', properties: { app: TELEMETRY_AMOUNT, org: TELEMETRY_AMOUNT }, required: ['app'] },
       limit: { type: 'object', description: 'What one day may hold: of one app, and of all apps of the organization in this region.', properties: { app: TELEMETRY_AMOUNT, org: TELEMETRY_AMOUNT }, required: ['app', 'org'] },
       left_out: { type: 'array', description: 'What was not stored, the most bytes first.', items: { type: 'object', properties: {
         reason: { type: 'string', description: '`app_day`, `org_day`: over a limit of the day. Any other: there was no room for it at that moment.' },
