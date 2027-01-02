@@ -328,6 +328,29 @@ describe('a cron job', () => {
     await remove(a.id);
   });
 
+  dbTest('a leader whose clock is ahead of the database misses nothing that is due now', async () => {
+    const a = await live();
+    const id = await job(a.id);
+    setSystemTime(new Date(Date.now() + 3_600_000));
+    await cron.startDue();
+    setSystemTime();
+    expect((await runs(id)).map((r) => r.status)).toEqual(['running']);
+    await cron.driveRuns();
+    await remove(a.id);
+  });
+
+  dbTest('a run is charged to who asked for it, and one by the schedule to who made the job', async () => {
+    const a = await live();
+    const id = await job(a.id);
+    await pg`UPDATE app_crons SET created_by = 'user_made' WHERE id = ${id}`;
+    await beat();
+    await cron.runNow({ id, appId: a.id, orgId: rig.org, createdBy: 'user_made' } as any, 'user_asked');
+    await cron.driveRuns();
+    const vms = await pg`SELECT r.created_by, s.created_by AS vm FROM app_cron_runs r JOIN sandboxes s ON s.id = r.sandbox_id WHERE r.cron_id = ${id} ORDER BY r.id`;
+    expect(vms.map((v) => [v.created_by, v.vm])).toEqual([['user_made', 'user_made'], ['user_asked', 'user_asked']]);
+    await remove(a.id);
+  });
+
   dbTest('a run that is over does not wait for the place of one that still runs', async () => {
     const a = await live();
     const id = await job(a.id), long = await job(a.id);
@@ -555,24 +578,31 @@ describe('a cron job', () => {
         standIn();
         const id = await job(a.id);
         await letGo(id);
-        // The first asks how the command does, and hears nothing for a long time.
-        let asks = 0, hears: (e: End | Error) => void = () => {};
+        // Both ask how the command does, and the first hears only after the second has taken the run.
+        const hears: ((e: End | Error) => void)[] = [];
         cron.__setCronPlatformForTests({ cmdEnd: async () => {
-          if (asks++) return { exitCode: 0, timedOut: false, output: 'the second\n' };
-          const end = await new Promise<End | Error>((ok) => { hears = ok; });
+          const end = await new Promise<End | Error>((ok) => { hears.push(ok); });
           if (end instanceof Error) throw end;
           return end;
         } });
-        await pg`UPDATE app_cron_runs SET look_at = now() WHERE cron_id = ${id}`;
-        const first = cron.driveRuns();
-        await rig.until('the first to ask', async () => asks === 1);
-        await pg`UPDATE app_cron_runs SET look_at = now() WHERE cron_id = ${id}`;
-        await cron.driveRuns();
-        const done = (await runs(id))[0];
-        expect(done).toMatchObject({ status: 'succeeded', output: 'the second\n', look_at: null });
-        hears(late);
+        const takes = async (n: number) => {
+          await pg`UPDATE app_cron_runs SET look_at = now() WHERE cron_id = ${id}`;
+          const driving = cron.driveRuns();
+          await rig.until(`number ${n} to ask`, async () => hears.length === n);
+          return driving;
+        };
+        const first = takes(1);
+        await rig.until('the first to ask', async () => hears.length === 1);
+        const second = takes(2);
+        await rig.until('the second to ask', async () => hears.length === 2);
+        const held = (await runs(id))[0];
+        hears[0]!(late);
         await first;
-        expect((await runs(id))[0]).toEqual(done);
+        expect((await runs(id))[0]).toEqual(held);
+        expect(held.status).toBe('running');
+        hears[1]!({ exitCode: 0, timedOut: false, output: 'the second\n' });
+        await second;
+        expect((await runs(id))[0]).toMatchObject({ status: 'succeeded', output: 'the second\n', look_at: null });
       }
     } finally { standIn(); }
     await remove(a.id);
