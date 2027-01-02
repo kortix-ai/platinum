@@ -213,16 +213,32 @@ async function ask(app: AppRow, d: DeploymentRow, id: string): Promise<Answer> {
   return said.asked === false || !await on.vmAnswers(id) ? { ok: false, wrong: 'silent', detail: NOTHING_ANSWERS } : { ok: false, wrong: 'no_answer', detail: said.detail };
 }
 
-/** Whether that was since the app last started. A wake with its memory is no start. */
-const sinceStart = (at: Date | null, { started = null, remembers }: VmState, wakes = remembers === true): boolean => !!at && (started === null || wakes || at.getTime() >= started);
+/** Whether its last start was one from nothing. A wake with its memory is none; where its host does not say which, it goes on as it was. */
+const fromNothing = ({ started = null, remembers }: VmState): boolean => started !== null && remembers === false;
+/** Whether that was since the app last started. */
+const sinceStart = (at: Date | null, vm: VmState): boolean => !!at && (!fromNothing(vm) || at.getTime() >= vm.started!);
 /**
- * Whether what was written of a VM says that its app was well since it last started. One that sleeps was, but for one
- * that fell asleep before its first good answer: that one still has a bad answer, from before it woke.
+ * Whether what was written of a VM says that its app was well since it last started. One that sleeps or is on its way has
+ * that in `healthySince` (atRest). One that sleeps and has neither that nor a bad answer from before it woke was well too:
+ * a control plane from before this wrote it.
  */
 function wasWell(rt: VmRow, vm: VmState): boolean {
   return sinceStart(rt.healthySince, vm)
-    || (rt.health === 'sleeping' && vm.remembers !== false && (!rt.unhealthySince || sinceStart(rt.unhealthySince, vm, false)))
+    || (rt.health === 'sleeping' && !fromNothing(vm) && (!rt.unhealthySince || rt.unhealthySince.getTime() >= (vm.started ?? 0)))
     || (sinceStart(rt.unhealthySince, vm) && (rt.health === 'healthy' || (rt.health === 'unhealthy' && rt.detail !== HOST_LOST)));
+}
+
+/** What tells the next looks that its app was well in this start, whatever else is written of it. */
+const wellSince = (rt: VmRow, vm: VmState, now: Date): Date => (rt.healthySince && sinceStart(rt.healthySince, vm) ? rt.healthySince : new Date(vm.started ?? now));
+/**
+ * What is kept of a VM that is not asked, asleep, on its way or on a host that is lost: whether its app was well, and for
+ * how long it was bad. Only a start from nothing ends that, or a restart.
+ */
+function atRest(rt: Vm, vm: VmState, now: Date): { well: boolean; kept: Pick<VmPatch, 'healthySince'> & { unhealthySince: Date | null } } {
+  const well = !isRestarting(rt.restart) && wasWell(rt, vm);
+  // One that waits for its cold restart keeps its bad answer as it is: visitors go by it (well).
+  const since = rt.restart === 'cold' ? rt.unhealthySince : sinceStart(rt.unhealthySince, vm) ? unasked(rt, now.getTime()) : null;
+  return { well, kept: { healthySince: well ? wellSince(rt, vm, now) : null, unhealthySince: since } };
 }
 
 /**
@@ -230,10 +246,10 @@ function wasWell(rt: VmRow, vm: VmState): boolean {
  * not. With its memory it goes on as it was before, and without, it has given none yet. An app that is not well yet since
  * its start is at it from the moment it woke. Of one that was well nothing is known of then: it may have been well again.
  */
-function badSince(rt: VmRow, { started = null, remembers }: VmState, good: boolean, now: Date): Date | null {
-  const since = rt.unhealthySince;
+function badSince(rt: VmRow, vm: VmState, good: boolean, now: Date): Date | null {
+  const since = rt.unhealthySince, { started = null } = vm;
   if (!since || started === null || since.getTime() >= started) return since;
-  if (remembers === false) return null;
+  if (fromNothing(vm)) return null;
   // Moved once for each wake, at the first look since.
   if ((rt.checkedAt?.getTime() ?? 0) >= started) return since;
   // Never past the wake for one that starts: that tells it from an answer of this wake (wasWell).
@@ -262,8 +278,9 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
   if (isRestarting(rt.restart) && (await step(app, d, rt, vm, rows)).took) return;
   // The platform takes it off that host, from its backup or as failed (reconciler.ts), once there is room: nothing to ask or to do here.
   if (vm.state === 'running' && vm.hostLost) {
-    const now = clock();
-    await conclude(seen, { health: 'unhealthy', detail: HOST_LOST, checkedAt: now, unhealthySince: rt.unhealthySince ?? now, healthySince: null });
+    // Nor is it asked: for how long is not time it was bad. That it has a bad answer keeps visitors and releases off it.
+    const now = clock(), { kept } = atRest(rt, vm, now);
+    await conclude(seen, { health: 'unhealthy', detail: HOST_LOST, checkedAt: now, ...kept, unhealthySince: kept.unhealthySince ?? now });
     return;
   }
   if (vm.state === 'running') {
@@ -280,7 +297,7 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
     // Bad since before it last woke, and not well yet: it is still at that start, and has what is left of its time.
     const bad = badSince(rt, vm, good, now), startedAt = !good && bad && started !== null ? Math.min(bad.getTime(), started) : started;
     if (answer.ok === null) {
-      await conclude(seen, { health: 'unknown', detail: storable(answer.detail, d), restart, checkedAt: now, ...notAsked(rt, startedAt !== started, now), ...(started !== null && good ? { healthySince: rt.healthySince ?? new Date(started) } : {}) });
+      await conclude(seen, { health: 'unknown', detail: storable(answer.detail, d), restart, checkedAt: now, ...notAsked(rt, startedAt !== started, now), healthySince: good ? wellSince(rt, vm, now) : null });
       return;
     }
     if (answer.ok) {
@@ -289,16 +306,16 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
       const said = await conclude(seen, { health: 'healthy', detail: null, restart: restart === 'cold' ? restart : null, checkedAt: now, healthySince: since, unhealthySince: null, ...(settled ? { restarts: 0, nextRestartAt: null } : {}) });
       if (said && rt.health === 'sleeping') platformLine(app, `${id}:${now.getTime()}`, { what: 'awake' }, { vm: id, release: d.seq });
       // Down for as long as a recovery takes to begin, and up for the first time since.
-      if (said && rt.restarts > 0 && rt.health !== 'healthy' && rt.healthySince === null) platformLine(app, `${rt.id}:${now.getTime()}`, { what: 'recovered' }, { vm: id, release: d.seq });
+      if (said && rt.restarts > 0 && rt.health !== 'healthy' && (rt.healthySince === null || rt.unhealthySince !== null)) platformLine(app, `${rt.id}:${now.getTime()}`, { what: 'recovered' }, { vm: id, release: d.seq });
       return;
     }
     const detail = answer.wrong === 'silent' ? NOTHING_ANSWERS : storable(answer.detail, d);
     const since = bad ?? now;
     const starting = startedAt !== null && !good && now.getTime() - startedAt < limitMs;
     const sick = lost || answer.sure || (!starting && now.getTime() - since.getTime() >= HEALTH.unhealthyMs);
-    // One bad answer is not an outage: it reads unhealthy once it has lasted. Well before this start says nothing of it.
-    const health = sick ? 'unhealthy' : starting && rt.health === 'healthy' ? 'unknown' : rt.health;
-    const wasGood = started !== null && good && health === 'unknown' ? rt.healthySince : null;
+    // One bad answer is not an outage: it reads unhealthy once it has lasted. Well or sick before this start says nothing of it.
+    const health = sick ? 'unhealthy' : starting && rt.health !== 'sleeping' ? 'unknown' : rt.health;
+    const wasGood = good && health !== 'healthy' && health !== 'unhealthy' ? wellSince(rt, vm, now) : null;
     if (!await conclude(seen, { health, detail: stillSaid(rt.detail, detail), restart, checkedAt: now, unhealthySince: since, healthySince: wasGood })) return;
     if (sick) await recover(seen, d, now, async () => {
       let r = await meanwhile(() => stopCold(app, d, id, 'up'));
@@ -309,17 +326,20 @@ async function checkVm(app: AppRow, d: DeploymentRow, at: Vm, rows: VmRow[], clo
     }, 'restart', answer.wrong, detail);
     return;
   }
-  const now = clock(), away = leftBehind(app, d, vm);
+  const now = clock(), away = leftBehind(app, d, vm), { well: good, kept } = atRest(rt, vm, now);
+  // What is written of one that sleeps holds until it runs, unless it started without its memory since.
+  const sleeps = rt.health === 'sleeping' && sinceStart(rt.checkedAt ?? now, vm);
   if (MOVING.includes(vm.state) && !away) {
-    await conclude(seen, { health: 'unknown', detail: isRestarting(rt.restart) ? null : `the VM is ${vm.state}`, checkedAt: now, ...notAsked(rt, !wasWell(rt, vm), now) });
+    if (sleeps && !isRestarting(rt.restart)) return;
+    await conclude(seen, { health: 'unknown', detail: isRestarting(rt.restart) ? null : `the VM is ${vm.state}`, checkedAt: now, ...kept });
     return;
   }
   // Asleep: stopped for idleness, with its memory. The next request wakes it,
   // and the monitor must not. A cold restart's stop is not sleep. Nor is it for one that no request can wake: its host
   // is lost, and all there was of it.
   if (vm.state === 'stopped' && sleepMinutesOf(app) > 0 && !isRestarting(rt.restart) && !(away && !await on.wakesElsewhere(id))) {
-    // Written once as it falls asleep, not on every look at a sleeping app.
-    if (rt.health !== 'sleeping' && await conclude(seen, { health: 'sleeping', detail: SLEEPING, checkedAt: now, unhealthySince: wasWell(rt, vm) ? null : unasked(rt, now.getTime()), healthySince: null })) {
+    // Written once as it falls asleep, not on every look at a sleeping app. One that was not well has a bad answer, which tells it.
+    if (!sleeps && await conclude(seen, { health: 'sleeping', detail: SLEEPING, checkedAt: now, ...kept, ...(good ? {} : { unhealthySince: kept.unhealthySince ?? now }) }) && rt.health !== 'sleeping') {
       platformLine(app, `${id}:${now.getTime()}`, { what: 'asleep', minutes: sleepMinutesOf(app) }, { vm: id, release: d.seq });
     }
     return;

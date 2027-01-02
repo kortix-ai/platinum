@@ -24,6 +24,10 @@ const limit = (id: string, start: number | null, release: number | null) => pg`U
 const kept = async (id: string) => { const a = await rig.app(id); return [a.start_timeout_minutes, a.release_timeout_minutes]; };
 const remove = async (id: string) => { await rig.call('DELETE', `/${id}`); await rig.settled(id, 30_000); };
 
+/** Its VM starts without its memory, as its host says it, `ms` from now. */
+const fromNothing = (vm: string, ms = 0) => pg`UPDATE sandboxes SET started_at = now() + ${`${ms} milliseconds`}::interval, metadata = COALESCE(metadata, '{}'::jsonb)
+  || jsonb_build_object('last_start', jsonb_build_object('restore', 'disk_only', 'ram_restored', false, 'at', now() + ${`${ms} milliseconds`}::interval)) WHERE id = ${vm}`;
+
 dbTest('a release that may take longer to start is waited for that long, and one that says nothing the usual time', async () => {
   const a = await rig.create('web:slow', 'quick');
   await rig.ended(a.d);
@@ -68,7 +72,7 @@ dbTest('a VM that starts again has that time as well, the usual one where the ap
     await limit(a.id, minutes, null);
     const d = await rig.ended(await rig.deploy(a.id, 'web:again'));
     await rig.settled(a.id);
-    await pg`UPDATE sandboxes SET started_at = now() WHERE id = ${d.sandbox_id}`;
+    await fromNothing(d.sandbox_id);
     rig.answers.set('again', { status: 503 });
     await look(0);
     await look(sickAt - 5_000);
@@ -98,8 +102,8 @@ dbTest('one that is not asked over HTTP has that time as well, but a program tha
     const live = await rig.ended(d), vm = live.sandbox_id as string;
     expect(live.status).toBe('live');
     await rig.settled(a.id);
-    // Its VM starts again, and it is not well yet.
-    await pg`UPDATE sandboxes SET started_at = now() WHERE id = ${vm}`;
+    // Its VM starts again, from nothing, and it is not well yet.
+    await fromNothing(vm);
     rig.inside = failing;
     for (const ms of [0, 200_000]) await monitorPass(new Date(Date.now() + ms));
     expect(await stops(vm)).toBe(0);
@@ -132,7 +136,7 @@ dbTest('that time ends with its first good answer: an app that crashes after tha
       rig.answers.clear();
       await running();
       // Its clock is ahead of the database's by `at`: so is the start.
-      await pg`UPDATE sandboxes SET started_at = now() + ${`${at} milliseconds`}::interval WHERE id = ${d.sandbox_id}`;
+      await fromNothing(d.sandbox_id, at);
       if (start === 'answers') await look(10);
     }
     const had = (await now()).restarts;
@@ -237,6 +241,7 @@ dbTest('an app that was well and answers badly is restarted after a minute of th
     ['not seen, nor looked at for long after', null, false, 1, 600, 60],
     // 50 s of it before the sleep: ten more are enough.
     ['bad for 50 s before', null, false, 6, 1, 10],
+    ['seen, bad for 50 s before', null, true, 6, 1, 10],
   ] as const) {
     await limit(a.id, minutes, null);
     await pg`UPDATE app_deployments SET config = CASE WHEN ${minutes}::int IS NULL THEN config - 'start_timeout_minutes' ELSE config || jsonb_build_object('start_timeout_minutes', ${minutes}::int) END WHERE id = ${a.d}`;
@@ -260,6 +265,81 @@ dbTest('an app that was well and answers badly is restarted after a minute of th
   }
   await remove(a.id);
 });
+
+dbTest('whatever its VM goes through, a well app is restarted after a minute of bad answers, one that starts after its time to start, and only a start from nothing begins anew', async () => {
+  const { monitorPass, __setMonitorPlatformForTests } = await import('./monitor');
+  const { platform } = await import('./platform');
+  const a = await rig.create('web:walk', 'walk', { sleep_after_minutes: 5 });
+  await rig.ended(a.d);
+  await rig.settled(a.id);
+  await pg`UPDATE app_deployments SET config = config || '{"start_timeout_minutes": 5}'::jsonb WHERE id = ${a.d}`;
+  const minute = 60_000;
+  // What a look finds of the VM, each a minute after the one before. `off`: for an hour there is no look.
+  type Step = 'asleep' | 'off' | 'bad' | 'silent' | 'lost' | 'stopping' | 'starting' | 'resuming' | 'restoring' | 'migrating' | 'archiving' | 'unarchiving' | 'memory' | 'cold' | 'unsaid';
+  // Seconds awake, from the last step on, until it is restarted: [was well, was bad for 50 s, was sick, was at its start for 100 s of 300].
+  const warm = [60, 10, 0, 210], anew = [300, 300, 300, 300];
+  const table: [string, Step[], number[]][] = [
+    ['runs on', [], [60, 10, 10, 200]],
+    ['seen asleep', ['asleep', 'memory'], warm],
+    ['seen on its way up', ['asleep', 'starting', 'memory'], warm],
+    ['resumed', ['asleep', 'resuming', 'memory'], warm],
+    ['seen all the way', ['stopping', 'asleep', 'starting', 'memory'], warm],
+    ['only seen on its way', ['stopping', 'starting', 'memory'], warm],
+    ['only seen on its way up', ['off', 'starting', 'memory'], warm],
+    ['archived meanwhile', ['asleep', 'archiving', 'unarchiving', 'starting', 'memory'], warm],
+    ['not seen asleep', ['off', 'memory'], warm],
+    ['asleep twice', ['asleep', 'starting', 'memory', 'asleep', 'starting', 'memory'], warm],
+    ['cold, seen asleep', ['asleep', 'cold'], anew],
+    ['cold, seen all the way', ['stopping', 'asleep', 'starting', 'cold'], anew],
+    ['cold, not seen', ['off', 'cold'], anew],
+    ['cold, then asleep before any look', ['asleep', 'cold', 'asleep', 'memory'], anew],
+    ['cold, not asked, then asleep', ['asleep', 'cold', 'silent', 'asleep', 'starting', 'memory'], anew],
+    ['moved to another host from its disk', ['lost', 'restoring', 'cold'], anew],
+    ['moved with its memory', ['lost', 'restoring', 'memory'], warm],
+    ['moved while it runs', ['migrating'], [60, 10, 0, 140]],
+    ['its host is back', ['lost', 'lost'], [60, 10, 0, 80]],
+    ['its host does not say, seen asleep', ['asleep', 'starting', 'unsaid'], warm],
+    ['its host does not say, not seen asleep', ['off', 'unsaid'], warm],
+  ];
+  const got: typeof table = [];
+  let vm: Record<string, unknown> = {}, silent = false;
+  __setMonitorPlatformForTests({ probe: async () => (silent ? { kind: 'unreachable', detail: 'no way there' } : { kind: 'answered', status: 503 }) as any, vmState: async (id) => ({ ...await platform.vmState(id), ...vm }) as any, askToEnd: async () => true, stopVm: async () => ({ status: 200, body: {}, retryAfterS: null }) as any });
+  try {
+    for (const [what, steps] of table) {
+      const took: number[] = [];
+      for (const was of ['well', 'bad', 'sick', 'starts'] as const) {
+        const t0 = Date.now() + 1e9;
+        let now = t0;
+        const look = (ms = 0) => monitorPass(new Date(now += ms));
+        const restarts = async () => (await pg`SELECT restarts FROM app_runtime WHERE app_id = ${a.id}`)[0]!.restarts as number;
+        vm = { state: 'running', started: t0 - (was === 'starts' ? 0 : 24 * 60 * minute), remembers: false, hostLost: false };
+        await pg`UPDATE app_runtime SET health = ${was === 'starts' ? 'unknown' : 'healthy'}, healthy_since = ${was === 'starts' ? null : new Date(t0 - 60 * minute)}, unhealthy_since = NULL, checked_at = ${new Date(t0)}, detail = NULL, restarts = 0, next_restart_at = NULL WHERE app_id = ${a.id}`;
+        // Bad from 10 s on, until 60 or 100 s.
+        if (was !== 'well') for (let n = 0; n < (was === 'starts' ? 10 : 6); n++) await look(10_000);
+        // One that has no recovery left, or waits for the next.
+        if (was === 'sick') await pg`UPDATE app_runtime SET health = 'unhealthy', healthy_since = NULL, unhealthy_since = ${new Date(now - 5 * minute)} WHERE app_id = ${a.id}`;
+        for (const step of steps) {
+          now += minute;
+          if (step === 'off') now += 60 * minute;
+          else if (step === 'asleep') { vm = { ...vm, state: 'stopped' }; await look(); }
+          else if (step === 'lost') { vm = { ...vm, hostLost: true }; await look(); vm = { ...vm, hostLost: false }; }
+          else if (step === 'memory' || step === 'cold' || step === 'unsaid') vm = { ...vm, state: 'running', started: now, remembers: step === 'unsaid' ? undefined : step === 'memory' };
+          else if (step === 'silent') { silent = true; await look(); silent = false; }
+          else { vm = { ...vm, state: step }; await look(); vm = { ...vm, state: 'running' }; }
+        }
+        const from = now;
+        if (was === 'well' || steps.length) await look(100);
+        const first = was === 'well' ? now : from;
+        while (!await restarts() && now - from < 20 * minute) await look(10_000);
+        took.push(Math.floor((now - first) / 10_000) * 10);
+      }
+      got.push([what, steps, took]);
+    }
+  } finally { __setMonitorPlatformForTests(null); }
+  expect(got.map(([what, , took]) => [what, ...took])).toEqual(table.map(([what, , want]) => [what, ...want]));
+  await pg`UPDATE app_runtime SET detail = NULL, restarts = 0, next_restart_at = NULL WHERE app_id = ${a.id}`;
+  await remove(a.id);
+}, 120_000);
 
 dbTest('its last health check is asked for as its time ends: a good answer to that one goes live, and none is asked later', async () => {
   const a = await rig.create('web:last', 'last');
