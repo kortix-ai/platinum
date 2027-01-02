@@ -36,7 +36,7 @@ import { mapSegmentRaw, parseImageJson, parseIndexRoot, parseMapSegment, recipeP
 import { forgetPacks } from './chunks';
 import { reapRecipeBundles, volBundleReapIO } from './bundles';
 import { dispatchMerge, flushPendingCommitJson, onMergeCommandFailed } from './commits';
-import { mountKey, notifyVol, subimageKey } from './events';
+import { headKey as headEvent, mountKey, notifyVol, subimageKey } from './events';
 import { departingWaits, driveSubimageFallbacks, markHostMountsLost, parkArchivedSandboxMounts, subimageDerives, syncSubimageServed } from './mounts';
 import type { AskHost } from './rootVolume';
 import { optionalMountStats } from './optionalMounts';
@@ -2449,13 +2449,26 @@ async function parkArchivedSandboxMountsHourly(): Promise<void> {
  * A mount left 'unmounting' or 'pulling' by a command that ended without
  * telling it: the command reaper failed it past its visibility timeout (an
  * agent restart, a host that went quiet), and nothing else moves the row.
+ * The row names its detach (a Drive's carries no mountId), but not its pull.
  * It stayed in that state for good, counted toward the sandbox's mount cap,
  * and blocked the volume's delete. The device is still attached as far as
  * anyone knows, so it goes back to mounted; a detach keeps its commandId, so
  * the host's late 'unmounted' report (or the next stop's) still ends it.
  */
 async function settleStuckMountCommands(): Promise<void> {
+  // Not when the detach is done: the volume is out of the guest, and only the
+  // write that follows the completion is missing (this process ended between
+  // the two). Given back, the row read mounted for good: a completion ends no
+  // mounted row (hostApi.ts DETACH_ENDS_FROM). One statement, so a detach that
+  // ends meanwhile is not taken for one that failed.
   const rows = await db.execute(sql`
+    WITH ended AS (
+      UPDATE volume_mounts m SET state = 'unmounted', unmounted_at = now(), updated_at = now(), dirty_bytes = 0, error = NULL
+        FROM host_commands d
+       WHERE m.unmounted_at IS NULL AND m.state = 'unmounting' AND m.updated_at < now() - interval '2 minutes'
+         AND d.id = m.command_id AND d.host_id = m.host_id AND d.op IN ('volume.unmount', 'volume.share.detach') AND d.status = 'done'
+      RETURNING m.id, m.volume_id),
+    back AS (
     UPDATE volume_mounts m SET state = 'mounted', updated_at = now(),
            error = CASE m.state WHEN 'unmounting' THEN 'the detach did not finish; detach again' ELSE 'the pull did not finish; pull again' END
      WHERE m.unmounted_at IS NULL AND m.state IN ('unmounting', 'pulling')
@@ -2463,10 +2476,15 @@ async function settleStuckMountCommands(): Promise<void> {
        AND NOT EXISTS (
          SELECT 1 FROM host_commands c
           WHERE c.sandbox_id = m.sandbox_id AND c.op IN ('volume.unmount', 'volume.pull', 'volume.share.detach')
-            AND c.status IN ('pending', 'in_progress') AND c.payload->>'mountId' = m.id)
-    RETURNING m.id
-  `) as Array<{ id: string }>;
-  for (const r of rows) notifyVol(mountKey(r.id));
+            AND c.status IN ('pending', 'in_progress') AND (c.id = m.command_id OR c.payload->>'mountId' = m.id))
+       AND NOT EXISTS (SELECT 1 FROM ended WHERE ended.id = m.id)
+    RETURNING m.id)
+    SELECT id, volume_id AS "volumeId" FROM ended UNION ALL SELECT id, NULL FROM back
+  `) as Array<{ id: string; volumeId: string | null }>;
+  for (const r of rows) {
+    notifyVol(mountKey(r.id));
+    if (r.volumeId) notifyVol(headEvent(r.volumeId));
+  }
 }
 
 /**
