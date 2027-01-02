@@ -2196,10 +2196,13 @@ func (g volGuestFS) remove(ctx context.Context, p string, dir bool) error {
 		return err
 	}
 	if !r.OK && !strings.Contains(r.Error, "no such file") {
-		return errors.New(r.Error)
+		return fmt.Errorf("%w: %s", errVolGuestKept, r.Error)
 	}
 	return nil
 }
+
+// errVolGuestKept is the guest's own answer that it did not remove a path.
+var errVolGuestKept = errors.New("not removed")
 
 func (g volGuestFS) mkdir(ctx context.Context, p string, e *volimg.Entry) error {
 	r, err := g.call(ctx, volGuestFileReq{Op: "mkdir", Path: g.abs(p), Mode: volGuestMode(e.Mode)}, nil, 10*time.Second)
@@ -2530,14 +2533,15 @@ func volDropDirTimes(changes []volimg.Change, remade map[string]bool) []volimg.C
 // (vol_logapply.go). A commit between a removal and its record (one no hold
 // stops: a pause or stop, the stale reap's, an explicit one, or the next
 // after a host agent killed in between) read it as this mount's own delete,
-// and the change log sent it on as one. A removal the batch refuses leaves
-// a record the guest's own change of the path settles.
+// and the change log sent it on as one. The record of a removal the batch
+// refuses is taken back (volRefused).
 func volSyncRemoveFiles(ctx context.Context, dels []volimg.Change, fileDels []volGuardOp,
 	record func(context.Context, []vold.AdoptEntry) error,
 	guarded func(context.Context, []volGuardOp) ([]volGuardResult, error)) (applied, kept, again int, err error) {
 	if len(fileDels) == 0 {
 		return 0, 0, 0, nil
 	}
+	var gone []vold.AdoptEntry
 	if record != nil {
 		delVid := map[string]string{}
 		for _, ch := range dels {
@@ -2545,7 +2549,6 @@ func volSyncRemoveFiles(ctx context.Context, dels []volimg.Change, fileDels []vo
 				delVid[ch.Path] = volimg.VidString(ch.B.Vid)
 			}
 		}
-		gone := make([]vold.AdoptEntry, 0, len(fileDels))
 		for _, op := range fileDels {
 			if v, ok := delVid[op.path]; ok {
 				gone = append(gone, vold.AdoptEntry{Path: op.path, Vid: v, Gone: true})
@@ -2559,17 +2562,40 @@ func volSyncRemoveFiles(ctx context.Context, dels []volimg.Change, fileDels []vo
 	if err != nil {
 		return 0, 0, 0, err
 	}
-	for _, r := range res {
+	refused := map[string]bool{}
+	for i, r := range res {
 		switch {
 		case r.done:
 			applied++
+			continue
 		case r.again:
 			again++
 		default:
 			kept++
 		}
+		refused[fileDels[i].path] = true
 	}
+	volRefused(ctx, record, gone, refused)
 	return applied, kept, again, nil
+}
+
+// volRefused takes back the records of the removals that the guest answered it
+// did not make: when a program removes such a path later, that is this mount's
+// own delete. A removal without an answer may have been made, and keeps its
+// record: the next commit then leaves the file on the volume.
+func volRefused(ctx context.Context, record func(context.Context, []vold.AdoptEntry) error, gone []vold.AdoptEntry, refused map[string]bool) {
+	var back []vold.AdoptEntry
+	for _, a := range gone {
+		if a.Gone && refused[a.Path] {
+			back = append(back, vold.AdoptEntry{Path: a.Path, Vid: a.Vid, Gone: true, Refused: true})
+		}
+	}
+	if len(back) == 0 {
+		return
+	}
+	if err := record(ctx, back); err != nil {
+		log.Printf("[host-agent] take back the records of %d removals the guest refused: %v", len(back), err)
+	}
 }
 
 // volSyncRemoveDirs removes the folders (and links) head deleted, a chunk
@@ -2580,7 +2606,7 @@ func volSyncRemoveFiles(ctx context.Context, dels []volimg.Change, fileDels []vo
 // remove the folder another writer had made again since. decide says
 // whether a path goes (drop), or stays as the guest's newer work (keep); a
 // removal the guest refuses (a folder that gained files here) is kept, and
-// its record settles with the guest's own change of the path.
+// its record taken back (volRefused).
 func volSyncRemoveDirs(ctx context.Context, dels []volimg.Change, decide func(volimg.Change) (drop, keep bool),
 	record func(context.Context, []vold.AdoptEntry) error, rm func(context.Context, volimg.Change) error,
 	yield func()) (applied, kept int, err error) {
@@ -2600,8 +2626,8 @@ func volSyncRemoveDirs(ctx context.Context, dels []volimg.Change, decide func(vo
 		if len(chunk) == 0 {
 			continue
 		}
+		var gone []vold.AdoptEntry
 		if record != nil {
-			gone := make([]vold.AdoptEntry, 0, len(chunk))
 			for _, ch := range chunk {
 				if ch.B != nil {
 					gone = append(gone, vold.AdoptEntry{Path: ch.Path, Vid: volimg.VidString(ch.B.Vid), Gone: true})
@@ -2611,13 +2637,16 @@ func volSyncRemoveDirs(ctx context.Context, dels []volimg.Change, decide func(vo
 				return applied, kept, fmt.Errorf("sync: adopt: %w", err)
 			}
 		}
+		refused := map[string]bool{}
 		for _, ch := range chunk {
-			if rm(ctx, ch) != nil {
+			if err := rm(ctx, ch); err != nil {
 				kept++
+				refused[ch.Path] = errors.Is(err, errVolGuestKept)
 				continue
 			}
 			applied++
 		}
+		volRefused(ctx, record, gone, refused)
 	}
 	return applied, kept, nil
 }

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"slices"
 	"sort"
 	"sync/atomic"
 	"syscall"
@@ -310,19 +311,14 @@ func (x volIndexer) build(ctx, outer context.Context, r vold.IndexReq) (res vold
 		ChangedPaths: stats.ChangedPaths, DeletedPaths: stats.DeletedPaths}
 	if base != nil {
 		res.ForeignOnly, res.FoldersOnly = volForeignOnly(ctx, base, ops, r.CommitID, r.Adopt, r.Drive)
+		res.ForeignRemoved = volForeignRemoved(ops, r.Adopt)
 	}
 	res.Unchanged = base != nil && len(ops) == 0 && len(removed) == 0
 	if r.Files {
 		res.Files = volChangedFiles(ops)
 	}
 	if r.DriveLog {
-		gone := map[string]bool{}
-		for _, a := range r.Adopt {
-			if a.Gone {
-				gone[a.Path] = true
-			}
-		}
-		res.LogChanges = volLogChanges(ctx, base, volIgnoreOps(ops, volIgnoreOfImage(ctx, fs, r.Image)), r.CommitID, gone)
+		res.LogChanges = volLogChanges(ctx, base, volIgnoreOps(ops, volIgnoreOfImage(ctx, fs, r.Image)), r.CommitID, volGone(r.Adopt))
 		volLogInline(ctx, r.Image, ops, res.LogChanges)
 	}
 	if r.NoUpload {
@@ -569,7 +565,10 @@ func (a *volAdopter) op(op volimg.EntryOp) {
 	if len(a.byPath) == 0 {
 		return
 	}
-	path := op.Path
+	// A file that only reads like a record's path settles nothing: the removal
+	// that the record is of can be in a later save. What a sync brings has the
+	// record's name as it is.
+	path := volimg.RecordPath(op.Path)
 	if op.Entry != nil {
 		path = op.Entry.Path
 	}
@@ -725,13 +724,7 @@ func volAdoptMatches(e *volimg.Entry, a vold.AdoptEntry) bool {
 // (a lone writer stays on the fast path). A git-mode merge can bring such a
 // folder back where head removed it, so it is not foreign-only there.
 func volForeignOnly(ctx context.Context, base *volimg.Index, ops []volimg.EntryOp, commitID string, adopt []vold.AdoptEntry, drive bool) (foreignOnly, foldersOnly bool) {
-	own := volimg.VidOf(commitID)
-	gone := map[string]bool{}
-	for _, a := range adopt {
-		if a.Gone {
-			gone[a.Path] = true
-		}
-	}
+	own, gone := volimg.VidOf(commitID), volGone(adopt)
 	foreignPut := map[string]bool{}
 	for _, op := range ops {
 		if !op.Del && op.Entry != nil && op.Entry.Vid != own && op.Entry.Type != volimg.TypeDir {
@@ -771,6 +764,71 @@ func volForeignOnly(ctx context.Context, base *volimg.Index, ops []volimg.EntryO
 		return true, true
 	}
 	return false, false
+}
+
+// volGone are the paths whose removal is recorded as head's.
+func volGone(adopt []vold.AdoptEntry) map[string]bool {
+	gone := map[string]bool{}
+	for _, a := range adopt {
+		if a.Gone {
+			gone[a.Path] = true
+		}
+	}
+	return gone
+}
+
+// volForeignRemovedBytes bounds the names of volForeignRemoved: they ride in
+// the commit's stats to its merge job. A var for the tests.
+var volForeignRemovedBytes = 64 << 10
+
+// volForeignRemoved names the removals in a commit's delta that are recorded as
+// head's (see volimg.ForeignRemoved), by the path a record has
+// (volimg.RecordPath). With more than volForeignRemovedBytes of names it is "/",
+// every removal of the commit: a file that the mount itself deleted then comes
+// back with the next sync, while a removal of head's that is not named can take
+// a restored file from the volume.
+func volForeignRemoved(ops []volimg.EntryOp, adopt []vold.AdoptEntry) []string {
+	gone := volGone(adopt)
+	if len(gone) == 0 {
+		return nil
+	}
+	var paths []string
+	mixed := map[string]bool{} // folders the mount removed something in itself
+	for _, op := range ops {
+		if !op.Del {
+			continue
+		}
+		p := volimg.RecordPath(op.Path)
+		if gone[p] {
+			paths = append(paths, p)
+			continue
+		}
+		for d := p; d != "" && !mixed[d]; d = volimg.ParentOf(d) {
+			mixed[d] = true
+		}
+	}
+	slices.Sort(paths)
+	paths = slices.Compact(paths)
+	var out []string
+	whole := map[string]bool{}
+	size := 0
+next:
+	for _, p := range paths {
+		for d := volimg.ParentOf(p); d != ""; d = volimg.ParentOf(d) {
+			if whole[d] {
+				continue next
+			}
+		}
+		if !mixed[p] {
+			whole[p] = true
+			p += "/"
+		}
+		if size += len(p) + 4; size > volForeignRemovedBytes {
+			return []string{"/"}
+		}
+		out = append(out, p)
+	}
+	return out
 }
 
 // volChangedFiles lists the regular files an index delta writes, with their

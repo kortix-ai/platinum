@@ -7,6 +7,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"strconv"
 	"sync"
 	"testing"
 	"time"
@@ -104,26 +105,33 @@ func TestRemovedCopyIsCarried(t *testing.T) {
 		}
 	})
 
-	t.Run("commit with data", func(t *testing.T) {
-		m, cp, _ := newFastMount(t, 8*BlockSize, false)
-		m.d.cfg.Index = goneIndex{fakeIndex{pageBytes: 64}}
-		g := &syncGuest{fakeGuest: fakeGuest{caps: []string{GuestCap, GuestSyncCap}}}
-		m.d.cfg.Guest = g
-		m.Adopt([]AdoptEntry{rec("q")})
-		m.Placed([]AdoptEntry{rec("q")})
-		g.onSync = func() {
-			if err := m.writeAt(ctx, bytes.Repeat([]byte{'x'}, 4096), BlockSize); err != nil {
-				t.Error(err)
+	for _, sub := range []string{"", "a"} {
+		t.Run("commit with data, sub_path "+strconv.Quote(sub), func(t *testing.T) {
+			m, cp, _ := newFastMount(t, 8*BlockSize, false)
+			m.st.SubPath = sub
+			m.d.cfg.Index = goneIndex{fakeIndex{pageBytes: 64}}
+			g := &syncGuest{fakeGuest: fakeGuest{caps: []string{GuestCap, GuestSyncCap}}}
+			m.d.cfg.Guest = g
+			m.Adopt([]AdoptEntry{rec("q")})
+			m.Placed([]AdoptEntry{rec("q")})
+			write := func() {
+				if err := m.writeAt(ctx, bytes.Repeat([]byte{'x'}, 4096), BlockSize); err != nil {
+					t.Error(err)
+				}
 			}
-		}
-		if _, err := m.runCommit(ctx, CommitOpts{Reason: "background"}); err != nil {
-			t.Fatal(err)
-		}
-		reqs := submitted(cp)
-		if len(reqs) != 1 || len(reqs[0].Stats.RemovedCopies) != 1 || reqs[0].Stats.RemovedCopies[0].Path != "q" || reqs[0].ForeignOnly {
-			t.Fatalf("commits %+v", reqs)
-		}
-	})
+			if g.onSync = write; sub != "" {
+				g.onSync = nil // no commit looks behind a clean device there
+				write()
+			}
+			if _, err := m.runCommit(ctx, CommitOpts{Reason: "background"}); err != nil {
+				t.Fatal(err)
+			}
+			reqs := submitted(cp)
+			if len(reqs) != 1 || len(reqs[0].Stats.RemovedCopies) != 1 || reqs[0].Stats.RemovedCopies[0].Path != "q" || reqs[0].ForeignOnly {
+				t.Fatalf("commits %+v", reqs)
+			}
+		})
+	}
 
 	t.Run("placed record survives a restart", func(t *testing.T) {
 		m := newTestMount(t, 4*BlockSize)

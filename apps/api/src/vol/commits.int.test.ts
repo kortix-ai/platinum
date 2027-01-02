@@ -7,6 +7,7 @@
 // writer's own side commit; and a template's guest caps come only from a boot
 // of the template's own bytes, with a negative that expires.
 import { afterAll, beforeAll, expect } from 'bun:test';
+import { readFileSync } from 'node:fs';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { newCommitId, newMergeJobId, newMountId, newVolumeId } from './paths';
@@ -606,6 +607,28 @@ dbTest('a merge batch that changes nothing finishes its jobs and leaves head whe
   expect(await completeMerge(hostId, body)).toEqual({ headCommitId: v.head, seq: 1 });
 });
 
+dbTest('a sub_path mount\'s commit carries its removed copies to the merge, never foreign-only', async () => {
+  const { submitCommit } = await import('./commits');
+  const v = await volume();
+  await pg`UPDATE volumes SET sync_mode = 'drive' WHERE id = ${v.id}`;
+  const mount = newMountId(), id = newCommitId();
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, mount_path, sub_path, generation, base_commit_id, mounted_commit_id, state)
+           VALUES (${mount}, ${v.id}, ${orgId}, ${'sbx_' + mount.slice(3)}, '/data', 'docs', 1, ${v.head}, ${v.head}, 'mounted')`;
+  // One of the head it was given, and one it never had (dropped).
+  const removed = [{ path: 'a.txt', vid: v.head.slice(3) }];
+  const r = await submitCommit({ volumeId: v.id, commitId: id, baseCommitId: v.head, mountId: mount, subPath: 'docs', imageSha: sha('8'), indexSha: sha('9'),
+    sizeBytes: 1073741824, logicalBytes: 0, fileCount: 0, authorKind: 'sandbox', foreignOnly: true,
+    stats: { removed_copies: [...removed, { path: 'b.txt', vid: newCommitId().slice(3) }] } });
+  expect(r.outcome).toBe('queued');
+  let sent: any;
+  for (let i = 0; i < 50 && !sent; i++) {
+    const rows = await pg`SELECT payload FROM host_commands WHERE op = 'volume.gateway.merge' AND payload->>'volumeId' = ${v.id}`;
+    sent = rows[0]?.payload.jobs.find((j: any) => j.side.commitId === id);
+    if (!sent) await Bun.sleep(20);
+  }
+  expect([sent.subPath, sent.removed]).toEqual(['docs', removed]);
+});
+
 dbTest('a commit carrying removed copies is merged even with the base\'s image, never foreign-only, and the job names them', async () => {
   const { submitCommit } = await import('./commits');
   const v = await volume();
@@ -647,6 +670,67 @@ dbTest('a commit carrying removed copies is merged even with the base\'s image, 
   const r2 = await submitCommit({ ...same, volumeId: v2.id, baseCommitId: v2.head, mountId: null,
     imageSha: sha(v2.head.slice(-1)), indexSha: sha('e'), commitId: newCommitId(), stats: { removed_copies: removed } });
   expect(r2.outcome).toBe('noop');
+});
+
+// What a drive commit's stats say and its image cannot show: the removals that
+// are not its mount's own, and the copies it removed before a commit held them.
+// A commit sent again after its merge failed is a new row without those stats,
+// so its job names what the commits it stands for said. The cases are shared
+// with the host, whose saves say this and whose gateway merges these jobs
+// (cmd/host-agent/vol_foreign_removed_test.go).
+dbTest('the merge job of a drive commit names what its image cannot show, also after a failed merge', async () => {
+  const { dispatchMerge } = await import('./commits');
+  type Job = { side: { commitId: string }; base: { commitId: string }; removed?: unknown; foreignRemoved?: unknown; ownCommits?: unknown; resubmitOf?: unknown };
+  type Case = { name: string; saves: Array<{ id: string; base: string; merge: string; stats: Record<string, unknown> }>; jobs: Job[] };
+  const file = readFileSync(new URL('./testdata/foreignRemoved.json', import.meta.url), 'utf8');
+  const says = (j: Job) => ({ side: j.side.commitId, base: j.base.commitId, removed: j.removed, foreignRemoved: j.foreignRemoved, ownCommits: j.ownCommits, resubmitOf: j.resubmitOf });
+  const tpl = await makeTemplate(pg);
+  templatesMade.push(tpl);
+  const sbx = await makeSandbox(pg, { orgId, templateId: tpl, hostId });
+  sandboxesMade.push(sbx);
+  for (const mode of ['drive', 'git']) {
+    for (const [n, shared] of (JSON.parse(file) as Case[]).entries()) {
+      const v = await volume();
+      await pg`UPDATE volumes SET sync_mode = ${mode} WHERE id = ${v.id}`;
+      const ids = new Map([[shared.saves[0]!.base, v.head]]);
+      for (const s of shared.saves) ids.set(s.id, newCommitId());
+      const c = JSON.parse(JSON.stringify(shared).replace(/vc_\w{26}/g, (id) => ids.get(id)!)) as Case;
+      const mountId = newMountId();
+      await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
+               VALUES (${mountId}, ${v.id}, ${orgId}, ${sbx}, ${hostId}, ${`/${mode}${n}`}, 1, ${v.head}, ${v.head}, 'mounted')`;
+      for (const s of c.saves) {
+        await commit(v.id, { id: s.id, baseId: s.base, mountId, stats: s.stats });
+        await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state, attempts, finished_at)
+                 VALUES (${newMergeJobId()}, ${v.id}, ${s.id}, ${s.merge}, ${s.merge === 'failed' ? 5 : 0}, ${s.merge === 'pending' ? null : new Date()})`;
+      }
+      const cmd = await dispatchMerge(v.id);
+      const [row] = await pg`SELECT payload FROM host_commands WHERE id = ${cmd}`;
+      const want = c.jobs.map((j) => (mode === 'drive' ? j : { ...j, removed: undefined, foreignRemoved: undefined }));
+      expect({ name: c.name, mode, jobs: (row!.payload as any).jobs.map(says) }).toEqual({ name: c.name, mode, jobs: want.map(says) });
+    }
+  }
+});
+
+dbTest('a commit sent again names every removal that is not its mount\'s own, or all of them when there are too many', async () => {
+  const { ownCommitsOf } = await import('./commits');
+  const { db } = await import('../db/client');
+  const named = async (stats: Array<Record<string, unknown>>) => {
+    const v = await volume();
+    const mountId = newMountId(), origin = newCommitId(), side = newCommitId();
+    for (const [i, s] of stats.entries()) await commit(v.id, { id: i ? newCommitId() : origin, baseId: v.head, mountId, stats: s });
+    await commit(v.id, { id: side, baseId: v.head, mountId, stats: { resubmit_of: origin } });
+    const [r] = await pg`SELECT * FROM volume_commits WHERE id = ${side}`;
+    return (await ownCommitsOf(db as any, v.id, [{ ...r, mountId, createdAt: r!.created_at } as any])).get(side)!.foreignRemoved;
+  };
+  expect(await named([{ foreign_removed: ['a/f', 7] }, {}, { foreign_removed: ['a/f', 'b/'] }])).toEqual(['a/f', 'b/']);
+  expect(await named([{}, {}])).toEqual([]);
+  const long = (c: string) => Array.from({ length: 40 }, (_, i) => `${c}${i}/`.padStart(1000, 'x'));
+  expect(await named([{ foreign_removed: long('a') }])).toHaveLength(40);
+  expect(await named([{ foreign_removed: long('a') }, { foreign_removed: long('b') }])).toEqual(['/']);
+  // The same names again and again are no more names, until there is too much to read.
+  expect(await named(Array.from({ length: 5 }, () => ({ foreign_removed: long('a') })))).toHaveLength(40);
+  expect(await named(Array.from({ length: 9 }, () => ({ foreign_removed: long('a') })))).toEqual(['/']);
+  expect(await named([{ foreign_removed: ['a/f'] }, { foreign_removed: ['/'] }])).toEqual(['/']);
 });
 
 dbTest('a merge that died with the gateway\'s agent goes back to the FIFO at the next heartbeat, nobody charged', async () => {
@@ -831,8 +915,8 @@ dbTest('ownCommitsOf answers every resubmitted side of a batch in one statement,
   const rows = await pg`SELECT * FROM volume_commits WHERE id IN (${ra}, ${rb}, ${plain})`;
   const rec = (id: string) => { const r = rows.find((x: any) => x.id === id)!; return { ...r, id, mountId: r.mount_id, stats: r.stats, createdAt: r.created_at } as any; };
   const own = await ownCommitsOf(db as any, v.id, [rec(ra), rec(rb), rec(plain)]);
-  expect(own.get(ra)).toEqual({ ids: [oa, a1], resubmitOf: oa, dirtyBlocks: 7, changedPaths: 3 });
-  expect(own.get(rb)).toEqual({ ids: [], dirtyBlocks: 5, changedPaths: 0 });
+  expect(own.get(ra)).toEqual({ ids: [oa, a1], resubmitOf: oa, dirtyBlocks: 7, changedPaths: 3, removedCopies: [], foreignRemoved: [] });
+  expect(own.get(rb)).toEqual({ ids: [], dirtyBlocks: 5, changedPaths: 0, removedCopies: [], foreignRemoved: [] });
   expect(own.has(plain)).toBe(false);
   // The same answer asked one side at a time.
   expect((await ownCommitsOf(db as any, v.id, [rec(ra)])).get(ra)).toEqual(own.get(ra)!);

@@ -266,12 +266,15 @@ func TestMergeFoldStopsAtADatabaseThatASyncTouched(t *testing.T) {
 	type save struct {
 		writes, copies, gone []string
 		removed              string
+		foreign              bool // the save says that what is gone is not its own removal
 	}
 	own := save{writes: []string{db, wal}}
 	for name, saves := range map[string][]save{
 		"a copy":               {{copies: []string{db, wal}}, own},
 		"a copy of a journal":  {own, {copies: []string{journal}}},
 		"a journal it took":    {{writes: []string{db, journal}}, {copies: []string{db}, gone: []string{journal}}},
+		"a log it took":        {{writes: []string{db}}, {gone: []string{wal}, foreign: true}},
+		"a log it took first":  {{gone: []string{wal}, foreign: true}, {writes: []string{db}}},
 		"a removed file":       {own, {writes: []string{db}, removed: journal}},
 		"a removed file first": {{writes: []string{db}, removed: journal}, own},
 	} {
@@ -296,6 +299,9 @@ func TestMergeFoldStopsAtADatabaseThatASyncTouched(t *testing.T) {
 			for prev, i := head, 0; i < len(saves); i++ {
 				side := make(prev, saves[i])
 				jobs = append(jobs, driveJob(fmt.Sprint("a", i), "mA", side, prev, i > 0))
+				if saves[i].foreign {
+					jobs[i].ForeignRemoved = saves[i].gone
+				}
 				if p := saves[i].removed; p != "" {
 					jobs[i].Removed = []RemovedCopyJSON{{Path: p, Vid: volimg.VidString(theirs)}}
 				}

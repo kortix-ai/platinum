@@ -30,6 +30,8 @@ type settleRig struct {
 	head func(w http.ResponseWriter, r *http.Request, waitMs int)
 	// info, when set, changes what the daemon says of the mount.
 	info func(mi *vold.MountInfo)
+	// posted, when set, sees each request to the daemon first.
+	posted func(r *http.Request)
 	// hold, when set, answers a hold first (true: answered).
 	hold func(w http.ResponseWriter, r *http.Request, holdMs int64) bool
 	// adopt, when set, runs before the daemon answers that it recorded copies.
@@ -46,6 +48,9 @@ func newSettleRig(t *testing.T, sbx, mount string, driveLog bool) *settleRig {
 	}
 	srv := &http.Server{Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if rig.posted != nil {
+			rig.posted(r)
+		}
 		switch {
 		case r.Method == http.MethodGet && strings.HasPrefix(r.URL.Path, "/v1/mounts/"+mount):
 			mi := vold.MountInfo{MountPath: "/mnt/drive", VolumeID: "vol_settle", OrgID: "org_settle", Drive: true}

@@ -374,6 +374,31 @@ function removedCopiesOf(stats: unknown): Array<{ path: string; vid: string }> {
   return out;
 }
 
+/** Most text the foreign removals of one merge job may name: what the host allows one commit. */
+const FOREIGN_REMOVED_BYTES = 64 << 10;
+
+/**
+ * The removals in a drive mount's commits that are not its own: a sync or the
+ * change log made them (stats.foreign_removed, from the host). Each goes to the
+ * merge, which leaves the path as head has it. Too many to name are "/", every
+ * removal: a file the mount itself deleted then comes back once, while one left
+ * unnamed could take a restored file from the volume.
+ */
+function foreignRemovedOf(stats: unknown[]): string[] {
+  const out = new Set<string>();
+  let size = 0;
+  for (const s of stats) {
+    const list = (s as Record<string, unknown> | null | undefined)?.foreign_removed;
+    for (const p of Array.isArray(list) ? list : []) {
+      if (p === '/') return ['/'];
+      if (typeof p !== 'string' || out.has(p)) continue;
+      if ((size += p.length + 4) > FOREIGN_REMOVED_BYTES) return ['/'];
+      out.add(p);
+    }
+  }
+  return [...out];
+}
+
 type SubmitResult = {
   outcome: 'fast' | 'queued' | 'noop'; headCommitId: string; seq?: number; mergeJobId?: string; commitId: string;
   /**
@@ -685,6 +710,8 @@ export async function givenRemovedCopies(tx: Tx, volumeId: string, mountId: stri
   if (rest.length && given.driveLogReadSeq != null) {
     // Versions the change log handed this writer: a row at the path with
     // that version, at or before its read mark (volume_drive_log_path_idx).
+    // The log's paths are the volume's, and a sub_path mount's are not: the
+    // log is never applied to one (fanOutLogApply), so it has nothing here.
     const logged = await tx.execute(sql`
       SELECT DISTINCT l.path, l.vid FROM volume_drive_log l
         JOIN jsonb_to_recordset(${JSON.stringify(rest)}::jsonb) AS t(path text, vid text) ON l.path = t.path AND l.vid = t.vid
@@ -1005,7 +1032,7 @@ export async function submitCommit(argsIn: SubmitArgs): Promise<SubmitResult> {
     const given = args.mountId && !root && !ended ? await givenOf(tx, vol.id, args.mountId, args.generation, args.hostId, givenRead) : null;
     // Copies the mount removed before any of its commits indexed them, kept
     // only where the mount could have held that version (givenRemovedCopies).
-    let removed = subPath === '' ? removedCopiesOf(args.stats) : [];
+    let removed = removedCopiesOf(args.stats);
     if (removed.length && args.mountId) {
       const f = await givenRemovedCopies(tx, vol.id, args.mountId, given, removed);
       removed = f.kept;
@@ -1475,10 +1502,12 @@ export async function dispatchMerge(volumeId: string): Promise<string | null> {
       // second and later commits): its image is the derived subtree, not the
       // whole volume. Said here so the gateway never has to guess from content.
       const baseSide = !base.onHead && !!side.mountId && base.mountId === side.mountId;
-      const removed = vol.syncMode === 'drive' && !j.subPath ? removedCopiesOf(side.stats) : [];
+      const removed = vol.syncMode === 'drive' ? mine?.removedCopies ?? removedCopiesOf(side.stats) : [];
+      const foreignRemoved = vol.syncMode === 'drive' ? mine?.foreignRemoved ?? foreignRemovedOf([side.stats]) : [];
       const ownCommits = mine?.ids ?? [];
       payloadJobs.push({ jobId: j.id, side: refOf(side), base: refOf(base), baseSide, subPath: j.subPath, author, keepBoth: vol.syncMode === 'drive',
         ...(given && given.id !== base.id ? { given: refOf(given) } : {}), ...(removed.length ? { removed } : {}),
+        ...(foreignRemoved.length ? { foreignRemoved } : {}),
         ...(ownCommits.length ? { ownCommits } : {}), ...(mine?.resubmitOf ? { resubmitOf: mine.resubmitOf } : {}) });
     }
     if (!payloadJobs.length) return null;
@@ -1535,6 +1564,8 @@ type OwnCommits = {
   overflow?: boolean;
   /** The changes the side carries, summed over itself and ids (the merge's size). */
   dirtyBlocks: number; changedPaths: number;
+  /** What the side's changes do not show, as the commits it stands for said it (see removedCopiesOf, foreignRemovedOf). */
+  removedCopies: Array<{ path: string; vid: string }>; foreignRemoved: string[];
 };
 
 /** A commit's stats.resubmit_of, when it is a commit id. */
@@ -1564,6 +1595,14 @@ function statNum(stats: unknown, k: string): number {
  * changed since. Only sides that carry resubmit_of are looked at; any other
  * side's own vid is its commit id. One bounded query per resubmission, oldest
  * first; more than MAX_OWN_COMMITS is reported (overflow), never truncated.
+ *
+ * The side's stats say nothing else, so what those commits named goes with it. The
+ * removals that are not the mount's own come from every commit since the origin,
+ * a merged one too: against the origin's base they are the side's changes again.
+ * The copies removed before a commit held them come from the own commits alone:
+ * a merge has taken the others from head, and a restore may have brought them back.
+ * The names of thousands of commits are not sent over under the lock: past a few
+ * times what one job may name, the statement says "/".
  */
 export async function ownCommitsOf(tx: Tx, volumeId: string, sides: CommitRecord[]): Promise<Map<string, OwnCommits>> {
   const out = new Map<string, OwnCommits>();
@@ -1571,7 +1610,8 @@ export async function ownCommitsOf(tx: Tx, volumeId: string, sides: CommitRecord
   for (const side of sides) {
     const origin = resubmitOf(side.stats);
     if (!origin || !side.mountId || origin === side.id) continue;
-    out.set(side.id, { ids: [], dirtyBlocks: statNum(side.stats, 'dirty_blocks'), changedPaths: statNum(side.stats, 'changed_paths') });
+    out.set(side.id, { ids: [], dirtyBlocks: statNum(side.stats, 'dirty_blocks'), changedPaths: statNum(side.stats, 'changed_paths'),
+      removedCopies: removedCopiesOf(side.stats), foreignRemoved: foreignRemovedOf([side.stats]) });
     asked.push({ side, origin, upper: new Date(new Date(side.createdAt).getTime() + 1).toISOString() });
   }
   if (!asked.length) return out;
@@ -1582,31 +1622,39 @@ export async function ownCommitsOf(tx: Tx, volumeId: string, sides: CommitRecord
   // lower bound is the origin's time at millisecond precision, as it was read
   // in JS before.
   const list = (xs: string[]) => sql`string_to_array(${xs.join(',')}::text, ',')`;
+  type OwnRow = { side_id: string; id: string; own: boolean; stats: unknown; foreign_removed: unknown };
   const rows = await tx.execute(sql`
-    SELECT x.side_id, c.id, c.stats
+    SELECT x.side_id, c.id, c.own, CASE WHEN NOT c.own THEN '{}'::jsonb WHEN jsonb_typeof(c.stats) = 'object' THEN c.stats - 'foreign_removed' ELSE c.stats END AS stats,
+           CASE WHEN sum(octet_length((c.stats->'foreign_removed')::text)) OVER
+                  (PARTITION BY x.ord ORDER BY c.own DESC, c.created_at, c.id ROWS UNBOUNDED PRECEDING) > ${4 * FOREIGN_REMOVED_BYTES}
+                THEN '["/"]'::jsonb ELSE c.stats->'foreign_removed' END AS foreign_removed
       FROM unnest(${list(asked.map((a) => a.side.id))}, ${list(asked.map((a) => a.origin))},
                   ${list(asked.map((a) => a.side.mountId!))}, ${list(asked.map((a) => a.upper))}::timestamptz[])
            WITH ORDINALITY AS x(side_id, origin, mount_id, upper, ord)
       JOIN volume_commits o ON o.id = x.origin AND o.volume_id = ${volumeId} AND o.mount_id = x.mount_id
      CROSS JOIN LATERAL (
-       SELECT c.id, c.stats, c.created_at FROM volume_commits c
+       SELECT c.id, c.stats, c.created_at, m.own FROM volume_commits c
+        CROSS JOIN LATERAL (SELECT NOT c.on_head
+          AND NOT EXISTS (SELECT 1 FROM volume_merge_jobs j WHERE j.side_commit_id = c.id AND j.state = 'done') AS own) m
         WHERE c.volume_id = ${volumeId} AND c.mount_id = x.mount_id AND c.id <> x.side_id
           AND c.created_at >= date_trunc('milliseconds', o.created_at)
           AND c.created_at < x.upper
-          AND NOT c.on_head
-          AND NOT EXISTS (SELECT 1 FROM volume_merge_jobs j WHERE j.side_commit_id = c.id AND j.state = 'done')
-        ORDER BY (c.id = x.origin) DESC, c.created_at, c.id
+          AND (m.own OR jsonb_exists(c.stats, 'foreign_removed'))
+        ORDER BY m.own DESC, (c.id = x.origin) DESC, c.created_at, c.id
         LIMIT ${MAX_OWN_COMMITS + 1}) c
-     ORDER BY x.ord, (c.id = x.origin) DESC, c.created_at, c.id`) as Array<{ side_id: string; id: string; stats: unknown }>;
-  const bySide = new Map<string, Array<{ id: string; stats: unknown }>>();
+     ORDER BY x.ord, c.own DESC, (c.id = x.origin) DESC, c.created_at, c.id`) as unknown as OwnRow[];
+  const bySide = new Map<string, OwnRow[]>();
   for (const r of rows) {
     const l = bySide.get(r.side_id);
     if (l) l.push(r); else bySide.set(r.side_id, [r]);
   }
   for (const { side, origin } of asked) {
     const res = out.get(side.id)!;
-    const mine = bySide.get(side.id) ?? [];
+    const all = bySide.get(side.id) ?? [], mine = all.filter((r) => r.own);
     if (mine.length > MAX_OWN_COMMITS) { res.overflow = true; continue; }
+    // Cut short, the list may lack a name: then none of the removals counts.
+    res.foreignRemoved = all.length > MAX_OWN_COMMITS ? ['/'] : foreignRemovedOf([side.stats, ...all]);
+    res.removedCopies = [...res.removedCopies, ...mine.flatMap((r) => removedCopiesOf(r.stats))].slice(0, REMOVED_COPIES_MAX);
     for (const r of mine) {
       res.ids.push(r.id);
       res.dirtyBlocks += statNum(r.stats, 'dirty_blocks');

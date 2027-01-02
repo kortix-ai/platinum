@@ -308,6 +308,9 @@ func indexResultBytes(res IndexResult) int64 {
 	for _, r := range res.Removed {
 		n += int64(len(r.Path)+len(r.Vid)) + 32
 	}
+	for _, p := range res.ForeignRemoved {
+		n += int64(len(p)) + 16
+	}
 	return n
 }
 
