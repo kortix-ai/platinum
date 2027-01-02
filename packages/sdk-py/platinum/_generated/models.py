@@ -99,7 +99,7 @@ class App(BaseModel):
     id: str
     slug: str
     name: str | None
-    changes_not_deployed: bool | None = Field(None, description='An edit of the app or of the project waits for its next release. Not in the list of projects.')
+    changes_not_deployed: bool | None = Field(None, description='An edit of the app or of the project waits for its next release. A changed time limit alone does not count. Not in the list of projects.')
 
 
 class AppProject(BaseModel):
