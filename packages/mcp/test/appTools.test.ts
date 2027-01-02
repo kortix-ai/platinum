@@ -5,7 +5,7 @@
 // reflected error answers).
 import { describe, expect, it } from 'bun:test';
 import type { Client } from '@modelcontextprotocol/sdk/client/index.js';
-import { Platinum } from '@platinum-dev/sdk';
+import { AppDeploymentNotLiveError, Platinum } from '@platinum-dev/sdk';
 import { callTool, connectServer, routeMock, type Route } from './helpers.js';
 import { ALL_PERMISSIONS, ALL_TOOLSETS, type Permission } from '../src/server.js';
 import { MAX_TEXT_BYTES } from '../src/output.js';
@@ -43,6 +43,8 @@ const detail = (over: Record<string, unknown> = {}) => app({
   ...over,
 });
 const ref = { id: 'dpl_3', seq: 3, status: 'queued' };
+/** Its release `d` as it ended, which a tool that waits reads by its id. */
+const endedAs = (d: Record<string, unknown>, id = AID): Route => ({ method: 'GET', path: `/v1/apps/${id}/deployments/${d.id}`, respond: () => ({ json: d }) });
 async function connect(routes: Route[], permissions: Permission[] = [...ALL_PERMISSIONS]) {
   const m = routeMock(routes);
   const c = await connectServer(pt(m.fetch), { permissions, toolsets: ['apps'] });
@@ -140,14 +142,14 @@ describe('app tools: environment', () => {
     await close();
   });
 
-  it('a waited app_env is an error for every release state but live, though the API answered 200, and says which', async () => {
+  it('a waited app_env is an error for every release state but live, and says which', async () => {
     const cases: Array<[string, string]> = [
       ['failed', 'it failed'], ['cancelled', 'it was cancelled'], ['superseded', 'a newer release replaced it first'],
-      ['building', 'it was still building when the wait ended'], ['checking', 'it was still checking when the wait ended'],
     ];
     for (const [status, says] of cases) {
       const { client, close } = await connect([
-        { method: 'PATCH', path: `/v1/apps/${AID}`, respond: () => ({ json: app({ redeployed: true, deployment: { id: 'dpl_3', seq: 3, status, error: `boom ${SECRET}` } }) }) },
+        { method: 'PATCH', path: `/v1/apps/${AID}`, respond: () => ({ json: app({ redeploy_queued: true, deployment: ref }) }) },
+        endedAs({ ...ref, status, errorMessage: `boom ${SECRET}` }),
       ]);
       const r = await callTool(client, 'app_env', { app_id: AID, set: { MODE: PLAIN }, wait: true });
       expect(r.isError).toBe(true);
@@ -157,8 +159,10 @@ describe('app tools: environment', () => {
       await close();
     }
     const { client, close } = await connect([
-      { method: 'PATCH', path: `/v1/apps/${AID}`, respond: () => ({ json: app({ redeployed: true, deployment: { id: 'dpl_3', seq: 3, status: 'live', error: null } }) }) },
+      { method: 'PATCH', path: `/v1/apps/${AID}`, respond: () => ({ json: app({ redeploy_queued: true, deployment: ref }) }) },
+      endedAs({ ...ref, status: 'live', errorMessage: null }),
     ]);
+    expect(appError(new AppDeploymentNotLiveError({ ...ref, status: 'building' }, null), AID).text).toContain('Release 3 (dpl_3) did not go live: it was still building when the wait ended');
     const ok = await callTool(client, 'app_env', { app_id: AID, set: { MODE: PLAIN }, wait: true });
     expect(ok.isError).toBeFalsy();
     expect((ok.structuredContent as any).deployment).toEqual({ id: 'dpl_3', seq: 3, status: 'live' });
@@ -315,16 +319,16 @@ describe('app tools: errors by code, never the API text', () => {
     await close();
   });
 
-  it('a waited deploy the API answers 502 names the release and its log, with the app id, and no error text', async () => {
-    const failed = { id: 'dpl_3', seq: 3, status: 'failed' };
-    const { client, close } = await connect([
-      // queued() in the API: the release's ref and its error at the top, and the ref again under deployment.
-      { method: 'POST', path: `/v1/apps/${AID}/deploy`, respond: () => ({ status: 502, json: { ...failed, error: `health check failed ${SECRET}`, deployment: failed } }) },
+  it('a waited deploy that failed names the release and its log, with the app id, and no error text', async () => {
+    const { m, client, close } = await connect([
+      { method: 'POST', path: `/v1/apps/${AID}/deploy`, respond: () => ({ status: 202, json: { queued: true, deployment: ref } }) },
+      endedAs({ ...ref, status: 'failed', errorMessage: `health check failed ${SECRET}` }),
     ]);
     const r = await callTool(client, 'app_deploy', { app_id: AID, wait: true });
     expect(r.isError).toBe(true);
     expect(r.text).toContain('Release 3 (dpl_3) did not go live: it failed');
     expect(r.text).toContain(`app_logs { app_id: "${AID}", deployment_id: "dpl_3" }`);
+    expect(m.calls.map((c) => [c.method, c.query.wait_for_state])).toEqual([['POST', undefined], ['GET', undefined]]);
     expect(leaks(r)).toEqual([]);
     await close();
   });
@@ -362,9 +366,9 @@ describe('app tools: errors by code, never the API text', () => {
 
 describe('app tools: a first release that fails, and SDK refusals', () => {
   it('a waited create that did not go live carries the new app id in its hint', async () => {
-    const failed = { id: 'dpl_1', seq: 1, status: 'failed' };
     const { client, close } = await connect([
-      { method: 'POST', path: '/v1/apps', respond: () => ({ status: 502, json: app({ id: 'app_new', deployment: { ...failed, error: SECRET } }) }) },
+      { method: 'POST', path: '/v1/apps', respond: () => ({ status: 201, json: app({ id: 'app_new', deployment: { id: 'dpl_1', seq: 1, status: 'queued' } }) }) },
+      endedAs({ id: 'dpl_1', seq: 1, status: 'failed', errorMessage: SECRET }, 'app_new'),
     ]);
     const r = await callTool(client, 'app_deploy', { slug: 'web', port: 3000, source: { kind: 'image', image: 'nginx:1.27' }, wait: true });
     expect(r.isError).toBe(true);
@@ -397,7 +401,8 @@ describe('app tools: a first release that fails, and SDK refusals', () => {
 describe('app tools: deploy', () => {
   it('app_deploy without app_id creates the app with every setting and waits when asked', async () => {
     const { m, client, close } = await connect([
-      { method: 'POST', path: '/v1/apps', respond: () => ({ status: 201, json: app({ runtime_env: { TOKEN: { secret: true } }, deployment: { id: 'dpl_1', seq: 1, status: 'live', error: null } }) }) },
+      { method: 'POST', path: '/v1/apps', respond: () => ({ status: 201, json: app({ runtime_env: { TOKEN: { secret: true } }, deployment: { id: 'dpl_1', seq: 1, status: 'queued' } }) }) },
+      endedAs({ id: 'dpl_1', seq: 1, status: 'live', errorMessage: null }),
     ]);
     const r = await callTool(client, 'app_deploy', {
       slug: 'web', port: 3000, source: { kind: 'image', image: 'nginx:1.27' },
@@ -405,7 +410,7 @@ describe('app tools: deploy', () => {
       access_mode: 'token', access_secret: SECRET, wait: true,
     });
     expect(r.isError).toBeFalsy();
-    expect(m.calls[0].query.wait_for_state).toBe('live');
+    expect(m.calls.filter((c) => c.method !== 'GET').length).toBe(1);
     expect(m.calls[0].body).toEqual({
       slug: 'web', port: 3000, source: { kind: 'image', image: 'nginx:1.27' },
       runtime_env: { TOKEN: { value: SECRET, secret: true } }, sleep_after_minutes: 1440, health_allow_auth: true, auto_deploy: false,

@@ -28,6 +28,7 @@ MARKERS = (
     "Release command",
     "Start command",
     "Health command",
+    "A new time limit counts from the next deploy.",
     '"Use port "',
     "Whoever can open the app can open this address too.",
     "Search everything kept",

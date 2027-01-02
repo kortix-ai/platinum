@@ -46,7 +46,8 @@ describe('app tools: the release command', () => {
         { method: 'POST', path: `/v1/apps/${AID}/stop`, respond: () => ({ json: { id: AID, op: 'stop', state: 'stopped', sandbox: null, ...ran } }) },
         { method: 'POST', path: `/v1/apps/${AID}/rollback`, respond: () => ({ status: 202, json: { queued: true, rolling_back_to: 1, deployment: ref, ...ran } }) },
         { method: 'DELETE', path: `/v1/apps/${AID}`, respond: () => ({ json: { id: AID, state: 'deleted', ...ran } }) },
-        { method: 'POST', path: `/v1/apps/${AID}/deploy`, respond: () => { const d = { id: 'dpl_3', seq: 3, status: 'failed', ...ran }; return { status: 502, json: { ...d, error: 'x', deployment: d } }; } },
+        { method: 'POST', path: `/v1/apps/${AID}/deploy`, respond: () => ({ status: 202, json: { queued: true, deployment: ref } }) },
+        { method: 'GET', path: `/v1/apps/${AID}/deployments/${ref.id}`, respond: () => ({ json: { ...ref, status: 'failed', errorMessage: 'x', ...ran } }) },
       ]);
       for (const [tool, args] of [['app_lifecycle', { action: 'stop' }], ['app_rollback', {}], ['app_delete', {}], ['app_deploy', { wait: true }]] as const) {
         const r = await callTool(client, tool, { app_id: AID, ...args });

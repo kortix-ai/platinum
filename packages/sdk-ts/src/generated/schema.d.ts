@@ -3268,7 +3268,7 @@ export interface components {
                 id: string;
                 slug: string;
                 name: string | null;
-                /** @description An edit of the app or of the project waits for its next release. Not in the list of projects. */
+                /** @description An edit of the app or of the project waits for its next release. A changed time limit alone does not count. Not in the list of projects. */
                 changes_not_deployed?: boolean;
             }[];
             /** Format: date-time */
@@ -8641,7 +8641,7 @@ export interface operations {
                         slug: string;
                         /** @description The project that it is in; null: none. */
                         project_id: string | null;
-                        /** @description An edit of the app or of its project waits for its next release. */
+                        /** @description An edit of the app or of its project waits for its next release. A changed time limit alone does not count. */
                         changes_not_deployed: boolean;
                         /** @description What each VM of its next release gets: its own cpu, ramMb and diskGb, and the platform's usual size for each of them that is null. Null for a static site, which has no VM. */
                         size: {

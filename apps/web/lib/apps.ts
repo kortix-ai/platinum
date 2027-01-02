@@ -63,6 +63,9 @@ export type App = {
   start_cmd?: string[] | null;
   /** Run in the app to see whether it is well, in place of `healthPath`. null: none. With neither it is well while its program runs. An API that cannot set it leaves it out. */
   health_cmd?: string[] | null;
+  /** Minutes the app may take to start, and its release command to run. null: the usual time. An API that cannot set them leaves them out. */
+  start_timeout_minutes?: number | null;
+  release_timeout_minutes?: number | null;
   /** Its ports beside `port`, by name, at most one, and the address of each. An API that cannot set one leaves them out. */
   ports?: Record<string, number>; port_urls?: Record<string, string>;
   /** The VMs that serve it now. `detail`: why one is unhealthy, which can be what the app printed. An older API leaves either out. */
@@ -426,6 +429,16 @@ export function cmdProblem(what: string, cmd?: string[] | null): string | null {
   if (cmd?.some((w) => w.length > 4096)) return `Keep ${cmd[0] === 'sh' && cmd[1] === '-c' ? '' : 'each word of '}the ${what} command under 4,096 characters.`;
   return new TextEncoder().encode(cmd?.join('')).length > 16 * 1024 ? `Keep the ${what} command under 16 KiB in all.` : null;
 }
+/** Each time limit in minutes: its field in the API, the usual one and the most there is (LIMITS in the API's apps/limits.ts). */
+export const TIME_LIMITS = [
+  { field: 'start_timeout_minutes', label: 'Minutes to start', usual: 3, max: 15 },
+  { field: 'release_timeout_minutes', label: 'Minutes for the release command', usual: 5, max: 30 },
+] as const;
+export type TimeLimit = (typeof TIME_LIMITS)[number];
+/** Held as typed; empty is the usual one. */
+export type LimitForm = Record<TimeLimit['field'], string>;
+export const limitForm = (a: Pick<App, TimeLimit['field']> = {}): LimitForm => ({ start_timeout_minutes: String(a.start_timeout_minutes ?? ''), release_timeout_minutes: String(a.release_timeout_minutes ?? '') });
+export const limitProblem = (v: string, { usual, max }: TimeLimit): string | null => (v === '' || (/^\d+$/.test(v) && +v >= 1 && +v <= max) ? null : `Enter whole minutes from 1 to ${max}, or nothing for ${usual}.`);
 /** Said when a deploy was ended after its release command had been sent (`release_cmd_may_have_run`). */
 export const RELEASE_MAY_HAVE_RUN = 'The cancelled deployment’s release command may already have run.';
 

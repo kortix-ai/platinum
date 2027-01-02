@@ -1,0 +1,264 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-time-limits",
+  "pr": 5618,
+  "commit": "40966444e7409216fefd17657c97dd82d330dbf2",
+  "claim": "The owner of an app sets how long it may take to start (1 to 15 min) and its release command may run (1 to 30 min), and it has its time to start at every start, not only on a deploy.",
+  "metrics": [
+    {
+      "name": "starts after its program was killed, of an app that needs 150 s and has no limit set",
+      "unit": "starts",
+      "before": 2,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "A script over the public API on 1 January 2027: a control plane and a real host agent of their own in a throwaway machine, nginx behind a sleep of 150 s, its program killed with pkill. Before: the control plane of 06bc8f3077. After: that of bc8bbe95be"
+    },
+    {
+      "name": "time until that app was well again after its program was killed",
+      "unit": "s",
+      "before": 364,
+      "after": 239,
+      "n": 1,
+      "where": "local",
+      "source": "The same two runs"
+    },
+    {
+      "name": "starts after its program was killed, of an app that needs 100 s and has no limit set; then well for 100 s",
+      "unit": "starts",
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "A script over the public API on 1 January 2027: a control plane and a real host agent of their own in a throwaway machine, nginx behind a sleep of 100 s, its program killed with pkill. At commit 7b75412b52; its deploy went live after 113 s, and it was well 194 s after the kill"
+    },
+    {
+      "name": "starts after its program was killed, of an app that needs 240 s with a limit of 6 minutes; then well for 100 s",
+      "unit": "starts",
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "A script over the public API on 1 January 2027: a control plane and a real host agent of their own in a throwaway machine, nginx behind a sleep of 240 s, its program killed with pkill. At commit 7b75412b52; its deploy went live after 251 s, and it was well 325 s after the kill"
+    },
+    {
+      "name": "restarts of an app that needs 100 s, woken without the memory of its VM and asleep once more on the way",
+      "unit": "restarts",
+      "before": 1,
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "The same rig; the VM was stopped with POST /v1/sandboxes/:id/stop and memory discard, and its host reported the start as one without memory. Before: commit bc8bbe95be, well after 189 s. After: commit 7b75412b52, well after 110 s"
+    },
+    {
+      "name": "status of a waited deploy whose build fails after 45 s, as curl -f reads it",
+      "unit": "HTTP status",
+      "after": 502,
+      "n": 3,
+      "where": "local",
+      "source": "At commit 1fecb95a21, 1 January 2027: a control plane of its own with a stand-in host whose builds take as long as said. curl -f on ?wait_for_state=live: a deploy straight to the server, one through a proxy with the 90 s limit of infra/caddy/Caddyfile, and a create. Each 502 after 46 to 47 s, exit 22"
+    },
+    {
+      "name": "how long waitForLive of the TypeScript SDK followed a release to live, through the proxy that cuts at 90 s",
+      "unit": "s",
+      "after": 123.4,
+      "n": 1,
+      "where": "local",
+      "source": "At commit 1fecb95a21, 1 January 2027: a control plane of its own with a stand-in host whose builds take as long as said. In Node 22: a create whose build takes 110 s. One POST, 28 reads of the release, one of the app. A held request on the same path got 504 at 90.0 s. A release that failed after 45 s threw AppDeploymentNotLiveError (502, release_not_live) at 48.3 s"
+    },
+    {
+      "name": "how long the server held a silent waited deploy that came without a body",
+      "unit": "s",
+      "before": 60,
+      "after": 400,
+      "n": 1,
+      "where": "local",
+      "source": "curl -X POST straight to the server. Before, 06bc8f3077: cut by the server at 59.8 s. After, 1fecb95a21: still open when curl gave up at 400 s, twice. One whose build took 300 s was answered 200 at 301.8 s"
+    },
+    {
+      "name": "time from the wake to a restart, of a well app with one bad answer before a sleep that the monitor did not see",
+      "unit": "s",
+      "before": 5,
+      "after": 55,
+      "n": 1,
+      "where": "local",
+      "source": "A script over the public API on 2 January 2027: a control plane at d4cee0b9aa and a real host agent of their own in a throwaway machine, nginx in a VM that sleeps and wakes. The monitor made no pass from before the sleep of 150 s until after the wake. It had answered badly for 12 s before it slept, and did so after. Before: the control plane of main 77b64e608c"
+    },
+    {
+      "name": "restarts of that app when it is well again 25 s after the monitor looks at it",
+      "unit": "restarts",
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "A script over the public API on 2 January 2027: a control plane at d4cee0b9aa and a real host agent of their own in a throwaway machine, nginx in a VM that sleeps and wakes. The same run"
+    },
+    {
+      "name": "time from the wake to a restart, of a well app with one bad answer before a sleep that the monitor saw",
+      "unit": "s",
+      "before": 68,
+      "after": 68,
+      "n": 1,
+      "where": "local",
+      "source": "A script over the public API on 2 January 2027: a control plane at d4cee0b9aa and a real host agent of their own in a throwaway machine, nginx in a VM that sleeps and wakes. Asleep for 120 s, with its memory. Before: the control plane of main 77b64e608c"
+    },
+    {
+      "name": "restarts of an app that needs 150 s to start and was put to sleep three times on the way",
+      "unit": "restarts",
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "A script over the public API on 2 January 2027: a control plane at d4cee0b9aa and a real host agent of their own in a throwaway machine, nginx in a VM that sleeps and wakes. Each sleep 90 s, with its memory, after 35 s awake. Well after 150 s awake"
+    },
+    {
+      "name": "the same with three sleeps and wakes that the monitor did not see",
+      "unit": "restarts",
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "A script over the public API on 2 January 2027: a control plane at d4cee0b9aa and a real host agent of their own in a throwaway machine, nginx in a VM that sleeps and wakes. The pass was off from 11 s before each sleep of 90 s until 3 s after the wake, at about 30, 60 and 90 s awake. Well after 151 s awake"
+    },
+    {
+      "name": "time awake until the one restart of an app that never gets well and was put to sleep three times as it started",
+      "unit": "s",
+      "after": 206,
+      "n": 1,
+      "where": "local",
+      "source": "A script over the public API on 2 January 2027: a control plane at d4cee0b9aa and a real host agent of their own in a throwaway machine, nginx in a VM that sleeps and wakes. It has 180 s. The time between the last look before a sleep and the wake is not counted, and it is looked at every 10 s"
+    },
+    {
+      "name": "restarts of an app with one bad answer, woken without its memory, that needs 100 s to start",
+      "unit": "restarts",
+      "after": 0,
+      "n": 1,
+      "where": "local",
+      "source": "A script over the public API on 2 January 2027: a control plane at d4cee0b9aa and a real host agent of their own in a throwaway machine, nginx in a VM that sleeps and wakes. The control: well after 107 s awake"
+    },
+    {
+      "name": "time from the wake to a restart, of a well app that answers badly, seen asleep and seen starting",
+      "unit": "s",
+      "before": 180,
+      "after": 61,
+      "n": 1,
+      "where": "local",
+      "source": "A script over the public API on 2 January 2027: a control plane and a real host agent of their own in a throwaway machine, nginx in a VM that is asleep for 45 s and wakes with its memory. The monitor looked each 0.4 s, so that it saw the VM asleep and then starting. Before: 646ee90330. After: 40966444e7. One bad answer before the sleep"
+    },
+    {
+      "name": "the same for an app that was bad for 45 s before it slept",
+      "unit": "s",
+      "before": 180,
+      "after": 16,
+      "n": 1,
+      "where": "local",
+      "source": "A script over the public API on 2 January 2027: a control plane and a real host agent of their own in a throwaway machine, nginx in a VM that is asleep for 45 s and wakes with its memory. The monitor looked each 0.4 s, so that it saw the VM asleep and then starting. Before: 646ee90330. After: 40966444e7. 45 s and 16 s are its minute"
+    },
+    {
+      "name": "ways of a VM and states of its app, of 84, in which the monitor restarts it at the wrong second",
+      "unit": "cases",
+      "before": 39,
+      "after": 0,
+      "n": 84,
+      "where": "local",
+      "source": "The table in apps/api/src/apps/limits.int.test.ts on a real Postgres, with stand-in VM states and a clock of its own. Before: the monitor of 646ee90330. After: 40966444e7"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_time_limits.py::apps.time_limits",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.time_limits",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the control plane of main e498054919, run 20270101T214535-bc0e4a: PATCH /v1/apps/:id -> HTTP 400, start_timeout_minutes: not available yet"
+    },
+    {
+      "id": "apps/api/src/apps/limits.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55981/q bun test src/apps/limits.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the monitor.ts of 646ee90330 two fail: 39 of the 84 cases of the table, and an app that was bad for 50 s and then seen asleep. With that of 260003c25e the test of a well app fails: restarted at its first look after the wake. With 60 s for an app with no limit set: 3 fail"
+    },
+    {
+      "id": "apps/api/src/api/apps.limits.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum:platinum@127.0.0.1:55981/q bun test src/api/apps.limits.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "fails without wait_ms, and with a wait_ms that does not go by the limits of the release. One test fails with each of these taken out: the limits in NOT_IN_RELEASE, the idle time set anew while a request waits, the field in the hint of a failed health command"
+    },
+    {
+      "id": "packages/sdk-ts/test/apps-wait.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test test/apps-wait.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the apps.ts of 260003c25e 3 of 10 fail: the wait goes by the settings of the app, an abort in the last read is a success, and an answer without an app is taken. With that of 0e46111ff7, 8 of the 9 there were then fail. The 57 minutes, the longest there is, are one of its cases"
+    },
+    {
+      "id": "packages/mcp/test/appTimeLimits.test.ts",
+      "kind": "unit",
+      "command": "cd packages/mcp && bun test test/appTimeLimits.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of the merge commit 06bc8f3077: 1 of 3 fails; app_deploy with only a time limit also deploys"
+    },
+    {
+      "id": "packages/cli/test/app-time-limits.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test test/app-config.test.ts test/app-time-limits.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of the merge commit 06bc8f3077: 3 of 19 fail; start_timeout in platinum.toml is not known"
+    },
+    {
+      "id": "apps/web/test/apps-pages.test.tsx",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/apps-pages.test.tsx",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the dashboard sources of the merge commit 06bc8f3077: 3 fail: two on what the save bar says, one on the fields of New app"
+    },
+    {
+      "id": "apps/web/test/apps.test.ts",
+      "kind": "unit",
+      "command": "cd apps/web && bun test ./test/apps.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the dashboard sources of the merge commit 06bc8f3077: 1 fails; a rollback in the dev tools mock leaves the health settings as they were"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "7b75412b524115156a653ceae714043130969e52",
+      "result": "pass",
+      "detail": "1 of 1 check passed on real VMs: apps.time_limits (204.6 s), run 20270101T213158-7d97b1, with a control plane of this commit and a real host agent in a throwaway machine.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target rig --match apps.time_limits"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "a wait of 57 minutes, the longest there is",
+      "why": "the longest wait over HTTP was 400 s; the ceilings are covered with a clock of the test's own in apps-wait.test.ts and by an assertion in apps.limits.int.test.ts"
+    },
+    {
+      "what": "the proxy in front of production",
+      "why": "the proxy run used the 90 s limit from infra/caddy/Caddyfile on a proxy of its own; production was not touched"
+    },
+    {
+      "what": "a stop without memory that the platform chose itself",
+      "why": "it was asked for through the sandbox API; the host and the monitor then take the same path as for any start without memory"
+    },
+    {
+      "what": "the dashboard in a browser against a real API",
+      "why": "its tests answer for the API"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live check named in tests"
+    },
+    {
+      "what": "the crash, the two long starts and the live check on real VMs at the head",
+      "why": "they ran at 7b75412b52 and before, as each number says; on real VMs ran at d4cee0b9aa the apps that sleep and wake, and at 40966444e7 the two that are seen asleep and seen starting"
+    }
+  ],
+  "rollback": "Revert the merge. No migration. Limits that are stored stay stored and are still used by the server part that was on main before."
+}

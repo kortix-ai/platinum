@@ -245,6 +245,26 @@ dbTest('the project deploys the apps that an edit waits for, with the code they 
   for (const x of [a, b, own, stopped, never]) await done(x.id);
 });
 
+dbTest("a project's deploy gives each app its own time limits as they are now, and they alone are no reason for one", async () => {
+  const p = await project(), limits = (start: number | null, release: number | null) => ({ start_timeout_minutes: start, release_timeout_minutes: release });
+  const a = await rig.create('web:1', 'long', { project_id: p, ...limits(10, 20) }), b = await rig.create('web:1', 'usual', { project_id: p });
+  await live(a.d); await live(b.d);
+  const deploy = async () => (await rig.call('POST', `/projects/${p}/deploy`)).body.deployments as any[];
+  const has = async (id: string) => { const [d] = await pg`SELECT config FROM app_deployments WHERE id = ${id}`; return [d!.config.start_timeout_minutes ?? null, d!.config.release_timeout_minutes ?? null]; };
+  // Put in a project or changed in the same edit as that, they are kept and deploy nothing.
+  expect((await rig.call('PATCH', `/${a.id}`, { project_id: p, ...limits(12, 25) })).body).toMatchObject({ redeploy_queued: false, project_id: p, ...limits(12, 25) });
+  expect((await rig.call('GET', `/projects/${p}`)).body.apps.map((x: any) => x.changes_not_deployed)).toEqual([false, false]);
+  expect(await deploy()).toEqual([]);
+
+  await share(p, { K: { value: '1' } });
+  const made = new Map((await deploy()).map((x) => [x.app_id, x.deployment.id]));
+  for (const [id, want, wait] of [[a.id, [12, 25], 49], [b.id, [null, null], 20]] as const) {
+    const d = await live(made.get(id)!);
+    expect([await has(d.id), (await inVm(d)).K, (await rig.call('GET', `/${id}/deployments/${d.id}`)).body.wait_ms]).toEqual([[...want], '1', wait * 60_000]);
+  }
+  await done(a.id); await done(b.id);
+});
+
 dbTest('an organization out of credits deploys none of them', async () => {
   const p = await project();
   const a = await rig.create('web:1', 'one', { project_id: p });

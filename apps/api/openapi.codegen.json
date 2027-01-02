@@ -304,7 +304,7 @@
                 },
                 "changes_not_deployed": {
                   "type": "boolean",
-                  "description": "An edit of the app or of the project waits for its next release. Not in the list of projects."
+                  "description": "An edit of the app or of the project waits for its next release. A changed time limit alone does not count. Not in the list of projects."
                 }
               },
               "required": [
@@ -12818,7 +12818,7 @@
                     },
                     "changes_not_deployed": {
                       "type": "boolean",
-                      "description": "An edit of the app or of its project waits for its next release."
+                      "description": "An edit of the app or of its project waits for its next release. A changed time limit alone does not count."
                     },
                     "size": {
                       "type": [

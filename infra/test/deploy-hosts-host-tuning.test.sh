@@ -68,9 +68,9 @@ pass "the committed infra/host-tuning.tsv validates"
 # us-node1 carries exactly the parity settings the OVH host runs; nothing else
 # (its CPU governor stays the kernel's: the direction is unmeasured on Zen 2).
 node1=$(sed 's/#.*//' "$TSV" | awk '$1 == "23.29.127.142" { print $2 "=" $3 }' | LC_ALL=C sort | tr '\n' ' ')
-[ "$node1" = "PT_CH_PREFAULT_THREADS=2 PT_CH_ZERO_PUNCH=1 PT_PREFAULT_SCHED_IDLE=1 PT_TEARDOWN_IDLE_WEIGHT=1 PT_TEMPLATE_EVICT_AFTER_HOURS=168 net.ipv4.tcp_slow_start_after_idle=0 " ] \
+[ "$node1" = "PT_CH_PREFAULT_THREADS=2 PT_CH_ZERO_PUNCH=1 PT_PREFAULT_SCHED_IDLE=1 PT_SCOPE_BUS_PREWARM=1 PT_TEARDOWN_IDLE_WEIGHT=1 PT_TEMPLATE_EVICT_AFTER_HOURS=168 net.ipv4.tcp_slow_start_after_idle=0 " ] \
   || fail "us-node1's committed rows are '$node1'"
-pass "us-node1 carries exactly the OVH parity rows and the prefault threads"
+pass "us-node1 carries exactly the OVH parity rows (incl. the scope-bus prewarm) and the prefault threads"
 # The OVH us-east host is named only for the prefault rows; its other settings stay its own host.env lines.
 ovh=$(sed 's/#.*//' "$TSV" | awk '$1 == "40.160.19.203" { print $2 "=" $3 }' | LC_ALL=C sort | tr '\n' ' ')
 [ "$ovh" = "PT_CH_PREFAULT_THREADS=2 PT_PREFAULT_SCHED_IDLE=1 " ] || fail "the OVH host's committed rows are '$ovh'"

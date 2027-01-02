@@ -40,6 +40,15 @@
   and `has_token`, never the token.
 - `apps.projects`: `list`, `create`, `get`, `update`, `delete` and `deploy` for apps that belong together and the variables that each of
   them is given. `project_id` on `apps.create` and `apps.update` puts an app in a project, and `null` takes it out.
+- `start_timeout_minutes` (1 to 15, usually 3) and `release_timeout_minutes` (1 to 30, usually 5) on `apps.create` and `apps.update`:
+  how long an app may take to start, and its release command to run. `null` goes back to the usual time. A change deploys nothing: the
+  next deploy has it. `waitForLive` waits as long as the release it queued may take, which `wait_ms` of a release says.
+- `signal` beside `waitForLive`: ends the wait. The release goes on.
+
+### Changed
+- `waitForLive` sends the change once, without waiting, and then asks for its release until that has ended. It held one request
+  open for as long as the release took, which a proxy or the client's own fetch ends after a few minutes. What it answers and throws
+  is as before, but that an answer with no usable body throws `AppDeploymentNotLiveError` and no longer counts as "nothing queued".
 
 ### Fixed
 - `apps.list` gives all apps of an organization that has more than 200. It gave the newest 200 and did not say so.
