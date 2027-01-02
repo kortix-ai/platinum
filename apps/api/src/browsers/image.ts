@@ -8,6 +8,7 @@ import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { brotliCompressSync, brotliDecompressSync, constants as zlibConstants } from 'node:zlib';
+import { GUEST_CONTRACT } from '../guestContract';
 import { FONT_SETS, FONTS_ENV, SYSTEM_FONT, windowsFontConfig } from './fontPersona';
 import { PROXY_FORWARDER_JS } from './proxyGuest';
 import { WBA_SIGNER_SCRIPT } from './webBotAuthGuest';
@@ -1815,10 +1816,15 @@ export function envFor(templateName: string): Record<string, string> | undefined
   };
 }
 
+/** The end of a template's name: its recipe and the guest contract (guestContract.ts), what the
+ *  platform itself puts into every guest a host builds. */
+export const recipeHash = (recipe: object, contract = GUEST_CONTRACT): string =>
+  createHash('sha256').update(JSON.stringify({ ...recipe, contract })).digest('hex').slice(0, 8);
+
 /** The global template, named from the pin and the recipe: an install already holding
  *  an older recipe's template builds this one rather than reusing the old one by name. */
 export const BROWSER_TEMPLATE = `${BROWSER_TEMPLATE_PREFIXES[0]}${BROWSER_IMAGE.split('@sha256:')[1].slice(0, 8)}-${
-  createHash('sha256').update(JSON.stringify(BROWSER_RECIPE)).digest('hex').slice(0, 8)}`;
+  recipeHash(BROWSER_RECIPE)}`;
 
 /** Body for POST /v1/templates/from-spec (global, admin only). */
 export const BROWSER_TEMPLATE_BUILD = { global: true, name: BROWSER_TEMPLATE, ...BROWSER_RECIPE } as const;
@@ -1875,7 +1881,7 @@ const HEADFUL_RECIPE = {
 export const HEADFUL_TEMPLATE_PREFIXES = ['headful-browser-'] as const;
 
 export const HEADFUL_TEMPLATE = `${HEADFUL_TEMPLATE_PREFIXES[0]}${HEADFUL_IMAGE.split('@sha256:')[1].slice(0, 8)}-${
-  createHash('sha256').update(JSON.stringify(HEADFUL_RECIPE)).digest('hex').slice(0, 8)}`;
+  recipeHash(HEADFUL_RECIPE)}`;
 
 export const HEADFUL_TEMPLATE_BUILD = { global: true, name: HEADFUL_TEMPLATE, ...HEADFUL_RECIPE } as const;
 
@@ -1914,7 +1920,7 @@ function sizedSpec(kind: BrowserKind, vcpu: BrowserVcpu): BrowserSpec {
   const recipe = { ...(kind === 'headful' ? HEADFUL_RECIPE : BROWSER_RECIPE), default_cpu: sandbox.cpu, default_ram_mb: sandbox.ram_mb };
   const prefix = sizedPrefix(vcpu, base.prefixes[0]);
   const image = kind === 'headful' ? HEADFUL_IMAGE : BROWSER_IMAGE;
-  const template = `${prefix}${image.split('@sha256:')[1].slice(0, 8)}-${createHash('sha256').update(JSON.stringify(recipe)).digest('hex').slice(0, 8)}`;
+  const template = `${prefix}${image.split('@sha256:')[1].slice(0, 8)}-${recipeHash(recipe)}`;
   return { template, prefixes: [prefix], build: { global: true, name: template, ...recipe }, route: '/from-spec', sandbox };
 }
 const SIZED: Record<BrowserKind, Record<BrowserVcpu, BrowserSpec>> = {

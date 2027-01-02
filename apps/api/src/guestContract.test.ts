@@ -4,6 +4,7 @@ import { expect, test } from 'bun:test';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { resolve } from 'node:path';
+import { BROWSER_KINDS, BROWSER_TEMPLATE, browserSpec, recipeHash } from './browsers/image';
 import {
   GUEST_CONTRACT, GUEST_CONTRACT_SCRIPT_SHA256, contractedSpecHash, previousSpecHashes,
 } from './guestContract';
@@ -33,4 +34,18 @@ test('a contracted hash never collides with the bare spec hash or another contra
 test('previous hashes run newest first and end with the pre-contract name', () => {
   expect(previousSpecHashes('abc', 1)).toEqual(['abc']);
   expect(previousSpecHashes('abc', 3)).toEqual(['abc-g2', 'abc-g1', 'abc']);
+});
+
+test('raising the contract gives every browser template a new name, so it is built again', () => {
+  const { global: _g, name, ...recipe } = BROWSER_KINDS.headless.build;
+  expect(name).toBe(BROWSER_TEMPLATE);
+  expect(name.endsWith(`-${recipeHash(recipe)}`)).toBe(true);
+  expect(recipeHash(recipe, GUEST_CONTRACT + 1)).not.toBe(recipeHash(recipe));
+  for (const kind of ['headless', 'headful'] as const) for (const vcpu of [2, 4] as const) {
+    const { global: _, name: n, ...r } = browserSpec(kind, vcpu).build;
+    expect(n).toBe(browserSpec(kind, vcpu).template);
+    expect(n.endsWith(`-${recipeHash(r)}`)).toBe(true);
+    // Only the name carries it: the templates route is sent the recipe alone.
+    expect('contract' in r).toBe(false);
+  }
 });
