@@ -22,6 +22,9 @@ beforeAll(() => {
     if (p.endsWith('/presign')) return Response.json({ context_s3_key: 'new', upload_url: `http://127.0.0.1:${server.port}/upload` });
     calls.push({ line: `${req.method} ${p}`, body });
     const deployment = { id: 'dpl_1', seq: 4, status: 'queued' };
+    if (p.endsWith('/logs')) return Response.json({ text: '', cursor: 0, done: true });
+    if (p.endsWith('/deployments/dpl_1')) return Response.json({ ...deployment, status: 'live' });
+    if (p.endsWith('/deployments/dpl_1/crons')) return body.crons.some((c: any) => c.schedule === 'bad') ? Response.json({ error: 'a schedule has five fields', code: 'bad_schedule' }, { status: 400 }) : Response.json({ release: 4, live: false });
     if (p.includes('/crons')) {
       if (old) return Response.json({ error: 'no such route', code: 'not_found' }, { status: 404 });
       if (p.startsWith('/v1/apps/app_none/')) return Response.json({ error: 'app not found' }, { status: 404 });
@@ -103,20 +106,21 @@ test('run --wait prints what it printed and fails as the command did', async () 
 const toml = (text: string) => writeFileSync(join(dir, 'platinum.toml'), text);
 const JOBS = 'name = "shop"\n[[cron]]\nname = "nightly"\nschedule = "30 3 * * *"\ncommand = "node clean.js"\n\n[[cron]]\nname = "mail"\nschedule = "*/5 * * * *"\ncommand = "node mail.js"\ntimezone = "Asia/Kolkata"\ntimeout = 60\n';
 
-test('a deploy makes the jobs of the file that the app has not, changes those that differ, and leaves its others', async () => {
+test('a deploy has the jobs of the file go live with its release, says so, and leaves the app\'s others', async () => {
   toml(JOBS);
-  const MAIL = { name: 'mail', schedule: '*/5 * * * *', command: ['sh', '-c', 'node mail.js'], timezone: 'Asia/Kolkata', timeout_s: 60 };
+  const FILE = [{ name: 'nightly', schedule: '30 3 * * *', command: ['sh', '-c', 'node clean.js'] }, { name: 'mail', schedule: '*/5 * * * *', command: ['sh', '-c', 'node mail.js'], timezone: 'Asia/Kolkata', timeout_s: 60 }];
   there = true; crons = [NIGHTLY, { ...NIGHTLY, id: 'crn_7', name: 'by-hand' }];
+  const BRING = { line: 'PUT /v1/apps/app_1/deployments/dpl_1/crons', body: { crons: FILE } };
   const r = await pt('deploy', dir);
-  expect([r.code, writes()]).toEqual([0, [{ line: 'POST /v1/apps/app_1/deploy', body: { source: { kind: 'source', context_s3_key: 'new' } } }, { line: `POST ${C}`, body: MAIL }]]);
+  // Of the jobs themselves nothing is changed: the release that runs them now is the old one.
+  expect([r.code, writes()]).toEqual([0, [{ line: 'POST /v1/apps/app_1/deploy', body: { source: { kind: 'source', context_s3_key: 'new' } } }, BRING]]);
+  expect(r.err).toContain('cron jobs as in platinum.toml once release 4 is live: nightly, mail');
   expect(r.err).toContain('not in platinum.toml, and left as it is: by-hand');
-  calls = []; crons = [{ ...NIGHTLY, schedule: '@daily' }, { ...NIGHTLY, ...MAIL, id: 'crn_8' }];
-  await pt('deploy', dir);
-  expect(writes().slice(1)).toEqual([{ line: `PATCH ${C}/crn_1`, body: { schedule: '30 3 * * *' } }]);
-  // A new app: its jobs come after it.
+  // A new app: the same. Waited for, they are brought before the wait.
   calls = []; there = false; crons = [];
-  expect((await pt('deploy', dir)).code).toBe(0);
-  expect(writes().map((c) => c.line)).toEqual(['POST /v1/apps', `POST ${C}`, `POST ${C}`]);
+  const waited = await pt('deploy', dir, '--wait');
+  expect([waited.code, writes().map((c) => c.line)]).toEqual([0, ['POST /v1/apps', BRING.line]]);
+  expect(calls.findIndex((c) => c.line.endsWith('/logs'))).toBeGreaterThan(calls.findIndex((c) => c.line === BRING.line));
 }, 30_000);
 
 test('a server without cron jobs gets nothing of a folder that has them; one it refuses is named', async () => {
@@ -126,7 +130,7 @@ test('a server without cron jobs gets nothing of a folder that has them; one it 
   old = false; crons = [];
   toml(JOBS.replace('30 3 * * *', 'bad'));
   const r = await pt('deploy', dir);
-  expect([r.code, r.err.includes('the cron job nightly was not set: a schedule has five fields') || r.err]).toEqual([1, true]);
+  expect([r.code, r.err.includes('release 4 is under way, but its cron jobs were not set: a schedule has five fields') || r.err]).toEqual([1, true]);
 }, 30_000);
 
 test('what a [[cron]] cannot mean is refused by line, and a password is not repeated', () => {

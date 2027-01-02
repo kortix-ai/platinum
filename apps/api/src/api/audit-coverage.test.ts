@@ -172,6 +172,7 @@ const AUDITED_VIA_HELPER: Record<string, string> = {
   'apps.ts:PATCH:/:id/crons/:cron': 'editCron() audits app.cron.update (sync), naming the job and the fields',
   'apps.ts:DELETE:/:id/crons/:cron': 'deleteCron() audits app.cron.delete (sync), naming the job',
   'apps.ts:POST:/:id/crons/:cron/run': 'runCron() audits app.cron.run (sync), naming the job and the run',
+  'apps.ts:PUT:/:id/deployments/:d/crons': 'bringCrons() audits app.cron.bring (sync), naming the release and the jobs',
   'apps.ts:POST:/:id/domains': 'domainAudit() audits app.domain.create (sync), naming the domain',
   'apps.ts:POST:/:id/domains/:did/verify': 'domainAudit() audits app.domain.verify (sync), once the domain is verified',
   'apps.ts:PATCH:/:id/domains/:did': 'domainAudit() audits app.domain.update (sync), naming the domain and where it redirects to',

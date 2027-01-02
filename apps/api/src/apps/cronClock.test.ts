@@ -1,5 +1,5 @@
 import { describe, expect, test } from 'bun:test';
-import { nextCronTime } from './cronClock';
+import { leastGap, nextCronTime } from './cronClock';
 
 /** The next `n` times, in UTC to the minute. */
 function times(schedule: string, zone: string, after: string, n: number): string[] {
@@ -13,6 +13,10 @@ function times(schedule: string, zone: string, after: string, n: number): string
   }
   return out;
 }
+
+test('leastGap: within an hour, over the hour, over midnight, and of one time a day', () => {
+  for (const [schedule, minutes] of [['* * * * *', 1], ['*/15 * * * *', 15], ['0,50 * * * *', 10], ['55 23 * * *', 1440], ['0,55 0,23 * * *', 5], ['@hourly', 60]] as const) expect([schedule, leastGap(schedule)]).toEqual([schedule, minutes * 60_000]);
+});
 
 describe('nextCronTime', () => {
   test('UTC, and a zone whose clock never jumps', () => {

@@ -1006,6 +1006,13 @@ export class AppsClient {
   }
   /** The commands an app runs on a schedule. */
   readonly crons = {
+    /** PUT /v1/apps/:id/deployments/:d/crons — the jobs that go live with a release, and not before: those the app has
+     *  by these names are changed, others are made, the rest stay. `live`: they are set now. */
+    setForRelease: async (id: string, deploymentId: string, crons: Omit<AppCronOptions, 'enabled'>[]): Promise<{ release: number; live: boolean }> => {
+      const path = `${this.base(id)}/deployments/${resourceIdSegment(deploymentId, 'deployment id')}/crons`;
+      if (!Array.isArray(crons)) throw refuse('options', 'crons.setForRelease needs a list of jobs');
+      return this.change('PUT', path, { crons });
+    },
     /** GET /v1/apps/:id/crons — at most 10, by name. */
     list: async (id: string): Promise<AppCron[]> => (await this.read(this.cron(id))).crons,
     /** POST /v1/apps/:id/crons — a schedule or time zone that cannot be read is a 400 `bad_schedule`. */

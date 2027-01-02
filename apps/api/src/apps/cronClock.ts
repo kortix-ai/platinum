@@ -82,3 +82,9 @@ export function nextCronTime(schedule: string, zone: string, after: Date): Date 
   clockOf(zone);
   return nextDue(c, zone, after);
 }
+
+/** The least time there can be between two times of an expression: within a day, or from the last of one to the first of the next. */
+export function leastGap(schedule: string): number {
+  const c = parseCron(schedule), at = [...c.hour].flatMap((h) => [...c.minute].map((m) => h * 60 + m)).sort((a, b) => a - b);
+  return Math.min(...at.map((t, i) => (at[i + 1] ?? at[0]! + 24 * 60) - t)) * MINUTE;
+}

@@ -46,6 +46,7 @@ import { deletePreview, previewMessage, previewsHere } from '../apps/previews';
 import { CannotHavePreviews, PreviewsEditZ, bindingOf, editedPreviews } from '../apps/previewSwitch';
 import { APPS_PAGE_MAX, DEPLOYMENTS_PAGE_MAX, appsPage, deploymentsPage, parseCursor } from '../apps/list';
 import { deleteApp } from '../apps/remove';
+import { cancelAppRuns } from '../apps/cronJobs';
 import { installerRefusal } from '../apps/githubInstaller';
 import { tooSmall, vmSize } from '../apps/size';
 import { answersRefusal, appTemplates, fillIn, templateView } from '../apps/templates';
@@ -72,7 +73,7 @@ import { MAX_EXEC_TIMEOUT_MS } from './sandboxes';
 import { isRpcReplyTooLarge } from './guestFileErrors';
 import { scopeAllows } from '../scopes';
 import { authenticateRequest, type AuthCtx } from '../auth';
-import { cronRun, cronRuns, deleteCron, editCron, listCrons, makeCron, runCron } from './appCrons';
+import { bringCrons, cronRun, cronRuns, deleteCron, editCron, listCrons, makeCron, runCron } from './appCrons';
 import { NOT_HERE, appPreviews, deployPreview } from './appPreviews';
 import { hookView, makeHook, removeHook } from './appDeployHook';
 import { resolveAppsRootSecret } from '../bootSecrets';
@@ -1385,6 +1386,8 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/crons/:cron/run', (c) => runCron(c))
   .get('/:id/crons/:cron/runs', (c) => cronRuns(c))
   .get('/:id/crons/:cron/runs/:run', (c) => cronRun(c))
+  // Those that go live with a release.
+  .put('/:id/deployments/:d/crons', (c) => bringCrons(c))
 
   // A release's log after ?cursor=: the build's output, then the app's own when
   // its health check failed. Poll it with the cursor it returned until `done`.
@@ -1874,6 +1877,7 @@ async function appOp<T>(c: any, op: string, decide: (x: Acting, d: DeploymentRow
 async function stopApp(c: any): Promise<Response> {
   const t = await appOp(c, 'stop', async (x) => {
     await x.save({ stoppedAt: new Date() });
+    await cancelAppRuns(x.tx, x.app.id, 'the app was stopped');
     const pending = await pendingIds(x.app.id, x.tx);
     await cancelPending(x, 'the app was stopped');
     await markUnknown(x.app.id, x.tx);
@@ -1921,6 +1925,7 @@ async function startApp(c: any): Promise<Response> {
   const undo = () => act(app.id, async (x) => {
     if (x.app.updatedAt.getTime() !== app.updatedAt.getTime() || await pendingRelease(app.id, x.tx)) return;
     await x.save({ stoppedAt });
+    if (stoppedAt) await cancelAppRuns(x.tx, app.id, 'the app was stopped');
     await markUnknown(app.id, x.tx);
   });
   const starts = await Promise.all(vms.map(async (v) => {

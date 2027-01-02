@@ -187,6 +187,7 @@ const SUMMARIES: Record<string, string> = {
   'POST /v1/apps/{id}/crons/{cron}/run':   'Run a cron job of an app now',
   'GET /v1/apps/{id}/crons/{cron}/runs':   'List the last runs of a cron job',
   'GET /v1/apps/{id}/crons/{cron}/runs/{run}': 'Get a run of a cron job, with the end of what it printed',
+  'PUT /v1/apps/{id}/deployments/{d}/crons': 'Set the cron jobs that go live with a release',
   'POST /v1/apps/{id}/exec':               'Run a command in one of an app\'s VMs',
   'GET /v1/apps/{id}/logs':                'Read the end of what an app printed, of one of its VMs',
   'GET /v1/apps/{id}/logs/search':         'Search the saved logs of an app, over all its VMs',

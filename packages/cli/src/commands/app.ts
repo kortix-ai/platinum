@@ -10,7 +10,7 @@ import { listing, readStrict, type Typed } from '../flags';
 import { ApiError } from '../client';
 import { dockerfileOf, exposedPort, isFolder, isFolderHere, mustBeFolder, mustBeSent, pack, packStatic, slugOf } from './appFolder';
 import { APP_FILE, readAppFile } from './appConfig';
-import { cron, mustHaveCrons, setCrons } from './appCron';
+import { bringCrons, cron, mustHaveCrons } from './appCron';
 import { appLogTarget } from './appLogTarget';
 import { changesTo, checkSettings, entriesOf, isProtected, parseEnv, pathNeedsPort, settingsOf, settingsOfExisting, type EnvIn, type Mounts } from './appSettings';
 import { envFileOf, setFrom } from './appEnvFile';
@@ -322,10 +322,11 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
   }
   const now = app ?? r, access = settings.access_mode ?? now.access_mode;
   saySet(ctx, args, fromFile, settings);
+  // Before the release is waited for: they go live with it.
+  if (file.crons.length && r.deployment) await bringCrons(ctx, now.id, r.deployment, file.crons);
   await queued(ctx, args, now.id, r.deployment, `${app ? 'deploying' : 'created'} ${slug}`);
   if (now.url && access !== 'none') note(ctx, `  ${now.url}`);
   sayPorts(ctx, r.port_urls ? r : now);
-  if (file.crons.length) await setCrons(ctx, now.id, file.crons);
   render(r, ctx.output);
 }
 

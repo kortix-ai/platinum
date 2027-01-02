@@ -88,11 +88,11 @@ export const configOf = (a: AppRow): ReleaseConfig => ({
 /**
  * A release's shape without its sleep policy: what a VM must be rebuilt or
  * booted again for. The policy is set on the live VM in place (apps/monitor.ts),
- * where its traces go and what its address was are no edit of its owner's, and how long a start may take changes
- * nothing that runs: the next release has it.
+ * where its traces go and what its address was are no edit of its owner's, how long a start may take changes
+ * nothing that runs: the next release has it, and the cron jobs it brings are the app's once it is live.
  */
-const runShape = (c: ReleaseConfig): Omit<ReleaseConfig, 'sleep_after_minutes' | 'sleep_replaces' | 'traces_to' | 'app_url' | 'start_timeout_minutes' | 'release_timeout_minutes'> => {
-  const { sleep_after_minutes: _sleep, sleep_replaces: _was, traces_to: _ours, app_url: _at, start_timeout_minutes: _start, release_timeout_minutes: _release, ...shape } = c;
+const runShape = (c: ReleaseConfig): Omit<ReleaseConfig, 'sleep_after_minutes' | 'sleep_replaces' | 'traces_to' | 'app_url' | 'start_timeout_minutes' | 'release_timeout_minutes' | 'crons'> => {
+  const { sleep_after_minutes: _sleep, sleep_replaces: _was, traces_to: _ours, app_url: _at, start_timeout_minutes: _start, release_timeout_minutes: _release, crons: _crons, ...shape } = c;
   return shape;
 };
 
@@ -118,8 +118,8 @@ type Made = Pick<DeploymentRow, 'source' | 'envSnapshot' | 'buildEnv'> & { confi
 const madeOfApp = (a: AppRow): Made => ({ source: withoutPassword(a.source), envSnapshot: a.runtimeEnv, buildEnv: a.buildEnv, config: configOf(a) });
 /** A release again, as it was made: never an edit saved since (one a failed deploy carried, say). */
 const madeOfRelease = (d: DeploymentRow, a: AppRow): Made => {
-  // Not that it was itself a rollback: that took effect when it went live.
-  const { sleep_replaces: _done, ...config } = releaseConfig(d, a);
+  // Not that it was itself a rollback, nor the cron jobs it brought: that took effect when it went live.
+  const { sleep_replaces: _done, crons: _set, ...config } = releaseConfig(d, a);
   return { source: d.source, envSnapshot: d.envSnapshot ?? a.runtimeEnv, buildEnv: d.buildEnv ?? a.buildEnv, config };
 };
 

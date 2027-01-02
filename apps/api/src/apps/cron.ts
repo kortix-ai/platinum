@@ -32,9 +32,9 @@ import { ulid } from 'ulid';
 import type { AuthCtx } from '../auth';
 import { appsEnabled, cfgBool, K } from '../config';
 import { db } from '../db/client';
-import { dbGlobal } from '../db/global';
+import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
 import { nextCronTime } from './cronClock';
-import { liveRelease, releaseConfig } from './deploys';
+import { liveRelease, lockApp, releaseConfig } from './deploys';
 import { releaseSecrets } from './env';
 import { NOT_SHOWN, tailBytes, type Tx } from './log';
 import { captureMessage } from '../observability';
@@ -48,6 +48,8 @@ import { AppVolumeRefusal, admitAppVolumes } from './volumes';
 export const CRON = {
   /** Jobs an app can have. */
   perApp: 10,
+  /** No job is due more often than this (cronJobs.ts firstDue). A minute is the least that a schedule can say. */
+  leastEveryMs: 60_000,
   everyMs: 5_000,
   /** Due longer ago than this: it is not made up for. */
   lateMs: 5 * 60_000,
@@ -73,7 +75,15 @@ export const CRON = {
 let on: Platform = platform;
 export function __setCronPlatformForTests(p: Partial<Platform> | null): void { on = p ? { ...platform, ...p } : platform; }
 
-const appOf = async (id: string): Promise<AppRow | null> => (await dbGlobal.select().from(apps).where(eq(apps.id, id)).limit(1))[0] ?? null;
+const appOf = async (id: string, on: Pick<Tx, 'select'> = dbGlobal): Promise<AppRow | null> => (await on.select().from(apps).where(eq(apps.id, id)).limit(1))[0] ?? null;
+/**
+ * Hold the app for the admission of a run, and say whether it is still as it was `seen`: whoever stops or deletes it, edits
+ * its jobs or gives it another release takes the same lock. Who comes first is seen here, and who comes after finds the run.
+ */
+async function stillAs(tx: Tx, appId: string, seen: AppRow | null): Promise<boolean> {
+  await lockApp(tx, appId);
+  return (await appOf(appId, GLOBAL_DB_IS_SEPARATE ? dbGlobal : tx))?.updatedAt.getTime() === seen?.updatedAt.getTime();
+}
 const ms = (n: number) => sql`${`${Math.round(n)} milliseconds`}::interval`;
 const inMs = (n: number) => sql`now() + ${ms(n)}`;
 
@@ -131,13 +141,19 @@ async function startRun(tx: Tx, cron: CronRow, at: Date, release: DeploymentRow,
 
 /** Run it now for who asks, whatever its schedule says: the run, or why there is none. */
 export async function runNow(cron: CronRow, auth: AuthCtx): Promise<{ run: CronRunRow } | { not: string }> {
-  const by = auth.userId ?? null, v = await verdict({ orgId: cron.orgId, createdBy: by }, await appOf(cron.appId), auth);
-  if (!v) return { not: 'the app is stopped, or has no live release' };
-  if ('skip' in v) return { not: v.skip };
-  return db.transaction(async (tx) => {
-    const [held] = await tx.select().from(appCrons).where(eq(appCrons.id, cron.id)).for('update');
-    return held ? startRun(tx, held, new Date(), v.release, by) : { not: 'the job was deleted' };
-  });
+  const by = auth.userId ?? null;
+  for (let asks = 0; asks < 5; asks++) {
+    const app = await appOf(cron.appId), v = await verdict({ orgId: cron.orgId, createdBy: by }, app, auth);
+    if (!v) return { not: 'the app is stopped, or has no live release' };
+    if ('skip' in v) return { not: v.skip };
+    const r = await db.transaction(async (tx) => {
+      if (!await stillAs(tx, cron.appId, app)) return null;
+      const [held] = await tx.select().from(appCrons).where(eq(appCrons.id, cron.id)).for('update');
+      return held ? startRun(tx, held, new Date(), v.release, by) : { not: 'the job was deleted' };
+    });
+    if (r) return r;
+  }
+  return { not: 'the app is being changed: try again' };
 }
 
 /** Only the newest are kept. One whose VM is still to be ended is not deleted. */
@@ -151,6 +167,8 @@ async function fire(id: string): Promise<void> {
   // Asked before the job's row is held: it reads other tables, and another database.
   const app = await appOf(seen.appId), v = await verdict(seen, app);
   await db.transaction(async (tx) => {
+    // Changed since it was asked about: it stays due, and is asked about again.
+    if (!await stillAs(tx, seen.appId, app)) return;
     // As it is now: an edit can have moved it, and another control plane can have been here.
     const [due] = await tx.select({ cron: appCrons, now: sql<number>`extract(epoch FROM clock_timestamp()) * 1000`.mapWith(Number) }).from(appCrons)
       .where(and(eq(appCrons.id, id), sql`${appCrons.nextRunAt} <= now()`)).for('update');
@@ -227,8 +245,9 @@ function unwanted(job: boolean, app: AppRow | null): string | null {
 const passed = (since: SQL, n: number): SQL => sql`${since} + ${ms(n)} < now()`;
 const isSo = async (run: CronRunRow, what: SQL): Promise<boolean> =>
   (await db.select({ id: appCronRuns.id }).from(appCronRuns).where(and(eq(appCronRuns.id, run.id), what)).limit(1)).length > 0;
-/** Whether the time limit of its command, and the grace, are over: its VM has stopped it then. */
-const pastLimit = (run: CronRunRow): Promise<boolean> => isSo(run, passed(sql`${appCronRuns.sentAt}`, run.timeoutS * 1000 + CRON.graceMs));
+/** Whether the time limit of its command, and the grace, are over: its VM has stopped it then. Of one that was never sent: the grace, since it ended. */
+const pastLimit = (run: CronRunRow): Promise<boolean> =>
+  isSo(run, run.sentAt ? passed(sql`${appCronRuns.sentAt}`, run.timeoutS * 1000 + CRON.graceMs) : passed(sql`${appCronRuns.finishedAt}`, CRON.graceMs));
 
 /** One step of a run. When to look again, null: never. */
 async function look(run: CronRunRow): Promise<number | null> {
@@ -313,10 +332,10 @@ async function follow(run: CronRunRow, d: DeploymentRow): Promise<number> {
 /**
  * Delete the VM of a run that is over, and hold the job until nothing in it can write any more.
  *
- * Nothing can if the command was never sent: sent_at is written before it is, and only while the run is running. Else the
- * word of its host is waited for, for as long as it takes: the time limit ends the command, not what it left running in a
- * session of its own. A host that the platform has given up, or that no longer has the VM on its books, gives no word:
- * then the time limit has to be over, as nothing better is to be had.
+ * The word of its host is waited for, for as long as it takes, of every VM that was made: the time limit ends the command,
+ * not what it left running in a session of its own, and a VM that was sent none still holds its size and its volumes. A
+ * host that the platform has given up, or that no longer has the VM on its books, gives no word: then the time limit has to
+ * be over, as nothing better is to be had. What runs on a host that was given up too early can then overlap the next run.
  *
  * So a delete that is refused, or fails each time, holds the job. It says so in the runs it skips, it is asked for again
  * every few minutes, and stuckVms reports it. The VM's lifetime (sandboxTtl.ts) asks for its delete as well.
@@ -326,7 +345,7 @@ async function endVm(run: CronRunRow): Promise<number | null> {
   if (run.sandboxId) {
     try {
       if ((await on.vmState(run.sandboxId)).state !== 'gone') await on.deleteVm({ orgId: run.orgId, createdBy: null, config: null }, run.sandboxId);
-      const end = run.sentAt ? await on.endOfDeleted(run.sandboxId) : 'ended';
+      const end = await on.endOfDeleted(run.sandboxId);
       if (end === 'failed') await on.deleteAgain(run.sandboxId);
       if (end !== 'ended' && !(end === 'no word' && await pastLimit(run))) return wait;
     } catch (e: any) {

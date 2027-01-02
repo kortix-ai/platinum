@@ -195,6 +195,56 @@ describe('a cron job', () => {
     await remove(a.id);
   });
 
+  dbTest('an app that is stopped and started again before anybody looks does not let the old run go on; nor does a deleted one', async () => {
+    const a = await live();
+    const id = await job(a.id);
+    await letGo(id);
+    expect((await rig.call('POST', `/${a.id}/stop`)).status).toBeLessThan(300);
+    expect((await runs(id))[0]).toMatchObject({ status: 'cancelled', error: 'the app was stopped' });
+    expect((await runs(id))[0].look_at).not.toBeNull();
+    await rig.until('the app to be down', async () => (await gone(a.vm)).state === 'stopped');
+    expect((await rig.call('POST', `/${a.id}/start`)).status).toBeLessThan(300);
+    await pg`UPDATE app_cron_runs SET look_at = now() WHERE cron_id = ${id}`;
+    await cron.driveRuns();
+    const [run] = await runs(id);
+    expect(run).toMatchObject({ status: 'cancelled', look_at: null });
+    expect((await gone(run.sandbox_id)).state).toBe('deleted');
+    const other = await job(a.id);
+    await letGo(other);
+    await remove(a.id);
+    expect((await runs(other))[0]).toMatchObject({ status: 'cancelled', error: 'the app was deleted' });
+    await pg`UPDATE app_cron_runs SET look_at = now() WHERE cron_id = ${other}`;
+    await cron.driveRuns();
+    expect((await runs(other))[0].look_at).toBeNull();
+  });
+
+  dbTest('a run that was about to be admitted as the app was stopped is not: by its schedule, and asked for', async () => {
+    const a = await live();
+    const due = await job(a.id), asked = await job(a.id);
+    await pg`UPDATE app_crons SET next_run_at = NULL WHERE id = ${asked}`;
+    const waiting = (n: number) => rig.until(`${n} to wait for the app`, async () => Number((await pg`SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND NOT granted`)[0]!.count) >= n);
+    const held = await pg.reserve();
+    let stop!: Promise<any>, started!: Promise<void>, ran!: Promise<any>;
+    try {
+      await held`BEGIN`;
+      await held`SELECT pg_advisory_xact_lock(hashtext(${`app-deploy:${a.id}`}))`;
+      stop = rig.call('POST', `/${a.id}/stop`);
+      await waiting(1);
+      // Both have read an app that runs.
+      started = cron.startDue();
+      ran = cron.runNow({ id: asked, appId: a.id, orgId: rig.org, createdBy: null } as any, { orgId: rig.org, role: 'org', apiKeyId: null } as any);
+      await Promise.race([waiting(3), Bun.sleep(1_500)]);
+      await held`COMMIT`;
+    } finally { await held`ROLLBACK`.catch(() => {}); held.release(); }
+    await stop; await started;
+    expect(await ran).toEqual({ not: 'the app is stopped, or has no live release' });
+    expect([...await runs(due), ...await runs(asked)].filter((r) => r.status === 'running')).toEqual([]);
+    await cron.startDue();
+    expect([(await runs(due)).length, (await runs(asked)).length]).toEqual([0, 0]);
+    expect((await next(due))!.getTime()).toBeGreaterThan(Date.now());
+    await remove(a.id);
+  });
+
   dbTest('a deleted app takes its jobs along and ends the run under way; so does a deleted job', async () => {
     const a = await live();
     const id = await job(a.id), other = await job(a.id);
@@ -433,7 +483,7 @@ describe('a cron job', () => {
     await remove(b.id);
   });
 
-  dbTest('the next run waits for the word of the host, however long, and not at all for a command that was never sent', async () => {
+  dbTest('the next run waits for the word of the host, however long, also for a VM whose command was never sent', async () => {
     const a = await live(), { reconcileDriftedTombstones } = await import('../reconciler');
     /** A run that is over, whose VM is to be deleted by a host that does not answer. */
     const over = async () => {
@@ -476,14 +526,29 @@ describe('a cron job', () => {
     expect(await waits(silent)).toMatchObject({ status: 'running' });
     standIn();
 
-    // Cancelled while its VM starts: nothing was sent, so there is nothing to wait for.
+    // Cancelled while its VM starts: no command was sent, and the VM is there all the same. It is asked to go until it has.
     rig.holdBoots = true;
     const never = await job(a.id);
     await cron.startDue();
     await rig.until('its VM to be made', async () => { await look(never); return (await runs(never))[0].sandbox_id; });
-    await pg`UPDATE app_cron_runs SET status = 'cancelled' WHERE cron_id = ${never}`;
+    const unsent = (await runs(never))[0].sandbox_id, deletes = async () => (await pg`SELECT status FROM host_commands WHERE sandbox_id = ${unsent} AND op = 'sandbox.delete' ORDER BY created_at, id`).map((c) => c.status);
+    await pg`UPDATE app_cron_runs SET status = 'cancelled', finished_at = now() WHERE cron_id = ${never}`;
+    expect(await waits(never)).toMatchObject({ status: 'skipped', error: 'the VM of the run before it had not ended' });
+    for (let i = 1; i < 3; i++) {
+      await pg`UPDATE host_commands SET status = 'failed', finished_at = now() WHERE sandbox_id = ${unsent} AND op = 'sandbox.delete' AND status <> 'failed'`;
+      await reconcileDriftedTombstones();
+      await waits(never);
+      expect(await deletes()).toEqual([...Array(i).fill('failed'), 'pending']);
+    }
+    expect((await runs(never))[0]).toMatchObject({ status: 'cancelled', sent_at: null });
+    expect((await runs(never))[0].look_at).not.toBeNull();
+    // Its host is given up: two minutes, as it ran nothing.
+    cron.__setCronPlatformForTests({ startCmd: async () => 'p1', cmdEnd: async () => plan(), endOfDeleted: async () => 'no word' });
+    await pg`UPDATE app_cron_runs SET finished_at = now() - interval '110 seconds' WHERE cron_id = ${never} AND status = 'cancelled'`;
+    expect(await waits(never)).toMatchObject({ status: 'skipped' });
+    await pg`UPDATE app_cron_runs SET finished_at = now() - interval '121 seconds' WHERE cron_id = ${never} AND status = 'cancelled'`;
     expect(await waits(never)).toMatchObject({ status: 'running', sent_at: null });
-    expect((await runs(never))[0]).toMatchObject({ status: 'cancelled', sent_at: null, look_at: null });
+    standIn();
 
     rig.holdBoots = false; rig.holdDeletes = false;
     Object.assign(cron.CRON, TUNED);

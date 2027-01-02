@@ -103,7 +103,11 @@ export type ReleaseConfig = {
   /** How many minutes its VMs may take to start, and its release command to run (apps/limits.ts, which has the usual ones). Absent: those. */
   start_timeout_minutes?: number;
   release_timeout_minutes?: number;
+  /** The cron jobs that go live with it, and who brought them (apps/cronJobs.ts). Gone once they have, or never will. */
+  crons?: { by: string | null; jobs: AppCronSpec[] };
 };
+/** A cron job as a deploy brings it. What it leaves out is the usual, or stays as it is. */
+export type AppCronSpec = { name: string; schedule: string; command: string[]; timezone?: string; timeout_s?: number };
 /** 'sleeping': a scale-to-zero app's VM stopped for idleness, and the next request wakes it. */
 export type AppHealth = 'healthy' | 'unhealthy' | 'sleeping' | 'unknown';
 /** `none`: the app has no address at all (apps/routeSql.ts). */

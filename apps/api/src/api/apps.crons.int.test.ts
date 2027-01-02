@@ -199,3 +199,62 @@ dbTest('a deleted job whose VM has not ended still takes a place', async () => {
   expect((await rig.call('POST', crons(id), JOB)).status).toBe(201);
   await rig.call('DELETE', `/${id}`);
 });
+
+dbTest('the jobs a deploy brings go live with its release: not before, not if it fails, and not again with a rollback', async () => {
+  const a = await rig.create('nginx:1', 'v1');
+  await rig.ended(a.d);
+  const old = (await rig.call('POST', crons(a.id), { ...JOB, command: ['old'], timezone: 'Asia/Kolkata' })).body;
+  const jobs = async () => (await rig.call('GET', crons(a.id))).body.crons.map((c: any) => [c.name, c.command[0], c.timezone]).sort();
+  const bring = (d: string, list: object[]) => rig.call('PUT', `/${a.id}/deployments/${d}/crons`, { crons: list });
+  const NEW = { ...JOB, command: ['new'] }, MORE = { name: 'mail', schedule: '@hourly', command: ['mail'] };
+  const was = [['nightly', 'old', 'Asia/Kolkata']], is = [['mail', 'mail', 'UTC'], ['nightly', 'new', 'Asia/Kolkata']];
+  // On its way: what runs until then is the old command, from the old release.
+  rig.holdBoots = true;
+  const two = await rig.deploy(a.id, 'nginx:2');
+  expect((await bring(two, [NEW, MORE])).body).toEqual({ release: 2, live: false });
+  expect(await jobs()).toEqual(was);
+  rig.holdBoots = false;
+  expect((await rig.ended(two)).status).toBe('live');
+  expect(await jobs()).toEqual(is);
+  expect((await rig.release(two)).config).not.toHaveProperty('crons');
+  // One that fails changes no job. An edit of a variable ships the same code, and with it the jobs.
+  rig.builds.set('nginx:3', { fail: 'no such image' });
+  const three = await rig.deploy(a.id, 'nginx:3');
+  expect((await bring(three, [{ ...NEW, command: ['three'] }])).status).toBe(200);
+  expect((await rig.ended(three)).status).toBe('failed');
+  expect(await jobs()).toEqual(is);
+  expect((await bring(three, [NEW])).body.code).toBe('release_over');
+  rig.builds.delete('nginx:3');
+  const edit = await rig.call('PATCH', `/${a.id}`, { runtime_env: { RELEASE: { value: 'v3' } } });
+  expect((await rig.ended(edit.body.deployment.id)).status).toBe('live');
+  expect((await jobs())[1]).toEqual(['nightly', 'three', 'Asia/Kolkata']);
+  // Changed by hand since: neither another deploy without any, nor a rollback, undoes it.
+  await rig.call('PATCH', `${crons(a.id)}/${old.id}`, { command: ['by hand'] });
+  const back = await rig.call('POST', `/${a.id}/rollback`, { to_release: 2 });
+  expect((await rig.ended(back.body.deployment.id)).status).toBe('live');
+  expect((await jobs())[1]).toEqual(['nightly', 'by hand', 'Asia/Kolkata']);
+  // Live already: at once. And what no job can be is refused before anything is set.
+  expect((await bring(back.body.deployment.id, [NEW])).body.live).toBe(true);
+  expect(await jobs()).toEqual(is);
+  expect((await bring(back.body.deployment.id, [{ ...NEW, command: ['x'] }, { ...MORE, schedule: '61 * * * *' }])).body.code).toBe('bad_schedule');
+  expect((await bring(back.body.deployment.id, [NEW, NEW])).body.code).toBe('name_taken');
+  expect((await bring(back.body.deployment.id, Array.from({ length: 9 }, (_, i) => ({ ...MORE, name: `j${i}` })))).body.code).toBe('cron_limit');
+  expect((await bring('dpl_none', [NEW])).status).toBe(404);
+  expect(await jobs()).toEqual(is);
+  await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id, 30_000);
+});
+
+dbTest('a job cannot be due more often than is allowed, however it is made or changed', async () => {
+  const id = await newApp(), one = `${crons(id)}/${(await rig.call('POST', crons(id), { ...JOB, schedule: '* * * * *' })).body.id}`;
+  cron.CRON.leastEveryMs = 5 * 60_000;
+  try {
+    for (const schedule of ['* * * * *', '*/4 * * * *', '0,3 * * * *', '0,59 0,23 * * *']) {
+      expect((await rig.call('POST', crons(id), { ...JOB, name: 'often', schedule })).body.code, schedule).toBe('bad_schedule');
+      expect((await rig.call('PATCH', one, { schedule })).body.code ?? 'same', schedule).toBe(schedule === '* * * * *' ? 'same' : 'bad_schedule');
+    }
+    // One from before stays as it is, and can be edited.
+    expect(await rig.call('PATCH', one, { command: ['other'] })).toMatchObject({ status: 200, body: { schedule: '* * * * *', enabled: true } });
+    expect((await rig.call('PATCH', one, { schedule: '*/5 * * * *' })).status).toBe(200);
+  } finally { cron.CRON.leastEveryMs = 60_000; }
+  await rig.call('DELETE', `/${id}`);
+});

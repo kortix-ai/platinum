@@ -3028,6 +3028,13 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     required: ['name', 'schedule', 'command'],
     additionalProperties: false,
   },
+  'PUT /v1/apps/{id}/deployments/{d}/crons': {
+    type: 'object',
+    description: 'The jobs that the code of this release is written for. They are made, or changed, as the release goes live; until then, and if it never does, the app\'s jobs stay as they are. Jobs that are not named stay. Sent for a release that is live, they are set at once. A rollback changes no job.',
+    properties: { crons: { type: 'array', maxItems: 10, items: { type: 'object', description: 'What is left out is the default of a new job, and stays as it is for one the app has by that name.', properties: { name: APP_CRON_IN.name, schedule: APP_CRON_IN.schedule, command: APP_CRON_IN.command, timezone: APP_CRON_IN.timezone, timeout_s: APP_CRON_IN.timeout_s }, required: ['name', 'schedule', 'command'], additionalProperties: false } } },
+    required: ['crons'],
+    additionalProperties: false,
+  },
   'PATCH /v1/apps/{id}/crons/{cron}': {
     type: 'object',
     description: 'Only the fields that are sent change. A run under way goes on.',
@@ -3960,6 +3967,11 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     '400': { ...ref('ApiError'), description: '`bad_schedule`: the schedule or the time zone cannot be read.' } as JSON,
     '404': ref('ApiError'),
     '409': { ...ref('ApiError'), description: '`name_taken`; `cron_limit`: the app has 10; `app_is_preview`; `app_has_no_vm`: a static site; `volume_not_shared`: the app has a volume that one VM only can write.' } as JSON,
+  },
+  'PUT /v1/apps/{id}/deployments/{d}/crons': {
+    '200': { type: 'object', properties: { release: { type: 'integer', description: 'The number of the release.' }, live: { type: 'boolean', description: 'Whether they are set now. False: they are once the release is live.' } }, required: ['release', 'live'] },
+    '400': ref('ApiError'), '404': ref('ApiError'),
+    '409': { ...ref('ApiError'), description: '`release_over`: the release failed, was cancelled or was replaced; `cron_limit`, `name_taken`, `app_has_no_vm`, `app_is_preview`, `volume_not_shared`.' } as JSON,
   },
   'PATCH /v1/apps/{id}/crons/{cron}': { '200': ref('AppCron'), '400': ref('ApiError'), '404': ref('ApiError'), '409': ref('ApiError') },
   'DELETE /v1/apps/{id}/crons/{cron}': { '200': { type: 'object', properties: { id: { type: 'string' }, deleted: { type: 'boolean' } }, required: ['id', 'deleted'] }, '404': ref('ApiError') },

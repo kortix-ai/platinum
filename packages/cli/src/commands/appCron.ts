@@ -163,16 +163,13 @@ export async function mustHaveCrons(ctx: Ctx, app: string | undefined): Promise<
   await cronsOf(ctx, app ?? 'app_none').catch((e) => { if (app || e instanceof CliError) throw e; });
 }
 
-/** Make the jobs that the file has and the app has not, and change those that differ. One that only the app has stays: it can have been made by hand. */
-export async function setCrons(ctx: Ctx, app: string, specs: CronSpec[]): Promise<void> {
-  const there = await cronsOf(ctx, app);
-  for (const spec of specs) {
-    const now = there.find((c) => c.name === spec.name);
-    const edit = now && Object.fromEntries(Object.entries(spec).filter(([k, v]) => JSON.stringify(now[k as keyof Cron]) !== JSON.stringify(v)));
-    if (edit && !Object.keys(edit).length) continue;
-    try { say(ctx, now ? await ctx.client.patch(`/v1/apps/${app}/crons/${now.id}`, edit) : await ctx.client.post(`/v1/apps/${app}/crons`, spec), `cron job ${now ? 'changed' : 'added'}:`); }
-    catch (e: any) { throw new CliError(`the deploy is under way, but the cron job ${spec.name} was not set: ${e?.message ?? e}`, 'correct it in platinum.toml and deploy again, or use pt app cron'); }
-  }
+/** Have the jobs of the file go live with the release that was queued, and not before: until then the code they are for does not run. */
+export async function bringCrons(ctx: Ctx, app: string, d: { id: string; seq: number }, specs: CronSpec[]): Promise<void> {
+  const there = await cronsOf(ctx, app), names = specs.map((s) => s.name).join(', ');
+  let r: { live: boolean };
+  try { r = await ctx.client.put(`/v1/apps/${app}/deployments/${d.id}/crons`, { crons: specs }); }
+  catch (e: any) { throw new CliError(`release ${d.seq} is under way, but its cron jobs were not set: ${e?.message ?? e}`, 'the jobs the app has stay as they are; correct platinum.toml and deploy again, or use pt app cron'); }
+  note(ctx, paint.green('✓') + ` cron jobs as in platinum.toml ${r.live ? 'now' : `once release ${d.seq} is live`}: ${names}`);
   const others = there.filter((c) => !specs.some((s) => s.name === c.name)).map((c) => c.name);
   if (others.length) note(ctx, paint.yellow('•') + ` not in platinum.toml, and left as ${others.length > 1 ? 'they are' : 'it is'}: ${others.join(', ')} (pt app cron rm ${app} NAME)`);
 }

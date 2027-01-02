@@ -1,17 +1,16 @@
 // /v1/apps/:id/crons: the commands that an app runs on a schedule, and what became of each run (apps/cron.ts).
-import { and, asc, desc, eq, getTableColumns, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
-import { ulid } from 'ulid';
+import { and, asc, desc, eq, getTableColumns, inArray, isNull } from 'drizzle-orm';
 import { z } from 'zod';
 import type { AuthCtx } from '../auth';
 import { audit } from '../audit';
 import { CronError } from '../cronExpr';
 import { db } from '../db/client';
 import { CRON, runNow } from '../apps/cron';
-import { nextCronTime } from '../apps/cronClock';
+import { cancelRuns, changeJob, firstDue, makeJob, setJobs, tooMany } from '../apps/cronJobs';
 import { PreviewRefused, liveRelease, lockApp, releaseConfig } from '../apps/deploys';
-import { appCronRuns, appCrons, isSite } from '../apps/schema';
+import { appCronRuns, appCrons, appDeployments, isSite } from '../apps/schema';
 import { spendRefusal } from '../apps/spend';
-import type { AppRow, CronRow, CronRunRow } from '../apps/state';
+import { PENDING, type AppRow, type CronRow, type CronRunRow } from '../apps/state';
 import { AppVolumeRefusal, admitAppVolumes, volumeScopeRefusal } from '../apps/volumes';
 import { ReleaseCmdZ, gate, loadApp, refusals } from './apps';
 
@@ -79,14 +78,16 @@ async function mayRun({ app, auth }: Here): Promise<void> {
   if (refused) throw refused;
 }
 
-/** When it is next due; a Response, if the schedule or the time zone cannot be read. */
-function nextOf(c: any, schedule: string, timezone: string): Date | null | Response {
-  try { return nextCronTime(schedule, timezone, new Date()); }
+/** A schedule or a time zone that no job can have, as an answer. */
+async function orBadSchedule<T>(c: any, work: () => Promise<T>): Promise<T | Response> {
+  try { return await work(); }
   catch (e) {
     if (!(e instanceof CronError)) throw e;
     return c.json({ error: e.message, code: 'bad_schedule' }, 400);
   }
 }
+const noVm = (c: any) => c.json({ error: 'a static site has no VM to run a command in', code: 'app_has_no_vm' }, 409);
+const tooManyJobs = (c: any) => c.json({ error: `an app has at most ${CRON.perApp} cron jobs, with those deleted ones whose VM has not ended yet`, code: 'cron_limit', max: CRON.perApp }, 409);
 const nameTaken = (c: any, name: string) => c.json({ error: `the app has a cron job named ${name}`, code: 'name_taken' }, 409);
 
 export const listCrons = (c: any): Promise<Response> => withApp(c, async ({ app }) =>
@@ -95,24 +96,12 @@ export const listCrons = (c: any): Promise<Response> => withApp(c, async ({ app 
 export const makeCron = (c: any): Promise<Response> => withApp(c, async (h) => {
   const { app, auth } = h, body = NewZ.parse(await c.req.json().catch(() => null));
   await mayRun(h);
-  if (isSite(app.source)) return c.json({ error: 'a static site has no VM to run a command in', code: 'app_has_no_vm' }, 409);
-  const next = nextOf(c, body.schedule, body.timezone);
-  if (next instanceof Response) return next;
-  const made = await db.transaction(async (tx) => {
-    // One at a time, so that the count holds. One made as the app is deleted is found by the runner, and goes.
-    await lockApp(tx, app.id);
-    const there = await tx.select({ name: appCrons.name }).from(appCrons).where(eq(appCrons.appId, app.id));
-    if (there.some((o) => o.name === body.name)) return 'taken';
-    // A deleted job whose VM has not ended still has a row, and can still write.
-    const ending = await tx.select({ id: appCronRuns.id }).from(appCronRuns).where(and(eq(appCronRuns.appId, app.id), isNotNull(appCronRuns.lookAt),
-      sql`NOT EXISTS (SELECT 1 FROM ${appCrons} j WHERE j.id = ${appCronRuns.cronId})`));
-    if (there.length + ending.length >= CRON.perApp) return 'full';
-    const { timeout_s, enabled, ...rest } = body;
-    const [row] = await tx.insert(appCrons).values({ id: `crn_${ulid()}`, appId: app.id, orgId: app.orgId, ...rest, timeoutS: timeout_s, nextRunAt: enabled ? next : null, createdBy: auth.userId ?? null }).returning();
-    return row!;
-  });
+  if (isSite(app.source)) return noVm(c);
+  // One at a time, so that the count holds. One made as the app is deleted is found by the runner, and goes.
+  const made = await orBadSchedule(c, () => db.transaction(async (tx) => { await lockApp(tx, app.id); return makeJob(tx, app, body, auth.userId ?? null); }));
+  if (made instanceof Response) return made;
   if (made === 'taken') return nameTaken(c, body.name);
-  if (made === 'full') return c.json({ error: `an app has at most ${CRON.perApp} cron jobs, with those deleted ones whose VM has not ended yet`, code: 'cron_limit', max: CRON.perApp }, 409);
+  if (made === 'full') return tooManyJobs(c);
   await record(c, 'app.cron.create', app, { cron: made.id, name: made.name, schedule: made.schedule, timezone: made.timezone });
   return c.json(viewOf(made, app), 201);
 });
@@ -121,23 +110,7 @@ export const editCron = (c: any): Promise<Response> => withCron(c, async (h) => 
   const { app, cron } = h, edit = EditZ.parse(await c.req.json().catch(() => null));
   // Turning it off runs nothing, so nothing that stands in the way of a run stands in the way of that.
   if (edit.enabled !== false || Object.keys(edit).length > 1) await mayRun(h);
-  const { timeout_s, enabled, ...rest } = edit;
-  const now = await db.transaction(async (tx) => {
-    await lockApp(tx, app.id);
-    // As it is now, and not as it was when this was asked for: another edit can have turned it off or moved it since, and a run can have started.
-    const [was] = await tx.select().from(appCrons).where(eq(appCrons.id, cron.id)).for('update');
-    if (!was) return;
-    const schedule = edit.schedule ?? was.schedule, timezone = edit.timezone ?? was.timezone;
-    const next = nextOf(c, schedule, timezone);
-    if (next instanceof Response) return next;
-    const on = enabled ?? was.nextRunAt !== null;
-    // Left as it is unless this changes when: an edit of the command, or the same schedule once more, does not put off a run that is due.
-    const retimed = on !== (was.nextRunAt !== null) || schedule !== was.schedule || timezone !== was.timezone;
-    if (edit.name && (await tx.select({ id: appCrons.id }).from(appCrons).where(and(eq(appCrons.appId, app.id), eq(appCrons.name, edit.name)))).some((o) => o.id !== cron.id)) return 'taken';
-    const [row] = await tx.update(appCrons).set({ ...rest, ...(timeout_s === undefined ? {} : { timeoutS: timeout_s }), ...(retimed ? { nextRunAt: on ? next : null } : {}), updatedAt: sql`now()` })
-      .where(eq(appCrons.id, cron.id)).returning();
-    return row;
-  });
+  const now = await orBadSchedule(c, () => db.transaction(async (tx) => { await lockApp(tx, app.id); return changeJob(tx, cron.id, edit); }));
   if (now instanceof Response) return now;
   if (now === 'taken') return nameTaken(c, edit.name!);
   if (!now) return c.json(NO_CRON, 404);
@@ -145,12 +118,40 @@ export const editCron = (c: any): Promise<Response> => withCron(c, async (h) => 
   return c.json((await viewsOf(app, [now]))[0]);
 });
 
+const BringZ = z.strictObject({ crons: z.array(z.strictObject({ name: Fields.name, schedule: Fields.schedule, command: Fields.command, timezone: Fields.timezone.optional(), timeout_s: Fields.timeout_s.optional() })).max(CRON.perApp) });
+/** The jobs that go live with a release, as a deploy brings them (apps/cronJobs.ts jobsGoLive); at once, if it is live already. */
+export const bringCrons = (c: any): Promise<Response> => withApp(c, async (h) => {
+  const { app, auth } = h, { crons: jobs } = BringZ.parse(await c.req.json().catch(() => null));
+  const names = new Set(jobs.map((j) => j.name));
+  if (names.size < jobs.length) return c.json({ error: 'two of these cron jobs have the same name', code: 'name_taken' }, 409);
+  await mayRun(h);
+  const bad = await orBadSchedule(c, async () => { for (const j of jobs) firstDue(j.schedule, j.timezone ?? 'UTC'); });
+  if (bad instanceof Response) return bad;
+  const out = await db.transaction(async (tx) => {
+    await lockApp(tx, app.id);
+    const [d] = await tx.select().from(appDeployments).where(and(eq(appDeployments.id, c.req.param('d')), eq(appDeployments.appId, app.id))).for('update');
+    if (!d) return c.json({ error: 'deployment not found' }, 404);
+    if (isSite(d.source)) return noVm(c);
+    const refused = volumeScopeRefusal(auth, releaseConfig(d, app).volumes);
+    if (refused) throw refused;
+    const live = d.status === 'live';
+    if (!live && !(PENDING as string[]).includes(d.status)) return c.json({ error: `release ${d.seq} is over (${d.status}), so nothing goes live with it`, code: 'release_over' }, 409);
+    const there = await tx.select({ name: appCrons.name }).from(appCrons).where(eq(appCrons.appId, app.id));
+    if (await tooMany(tx, app.id, new Set([...names, ...there.map((o) => o.name)]).size)) return tooManyJobs(c);
+    const crons = { by: auth.userId ?? null, jobs };
+    if (live) await setJobs(tx, d, crons);
+    else await tx.update(appDeployments).set({ config: { ...releaseConfig(d, app), crons } }).where(eq(appDeployments.id, d.id));
+    return { release: d.seq, live };
+  });
+  if (out instanceof Response) return out;
+  await record(c, 'app.cron.bring', app, { release: out.release, names: [...names] });
+  return c.json(out);
+});
+
 export const deleteCron = (c: any): Promise<Response> => withCron(c, async ({ app, cron }) => {
   await db.transaction(async (tx) => {
     await tx.delete(appCrons).where(eq(appCrons.id, cron.id));
-    // One under way is over from here on: no VM is made for it and no command sent. Its look_at stays, so the runner ends its VM.
-    await tx.update(appCronRuns).set({ status: 'cancelled', error: 'the job was deleted', finishedAt: sql`now()` })
-      .where(and(eq(appCronRuns.cronId, cron.id), eq(appCronRuns.status, 'running')));
+    await cancelRuns(tx, eq(appCronRuns.cronId, cron.id), 'the job was deleted');
     await tx.delete(appCronRuns).where(and(eq(appCronRuns.cronId, cron.id), isNull(appCronRuns.lookAt)));
   });
   await record(c, 'app.cron.delete', app, { cron: cron.id, name: cron.name });
