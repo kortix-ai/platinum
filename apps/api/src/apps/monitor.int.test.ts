@@ -210,23 +210,127 @@ describe('health after going live', () => {
       runtime_env: { RELEASE: { value: 'broken' } }, build_env: { FLAVOR: { value: 'odd' } },
     });
     expect((await rig.ended(bad.body.deployment.id)).status).toBe('failed');
-    let vm = a.vm;
-    // From its image, then with that image lost too, so that it is built again.
-    for (const [image, seq] of [['kept', 3], ['lost', 4]] as const) {
-      await rig.settled(a.id);
-      if (image === 'lost') await pg`UPDATE templates SET state = 'failed' WHERE id = ${v1.template_id}`;
-      await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${vm}`;
-      await pg`UPDATE app_runtime SET next_restart_at = NULL WHERE app_id = ${a.id}`;
-      await monitorPass();
-      const [{ id }] = await rig.until('the recovery', async () => { const r = await pg`SELECT id FROM app_deployments WHERE app_id = ${a.id} AND seq = ${seq}`; return r.length && r; }) as any;
-      const d = await rig.ended(id);
-      expect([d.status, d.source, d.config, d.env_snapshot, d.build_env, d.build_key]).toEqual(['live', v1.source, v1.config, v1.env_snapshot, v1.build_env, v1.build_key]);
-      if (image === 'lost') expect(rig.built.get(d.template_id).image).toBe('docker.io/library/web:1');
-      vm = d.sandbox_id;
-      expect((await rig.app(a.id)).current_sandbox_id).toBe(vm);
-    }
+    await rig.settled(a.id);
+    await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${a.vm}`;
+    await pg`UPDATE app_runtime SET next_restart_at = NULL WHERE app_id = ${a.id}`;
+    await monitorPass();
+    const [{ id }] = await rig.until('the recovery', async () => { const r = await pg`SELECT id FROM app_deployments WHERE app_id = ${a.id} AND seq = 3`; return r.length && r; }) as any;
+    const d = await rig.ended(id);
+    expect([d.status, d.source, d.config, d.env_snapshot, d.build_env, d.build_key, d.template_id]).toEqual(['live', v1.source, v1.config, v1.env_snapshot, v1.build_env, v1.build_key, v1.template_id]);
+    expect((await rig.app(a.id)).current_sandbox_id).toBe(d.sandbox_id);
     // The edit is still the app's: the next deploy of it ships it.
     expect((await rig.call('GET', `/${a.id}`)).body).toMatchObject({ port: 9090, source: { image: 'web:broken' } });
+    await remove(a.id);
+  });
+
+  // A tag can have moved: its name does not say which image served.
+  dbTest('an app from an image comes back, and goes back, only to an image that is kept; without one it says to deploy', async () => {
+    const worker = await import('./worker');
+    const loseImage = (d: any) => pg`UPDATE templates SET state = 'failed' WHERE id = ${d.template_id}`;
+    const refused = (r: { status: number; body: any }) => {
+      expect([r.status, r.body.code]).toEqual([409, 'restore_refused']);
+      expect(r.body.error).toContain('neither its VM nor its image is left');
+      expect(r.body.error).toContain('Deploy the app again');
+    };
+    const a = await live('held');
+    const v1 = await rig.release(a.d);
+    const v2 = await rig.ended(await rig.deploy(a.id, 'web:2'));
+    await rig.settled(a.id);
+    await loseImage(v1);
+    rig.built.clear();
+    const was = await rig.app(a.id);
+    refused(await rig.call('POST', `/${a.id}/rollback`, { to_release: 1 }));
+    expect(await rig.app(a.id)).toEqual(was);
+
+    // The image goes after the rollback was accepted: the worker looks again.
+    await pg`UPDATE templates SET state = 'ready' WHERE id = ${v1.template_id}`;
+    const { perProcess } = worker.TUNING;
+    worker.TUNING.perProcess = 0;
+    const { id } = (await rig.call('POST', `/${a.id}/rollback`, { to_release: 1 })).body.deployment;
+    await loseImage(v1);
+    worker.TUNING.perProcess = perProcess; worker.kickApps();
+    const back = await rig.ended(id);
+    expect([back.status, back.error.code]).toEqual(['failed', 'build_failed']);
+    expect(back.error.message).toContain('neither its VM nor its image is left');
+    expect((await rig.app(a.id)).current_sandbox_id).toBe(v2.sandbox_id);
+
+    // A control plane from before this refusal took the rollback off the queue: nothing built yet, a build that runs, one that is done.
+    await rig.settled(a.id);
+    for (const [status, step, template] of [['building', 'running', null], ['building', 'running', 'building'], ['building', 'running', 'ready'], ['booting', 'done', 'ready']] as const) {
+      await pg`UPDATE templates SET state = 'ready' WHERE id = ${v1.template_id}`;
+      worker.TUNING.perProcess = 0;
+      const { id } = (await rig.call('POST', `/${a.id}/rollback`, { to_release: 1 })).body.deployment, made = template && `tpl_again${id.slice(-8)}`;
+      await loseImage(v1);
+      if (made) await pg`INSERT INTO templates SELECT (jsonb_populate_record(t, ${pg.json({ id: made, name: made, slug: made, state: template })})).* FROM templates t WHERE id = ${v1.template_id}`;
+      await pg`UPDATE app_deployments SET status = ${status}, started_at = now(), template_id = ${made}, run_at = now(),
+        steps = (SELECT jsonb_agg(CASE WHEN s->>'name' = 'build' THEN s || ${pg.json({ status: step })} ELSE s END) FROM jsonb_array_elements(steps) s) WHERE id = ${id}`;
+      worker.TUNING.perProcess = perProcess; worker.kickApps();
+      const taken = await rig.ended(id);
+      expect([status, template, taken.status, taken.error?.code]).toEqual([status, template, 'failed', 'build_failed']);
+      expect(taken.error.message).toContain('neither its VM nor its image is left');
+      await rig.settled(a.id);
+      // What was built for it is given back.
+      expect([(await rig.app(a.id)).current_sandbox_id, rig.built.size, made && (await pg`SELECT state FROM templates WHERE id = ${made}`)[0]?.state]).toEqual([v2.sandbox_id, 0, made && 'deprecated']);
+    }
+
+    // What serves loses both: neither the monitor, a restart nor a start builds it.
+    const v4 = await rig.ended(await rig.deploy(a.id, 'web:2'));
+    await rig.settled(a.id);
+    await loseImage(v4);
+    rig.built.clear();
+    await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${v4.sandbox_id}`;
+    await pg`UPDATE app_runtime SET next_restart_at = NULL WHERE app_id = ${a.id}`;
+    const count = async () => (await pg`SELECT count(*)::int AS n FROM app_deployments WHERE app_id = ${a.id}`)[0]!.n;
+    const n = await count();
+    await monitorPass();
+    const { health, detail } = await runtime(a.id);
+    expect([health, detail.includes('Deploy the app again')]).toEqual(['unhealthy', true]);
+    refused(await rig.call('POST', `/${a.id}/restart`));
+    await rig.call('POST', `/${a.id}/stop`);
+    refused(await rig.call('POST', `/${a.id}/start`));
+    expect([await count(), (await rig.app(a.id)).current_deployment_id, rig.built.size]).toEqual([n, v4.id, 0]);
+
+    // A deploy does.
+    expect((await rig.ended(await rig.deploy(a.id, 'web:2'))).status).toBe('live');
+
+    // One named by its digest is the same image again: it is built, and the app is back by itself.
+    const same = `web@sha256:${'c'.repeat(64)}`;
+    const v6 = await rig.ended(await rig.deploy(a.id, same));
+    await rig.settled(a.id);
+    await loseImage(v6);
+    await pg`UPDATE sandboxes SET state = 'deleted', deleted_at = now() WHERE id = ${v6.sandbox_id}`;
+    await pg`UPDATE app_runtime SET next_restart_at = NULL WHERE app_id = ${a.id}`;
+    await monitorPass();
+    await rig.until('the recovery', async () => (await rig.app(a.id)).current_seq === v6.seq + 1);
+    const v7 = await rig.release((await rig.app(a.id)).current_deployment_id);
+    expect([v7.restore_of, v7.template_id === v6.template_id, rig.built.get(v7.template_id).image]).toEqual([v6.id, false, `docker.io/library/${same}`]);
+    await remove(a.id);
+  });
+
+  for (const moved of [false, true]) dbTest(`a control plane from before that built a tag again died as it switched: ${moved ? 'the app runs it, and the switch is finished' : 'it is never switched to'}`, async () => {
+    const worker = await import('./worker'), same = `web@sha256:${'d'.repeat(64)}`;
+    const a = await rig.create(same, 'died'), v1 = await rig.ended(a.d);
+    const v2 = await rig.ended(await rig.deploy(a.id, 'web:2'));
+    await rig.settled(a.id);
+    await pg`UPDATE templates SET state = 'failed' WHERE id = ${v1.template_id}`;
+    let died = false;
+    worker.__setAppsPauseForTests(async (at, d) => {
+      if (at !== 'switch:begun' || died) return;
+      died = true;
+      // It was built and booted, and that is written down. This control plane would not have done it for a tag.
+      await pg`UPDATE app_deployments SET source = jsonb_set(source, '{image}', '"web:1"') WHERE id = ${d.id}`;
+      // Where apps are written is another database: that half is committed first.
+      if (moved) await pg`UPDATE apps SET current_deployment_id = ${d.id}, current_sandbox_id = (SELECT sandbox_id FROM app_deployments WHERE id = ${d.id}), current_seq = ${d.seq} WHERE id = ${a.id}`;
+      throw new Error('this process is gone');
+    });
+    try {
+      const { id } = (await rig.call('POST', `/${a.id}/rollback`, { to_release: 1 })).body.deployment;
+      const d = await rig.ended(id);
+      expect([died, d.switching_at !== null, d.status, (await rig.app(a.id)).current_deployment_id]).toEqual([true, true, moved ? 'live' : 'failed', moved ? id : v2.id]);
+      if (!moved) expect(d.error.message).toContain('neither its VM nor its image is left');
+      await rig.settled(a.id);
+      expect((await rig.vms()).map((v) => v.id)).toEqual([moved ? d.sandbox_id : v2.sandbox_id]);
+    } finally { worker.__setAppsPauseForTests(null); }
     await remove(a.id);
   });
 });

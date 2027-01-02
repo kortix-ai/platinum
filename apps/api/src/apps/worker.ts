@@ -43,7 +43,7 @@ import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
 import { templates } from '../db/schema';
 import { ASK } from './askToEnd';
 import { recheckDomains } from './domainChecks';
-import { AppGone, DRAIN_MS, RestoreRefused, act, WAITS_FOR_VOLUMES, hasVolumes, heldAs, liveRelease, lockApp, onEnqueued, pendingRelease, releaseConfig, releaseDeletedApp, sameBuild, startsEarly } from './deploys';
+import { AppGone, DRAIN_MS, RestoreRefused, act, WAITS_FOR_VOLUMES, builtAgainDiffers, hasVolumes, heldAs, liveRelease, lockApp, onEnqueued, pendingRelease, releaseConfig, releaseDeletedApp, sameBuild, startsEarly } from './deploys';
 import { appRouteChanged } from '../previewRouteCache';
 import { releaseSecrets } from './env';
 import { tellDeployEnded } from './deployWebhooks';
@@ -346,6 +346,9 @@ async function step(c: Claim): Promise<Next> {
     if (c.d.releaseSandboxId && await endReleaseCmd(c)) await c.write({ releaseSandboxId: null });
     return 5000;
   }
+  // A control plane from before the refusal in begin took it off the queue to build it again. Not once the app runs it:
+  // that switch is finished. One that was only announced (switching_at) has moved nothing yet.
+  if ((ACTIVE as string[]).includes(c.d.status) && app.currentDeploymentId !== c.d.id && builtAgainDiffers(c.d, app) && await isBuiltAgain(c.d)) return refuseRestore(c, app);
   switch (c.d.status) {
     case 'queued': return begin(c, app);
     case 'building': return c.d.source.kind === 'static' || c.d.siteId ? unpack(c, app, c.d.source) : build(c, app);
@@ -363,13 +366,33 @@ async function ended(c: Claim, app: AppRow, rest: (c: Claim, app: AppRow) => Pro
   return told ? next : Math.min(next ?? TUNING.tellAgainMs, TUNING.tellAgainMs);
 }
 
+/** Whether this restore builds, or runs, another image than that of the release it goes back to. One that took over its VM, or has its image, does not. */
+async function isBuiltAgain(d: DeploymentRow): Promise<boolean> {
+  const build = stepOf(d, 'build')?.status;
+  if (!d.restoreOf || (build !== 'running' && build !== 'done')) return false;
+  if (!d.templateId) return true;
+  const [was] = await db.select({ templateId: appDeployments.templateId }).from(appDeployments).where(eq(appDeployments.id, d.restoreOf)).limit(1);
+  return was?.templateId !== d.templateId;
+}
+
+/** End a restore that would have to build its image again though that could bring other code (deploys.ts builtAgainDiffers). */
+async function refuseRestore(c: Claim, app: AppRow): Promise<Next> {
+  const why = { code: releaseConfig(c.d, app).release_cmd?.length ? 'release_failed' as const : 'build_failed' as const, message: new RestoreRefused().message };
+  // One whose build runs already, whether or not that was written down.
+  const id = stepOf(c.d, 'build')?.status !== 'running' ? null : c.d.templateId ?? await on.findBuild(app, c.d);
+  if (!id) return end(c, 'failed', why);
+  lastLook.delete(c.d.id);
+  await on.stopBuild(c.d, id);
+  return end(c, 'failed', why, closeBuild(c.d, id, (await on.buildState(id)).logs, await buildSecrets(c.d, id)));
+}
+
 /** Take the release off the queue, at the first step it needs. */
 async function begin(c: Claim, app: AppRow): Promise<Next> {
   const site = isSite(c.d.source);
   const ready = site ? null : await reusableTemplate(c.d, app);
-  // Its image went after the restore was queued (deploys.ts mustNotRestore): never built again without its command.
-  if (!site && c.d.restoreOf && !c.d.sandboxId && !ready && releaseConfig(c.d, app).release_cmd?.length) {
-    return end(c, 'failed', { code: 'release_failed', message: new RestoreRefused().message });
+  // Its image went after the restore was queued (deploys.ts mustNotRestore), or a control plane from before that queued it to be built again.
+  if (c.d.restoreOf && !c.d.sandboxId && !ready && builtAgainDiffers(c.d, app)) {
+    return refuseRestore(c, app);
   }
   return db.transaction(async (tx) => {
     await lockApp(tx, app.id);
