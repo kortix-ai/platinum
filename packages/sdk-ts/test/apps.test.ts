@@ -1,8 +1,8 @@
 // Apps: what each call sends (method, path, query, body), that a bad id or map
-// never leaves the client, that a change is sent once, and that a waited release
-// that did not go live throws. Offline, except the redirect test's two loopback servers.
+// never leaves the client, and that a change is sent once (apps-wait.test.ts: a
+// waited release). Offline, except the redirect test's two loopback servers.
 import { afterAll, beforeAll, describe, test, expect } from 'bun:test';
-import { AppDeploymentNotLiveError, Platinum, PlatinumConnectionError, ValidationError } from '../src/index.js';
+import { Platinum, PlatinumConnectionError, ValidationError } from '../src/index.js';
 
 type Call = { method: string; url: URL; body?: any };
 
@@ -36,17 +36,6 @@ describe('apps: create and update bodies', () => {
       sleep_after_minutes: null, access_mode: 'password', access_secret: 'open sesame',
     });
     expect(r.deployment?.id).toBe('dpl_1');
-  });
-
-  test('waitForLive asks for ?wait_for_state=live on create, update, deploy and rollback', async () => {
-    const { pt, calls } = client(() => ({ deployment: { id: 'dpl_1', seq: 1, status: 'live' } }));
-    await pt.apps.create({ slug: 'web', port: 80 }, { waitForLive: true });
-    await pt.apps.update('app_1', { port: 81 }, { waitForLive: true });
-    await pt.apps.deploy('app_1', undefined, { waitForLive: true });
-    await pt.apps.rollback('app_1', { to_release: 2 }, { waitForLive: true });
-    expect(calls.map((c) => c.url.searchParams.get('wait_for_state'))).toEqual(['live', 'live', 'live', 'live']);
-    await pt.apps.deploy('app_1');
-    expect(calls[4].url.searchParams.has('wait_for_state')).toBe(false);
   });
 
   test('update: env edits keep, unset (null) and set; sleep_after_minutes pass through', async () => {
@@ -223,41 +212,6 @@ describe('apps: maps and empty edits', () => {
   });
 });
 
-describe('apps: waited releases', () => {
-  test('a waited edit whose release did not go live throws with the release; live or none resolves', async () => {
-    for (const status of ['failed', 'cancelled', 'superseded', 'building', 'checking']) {
-      const answer = { id: 'app_1', redeployed: true, deployment: { id: 'dpl_2', seq: 2, status, error: status === 'failed' ? 'health check failed' : null } };
-      const { pt } = client(() => answer);
-      const err = await pt.apps.update('app_1', { port: 81 }, { waitForLive: true }).catch((e) => e);
-      expect(err).toBeInstanceOf(AppDeploymentNotLiveError);
-      expect(err.deployment).toEqual(answer.deployment);
-      expect(err.body).toEqual(answer);
-      expect(err.code).toBe('release_not_live');
-    }
-    const live = client(() => ({ id: 'app_1', deployment: { id: 'dpl_2', seq: 2, status: 'live' } }));
-    expect((await live.pt.apps.update('app_1', { port: 81 }, { waitForLive: true })).deployment?.status).toBe('live');
-    const none = client(() => ({ id: 'app_1', redeploy_queued: false }));
-    expect((await none.pt.apps.update('app_1', { name: 'n' }, { waitForLive: true })).redeploy_queued).toBe(false);
-    // Not waited: a queued release is the normal answer.
-    const queued = client(() => ({ id: 'app_1', deployment: { id: 'dpl_2', seq: 2, status: 'queued' } }));
-    expect((await queued.pt.apps.update('app_1', { port: 81 })).deployment?.status).toBe('queued');
-  });
-
-  test("a waited deploy, rollback or create the API answers 502 throws the same error", async () => {
-    const body = { id: 'dpl_3', seq: 3, status: 'failed', error: 'build failed', deployment: { id: 'dpl_3', seq: 3, status: 'failed', error: 'build failed' } };
-    const { pt } = client(() => body, 502);
-    for (const call of [
-      () => pt.apps.deploy('app_1', undefined, { waitForLive: true }),
-      () => pt.apps.rollback('app_1', undefined, { waitForLive: true }),
-      () => pt.apps.create({ slug: 'a', port: 1, source: { kind: 'image', image: 'nginx:1.27' } }, { waitForLive: true }),
-    ]) {
-      const err = await call().catch((e) => e);
-      expect(err).toBeInstanceOf(AppDeploymentNotLiveError);
-      expect(err.deployment.id).toBe('dpl_3');
-    }
-  });
-});
-
 describe('apps: a change is sent once', () => {
   test('a 503 unavailable is not resent for any change, with the default retries on', async () => {
     const { pt, calls } = client(() => ({ error: 'unavailable', code: 'unavailable' }), 503, 'default');
@@ -312,30 +266,6 @@ describe('apps: redirects are refused', () => {
 });
 
 describe('apps: waited edits, org-wide reads and edit checks', () => {
-  test('a waited edit that queued a release must name it live: missing, null, {} or a missing status throw', async () => {
-    const answers: unknown[] = [
-      { redeploy_queued: true },
-      { redeploy_queued: true, deployment: null },
-      { redeploy_queued: true, deployment: {} },
-      { redeploy_queued: true, deployment: { id: 'dpl_2', seq: 2 } },
-      { redeploy_queued: true, deployment: { id: 'dpl_2', seq: 2, status: '' } },
-      { redeploy_queued: false, deployment: {} },
-    ];
-    for (const answer of answers) {
-      const { pt } = client(() => answer);
-      const err = await pt.apps.update('app_1', { port: 81 }, { waitForLive: true }).catch((e) => e);
-      expect(err).toBeInstanceOf(AppDeploymentNotLiveError);
-      expect(err.deployment).toBeNull();
-      expect(err.message).not.toContain('undefined');
-      expect(err.message).toContain('did not go live');
-    }
-    // Nothing queued, nothing named: the edit changed nothing that runs.
-    for (const answer of [{ redeploy_queued: false }, { redeploy_queued: false, deployment: null }, {}]) {
-      const { pt } = client(() => answer);
-      await expect(pt.apps.update('app_1', { name: 'n' }, { waitForLive: true })).resolves.toEqual(answer as any);
-    }
-  });
-
   test('listDeployments and githubInstall read their routes', async () => {
     const { pt, calls } = client((c) => (c.url.pathname.endsWith('/install') ? { url: 'https://github.com/apps/x/installations/new?state=s' } : []));
     expect(await pt.apps.listDeployments()).toEqual([]);

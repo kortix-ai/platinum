@@ -125,6 +125,8 @@ const RUNTIME_ARGS = {
   'release-cmd': { type: 'string', description: 'Command run with sh -c before each release serves, e.g. "npm run migrate"; a failure stops the release' },
   'start-cmd': { type: 'string', description: 'Command the app starts with, run with sh -c, in place of its image\'s own, e.g. "node worker.js"' },
   'extra-port': { type: 'string', description: 'Also answer on another port, at an address of its own: NAME=PORT, e.g. admin=9000. One at most' },
+  'start-timeout': { type: 'string', description: 'Minutes the app may take to start before a release is given up: 1-15 (0: the usual 3)' },
+  'release-timeout': { type: 'string', description: 'Minutes the release command may run: 1-30 (0: the usual 5)' },
   cpu: { type: 'string' }, ram: { type: 'string', description: 'RAM in MB' },
   ...REPLICAS_ARG, ...SLEEP_ARG, ...VOLUME_ARG,
   access: { type: 'string', description: 'Who may open the URL: public (default), password, token, or none for an app without an address (a worker, a bot, a database)' },
@@ -132,7 +134,10 @@ const RUNTIME_ARGS = {
 } as const;
 
 /** Settings that came later, and what an API from before one does not support. */
-const LATER = [['release_cmd', 'release commands'], ['start_cmd', 'start commands'], ['ports', 'an extra port'], ['health_cmd', 'health commands']] as const;
+const LATER = [
+  ['release_cmd', 'release commands'], ['start_cmd', 'start commands'], ['ports', 'an extra port'], ['health_cmd', 'health commands'],
+  ['start_timeout_minutes', '--start-timeout'], ['release_timeout_minutes', '--release-timeout'],
+] as const;
 /** The address of each port beside the main one. */
 const sayPorts = (ctx: Ctx, app: { port_urls?: Record<string, string> } | null | undefined): void => {
   for (const [name, url] of Object.entries(app?.port_urls ?? {})) note(ctx, `  ${name}: ${url}`);
@@ -144,8 +149,8 @@ const sayPorts = (ctx: Ctx, app: { port_urls?: Record<string, string> } | null |
  * An app with an access rule or a setting of LATER is created empty, and `source`
  * is not even called before the answer shows it: an API from before one ignores it,
  * and would put the app online for anyone, without its migration, running something
- * else, without its other address, or restart it for want of an answer over HTTP. An app whose first release could not be queued is deleted
- * again; it never ran.
+ * else, without its other address, giving up on it too early, or restarting it for want of an answer over HTTP. An app
+ * whose first release could not be queued is deleted again; it never ran.
  *
  * One with no port is made in one request: only a server that knows all of these takes it.
  */
@@ -209,7 +214,7 @@ const create = defineCommand({
     render(r, ctx.output);
   }),
 });
-const FOLDER_ONLY = ['port', 'health-path', 'health-cmd', 'env', 'secret', 'env-file', 'plain', 'build-env', 'release-cmd', 'start-cmd', 'extra-port', 'cpu', 'ram', 'replicas', 'sleep-after', 'volume', 'access', 'access-secret'] as const;
+const FOLDER_ONLY = ['port', 'health-path', 'health-cmd', 'env', 'secret', 'env-file', 'plain', 'build-env', 'release-cmd', 'start-cmd', 'extra-port', 'start-timeout', 'release-timeout', 'cpu', 'ram', 'replicas', 'sleep-after', 'volume', 'access', 'access-secret'] as const;
 
 /** The mounts as the API keeps them: a volume by its id, so that the same one given by name is no change. One that is not
  *  there is told before anything is uploaded. */
@@ -227,7 +232,7 @@ async function keptMounts(ctx: Ctx, mounts: Mounts, at: string): Promise<Mounts>
 }
 
 /** Options that configure a process: a static site runs none. */
-const NOT_STATIC = ['dockerfile', 'port', 'health-path', 'health-cmd', 'env-file', 'plain', 'env', 'secret', 'build-env', 'release-cmd', 'start-cmd', 'extra-port', 'cpu', 'ram', 'replicas', 'sleep-after', 'volume'] as const;
+const NOT_STATIC = ['dockerfile', 'port', 'health-path', 'health-cmd', 'env-file', 'plain', 'env', 'secret', 'build-env', 'release-cmd', 'start-cmd', 'extra-port', 'start-timeout', 'release-timeout', 'cpu', 'ram', 'replicas', 'sleep-after', 'volume'] as const;
 /** The API asks an app for a port until it has a source that needs none. */
 const UNUSED_PORT = 80;
 /** What an app deploys from, for a refusal to replace it. */
@@ -285,7 +290,7 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
     settings.access_secret = await promptHidden(paint.dim(`the ${settings.access_mode} that opens ${slug} (not echoed): `));
   }
   // All that will be sent; of an app that exists, what differs is.
-  const FLAG: Record<string, string> = { slug: 'app', health_path: 'health-path', health_cmd: 'health-cmd', ram_mb: 'ram', sleep_after_minutes: 'sleep-after', access_mode: 'access', volumes: 'volume', start_cmd: 'start-cmd', release_cmd: 'release-cmd', ports: 'extra-port', source: 'dockerfile' };
+  const FLAG: Record<string, string> = { slug: 'app', health_path: 'health-path', health_cmd: 'health-cmd', ram_mb: 'ram', sleep_after_minutes: 'sleep-after', access_mode: 'access', volumes: 'volume', start_cmd: 'start-cmd', release_cmd: 'release-cmd', ports: 'extra-port', source: 'dockerfile', start_timeout_minutes: 'start-timeout', release_timeout_minutes: 'release-timeout' };
   const body = checkSettings(app ? { ...settings, source: from } : { slug, ...(port === undefined ? {} : { port }), ...settings, source: from }, (k) => written(FLAG[k] ?? k));
   if (!app && noPort) pathNeedsPort(body, written('health-path') || undefined);
   if (settings.volumes) settings.volumes = (body as Record<string, unknown>).volumes = await keptMounts(ctx, settings.volumes as Mounts, written('volume'));
@@ -404,11 +409,12 @@ const SET_ARGS = {
   'extra-port': RUNTIME_ARGS['extra-port'],
   'clear-extra-port': { type: 'boolean', description: 'Answer on the main port only' },
   'clear-image-login': { type: 'boolean', description: 'Forget the login of the image\'s registry (--image-user), from the next deploy on' },
+  'start-timeout': RUNTIME_ARGS['start-timeout'], 'release-timeout': RUNTIME_ARGS['release-timeout'],
   access: { type: 'string', description: 'Who may open the URL: public, password, token, or none for an app without an address (a worker, a bot, a database)' },
   'access-secret': { type: 'string', description: 'The password or token, 8+ characters (or PT_APP_ACCESS_SECRET, which keeps it out of shell history)' },
 } as const;
 const set = defineCommand({
-  meta: { name: 'set', description: 'Change an app\'s settings. A new port, health path, health command, volumes, release command, start command or extra port deploy again; a name, --replicas, --sleep-after, --watch-path or --access needs no redeploy.' },
+  meta: { name: 'set', description: 'Change an app\'s settings. A new port, health path, health command, volumes, release command, start command or extra port deploy again; a name, --replicas, --sleep-after, --watch-path or --access needs no redeploy, and --start-timeout and --release-timeout count from the next deploy.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, ...SET_ARGS, ...WAIT_ARG },
   run: handler(async (ctx, args) => {
     if (args.volume && args['clear-volumes']) throw new CliError('--volume and --clear-volumes: give one');

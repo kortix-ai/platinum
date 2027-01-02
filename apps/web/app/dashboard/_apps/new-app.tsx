@@ -9,11 +9,11 @@ import { InlineError } from '@/components/inline-error';
 import { PlatinumSelect } from '@/components/platinum-select';
 import { Button } from '@/components/ui/button';
 import { Field, Input, InputGroup } from '@/components/ui/field';
-import { accessForm, accessPatch, accessProblem, cmdProblem, cmdWords, afterDeployHref, envProblem, envValues, errText, extraPortProblem, fmtMem, fmtSleep, nameTaken, portForm, portsValue, sleepProblem, sleepValue, slugFrom, slugProblem, SLUG_MAX, type AccessForm, type App, type EnvRow, type PortForm } from '@/lib/apps';
+import { accessForm, accessPatch, accessProblem, cmdProblem, cmdWords, afterDeployHref, envProblem, envValues, errText, extraPortProblem, fmtMem, fmtSleep, limitForm, limitProblem, nameTaken, portForm, portsValue, sleepProblem, sleepValue, slugFrom, slugProblem, SLUG_MAX, TIME_LIMITS, type AccessForm, type App, type EnvRow, type PortForm } from '@/lib/apps';
 import { go, hostOf, LinkButton, More, useApps } from './parts';
 import { Crumbs } from './app-page';
 import { EnvEditor } from './env-editor';
-import { AccessFields, BuildFields, Fields, healthPath, PortFields, portProblem, RuntimeFields, SleepFields, SourceKind, type RuntimeForm } from './settings';
+import { AccessFields, BuildFields, Fields, healthPath, LimitFields, PortFields, portProblem, RuntimeFields, SleepFields, SourceKind, type RuntimeForm } from './settings';
 import { formOf, SourceFields, sourceOf, sourceProblem, type SourceForm } from './source-fields';
 
 /** The port to begin with. A repository needs none: its Dockerfile says it, or else it is 3000. */
@@ -33,6 +33,7 @@ export function NewApp() {
   const [sleep, setSleep] = useState<string | null>(null);   // null: always on
   const [access, setAccess] = useState<AccessForm>(() => accessForm({}));   // public
   const [healthCmd, setHealthCmd] = useState('');   // for an app with no address, in place of a port and a path
+  const [limits, setLimits] = useState(() => limitForm());
   const [region, setRegion] = useState('');
   const [regions, setRegions] = useState<Array<{ region: string; label?: string }>>([]);
   const [suffix, setSuffix] = useState('');
@@ -59,13 +60,14 @@ export function NewApp() {
     if (busy) return;
     setTried(true); setErr('');
     if (sourceProblem(source) || slugProblem(name) || (asked && portProblem(run.port) && !portFree)) return;
-    const bad = envProblem(env) || envProblem(build) || accessProblem(access, false) || (asked ? extraPortProblem(extra, run.port, name) || sleepProblem(sleep) : cmdProblem('health', cmdWords(healthCmd)));
+    const bad = envProblem(env) || envProblem(build) || accessProblem(access, false) || (asked ? extraPortProblem(extra, run.port, name) || sleepProblem(sleep) : cmdProblem('health', cmdWords(healthCmd)))
+      || TIME_LIMITS.map((l) => { const no = limitProblem(limits[l.field], l); return no && `${l.label}: ${no}`; }).find(Boolean);
     if (bad) { setErr(bad); return; }
     setBusy(true);
     try {
       const r = await api.post('/v1/apps', {
         slug: name, source: sourceOf(source), ...(asked ? { ...(portFree ? {} : { port: Number(run.port) }), health_path: healthPath(run.health) } : healthCmd.trim() ? { health_cmd: cmdWords(healthCmd) } : {}), runtime_env: envValues(env), build_env: envValues(build),
-        cpu: Number(run.cpu), ram_mb: Number(run.ram), disk_gb: diskGb, ...(Number(run.vms) > 1 ? { replicas: Number(run.vms) } : {}), ...(region ? { region } : {}), ...(extra.name && asked ? { ports: portsValue(extra) } : {}), ...(sleep !== null && asked ? { sleep_after_minutes: sleepValue(sleep) } : {}), ...accessPatch(access, 'public'),
+        cpu: Number(run.cpu), ram_mb: Number(run.ram), disk_gb: diskGb, ...(Number(run.vms) > 1 ? { replicas: Number(run.vms) } : {}), ...(region ? { region } : {}), ...Object.fromEntries(TIME_LIMITS.flatMap(({ field }) => (limits[field] ? [[field, Number(limits[field])]] : []))), ...(extra.name && asked ? { ports: portsValue(extra) } : {}), ...(sleep !== null && asked ? { sleep_after_minutes: sleepValue(sleep) } : {}), ...accessPatch(access, 'public'),
       }, { quiet: true });
       go(afterDeployHref(r.id, r));
     } catch (x: any) {
@@ -90,6 +92,7 @@ export function NewApp() {
       <More label={asked ? 'Port, health check and size' : 'Health check and size'} hint={[!asked ? healthCmd.trim() || 'Its program runs' : portFree ? 'Automatic' : `:${run.port}${healthPath(run.health)}`, `${run.cpu} vCPU`, fmtMem(Number(run.ram)), `${diskGb} GiB disk`].map((x) => x.replaceAll(' ', '\u00a0')).join(', ')}>
         {!asked && <Field label="Health command" optional><Input value={healthCmd} placeholder="pg_isready -q" spellCheck={false} autoComplete="off" autoCapitalize="none" onChange={(e) => setHealthCmd(e.target.value)} /></Field>}
         <RuntimeFields form={run} asked={asked} usual={{ disk: String(DISK) }} anyPort={source.kind === 'git'} onChange={(p) => { if (p.port !== undefined) setOwnPort(!!p.port); setRun((r) => ({ ...r, ...p })); }} />
+        <LimitFields value={limits} onChange={setLimits} />
         {regions.length > 1 && <Field label="Region"><PlatinumSelect className="input w-full" value={region} onChange={(e) => setRegion(e.target.value)}><option value="">Any region</option>{regions.map((r) => <option key={r.region} value={r.region}>{r.label || r.region}</option>)}</PlatinumSelect></Field>}
       </More>
       {asked && <More label="Extra port" hint={extra.name && extra.port ? `${extra.name} :${extra.port}` : undefined}><PortFields app={{ slug: name, url: name && suffix ? `https://${name}${suffix}/` : '' }} value={extra} onChange={setExtra} /></More>}

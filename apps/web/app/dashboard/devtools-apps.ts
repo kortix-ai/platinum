@@ -23,9 +23,13 @@ type Commit = { sha: string; branch: string; message: string; author: string };
 type Outcome = 'live' | 'build' | 'release' | 'boot' | 'health';
 type StepName = 'build' | 'release' | 'boot' | 'health' | 'switch';
 
+/** How a release is asked whether it is well, and how long it may take: a rollback brings both back. */
+type Asked = Pick<MockApp, 'healthPath' | 'healthCmd' | 'allowAuth' | 'startLimit' | 'releaseLimit'>;
+const askedOf = ({ healthPath, healthCmd, allowAuth, startLimit, releaseLimit }: Asked): Asked => ({ healthPath, healthCmd, allowAuth, startLimit, releaseLimit });
+
 /** One release. The simulation runs from `start`; everything the API reports is computed from it and the clock. */
 type Dpl = {
-  seq: number; trigger: 'create' | 'manual' | 'push' | 'env' | 'rollback'; source: Source; commit: Commit | null; env: Env; cmd?: string[] | null; startCmd?: string[] | null; ports?: Record<string, number>;
+  seq: number; trigger: 'create' | 'manual' | 'push' | 'env' | 'rollback'; source: Source; commit: Commit | null; env: Env; cmd?: string[] | null; startCmd?: string[] | null; ports?: Record<string, number>; asked: Asked;
   created: number; start: number | null; outcome: Outcome; took: Record<StepName, number>;   // step lengths, ms
   cancelled?: number; replaced?: number; skipped?: number; quota?: boolean; listens?: number; reused?: number;
 };
@@ -34,7 +38,7 @@ type MockApp = {
   cpu: number; ramMb: number; diskGb: number; region: string; created: number; buildEnv: Env; env: Env;
   autoDeploy: boolean; allowAuth?: boolean; health: 'healthy' | 'unhealthy' | 'unknown'; stopped: boolean; booted: number; dpls: Dpl[];   // oldest first
   vms?: number; watch?: string[]; leftOut?: { sha: string; message: string; author: string; files: number; at: string } | null; saved?: Observed['saved']; sleepAfter?: number | null; asleep?: boolean; volumes?: Record<string, { volume: string; read_only?: boolean; subdir?: string }>;
-  access?: 'public' | 'password' | 'token' | 'none'; accessSecret?: string | null; releaseCmd?: string[] | null; startCmd?: string[] | null; hookMade?: number; ports?: Record<string, number>;
+  access?: 'public' | 'password' | 'token' | 'none'; accessSecret?: string | null; releaseCmd?: string[] | null; startCmd?: string[] | null; startLimit?: number | null; releaseLimit?: number | null; hookMade?: number; ports?: Record<string, number>;
   alerts?: Record<string, Partial<Alert>>;   // by kind: only what differs from the default
   domains?: Array<{ id: string; hostname: string; created: number; verified: number | null; tries: number; active?: boolean; suspended?: boolean }>;
   /** The pull request that it is a preview of, and of which app. It is in no list of apps. */
@@ -84,7 +88,7 @@ function seed(i: number, now: number, { build: buildVars, ...a }: Partial<Omit<M
     const took = { build: (38 + ((seq * 17 + i * 11) % 60)) * S, release: (6 + (seq % 5)) * S, boot: (4 + (seq % 4)) * S, health: p.outcome === 'health' ? 120 * S : (2 + (seq % 5)) * S, switch: S };
     const next = past.slice(0, k).reverse().find((x) => x.end === 'replaced' || x.end === 'live');
     return {
-      seq, created, start: end === 'skipped' ? null : created + 2 * S, outcome: 'live', took, env: app.env, cmd: app.releaseCmd, startCmd: app.startCmd, ports: app.ports,
+      seq, created, start: end === 'skipped' ? null : created + 2 * S, outcome: 'live', took, env: app.env, cmd: app.releaseCmd, startCmd: app.startCmd, ports: app.ports, asked: askedOf(app),
       trigger: seq === 1 ? 'create' : app.source.kind === 'git' ? 'push' : 'manual',
       source: app.source, commit: app.source.kind === 'git' ? commitFor(branch, i * 7 + seq) : null,
       ...(end === 'replaced' ? { replaced: next ? now - next.at + 60 * S : created + HOUR } : {}),
@@ -149,7 +153,7 @@ function build(now: number): MockApp[] {
     // Too large for previews. The one before the last has some that wait for a limit.
     add({ slug: 'trial', source: git('trial', 'main'), cpu: 16, ramMb: 32768, age: 2 * DAY, health: 'unknown' }, [{ at: 2 * DAY, end: 'failed', outcome: 'boot', quota: true }]),
     // A release command: it failed on the newest deploy, so the one before it still serves.
-    add({ slug: 'orders-api', name: 'Orders', saved: 'down', source: git('orders', 'main'), age: 9 * DAY, env: { DATABASE_URL: sealed }, releaseCmd: ['sh', '-c', 'npm run migrate && npm run seed'], startCmd: ['node', 'dist/server.js', '--port', '3000'], ports: { admin: 9000 } },
+    add({ slug: 'orders-api', name: 'Orders', saved: 'down', source: git('orders', 'main'), age: 9 * DAY, env: { DATABASE_URL: sealed }, releaseCmd: ['sh', '-c', 'npm run migrate && npm run seed'], startCmd: ['node', 'dist/server.js', '--port', '3000'], releaseLimit: 15, ports: { admin: 9000 } },
       [{ at: 25 * MIN, end: 'failed', outcome: 'release' }, { at: DAY, end: 'live' }, { at: 9 * DAY, end: 'replaced' }]),
     add({ slug: 'landing', name: 'Landing page', source: { kind: 'static', bundle_s3_key: 'mock' }, age: 6 * DAY }, [{ at: 20 * HOUR, end: 'live' }, { at: 6 * DAY, end: 'replaced' }]),
     add({ slug: 'worker-ui', source: git('worker-ui'), age: 5 * DAY, health: 'unknown', pulls: pulls() }, [{ at: 5 * DAY, end: 'failed', outcome: 'boot' }]),
@@ -197,7 +201,7 @@ function enqueue(a: MockApp, over: Partial<Dpl> & Pick<Dpl, 'trigger'>): Dpl {
   const text = JSON.stringify([over.source ?? a.source, a.releaseCmd]);
   const outcome: Outcome = /fail-build/.test(text) ? 'build' : a.releaseCmd && /fail-release|exit 1/.test(text) ? 'release' : /fail-boot/.test(text) ? 'boot' : /fail-health/.test(text) ? 'health' : 'live';
   const d: Dpl = {
-    seq, source: a.source, env: a.env, cmd: a.releaseCmd, startCmd: a.startCmd, ports: a.ports, created: now, start: null, outcome, took: { ...FAST },
+    seq, source: a.source, env: a.env, cmd: a.releaseCmd, startCmd: a.startCmd, ports: a.ports, asked: askedOf(a), created: now, start: null, outcome, took: { ...FAST },
     commit: a.source.kind === 'git' ? commitFor(a.source.ref || 'main', seq + a.slug.length) : null, ...over,
   };
   a.dpls.push(d);
@@ -272,6 +276,7 @@ function appView(a: MockApp, now: number) {
     id: a.id, orgId: 'org_dev', slug: a.slug, name: a.name, source: a.source, buildEnv: Object.fromEntries(Object.entries(a.buildEnv).flatMap(([k, v]) => (v.secret ? [] : [[k, v.value]]))), port: a.port, healthPath: a.healthPath,
     cpu: a.cpu, ramMb: a.ramMb, diskGb: a.diskGb, region: a.region, replicas: a.vms ?? 1, watch_paths: a.watch ?? [], state, auto_deploy: a.autoDeploy, auto_deploy_paused_by: !a.autoDeploy && live?.trigger === 'rollback' ? 'rollback' : null, health_allow_auth: !!a.allowAuth,
     build_env: a.buildEnv, health: live && !a.stopped ? (state === 'sleeping' ? 'sleeping' : a.health) : 'unknown', sleep_after_minutes: a.sleepAfter ?? null, volumes: a.volumes ?? {}, access_mode: a.access ?? 'public', has_access_secret: !!a.accessSecret, release_cmd: a.releaseCmd ?? null, health_cmd: a.healthCmd ?? null, start_cmd: a.startCmd ?? null, deploy_hook: a.hookMade ? { created_at: iso(a.hookMade) } : null, ports: a.ports ?? {}, port_urls: Object.fromEntries(Object.keys(a.ports ?? {}).map((name) => [name, `https://${a.slug}--${name}.${DOMAIN}/`])),
+    start_timeout_minutes: a.startLimit ?? null, release_timeout_minutes: a.releaseLimit ?? null,
     currentDeploymentId: live ? dplId(a, live.seq) : null, currentSandboxId: live && !a.stopped ? vmIds(a, live.seq)[0] ?? null : null,
     createdAt: iso(a.created), createdBy: 'usr_dev', updatedAt: iso(a.dpls[a.dpls.length - 1]?.created ?? a.created), deletedAt: null,
     url: a.access === 'none' ? '' : `https://${a.slug}.${DOMAIN}/`, runtime_env: a.env,
@@ -627,7 +632,7 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
   if (method === 'POST' && p === '/v1/apps') {
     if (store().some((a) => a.slug === body?.slug)) return refuse(409, 'slug_taken', `slug '${body.slug}' already in use in this org`);
     const a = seed(nextIndex(), now, {
-      slug: body.slug, name: body.name ?? null, source: toSource(body.source), port: body.port ?? 8080, healthPath: body.health_path || (body.access_mode !== 'none' || body.port ? '/' : null), healthCmd: body.health_cmd ?? null, age: 0,
+      slug: body.slug, name: body.name ?? null, source: toSource(body.source), port: body.port ?? 8080, healthPath: body.health_path || (body.access_mode !== 'none' || body.port ? '/' : null), healthCmd: body.health_cmd ?? null, startLimit: body.start_timeout_minutes ?? null, releaseLimit: body.release_timeout_minutes ?? null, age: 0,
       cpu: body.cpu ?? 2, ramMb: body.ram_mb ?? 2048, diskGb: body.disk_gb ?? 4, region: body.region ?? 'eu-west', env: toEnv(body.runtime_env, {}), vms: body.replicas ?? 1, sleepAfter: body.sleep_after_minutes || null, volumes: body.volumes ?? {}, ports: body.ports ?? {}, access: body.access_mode ?? 'public', accessSecret: body.access_secret ?? null,
     }, []);
     a.buildEnv = toEnv(body.build_env, {});
@@ -690,6 +695,8 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
     if (body.start_cmd !== undefined) a.startCmd = body.start_cmd;
     if (body.health_path === null) a.healthPath = null;
     if (body.health_cmd !== undefined) a.healthCmd = body.health_cmd;
+    if (body.start_timeout_minutes !== undefined) a.startLimit = body.start_timeout_minutes;   // the next release has it
+    if (body.release_timeout_minutes !== undefined) a.releaseLimit = body.release_timeout_minutes;
     if (body.ports !== undefined) a.ports = body.ports ?? {};
     if (body.previews) setPreviews(a, body.previews);
     const d = before !== shape() && liveOf(a, now) ? enqueue(a, { trigger: body.runtime_env || body.build_env ? 'env' : 'manual' }) : null;
@@ -700,7 +707,7 @@ export function mockAppsWrite(method: string, path: string, body: any): any {
     const to = a.dpls.find((d) => dplId(a, d.seq) === body?.to_deployment_id || d.seq === body?.to_release);
     if (!to) return refuse(409, 'no_rollback_target', 'no rollback target with a built template');
     const ran = endPending();
-    a.autoDeploy = false; a.source = to.source; a.env = to.env; a.releaseCmd = to.cmd; a.startCmd = to.startCmd; a.ports = to.ports;
+    a.autoDeploy = false; a.source = to.source; a.env = to.env; a.releaseCmd = to.cmd; a.startCmd = to.startCmd; a.ports = to.ports; Object.assign(a, to.asked);
     return answer(enqueue(a, { trigger: 'rollback', reused: to.reused ?? to.seq, source: to.source, commit: to.commit, env: to.env, outcome: 'live', took: { ...FAST, build: 0 } }), { rolling_back_to: to.seq, ...ran });
   }
   const ran = m[2] === 'stop' ? endPending() : {};

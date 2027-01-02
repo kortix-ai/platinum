@@ -33,6 +33,9 @@
 - An `image` source of `app_deploy` takes `username` and `token`, the login of a registry that asks for one;
   `{ kind: "image", token: null }` removes it and deploys nothing. `app_get` says who
   the app signs in as, never the token.
+- `app_deploy` takes `start_timeout_minutes` (1 to 15) and `release_timeout_minutes` (1 to 30), how long an app may take to start and
+  its release command to run, and `app_get` shows both. Alone they are saved and deploy
+  nothing. An API that cannot set them yet is told apart in the same way.
 - `browser_create` takes `profile_id` and `persist`: the browser starts from the saved profile and, with `persist`,
   saves itself into it at every stop. Browser rows carry `profile_id` and `persist`. `browser_load_profile` (manage)
   loads a profile into a running browser, replacing what it stores. Neither starts or loads a sealed profile:

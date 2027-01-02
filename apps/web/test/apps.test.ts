@@ -6,7 +6,7 @@ import { resolve } from 'node:path';
 import {
   addPairs, appsAgentPrompt, CLI_STEPS, afterDeployHref, appsHref, appState, canCancel, canRollBack, commitUrl, deploymentState, durationOf, elapsed, envProblem, errText, fmtDuration, hashTab, imageProblem,
   lineTone, logLines, looksSecret, metricPoints, normalizeRepo, parseAppsHash, repoLooksValid, runtimePatch, runtimeRows, slugFrom, slugProblem, SLUG_MAX, stepsOf, type AppsRoute, type Deployment, type Step,
-  accessProblem, cmdWords, cmdLine, cmdProblem, fmtSleep, isAsleep, sleepForm, sleepProblem, sleepValue, type AccessForm, type App,
+  accessProblem, cmdWords, cmdLine, cmdProblem, limitProblem, TIME_LIMITS, fmtSleep, isAsleep, sleepForm, sleepProblem, sleepValue, type AccessForm, type App,
   needsReadOnly, volumeOf, volumeRows, volumesProblem, volumesValue, type OrgVolume, type VolumeRow,
   extraPortProblem, imageRepository, portUrl,
   dnsRecords, domainLive, domainNeedsDns, domainState, type AppCustomDomain, hostnameProblem, normalizeHostname,
@@ -159,6 +159,20 @@ describe('custom domains', () => {
   });
 });
 
+describe('time limits', () => {
+  test('are whole minutes up to the most there is, empty for the usual one', () => {
+    const [start, release] = TIME_LIMITS;
+    for (const v of ['', '1', '15']) assert.equal(limitProblem(v, start), null);
+    for (const v of ['0', '16', '2.5', '-5', '1e1', ' 5']) assert.ok(limitProblem(v, start), v);
+    assert.equal(limitProblem('30', release), null); assert.match(limitProblem('31', release)!, /1 to 30, or nothing for 5/);
+  });
+  test('changing one alone deploys nothing, and only what changed is sent', () => {
+    const app: App = { id: 'a', slug: 'a', state: 'running', port: 80, start_timeout_minutes: 10, release_timeout_minutes: null };
+    const patch = (a: App, start: string) => settingsPatch(a, { ...draftOf(a), limits: { ...draftOf(a).limits, start_timeout_minutes: start } });
+    assert.deepEqual([patch(app, '10'), patch(app, '5'), patch(app, '')], [{ body: {}, deploys: false }, { body: { start_timeout_minutes: 5 }, deploys: false }, { body: { start_timeout_minutes: null }, deploys: false }]);
+    assert.deepEqual(patch({ ...app, start_timeout_minutes: undefined }, '5').body, {}, 'an API that does not know it');
+  });
+});
 describe('start and release command', () => {
   test('plain words are sent as they are, anything a shell must read goes through sh, and both read back as typed', () => {
     for (const [line, cmd] of [['npm run migrate', ['npm', 'run', 'migrate']], ['./bin/release --to=v2', ['./bin/release', '--to=v2']], ['a && b', ['sh', '-c', 'a && b']], ['echo $HOME', ['sh', '-c', 'echo $HOME']],
@@ -318,6 +332,21 @@ describe('the dev tools mock', () => {
     assert.equal(patch({ access_mode: 'token', access_secret: 'long-enough' }).has_access_secret, true);
     const none = patch({ access_mode: 'none' });
     assert.deepEqual([none.access_mode, none.has_access_secret, none.url], ['none', false, '']);
+  });
+  test('a rollback brings back how its release is asked whether it is well, and how long it may take', () => {
+    const real = Date.now; let now = real(); Date.now = () => now;
+    try {
+      const limits = { start_timeout_minutes: 10, release_timeout_minutes: 20 };
+      const { id } = (mockAppsWrite('POST', '/v1/apps', { slug: 'asked', source: { kind: 'image', image: 'a/b:1' }, port: 80, health_path: '/up', ...limits }) as MockReply).body, path = `/v1/apps/${id}`;
+      const asked = () => { const a = get(path); return [a.healthPath, a.health_cmd, a.health_allow_auth, a.start_timeout_minutes, a.release_timeout_minutes]; };
+      assert.deepEqual(asked(), ['/up', null, false, 10, 20]);
+      now += 600_000; get(path);
+      assert.equal(mockAppsWrite('PATCH', path, { start_timeout_minutes: 12 }).redeploy_queued, false);
+      mockAppsWrite('PATCH', path, { health_cmd: ['ready'], health_path: null, health_allow_auth: true, release_timeout_minutes: null });
+      now += 600_000; assert.deepEqual(asked(), [null, ['ready'], true, 12, null]);
+      mockAppsWrite('POST', `${path}/rollback`, { to_release: 1 });
+      assert.deepEqual(asked(), ['/up', null, false, 10, 20]);
+    } finally { Date.now = real; }
   });
   test('a release command runs before the start, stops a deploy that it fails, and a cancel says it may have run', () => {
     const real = Date.now; let now = real(); Date.now = () => now;
