@@ -913,6 +913,35 @@ func TestTheReleaseComesAfterTheNextWrite(t *testing.T) {
 	}
 }
 
+// The volume is full, so a close cannot save its bytes, and nothing can be saved after
+// it. A program empties the file to make room: that does not need the late bytes
+// saved first.
+func TestAFullVolumeDoesNotKeepAFileFromBeingEmptied(t *testing.T) {
+	t.Parallel()
+	x := newLateRig(t)
+	for _, size := range []int{5000, 2<<20 + 5000} {
+		for _, kind := range []string{"append", "in place"} {
+			name := x.file(digits(size))
+			x.failing("no room")
+			if errno := x.program(x.a, name, edit{kind, 100, []byte("mine")}); errno != syscall.ENOSPC {
+				t.Fatalf("the close: %v", errno)
+			}
+			f := x.begin(x.a, name)
+			if err := (edit{"cut", 0, nil}).through(f); err != nil {
+				t.Errorf("%s, %d bytes: emptied: %v", kind, size, err)
+			}
+			if fd := x.late(name); fd.isLate() {
+				t.Errorf("%s, %d bytes: it is late still", kind, size)
+			}
+			x.failing("")
+			x.must("the close", x.end(f, edit{kind, 0, []byte("next")}))
+			if got := x.read(x.b, name); string(got) != "next" {
+				t.Errorf("%s, %d bytes: %.220q", kind, size, got)
+			}
+		}
+	}
+}
+
 // The other mount saves the file between the two, and somebody here looks at what is
 // unsaved. It is not saved after all, though another program here has the file open
 // for writing.
