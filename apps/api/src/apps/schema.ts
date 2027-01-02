@@ -118,9 +118,10 @@ export type AppAccessMode = 'public' | 'password' | 'token' | 'none';
  * And of how many the memory is, and what those could have held: mem_mb is to be read against that, not against
  * what the app has now. A point from before these were kept has neither, and was of one VM.
  * mem_mb is what their host sees in use, file cache included. mem_own_mb is what their programs hold, as the VMs' own
- * kernels count it, of mem_own_limit_mb: absent unless each of them reported it.
+ * kernels count it, of mem_own_limit_mb: absent unless each of them reported it. cpu_missing: how many of those that
+ * served reported no CPU; absent, nobody knows. For the autoscaler, and not shown.
  */
-export type AppMetricPoint = { t: number; cpu_pct: number | null; mem_mb: number | null; vms?: number; mem_limit_mb?: number | null; mem_own_mb?: number; mem_own_limit_mb?: number };
+export type AppMetricPoint = { t: number; cpu_pct: number | null; mem_mb: number | null; vms?: number; mem_limit_mb?: number | null; mem_own_mb?: number; mem_own_limit_mb?: number; cpu_missing?: number };
 
 /** The platform keeps the app's CPU under `cpu` percent with `min` to `max` VMs, by moving `replicas` (apps/autoscale.ts). */
 export type AppAutoscale = { min: number; max: number; cpu: number };

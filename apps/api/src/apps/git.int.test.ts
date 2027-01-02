@@ -270,7 +270,17 @@ describe('the commit is of the source that is deployed', () => {
     const went = async (r: any) => { const d = await rig.ended(r.deployment.id); return [d.status, d.commit.sha, d.source.ref, d.env_snapshot.K?.value]; };
     const releases = async () => (await pg`SELECT 1 FROM app_deployments WHERE app_id = ${a.id}`).length;
     const post = async (op: string) => (await rig.call('POST', `/${a.id}/${op}`)).body;
-    return { a, was, asked, newest, branch, edit, k, went, releases, post, end: async () => { await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id, 30_000); git('branch', '-q', '-D', branch); } };
+    /** How many VMs it has, and the range the platform keeps that in, are in no release: an edit of them deploys nothing, whatever source is saved. */
+    const vmsOnly = async () => {
+      const before = await releases(), { current_deployment_id: live } = await rig.app(a.id);
+      for (const body of [{ autoscale: { min: 1, max: 2, cpu: 60 } }, { autoscale: { min: 1, max: 3, cpu: 70 } }, { autoscale: null, replicas: 2 }, { replicas: 1 }]) {
+        const r = await rig.call('PATCH', `/${a.id}`, body);
+        expect([r.status, r.body]).toEqual([200, expect.objectContaining({ ...body, redeploy_queued: false })]);
+        expect(r.body.deployment).toBeUndefined();
+      }
+      expect([await releases(), (await rig.app(a.id)).current_deployment_id]).toEqual([before, live]);
+    };
+    return { a, was, asked, newest, branch, edit, k, went, releases, vmsOnly, post, end: async () => { await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id, 30_000); git('branch', '-q', '-D', branch); } };
   }
 
   dbTest('after a change of source that failed, an edit and a start build it again at the same commit, never at a newer one', async () => {
@@ -282,6 +292,7 @@ describe('the commit is of the source that is deployed', () => {
 
     // The edit can be the repair. It fails once more, and the next one still builds that commit.
     const u = await notThere('failed');
+    await u.vmsOnly();
     rig.builds.set(`${repo}/repo`, { fail: 'still no' });
     expect(await u.went(await u.edit(u.k('1')))).toEqual(['failed', u.asked, u.branch, '1']);
     rig.builds.delete(`${repo}/repo`);
@@ -298,6 +309,7 @@ describe('the commit is of the source that is deployed', () => {
     const start = await t.post('start');
     expect([start.deployment, start]).toEqual([undefined, expect.objectContaining(told)]);
     expect(await t.releases()).toBe(2);
+    await t.vmsOnly();
 
     const one = await t.edit(t.k('1'));
     expect(one).toMatchObject({ redeploy_queued: true, source: { ref: t.branch }, ...told });

@@ -6,7 +6,7 @@ import type { AppAutoscale, AppAutoscaleNote, AppMetricPoint, ReleaseConfig } fr
 
 const NOW = Date.parse('2026-12-28T12:00:00Z'), MIN = 60_000;
 const iso = (agoMs: number) => new Date(NOW - agoMs).toISOString();
-const calm = (cpu: number, vms: number, n = 10): AppMetricPoint[] => Array.from({ length: n }, (_, i) => ({ t: NOW / 1000 - 30 - i * 60, cpu_pct: cpu, mem_mb: 1, vms }));
+const calm = (cpu: number, vms: number, n = 10): AppMetricPoint[] => Array.from({ length: n }, (_, i) => ({ t: NOW / 1000 - 30 - i * 60, cpu_pct: cpu, mem_mb: 1, vms, cpu_missing: 0 }));
 const look = (x: Partial<Look>): Look => ({ rule: { min: 1, max: 5, cpu: 70 }, replicas: 2, serving: 2, cpu: 50, silent: 0, well: true, points: [], note: {}, arriveMs: SCALE.arriveMs, now: NOW, ...x });
 const to = (x: Partial<Look>) => decide(look(x))?.to ?? null;
 
@@ -42,6 +42,12 @@ describe('one decision', () => {
     expect(to({ cpu: 10, points: calm(10, 2, SCALE.calmPoints - 1) })).toBeNull();
     // 2 x 29 = 58 under 0.85 x 70 = 59.5; 2 x 30 = 60 over it. One minute in ten is enough.
     expect([to({ cpu: 10, points: calm(29, 2) }), to({ cpu: 10, points: [...calm(10, 2, 9), ...calm(30, 2, 1)] })]).toEqual([1, null]);
+    // Minutes in which one VM was not heard of do not count as calm, and one that was busy all the same does.
+    const part = (pct: number, n: number) => calm(pct, 1, n).map((p) => ({ ...p, cpu_missing: 1 }));
+    expect([to({ cpu: 10, points: [...calm(10, 2, 7), ...part(10, 3)] }), to({ cpu: 10, points: [...calm(10, 2, 8), ...part(10, 2)] }), to({ cpu: 10, points: [...calm(10, 2, 9), ...part(65, 1)] })]).toEqual([null, 1, null]);
+    // So is one that does not say, as a control plane from before this was kept wrote it: not calm, and busy if it was.
+    const old = (pct: number, n: number) => calm(pct, 2, n).map(({ cpu_missing: _, ...p }) => p);
+    expect([to({ cpu: 10, points: old(10, 10) }), to({ cpu: 10, points: [...calm(10, 2, 7), ...old(10, 3)] }), to({ cpu: 10, points: [...calm(10, 2, 8), ...old(10, 2)] }), to({ cpu: 10, points: [...calm(10, 2, 9), ...old(65, 1)] })]).toEqual([null, null, 1, null]);
     expect(to({ cpu: 1, points: calm(1, 2), rule: { min: 2, max: 5, cpu: 70 } })).toBeNull();
   });
   test('not down within ten minutes of a step up, nor within two of a step down', () => {
@@ -88,7 +94,7 @@ function run(load: (minute: number) => number, minutes: number, rule: AppAutosca
     });
     if (s % 10) continue;
     const said = up.filter((v) => v.cpu !== null), now = NOW + s * 1000;
-    if (s % 60 === 0 && said.length) points.push({ t: now / 1000, cpu_pct: said.reduce((a, v) => a + v.cpu!, 0) / said.length, mem_mb: 1, vms: said.length });
+    if (s % 60 === 0 && said.length) points.push({ t: now / 1000, cpu_pct: said.reduce((a, v) => a + v.cpu!, 0) / said.length, mem_mb: 1, vms: said.length, cpu_missing: up.length - said.length });
     if (note.adding && up.length >= n) delete note.adding;
     const step = decide({ rule, replicas: n, serving: up.length, ...cpuNow(up.map((v) => ({ up: v.up * 1000, since: v.since * 1000, at: v.at * 1000, cpu: v.cpu })), s * 1000), well: true, points: points.slice(-60), note, arriveMs: SCALE.arriveMs, now });
     if (!step) continue;
