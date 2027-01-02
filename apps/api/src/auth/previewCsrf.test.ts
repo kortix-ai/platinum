@@ -2,7 +2,8 @@
 // other caller is untouched.
 
 import { describe, it, expect } from 'bun:test';
-import { isAdminCrossSiteRead, isPreviewCsrf, isPreviewTerminalHijack } from './previewCsrf';
+import { isAdminCrossSiteRead, isForeignSocket, isPreviewCsrf } from './previewCsrf';
+import { __resetDashboardOriginsForTests } from '../dashboardOrigins';
 
 const env = { PT_SBX_DOMAIN: 'sbx.platinum.dev' } as NodeJS.ProcessEnv;
 const h = (o: Record<string, string>) => new Headers(o);
@@ -73,17 +74,56 @@ describe('isPreviewCsrf', () => {
   });
 });
 
-describe('isPreviewTerminalHijack', () => {
+describe('isForeignSocket', () => {
   const cookie = 'pt.session_token=abc.sig';
-  it('refuses a cookie-authenticated upgrade from a preview or an opaque origin', () => {
-    expect(isPreviewTerminalHijack(h({ origin: PREVIEWS[0], cookie }), env)).toBe(true);
-    expect(isPreviewTerminalHijack(h({ origin: 'null', cookie }), env)).toBe(true);
+  // What infra/env.sh requires of the hosted production lane, and the wildcard its sign-in list carries.
+  const hosted = { ...env, PT_AUTH_TRUSTED_ORIGINS: 'https://platinum.dev,https://api.platinum.dev,https://*.platinum.dev' } as NodeJS.ProcessEnv;
+  const foreign = (o: Record<string, string>, e = hosted) => isForeignSocket(h({ cookie, host: 'api.platinum.dev', ...o }), e);
+
+  it('refuses a session from a page that is not the dashboard', () => {
+    for (const origin of [
+      ...PREVIEWS, 'null', 'NULL', '', 'https://status.platinum.dev', 'https://a.dev.platinum.dev', 'http://www.platinum.dev',
+      'https://www.platinum.dev:8443', 'https://platinum.dev.evil.example', 'https://evil.example', 'http://localhost:4000',
+    ]) expect(foreign({ origin }), origin).toBe(true);
   });
-  it('keeps the dashboard, bearer callers and non-browser callers', () => {
-    expect(isPreviewTerminalHijack(h({ origin: 'https://dev.platinum.dev', cookie }), env)).toBe(false);
-    expect(isPreviewTerminalHijack(h({ origin: PREVIEWS[0], authorization: 'Bearer pt_live_x' }), env)).toBe(false);
-    expect(isPreviewTerminalHijack(h({ cookie }), env)).toBe(false);
-    expect(isPreviewTerminalHijack(h({ origin: PREVIEWS[0] }), env)).toBe(false);   // no session to ride
+  it('a preview is refused also when it is the request\'s own host', () => {
+    expect(foreign({ origin: PREVIEWS[1], host: '3000-abc.sbx.platinum.dev' })).toBe(true);
+  });
+  it('keeps every hosted dashboard', () => {
+    for (const d of ['', 'www.', 'app.', 'dev.', 'preview.', 'staging.', 'api.']) expect(foreign({ origin: `https://${d}platinum.dev` }), d).toBe(false);
+  });
+  it('keeps a self-hosted dashboard on another address', () => {
+    const at = (origin: string, trusted: string, host = 'api.example.com') =>
+      foreign({ origin, host }, { PT_SBX_DOMAIN: 'sbx.example.com', PT_AUTH_TRUSTED_ORIGINS: trusted } as NodeJS.ProcessEnv);
+    expect(at('https://console.example.com', 'https://console.example.com')).toBe(false);
+    expect(at('http://10.0.0.5:8080', 'http://10.0.0.5:8080', '10.0.0.5:3000')).toBe(false);
+    expect(at('https://api.example.com', '')).toBe(false);                       // served by the control plane itself
+    expect(at('http://localhost:3002', '', 'localhost:3002')).toBe(false);
+    expect(at('https://team-a.example.com', 'https://*.example.com')).toBe(false);
+    expect(at('https://team-a.example.com', '*.example.com')).toBe(false);
+    expect(at('https://3000-x.sbx.example.com', 'https://*.example.com')).toBe(true);
+    expect(at('https://xexample.com', '*.example.com')).toBe(true);
+    expect(at('https://other.example.com', 'https://console.example.com')).toBe(true);
+    expect(at('http://localhost:4000', '', 'localhost:3002')).toBe(true);        // another port shares the cookie, not the page
+  });
+  it('keeps PT_PUBLIC_APP_ORIGIN and PT_DASHBOARD_ORIGINS', () => {
+    const before = { app: process.env.PT_PUBLIC_APP_ORIGIN, dash: process.env.PT_DASHBOARD_ORIGINS };
+    const put = (k: string, v?: string) => { if (v === undefined) delete process.env[k]; else process.env[k] = v; };
+    try {
+      put('PT_PUBLIC_APP_ORIGIN', 'https://app.example.com/'); put('PT_DASHBOARD_ORIGINS', 'https://ops.example.com');
+      __resetDashboardOriginsForTests();
+      for (const origin of ['https://app.example.com', 'https://ops.example.com']) expect(foreign({ origin }), origin).toBe(false);
+    } finally {
+      put('PT_PUBLIC_APP_ORIGIN', before.app); put('PT_DASHBOARD_ORIGINS', before.dash);
+      __resetDashboardOriginsForTests();
+    }
+  });
+  it('an Authorization header makes a page no other one', () => {
+    for (const authorization of ['Bearer pt_live_x', 'Basic eDp5']) expect([foreign({ origin: PREVIEWS[0], authorization }), foreign({ origin: 'https://www.platinum.dev', authorization })]).toEqual([true, false]);
+  });
+  it('keeps a caller that is no browser, and a page with no session', () => {
+    expect(foreign({})).toBe(false);
+    expect(isForeignSocket(h({ origin: PREVIEWS[0] }), hosted)).toBe(false);
   });
 
   it('does not mistake a look-alike for a preview', () => {
@@ -94,16 +134,6 @@ describe('isPreviewTerminalHijack', () => {
 });
 
 describe('server wiring', () => {
-  it('the terminal upgrade refuses a preview hijack before the upgrade', async () => {
-    const src = await Bun.file(new URL('../server.ts', import.meta.url)).text();
-    const start = src.indexOf("if (url.pathname.endsWith('/terminal')");
-    const gate = src.indexOf('isPreviewTerminalHijack(req.headers)', start);
-    const upgrade = src.indexOf('srv.upgrade(req', start);
-    expect(start).toBeGreaterThan(-1);
-    expect(gate).toBeGreaterThan(start);
-    expect(upgrade).toBeGreaterThan(gate);
-  });
-
   it('the /v1 and /internal auth middleware refuses a preview CSRF before reading any credential', async () => {
     const src = await Bun.file(new URL('../server.ts', import.meta.url)).text();
     const start = src.indexOf('const authMiddleware = async');
