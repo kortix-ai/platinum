@@ -498,7 +498,7 @@ func (fd *fileData) ensureCurrent() error {
 		}
 		return nil
 	}
-	if ask, _ := fd.asks(); fd.late && fd.isDirty() && !ask {
+	if ask, out := fd.asks(); fd.late && fd.isDirty() && !ask && !out {
 		fd.giveUp()
 	}
 	if fd.have && fd.placed() {

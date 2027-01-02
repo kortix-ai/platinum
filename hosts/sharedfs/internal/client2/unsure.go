@@ -229,7 +229,7 @@ func (fd *fileData) saved(s *sentSave, r *wire2.Resp) {
 // asks: something of the file has no answer yet and is to be asked for again;
 // out: a save of it is on its way. fd.mu held.
 func (fd *fileData) asks() (ask, out bool) {
-	ask = fd.unk != nil || fd.doubt != nil
+	ask, out = fd.unk != nil || fd.doubt != nil, fd.appending
 	for _, fl := range fd.flights {
 		ask, out = ask || !fl.out, out || fl.out
 	}
