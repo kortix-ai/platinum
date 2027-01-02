@@ -231,13 +231,19 @@ func TestWhatDoesNotGoWithAppendedBytes(t *testing.T) {
 // writes the same place and appends. The next save must not do the first one once
 // more: the appended bytes are there once, and the other mount's write stays.
 func TestSaveOfBothWithoutItsAnswerIsNotDoneTwice(t *testing.T) {
-	for _, done := range []bool{true, false} {
-		t.Run(fmt.Sprintf("it was done: %v", done), func(t *testing.T) {
+	for i := range 4 {
+		done, open := i&1 == 0, i&2 == 0 // for writing: else it is only asked for, and then saved anew
+		t.Run(fmt.Sprintf("it was done: %v, the file is open: %v", done, open), func(t *testing.T) {
 			b := newBoth(t, 100<<10)
+			if open {
+				b.fd.mu.Lock()
+				b.fd.writers = 1
+				b.fd.mu.Unlock()
+			}
 			b.write(100, 40)
 			b.append(100)
 			b.tap.onCall(func(q *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
-				if q.Tail > 0 {
+				if q.Op == wire2.OPublish {
 					if done {
 						send()
 					}
