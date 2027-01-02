@@ -29,8 +29,8 @@ const share = async (id: string, runtime_env: Env, build_env: Env = {}) => {
   expect(r.status).toBe(200);
 };
 const live = async (d: string) => { const r = await rig.ended(d); expect([r.status, r.error_message]).toEqual(['live', null]); return r; };
-/** The variables of the VM that release `d` runs in. */
-const inVm = async (d: any) => { const { PORT: _port, ...env } = (await pg`SELECT env_vars FROM sandboxes WHERE id = ${d.sandbox_id}`)[0]!.env_vars; return env; };
+/** The variables of the VM that release `d` runs in, without those the platform gives. */
+const inVm = async (d: any) => { const { PORT: _port, PT_APP_URL: _url, ...env } = (await pg`SELECT env_vars FROM sandboxes WHERE id = ${d.sandbox_id}`)[0]!.env_vars; return env; };
 const own = async (id: string) => { const a = await rig.app(id); return [decryptEnv(a.runtime_env), decryptEnv(a.build_env)]; };
 const done = async (id: string) => { await rig.call('DELETE', `/${id}`); await rig.settled(id, 30_000); };
 
