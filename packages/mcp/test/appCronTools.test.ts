@@ -5,7 +5,7 @@ import { callTool, connectServer, routeMock, type Route } from './helpers.js';
 import { ALL_PERMISSIONS } from '../src/server.js';
 
 const AID = 'app_1', C = `/v1/apps/${AID}/crons`;
-const RUN = { id: 'crr_1', status: 'skipped', scheduled_at: '2026-12-28T03:30:00Z', started_at: null, finished_at: '2026-12-28T03:30:00Z', exit_code: null, error: 'the run before it had not ended', release: null, times: 3 };
+const RUN = { id: 'crr_1', status: 'skipped', scheduled_at: '2026-12-28T03:30:00Z', started_at: null, finished_at: '2026-12-28T03:30:00Z', exit_code: null, error: 'the run before it had not ended', release: null, times: 3, cleaning_up: false };
 const CRON = { id: 'crn_1', name: 'nightly', schedule: '30 3 * * *', timezone: 'UTC', command: ['node', 'clean.js'], timeout_s: 300, enabled: true, next_run_at: '2026-12-29T03:30:00Z', created_at: '', updated_at: '', last_run: RUN };
 async function connect(routes: Route[]) {
   const m = routeMock(routes);

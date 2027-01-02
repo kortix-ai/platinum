@@ -25,7 +25,9 @@ export const healthOf = (cfg: Pick<ReleaseConfig, 'health_path' | 'health_cmd'>)
   cfg.health_cmd?.length ? { by: 'cmd', cmd: cfg.health_cmd } : cfg.health_path === null ? { by: 'program' } : { by: 'http', path: cfg.health_path };
 
 /** `ended`: the program did, which does not pass by waiting. `silent`: nor does the VM say anything. */
-export type Inside = { is: 'well' } | { is: 'ended' | 'not_running' | 'cmd_failed' | 'silent'; detail: string }
+export type Inside = { is: 'well' } | { is: 'ended' | 'not_running' | 'silent'; detail: string }
+  /** `exit`: what the command exited with, if it did. `printed`: as it came, with whatever secrets are in it. */
+  | { is: 'cmd_failed'; detail: string; exit?: number; printed?: { stdout: string; stderr: string } }
   /** This control plane could not reach the VM's host: says nothing about the app. */
   | { is: 'unreachable'; detail: string };
 
@@ -82,22 +84,27 @@ const SAYS: Record<string, Inside> = {
 
 /** How long a health command may take. */
 export const HEALTH_CMD_MS = 5_000;
-type Ran = { ok: boolean; stdout?: string; stderr?: string; exit_code?: number; error?: string; output_too_large?: boolean };
+/** How much longer its answer may take: the guest waits up to a second for the last of the output. With the ping after it a look is over within the 11 s that monitor.ts counts on. */
+const ANSWER_MS = 3_000;
+type Ran = { ok: boolean; stdout?: string; stderr?: string; exit_code?: number; error?: string; timed_out?: boolean; output_too_large?: boolean };
 
-/** What a health command came to; null: the guest did not say. */
+/**
+ * What a health command came to; null: the guest did not say. One that printed more than is read is judged as any other:
+ * only its output is missing, and `error` then says that in place of a timeout (execcap.go writeExecReply).
+ */
 export function cmdSaid(r: Ran): Inside | null {
-  if (r.output_too_large) return { is: 'cmd_failed', detail: 'the health command printed too much for its result to be read' };
-  if (r.error === 'timeout') return { is: 'cmd_failed', detail: `the health command was still running after ${HEALTH_CMD_MS / 1000} s` };
-  if (typeof r.exit_code !== 'number') return null;
+  const printed = r.stdout || r.stderr ? { printed: { stdout: r.stdout ?? '', stderr: r.stderr ?? '' } } : {};
+  if (r.timed_out || r.error === 'timeout') return { is: 'cmd_failed', detail: `the health command was still running after ${HEALTH_CMD_MS / 1000} s`, ...printed };
+  if (typeof r.exit_code !== 'number') return r.output_too_large ? { is: 'cmd_failed', detail: 'the health command printed too much for its result to be read' } : null;
   if (r.exit_code === 0) return { is: 'well' };
-  const said = (r.stderr?.trim() || r.stdout?.trim() || r.error || '').split('\n').at(-1)!.trim().slice(0, 300);
-  return { is: 'cmd_failed', detail: `the health command exited ${r.exit_code}${said ? `: ${said}` : ''}` };
+  const said = (r.stderr?.trim() || r.stdout?.trim() || (r.output_too_large ? '' : r.error) || '').split('\n').at(-1)!.trim().slice(0, 300);
+  return { is: 'cmd_failed', detail: `the health command exited ${r.exit_code}${said ? `: ${said}` : ''}`, exit: r.exit_code, ...printed };
 }
 
 /** Ask the VM. */
 export async function askInside(sandboxId: string, health: Exclude<Health, { by: 'http' }>): Promise<Inside> {
   const run = (cmd: string[], max_output_bytes: number) =>
-    upkeepInvm<Ran>(sandboxId, { op: 'exec', cmd, timeout_ms: HEALTH_CMD_MS, max_output_bytes }, HEALTH_CMD_MS + 1500).catch(() => null);
+    upkeepInvm<Ran>(sandboxId, { op: 'exec', cmd, timeout_ms: HEALTH_CMD_MS, max_output_bytes }, HEALTH_CMD_MS + ANSWER_MS).catch(() => null);
   const r = await (health.by === 'cmd' ? run(releaseArgv(health.cmd), 65_536) : run(aliveArgv, 4096));
   const said = r && (health.by === 'cmd' ? cmdSaid(r) : SAYS[r.stdout?.trim() ?? '']);
   if (said) return said;

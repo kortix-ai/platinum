@@ -2550,7 +2550,7 @@ class Limits(BaseModel):
 
 class Status8(Enum):
     """
-    `skipped`: it was due and was not started, and `error` says why. `missed`: the platform could not start it within 5 minutes. `cancelled`: the app was stopped or deleted, or the job deleted, while it ran.
+    `skipped`: it was due and was not started, and `error` says why. `missed`: the platform could not start it within 5 minutes. `cancelled`: the app was stopped or deleted, or the job deleted, while it ran. A change of the job, or turning it off, is for the next run.
     """
     running = 'running'
     succeeded = 'succeeded'
@@ -2563,14 +2563,15 @@ class Status8(Enum):
 
 class AppCronRun(BaseModel):
     id: str
-    status: Status8 = Field(..., description='`skipped`: it was due and was not started, and `error` says why. `missed`: the platform could not start it within 5 minutes. `cancelled`: the app was stopped or deleted, or the job deleted, while it ran.')
+    status: Status8 = Field(..., description='`skipped`: it was due and was not started, and `error` says why. `missed`: the platform could not start it within 5 minutes. `cancelled`: the app was stopped or deleted, or the job deleted, while it ran. A change of the job, or turning it off, is for the next run.')
     scheduled_at: AwareDatetime = Field(..., description='When it was due, or was asked for.')
     started_at: AwareDatetime | None = Field(..., description='When the command was sent to its VM.')
     finished_at: AwareDatetime | None
     exit_code: int | None = Field(..., description='Null for one that did not end by itself.')
-    error: str | None
+    error: str | None = Field(..., description='While it is `running`: what the start of its VM waits for.')
     release: int | None = Field(..., description='The number of the release it ran from; null when nothing was started.')
     times: int = Field(..., description='How many times in a row it was skipped for the same reason; `scheduled_at` is the last of them. Otherwise 1.')
+    cleaning_up: bool = Field(..., description='It is over, and its VM has not ended yet. Until it has, the job does not run again.')
 
 
 class Preview(BaseModel):

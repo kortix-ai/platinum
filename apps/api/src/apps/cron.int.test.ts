@@ -17,22 +17,27 @@ type End = { lost: string } | { exitCode: number; timedOut: boolean; output: str
 /** What the command of a job does: how it ended, or null while it runs. */
 let plan: () => End | null = () => ({ exitCode: 0, timedOut: false, output: 'sent 3 mails\n' });
 let sent: { sandboxId: string; cmd: string[]; timeoutMs: number }[] = [];
+let names: string[] = [];
+/** The commands a VM has under the names they were sent with, for who did not hear so. */
+const inVm = new Map<string, string>();
 let startCmd: (id: string) => Promise<string> = async () => 'p1';
 /** What every delete of a VM is answered, if not done. */
 let refuses: string | null = null;
 /** The VM's part, as the tests say. */
 const standIn = () => cron.__setCronPlatformForTests({
-  startCmd: async (sandboxId, cmd, timeoutMs) => { sent.push({ sandboxId, cmd, timeoutMs }); return startCmd(sandboxId); },
+  startCmd: async (sandboxId, cmd, timeoutMs, name) => { sent.push({ sandboxId, cmd, timeoutMs }); names.push(name!); return startCmd(sandboxId); },
+  findCmd: async (_, name) => inVm.get(name) ?? null,
   cmdEnd: async () => plan(),
   deleteVm: async (d, id, wait) => { if (refuses) throw new Error(refuses); return (await import('./platform')).platform.deleteVm(d, id, wait); },
 });
-const TUNED = { pollMs: 40, closeMs: 30_000, everyMs: 5_000, leaseMs: 60_000, lateMs: 300_000, bootMaxMs: 600_000, graceMs: 120_000, keepRuns: 50, perProcess: 50, perProcessEnding: 25, batch: 50, perPass: 500, putOffMs: 30_000 };
+const TUNED = { pollMs: 40, closeMs: 30_000, everyMs: 5_000, leaseMs: 60_000, lateMs: 300_000, bootMaxMs: 600_000, graceMs: 120_000, keepRuns: 50, perProcess: 50, perProcessEnding: 25, batch: 50, perPass: 500, putOffMs: 30_000, stuckMs: 600_000, stuckEveryMs: 60_000 };
 
 beforeAll(async () => {
   if (!DB_READY) return;
   await rig.up();
   cron = await import('./cron');
   const { TUNING } = await import('./worker');
+  (await import('./platform')).CMD.arrivesMs = 400;
   Object.assign(TUNING, { pollMs: 60, drainMs: 300, healthMaxMs: 1500 });
   Object.assign(cron.CRON, TUNED);
   standIn();
@@ -40,7 +45,7 @@ beforeAll(async () => {
 afterEach(() => {
   plan = () => ({ exitCode: 0, timedOut: false, output: 'sent 3 mails\n' });
   startCmd = async () => 'p1';
-  setSystemTime(); sent = []; refuses = null; rig.holdBoots = false; rig.holdDeletes = false;
+  setSystemTime(); sent = []; names = []; inVm.clear(); refuses = null; rig.holdBoots = false; rig.holdDeletes = false;
   if (DB_READY) Object.assign(cron.CRON, TUNED);
 });
 afterAll(async () => {
@@ -133,7 +138,7 @@ describe('a cron job', () => {
     const unknown = await job(a.id);
     sent = [];
     await beat(); await beat();
-    expect((await runs(unknown))[0].error).toBe('its VM did not answer when the command was sent. It may have run');
+    expect((await runs(unknown))[0].error).toBe('its VM does not say that it got the command. It may have run');
     expect(sent.length).toBe(1);
     await remove(a.id);
   });
@@ -153,11 +158,11 @@ describe('a cron job', () => {
     over = true;
     await rig.until('the run to be over', async () => (await runs(id))[0].status === 'succeeded');
     await dueAgain(id); await cron.startDue();
-    expect((await runs(id)).at(-1)).toMatchObject({ status: 'skipped', times: 4 });
+    expect((await runs(id)).at(-1)).toMatchObject({ status: 'skipped', error: 'the VM of the run before it had not ended', times: 1 });
     rig.holdDeletes = false;
     await running;
     await dueAgain(id); await beat();
-    expect((await runs(id)).map((r) => r.status)).toEqual(['succeeded', 'skipped', 'succeeded']);
+    expect((await runs(id)).map((r) => r.status)).toEqual(['succeeded', 'skipped', 'skipped', 'succeeded']);
     expect(sent.length).toBe(2);
     await remove(a.id);
   });
@@ -261,9 +266,19 @@ describe('a cron job', () => {
     await pg`UPDATE app_cron_runs SET process = NULL, look_at = now() WHERE cron_id = ${lost}`;
     await cron.driveRuns();
     const [run] = await runs(lost);
-    expect(run).toMatchObject({ status: 'failed', error: 'the control plane was replaced just as the command was sent. It may have run', look_at: null });
+    expect(run).toMatchObject({ status: 'failed', error: 'its VM does not say that it got the command. It may have run', look_at: null });
     expect(sent.length).toBe(2);
     expect((await gone(run.sandbox_id)).state).toBe('deleted');
+    // The same, and the VM has it: found under its name, and followed to its end.
+    const found = await job(a.id);
+    await letGo(found);
+    inVm.set(names.at(-1)!, 'p7');
+    plan = () => ({ exitCode: 0, timedOut: false, output: 'found\n' });
+    await pg`UPDATE app_cron_runs SET process = NULL, look_at = now() WHERE cron_id = ${found}`;
+    await cron.driveRuns();
+    expect((await runs(found))[0]).toMatchObject({ status: 'succeeded', process: 'p7', output: 'found\n' });
+    expect(names).toEqual([...new Set(names)]);
+    expect(sent.length).toBe(3);
     await remove(a.id);
   });
 
@@ -275,13 +290,13 @@ describe('a cron job', () => {
       await Promise.all([import('../db/client'), import('./schema'), import('drizzle-orm'), import('./platform'), import('./deploys')]);
     const [run] = await db.select().from(appCronRuns).where(eq(appCronRuns.cronId, id));
     const [app] = await db.select().from(apps).where(eq(apps.id, a.id)), [d] = await db.select().from(appDeployments).where(eq(appDeployments.id, a.d));
-    const vm = await platform.createCronVm(app!, d!, releaseConfig(d!, app!), run!, null);
-    expect(await platform.createCronVm(app!, d!, releaseConfig(d!, app!), run!, null)).toBe(vm);
+    const vm = await platform.createCronVm(app!, d!, releaseConfig(d!, app!), run!);
+    expect(await platform.createCronVm(app!, d!, releaseConfig(d!, app!), run!)).toBe(vm);
     // A caller cannot make it another's: what it mounts, and who may wake it, are the app's to say.
     expect(await appOfVm({ id: vm, orgId: rig.org, templateId: d!.templateId })).toBe(a.id);
     const over = { ...run!, id: `crr_${ulid()}` };
     await pg`INSERT INTO app_cron_runs (id, cron_id, app_id, org_id, status, scheduled_at, timeout_s) VALUES (${over.id}, ${'crn_over' + over.id}, ${a.id}, ${rig.org}, 'cancelled', now(), 300)`;
-    await expect(platform.createCronVm(app!, d!, releaseConfig(d!, app!), over, null)).rejects.toBeInstanceOf(VmNotWanted);
+    await expect(platform.createCronVm(app!, d!, releaseConfig(d!, app!), over)).rejects.toBeInstanceOf(VmNotWanted);
     await cron.driveRuns();
     await remove(a.id);
   });
@@ -395,7 +410,7 @@ describe('a cron job', () => {
     await remove(b.id);
   });
 
-  dbTest('the next run waits for the word of the host, or for the time limit, and not at all for a command that was never sent', async () => {
+  dbTest('the next run waits for the word of the host, however long, and not at all for a command that was never sent', async () => {
     const a = await live(), { reconcileDriftedTombstones } = await import('../reconciler');
     /** A run that is over, whose VM is to be deleted by a host that does not answer. */
     const over = async () => {
@@ -416,18 +431,27 @@ describe('a cron job', () => {
     await pg`UPDATE host_commands SET status = 'failed', finished_at = now() WHERE sandbox_id = ${vm} AND op = 'sandbox.delete'`;
     await reconcileDriftedTombstones();
     expect((await gone(vm)).state).toBe('deleted');
-    expect(await waits(failed)).toMatchObject({ status: 'skipped', error: 'the run before it had not ended' });
-    // The second delete works.
+    expect(await waits(failed)).toMatchObject({ status: 'skipped', error: 'the VM of the run before it had not ended' });
+    // The second fails as well, and nobody but the runner would ask again.
+    await pg`UPDATE host_commands SET status = 'failed', finished_at = now() WHERE sandbox_id = ${vm} AND op = 'sandbox.delete'`;
+    await waits(failed);
+    expect((await pg`SELECT status FROM host_commands WHERE sandbox_id = ${vm} AND op = 'sandbox.delete' ORDER BY created_at, id`).map((c) => c.status)).toEqual(['failed', 'failed', 'pending']);
+    // The third works.
     rig.holdDeletes = false;
-    await rig.until('the second delete', async () => (await pg`SELECT 1 FROM host_commands WHERE sandbox_id = ${vm} AND op = 'sandbox.delete' AND status = 'done'`).length);
+    await rig.until('the third delete', async () => (await pg`SELECT 1 FROM host_commands WHERE sandbox_id = ${vm} AND op = 'sandbox.delete' AND status = 'done'`).length);
     expect(await waits(failed)).toMatchObject({ status: 'running' });
 
-    // A host that never answers: until the limit of the command and the grace have passed.
+    // A host that does not answer: what the command left running can still write, so its time limit changes nothing.
     const silent = await over();
-    await pg`UPDATE app_cron_runs SET sent_at = now() - interval '170 seconds' WHERE cron_id = ${silent}`;
+    await pg`UPDATE app_cron_runs SET sent_at = now() - interval '1 day' WHERE cron_id = ${silent}`;
+    expect(await waits(silent)).toMatchObject({ status: 'skipped' });
+    // Once its host is given up no word is to come. Then the limit has to be over.
+    cron.__setCronPlatformForTests({ startCmd: async () => 'p1', cmdEnd: async () => plan(), endOfDeleted: async () => 'no word' });
+    await pg`UPDATE app_cron_runs SET sent_at = now() - interval '170 seconds' WHERE cron_id = ${silent} AND sent_at IS NOT NULL`;
     expect(await waits(silent)).toMatchObject({ status: 'skipped' });
     await pg`UPDATE app_cron_runs SET sent_at = now() - interval '181 seconds' WHERE cron_id = ${silent} AND sent_at IS NOT NULL`;
     expect(await waits(silent)).toMatchObject({ status: 'running' });
+    standIn();
 
     // Cancelled while its VM starts: nothing was sent, so there is nothing to wait for.
     rig.holdBoots = true;
@@ -463,9 +487,10 @@ describe('a cron job', () => {
     await sentAgo(long, 181);
     expect(await look(long, -8)).toMatchObject({ status: 'timed_out', error: 'it was still running after 60 s' });
 
-    // A run that is over, whose host does not answer: its job is held until then, and no longer.
+    // A run that is over, whose host is given up: its job is held until then, and no longer.
     plan = () => ({ exitCode: 0, timedOut: false, output: '' });
     rig.holdDeletes = true;
+    cron.__setCronPlatformForTests({ startCmd: async () => 'p1', cmdEnd: async () => plan(), endOfDeleted: async () => 'no word' });
     const over = await job(a.id, { timeoutS: 60 });
     await cron.startDue();
     await rig.until('the run to be over', async () => (await look(over, 0)).status === 'succeeded');
@@ -473,12 +498,13 @@ describe('a cron job', () => {
     await sentAgo(over, 181);
     expect((await look(over, -8)).look_at).toBeNull();
 
+    standIn();
     rig.holdDeletes = false;
     await cron.driveRuns();
     await remove(a.id);
   });
 
-  dbTest('a VM whose delete is refused each time holds the job no longer than the time limit, and goes when its lifetime is over', async () => {
+  dbTest('a VM whose delete is refused each time holds the job, is reported, and goes when its lifetime is over', async () => {
     const a = await live(), { reapExpiredSandboxes } = await import('../sandboxTtl');
     const id = await job(a.id, { timeoutS: 60 });
     const look = async () => { await pg`UPDATE app_cron_runs SET look_at = now() WHERE cron_id = ${id} AND look_at IS NOT NULL`; await cron.driveRuns(); return (await runs(id))[0]; };
@@ -486,18 +512,133 @@ describe('a cron job', () => {
     await beat();
     const { sandbox_id: vm } = await look();
     await dueAgain(id); await cron.startDue();
-    expect((await runs(id)).map((r) => [r.status, r.error])).toEqual([['succeeded', null], ['skipped', 'the run before it had not ended']]);
-    await pg`UPDATE app_cron_runs SET sent_at = now() - interval '181 seconds' WHERE cron_id = ${id} AND sent_at IS NOT NULL`;
-    expect((await look()).look_at).toBeNull();
+    expect((await runs(id)).map((r) => [r.status, r.error])).toEqual([['succeeded', null], ['skipped', 'the VM of the run before it had not ended']]);
+    const mine = async () => { const warn = console.warn, said: string[] = []; console.warn = (m: string) => { said.push(m); }; try { await cron.stuckVms(); } finally { console.warn = warn; } return said.some((m) => m.includes(vm)); };
+    expect(await mine()).toBe(false);
+    await pg`UPDATE app_cron_runs SET sent_at = now() - interval '1 hour', finished_at = now() - interval '11 minutes' WHERE cron_id = ${id} AND sent_at IS NOT NULL`;
+    expect((await look()).look_at).not.toBeNull();
+    expect(await mine()).toBe(true);
     await dueAgain(id); await cron.startDue();
-    expect((await runs(id)).at(-1)).toMatchObject({ status: 'running' });
-    // Nobody here asks for its delete any more. Its lifetime does, and that is as long as the limit and a quarter of an hour.
+    expect((await runs(id)).at(-1)).toMatchObject({ status: 'skipped', times: 2 });
     expect((await gone(vm)).deleted_at).toBeNull();
     refuses = null;
     await pg`UPDATE sandboxes SET expires_at = now() WHERE id = ${vm}`;
     expect((await reapExpiredSandboxes()).deleted).toContain(vm);
     await rig.until('the VM to be gone', async () => (await gone(vm)).state === 'deleted');
-    await cron.driveRuns();
+    expect((await look()).look_at).toBeNull();
+    await dueAgain(id); await beat();
+    expect((await runs(id)).at(-1)).toMatchObject({ status: 'succeeded' });
+    await remove(a.id);
+  });
+
+  dbTest('a run goes as it was admitted: an edit of the job while its VM starts, or turning it off, is for the next one', async () => {
+    const a = await live();
+    const id = await job(a.id, { timeoutS: 40 });
+    rig.holdBoots = true;
+    await cron.startDue();
+    const driving = cron.driveRuns();
+    await rig.until('its VM to be made', async () => (await runs(id))[0].sandbox_id);
+    expect((await runs(id))[0].command).toEqual(CMD);
+    await pg`UPDATE app_crons SET command = '["rm", "-rf", "/data"]'::jsonb, timeout_s = 3600, next_run_at = NULL WHERE id = ${id}`;
+    rig.holdBoots = false;
+    await driving;
+    expect(sent.map((c) => [c.cmd, c.timeoutMs])).toEqual([[CMD, 40_000]]);
+    // Kept no longer than it is needed.
+    expect((await runs(id))[0]).toMatchObject({ status: 'succeeded', release: 1, command: null });
+    await remove(a.id);
+  });
+
+  dbTest('who was away for longer than its lease changes nothing of a run that another has taken', async () => {
+    const a = await live();
+    try {
+      for (const late of [new Error('timeout'), { exitCode: 9, timedOut: false, output: 'the first\n' }]) {
+        standIn();
+        const id = await job(a.id);
+        await letGo(id);
+        // The first asks how the command does, and hears nothing for a long time.
+        let asks = 0, hears: (e: End | Error) => void = () => {};
+        cron.__setCronPlatformForTests({ cmdEnd: async () => {
+          if (asks++) return { exitCode: 0, timedOut: false, output: 'the second\n' };
+          const end = await new Promise<End | Error>((ok) => { hears = ok; });
+          if (end instanceof Error) throw end;
+          return end;
+        } });
+        await pg`UPDATE app_cron_runs SET look_at = now() WHERE cron_id = ${id}`;
+        const first = cron.driveRuns();
+        await rig.until('the first to ask', async () => asks === 1);
+        await pg`UPDATE app_cron_runs SET look_at = now() WHERE cron_id = ${id}`;
+        await cron.driveRuns();
+        const done = (await runs(id))[0];
+        expect(done).toMatchObject({ status: 'succeeded', output: 'the second\n', look_at: null });
+        hears(late);
+        await first;
+        expect((await runs(id))[0]).toEqual(done);
+      }
+    } finally { standIn(); }
+    await remove(a.id);
+  });
+
+  dbTest('a step that takes longer than the lease keeps the run', async () => {
+    const a = await live();
+    const id = await job(a.id);
+    cron.CRON.leaseMs = 600;
+    startCmd = async () => { await Bun.sleep(1_500); return 'p1'; };
+    await cron.startDue();
+    const first = cron.driveRuns();
+    await rig.until('the command to be sent', async () => sent.length === 1);
+    await Bun.sleep(1_000);
+    const second = cron.driveRuns();
+    await Promise.all([first, second]);
+    expect((await runs(id))[0]).toMatchObject({ status: 'succeeded', claim: 1, process: 'p1', look_at: null });
+    await remove(a.id);
+  });
+
+  dbTest('what could not be started in time is not started later, and holds nothing up', async () => {
+    const a = await live();
+    const old = (id: string) => pg`UPDATE app_cron_runs SET created_at = now() - interval '11 minutes', look_at = now() WHERE cron_id = ${id}`;
+    const count = async () => (await rig.vms()).length;
+    // The control plane was away between the admission and the VM.
+    const away = await job(a.id), before = await count();
+    await cron.startDue(); await old(away); await cron.driveRuns();
+    expect((await runs(away))[0]).toMatchObject({ status: 'failed', error: 'its VM could not start: it took too long', sandbox_id: null, look_at: null });
+    expect(await count()).toBe(before);
+    // Between the VM and the command.
+    const booted = await job(a.id);
+    rig.holdBoots = true; cron.CRON.closeMs = 0;
+    await cron.startDue(); await cron.driveRuns();
+    await rig.until('its VM to be made', async () => (await runs(booted))[0].sandbox_id);
+    rig.holdBoots = false;
+    await rig.until('its VM to run', async () => (await gone((await runs(booted))[0].sandbox_id)).state === 'running');
+    cron.CRON.closeMs = TUNED.closeMs;
+    await old(booted); await cron.driveRuns();
+    expect((await runs(booted))[0]).toMatchObject({ status: 'failed', sent_at: null, look_at: null });
+    expect(sent.length).toBe(0);
+    // A VM that cannot be made, for a reason nobody foresaw. What it waited for, if that is known, is said.
+    cron.__setCronPlatformForTests({ createCronVm: async () => { throw new Error('a bug'); } });
+    const bug = await job(a.id);
+    await cron.startDue(); await cron.driveRuns();
+    expect((await runs(bug))[0]).toMatchObject({ status: 'running' });
+    await old(bug); await cron.driveRuns();
+    expect((await runs(bug))[0]).toMatchObject({ status: 'failed', look_at: null });
+    const { NotYet } = await import('./platform');
+    cron.__setCronPlatformForTests({ createCronVm: async () => { throw new NotYet('no room on any host', 60_000); } });
+    const full = await job(a.id);
+    await cron.startDue(); await cron.driveRuns();
+    expect((await runs(full))[0]).toMatchObject({ status: 'running', error: 'no room on any host' });
+    await old(full); await cron.driveRuns();
+    expect((await runs(full))[0]).toMatchObject({ status: 'failed', error: 'its VM could not start: no room on any host' });
+    standIn();
+    await remove(a.id);
+  });
+
+  dbTest('an organization that is suspended between the admission and the start of a run is not charged for it', async () => {
+    const a = await live(), before = (await rig.vms()).length;
+    const id = await job(a.id);
+    await cron.startDue();
+    await pg`INSERT INTO org_suspensions (org_id, reason, suspended_by, expires_at) VALUES (${rig.org}, 'test', 'test', now() + interval '1 hour')`;
+    try { await cron.driveRuns(); } finally { await pg`DELETE FROM org_suspensions WHERE org_id = ${rig.org}`; }
+    expect((await runs(id))[0]).toMatchObject({ status: 'skipped', error: 'this organization is suspended', look_at: null });
+    expect((await rig.vms()).length).toBe(before);
     await remove(a.id);
   });
 });

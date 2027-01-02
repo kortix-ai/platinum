@@ -146,3 +146,38 @@ dbTest('a key that may not mount the app\'s volumes cannot have a command read t
   await pg`UPDATE apps SET preview_of = NULL, preview_repository = NULL, preview_number = NULL WHERE id = ${id}`;
   for (const a of [id, of]) await rig.call('DELETE', `/${a}`);
 });
+
+dbTest('an edit goes by the job as it is when it is written, not as it was when it was asked for', async () => {
+  const id = await newApp(), made = (await rig.call('POST', crons(id), JOB)).body, one = `${crons(id)}/${made.id}`;
+  const waiting = () => rig.until('the edit to wait', async () => (await pg`SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query ILIKE '%app_crons%'`).length);
+  // Turned off by another, while this one changes the schedule.
+  let edit!: Promise<any>;
+  await pg.begin(async (tx) => {
+    await tx`UPDATE app_crons SET next_run_at = NULL WHERE id = ${made.id}`;
+    edit = rig.call('PATCH', one, { schedule: '@hourly' });
+    await waiting();
+  });
+  expect((await edit).body).toMatchObject({ schedule: '@hourly', enabled: false, next_run_at: null });
+  // Another changes the time zone: half past three there, and not in UTC.
+  await rig.call('PATCH', one, { enabled: true });
+  await pg.begin(async (tx) => {
+    await tx`UPDATE app_crons SET timezone = 'Asia/Kolkata' WHERE id = ${made.id}`;
+    edit = rig.call('PATCH', one, { schedule: '30 3 * * *' });
+    await waiting();
+  });
+  expect(new Date((await edit).body.next_run_at).getUTCHours()).toBe(22);
+  // The same schedule once more, as a deploy sends it, does not put off what is due now.
+  const [{ at }] = await pg`UPDATE app_crons SET next_run_at = date_trunc('second', now()) WHERE id = ${made.id} RETURNING next_run_at AS at` as any;
+  expect((await rig.call('PATCH', one, { schedule: '30 3 * * *', timezone: 'Asia/Kolkata', enabled: true })).body.next_run_at).toBe(at.toISOString());
+  await rig.call('DELETE', `/${id}`);
+});
+
+dbTest('a deleted job whose VM has not ended still takes a place', async () => {
+  const id = await newApp();
+  for (let i = 0; i < 9; i++) expect((await rig.call('POST', crons(id), { ...JOB, name: `job-${i}` })).status).toBe(201);
+  await pg`INSERT INTO app_cron_runs (id, cron_id, app_id, org_id, status, scheduled_at, timeout_s, look_at, finished_at) VALUES (${'crr_left' + id}, ${'crn_left' + id}, ${id}, ${rig.org}, 'cancelled', now(), 300, now() + interval '1 hour', now())`;
+  expect((await rig.call('POST', crons(id), JOB)).body.code).toBe('cron_limit');
+  await pg`UPDATE app_cron_runs SET look_at = NULL WHERE id = ${'crr_left' + id}`;
+  expect((await rig.call('POST', crons(id), JOB)).status).toBe(201);
+  await rig.call('DELETE', `/${id}`);
+});

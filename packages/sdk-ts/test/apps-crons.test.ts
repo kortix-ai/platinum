@@ -2,7 +2,7 @@
 import { expect, test } from 'bun:test';
 import { Platinum, ValidationError, type AppCron, type AppCronRun } from '../src/index.js';
 
-const run = { id: 'crr_1', status: 'succeeded', scheduled_at: '2026-12-28T03:30:00Z', started_at: '2026-12-28T03:30:03Z', finished_at: '2026-12-28T03:30:15Z', exit_code: 0, error: null, release: 4, times: 1 } satisfies AppCronRun;
+const run = { id: 'crr_1', status: 'succeeded', scheduled_at: '2026-12-28T03:30:00Z', started_at: '2026-12-28T03:30:03Z', finished_at: '2026-12-28T03:30:15Z', exit_code: 0, error: null, release: 4, times: 1, cleaning_up: false } satisfies AppCronRun;
 const cron = { id: 'crn_1', name: 'nightly', schedule: '30 3 * * *', timezone: 'UTC', command: ['node', 'clean.js'], timeout_s: 300, enabled: true, next_run_at: null, created_at: '', updated_at: '', last_run: run } satisfies AppCron;
 function client(answer: (line: string) => unknown, status = 200) {
   const calls: { line: string; body?: any }[] = [];

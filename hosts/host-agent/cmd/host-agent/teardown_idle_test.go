@@ -2,10 +2,8 @@ package main
 
 import (
 	"os"
-	"os/exec"
 	"path/filepath"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 )
@@ -48,79 +46,77 @@ func TestTeardownYieldLeavesWhatItShould(t *testing.T) {
 	}
 }
 
-// killCHAndWait yields the dying hypervisor's scope just before the SIGTERM,
-// while the process is still alive, and puts the weight back only when the exit
-// outlasts chTermGrace (before the SIGKILL and the reap wait).
-func TestKillCHAndWaitYieldsAndPutsBackASlowExit(t *testing.T) {
-	for _, slow := range []bool{false, true} {
-		cmd := exec.Command("sleep", "30")
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		if err := cmd.Start(); err != nil {
-			t.Fatal(err)
-		}
-		var yielded []int
-		putBacks := 0
-		oldYield, oldGrace, oldWait := teardownYield, chTermGrace, chProcessWait
-		teardownYield = func(pid int) func() {
-			if syscall.Kill(pid, 0) != nil {
-				t.Errorf("yielded after the hypervisor died (pid %d)", pid)
-			}
-			yielded = append(yielded, pid)
-			return func() { putBacks++ }
-		}
-		chTermGrace = 50 * time.Millisecond
-		chProcessWait = func(p *os.Process) {
+// The end of a VM yields the dying hypervisor's scope just before the SIGTERM, while the
+// process is still alive, and puts the weight back only when the exit outlasts
+// chTermGrace (before the SIGKILL and the wait).
+func TestTheEndOfAVMYieldsAndPutsBackASlowExit(t *testing.T) {
+	const id = "sbx_yields"
+	for name, slow := range map[string]bool{"quick": false, "slow": true} {
+		t.Run(name, func(t *testing.T) {
+			how, grace := withVCPU, 10*time.Second
 			if slow {
-				time.Sleep(150 * time.Millisecond)
+				how, grace = how+","+slowToTERM, slowExit/3
 			}
-			_, _ = p.Wait()
-		}
-		killCHAndWait(cmd, t.TempDir())
-		teardownYield, chTermGrace, chProcessWait = oldYield, oldGrace, oldWait
-		if len(yielded) != 1 || yielded[0] != cmd.Process.Pid {
-			t.Fatalf("slow=%v: yielded %v, want the hypervisor's pid %d once", slow, yielded, cmd.Process.Pid)
-		}
-		if want := map[bool]int{false: 0, true: 1}[slow]; putBacks != want {
-			t.Fatalf("slow=%v: %d put-backs, want %d", slow, putBacks, want)
-		}
+			cmd, _ := trackedVM(t, id, how)
+			withReapTimings(t, grace, 10*time.Second)
+			var yielded []int
+			putBacks := 0
+			old := teardownYield
+			teardownYield = func(pid int) func() {
+				if processGone(pid) {
+					t.Errorf("yielded after the hypervisor died (pid %d)", pid)
+				}
+				yielded = append(yielded, pid)
+				return func() { putBacks++ }
+			}
+			t.Cleanup(func() { teardownYield = old })
+			if err := stopVMKeepDisk(id); err != nil {
+				t.Fatal(err)
+			}
+			if len(yielded) != 1 || yielded[0] != cmd.Process.Pid {
+				t.Fatalf("yielded %v, want the hypervisor's pid %d once", yielded, cmd.Process.Pid)
+			}
+			if want := map[bool]int{false: 0, true: 1}[slow]; putBacks != want {
+				t.Fatalf("%d put-backs, want %d", putBacks, want)
+			}
+		})
 	}
 }
 
-// The yield comes after killCHAndWait's prefault gate (whose wait runs in the
-// same scope and must keep its weight) and before the SIGTERM.
-func TestKillCHAndWaitYieldsAfterThePrefaultGate(t *testing.T) {
-	body := funcBody(t, readSource(t, "reaper.go"), "func killCHAndWait(")
-	gate, yield, term := strings.Index(body, "awaitUFFDPrefaultBeforeKill("), strings.Index(body, "teardownYield(pid)"), strings.Index(body, "syscall.SIGTERM")
-	if gate < 0 || yield < 0 || term < 0 || !(gate < yield && yield < term) {
-		t.Fatalf("want the prefault gate (%d), then teardownYield (%d), then the SIGTERM (%d)", gate, yield, term)
+// The yield comes after the prefault gate (whose wait runs in the same scope and must
+// keep its weight) and before the SIGTERM.
+func TestTheEndOfAVMYieldsAfterThePrefaultGate(t *testing.T) {
+	src := readSource(t, "vm_end.go")
+	pass, ask := funcBody(t, src, "func (e *endingVM) pass("), funcBody(t, src, "func (e *endingVM) ask(")
+	gate, asked := strings.Index(pass, "awaitUFFDPrefaultBeforeKill("), strings.Index(pass, "e.ask(")
+	yield, term := strings.Index(ask, "teardownYield(p.pid)"), strings.Index(ask, "syscall.SIGTERM")
+	if gate < 0 || asked < gate || yield < 0 || term < yield {
+		t.Fatalf("want the prefault gate (%d) before ask (%d), and in it teardownYield (%d) before the SIGTERM (%d)", gate, asked, yield, term)
 	}
 }
 
-// teardownVM ends a held exec-priority boost before the kill, only with the flag,
+// The end of a VM ends a held exec-priority boost before the kill, only with the flag,
 // so the boost's put-back cannot overwrite the yield.
-func TestTeardownVMEndsTheBoostWithTheFlag(t *testing.T) {
+func TestTheEndOfAVMEndsTheBoostWithTheFlag(t *testing.T) {
+	const id = "sbx_boosted"
 	for _, on := range []bool{false, true} {
 		scope := fakeExecPriorityHost(t, 4244, 100)
-		if grantExecPriority("sbx_test", 4244, time.Minute) == nil {
+		if grantExecPriority(id, 4244, time.Minute) == nil {
 			t.Fatal("no exec-priority window granted")
 		}
-		release := holdExecPriority("sbx_test")
+		release := holdExecPriority(id)
 		if on {
 			t.Setenv(envTeardownIdleWeight, "1")
 		} else {
 			t.Setenv(envTeardownIdleWeight, "")
 		}
-		cmd := exec.Command("sleep", "30")
-		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
-		if err := cmd.Start(); err != nil {
+		trackedVM(t, id, withVCPU)
+		if err := stopVMKeepDisk(id); err != nil {
 			t.Fatal(err)
 		}
-		withVMs(t, map[string]*vmEntry{"sbx_test": {cmd: cmd, jailDir: t.TempDir()}}, func() {
-			teardownVM("sbx_test", true)
-		})
 		got := cpuWeightOf(t, scope)
 		release()
-		endExecPriority("sbx_test", "test")
+		endExecPriority(id, "test")
 		if on && got != "100" {
 			t.Fatalf("flag on: the boost was not ended before the kill (cpu.weight %s, want 100)", got)
 		}

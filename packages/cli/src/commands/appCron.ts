@@ -5,7 +5,7 @@ import { GLOBAL_ARGS, handler, note } from '../util';
 import { render, paint, termLines, type Column } from '../output';
 import { CliError, type Ctx } from '../context';
 
-type Run = { id: string; status: string; scheduled_at: string; started_at: string | null; finished_at: string | null; exit_code: number | null; error: string | null; release: number | null; times: number; output?: string | null };
+type Run = { id: string; status: string; scheduled_at: string; started_at: string | null; finished_at: string | null; exit_code: number | null; error: string | null; release: number | null; times: number; cleaning_up?: boolean; output?: string | null };
 type Cron = { id: string; name: string; schedule: string; timezone: string; command: string[]; timeout_s: number; enabled: boolean; next_run_at: string | null; last_run: Run | null };
 /** A job as it is asked for; what it leaves out is the API's default, or stays as it is. */
 export type CronSpec = { name: string; schedule: string; command: string[]; timezone?: string; timeout_s?: number };
@@ -35,7 +35,7 @@ const took = (r: Run): string => (r.started_at && r.finished_at ? `${Math.max(0,
 const RUN_COLS: Column[] = [
   { key: 'due', get: (r) => when(r.scheduled_at) }, { key: 'status', color: (r) => tone(r.status) },
   { key: 'took', get: (r) => took(r as Run) }, { key: 'exit', get: (r) => r.exit_code ?? '-' }, { key: 'release', get: (r) => r.release ?? '-' },
-  { key: 'why', get: (r) => (r.error ? `${r.error}${r.times > 1 ? ` (${r.times} times)` : ''}` : '-') }, { key: 'id' },
+  { key: 'why', get: (r) => (r.error ? `${r.error}${r.times > 1 ? ` (${r.times} times)` : ''}` : r.cleaning_up ? 'its VM has not ended yet' : '-') }, { key: 'id' },
 ];
 
 function say(ctx: Ctx, c: Cron, what: string): void {

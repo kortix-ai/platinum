@@ -1,8 +1,8 @@
 -- Apps: the commands an app runs on a schedule, and what became of each time one was due (src/apps/cron.ts).
--- Nothing makes one yet.
 --
--- Expand-only: two new tables.
--- Bounded: at most 10 jobs an app; of a job's runs the newest 50, none older than 30 days, with at most 16 KiB of output each.
+-- Expand-only: two new tables. Code from before this migration reads neither.
+-- Bounded: at most 10 jobs an app; of a job's runs the newest 50, none older than 30 days, and at most one more whose VM has
+-- not ended. So at most 510 runs an app, each with up to 16 KiB of output: about 9 MB at the worst.
 CREATE TABLE IF NOT EXISTS "app_cron_runs" (
 	"id" text PRIMARY KEY NOT NULL,
 	"cron_id" text NOT NULL,
@@ -13,7 +13,10 @@ CREATE TABLE IF NOT EXISTS "app_cron_runs" (
 	"status" text DEFAULT 'running' NOT NULL,
 	"scheduled_at" timestamp with time zone NOT NULL,
 	"timeout_s" integer NOT NULL,
+	"command" jsonb,
+	"created_by" text,
 	"created_at" timestamp with time zone DEFAULT now() NOT NULL,
+	"claim" integer DEFAULT 0 NOT NULL,
 	"look_at" timestamp with time zone,
 	"sandbox_id" text,
 	"sent_at" timestamp with time zone,

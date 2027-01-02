@@ -13,7 +13,7 @@ import { ID_RE, answer, appIdSchema, budgeted, errResult, firstIssue, fitEnd, re
 const cronIdSchema = z.string().min(1).max(128).regex(ID_RE, 'invalid cron job id').describe('Cron job id (crn_…), from app_crons.');
 const runOut = z.object({
   run_id: z.string(), status: z.string(), scheduled_at: z.string(), started_at: z.string().nullable(), finished_at: z.string().nullable(),
-  exit_code: z.number().int().nullable(), release: z.number().nullable(), why: z.string().nullable(), times: z.number(),
+  exit_code: z.number().int().nullable(), release: z.number().nullable(), why: z.string().nullable(), times: z.number(), cleaning_up: z.boolean(),
 });
 const cronOut = z.object({
   cron_id: z.string(), name: z.string(), schedule: z.string(), timezone: z.string(), command: z.array(z.string()), timeout_s: z.number(),
@@ -22,14 +22,14 @@ const cronOut = z.object({
 
 const runView = (r: AppCronRun) => ({
   run_id: r.id, status: String(r.status), scheduled_at: r.scheduled_at, started_at: r.started_at, finished_at: r.finished_at,
-  exit_code: r.exit_code, release: r.release, why: r.error === null ? null : scrubLogText(r.error).slice(0, 500), times: r.times,
+  exit_code: r.exit_code, release: r.release, why: r.error === null ? null : scrubLogText(r.error).slice(0, 500), times: r.times, cleaning_up: !!r.cleaning_up,
 });
 const cronView = (c: AppCron) => ({
   cron_id: c.id, name: c.name, schedule: c.schedule, timezone: c.timezone, command: c.command.map(scrubLogText), timeout_s: c.timeout_s,
   enabled: c.enabled, next_run_at: c.next_run_at, last_run: c.last_run ? runView(c.last_run) : null,
 });
 const runLine = (r: ReturnType<typeof runView>) =>
-  `${r.scheduled_at}  ${r.status}${r.exit_code === null ? '' : ` (exit ${r.exit_code})`}${r.why ? `: ${r.why}` : ''}${r.times > 1 ? ` (${r.times} times in a row)` : ''}  ${r.run_id}`;
+  `${r.scheduled_at}  ${r.status}${r.exit_code === null ? '' : ` (exit ${r.exit_code})`}${r.why ? `: ${r.why}` : ''}${r.times > 1 ? ` (${r.times} times in a row)` : ''}${r.cleaning_up ? ', its VM has not ended yet' : ''}  ${r.run_id}`;
 const cronLines = (c: ReturnType<typeof cronView>) => [
   `${c.name} (${c.cron_id}): ${c.schedule} ${c.timezone}, ${!c.enabled ? 'turned off' : c.next_run_at ? `next at ${c.next_run_at}` : 'the app is stopped'}`,
   `  runs ${JSON.stringify(c.command)}, at most ${c.timeout_s} s`, ...(c.last_run ? [`  last: ${runLine(c.last_run)}`] : []),
@@ -81,7 +81,7 @@ export function registerAppCronTools(server: McpServer, client: Platinum, opts: 
   if (can('manage')) server.registerTool('app_cron_set', {
     title: 'Set app cron job',
     description: "Without cron_id: make a cron job, which needs name, schedule and command. With cron_id: change what is given. Each run has a VM of its own, made from the app's "
-      + 'live release with its variables and shared volumes, and is charged as one; it runs while the app sleeps, not while it is stopped. One run of a job at a time: what is due meanwhile is skipped.',
+      + 'live release with its variables and shared volumes, and is charged as one; it runs while the app sleeps, not while it is stopped. One run of a job at a time: what is due meanwhile is skipped. A change is for the next run, not for one under way.',
     inputSchema: {
       app_id: appIdSchema, cron_id: cronIdSchema.optional(),
       name: z.string().regex(/^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$/, 'lowercase letters, digits and dashes, at most 63').optional(),

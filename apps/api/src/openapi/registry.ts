@@ -68,14 +68,15 @@ const APP_CRON_IN: Record<string, any> = {
 };
 const APP_CRON_RUN: Record<string, JSON> = {
   id: { type: 'string' },
-  status: { type: 'string', enum: ['running', 'succeeded', 'failed', 'timed_out', 'skipped', 'missed', 'cancelled'], description: '`skipped`: it was due and was not started, and `error` says why. `missed`: the platform could not start it within 5 minutes. `cancelled`: the app was stopped or deleted, or the job deleted, while it ran.' },
+  status: { type: 'string', enum: ['running', 'succeeded', 'failed', 'timed_out', 'skipped', 'missed', 'cancelled'], description: '`skipped`: it was due and was not started, and `error` says why. `missed`: the platform could not start it within 5 minutes. `cancelled`: the app was stopped or deleted, or the job deleted, while it ran. A change of the job, or turning it off, is for the next run.' },
   scheduled_at: { type: 'string', format: 'date-time', description: 'When it was due, or was asked for.' },
   started_at: { type: ['string', 'null'], format: 'date-time', description: 'When the command was sent to its VM.' },
   finished_at: { type: ['string', 'null'], format: 'date-time' },
   exit_code: { type: ['integer', 'null'], description: 'Null for one that did not end by itself.' },
-  error: { type: ['string', 'null'] },
+  error: { type: ['string', 'null'], description: 'While it is `running`: what the start of its VM waits for.' },
   release: { type: ['integer', 'null'], description: 'The number of the release it ran from; null when nothing was started.' },
   times: { type: 'integer', description: 'How many times in a row it was skipped for the same reason; `scheduled_at` is the last of them. Otherwise 1.' },
+  cleaning_up: { type: 'boolean', description: 'It is over, and its VM has not ended yet. Until it has, the job does not run again.' },
 };
 
 // ── shared component schemas (referenced by $ref) ──

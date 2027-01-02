@@ -1,20 +1,25 @@
-"""Check.requires_meta: db.global_breaker_recovers cuts a control plane's link to its global database, which only a
-target set up for it has (a second address for the same database). Without meta.global_db_second_host the check is
-not selected at all, so a release gate's destructive pass neither runs nor Skips it; with it, it is selected like
-any other destructive check. Asking for it by name without the key is no valid run."""
+"""Check.requires_meta: a check that only a target set up for it can run names the target meta keys it needs. Without
+them the check is not selected at all, so a release gate's pass neither runs nor Skips it; with them, it is selected
+like any other check. No registered check uses it today: db.global_breaker_recovers, its first user, now brings
+what it needs (a copy of the control plane with a global database of its own, cp_copy.py) and runs on every target
+with a CP shell. A check that is never selected proves nothing on a release gate, so a new user must be a deliberate
+choice: the last test says so."""
 import argparse
 import unittest
 
-import checks_db_global_breaker_recovers  # noqa: F401 — registers the check under test
+import checks_db_global_breaker_recovers  # noqa: F401 — registers it, so the last test sees it
 import core
 import giga
 from core import REGISTRY, Target
 
-CHECK = "db.global_breaker_recovers"
+CHECK = "test.requires_meta_needs_second_host"
 PLAIN = "test.requires_meta_plain_destructive"
-# A local registry: the real one plus a destructive check that names no meta key (selected either way),
-# so no other test in the process sees a fake check.
-REG = {**REGISTRY, PLAIN: core.Check(id=PLAIN, fn=lambda ctx: None, category="meta", kind="correctness", cost="destructive")}
+# A local registry: the real one plus a destructive check that needs a meta key and one that names none (selected
+# either way), so no other test in the process sees a fake check.
+REG = {**REGISTRY,
+       CHECK: core.Check(id=CHECK, fn=lambda ctx: None, category="integrity", kind="correctness", cost="destructive",
+                         serial=True, requires_meta=("global_db_second_host",)),
+       PLAIN: core.Check(id=PLAIN, fn=lambda ctx: None, category="meta", kind="correctness", cost="destructive")}
 
 
 def _args(**kw):
@@ -28,11 +33,11 @@ def _target(meta):
 
 
 class RequiresMeta(unittest.TestCase):
-    def test_registered_destructive_serial(self):
-        c = REGISTRY[CHECK]
-        self.assertEqual(c.cost, "destructive")
-        self.assertTrue(c.serial)
-        self.assertEqual(c.requires_meta, ("global_db_second_host",))
+    def test_breaker_check_needs_no_meta(self):
+        c = REGISTRY["db.global_breaker_recovers"]
+        self.assertEqual((c.cost, c.serial, c.requires_meta), ("heavy", True, ()))
+        ids = {c.id for c in giga.select(REG, _args(cost="heavy"), _target({"cp_ssh": {"host": "root@x"}}))}
+        self.assertIn("db.global_breaker_recovers", ids)
 
     def test_not_selected_without_the_meta_key(self):
         ids = {c.id for c in giga.select(REG, _args(cost="destructive"), _target({"cp_ssh": {"host": "root@x"}}))}
@@ -50,8 +55,8 @@ class RequiresMeta(unittest.TestCase):
         ids = {c.id for c in giga.select(REG, _args(), plan)}
         self.assertNotIn(CHECK, ids)
 
-    def test_every_other_check_declares_no_meta(self):
-        self.assertEqual([c.id for c in REGISTRY.values() if c.requires_meta and c.id != CHECK], [])
+    def test_no_registered_check_declares_meta(self):
+        self.assertEqual([c.id for c in REGISTRY.values() if c.requires_meta], [])
 
 
 if __name__ == "__main__":

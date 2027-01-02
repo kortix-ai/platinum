@@ -1,5 +1,5 @@
 // /v1/apps/:id/crons: the commands that an app runs on a schedule, and what became of each run (apps/cron.ts).
-import { and, asc, desc, eq, getTableColumns, inArray, isNull, sql } from 'drizzle-orm';
+import { and, asc, desc, eq, getTableColumns, inArray, isNotNull, isNull, sql } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { z } from 'zod';
 import type { AuthCtx } from '../auth';
@@ -27,13 +27,16 @@ const Fields = {
 const NewZ = z.strictObject({ ...Fields, timezone: Fields.timezone.default('UTC'), timeout_s: Fields.timeout_s.default(300), enabled: Fields.enabled.default(true) });
 const EditZ = z.strictObject(Fields).partial();
 
-const runView = ({ id, status, scheduledAt, sentAt, finishedAt, exitCode, error, release, times }: Omit<CronRunRow, 'output'>) => ({
+type Listed = Omit<CronRunRow, 'output' | 'command'>;
+const runView = ({ id, status, scheduledAt, sentAt, finishedAt, exitCode, error, release, times, lookAt }: Listed) => ({
   id, status, scheduled_at: scheduledAt, started_at: sentAt, finished_at: finishedAt, exit_code: exitCode, error, release, times,
+  // It is over, and its VM has not ended: until it has, the job does not run again.
+  cleaning_up: status !== 'running' && lookAt !== null,
 });
-/** All of a run but what it printed: a list does not read that. */
-const { output: _, ...listed } = getTableColumns(appCronRuns);
+/** All of a run but what it printed and its command: a list does not read those. */
+const { output: _, command: _command, ...listed } = getTableColumns(appCronRuns);
 
-const viewOf = (cron: CronRow, app: AppRow, last?: Omit<CronRunRow, 'output'>) => ({
+const viewOf = (cron: CronRow, app: AppRow, last?: Listed) => ({
   id: cron.id, name: cron.name, schedule: cron.schedule, timezone: cron.timezone, command: cron.command, timeout_s: cron.timeoutS,
   enabled: cron.nextRunAt !== null,
   // A stopped app runs nothing, whatever the schedule says.
@@ -95,13 +98,16 @@ export const makeCron = (c: any): Promise<Response> => withApp(c, async (h) => {
     await lockApp(tx, app.id);
     const there = await tx.select({ name: appCrons.name }).from(appCrons).where(eq(appCrons.appId, app.id));
     if (there.some((o) => o.name === body.name)) return 'taken';
-    if (there.length >= CRON.perApp) return 'full';
+    // A deleted job whose VM has not ended still has a row, and can still write.
+    const ending = await tx.select({ id: appCronRuns.id }).from(appCronRuns).where(and(eq(appCronRuns.appId, app.id), isNotNull(appCronRuns.lookAt),
+      sql`NOT EXISTS (SELECT 1 FROM ${appCrons} j WHERE j.id = ${appCronRuns.cronId})`));
+    if (there.length + ending.length >= CRON.perApp) return 'full';
     const { timeout_s, enabled, ...rest } = body;
     const [row] = await tx.insert(appCrons).values({ id: `crn_${ulid()}`, appId: app.id, orgId: app.orgId, ...rest, timeoutS: timeout_s, nextRunAt: enabled ? next : null, createdBy: auth.userId ?? null }).returning();
     return row!;
   });
   if (made === 'taken') return nameTaken(c, body.name);
-  if (made === 'full') return c.json({ error: `an app has at most ${CRON.perApp} cron jobs`, code: 'cron_limit', max: CRON.perApp }, 409);
+  if (made === 'full') return c.json({ error: `an app has at most ${CRON.perApp} cron jobs, with those deleted ones whose VM has not ended yet`, code: 'cron_limit', max: CRON.perApp }, 409);
   await record(c, 'app.cron.create', app, { cron: made.id, name: made.name, schedule: made.schedule, timezone: made.timezone });
   return c.json(viewOf(made, app), 201);
 });
@@ -110,19 +116,24 @@ export const editCron = (c: any): Promise<Response> => withCron(c, async (h) => 
   const { app, cron } = h, edit = EditZ.parse(await c.req.json().catch(() => null));
   // Turning it off runs nothing, so nothing that stands in the way of a run stands in the way of that.
   if (edit.enabled !== false || Object.keys(edit).length > 1) await mayRun(h);
-  const next = nextOf(c, edit.schedule ?? cron.schedule, edit.timezone ?? cron.timezone);
-  if (next instanceof Response) return next;
   const { timeout_s, enabled, ...rest } = edit;
-  // Left as it is unless this says when: an edit of the command does not put off a run that is due.
-  const retimed = enabled !== undefined || edit.schedule !== undefined || edit.timezone !== undefined;
-  const on = enabled ?? cron.nextRunAt !== null;
   const now = await db.transaction(async (tx) => {
     await lockApp(tx, app.id);
+    // As it is now, and not as it was when this was asked for: another edit can have turned it off or moved it since, and a run can have started.
+    const [was] = await tx.select().from(appCrons).where(eq(appCrons.id, cron.id)).for('update');
+    if (!was) return;
+    const schedule = edit.schedule ?? was.schedule, timezone = edit.timezone ?? was.timezone;
+    const next = nextOf(c, schedule, timezone);
+    if (next instanceof Response) return next;
+    const on = enabled ?? was.nextRunAt !== null;
+    // Left as it is unless this changes when: an edit of the command, or the same schedule once more, does not put off a run that is due.
+    const retimed = on !== (was.nextRunAt !== null) || schedule !== was.schedule || timezone !== was.timezone;
     if (edit.name && (await tx.select({ id: appCrons.id }).from(appCrons).where(and(eq(appCrons.appId, app.id), eq(appCrons.name, edit.name)))).some((o) => o.id !== cron.id)) return 'taken';
     const [row] = await tx.update(appCrons).set({ ...rest, ...(timeout_s === undefined ? {} : { timeoutS: timeout_s }), ...(retimed ? { nextRunAt: on ? next : null } : {}), updatedAt: sql`now()` })
       .where(eq(appCrons.id, cron.id)).returning();
     return row;
   });
+  if (now instanceof Response) return now;
   if (now === 'taken') return nameTaken(c, edit.name!);
   if (!now) return c.json(NO_CRON, 404);
   await record(c, 'app.cron.update', app, { cron: cron.id, name: now.name, fields: Object.keys(edit) });
@@ -146,7 +157,7 @@ export const runCron = (c: any): Promise<Response> => withCron(c, async (h) => {
   await mayRun(h);
   const spend = await spendRefusal(app.orgId, auth.userId ?? null);
   if (spend) return c.json(spend.body, spend.status);
-  const r = await runNow(cron);
+  const r = await runNow(cron, auth.userId ?? null);
   if ('not' in r) return c.json({ error: r.not, code: 'cron_not_run' }, 409);
   await record(c, 'app.cron.run', app, { cron: cron.id, name: cron.name, run: r.run.id });
   return c.json(runView(r.run), 202);

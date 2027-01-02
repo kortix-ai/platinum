@@ -527,8 +527,9 @@ export type AppCronRunStatus = 'running' | 'succeeded' | 'failed' | 'timed_out' 
 // look_at is when it next needs work: until its VM has ended, so a job has no run beside one whose VM may still write.
 // The index holds that, not a process.
 //
-// Bounded: the newest 50 of a job, none older than 30 days, 16 KiB of output each (apps/cron.ts CRON). No foreign key to
-// the job: a deleted one leaves the run whose VM is still to be ended.
+// Bounded: the newest 50 of a job, none older than 30 days, 16 KiB of output each (apps/cron.ts CRON), and at most one more
+// whose VM has not ended. No foreign key to the job: a deleted one leaves that one, and it goes on counting among the
+// app's 10 until then (api/appCrons.ts).
 export const appCronRuns = pgTable('app_cron_runs', {
   id: text('id').primaryKey(),                    // crr_<ulid>, so they sort by age
   cronId: text('cron_id').notNull(),
@@ -539,7 +540,12 @@ export const appCronRuns = pgTable('app_cron_runs', {
   status: text('status').$type<AppCronRunStatus>().notNull().default('running'),
   scheduledAt: timestamp('scheduled_at', { withTimezone: true }).notNull(),
   timeoutS: integer('timeout_s').notNull(),
+  // As the job had it when this was admitted: an edit is for the next run. Cleared with look_at, for it can be 16 KiB.
+  command: jsonb('command').$type<string[]>(),
+  createdBy: text('created_by'),                  // who it is charged to: the job's maker, or who asked for it
   createdAt: timestamp('created_at', { withTimezone: true }).defaultNow().notNull(),
+  // One more each time it is taken. Who took it writes to it only while this is still the number it got.
+  claim: integer('claim').notNull().default(0),
   lookAt: timestamp('look_at', { withTimezone: true }),
   sandboxId: text('sandbox_id'),                  // written in the transaction that makes the VM
   sentAt: timestamp('sent_at', { withTimezone: true }), // set before the command is sent: from here it may have run

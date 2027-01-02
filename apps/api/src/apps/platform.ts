@@ -7,11 +7,13 @@
 // and writing down its id, so each is made under a name the release already has
 // (the template's name, the create's Idempotency-Key) and found again by it.
 import { createHmac } from 'node:crypto';
-import { and, desc, eq, isNull, sql, type SQL } from 'drizzle-orm';
+import { and, desc, eq, isNotNull, isNull, sql, type SQL } from 'drizzle-orm';
 import { namedImage } from '../imageRef';
 import { tokenOf } from '../buildToken';
 import { BUILD_GATED_OPS_LITERAL_SQL, BUILD_SECRET_PAYLOAD_FIELDS } from '../buildOps';
 import { buildLogsForCompletion } from '../buildRetry';
+import { wakeHost } from '../commandWake';
+import { enqueueHostCommand } from '../hostCommandPolicy';
 import { canonicalJson } from '../idempotency';
 import { resolveAppsRootSecret } from '../bootSecrets';
 import type { RecordOwner } from '../api/sandboxes';
@@ -27,6 +29,7 @@ import { LAST_START_KEY } from '../startRestore';
 import { ASK, programEnded } from './askToEnd';
 import { readListening } from './listening';
 import { probeAppVm, type AppProbe } from '../sandboxProxy';
+import type { KeepApart } from '../scheduler';
 import { GitHubError } from '../github/client';
 import { decrypt } from '../secrets';
 import { chargedTo } from './charges';
@@ -233,7 +236,7 @@ const makeVm = (app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, vm: NewVm): P
     return !!held && vm.record(tx, sandboxId);
   } });
 
-type NewVm = { key: string; body: Record<string, unknown>; refusedAs: 'boot_failed' | 'release_failed'; record: RecordOwner };
+type NewVm = { key: string; body: Record<string, unknown>; refusedAs: 'boot_failed' | 'release_failed'; keepApart?: KeepApart; record: RecordOwner };
 /** Make a VM of the app, or find the one made under `key`. Nothing is made where `record`, in the transaction that makes it, says no. */
 async function bootVm(app: AppRow, auth: AuthCtx, vm: NewVm): Promise<string> {
   const { sandboxesRoute } = await import('../api/sandboxes');
@@ -248,6 +251,7 @@ async function bootVm(app: AppRow, auth: AuthCtx, vm: NewVm): Promise<string> {
       appMarks: chargedTo(app),
       // It is asked for until there is room: one row for the whole wait, or they push the organization's own out of its audit log.
       noRoomAuditId: `aud_${vm.key}`,
+      keepApart: vm.keepApart,
       recordOwner: vm.record,
     },
   });
@@ -430,8 +434,8 @@ export const platform = {
    * Boot the VM of row `v` for its release, or find the one already booted.
    * Returns its sandbox. The row names its VM from the moment the VM exists.
    */
-  createVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, v: VmRow): Promise<string> {
-    return makeVm(app, d, cfg, { key: vmKey(d, v), body: withTraceVars(vmCreateBody(app, d, cfg), cfg, v.id), refusedAs: 'boot_failed', record: async (tx, sandboxId) => {
+  createVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, v: VmRow, keepApart?: KeepApart): Promise<string> {
+    return makeVm(app, d, cfg, { key: vmKey(d, v), body: withTraceVars(vmCreateBody(app, d, cfg), cfg, v.id), refusedAs: 'boot_failed', keepApart, record: async (tx, sandboxId) => {
       const [mine] = await tx.update(appVms).set({ sandboxId, stateAt: sql`now()`, error: null })
         .where(and(eq(appVms.id, v.id), eq(appVms.state, 'starting'), isNull(appVms.sandboxId))).returning({ id: appVms.id });
       if (!mine) return false;
@@ -454,11 +458,11 @@ export const platform = {
     });
   },
 
-  /** Boot the VM of a cron job's run, or find the one already booted. The run names it from the moment it exists, and none is made for one that is over. */
-  createCronVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, run: CronRunRow, by: string | null): Promise<string> {
-    return bootVm(app, releaseAuth({ ...d, createdBy: by }, cfg), { key: `app-cron-${run.id}`, body: cronVmCreateBody(app, d, cfg, run), refusedAs: 'boot_failed', record: async (tx, sandboxId) =>
+  /** Boot the VM of a cron job's run, or find the one already booted. The run names it from the moment it exists, and none is made for one that is over or that another has taken. */
+  createCronVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, run: CronRunRow): Promise<string> {
+    return bootVm(app, releaseAuth({ ...d, createdBy: run.createdBy }, cfg), { key: `app-cron-${run.id}`, body: cronVmCreateBody(app, d, cfg, run), refusedAs: 'boot_failed', record: async (tx, sandboxId) =>
       (await tx.update(appCronRuns).set({ sandboxId })
-        .where(and(eq(appCronRuns.id, run.id), eq(appCronRuns.status, 'running'), isNull(appCronRuns.sandboxId))).returning({ id: appCronRuns.id })).length > 0,
+        .where(and(eq(appCronRuns.id, run.id), eq(appCronRuns.claim, run.claim), eq(appCronRuns.status, 'running'), isNull(appCronRuns.sandboxId))).returning({ id: appCronRuns.id })).length > 0,
     });
   },
 
@@ -594,6 +598,33 @@ export const platform = {
       last: sql<string | null>`(SELECT hc.status FROM ${hostCommands} hc WHERE hc.sandbox_id = ${sandboxId} AND hc.op = 'sandbox.delete' ORDER BY hc.created_at DESC, hc.id DESC LIMIT 1)`,
     }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
     return !s?.host || s.last === 'done';
+  },
+
+  /**
+   * What is known of the end of a deleted VM: its host said that it ended; that it could not delete it; or nothing yet
+   * (`asked`). `no word`: none is to come, as its host has been given up, or was never told, as by an admin's sweep.
+   */
+  async endOfDeleted(sandboxId: string): Promise<'ended' | 'failed' | 'asked' | 'no word'> {
+    const { onLostHostSql } = await import('../reconciler');
+    const [s] = await db.select({
+      host: sandboxes.hostId, state: sandboxes.state, hostLost: onLostHostSql(sql`${sandboxId}`),
+      told: sql<string | null>`(SELECT hc.status FROM ${hostCommands} hc WHERE hc.sandbox_id = ${sandboxId} AND hc.op = 'sandbox.delete' ORDER BY hc.created_at DESC, hc.id DESC LIMIT 1)`,
+    }).from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
+    if (s?.told === 'done') return 'ended';
+    if (!s?.host || s.hostLost || (!s.told && s.state === 'deleted')) return 'no word';
+    return s.told === 'failed' ? 'failed' : 'asked';
+  },
+  /** Ask the host again to delete a VM that is deleted here and that it could not. The reconciler asks a second time (reconcileDriftedTombstones), and nobody after it. */
+  async deleteAgain(sandboxId: string): Promise<void> {
+    const host = await db.transaction(async (tx) => {
+      const [s] = await tx.select({ host: sandboxes.hostId, open: sql<boolean>`EXISTS (SELECT 1 FROM ${hostCommands} hc WHERE hc.sandbox_id = ${sandboxId} AND hc.finished_at IS NULL)` })
+        .from(sandboxes).where(and(eq(sandboxes.id, sandboxId), eq(sandboxes.state, 'deleted'), isNotNull(sandboxes.deletedAt))).for('update');
+      if (!s?.host || s.open) return null;
+      // DESTROY(app-cron-vm-again): a cron run's VM whose delete went through here and failed on its host.
+      await enqueueHostCommand({ destroys: 'app-cron-vm-again', hostId: s.host, sandboxId, op: 'sandbox.delete', payload: { sandboxId } }, tx);
+      return s.host;
+    });
+    if (host) wakeHost(host);
   },
 
   /** The VM a release made, when its id was never written down. */

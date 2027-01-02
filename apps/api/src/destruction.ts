@@ -267,8 +267,14 @@ export const DESTROY_SITES = {
   'app-retire-vm': {
     file: 'apps/platform.ts', sites: 1, safety: 'user-requested',
     why: 'deleteVm, called by the deploy worker for a release that is over: replaced by the owner\'s newer deploy (after '
-       + 'the drain), failed or cancelled before it served, or its app deleted by the owner. Never the VM the app\'s URL '
+       + 'the drain), failed or cancelled before it served, or its app deleted by the owner; and by the runner of cron jobs for the VM of a run that is over. Never the VM the app\'s URL '
        + 'points at (apps/worker.ts giveBack). An app VM boots from its release\'s template; a deploy replaces its disk by design.',
+  },
+  'app-cron-vm-again': {
+    file: 'apps/platform.ts', sites: 1, safety: 'single-use',
+    why: 'deleteAgain, called by the runner of an app\'s cron jobs (apps/cron.ts endVm): the VM of one run, made by the runner '
+       + 'for that run alone and already deleted through deleteVm. Its row says deleted and its host answered that the delete '
+       + 'failed, so the host is asked again. It authors no tombstone.',
   },
   'compat-delete-sandbox': {
     file: 'compat/core/sandboxService.ts', sites: 1, safety: 'user-requested',

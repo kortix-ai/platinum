@@ -819,8 +819,8 @@ const HeartbeatBody = z.object({
   // still has in progress and the list lacks died with an earlier process
   // (failVolCommandsOfDeadAgent).
   heldCommands: z.array(z.string().max(64)).max(2000).nullish(),
-  // Sandboxes whose cloud-hypervisor survived SIGKILL and is still alive here
-  // (host-agent wedged_vmm.go: the 6.8.0-88 UFFD-release deadlock). /start
+  // Sandboxes whose cloud-hypervisor was killed here and has not ended
+  // (host-agent vm_end.go: the 6.8.0-88 UFFD-release deadlock). /start
   // relocates a listed box through its S3 stop-snap, or refuses it with
   // host_wedged_for_sandbox, instead of sending it a start this host can never
   // complete (wedgedSandbox.ts). Malformed is dropped like an absent field.

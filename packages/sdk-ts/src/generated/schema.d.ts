@@ -5648,7 +5648,7 @@ export interface components {
         AppCronRun: {
             id: string;
             /**
-             * @description `skipped`: it was due and was not started, and `error` says why. `missed`: the platform could not start it within 5 minutes. `cancelled`: the app was stopped or deleted, or the job deleted, while it ran.
+             * @description `skipped`: it was due and was not started, and `error` says why. `missed`: the platform could not start it within 5 minutes. `cancelled`: the app was stopped or deleted, or the job deleted, while it ran. A change of the job, or turning it off, is for the next run.
              * @enum {string}
              */
             status: "running" | "succeeded" | "failed" | "timed_out" | "skipped" | "missed" | "cancelled";
@@ -5666,11 +5666,14 @@ export interface components {
             finished_at: string | null;
             /** @description Null for one that did not end by itself. */
             exit_code: number | null;
+            /** @description While it is `running`: what the start of its VM waits for. */
             error: string | null;
             /** @description The number of the release it ran from; null when nothing was started. */
             release: number | null;
             /** @description How many times in a row it was skipped for the same reason; `scheduled_at` is the last of them. Otherwise 1. */
             times: number;
+            /** @description It is over, and its VM has not ended yet. Until it has, the job does not run again. */
+            cleaning_up: boolean;
         };
         AppPullRequest: {
             number: number;
@@ -8751,7 +8754,7 @@ export interface operations {
                     "application/json": {
                         id: string;
                         /**
-                         * @description `skipped`: it was due and was not started, and `error` says why. `missed`: the platform could not start it within 5 minutes. `cancelled`: the app was stopped or deleted, or the job deleted, while it ran.
+                         * @description `skipped`: it was due and was not started, and `error` says why. `missed`: the platform could not start it within 5 minutes. `cancelled`: the app was stopped or deleted, or the job deleted, while it ran. A change of the job, or turning it off, is for the next run.
                          * @enum {string}
                          */
                         status: "running" | "succeeded" | "failed" | "timed_out" | "skipped" | "missed" | "cancelled";
@@ -8769,11 +8772,14 @@ export interface operations {
                         finished_at: string | null;
                         /** @description Null for one that did not end by itself. */
                         exit_code: number | null;
+                        /** @description While it is `running`: what the start of its VM waits for. */
                         error: string | null;
                         /** @description The number of the release it ran from; null when nothing was started. */
                         release: number | null;
                         /** @description How many times in a row it was skipped for the same reason; `scheduled_at` is the last of them. Otherwise 1. */
                         times: number;
+                        /** @description It is over, and its VM has not ended yet. Until it has, the job does not run again. */
+                        cleaning_up: boolean;
                         /** @description The last 16 KiB of what it printed, its errors included, once it is over. The app's secrets are taken out. */
                         output: string | null;
                     };
