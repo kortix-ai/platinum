@@ -15,8 +15,9 @@ const p = await projects.create({ name });
 let app;
 try {
   say('taken', await projects.create({ name }).then(() => ({}), (e) => ({ status: e.status, code: e.code })));
-  await projects.update(p.id, { name: `${name}-2` });
-  say('renamed', { ok: (await projects.get(p.id)).name === `${name}-2` });
+  await projects.update(p.id, { runtime_env: { A: '1', T: { value: 'shh', secret: true } } });
+  await projects.update(p.id, { env_mode: 'merge', runtime_env: { A: null, B: '2' } });
+  say('env', { env: (await projects.get(p.id)).runtime_env });
   app = await pt.apps.create({ slug: name, port: 80, project_id: p.id });
   const has = (await projects.list()).find((q) => q.id === p.id).apps.map((a) => a.slug);
   say('inside', { app: app.project_id === p.id, list: has.length === 1 && has[0] === name });
@@ -32,12 +33,12 @@ try {
 
 @check("apps.sdk_ts_projects", "lifecycle", kind="correctness", cost="light", serial=True)
 def sdk_ts_projects(ctx):
-    """This revision's TypeScript SDK makes a project, renames it, puts an app in it and takes it out; a project with an app is not deleted, and one without is."""
+    """This revision's TypeScript SDK makes a project, shares variables, puts an app in it and takes it out; a project with an app is not deleted, and one without is."""
     slug = _name(ctx)
     with _cli() as cli, apps_on(ctx) as apps:
         code, saw, err = _sdk(cli, ctx, SDK_PROJECTS, slug)
         _named(apps, slug)  # still there only if the flow stopped half way
-    want = {"taken": {"status": 409, "code": "project_name_taken"}, "renamed": {"ok": True},
+    want = {"taken": {"status": 409, "code": "project_name_taken"}, "env": {"env": {"T": {"secret": True}, "B": {"secret": False, "value": "2"}}},
             "inside": {"app": True, "list": True}, "deploy": {"deployments": [], "refused": []}, "kept": {"status": 409, "code": "project_has_apps"},
             "out": {"project": None}, "gone": {"deleted": True}}
     ctx.metric("apps_sdk_ts_project_steps", sum(saw.get(k) == v for k, v in want.items()))

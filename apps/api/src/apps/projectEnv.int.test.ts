@@ -141,17 +141,35 @@ dbTest('a rollback after a move to another project, or out of any, gives the app
   await done(a.id);
 });
 
-dbTest('nobody can share a variable yet: each attempt is refused, and changes nothing', async () => {
-  const p = await project(), rows = () => pg`SELECT * FROM app_projects WHERE org_id = ${rig.org} ORDER BY id`, was = await rows(), env = { TOKEN: { value: 'not-to-be-told', secret: true } };
-  for (const [method, path, body] of [['POST', '/projects', { name: 'sharing' }], ['PATCH', `/projects/${p}`, { name: 'sharing' }], ['PATCH', `/projects/${p}`, {}]] as const) {
-    for (const more of [{ runtime_env: env }, { build_env: env }, { runtime_env: {} }, { runtime_env: { TOKEN: null }, env_mode: 'merge' }]) {
-      if (method === 'POST' && 'env_mode' in more) continue;
-      const r = await rig.call(method, path, { ...body, ...more });
-      expect([r.status, r.body.issues[0].message]).toEqual([400, 'not available yet; a project cannot share variables, so give them to each of its apps']);
-      expect(JSON.stringify(r.body)).not.toContain('not-to-be-told');
-    }
-  }
-  expect(await rows()).toEqual(was);
+dbTest("a project's variables are edited and shown as an app's are, and merged at once every edit stays", async () => {
+  const made = await rig.call('POST', '/projects', { name: 'edits', runtime_env: { TOKEN: { value: 'made-secret', secret: true }, A: { value: '1' } }, build_env: { B: { value: 'b' } } });
+  expect([made.status, made.body.runtime_env, made.body.build_env, made.body.apps]).toEqual([201, { TOKEN: { secret: true }, A: { secret: false, value: '1' } }, { B: { secret: false, value: 'b' } }, []]);
+  const { id } = made.body, stored = async () => decryptEnv((await pg`SELECT runtime_env FROM app_projects WHERE id = ${id}`)[0]!.runtime_env);
+  // Sealed where it is kept.
+  expect(JSON.stringify(await pg`SELECT * FROM app_projects WHERE id = ${id}`)).not.toContain('made-secret');
+  // Replace keeps a secret it does not name, and drops a plain one. Merge changes what it names only.
+  await rig.call('PATCH', `/projects/${id}`, { runtime_env: { C: { value: '3' } } });
+  expect(await stored()).toEqual({ TOKEN: 'made-secret', C: '3' });
+  const both = await Promise.all(['X', 'Y', 'Z'].map((k) => rig.call('PATCH', `/projects/${id}`, { env_mode: 'merge', runtime_env: { [k]: { value: k } } })));
+  expect(both.map((r) => r.status)).toEqual([200, 200, 200]);
+  expect(await stored()).toEqual({ TOKEN: 'made-secret', C: '3', X: 'X', Y: 'Y', Z: 'Z' });
+  // A new name leaves them as they are.
+  expect((await rig.call('PATCH', `/projects/${id}`, { name: 'edits 2' })).body).toMatchObject({ name: 'edits 2', runtime_env: { TOKEN: { secret: true }, C: { value: '3' } }, build_env: { B: { value: 'b' } } });
+
+  const refused = async (body: object, code: string) => expect(await rig.call('PATCH', `/projects/${id}`, body)).toMatchObject({ status: 400, body: { code } });
+  await refused({ runtime_env: { NOPE: { keep: true } } }, 'env_key_not_stored');
+  await refused({ runtime_env: { 'not a name': { value: 'x' } } }, 'bad_request');
+  // What is wrong with a value is told without it.
+  for (const value of ['not-to-be-told\0', `not-to-be-told${'x'.repeat(70_000)}`]) expect(JSON.stringify((await rig.call('PATCH', `/projects/${id}`, { runtime_env: { T: { value, secret: true } } })).body)).not.toContain('not-to-be-told');
+  // Both kinds count, and what is there already.
+  const half = { value: 'x'.repeat(33_000) };
+  expect((await rig.call('PATCH', `/projects/${id}`, { env_mode: 'merge', runtime_env: { BIG: half } })).status).toBe(200);
+  await refused({ env_mode: 'merge', build_env: { BIG: half } }, 'project_env_too_large');
+  expect(await rig.call('POST', '/projects', { name: 'big', runtime_env: { BIG: half }, build_env: { BIG: half } })).toMatchObject({ status: 400, body: { code: 'project_env_too_large', max: 65536 } });
+  expect((await rig.call('GET', `/projects/${id}`)).body.build_env).toEqual({ B: { secret: false, value: 'b' } });
+  // Nor does a great many of names without a value: a release lists them once more.
+  const names = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`N${i}_`.padEnd(250, 'x'), { value: '' }]));
+  expect(await rig.call('POST', '/projects', { name: 'names', runtime_env: names })).toMatchObject({ status: 400, body: { code: 'project_env_too_large' } });
 });
 
 dbTest('which apps of a project an edit waits for: not one never deployed, one on its way, or one with its own value', async () => {

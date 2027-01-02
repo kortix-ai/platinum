@@ -35,8 +35,8 @@
 - An `image` source of `app_deploy` takes `username` and `token`, the login of a registry that asks for one;
   `{ kind: "image", token: null }` removes it and deploys nothing. `app_get` says who
   the app signs in as, never the token.
-- Projects of apps, which belong together: `app_projects_list` and `app_project_get` (read), `app_project_save`,
-  `app_project_deploy` and `app_project_delete` (manage). `app_deploy` takes `project_id`, and
+- Projects of apps, which belong together and share variables: `app_projects_list` and `app_project_get` (read), `app_project_env`
+  (write), `app_project_save`, `app_project_deploy` and `app_project_delete` (manage). `app_deploy` takes `project_id`, and
   `app_get` shows it. No tool shows a shared value, only its key.
 - `app_deploy` takes `start_timeout_minutes` (1 to 15) and `release_timeout_minutes` (1 to 30), how long an app may take to start and
   its release command to run, and `app_get` shows both. Alone they are saved and deploy

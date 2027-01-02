@@ -32,6 +32,17 @@ describe('app tools: projects', () => {
     await close();
   });
 
+  it('an env edit sends only the keys named and says which apps wait for it', async () => {
+    const { client, sent, close } = await connect([{ method: 'PATCH', path: `${P}/${ID}`, respond: () => ({ json: waits }) }]);
+    const r = await callTool(client, 'app_project_env', { project_id: ID, set: { MODE: 'PLAINVALUE', TOKEN: { value: 'hunter2pw', secret: true } }, unset: ['OLD'] });
+    expect(sent()).toEqual([['PATCH', `${P}/${ID}`, { env_mode: 'merge', runtime_env: { MODE: { value: 'PLAINVALUE' }, TOKEN: { value: 'hunter2pw', secret: true }, OLD: null } }]]);
+    expect(r.structuredContent as any).toEqual({ project_id: ID, target: 'runtime', keys: { MODE: 'plain', TOKEN: 'secret' }, not_deployed_to: ['app_1'], truncated: false });
+    expect(said(r)).not.toMatch(/PLAINVALUE|hunter2pw/);
+    for (const bad of [{}, { set: { A: '1' }, unset: ['A'] }]) expect((await callTool(client, 'app_project_env', { project_id: ID, ...bad })).isError).toBe(true);
+    expect(sent().length).toBe(1);
+    await close();
+  });
+
   it('save creates or renames, delete says a project with apps is kept', async () => {
     const { client, sent, close } = await connect([
       { method: 'POST', path: P, respond: () => ({ status: 201, json: { ...shop, apps: [] } }) },

@@ -4,8 +4,8 @@
 import { Hono } from 'hono';
 import { z } from 'zod';
 import { act, behindIn, catchUp, deploymentRef, isRelease } from '../apps/deploys';
-import { maskEnv } from '../apps/env';
-import { ProjectGone, ProjectHasApps, TooManyProjects, appsIn, createProject, deleteProject, onProject, projectOf, projectsOf, saveProject, type AppIn, type ProjectRow } from '../apps/projects';
+import { EnvEditZ, EnvInZ, UnknownEnvKey, editEnv, maskEnv, patchEnv, sealEnv } from '../apps/env';
+import { MAX_SHARED_BYTES, ProjectGone, ProjectHasApps, SharesTooMuch, TooManyProjects, appsIn, createProject, deleteProject, onProject, projectOf, projectsOf, saveProject, type AppIn, type ProjectRow } from '../apps/projects';
 import type { DeploymentRow } from '../apps/state';
 import { spendRefusal } from '../apps/spend';
 import { audit } from '../audit';
@@ -17,11 +17,9 @@ import { gate, refusals } from './apps';
 export const DEPLOY = { atOnce: 100 };
 
 const NameZ = z.string().trim().min(1).max(64).refine((s) => !s.includes('\0'), 'must not contain NUL');
-/** Releases have what a project shares (apps/deploys.ts), and nothing can be shared yet: a control plane from before that,
- *  which runs beside this one while it is rolled out, would make releases without it. */
-const NotSharedYetZ = z.undefined({ message: 'not available yet; a project cannot share variables, so give them to each of its apps' }).optional();
-const CreateBody = z.object({ name: NameZ, runtime_env: NotSharedYetZ, build_env: NotSharedYetZ }).strict();
-const PatchBody = z.object({ name: NameZ.optional(), runtime_env: NotSharedYetZ, build_env: NotSharedYetZ, env_mode: NotSharedYetZ }).strict();
+const CreateBody = z.object({ name: NameZ, runtime_env: EnvInZ.optional(), build_env: EnvInZ.optional() }).strict();
+/** The variables as an app's own are edited (PATCH /v1/apps/:id). */
+const PatchBody = z.object({ name: NameZ.optional(), runtime_env: EnvEditZ.optional(), build_env: EnvEditZ.optional(), env_mode: z.enum(['replace', 'merge']).optional() }).strict();
 
 /** `after`: the `next` of the call before. */
 const DeployQuery = z.object({ after: z.string().max(64).default('') });
@@ -43,6 +41,8 @@ async function answered(c: any, work: (auth: AuthCtx) => Promise<Response>): Pro
   catch (e) {
     if (e instanceof ProjectGone) return c.json({ error: e.message, code: 'project_not_found' }, 404);
     if (e instanceof ProjectHasApps) return c.json({ error: e.message, code: 'project_has_apps', apps: e.apps.map((a) => a.slug) }, 409);
+    if (e instanceof SharesTooMuch) return c.json({ error: e.message, code: 'project_env_too_large', max: MAX_SHARED_BYTES, bytes: e.bytes }, 400);
+    if (e instanceof UnknownEnvKey) return c.json({ error: e.message, code: 'env_key_not_stored', key: e.key }, 400);
     if (e instanceof TooManyProjects) return c.json({ error: e.message, code: 'project_limit_exceeded' }, 429);
     if (isUniqueViolation(e)) return c.json({ error: 'the organization has a project with this name', code: 'project_name_taken' }, 409);
     throw e;
@@ -51,8 +51,8 @@ async function answered(c: any, work: (auth: AuthCtx) => Promise<Response>): Pro
 
 export const appProjectsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/', (c) => answered(c, async (auth) => {
-    const { name } = CreateBody.parse(await c.req.json());
-    const p = await createProject(auth.orgId, name, auth.userId ?? null);
+    const body = CreateBody.parse(await c.req.json());
+    const p = await createProject({ orgId: auth.orgId, name: body.name, createdBy: auth.userId ?? null, runtimeEnv: sealEnv(body.runtime_env), buildEnv: sealEnv(body.build_env) });
     await audit(c, 'app_project.create', { resourceType: 'app_project', resourceId: p.id, sync: true });
     return c.json(await viewOf(p), 201);
   }))
@@ -66,8 +66,14 @@ export const appProjectsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     return c.json(await viewOf(p));
   }))
   .patch('/:id', (c) => answered(c, async (auth) => {
-    const { name } = PatchBody.parse(await c.req.json());
-    const p = await onProject(auth.orgId, c.req.param('id'), (p, tx) => saveProject(tx, p, { name }));
+    const body = PatchBody.parse(await c.req.json());
+    const edit = (stored: ProjectRow['runtimeEnv'], to: z.infer<typeof EnvEditZ>) => (body.env_mode === 'merge' ? patchEnv(stored, to) : editEnv(stored, to));
+    // Made to the project as it then is: of two merges at once both stay. One that replaces can drop what came just before.
+    const p = await onProject(auth.orgId, c.req.param('id'), (p, tx) => saveProject(tx, p, {
+      ...(body.name !== undefined ? { name: body.name } : {}),
+      ...(body.runtime_env ? { runtimeEnv: edit(p.runtimeEnv, body.runtime_env) } : {}),
+      ...(body.build_env ? { buildEnv: edit(p.buildEnv, body.build_env) } : {}),
+    }));
     await audit(c, 'app_project.update', { resourceType: 'app_project', resourceId: p.id, sync: true });
     return c.json(await viewOf(p));
   }))
