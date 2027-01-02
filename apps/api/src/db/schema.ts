@@ -2396,6 +2396,8 @@ export const volumeMounts = pgTable('volume_mounts', {
   // reads as 'private'). share_effective is what the control plane decided
   // ('node' | 'private'; NULL = a mount from before the column), with
   // share_fallback_reason saying why a 'node' request runs private.
+  // 'node' on an ended root or exclusive mount: its volume was a shared one
+  // after it (vol/driveToShared.ts).
   // replica_id points a node attachment at its volume_node_replicas row.
   shareRequested: text('share_requested'),
   shareEffective: text('share_effective'),
