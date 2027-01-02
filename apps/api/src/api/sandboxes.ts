@@ -14729,7 +14729,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
             ...await templateLocalityFor(sbx.templateId),
             capacityReconcileExcludeSandboxId: id,
             requiredVsockCid: sbx.vsockCid,
-          }, sbx, 'resume', (req) => chooseHost((tx, deferCapacityReconcile) => schedule({ ...req, deferCapacityReconcile }, tx), id));
+          }, sbx, 'resume', (req) => chooseHost((tx, deferCapacityReconcile) =>
+            schedule({ ...req, runtime: sbx.runtime, deferCapacityReconcile }, tx), id));
         }
         if (sched && sched.hostId !== sbx.hostId) {
           const target = sched.hostId;
