@@ -14,14 +14,19 @@
 	on_demand_tls {
 		ask http://server:3000/internal/tls-ask
 	}
-	# Caddy logs a request that it could not pass on (a 502 while the API restarts), with its whole address. The one of an
-	# app's deploy hook ends in its key, ?key=, which stays out of the log.
+	# Caddy logs a request that it could not pass on (a 502 while the API restarts), with its whole address. What lets a
+	# caller in stays out of the log: a deploy hook's ?key=, a terminal's or a host's ?token=, a preview's ?t=, a sign-in's
+	# ?code=, the signature of a signed address.
 	log {
 		format filter {
 			wrap json
 			fields {
 				request>uri query {
 					delete key
+					delete token
+					delete t
+					delete code
+					delete X-Amz-Signature
 				}
 			}
 		}
