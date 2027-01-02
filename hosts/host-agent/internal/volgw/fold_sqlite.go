@@ -26,10 +26,11 @@ import (
 // rows that were never checkpointed. Such a job is dropped, the volume keeps
 // the whole version, and a later job meets that one as someone else's. So the
 // chain ends there, and nothing more of that database is folded into it. (One
-// that only removes the -journal can be a commit. It is planned by itself, and
-// that is where it is told from a cut-off transaction. Where the journal is too
-// large to tell, the plan drops it, and here it counts as the write that it
-// most likely is.)
+// that only removes the -journal can be a commit. It is planned by itself,
+// however large the journal is: that is where it is told from a cut-off
+// transaction.) Neither is one that puts a folder in the place of one of the
+// files, or a file in a folder's: these are no database then, and each path is
+// planned by itself.
 
 // foldVolume is the volume a chain is folded for, as the batch finds it.
 type foldVolume struct {
@@ -41,18 +42,19 @@ type foldVolume struct {
 
 // dbChange is what one job of a chain did to one database.
 type dbChange struct {
-	file  *volimg.Change // to the database file; nil: none
-	log   bool           // it changed the -wal or the -journal
-	wrote bool           // it wrote one of the files, not only a copy or an empty log
+	file   *volimg.Change // to the database file; nil: none
+	log    bool           // it changed the -wal or the -journal
+	wrote  bool           // it wrote one of the files, not only a copy or an empty log
+	folder bool           // a folder took the place of one of the files, or gave it
 }
 
 // dbChanges are a job's changes by database (databaseOf). A -shm holds
-// nothing, and a folder is no file of one.
+// nothing, and a change to a folder alone is none of a file.
 func dbChanges(job MergeJob, in jobInput) map[string]*dbChange {
 	out := map[string]*dbChange{}
 	vid := volimg.VidOf(job.Side.CommitID)
 	for i, c := range in.changes {
-		if volimg.IsSQLiteShm(c.Path) || isDir(c.B) || isDir(c.M) {
+		if volimg.IsSQLiteShm(c.Path) || !isFile(c.B) && !isFile(c.M) {
 			continue
 		}
 		db := databaseOf(c.Path)
@@ -67,8 +69,8 @@ func dbChanges(job MergeJob, in jobInput) map[string]*dbChange {
 		} else {
 			d.file = &in.changes[i]
 		}
-		d.wrote = d.wrote || c.M != nil && c.M.Vid == vid && !(log && noLog(c.M)) ||
-			c.Path == db+"-journal" && noLog(c.M) && c.B != nil && int64(c.B.Size) > maxSQLiteCompare/2 // read twice (sqliteUndoes)
+		d.wrote = d.wrote || c.M != nil && c.M.Vid == vid && !(log && noLog(c.M))
+		d.folder = d.folder || isDir(c.B) || isDir(c.M)
 	}
 	for _, r := range removedCopies(job.Removed) {
 		out[databaseOf(r.Path)] = &dbChange{} // no write
@@ -101,7 +103,7 @@ func (f *foldInput) keepsDatabases(ctx context.Context, changes map[string]*dbCh
 			if d.file != nil {
 				inPlace = d.file.M != nil
 			}
-			folds = folds && inPlace && d.wrote
+			folds = folds && inPlace && d.wrote && !d.folder
 		}
 		for i, b := range base {
 			h := head[i]
@@ -135,6 +137,9 @@ func databaseOf(p string) string {
 }
 
 func isDir(e *volimg.Entry) bool { return e != nil && e.Type == volimg.TypeDir }
+
+// isFile: something is there, and no folder.
+func isFile(e *volimg.Entry) bool { return e != nil && e.Type != volimg.TypeDir }
 
 // noLog: a -wal or -journal that is not there, or is empty, holds nothing.
 func noLog(e *volimg.Entry) bool { return e == nil || e.Type == volimg.TypeFile && e.Size == 0 }

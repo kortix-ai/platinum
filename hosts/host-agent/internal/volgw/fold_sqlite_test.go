@@ -2,6 +2,7 @@ package volgw
 
 import (
 	"bytes"
+	"errors"
 	"fmt"
 	"maps"
 	"os"
@@ -10,6 +11,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"syscall"
 	"testing"
 
 	"github.com/kortix-ai/platinum/hosts/host-agent/internal/volimg"
@@ -26,7 +28,9 @@ def save():
     global saves
     os.mkdir(str(saves))
     for f in FILES:
-        if os.path.exists(f):
+        if os.path.isdir(f):
+            os.mkdir("%d/%s" % (saves, f))
+        elif os.path.exists(f):
             shutil.copyfile(f, "%d/%s" % (saves, f))
     saves += 1
 def connect(p, mode="wal"):
@@ -112,7 +116,11 @@ func newSQLiteVolume(t *testing.T, program, theirs string) *sqliteVolume {
 			for _, f := range []string{"x.db", "x.db-wal", "x.db-journal", "x.db-shm"} {
 				was, _ := os.ReadFile(filepath.Join(dir, had, f))
 				is, err := os.ReadFile(filepath.Join(dir, save, f))
-				if err == nil && (was == nil || !bytes.Equal(was, is)) {
+				if errors.Is(err, syscall.EISDIR) {
+					v.must(fs.Remove("a/"+f, false))
+					_, err := fs.Mkdir("a/"+f, volimg.Attrs{Mode: 0o755})
+					v.must(err)
+				} else if err == nil && (was == nil || !bytes.Equal(was, is)) {
 					writeBench(v.mergeRig, fs, img, "a/"+f, is)
 					v.files[sumOf(is)] = is
 				} else if err != nil && was != nil {
@@ -186,6 +194,7 @@ func TestMergeFoldKeepsSQLiteDatabases(t *testing.T) {
 		{"a log without its database is written", logged + "killed(); os.remove('x.db'); os.rename('0', 'was'); saves = 0; save()\nfor i in range(2): open('x.db-wal', 'ab').write(b'x'); save()", "", 0, "none"},
 		{"all of it goes, and it is made again", logged + "add(4); save(); killed()\nfor f in FILES[:2]: os.remove(f)\nsave(); " + program + "add(5); save()", "", 0, "5"},
 
+		{"the log is written, then a folder takes the file's place", logged + "theirs(9); add(4); save(); killed(); os.remove('x.db'); os.mkdir('x.db'); save()", "head", 0, "none, copy 1 2 3 9"},
 		{"another sandbox wrote it before", logged + "theirs(9); add(4); save(); add(5); save()", "head", 0, "1 2 3 4 5, copy 1 2 3 9"},
 		{"another sandbox opened it", program + "add(1); c.close(); save(); theirs(9); " + program + "add(2); save(); add(3); save()", "head", 0, "1 2 3, copy 1 9"},
 		{"another sandbox closed it", program + "add(1); save(); theirs(9, mode='delete'); add(2); c.execute('PRAGMA journal_mode=delete'); save(); add(3); save()", "head", 0, "1 2 3, copy 1 9"},
