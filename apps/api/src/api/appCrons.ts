@@ -25,7 +25,7 @@ const Fields = {
 const NewZ = z.strictObject({ ...Fields, timezone: Fields.timezone.default('UTC'), timeout_s: Fields.timeout_s.default(300), enabled: Fields.enabled.default(true) });
 const EditZ = z.strictObject(Fields).partial();
 /** The jobs that the code of a release is written for, as the request that queues it brings them. What one leaves out is the usual, or stays as it is. */
-export const BroughtZ = z.array(z.strictObject({ name: Fields.name, schedule: Fields.schedule, command: Fields.command, timezone: Fields.timezone.optional(), timeout_s: Fields.timeout_s.optional() })).max(CRON.perApp).optional();
+export const BroughtZ = z.array(z.strictObject({ name: Fields.name, schedule: Fields.schedule, command: Fields.command, timezone: Fields.timezone.optional(), timeout_s: Fields.timeout_s.optional() })).max(CRON.perApp);
 
 type Listed = Omit<CronRunRow, 'output' | 'command'>;
 const runView = ({ id, status, scheduledAt, sentAt, finishedAt, exitCode, error, release, times, lookAt }: Listed) => ({

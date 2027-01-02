@@ -708,6 +708,9 @@ const StartCmdZ = z.array(execWord(4096)).min(1).max(64)
 /** What a deploy takes from the app as it is. Given here it was ignored, and the caller was not told. */
 const notOnDeploy = (runs: string) => z.never({ message: `a deploy ${runs}; change that with PATCH /v1/apps/:id` }).optional();
 
+/** appCrons.ts imports this file too, so it may not be there yet as this one is read. */
+const CronsZ = z.lazy(() => BroughtZ).optional();
+
 /** A control plane from before projects would take one and forget it. */
 const NoProjectYetZ = z.null({ message: 'not available yet; an app is in no project' }).optional();
 
@@ -776,7 +779,7 @@ const CreateBody = z.object({
   access_secret: z.string().min(8).max(512).nullable().optional(),
   // {"/data": {"volume", "read_only", "subdir"}}: checked by apps/volumes.ts.
   volumes: z.unknown().optional(),
-  crons: BroughtZ,
+  crons: CronsZ,
 }).superRefine((b, ctx) => {
   if (b.crons && !b.source) ctx.addIssue({ code: 'custom', path: ['crons'], message: 'they go live with a release, so they need a source' });
   if (b.port === undefined && b.source?.kind !== 'static' && b.source?.kind !== 'git') {
@@ -829,7 +832,7 @@ const PatchBody = z.object({
   // Previews of its pull requests: on or off, and the variables they are given (apps/previewSwitch.ts).
   previews: PreviewsEditZ.optional(),
   // Of the release this queues. An edit that queues none is refused with them.
-  crons: BroughtZ,
+  crons: CronsZ,
 });
 
 class AppStopped extends Error { constructor(message = 'the app was stopped meanwhile') { super(message); } }
@@ -1340,7 +1343,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({
       source: SourceZ.optional(), release_cmd: notOnDeploy('runs the release command the app has'), start_cmd: notOnDeploy('starts the app with the command it has'),
       volumes: notOnDeploy('mounts the volumes it has'), ports: notOnDeploy('answers on the ports the app has'), health_cmd: notOnDeploy('asks the app as it is set to'),
-      start_timeout_minutes: NoLimitYetZ, release_timeout_minutes: NoLimitYetZ, crons: BroughtZ,
+      start_timeout_minutes: NoLimitYetZ, release_timeout_minutes: NoLimitYetZ, crons: CronsZ,
     }).parse(await c.req.json().catch(() => ({})));
     const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source);
     if (bad) return c.json(bad, 400);

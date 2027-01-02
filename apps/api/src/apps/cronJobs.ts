@@ -5,8 +5,7 @@
 import { and, desc, eq, inArray, isNotNull, lte, sql, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { CronError } from '../cronExpr';
-import { CRON } from './cron';
-import { leastGap, nextCronTime } from './cronClock';
+import { CRON, leastGap, nextCronTime } from './cronClock';
 import { sameCode } from './deploys';
 import { appendLog, type Tx } from './log';
 import { appCronRuns, appCrons, appDeployments, isSite, type AppCronSpec, type AppSource } from './schema';

@@ -8,6 +8,33 @@
 //     and not for one that never was.
 import { CronError, nextCronRun, parseCron, type Cron } from '../cronExpr';
 
+export const CRON = {
+  /** Jobs an app can have. */
+  perApp: 10,
+  /** No job is due more often than this (cronJobs.ts firstDue). A minute is the least that a schedule can say. */
+  leastEveryMs: 60_000,
+  everyMs: 5_000,
+  /** Due longer ago than this: it is not made up for. */
+  lateMs: 5 * 60_000,
+  /** From when a run is admitted until its command is sent, at most. */
+  bootMaxMs: 10 * 60_000,
+  /** After the time limit, for a VM that has not said that it stopped the command. */
+  graceMs: 2 * 60_000,
+  pollMs: 1_000,
+  /** A run is watched this closely for so long, then looked at every everyMs. */
+  closeMs: 30_000,
+  leaseMs: 60_000,
+  /** A VM that has not ended so long after its run is asked for only now and then, and is reported. */
+  stuckMs: 10 * 60_000, stuckEveryMs: 5 * 60_000,
+  /** Runs in hand at once; the others wait for their turn. Those that are over have places of their own: their VMs only cost money. */
+  perProcess: 50, perProcessEnding: 25,
+  /** Jobs started at once, and in one pass. */
+  batch: 50, perPass: 500,
+  /** A job that could not be started is left out for so long, so that it does not keep the others from their turn. */
+  putOffMs: 30_000,
+  keepRuns: 50, keepDays: 30, outputMax: 16 * 1024, errorMax: 500,
+};
+
 const MINUTE = 60_000, DAY = 86_400_000;
 
 const clocks = new Map<string, Intl.DateTimeFormat>();
