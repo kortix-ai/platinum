@@ -192,6 +192,98 @@ dbTest('a purged commit whose files the reaper cannot delete keeps its row for t
   expect(files(keys(c!))).toBe(0);
 }, 60_000);
 
+/** `n` commits purged 31 days ago, oldest first, `tie` of them at one instant. */
+async function reapable(n: number, tie = 0) {
+  const v = await expiredCommits(n);
+  for (const [i, c] of v.commits.entries()) {
+    await pg`UPDATE volume_commits SET purged_at = date_trunc('day', now()) - interval '40 days' + ${Math.max(0, i - tie)} * interval '1 minute' WHERE id = ${c}`;
+  }
+  return v;
+}
+const rowsLeft = async (volumeId: string) => (await pg`SELECT id FROM volume_commits WHERE volume_id = ${volumeId}`).map((r) => r.id as string).sort();
+
+dbTest('one pass reaps every page of purged commits, across rows purged at one instant', async () => {
+  const { runRetention, __setReapLimits } = await import('./gc');
+  const { volumeId, commits, keys } = await reapable(11, 5);
+  __setReapLimits({ page: 3 });
+  try { await runRetention(Date.now(), noVisit); } finally { __setReapLimits(null); }
+  expect(await rowsLeft(volumeId)).toEqual([]);
+  expect(commits.reduce((sum, c) => sum + files(keys(c)), 0)).toBe(0);
+}, 60_000);
+
+dbTest('a whole page of rows that must stay does not hold up the rows behind it', async () => {
+  const { runRetention, __setReapLimits } = await import('./gc');
+  const { volumeId, commits, keys } = await reapable(8);
+  const [tagged, merging, redacted] = commits as [string, string, string];
+  await pg`INSERT INTO volume_tags (volume_id, name, commit_id) VALUES (${volumeId}, 'keep', ${tagged})`;
+  await pg`INSERT INTO volume_merge_jobs (id, volume_id, side_commit_id, state) VALUES (${`vmj_${crypto.randomUUID()}`}, ${volumeId}, ${merging}, 'pending')`;
+  await pg`UPDATE volume_commits SET redacted_at = now() WHERE id = ${redacted}`;
+  __setReapLimits({ page: 2 });
+  try {
+    await runRetention(Date.now(), noVisit);
+    expect(await rowsLeft(volumeId)).toEqual([tagged, merging, redacted].sort());
+    for (const c of [tagged, merging, redacted]) expect(files(keys(c))).toBe(FILES.length);
+  } finally {
+    __setReapLimits(null);
+    await pg`DELETE FROM volume_tags WHERE volume_id = ${volumeId}`;
+    await pg`DELETE FROM volume_merge_jobs WHERE volume_id = ${volumeId}`;
+    // Free to go now, they would take places in the next test's pages.
+    await pg`DELETE FROM volume_commits WHERE volume_id = ${volumeId}`;
+  }
+}, 60_000);
+
+dbTest('a file that cannot be deleted keeps its row only; a bucket that refuses page after page ends the pass', async () => {
+  const { runRetention, __setReapLimits } = await import('./gc');
+  const { volumeId, commits, keys } = await reapable(9);
+  __setReapLimits({ page: 3, refused: 1 });
+  try {
+    refuse.add(keys(commits[0]!)[1]!);
+    for (const c of commits.slice(3, 6)) refuse.add(keys(c)[0]!);
+    await runRetention(Date.now(), noVisit);
+    expect(await rowsLeft(volumeId)).toEqual([commits[0]!, ...commits.slice(3)].sort());
+    refuse.clear();
+    // On behind the refused page first, then again from the oldest.
+    await runRetention(Date.now(), noVisit);
+    expect(await rowsLeft(volumeId)).toEqual([commits[0]!, ...commits.slice(3, 6)].sort());
+    await runRetention(Date.now(), noVisit);
+    expect(await rowsLeft(volumeId)).toEqual([]);
+  } finally { refuse.clear(); __setReapLimits(null); }
+}, 60_000);
+
+dbTest('oldest rows that always refuse their deletes, whole pages of them, do not hold up the rows behind them', async () => {
+  const { runRetention, __setReapLimits } = await import('./gc');
+  const { volumeId, commits, keys } = await reapable(14);
+  for (const c of commits.slice(0, 8)) refuse.add(keys(c)[0]!);
+  const pass = async () => { await runRetention(Date.now(), noVisit); return rowsLeft(volumeId); };
+  try {
+    // Fewer refused pages than end a pass: it goes past them.
+    __setReapLimits({ page: 2, refused: 5, max: 2 });
+    expect(await pass()).toEqual([...commits.slice(0, 8), ...commits.slice(10)].sort());
+    // More of them: each pass goes on where the last one ended.
+    __setReapLimits({ page: 2, refused: 3 });
+    expect(await pass()).toEqual([...commits.slice(0, 8), ...commits.slice(10)].sort());
+    expect(await pass()).toEqual(commits.slice(0, 8).sort());
+    // And they go once the bucket takes their deletes.
+    refuse.clear();
+    expect(await pass()).toEqual([]);
+  } finally { refuse.clear(); __setReapLimits(null); }
+}, 60_000);
+
+dbTest('a pass stops at its row cap and at its time budget; the next one goes on', async () => {
+  const { runRetention, __setReapLimits } = await import('./gc');
+  const { volumeId, commits } = await reapable(6);
+  try {
+    __setReapLimits({ page: 2, max: 4 });
+    await runRetention(Date.now(), noVisit);
+    expect(await rowsLeft(volumeId)).toEqual(commits.slice(4).sort());
+    __setReapLimits({ budgetMs: 0 });
+    await runRetention(Date.now(), noVisit);
+    expect(await rowsLeft(volumeId)).toEqual(commits.slice(4).sort());
+  } finally { __setReapLimits(null); }
+  await runRetention(Date.now(), noVisit);
+  expect(await rowsLeft(volumeId)).toEqual([]);
+}, 60_000);
+
 dbTest('a purge whose delete fails takes back the expired_at its claim wrote: a deleted volume\'s unexpired commit stays unexpired', async () => {
   const { runRetention } = await import('./gc');
   const { newVolumeId, newCommitId } = await import('./paths');
