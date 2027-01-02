@@ -122,6 +122,8 @@ const opened = tunnels.length;
 say('refused', {
   reads: await refused(path, reads), theirs: await refused(path, theirs), nobody: await refused(path, 'pt_live_nobody_00000000000000000000000000000000'),
   otherVm: await refused(`/v1/apps/${a.id}/vms/sbx_nowhere/shell`, full), byQuery: await refused(`${path}?vm=${a.vm}`, full),
+  // A key that is bound to this one app, where there are such: it may run a command, and has no shell.
+  bound: await refused(path, await keyOf(ORG, [`app:${a.id}`])), boundNamed: await refused(`/v1/apps/${a.id}/vms/${a.vm}/shell`, await keyOf(ORG, [`app:${a.id}`])),
   noUpgrade: await refused(path, full, { upgrade: 'h2c' }),
   // The same session is let through by all but the last thing that is asked, and only from a page of ours.
   person: await refused(path, null, { cookie, upgrade: 'h2c' }), preview: await refused(path, null, { cookie, origin: 'null' }),

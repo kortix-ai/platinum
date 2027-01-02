@@ -27,6 +27,7 @@ dbTest('who may run a command in the app gets one, and nobody else', () => {
   expect(of('refused')).toEqual({
     reads: no(403, 'insufficient_scope'), theirs: no(404, 'not_found'), nobody: no(401, 'unauthorized'), otherVm: no(404, 'vm_not_found'), byQuery: no(400, 'bad_request'),
     noUpgrade: no(426, 'upgrade_required'), person: no(426, 'upgrade_required'), preview: no(403, 'forbidden'), beside: no(403, 'forbidden'), besideOld: no(403, 'forbidden'),
+    bound: no(403, 'insufficient_scope'), boundNamed: no(403, 'insufficient_scope'),
     besideJunk: no(403, 'forbidden'), besideKey: no(426, 'upgrade_required'),
   });
   expect(of('notRunning')).toEqual({ stopped: no(409, 'not_running', 'stopped'), asleep: no(409, 'not_running', 'sleeping'),
