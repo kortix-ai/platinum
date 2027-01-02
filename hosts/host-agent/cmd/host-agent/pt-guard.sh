@@ -69,6 +69,14 @@
 #              past it the work's cold pages go to swap first. Without swap it
 #              stays "max" (see work_high). Followed every 10 s (a live resize
 #              changes RAM).
+#   whose      the pressure counted below is the box's or what the guard's own
+#              groups (pt-work, pt-hog, pt-control) have together, whichever is
+#              less. A group beside them that stalls at a memory limit of its
+#              own (a container) stalls the box's figure too, and nothing the
+#              guard may touch ends that: a database that did nothing was
+#              slowed, paused and killed for a container that worked on 300 MB
+#              within its 200 (2026-12-29). Where the kernel keeps no figure
+#              per group it is the box's. The disk rules go by the box's.
 #   throttle   when memory "full" pressure stays at or over MEM_ON % (20) for
 #              MEM_ON_SECS (10), the work process growing fastest (else the
 #              biggest) moves to pt-hog, whose memory.high is tiny: each of its
@@ -396,16 +404,33 @@ has_swap() {
 	return 1
 }
 
-# mem_read: m, the integer part of the memory "full" avg10; mtot, the
-# "full" total counter (microseconds every task stalled); mcs, the uptime in
-# centiseconds. mtot and mcs are empty when they cannot be read.
+# psi <file>: its "full" line: A, the integer part of avg10, and T, the total
+# counter (microseconds every task stalled); empty when it cannot be read.
+psi() {
+	A= T=
+	[ -r "$1" ] && while read -r kind a _ _ t _; do
+		[ "$kind" = full ] && { A=${a#avg10=}; A=${A%.*}; T=${t#total=}; }
+	done < "$1"
+	case "$T" in ''|*[!0-9]*) T= ;; esac
+}
+
+# mem_read: m, the memory "full" avg10 that counts (see whose): the box's
+# (mbox) or what the guard's own groups have together, whichever is less; mtot,
+# the microseconds stalled by the same rule, summed up from look to look; mcs,
+# the uptime in centiseconds. mtot and mcs are empty when they cannot be read.
 mem_read() {
-	m=0 mtot=
-	[ -r "$R/proc/pressure/memory" ] && while read -r kind a _ _ t _; do
-		[ "$kind" = full ] && { m=${a#avg10=}; m=${m%.*}; mtot=${t#total=}; }
-	done < "$R/proc/pressure/memory"
-	m=${m:-0}
-	case "$mtot" in ''|*[!0-9]*) mtot= ;; esac
+	psi "$R/proc/pressure/memory"
+	mbox=${A:-0} tbox=$T own= town=0
+	for g in pt-work pt-hog pt-control; do
+		psi "$CG/$g/memory.pressure"
+		[ -n "$A" ] && own=$((${own:-0} + A)) town=$((town + ${T:-0}))
+	done
+	m=$mbox mtot= d=$((${tbox:-0} - lbox)) e=$((town - lown))
+	if [ -n "$own" ]; then
+		[ "$own" -lt "$m" ] && m=$own
+		[ "$e" -lt "$d" ] && d=$e
+	fi
+	[ -n "$tbox" ] && both=$((both + d)) mtot=$both lbox=$tbox lown=$town
 	up=
 	read -r up _ 2>/dev/null < "$R/proc/uptime"
 	mcs=
@@ -908,6 +933,7 @@ hog_release
 disk_sample > /dev/null
 on=0 off=0 hot=0 capped= tick=0 ceil=0 hold=0 cur=0
 mon=0 moff=0 mt=0 mstate= hog= hogpg= lasthog= again= shed= BROWSER=
+lbox=0 lown=0 both=0
 TH=$((DISK_BPS * THROTTLE_PCT / 100))
 while :; do
 	move_from "$CG"
@@ -1102,9 +1128,9 @@ while :; do
 	if [ "$b" -lt "$BUSY_ON" ]; then
 		[ -n "$capped" ] && [ $((wr * 4)) -ge $((cur * 3)) ] || s=0
 	fi
-	# Under memory pressure the disk is busy reading evicted pages back: not
-	# the writers' doing, so the writes are not slowed for it.
-	if [ "$s" -ge "$FULL_ON" ] && [ "$m" -lt "$MEM_ON" ]; then on=$((on + 1)) off=0; else on=0 off=$((off + 1)); fi
+	# Under memory pressure, whoever's, the disk is busy reading evicted pages
+	# back: not the writers' doing, so the writes are not slowed for it.
+	if [ "$s" -ge "$FULL_ON" ] && [ "$mbox" -lt "$MEM_ON" ]; then on=$((on + 1)) off=0; else on=0 off=$((off + 1)); fi
 	[ "$hold" -gt 0 ] && hold=$((hold - 1))
 	if [ -z "$capped" ] && [ "$on" -ge "$ON_SECS" ] && [ "$hold" = 0 ]; then
 		set -- $(top_writer)
@@ -1138,7 +1164,7 @@ while :; do
 		fi
 	fi
 	if [ -n "$capped" ] && [ "$KILL_SECS" -gt 0 ]; then
-		if [ "$s" -ge "$KILL_PCT" ] && [ "$m" -lt "$MEM_ON" ]; then hot=$((hot + 1)); else hot=0; fi
+		if [ "$s" -ge "$KILL_PCT" ] && [ "$mbox" -lt "$MEM_ON" ]; then hot=$((hot + 1)); else hot=0; fi
 		if [ "$hot" -ge "$KILL_SECS" ]; then
 			set -- $(top_writer)
 			if [ "${1:-0}" -gt 1 ]; then

@@ -1606,6 +1606,98 @@ func TestPtGuardDoesNotPickIdleBystandersAfterAKill(t *testing.T) {
 	}
 }
 
+// groupPressure writes the memory "full" avg10 the kernel keeps for each of the
+// guard's own groups.
+func groupPressure(t *testing.T, root string, work, hog, control int) {
+	t.Helper()
+	for g, v := range map[string]int{"pt-work": work, "pt-hog": hog, "pt-control": control} {
+		writeFile(t, root, "sys/fs/cgroup/"+g+"/memory.pressure", fmt.Sprintf("some avg10=99.00 avg60=0.00 avg300=0.00 total=1\nfull avg10=%d.40 avg60=0.00 avg300=0.00 total=1\n", v))
+	}
+}
+
+// The guard acts when the box stalls and its own groups do too. A container at
+// a memory limit of its own stalls the box's figure alone, and the idle program
+// that would be the pick has no part in it (2026-12-29).
+func TestPtGuardActsOnlyWhenItsOwnGroupsStall(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	for _, c := range []struct {
+		name                    string
+		box, work, hog, control int
+		acts                    bool
+	}{
+		{"the work stalls", 48, 47, 0, 0, true},
+		{"the work and the control path together", 48, 12, 0, 11, true},
+		{"the hog at its ceiling", 48, 0, 90, 0, true},
+		{"a container beside them", 48, 0, 0, 0, false},
+		{"the work, and the rest of the box runs", 3, 47, 0, 0, false},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := memRoot(t)
+			writeFile(t, root, "proc/pressure/memory", fmt.Sprintf("full avg10=%d.20 avg60=30.00 avg300=8.00 total=1\n", c.box))
+			groupPressure(t, root, c.work, c.hog, c.control)
+			runGuard(t, root, append([]string{"PT_GUARD_TICKS=3"}, memTicks...)...)
+			killed, ev := readFile(t, root, "run/pt/killed"), readFile(t, root, "run/pt/events")
+			if c.acts && killed != "KILL 77" {
+				t.Errorf("killed %q, want node (77):\n%s", killed, ev)
+			}
+			if !c.acts && (killed != "" || ev != "") {
+				t.Errorf("killed %q, want nothing done:\n%s", killed, ev)
+			}
+		})
+	}
+}
+
+// So does the window after a tab was killed: the next tab goes when the work
+// stalls on, never for a container that goes on stalling the box.
+func TestPtGuardKillsNoSecondTabForAnotherGroupsStall(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	for _, c := range []struct{ name, ticks, after, want string }{
+		{"the work is calm", "14", "own=0", "KILL 92"},
+		{"the work stalls on", "7", "own=70 work=$((work + 900000))", "KILL 92\nKILL 91"},
+		{"the work stalls on, and the rest of the box runs", "14", "own=70 work=$((work + 900000)) inc=100000 avg=10", "KILL 92"},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			root := memRoot(t)
+			proc(t, root, "77", "node", "1", 12800, "0", "670")
+			proc(t, root, "90", "chromium", "77", 25600, "0", "680")
+			proc(t, root, "91", "chromium", "90", 262144, "300", "1140")
+			proc(t, root, "92", "chromium", "90", 307200, "300", "1150")
+			writeFile(t, root, "sys/fs/cgroup/pt-work/cgroup.procs", "60\n77\n90\n91\n92\n")
+			groupPressure(t, root, 70, 0, 0)
+			writeFile(t, root, "run/pt/work", "1")
+			nap(t, root, `inc=900000 own=70
+read -r work < $R/run/pt/work
+if [ -e $R/run/pt/killed ]; then `+c.after+`; else work=$((work + 900000)); fi
+echo $work > $R/run/pt/work
+echo "full avg10=$own.00 avg60=0.00 avg300=0.00 total=$work" > $R/sys/fs/cgroup/pt-work/memory.pressure`)
+			runGuard(t, root, "PT_GUARD_TICKS="+c.ticks, "PT_GUARD_MEM_ON_SECS=3", "PT_GUARD_MEM_FREEZE_SECS=1", "PT_GUARD_MEM_KILL_SECS=1")
+			if got := readFile(t, root, "run/pt/killed"); got != c.want {
+				t.Errorf("killed %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+// A container short of memory reads its evicted pages back, which keeps the
+// disk busy: the work's writes are not slowed for that.
+func TestPtGuardDoesNotSlowWritesForAnotherGroupsMemory(t *testing.T) {
+	if _, err := exec.LookPath("sh"); err != nil {
+		t.Skip("no sh")
+	}
+	root := diskRoot(t, map[string]string{"77": "node"})
+	writeFile(t, root, "proc/pressure/memory", "full avg10=48.20 avg60=30.00 avg300=8.00 total=1\n")
+	groupPressure(t, root, 0, 0, 0)
+	fakeDiskGuest(t, root, diskSim{busyMs: 950, writers: map[string]int64{"77": 50_000_000}})
+	runGuard(t, root, "PT_GUARD_TICKS=3", "PT_GUARD_ON_SECS=1")
+	if got := readFile(t, root, "sys/fs/cgroup/pt-work/io.max"); got != "" {
+		t.Errorf("writes were slowed: %q", got)
+	}
+}
+
 // The hog is killed and a second one is growing: it is picked.
 func TestPtGuardPicksAGrowingSecondHog(t *testing.T) {
 	if _, err := exec.LookPath("sh"); err != nil {

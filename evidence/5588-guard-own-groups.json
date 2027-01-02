@@ -1,0 +1,109 @@
+{
+ "schema": "platinum.feature-evidence/v1",
+ "feature": "guard-own-groups",
+ "pr": 5588,
+ "commit": "4566da2477e859844f4196bfd59c5618c0bd8d4e",
+ "claim": "A container that works past its own memory limit no longer costs an idle program in the same sandbox its life: the guest guard killed it in 5 of 5 recordings before, in 0 of 5 after.",
+ "metrics": [
+  {
+   "name": "recordings in which the guard killed the idle program beside a container at its own memory limit",
+   "unit": "of 5 recordings",
+   "before": 5,
+   "after": 0,
+   "n": 5,
+   "where": "local",
+   "source": "a recorder in a group of its own on real VMs of a rig, once a second for 105 s: the \"full\" avg10 of /proc/pressure/memory and of each group's memory.pressure, MemAvailable, /run/pt/events; an idle program of 29 % of RAM in pt-work, a group beside it with memory.max 200 MB that works on 300 MB; 4 sandboxes of 2 GB and 1 of 8 GB per guard"
+  },
+  {
+   "name": "least memory available in those recordings, 2 GB sandboxes",
+   "unit": "MB",
+   "before": 880,
+   "after": 885,
+   "n": 4,
+   "where": "local",
+   "source": "MemAvailable in the same recordings: the box was never short of memory"
+  },
+  {
+   "name": "time until the guard stops a group of commands that fills the box (guest.guard_stops_a_command_group)",
+   "unit": "s",
+   "before": 115.9,
+   "after": 115.9,
+   "n": 1,
+   "where": "local",
+   "source": "metric guard_group_resolution_ms of that check on the same rig, once with each guard (115855 and 115923 ms)"
+  },
+  {
+   "name": "the guard's CPU time in an idle 2 GB sandbox, with the programs it calls",
+   "unit": "ms per second",
+   "before": 11.9,
+   "after": 12.5,
+   "n": 1,
+   "where": "local",
+   "source": "utime + stime + cutime + cstime of /proc/$(cat /run/pt/guard.pid)/stat, 100 s apart, one sandbox per guard; the shell alone 5.4 and 6.0 ms"
+  }
+ ],
+ "tests": [
+  {
+   "id": "verify/giga/checks_guard_group.py::guest.guard_spares_an_idle_program",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --target rig --check guest.guard_spares_an_idle_program --cost light,heavy --parallel 1",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with main's guard: after 17 s (38 % stalled, 520 MB free) the guard took the idle program: the box is short of memory, slowed tail"
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/guest_guard_test.go::TestPtGuardActsOnlyWhenItsOwnGroupsStall",
+   "kind": "shell",
+   "command": "cd hosts/host-agent && go test -count=1 -run TestPtGuardActsOnlyWhenItsOwnGroupsStall ./cmd/host-agent",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with main's pt-guard.sh the case \"a container beside them\": killed \"KILL 77\", want nothing done"
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/guest_guard_test.go::TestPtGuardKillsNoSecondTabForAnotherGroupsStall",
+   "kind": "shell",
+   "command": "cd hosts/host-agent && go test -count=1 -run TestPtGuardKillsNoSecondTabForAnotherGroupsStall ./cmd/host-agent",
+   "result": "pass",
+   "fails_without_change": true,
+   "without_change": "with main's pt-guard.sh the case \"the work is calm\": killed \"KILL 92\\nKILL 91\\nKILL 90\" (the second tab, then the browser itself), want \"KILL 92\""
+  },
+  {
+   "id": "hosts/host-agent/cmd/host-agent/guest_guard_test.go::TestPtGuardDoesNotSlowWritesForAnotherGroupsMemory",
+   "kind": "shell",
+   "command": "cd hosts/host-agent && go test -count=1 -run TestPtGuardDoesNotSlowWritesForAnotherGroupsMemory ./cmd/host-agent",
+   "result": "pass",
+   "fails_without_change": false
+  },
+  {
+   "id": "verify/giga/checks_guard_group.py::guest.guard_stops_a_command_group",
+   "kind": "giga",
+   "command": "python3 verify/giga/giga.py run --target rig --check guest.guard_stops_a_command_group --cost light,heavy --parallel 1",
+   "result": "pass",
+   "fails_without_change": false
+  }
+ ],
+ "eval": [
+  {
+   "kind": "giga",
+   "commit": "4566da2477e859844f4196bfd59c5618c0bd8d4e",
+   "result": "pass",
+   "detail": "Both checks passed on real VMs of a rig whose host agent installs this commit's guard: guard_spares_an_idle_program in 44.4 s, guard_stops_a_command_group in 117.5 s. All 128 tests of the guard and the guest set-up: 127 pass, 1 skipped (mksquashfs is not installed there).",
+   "source": "the commands in tests[] with the files of this commit"
+  }
+ ],
+ "not_measured": [
+  {
+   "what": "how often a container at its own limit costs a program its life in production",
+   "why": "the hosts do not count the guard's events; it was seen twice on 29 December in a sandbox of our own"
+  },
+  {
+   "what": "pre-prod gate on this commit",
+   "why": "the guard reaches the lane with a host update; the release's own run of the new check covers it from then on, and skips while a host installs another guard"
+  }
+ ],
+ "rollback": "Revert the commit and update the hosts: the agent installs the former pt-guard.sh in every guest at its next start.",
+ "links": [
+  "hosts/host-agent/cmd/host-agent/pt-guard.sh",
+  "verify/giga/checks_guard_group.py"
+ ]
+}
