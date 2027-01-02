@@ -2,6 +2,7 @@
 // rows, a racing writer's entry is recorded contested and never served, and a
 // reader gets the other writers' entries with a cursor past what it skipped.
 import { afterAll, beforeAll, expect } from 'bun:test';
+import { dirname, join } from 'node:path';
 import { dbTest, intPg, DB_READY } from '../test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { newCommitId, newMountId, newVolumeId } from './paths';
@@ -240,6 +241,55 @@ dbTest('an inline append goes before its commit only when self-contained, and it
   expect(Buffer.from((p1.body.entries as any[])[0].data, 'base64').length).toBe(DRIVE_LOG_INLINE_MAX);
   const p2 = await hostReadDriveLog(hostId, c, { after: String(p1.body.last) });
   expect((p2.body.entries as any[]).map((e) => e.seq)).toEqual(mseqs.slice(perPage));
+});
+
+// A page of the log is served at most DRIVE_LOG_PAGE_INLINE_MAX of inline
+// bytes, and a mount none of its own rows: those are the only bytes read.
+// A row whose bytes are compacted away while the page is read is served as a
+// compacted one: from its commit, or not at all when it has none.
+dbTest('a log read takes from the database only the inline bytes it serves', async () => {
+  const { hostReadDriveLog, DRIVE_LOG_INLINE_MAX, DRIVE_LOG_PAGE_INLINE_MAX } = await import('./driveLog');
+  const { Query } = await import(join(dirname(Bun.resolveSync('postgres', import.meta.dir)), 'query.js'));
+  const a = await mount();
+  const c = await mount();
+  const from = Number((await pg`SELECT COALESCE(max(seq), 0)::int AS n FROM volume_drive_log WHERE volume_id = ${volumeId}`)[0]!.n);
+  const n = 2 * (DRIVE_LOG_PAGE_INLINE_MAX / DRIVE_LOG_INLINE_MAX);
+  // Every third row is c's own; the last two are small: one with no commit, one with.
+  await pg`INSERT INTO volume_drive_log (volume_id, seq, op_id, path, op, commit_id, image_sha, index_sha, vid, file_size, mount_id, inline_meta, inline_data)
+    SELECT ${volumeId}, ${from} + g, 'bytes:' || g, 'bytes/' || g, 'put', CASE WHEN g = ${n} + 1 THEN '' ELSE 'vc_bytes' || g END, ${sha('i')}, ${sha('x')}, 'v' || g, 1,
+           CASE WHEN g % 3 = 0 AND g <= ${n} THEN ${c} ELSE ${a} END, '{"mode":420,"uid":0,"gid":0,"mtimeNs":"1"}'::jsonb,
+           CASE WHEN g <= ${n} THEN decode(repeat(lpad(to_hex(g % 256), 2, '0'), ${DRIVE_LOG_INLINE_MAX}), 'hex') ELSE 'ab'::bytea END
+      FROM generate_series(1, ${n} + 2) g`;
+  // Every byte of inline_data the driver hands back, and a stop after the page's rows are read.
+  let bytes = 0;
+  let afterPage: (() => Promise<unknown>) | null = null;
+  const handle = Query.prototype.handle;
+  Query.prototype.handle = function (this: any) {
+    if (!this.executed) {
+      const resolve = this.resolve;
+      this.resolve = async (rows: any) => {
+        const log = Array.isArray(rows) && String(this.strings?.[0] ?? '').includes('from "volume_drive_log"');
+        if (log) for (const r of rows) for (const v of Array.isArray(r) ? r : Object.values(r)) if (v instanceof Uint8Array) bytes += v.byteLength;
+        const stop = log ? afterPage : null;
+        if (stop) { afterPage = null; await stop(); }
+        resolve(rows);
+      };
+    }
+    return handle.call(this);
+  };
+  try {
+    const p1 = (await hostReadDriveLog(hostId, c, { after: String(from) })).body as any;
+    expect(p1.entries.every((e: any) => e.mountId === a && Buffer.from(e.data, 'base64').every((b: number) => b === (e.seq - from) % 256))).toBe(true);
+    expect([p1.more, p1.entries.length * DRIVE_LOG_INLINE_MAX]).toEqual([true, DRIVE_LOG_PAGE_INLINE_MAX]);
+    // Before: every row's, twice what a page serves here and up to 2,000 rows of 64 KiB.
+    expect(bytes).toBe(DRIVE_LOG_PAGE_INLINE_MAX);
+    afterPage = () => pg`UPDATE volume_drive_log SET inline_meta = NULL, inline_data = NULL WHERE volume_id = ${volumeId} AND seq > ${from + n}`;
+    const p2 = (await hostReadDriveLog(hostId, c, { after: String(from + n) })).body as any;
+    expect(p2.entries.map((e: any) => [e.seq, e.inline, e.data])).toEqual([[from + n + 2, undefined, undefined]]);
+    expect(p2.last).toBe(from + n + 2);
+  } finally {
+    Query.prototype.handle = handle;
+  }
 });
 
 // A read-only drive mount (a view) applies the log only on a host that can

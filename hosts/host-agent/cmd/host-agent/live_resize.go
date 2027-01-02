@@ -370,7 +370,7 @@ type liveGuestCompute struct {
 // Seams for the tests: the guest call, the CH pid, /proc, systemctl, timing.
 var (
 	liveResizeGuest      = guestCallCompute
-	liveResizeCHPid      = findCHPidForSock
+	liveResizeCHPid      = chPidOfSock
 	liveResizeProcRoot   = "/proc"
 	liveResizeSetProps   = systemctlSetRuntimeProps
 	liveResizePoll       = 200 * time.Millisecond

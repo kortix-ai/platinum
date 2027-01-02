@@ -30,6 +30,7 @@ import { ARCHIVED_SETTLE_SECS } from '../src/billingMeter';
 import { BACKUP_ELIGIBLE_RUNTIMES } from '../src/runtimes';
 import { inferenceVendorCheck } from '../src/inferenceVendorHealth';
 import { sharedfsHealthCheck } from '../src/sharedfsHealth';
+import { ECHOED_STEP, WANTS_LOGIN } from '../src/buildRetry';
 import { volApiHealthCheck, type VolApiLimits } from '../src/vol/volApiStats';
 import { globalReplicationCheck } from '../src/replicationAlert';
 import { globalDbCheck } from '../src/globalDbAlert';
@@ -1299,7 +1300,10 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
           -- "did not resolve to an alias" is deliberately NOT here: that means
           -- OUR host is missing unqualified-search-registries (#499) and must
           -- keep paging. The line is who can fix it.
-          AND COALESCE(build_logs, '') !~ 'requested access to the resource is denied|Requesting bearer token: invalid status code from registry 403|unauthorized: authentication required|manifest unknown|name unknown|invalid reference format|repository not found'
+          -- The builder prints each instruction before it runs it: what a login is
+          -- told by is not looked for there (buildRetry.ts stripEchoedDockerfile).
+          AND regexp_replace(COALESCE(build_logs, ''), ${`${ECHOED_STEP}.*$`}::text, '', 'gin') !~* ${WANTS_LOGIN}::text
+          AND COALESCE(build_logs, '') !~ 'manifest unknown|name unknown|invalid reference format|repository not found'
           -- …and so is a build without a Dockerfile whose own step failed, or whose
           -- source could not be planned (host-agent build_railpack.go; buildRetry.ts
           -- railpack_failed). Matched from the start of the last line, which the
@@ -2347,12 +2351,13 @@ export async function gather(sql: postgres.Sql, cfg: Config, budgetMs = CHECK_BU
     // chStuckExitAfter) and the orphan-device reaper usually fails its held
     // I/O within a minute or two; only one still there past
     // CH_STUCK_EXIT_CRIT_MIN is past that handoff. since is the host's UTC
-    // RFC3339 string; compare it as text so one malformed value can never throw
-    // the whole check. An entry without a valid timestamp is not long.
+    // RFC3339 string; validate without throwing (PostgreSQL 16), then compare
+    // as text. Shape alone admits 2026-99-99, falsely old after a year rollover.
     ['chStuckExitsLong', sql`SELECT count(*)::int AS n FROM hosts h, jsonb_array_elements(CASE WHEN jsonb_typeof(h.metadata->'chStuckExits') = 'array' THEN h.metadata->'chStuckExits' ELSE '[]'::jsonb END) e
         WHERE jsonb_typeof(h.metadata->'chStuckExits') = 'array' AND h.state <> 'gone'
           AND h.last_heartbeat > now() - interval '5 minutes'
           AND e->>'since' ~ '^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?Z$'
+          AND pg_input_is_valid(e->>'since', 'timestamp with time zone')
           AND (e->>'since') < to_char((now() - make_interval(mins => ${CH_STUCK_EXIT_CRIT_MIN})) AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS".000Z"')`],
   ];
   // fleetSlots defaults to Infinity (inverted metric): a failed/malformed check

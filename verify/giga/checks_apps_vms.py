@@ -11,7 +11,9 @@ import time
 
 from chaos import cp_run
 from checks_apps import IMAGE, _until, apps_on
-from core import Fail, check
+from checks_gpu_hosts_last import _admin_get
+from core import Fail, Skip, check
+from gutil import admin_token
 
 VMS_S = 180        # the monitor's next look (10 s), then a boot
 
@@ -50,6 +52,33 @@ def _two(ctx, apps):
     apps.live(a["id"], a["deployment"]["id"])
     _wants(apps, a["id"], 2)
     return a, _serving(ctx, a["id"], 2)
+
+
+def _with_room(ctx):
+    """The hosts that surely take one more VM of these checks: fit for placement by its own word, and far more is free there than it needs."""
+    return {h["id"] for h in _admin_get(ctx, admin_token(ctx), "/internal/admin/capacity.json")
+            if h.get("placementHealthy") and h.get("pool") in (None, "", "general") and not h.get("gpuTotal")
+            and float(h["ramHeadroomMb"]) >= 8192 and h["cpuTotal"] - h["cpuAllocated"] >= 4 and h["diskAllocatedGb"] <= h["diskTotalGb"] / 2}
+
+
+def _apart(ctx, app, room, when):
+    """The VMs that serve the app are on as many hosts. That is a wish of placement and no condition: it is held to it only where another host surely had room, before they were made (`room`) and still."""
+    on = [host for host, in _sql(ctx, f"SELECT s.host_id FROM app_vms v JOIN sandboxes s ON s.id = v.sandbox_id WHERE v.app_id = '{app}' AND v.state = 'serving'")]
+    used = sorted(set(on))
+    if len(used) == len(on):
+        return
+    # An image runs only under the guest kernel it was made with.
+    alike = {host for host, in _sql(ctx, "SELECT o.id FROM hosts h JOIN hosts o ON o.region = h.region AND o.guest_kernel IS NOT DISTINCT FROM h.guest_kernel "
+                                         f"WHERE h.id = '{on[0]}'")}
+    free = sorted((room & _with_room(ctx) & alike) - set(on))
+    if not free:
+        raise Skip(f"{when} its {len(on)} VMs were on {len(used)} host(s), and no other surely had room for one")
+    # In place of one of a live app that did not come up, the next try goes where any sandbox does.
+    failed = _sql(ctx, "SELECT s.host_id, regexp_replace(left(COALESCE(s.error_message, 'no word why'), 160), '[|[:space:]]+', ' ', 'g') "
+                       "FROM apps a JOIN sandboxes s ON s.org_id = a.org_id AND s.created_at >= a.created_at "
+                       f"WHERE a.id = '{app}' AND s.metadata->>'platinum_app_id' = a.id AND s.started_at IS NULL AND s.deleted_at IS NOT NULL")
+    raise Fail(f"{when} its {len(on)} VMs were on {used}, though {free} had room"
+               + "".join(f"; one on {host} did not come up: {why}" for host, why in failed))
 
 
 class _Visitor:
@@ -162,3 +191,24 @@ def choose_vm(ctx):
                              ("logs", *ctx.req("GET", f"/v1/apps{at('sbx_none')}/logs", retry_503=False)[:2])):
             if (code, b.get("code"), sorted(b.get("vms") or [])) != (404, "vm_not_found", vms):
                 raise Fail(f"{how} on a VM that is not the app's -> HTTP {code}: {str(b)[:200]}")
+
+
+@check("apps.vms_on_different_hosts", "lifecycle", kind="correctness", cost="light", serial=True)
+def vms_on_different_hosts(ctx):
+    """The two VMs of an app run on different hosts: those a deploy makes at once, though the image is only where it was built, and the one made in place of a lost one."""
+    room = _with_room(ctx)
+    ctx.metric("apps_hosts_with_room", len(room))
+    if len(room) < 2:
+        raise Skip(f"{len(room)} host(s) here surely have room for an app's VM: it takes two to see them apart")
+    with apps_on(ctx) as apps:
+        a = apps.create({"kind": "image", "image": IMAGE}, ram_mb=512, replicas=2)
+        apps.live(a["id"], a["deployment"]["id"])
+        vms = _serving(ctx, a["id"], 2)
+        _apart(ctx, a["id"], room, "after its first deploy")
+        room = _with_room(ctx)
+        code, b, _ = ctx.req("DELETE", f"/v1/sandboxes/{vms[0]}", retry_503=False)
+        if code not in (200, 202, 204):
+            raise Fail(f"DELETE /v1/sandboxes/{vms[0]} -> HTTP {code}: {str(b)[:160]}")
+        _until("the lost VM's place to be filled", lambda: vms[0] not in _rows(ctx, a["id"]), VMS_S, 2)
+        _serving(ctx, a["id"], 2)
+        _apart(ctx, a["id"], room, "after one of them was lost")
