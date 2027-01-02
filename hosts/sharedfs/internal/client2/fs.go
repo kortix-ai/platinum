@@ -797,11 +797,12 @@ func (c *Client) applyRename(p1 uint64, n1 string, p2 uint64, n2 string, flags u
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	d1, d2 := c.dirs[p1], c.dirs[p2]
+	listed := other != nil && c.stillListedL(other.Ino, p2, stamp)
 	if d1.has(stamp) { // (of a late event: dirc.asOf)
 		d1 = nil
 	}
 	if d2.has(stamp) {
-		d2, other = nil, nil
+		d2 = nil
 	}
 	var e1, e2 wire2.Dirent
 	var ok1, ok2 bool
@@ -850,22 +851,21 @@ func (c *Client) applyRename(p1 uint64, n1 string, p2 uint64, n2 string, flags u
 	}
 	if other != nil {
 		switch {
+		case listed:
 		case otherFresh && other.Nlink > 0:
 			cp := *other
 			c.putInodeL(other.Ino, &cp)
-		case !otherFresh && other.Nlink > 1:
-			// it keeps other names; how many the cached record already
-			// counts is unknown (see above)
-			delete(c.inodes, other.Ino)
-		default:
+		case otherFresh:
 			delete(c.inodes, other.Ino)
 			go c.dropFile(other.Ino) // replaced: free its data cache once nobody has it open
+		default:
+			// how many names the cached record already counts is unknown (see above)
+			delete(c.inodes, other.Ino)
+			go c.lostAName(other.Ino)
 		}
 	} else if ok2 {
-		if in := c.inodes[e2.Ino]; in != nil && in.Nlink <= 1 {
-			go c.dropFile(e2.Ino)
-		}
 		delete(c.inodes, e2.Ino)
+		go c.lostAName(e2.Ino)
 	}
 	if d2 != nil {
 		if ok1 {

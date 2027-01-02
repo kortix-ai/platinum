@@ -201,6 +201,17 @@ func (c *Client) dropFile(ino uint64) {
 	fd.mu.Unlock()
 }
 
+// lostAName: another file was renamed over a name of ino. If that was its last
+// one, ino is gone (dropFile); else its data is still to be saved. The event does
+// not say which, and the cached record may be from before it or after it, so if
+// more than a cache depends on it metad is asked: getattr does the rest.
+func (c *Client) lostAName(ino uint64) {
+	c.forget(ino)
+	if c.fileIf(ino) != nil {
+		c.getattr(ino, true)
+	}
+}
+
 // forget drops the data cache of an inode nobody has open and that holds
 // nothing unpublished or in flight (the next use fetches it again). The
 // file API calls it after a write is published: its writer stays open

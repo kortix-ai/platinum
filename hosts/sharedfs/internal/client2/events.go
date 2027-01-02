@@ -132,6 +132,22 @@ func (c *Client) listedL(ino uint64, stamp string) bool {
 	return c.dirs[ino].has(stamp) || c.dirs[c.parentOfLocked(ino)].has(stamp)
 }
 
+// stillListedL: the same for an inode that lost a name in dir with this change. A
+// listing that has the change says nothing of ino unless it has another name of it,
+// and then the cached record is older. c.mu held.
+func (c *Client) stillListedL(ino, dir uint64, stamp string) bool {
+	d := c.dirs[dir]
+	if !d.has(stamp) || c.parentOfLocked(ino) != dir {
+		return c.listedL(ino, stamp)
+	}
+	for _, e := range d.ents {
+		if e.Ino == ino {
+			return true
+		}
+	}
+	return false
+}
+
 // applyEvent updates caches for one committed mutation and queues the kernel
 // invalidation (never called with a FUSE op waiting on us; the notify itself
 // runs on the notifier goroutine).
@@ -165,9 +181,9 @@ func (c *Client) applyEvent(e *wire2.Event) {
 					d.set(e.Name, wire2.Dirent{Name: e.Name, Ino: e.Inode.Ino, Type: e.Inode.Type})
 				}
 				listed := c.listedL(e.Inode.Ino, e.Stamp)
-				c.dl.lmu.Lock()
-				c.dl.parent[e.Inode.Ino] = e.Parent
-				c.dl.lmu.Unlock()
+				if !listed {
+					c.setParent(e.Inode.Ino, e.Parent)
+				}
 				if _, cached := c.inodes[e.Inode.Ino]; !listed && (cached || d != nil) {
 					cp := *e.Inode
 					c.putInodeL(e.Inode.Ino, &cp)
@@ -196,6 +212,8 @@ func (c *Client) applyEvent(e *wire2.Event) {
 			if _, ok := c.inodes[e.Ino]; ok && !c.listedL(e.Ino, e.Stamp) {
 				cp := *e.Inode
 				c.putInodeL(e.Ino, &cp)
+			} else if ok && !c.stillListedL(e.Ino, e.Parent, e.Stamp) {
+				delete(c.inodes, e.Ino) // this mount may have removed another name since
 			}
 		} else {
 			delete(c.inodes, e.Ino)
@@ -230,9 +248,10 @@ func (c *Client) applyEvent(e *wire2.Event) {
 		}
 		c.mu.Lock()
 		late1, late2 := c.dirs[e.Parent].has(e.Stamp), c.dirs[e.Parent2].has(e.Stamp)
+		listed := late2 || c.listedL(e.Ino, e.Stamp)
 		c.mu.Unlock()
 		c.applyRename(e.Parent, e.Name, e.Parent2, e.Name2, e.Flags, e.Ino, moved, other, false, e.Stamp)
-		if e.Flags&2 == 0 && !late2 {
+		if e.Flags&2 == 0 && !listed {
 			c.setParent(e.Ino, e.Parent2)
 		}
 		if !kern {
