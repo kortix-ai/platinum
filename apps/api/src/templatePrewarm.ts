@@ -34,7 +34,7 @@ import { regionScope } from './regionSql';
 import { wakeHost } from './commandWake';
 import { waitForCommand } from './api/_helpers';
 import {
-  cpuAllocRatio,
+  cpuAllocRatioSql,
   diskOverProvisionGate,
   hostHealthGate,
   incomingRootfsCeiling,
@@ -217,7 +217,7 @@ export async function requestTemplateMaterialization(
                ${hosts.gpuTotal} AS gpu_total
           FROM ${hosts}
          WHERE ${hosts.state} = 'ready'
-           AND (${hosts.cpuTotal} * ${cpuAllocRatio()}::float8 - ${hosts.cpuAllocated}) >= ${cpu}
+           AND (${hosts.cpuTotal} * ${cpuAllocRatioSql(sql`${hosts.pool}`)} - ${hosts.cpuAllocated}) >= ${cpu}
            AND (${hosts.ramTotalMb} * ${ramAllocRatioSql(sql`${hosts.pool}`, sql`${hosts.gpuTotal}`)} - ${hosts.ramAllocatedMb}) >= ${ramMb}
            AND (${hosts.diskTotalGb} - ${hosts.diskAllocatedGb}) >= ${diskGb}
            AND extract(epoch from now() - ${hosts.lastHeartbeat}) < 30
@@ -878,7 +878,7 @@ export async function prewarmFreshTemplates(opts: { templateId?: string } = {}):
     ready_hosts AS MATERIALIZED (
       SELECT ${hosts.id} AS id, ${hosts.metadata} AS metadata, ${hosts.templatePresence} AS template_presence,
              ${hosts.guestKernel} AS guest_kernel, ${hosts.pool} AS pool, ${hosts.gpuTotal} AS gpu_total,
-             (${hosts.cpuTotal} * ${cpuAllocRatio()}::float8 - ${hosts.cpuAllocated}) AS cpu_free,
+             (${hosts.cpuTotal} * ${cpuAllocRatioSql(sql`${hosts.pool}`)} - ${hosts.cpuAllocated}) AS cpu_free,
              (${hosts.ramTotalMb} * ${ramAllocRatioSql(sql`${hosts.pool}`, sql`${hosts.gpuTotal}`)} - ${hosts.ramAllocatedMb}) AS ram_free,
              (${hosts.diskTotalGb} - ${hosts.diskAllocatedGb}) AS disk_free
         FROM ${hosts}

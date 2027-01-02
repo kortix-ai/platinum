@@ -10,7 +10,7 @@ import { PostgresJsTransaction } from 'drizzle-orm/postgres-js';
 import { PgDialect } from 'drizzle-orm/pg-core';
 import { hostCapacityGivebacks, hostCommands, hostRecentReservations, hosts, orgSecrets, sandboxes, sandboxSecretBindings, templates } from './db/schema';
 import { and, eq, inArray, isNull, sql, type SQL } from 'drizzle-orm';
-import { cfgNumber, cfgBool, cfgJson, K, ORG_RAM_OVERCOMMIT_MAX, POOL_RAM_RATIO_MAX, POOL_RAM_RATIO_MIN } from './config';
+import { cfgNumber, cfgBool, cfgJson, K, ORG_RAM_OVERCOMMIT_MAX, POOL_CPU_RATIO_MAX, POOL_CPU_RATIO_MIN, POOL_RAM_RATIO_MAX, POOL_RAM_RATIO_MIN } from './config';
 import { waitingHostIds } from './commandWake';
 import { resolveRegionToDatacenters } from './regions';
 import { requiredSecretsWireV } from './orgSecrets/lease';
@@ -494,7 +494,7 @@ export async function placementExclusions(
                THEN 'disk_saturated'
              WHEN ${!pinned} AND COALESCE((metadata->>'load1')::float, 0) > cpu_total * 1.5 THEN 'load_saturated'
              ${req ? sql`
-             WHEN cpu_total * ${cpuAllocRatio()}::float8 - cpu_allocated < ${req.cpu} THEN 'cpu_allocation_limit'
+             WHEN cpu_total * ${cpuAllocRatioSql()} - cpu_allocated < ${req.cpu} THEN 'cpu_allocation_limit'
              WHEN ram_total_mb * ${ramLine} - ram_allocated_mb < ${req.ramMb} THEN 'ram_allocation_limit'
              WHEN disk_total_gb - disk_allocated_gb < ${req.diskGb} THEN 'disk_allocation_limit'
              WHEN NOT ${gpuRoom(req.gpus ?? 0)} THEN 'gpu_allocation_limit'
@@ -846,9 +846,61 @@ export const unarchiveHomeSpillMax = (): number => cfgNumber(K.UNARCHIVE_HOME_SP
 // infers the bind parameter as integer unless it is cast: a fractional ratio
 // (1.5 — a value the registry accepts) made every create, placement explain,
 // prewarm and /v1/regions query fail with `invalid input syntax for type
-// integer: "1.5"`. Always interpolate it as ${cpuAllocRatio()}::float8, like the
-// RAM twin below (cpuAllocRatio.float8.test.ts enforces it).
+// integer: "1.5"`. In SQL a ceiling goes through cpuAllocRatioSql() (per pool,
+// below), which binds every ratio as ::float8 itself, like the RAM twin
+// (cpuAllocRatio.float8.test.ts enforces it).
 export const cpuAllocRatio = (): number => cfgNumber(K.CPU_ALLOC_RATIO);
+
+// PER-POOL CPU ratio (overcommit.cpu_alloc_ratio_by_pool), the CPU twin of the
+// per-pool RAM ratio below. A dedicated pool may carry its own ratio; every
+// other host — the general fleet always — uses the global cpuAllocRatio()
+// above. EVERY place that computes a host's CPU allocation ceiling
+// (cpu_total × ratio) must go through cpuAllocRatioSql() in SQL or
+// cpuAllocRatioFor() in TS: placement, its atomic re-check, scheduleOnHost,
+// reserveCapacity, residentStartFits, the exclusion report and the capacity
+// views all have to agree, or a host is offered work its own admission check
+// then refuses. poolCpuRatio.test.ts fences the source;
+// scheduler.poolCpuRatio.int.test.ts holds the paths to it against Postgres.
+//
+// Unlike the global (min 1), a pool entry may be BELOW 1 (min 0.1): cpu_total is
+// online cores × PT_CPU_OVERCOMMIT (default 5, host-agent hostVCPUTotal), so on
+// a default host 0.2 = one guest vCPU per physical core, 0.4 = two.
+//
+// Re-read and re-checked per call (live-tunable), and an entry outside the
+// registry bounds, non-numeric or naming 'general' is ignored rather than
+// trusted, exactly like poolRamRatios().
+export function poolCpuRatios(): Record<string, number> {
+  const raw = cfgJson<Record<string, unknown>>(K.CPU_ALLOC_RATIO_BY_POOL);
+  const out: Record<string, number> = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const [pool, v] of Object.entries(raw)) {
+    if (pool === GENERAL_POOL) continue;
+    if (typeof v !== 'number' || !Number.isFinite(v)) continue;
+    if (v < POOL_CPU_RATIO_MIN || v > POOL_CPU_RATIO_MAX) continue;
+    out[pool] = v;
+  }
+  return out;
+}
+
+/** The CPU allocation ratio for a host in `pool` (TS twin of cpuAllocRatioSql). */
+export function cpuAllocRatioFor(pool: string | null | undefined): number {
+  const r = pool ? poolCpuRatios()[pool] : undefined;
+  return r ?? cpuAllocRatio();
+}
+
+/**
+ * SQL fragment: the effective CPU allocation ratio of the host row in scope, as
+ * float8 (cpu_total is an INTEGER column; see the cast note above). `pool` is
+ * that row's pool column (default: unqualified `pool`). With no per-pool entries
+ * it renders exactly `<global>::float8`, so an empty map is today's SQL.
+ */
+export function cpuAllocRatioSql(pool: SQL = sql`pool`): SQL {
+  const global = cpuAllocRatio();
+  const entries = Object.entries(poolCpuRatios());
+  if (!entries.length) return sql`${global}::float8`;
+  const whens = entries.map(([p, r]) => sql`WHEN ${p} THEN ${r}::float8`);
+  return sql`(CASE ${pool} ${sql.join(whens, sql` `)} ELSE ${global}::float8 END)`;
+}
 
 // RAM RESERVE ratio: a host's allocatable RAM for NEW placement is
 // ram_total_mb × this. Hosts advertise raw /proc/meminfo MemTotal
@@ -1452,7 +1504,7 @@ function allocationStatement(
            disk_allocated_gb = disk_allocated_gb + ${req.diskGb},
            gpu_allocated     = gpu_allocated     + ${gpus}
      WHERE id = NULLIF(current_setting('pt.reserve_pick', true), '')
-       AND (cpu_total * ${cpuAllocRatio()}::float8 - cpu_allocated)         >= ${req.cpu}
+       AND (cpu_total * ${cpuAllocRatioSql()} - cpu_allocated)         >= ${req.cpu}
        -- Atomic re-check; must mirror the cand WHERE reserve exactly, otherwise
        -- two concurrent allocations could both slip past the ratio ceiling.
        AND (ram_total_mb * ${ramAllocRatioSql()}${ramOvercommitSql(ramOvercommit)} - ram_allocated_mb) >= ${req.ramMb}
@@ -1479,7 +1531,7 @@ function allocationStatement(
   if (!setwise || gpus > 0 || rememberHost || !plain) return { pick, apply, statements: [pick, apply] };
   // What a set-wise apply needs to judge this reservation as `apply` would (reservationSetwiseStatement): its three
   // counters, its RAM factor, and the rest of apply's WHERE, which reads nothing an earlier apply of the batch changes.
-  const cpuRatio = cpuAllocRatio();
+  const cpuRatio = cpuAllocRatioSql();
   const ramRatio = ramAllocRatioSql();
   const gate = sql`${hosts.secretPolicyV} >= ${minSecretPolicyV}
        AND ${volGate(vol)}
@@ -1491,7 +1543,7 @@ function allocationStatement(
     pick, apply, statements: [pick, apply],
     setwise: {
       cpu: req.cpu, ramMb: req.ramMb, diskGb: req.diskGb, factor: ramOvercommit, cpuRatio, ramRatio, gate, facts,
-      key: `${cpuRatio}\u0000${statementKey(ramRatio)}\u0000${statementKey(gate)}\u0000${facts}`,
+      key: `${statementKey(cpuRatio)}\u0000${statementKey(ramRatio)}\u0000${statementKey(gate)}\u0000${facts}`,
     },
   };
 }
@@ -1531,7 +1583,7 @@ export type Reservation = { pick: SQL; apply: SQL; statements: [SQL, SQL]; setwi
  */
 export type SetwiseReservation = {
   cpu: number; ramMb: number; diskGb: number; factor: number;
-  cpuRatio: number; ramRatio: SQL; gate: SQL; facts: boolean; key: string;
+  cpuRatio: SQL; ramRatio: SQL; gate: SQL; facts: boolean; key: string;
 };
 
 /**
@@ -1591,7 +1643,7 @@ function candidateHostsWhere(
         -- Host pool fence. Exact match, no default-to-anywhere: an unpooled
         -- request passes 'general' and so never sees a dedicated host.
         AND ${hosts.pool} = ${pool}
-        AND (cpu_total * ${cpuAllocRatio()}::float8 - cpu_allocated) >= ${req.cpu}
+        AND (cpu_total * ${cpuAllocRatioSql()} - cpu_allocated) >= ${req.cpu}
         -- RAM reserve (NEW placement only. scheduleOnHost / reserveCapacity are
         -- pinned to an existing host and MUST NOT be blocked here, or /start and
         -- /resume of an already-stopped box would fail on a host packed above the
@@ -2106,7 +2158,7 @@ export function reservationSetwiseStatement(items: readonly SetwiseReservation[]
   return reservationSql`
     WITH RECURSIVE h AS MATERIALIZED (
       SELECT id,
-             cpu_total * ${s0.cpuRatio}::float8 AS cpu_cap,
+             cpu_total * ${s0.cpuRatio} AS cpu_cap,
              ram_total_mb * ${s0.ramRatio} AS ram_cap,
              (gpu_total > 0) AS gpu_host,
              disk_total_gb::float8 AS disk_cap,
@@ -2560,7 +2612,7 @@ export async function scheduleOnHost(
      WHERE id = ${hostId}
        AND state = 'ready'
        AND extract(epoch from now() - last_heartbeat) < 60
-       AND (cpu_total * ${cpuAllocRatio()}::float8 - cpu_allocated) >= ${req.cpu}
+       AND (cpu_total * ${cpuAllocRatioSql()} - cpu_allocated) >= ${req.cpu}
        -- Raw ceiling on purpose: NO ram_alloc_ratio reserve here. This places
        -- onto a NAMED host the caller already chose (warm pool, migrate target),
        -- not a free choice among hosts, so the new-placement reserve must not
@@ -2689,7 +2741,7 @@ export function capacityReservationSQL(hostId: string, req: CapacityReservation,
      WHERE id = ${hostId}
        AND state = 'ready'
        AND extract(epoch from now() - last_heartbeat) < 60
-       AND (cpu_total * ${cpuAllocRatio()}::float8 - cpu_allocated) >= ${req.cpu}
+       AND (cpu_total * ${cpuAllocRatioSql()} - cpu_allocated) >= ${req.cpu}
        -- Raw ceiling on purpose: NO ram_alloc_ratio reserve here. reserveCapacity
        -- backs /start, /resize, /clone and /fork of a sandbox already pinned to
        -- this host; applying the reserve would 503 "host saturated" on existing
@@ -2849,7 +2901,7 @@ export function residentStartFits(
 ): boolean {
   const memUsed = (h.metadata as any)?.mem_used_pct;
   const memUsedPct = memUsed == null ? 100 : Number(memUsed);   // missing reads as full, like the SQL
-  const cpuOk = h.cpuTotal * cpuAllocRatio() - h.cpuAllocated >= box.cpu;
+  const cpuOk = h.cpuTotal * cpuAllocRatioFor(h.pool) - h.cpuAllocated >= box.cpu;
   const ramOk = h.ramTotalMb - h.ramAllocatedMb >= box.ramMb
     || (h.ramTotalMb * ramAllocRatioFor(h.pool, h.gpuTotal) - h.ramAllocatedMb >= box.ramMb && memUsedPct < hostRamRefusePct());
   const diskOk = h.diskTotalGb - h.diskAllocatedGb >= box.diskGb;

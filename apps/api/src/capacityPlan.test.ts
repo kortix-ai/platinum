@@ -11,7 +11,7 @@ const host = (pool: string, over: Partial<PlanHost> = {}): PlanHost => ({
   cpuTotal: 240, ramTotalMb: 386303, diskTotalGb: 3500,
   cpuAllocated: 150, ramAllocatedMb: 300 * GB, diskAllocatedGb: 1000, ...over,
 });
-const params = { ...DEFAULT_PLAN_PARAMS, ramRatioFor: (p: string) => (p === 'fast' ? 1.75 : 1.3), cpuRatio: 1 };
+const params = { ...DEFAULT_PLAN_PARAMS, ramRatioFor: (p: string) => (p === 'fast' ? 1.75 : 1.3), cpuRatioFor: () => 1 };
 // The world before 2026-11-02: no share ceiling, an org's pool as written.
 const noShare = { ...params, fleetSharePct: 100 };
 const NOW = new Date('2026-11-02T22:00:00Z');

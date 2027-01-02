@@ -15,7 +15,7 @@
 import { sql } from 'drizzle-orm';
 import { db } from './db/client';
 import { cfgNumber, K, orgPoolLimits, orgTierName, tierPoolCap } from './config';
-import { GUEST_RAM_SQL, cpuAllocRatio, ramAllocRatioFor } from './scheduler';
+import { GUEST_RAM_SQL, cpuAllocRatioFor, ramAllocRatioFor } from './scheduler';
 import { publicRegionForDatacenter } from './regions';
 import {
   computeCapacityPlan, DEFAULT_PLAN_PARAMS,
@@ -173,7 +173,7 @@ export async function loadCapacityPlans(ex: Exec = db, now = new Date()): Promis
       archived: archived.has(id),
     };
   });
-  const params = { ...DEFAULT_PLAN_PARAMS, fleetSharePct: cfgNumber(K.ORG_MAX_FLEET_SHARE_PCT), ramRatioFor: ramAllocRatioFor, cpuRatio: cpuAllocRatio() };
+  const params = { ...DEFAULT_PLAN_PARAMS, fleetSharePct: cfgNumber(K.ORG_MAX_FLEET_SHARE_PCT), ramRatioFor: ramAllocRatioFor, cpuRatioFor: cpuAllocRatioFor };
   // A region is one we run hosts in, or one whose samples name it. 'unknown' (a
   // sandbox with no region: the warm pool, once, 2026-11-04 04:45) is neither,
   // and planned on its own it read "critical, no hosts to buy" on every admin tab.

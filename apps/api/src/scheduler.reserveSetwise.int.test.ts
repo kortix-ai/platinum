@@ -86,6 +86,7 @@ beforeAll(async () => {
 });
 afterEach(() => {
   __setConfigValueForTest(K.CPU_ALLOC_RATIO, undefined);
+  __setConfigValueForTest(K.CPU_ALLOC_RATIO_BY_POOL, undefined);
   __setConfigValueForTest(K.RAM_ALLOC_RATIO, undefined);
   __setConfigValueForTest(K.RAM_ALLOC_RATIO_BY_POOL, undefined);
   __setConfigValueForTest(K.CREATE_RESERVE_SETWISE, undefined);
@@ -122,6 +123,7 @@ describe('a set-wise batch answers what its per-reservation applies answer', () 
         policyV: r() < 0.08 ? POLICY_V - 1 : POLICY_V,
       };
       __setConfigValueForTest(K.CPU_ALLOC_RATIO, pickOf(r, [1, 1.5, 2]));
+      __setConfigValueForTest(K.CPU_ALLOC_RATIO_BY_POOL, t % 4 === 0 ? { [POOL]: 0.5 } : undefined);
       __setConfigValueForTest(K.RAM_ALLOC_RATIO, pickOf(r, [1, 1.3]));
       __setConfigValueForTest(K.RAM_ALLOC_RATIO_BY_POOL, r() < 0.3 ? { [POOL]: 1.2 } : undefined);
       const extra: Record<string, unknown> = {};
@@ -226,6 +228,22 @@ describe('a set-wise batch answers what its per-reservation applies answer', () 
     expect(setwiseHost).toEqual(perRowHost);
     expect(setwiseHost.cpu).toBe(32);
   }, 60_000);
+
+  dbTest('a pool with a CPU ratio of its own stops a set-wise batch at its line, as it stops the applies one by one', async () => {
+    const shape = { cpu: 4, ramMb: 1024, diskGb: 2 };
+    const h: HostState = { cpuTotal: 80, cpuAlloc: 24, ramTotal: 262144, ramAlloc: 0, diskTotal: 4000, diskAlloc: 0, gpuTotal: 0, pool: POOL, policyV: POLICY_V };
+    __setConfigValueForTest(K.CPU_ALLOC_RATIO, 1);
+    const before = burstReservationFor(burstReq(shape) as any, HOST, POOL);
+    __setConfigValueForTest(K.CPU_ALLOC_RATIO_BY_POOL, { [POOL]: 0.4 });
+    const mk = () => Array.from({ length: 5 }, () => burstReservationFor(burstReq(shape) as any, HOST, POOL));
+    for (const run of [runPerRow, runSetwise]) {
+      await setHost(h);
+      expect((await run(mk())).map((x) => x !== null)).toEqual([true, true, false, false, false]);
+      expect((await hostAfter()).cpu).toBe(32);   // 80 x 0.4, not 80 x 1
+    }
+    // Reservations built on either side of a ratio change never share one statement.
+    expect(before.setwise!.key).not.toBe(mk()[0]!.setwise!.key);
+  }, 30_000);
 
   dbTest('a host that is no candidate (cordoned): every reservation of either form is refused and nothing is written', async () => {
     const shape = { cpu: 1, ramMb: 512, diskGb: 1 };

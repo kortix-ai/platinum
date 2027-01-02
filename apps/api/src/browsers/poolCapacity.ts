@@ -12,7 +12,7 @@
 import { sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { K, cfgNumber } from '../config';
-import { cpuAllocRatio } from '../scheduler';
+import { cpuAllocRatioSql } from '../scheduler';
 import { regionScope } from '../regionSql';
 import { resolveRegionToDatacenters } from '../regions';
 import { GENERAL_POOL } from '../hostPools';
@@ -28,12 +28,11 @@ export type FleetHost = { id: string; region: string; pool: string; gpu: boolean
 /** `pools`: the dedicated pools the fills may go to (an org's default pool). Their hosts are the room when the
  *  region has GPU hosts and no general host without one, so those fills are bounded too. */
 export async function regionRoom(pools: readonly string[] = []): Promise<RegionRoom> {
-  const ratio = cpuAllocRatio();
   const takesFill = sql`state = 'ready' AND gpu_total = 0 AND COALESCE(metadata->>'cordoned', '') <> 'true'
        AND last_heartbeat > now() - interval '2 minutes'`;
   const [r] = await db.execute(sql`
-    SELECT COALESCE(SUM(FLOOR(cpu_total * ${ratio}::float8)), 0)::int AS allocatable,
-           COALESCE(SUM(GREATEST(FLOOR(cpu_total * ${ratio}::float8) - cpu_allocated, 0)), 0)::int AS free,
+    SELECT COALESCE(SUM(FLOOR(cpu_total * ${cpuAllocRatioSql()})), 0)::int AS allocatable,
+           COALESCE(SUM(GREATEST(FLOOR(cpu_total * ${cpuAllocRatioSql()}) - cpu_allocated, 0)), 0)::int AS free,
            EXISTS (SELECT 1 FROM hosts WHERE gpu_total > 0 AND state <> 'gone' AND ${regionScope(sql`region`)}) AS has_gpu
       FROM hosts
      WHERE COALESCE(pool, ${GENERAL_POOL}) = ${GENERAL_POOL} AND ${takesFill}
@@ -42,8 +41,8 @@ export async function regionRoom(pools: readonly string[] = []): Promise<RegionR
   if (!r?.has_gpu) return room;
   const rows = await db.execute(sql`
     SELECT id, region, COALESCE(pool, ${GENERAL_POOL}) AS pool, gpu_total > 0 AS gpu, (${takesFill}) AS takes_fill,
-           FLOOR(cpu_total * ${ratio}::float8)::int AS allocatable,
-           GREATEST(FLOOR(cpu_total * ${ratio}::float8) - cpu_allocated, 0)::int AS free
+           FLOOR(cpu_total * ${cpuAllocRatioSql()})::int AS allocatable,
+           GREATEST(FLOOR(cpu_total * ${cpuAllocRatioSql()}) - cpu_allocated, 0)::int AS free
       FROM hosts WHERE state <> 'gone' AND ${regionScope(sql`region`)}`) as unknown as Array<{ id: string; region: string; pool: string; gpu: boolean; takes_fill: boolean; allocatable: number; free: number }>;
   room.fleet = rows.map((h) => ({ id: h.id, region: h.region, pool: h.pool, gpu: h.gpu, takesFill: h.takes_fill }));
   if (room.allocatable <= 0) {

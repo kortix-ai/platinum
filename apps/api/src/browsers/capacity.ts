@@ -30,7 +30,7 @@ import { and, desc, eq, isNull, like, or, sql } from 'drizzle-orm';
 import { db } from '../db/client';
 import { hosts, templates } from '../db/schema';
 import {
-  cpuAllocRatio, diskOverProvisionRoomBytes, hostHealthGate, hostRunnerKindGate,
+  cpuAllocRatioSql, diskOverProvisionRoomBytes, hostHealthGate, hostRunnerKindGate,
   incomingRootfsCeiling, pgTextArray, ramAllocRatioSql,
 } from '../scheduler';
 import { guestKernelGate } from '../guestKernel';
@@ -111,7 +111,7 @@ export async function browserScope(ex: Pick<typeof db, 'select'> = db): Promise<
  */
 export async function browserHostRooms(ex: Exec, scope: BrowserScope): Promise<HostRoom[]> {
   const rows = await ex.execute(sql`
-    SELECT (cpu_total * ${cpuAllocRatio()}::float8 - cpu_allocated)::float8 AS cpu_room,
+    SELECT (cpu_total * ${cpuAllocRatioSql()} - cpu_allocated)::float8 AS cpu_room,
            (ram_total_mb * ${ramAllocRatioSql()} - ram_allocated_mb)::float8 AS ram_room,
            (disk_total_gb - disk_allocated_gb)::float8 AS disk_room,
            ${diskOverProvisionRoomBytes()}::float8 AS rootfs_room
