@@ -74,6 +74,7 @@ export const APP_ERROR_TEXT: Readonly<Record<string, string>> = {
   no_rollback_target: 'there is no earlier release that can be restored',
   not_cancellable: 'the release can no longer be cancelled',
   source_changed: 'the app was given another source while this waited: look at it with app_get, then try again',
+  source_not_live: 'its saved source is not what it runs, and a project is deployed without new code: deploy this app by itself with app_deploy',
   restore_refused: "that release's VM image can no longer be booted: deploy the app instead",
   access_secret_required: "access_mode 'password' or 'token' needs an access_secret",
   access_secret_unused: "an access_secret goes with access_mode 'password' or 'token'",

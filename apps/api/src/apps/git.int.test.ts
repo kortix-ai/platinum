@@ -253,6 +253,68 @@ describe('the commit is of the source that is deployed', () => {
     await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
   });
 
+  dbTest('a project is deployed with the commits its apps have: one whose saved source is not live is refused, and the others go', async () => {
+    const { sealEnv } = await import('./env'), p = (await rig.call('POST', '/projects', { name: 'code' })).body.id;
+    const at = (ref: string) => ({ kind: 'git', repo: `${repo}/repo`, ref });
+    git('checkout', '-q', '-b', 'next'); const next = commit('on next'); git('checkout', '-q', 'trunk');
+    const was = git('rev-parse', 'trunk'), made = [];
+    for (const name of ['cancelled', 'failed', 'waiting', 'behind']) made.push({ name, ...await rig.create('unused', name, { project_id: p, source: at('trunk') }) });
+    for (const x of made) expect((await rig.ended(x.d)).status).toBe('live');
+    const [cancelled, failed, waiting, behind] = made as [any, any, any, any];
+    const shared = (K: string) => pg`UPDATE app_projects SET runtime_env = ${pg.json(sealEnv({ K: { value: K } }) as any)} WHERE id = ${p}`;
+    const deploy = async () => { const r = await rig.call('POST', `/projects/${p}/deploy`); return { status: r.status, refused: r.body.refused, went: Object.fromEntries(r.body.deployments.map((x: any) => [x.app_id, x.deployment.id])) }; };
+    const refusedAre = (r: { refused: any[] }, of: any[]) => expect(r.refused.map((x) => [x.app_id, x.code]).sort()).toEqual(of.map((x) => [x.id, 'source_not_live']).sort());
+    const move = async (x: any) => (await rig.call('PATCH', `/${x.id}`, { source: at('next') })).body.deployment.id;
+    try {
+      // To another branch, and neither release got there.
+      rig.builds.set(`${repo}/repo`, { ms: 8000 });
+      const given = await move(cancelled);
+      expect((await rig.call('POST', `/${cancelled.id}/deployments/${given}/cancel`)).status).toBe(202);
+      expect((await rig.ended(given)).status).toBe('cancelled');
+      rig.builds.set(`${repo}/repo`, { fail: 'no' });
+      expect((await rig.ended(await move(failed))).status).toBe('failed');
+      // This one is still on its way there.
+      rig.builds.set(`${repo}/repo`, { ms: 8000 });
+      await move(waiting);
+      // Both branches move on.
+      commit('nobody asked for this'); git('checkout', '-q', 'next'); const later = commit('nor for this'); git('checkout', '-q', 'trunk');
+      await shared('1');
+      rig.builds.delete(`${repo}/repo`);
+      const r = await deploy();
+      refusedAre(r, [cancelled, failed]);
+      expect(r.refused[0].error).toContain('deploy this app by itself');
+      expect([r.status, Object.keys(r.went).sort()]).toEqual([202, [waiting.id, behind.id].sort()]);
+      for (const [x, sha] of [[waiting, next], [behind, was]]) {
+        const d = await rig.ended(r.went[x.id]);
+        expect([x.name, d.status, d.commit.sha]).toEqual([x.name, 'live', sha]);
+      }
+      // The two run what they ran, and nothing was queued for them.
+      for (const x of [cancelled, failed]) {
+        expect((await rig.release((await rig.app(x.id)).current_deployment_id)).commit.sha).toBe(was);
+        expect((await pg`SELECT 1 FROM app_deployments WHERE app_id = ${x.id}`).length).toBe(2);
+      }
+      const only = await deploy();
+      refusedAre(only, [cancelled, failed]);
+      expect([only.status, only.went]).toEqual([409, {}]);
+      // By itself it goes where its branch is, with what the project shares; from then on it goes with the others.
+      const own = await rig.ended((await rig.call('POST', `/${cancelled.id}/deploy`)).body.deployment.id);
+      expect([own.status, own.commit.sha]).toEqual(['live', later]);
+      git('checkout', '-q', 'next'); commit('and on'); git('checkout', '-q', 'trunk');
+      await shared('2');
+      const again = await deploy();
+      refusedAre(again, [failed]);
+      expect((await rig.ended(again.went[cancelled.id])).commit.sha).toBe(later);
+      // A release that does not say its commit: what it runs is not known, so neither is what this would deploy.
+      for (const x of [waiting, behind]) await rig.ended(again.went[x.id]);
+      await pg`UPDATE app_deployments SET commit = NULL WHERE id = ${again.went[behind.id]}`;
+      await shared('3');
+      const last = await deploy();
+      refusedAre(last, [failed, behind]);
+      for (const d of Object.values(last.went)) await rig.ended(d as string);
+    } finally { rig.builds.delete(`${repo}/repo`); git('branch', '-q', '-D', 'next'); }
+    for (const x of made) { await rig.call('DELETE', `/${x.id}`); await rig.settled(x.id, 30_000); }
+  });
+
   dbTest('a push still on its way when the app was given another source deploys nothing', async () => {
     const { handleGitPush } = await import('../api/apps');
     const a = await rig.create('unused', 'push', { source: { kind: 'git', repo: `${repo}/repo`, ref: 'trunk' } });

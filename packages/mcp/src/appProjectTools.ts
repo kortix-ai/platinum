@@ -109,7 +109,7 @@ export function registerAppProjectTools(server: McpServer, client: Platinum, opt
 
   if (can('manage')) server.registerTool('app_project_deploy', {
     title: 'Deploy app project',
-    description: 'Deploy the running apps of a project that an edit waits for, each with the code it has. Others, stopped ones too, are left alone. '
+    description: 'Deploy the running apps of a project that an edit waits for, each with the code it has: one whose saved source is not what it runs is refused, deploy it with app_deploy. Others, stopped ones too, are left alone. '
       + 'One that is refused does not keep the others back. Follow a release with app_status / app_logs.',
     inputSchema: { project_id: projectIdSchema, after: z.string().min(1).max(64).regex(/^[a-z0-9-]+$/, 'lowercase letters, digits and hyphens').optional().describe('`next` of the answer before, where that had one: one call asks a limited number of apps.') },
     outputSchema: {
