@@ -236,12 +236,13 @@ const makeVm = (app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, vm: NewVm): P
     return !!held && vm.record(tx, sandboxId);
   } });
 
-type NewVm = { key: string; body: Record<string, unknown>; refusedAs: 'boot_failed' | 'release_failed'; keepApart?: KeepApart; record: RecordOwner };
+/** `noKey`: what owns it refuses a second one by itself (`record`), so no row is kept for the key, which nothing deletes for a day. */
+type NewVm = { key: string; noKey?: boolean; body: Record<string, unknown>; refusedAs: 'boot_failed' | 'release_failed'; keepApart?: KeepApart; record: RecordOwner };
 /** Make a VM of the app, or find the one made under `key`. Nothing is made where `record`, in the transaction that makes it, says no. */
 async function bootVm(app: AppRow, auth: AuthCtx, vm: NewVm): Promise<string> {
   const { sandboxesRoute } = await import('../api/sandboxes');
   const r = await loopback(sandboxesRoute, auth, 'POST', '/', {
-    headers: { 'idempotency-key': vm.key },
+    headers: vm.noKey ? {} : { 'idempotency-key': vm.key },
     body: vm.body,
     vars: {
       // Its writable mounts are only of shared volumes, for as long as the VM exists:
@@ -458,9 +459,9 @@ export const platform = {
     });
   },
 
-  /** Boot the VM of a cron job's run, or find the one already booted. The run names it from the moment it exists, and none is made for one that is over or that another has taken. */
+  /** Boot the VM of a cron job's run. The run names it from the moment it exists, and none is made for one that has its VM, that is over, or that another has taken. */
   createCronVm(app: AppRow, d: DeploymentRow, cfg: ReleaseConfig, run: CronRunRow): Promise<string> {
-    return bootVm(app, releaseAuth({ ...d, createdBy: run.createdBy }, cfg), { key: `app-cron-${run.id}`, body: cronVmCreateBody(app, d, cfg, run), refusedAs: 'boot_failed', record: async (tx, sandboxId) =>
+    return bootVm(app, releaseAuth({ ...d, createdBy: run.createdBy }, cfg), { key: `app-cron-${run.id}`, noKey: true, body: cronVmCreateBody(app, d, cfg, run), refusedAs: 'boot_failed', record: async (tx, sandboxId) =>
       (await tx.update(appCronRuns).set({ sandboxId })
         .where(and(eq(appCronRuns.id, run.id), eq(appCronRuns.claim, run.claim), eq(appCronRuns.status, 'running'), isNull(appCronRuns.sandboxId))).returning({ id: appCronRuns.id })).length > 0,
     });

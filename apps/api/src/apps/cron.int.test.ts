@@ -341,8 +341,17 @@ describe('a cron job', () => {
       await Promise.all([import('../db/client'), import('./schema'), import('drizzle-orm'), import('./platform'), import('./deploys')]);
     const [run] = await db.select().from(appCronRuns).where(eq(appCronRuns.cronId, id));
     const [app] = await db.select().from(apps).where(eq(apps.id, a.id)), [d] = await db.select().from(appDeployments).where(eq(appDeployments.id, a.d));
-    const vm = await platform.createCronVm(app!, d!, releaseConfig(d!, app!), run!);
-    expect(await platform.createCronVm(app!, d!, releaseConfig(d!, app!), run!)).toBe(vm);
+    const keys = async () => (await pg`SELECT count(*)::int AS n FROM sandbox_idempotency_keys WHERE org_id = ${rig.org}`)[0]!.n;
+    const keysBefore = await keys(), make = () => platform.createCronVm(app!, d!, releaseConfig(d!, app!), run!);
+    // Two at once, as of a control plane that was away and the one that took over; and one after them, as when the answer was lost.
+    const asked = await Promise.allSettled([make(), make()]);
+    const vm = asked.flatMap((r) => (r.status === 'fulfilled' ? [r.value] : []))[0]!;
+    expect(asked.flatMap((r) => (r.status === 'rejected' ? [r.reason] : []))).toEqual([expect.any(VmNotWanted)]);
+    await expect(make()).rejects.toBeInstanceOf(VmNotWanted);
+    expect((await pg`SELECT sandbox_id FROM app_cron_runs WHERE id = ${run!.id}`)[0]!.sandbox_id).toBe(vm);
+    expect((await pg`SELECT count(*)::int AS n FROM sandboxes WHERE org_id = ${rig.org} AND metadata->>'app_cron' = ${id}`)[0]!.n).toBe(1);
+    // The run itself is the record of it: no row is kept for a key.
+    expect(await keys()).toBe(keysBefore);
     // A caller cannot make it another's: what it mounts, and who may wake it, are the app's to say.
     expect(await appOfVm({ id: vm, orgId: rig.org, templateId: d!.templateId })).toBe(a.id);
     const over = { ...run!, id: `crr_${ulid()}` };
