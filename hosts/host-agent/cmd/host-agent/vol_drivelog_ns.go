@@ -275,11 +275,12 @@ func volLogVidNewer(a, b string) bool {
 // volNSScript runs planned steps in order, each guarded in place. The moves
 // only where the agent cannot (runNSSteps).
 //
-// A move to a name that is free is a link, which a file that a program puts
-// there after the guard refuses. Only then does src go, by way of the name
-// aside: an rm of src would take what a program has saved there by then. Nothing
-// is overwritten, and the file always has one of the three names. A move over a
-// file is an mv: what a program writes to that file after the guard is lost.
+// A move to a name that is free goes by way of the name aside. src gets that one,
+// and if it does not, nothing has changed. From there the file is linked to dst,
+// which a file that a program puts there after the guard refuses: then it goes
+// back, if src is still free. Nothing is overwritten, and the file always has
+// one of the three names. A move over a file is an mv: what a program writes to
+// that file after the guard is lost.
 //
 //	M src dst expSrc expDst aside
 //	                         move src to dst if src is still expSrc and
@@ -295,17 +296,18 @@ st() { stat -c '%s|%i|%F|%y' -- "$1" 2>/dev/null || echo MISSING; }
 dirok() { [ -d "$1" ] && [ ! -L "$1" ]; }
 absent() { [ ! -e "$1" ] && [ ! -L "$1" ]; }
 link() {
-  ln -- "$1" "$2" 2>/dev/null || return 1
-  [ -d "$2" ] || return 0
-  rm -f -- "$2/${1##*/}"; return 1
+  ln -- "$a" "$1" 2>/dev/null || return 1
+  if [ -d "$1" ]; then rm -f -- "$1/${a##*/}"; return 1; fi
+  rm -f -- "$a"
 }
 move() {
   if [ "$ed" != MISSING ]; then mv -f -- "$s" "$d"; return; fi
-  absent "$a" && link "$s" "$d" || return 1
-  if mv -n -- "$s" "$a" 2>/dev/null && ! absent "$a"; then
-    if [ "$a" -ef "$d" ] || link "$a" "$s"; then rm -f -- "$a"; fi
-  fi
-  return 0
+  absent "$a" || return 1
+  mv -n -- "$s" "$a" 2>/dev/null
+  if absent "$a"; then return 1; fi
+  link "$d" && return 0
+  link "$s" || { absent "$s" && mv -n -- "$a" "$s"; } # a folder by now: no link can be made
+  return 1
 }
 while [ $# -gt 0 ]; do
   op=$1; shift
@@ -416,18 +418,25 @@ func volNSKeptFolder(s volNSStep, now time.Time) (vold.AdoptEntry, bool) {
 }
 
 // unmade are the records of a step's paths when the guest did not make it: what
-// it would have taken away is still the version it was, and nothing came to
-// the path it would have filled. Left as recorded ahead, a program's delete of
-// the first, however much later, read as the writer's and never got to head,
-// and so did its own move of that file to the second.
+// it would have taken away or replaced is still the version it was, and nothing
+// came to a path that it would have filled. Left as recorded ahead, a program's
+// delete of the first, however much later, read as the writer's and never got to
+// head, and so did its own move of that file to a path still free. A file that
+// was not replaced would go back to head as this mount's own, if its copy was
+// not in a commit yet.
 func (s volNSStep) unmade(now time.Time) []vold.AdoptEntry {
 	if r, ok := volNSKeptFolder(s, now); ok {
 		return []vold.AdoptEntry{r}
 	}
-	recs := []vold.AdoptEntry{{Path: s.e.Path, Size: -1, LogAt: now.UnixMilli()}} // no file is like it
+	still := func(p, vid string, f *volSwapStamp) vold.AdoptEntry {
+		if f == nil {
+			return vold.AdoptEntry{Path: p, Size: -1, LogAt: now.UnixMilli()} // no file is like it
+		}
+		return vold.AdoptEntry{Path: p, Vid: vid, Size: f.Size, MtimeMs: time.Unix(0, f.MtimeNs).UnixMilli(), Ino: f.Ino, CtimeNs: f.CtimeNs, LogAt: now.UnixMilli()}
+	}
+	recs := []vold.AdoptEntry{still(s.e.Path, s.e.BaseVid, s.dst)}
 	if s.kind == 'M' {
-		recs = append(recs, vold.AdoptEntry{Path: s.e.SrcPath, Vid: s.e.SrcBaseVid, Size: s.src.Size,
-			MtimeMs: time.Unix(0, s.src.MtimeNs).UnixMilli(), Ino: s.src.Ino, CtimeNs: s.src.CtimeNs, LogAt: now.UnixMilli()})
+		recs = append(recs, still(s.e.SrcPath, s.e.SrcBaseVid, s.src))
 	}
 	return recs
 }
@@ -624,13 +633,14 @@ func volNSChunkOf(steps []volNSStep) int {
 // since, and set its mtime back: that is a new version, which no step takes. One
 // it wrote to right away has volSwapTouched, so it is no step's either.
 func volNSSinceMoved(steps []volNSStep, left map[string]vold.AdoptEntry) {
+	since := func(f *volSwapStamp, p string) {
+		if f != nil && f.CtimeNs == 0 && left[p].Ino == f.Ino { // else the move was not made
+			f.CtimeNs = left[p].CtimeNs
+		}
+	}
 	for _, s := range steps {
-		if s.src != nil && s.src.CtimeNs == 0 {
-			s.src.CtimeNs = left[s.e.SrcPath].CtimeNs
-		}
-		if s.dst != nil && s.dst.CtimeNs == 0 {
-			s.dst.CtimeNs = left[s.e.Path].CtimeNs
-		}
+		since(s.src, s.e.SrcPath)
+		since(s.dst, s.e.Path)
 	}
 }
 

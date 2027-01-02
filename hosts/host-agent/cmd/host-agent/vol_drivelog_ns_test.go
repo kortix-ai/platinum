@@ -460,10 +460,10 @@ func TestVolLogMovesGoThroughSwapFiles(t *testing.T) {
 		{"moved", caps, []string{"OK 77", "OK 78", "OK 79"}, true, all, counts{"applied": 5}, placed{"n/a": {11, 77}, "c": {13, 79}}, 0},
 		{"touched since", caps, []string{"OK 77", "OK 78", "OK 0"}, true, all, counts{"applied": 5}, placed{"n/a": {11, 77}, "c": {13, volSwapTouched}}, 0},
 		{"touched before the next", caps, []string{"OK 0", "OK 0", "KEPT"}, true, tree{"n/a": "old a", "c": "old b", "d": "old d"}, counts{"applied": 4, "kept": 1}, placed{"n/a": {11, volSwapTouched}, "c": {12, volSwapTouched}, "d": {4, was}}, 0},
-		{"in use", caps, []string{"OK 77", "BUSY", "KEPT"}, true, tree{"n/a": "old a", "b": "old b", "c": "old c", "d": "old d"}, counts{"applied": 3, "kept": 2}, placed{"n/a": {11, 77}, "b": {2, was}, "d": {4, was}}, 0},
+		{"in use", caps, []string{"OK 77", "BUSY", "KEPT"}, true, tree{"n/a": "old a", "b": "old b", "c": "old c", "d": "old d"}, counts{"applied": 3, "kept": 2}, placed{"n/a": {11, 77}, "b": {2, was}, "c": {3, was}, "d": {4, was}}, 0},
 		{"no time for the last", caps, []string{"OK 77", "OK 78", "AGAIN"}, true, tree{"n/a": "old a", "c": "old b", "d": "old d"}, counts{"applied": 4, "kept": 1}, placed{"n/a": {11, 77}, "c": {12, 78}, "d": {4, was}}, 0},
 		{"no answer", caps, nil, true, tree{"a": "old a", "b": "old b", "c": "old c", "d": "old d"}, counts{"applied": 1}, placed{}, 0},
-		{"no time left", caps, nil, true, tree{"a": "old a", "b": "old b", "c": "old c", "d": "old d"}, counts{"applied": 1}, placed{"a": {1, was}, "b": {2, was}}, 8 * time.Second},
+		{"no time left", caps, nil, true, tree{"a": "old a", "b": "old b", "c": "old c", "d": "old d"}, counts{"applied": 1}, placed{"a": {1, was}, "b": {2, was}, "c": {3, was}}, 8 * time.Second},
 		{"another filesystem", caps, []string{errVolNoSwap.Error()}, false, all, counts{"applied": 5}, placed{"n/a": {11, is}, "c": {13, is}}, 0},
 		{"an older agent", nil, nil, false, all, counts{"applied": 5}, placed{"n/a": {11, is}, "c": {13, is}}, 0},
 	} {
@@ -621,9 +621,13 @@ func TestVolNSScriptMoveKeepsWhatAProgramDoes(t *testing.T) {
 		{"a link to nothing at the new name", "ln", "ln -s nothing dst", "KEPT", "dst->nothing src=moved"},
 		{"a folder at the new name", "ln", "mkdir dst", "KEPT", "dst/ src=moved"},
 		{"a link to a folder at the new name", "ln", "mkdir to; ln -s to dst", "KEPT", "dst->to src=moved to/"},
-		{"saved at the old name", "mv", "printf mine > new; mv new src", "OK", "dst=moved src=mine"},
-		{"removed at the old name", "mv", "rm src", "OK", "dst=moved"},
-		{"removed at the new name", "mv", "rm dst", "OK", "src=moved"},
+		{"saved at the old name", "mv", "printf mine > new; mv new src", "OK", "dst=mine"},
+		{"saved at the old name later", "ln", "printf mine > src", "OK", "dst=moved src=mine"},
+		{"removed at the old name", "mv", "rm src", "KEPT", ""},
+		{"a folder at the old name", "mv", "rm src; mkdir src", "KEPT", "src/"},
+		{"a file at either name", "ln", "printf mine > src; printf mine > dst", "KEPT", "dst=mine conflict=moved src=mine"},
+		{"removed at the new name", "rm", "rm dst", "OK", ""},
+		{"the mv fails", "mv", "exit 1", "KEPT", "src=moved"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root, bin, path := t.TempDir(), t.TempDir(), os.Getenv("PATH")
@@ -650,7 +654,10 @@ func TestVolNSScriptMoveKeepsWhatAProgramDoes(t *testing.T) {
 			}
 			for _, e := range es {
 				p := filepath.Join(root, e.Name())
-				if to, err := os.Readlink(p); err == nil {
+				if strings.HasPrefix(e.Name(), "dst (conflict ") {
+					b, _ := os.ReadFile(p)
+					has = append(has, "conflict="+string(b))
+				} else if to, err := os.Readlink(p); err == nil {
 					has = append(has, e.Name()+"->"+to)
 				} else if b, err := os.ReadFile(p); err == nil {
 					has = append(has, e.Name()+"="+string(b))

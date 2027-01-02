@@ -41,20 +41,23 @@ func TestVolLogStepsNotMade(t *testing.T) {
 		answers  []string // of the agent, by move; "": none at all. nil: an older one
 		restored int      // to the version after so many of them
 		program  func(dir string) error
-		want     tree // the volume then
+		want     tree   // the volume then
+		copied   string // a file that a sync brought here, and no commit of this mount has yet
 	}{
-		{"deleted", tree{"c": c, "d": d}, []string{"d c"}, []string{"BUSY"}, 0, rm("d"), tree{"c": c}},
-		{"moved", tree{"d": d}, []string{"d c"}, []string{"KEPT"}, 0, func(dir string) error { return os.Rename(dir+"/d", dir+"/c") }, tree{"c": d}},
-		{"an older agent", tree{"c": c, "d": d}, []string{"d c"}, nil, 0, rm("d"), tree{"c": 9}},
-		{"the records are refused once", tree{"c": c, "d": d}, []string{"d c"}, []string{"BUSY", "BUSY"}, 0, rm("d"), tree{"c": c}},
-		{"the first of two is deleted", tree{"b": b, "d": d}, []string{"b c", "d c"}, []string{"OK", "BUSY"}, 1, rm("c"), tree{"d": d}},
-		{"the first of two is deleted, no answer to the second", tree{"b": b, "d": d}, []string{"b c", "d c"}, []string{"OK", ""}, 1, rm("c"), tree{"d": d}},
-		{"no answer to the second of two", tree{"b": b, "c": c, "d": d}, []string{"b c", "d c"}, []string{"OK", ""}, 2, nothing, tree{"c": d}},
-		{"a chain", tree{"b": b}, []string{"b c", "c d"}, []string{"BUSY", "KEPT"}, 1, nothing, tree{"c": b}},
-		{"the end of a chain", tree{"b": b}, []string{"b c", "c d"}, []string{"OK", "BUSY"}, 1, rm("c"), tree{}},
-		{"no answer to the end of a chain", tree{"b": b}, []string{"b c", "c d"}, []string{"OK", "", "BUSY"}, 2, nothing, tree{"d": b}},
-		{"a rotation", tree{"b": b, "c": c}, []string{"c d", "b c"}, []string{"OK", "BUSY"}, 0, nothing, tree{"b": b, "c": c}},
-		{"a folder", tree{"e": 0}, []string{"e"}, []string{}, 0, rm("e"), tree{}},
+		{"deleted", tree{"c": c, "d": d}, []string{"d c"}, []string{"BUSY"}, 0, rm("d"), tree{"c": c}, ""},
+		{"moved", tree{"d": d}, []string{"d c"}, []string{"KEPT"}, 0, func(dir string) error { return os.Rename(dir+"/d", dir+"/c") }, tree{"c": d}, ""},
+		{"an older agent", tree{"c": c, "d": d}, []string{"d c"}, nil, 0, rm("d"), tree{"c": 9}, ""},
+		{"the records are refused once", tree{"c": c, "d": d}, []string{"d c"}, []string{"BUSY", "BUSY"}, 0, rm("d"), tree{"c": c}, ""},
+		{"the first of two is deleted", tree{"b": b, "d": d}, []string{"b c", "d c"}, []string{"OK", "BUSY"}, 1, rm("c"), tree{"d": d}, ""},
+		{"the first of two is deleted, no answer to the second", tree{"b": b, "d": d}, []string{"b c", "d c"}, []string{"OK", ""}, 1, rm("c"), tree{"d": d}, ""},
+		{"no answer to the second of two", tree{"b": b, "c": c, "d": d}, []string{"b c", "d c"}, []string{"OK", ""}, 2, nothing, tree{"c": d}, ""},
+		{"a chain", tree{"b": b}, []string{"b c", "c d"}, []string{"BUSY", "KEPT"}, 1, nothing, tree{"c": b}, ""},
+		{"the end of a chain", tree{"b": b}, []string{"b c", "c d"}, []string{"OK", "BUSY"}, 1, rm("c"), tree{}, ""},
+		{"no answer to the end of a chain", tree{"b": b}, []string{"b c", "c d"}, []string{"OK", "", "BUSY"}, 2, nothing, tree{"d": b}, ""},
+		{"a rotation", tree{"b": b, "c": c}, []string{"c d", "b c"}, []string{"OK", "BUSY"}, 0, nothing, tree{"b": b, "c": c}, ""},
+		{"a folder", tree{"e": 0}, []string{"e"}, []string{}, 0, rm("e"), tree{}, ""},
+		{"over a copy", tree{"c": c, "d": d}, []string{"d c"}, []string{"BUSY"}, 1, nothing, tree{"c": d}, "c"},
+		{"over a copy in place", tree{"c": c, "d": d}, []string{"d c"}, []string{"BUSY"}, 1, nothing, tree{"c": d}, "c"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dr, ctx := newSwapDrive(t, sbx, mount), context.Background()
@@ -107,8 +110,9 @@ func TestVolLogStepsNotMade(t *testing.T) {
 			versions := []map[string]*volimg.Entry{guest()}
 			var committed []*volimg.Entry
 			for _, e := range versions[0] {
-				e.Vid = version(0)
-				committed = append(committed, e)
+				if e.Vid = version(0); e.Path != tc.copied {
+					committed = append(committed, e)
+				}
 			}
 			dr.base = dr.commit("vc_base", committed...)
 			var entries []volLogEntry
@@ -134,6 +138,16 @@ func TestVolLogStepsNotMade(t *testing.T) {
 			var mu sync.Mutex     // also of the answers
 			var daemon vold.Mount // the records of a real one
 			refuse := strings.HasPrefix(tc.name, "the records")
+			if c := versions[0][tc.copied]; c != nil {
+				vid := volimg.VidString(c.Vid)
+				copied := []vold.AdoptEntry{{Path: c.Path, Vid: vid, Size: int64(c.Size), MtimeMs: c.MtimeNs / 1e6, Ino: c.Ino}}
+				if daemon.Adopt(copied); strings.HasSuffix(tc.name, "in place") { // as the sync says, which a new daemon has forgotten
+					daemon.Placed(copied)
+				}
+				raw := volParseLocal(volGuardSh(t, volStatAllScript, filepath.Join(dr.root, c.Path))).raw
+				volSynced.Store(mount, map[string]volSyncedFile{c.Path: {vid: c.Vid, raw: raw}})
+				t.Cleanup(func() { volSynced.Delete(mount) })
+			}
 			dr.rig.adopt = func(r *http.Request) {
 				var b struct{ Adopt, Placed []vold.AdoptEntry }
 				_ = json.NewDecoder(r.Body).Decode(&b)
@@ -200,7 +214,7 @@ func TestVolLogStepsNotMade(t *testing.T) {
 			var ops []volimg.EntryOp
 			side := guest()
 			for p, e := range side {
-				if o := versions[0][p]; o != nil && o.Ino == e.Ino && o.Size == e.Size && o.MtimeNs == e.MtimeNs && (o.CtimeNs == e.CtimeNs || o.Type == volimg.TypeDir) {
+				if o := versions[0][p]; o != nil && p != tc.copied && o.Ino == e.Ino && o.Size == e.Size && o.MtimeNs == e.MtimeNs && (o.CtimeNs == e.CtimeNs || o.Type == volimg.TypeDir) {
 					side[p] = o
 					continue
 				}
@@ -208,7 +222,7 @@ func TestVolLogStepsNotMade(t *testing.T) {
 				ops = append(ops, volimg.EntryOp{Entry: e})
 			}
 			for p := range versions[0] {
-				if side[p] == nil {
+				if side[p] == nil && p != tc.copied {
 					ops = append(ops, volimg.EntryOp{Del: true, Path: p})
 				}
 			}
@@ -224,7 +238,11 @@ func TestVolLogStepsNotMade(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			base := index(versions[0])
+			had := map[string]*volimg.Entry{}
+			for _, e := range committed {
+				had[e.Path] = e
+			}
+			base := index(had)
 			volume := volimg.NewHeadView(index(versions[tc.restored]))
 			if foreign, _ := volForeignOnly(ctx, base, ops, id, adopt, true); !foreign || len(gone) > 0 { // else it is not merged
 				changes, err := volimg.Diff(ctx, base, index(side))
