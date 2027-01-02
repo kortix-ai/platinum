@@ -345,6 +345,8 @@ dbTest('what it may change of its app, and what not', async () => {
     await pg`UPDATE apps SET source = ${pg.json(now as any)} WHERE id = ${id}`;
     await refused('POST', '/rollback', { to_release: 1 });
   }
+  // No repository is asked below.
+  await pg`UPDATE apps SET source = ${pg.json({ kind: 'image', image: 'web:1' })} WHERE id = ${id}`;
 
   const r = await call(token, 'PATCH', `/v1/apps/${id}`, { runtime_env: { MINE: { value: 'x' } }, env_mode: 'merge', cpu: 2, health_path: '/up', health_cmd: ['true'] });
   expect(r.status).toBe(200);
