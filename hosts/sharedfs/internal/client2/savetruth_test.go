@@ -272,6 +272,7 @@ type truth struct {
 	r      *Client // reads what the service has
 	w      [2]*writer
 	leases bool
+	open   bool // programs have the file open for writing: a save without an answer is sent again
 	dir    uint64
 	ino    uint64
 	ver    uint64            // the version the service has
@@ -442,6 +443,9 @@ func (tr *truth) run(steps []step) (reqs []int, err error) {
 		w.c.putInode(r.Inode)
 		w.c.settle(r.Stamp) // it has heard of the file before it does anything
 		w.fd, _ = w.c.file(tr.ino)
+		if tr.open {
+			w.fd.writers = 1
+		}
 		w.fd.observe(r.Inode)
 	}
 	defer func() {
@@ -882,7 +886,7 @@ func (tr *truth) least(steps []step, err error) []step {
 func (tr *truth) report(steps []step, err error) string {
 	few := tr.least(steps, err)
 	_, ferr := tr.order(few)
-	out := fmt.Sprintf("whole chunks %v: %v", tr.w[0].c.noMerge.Load(), ferr)
+	out := fmt.Sprintf("whole chunks %v, open %v: %v", tr.w[0].c.noMerge.Load(), tr.open, ferr)
 	for _, s := range few {
 		out += "\n    " + s.String()
 	}
@@ -901,6 +905,7 @@ func TestSavesOfTwoMountsAgainstTheTruth(t *testing.T) {
 		for _, leases := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%d, leases %v", seed, leases), func(t *testing.T) {
 				tr := newTruth(t, leases)
+				tr.open = seed/2%2 == 0
 				for _, w := range tr.w {
 					w.c.noMerge.Store(seed%2 == 0)
 					w.c.noTails.Store(seed%8 == 7)
