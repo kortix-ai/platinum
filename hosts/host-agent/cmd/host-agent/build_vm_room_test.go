@@ -54,7 +54,7 @@ func TestAHostThatBuildsInVMsBuildsNoOtherWay(t *testing.T) {
 			return buildTemplateFromContext(ctx, "", "", "x", "k", "", "", nil, nil, buildEnv{}, 0, 0, "/nowhere")
 		},
 		"git": func() (string, error) {
-			return buildTemplateFromGit(ctx, "", "", "x", "file:///nowhere", "", "", "", "", repoToken{}, nil, nil, buildEnv{}, 0, 0, "/nowhere")
+			return buildTemplateFromGit(ctx, "", "", "x", "file:///nowhere", "", "", "", "", repoToken{}, nil, nil, nil, buildEnv{}, 0, 0, "/nowhere")
 		},
 	} {
 		if _, err := build(); err == nil || !strings.HasPrefix(err.Error(), "this host builds in VMs") {

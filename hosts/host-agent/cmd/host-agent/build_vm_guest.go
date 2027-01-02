@@ -29,6 +29,7 @@ type buildVMGuest struct {
 	say    func(buildVMSays)
 	memory string // a directory that is never on a disk
 	init   int    // the VM's first process
+	site   *siteFolder
 }
 
 // started is what runs for the build: what this process started, and the containers podman
@@ -90,6 +91,9 @@ func runBuildVMGuest() {
 	killed := oomKills()
 	logs, err := buildInGuest(os.Stdin, os.Stdout)
 	res := buildVMResult{Logs: logs, OK: err == nil}
+	if inBuildVM != nil && inBuildVM.site != nil {
+		res.SiteBytes = inBuildVM.site.size
+	}
 	if err != nil {
 		res.Error, res.OutOfMemory = err.Error(), oomKills() > killed
 	}
@@ -134,7 +138,10 @@ func buildInGuest(stdin io.Reader, stdout io.Writer) (logs string, err error) {
 		fetchBuildContext = func(_ context.Context, _, to string) error { return copyContextDisk(to, req.ContextBytes) }
 		return buildTemplateFromContext(ctx, req.TemplateID, "", req.TemplateName, "the context disk", req.Dockerfile, req.Entrypoint, railpack, nil, req.Env, req.SizeMb, req.MaxSizeMb, rootfs)
 	case "template.build_from_git":
-		return buildTemplateFromGit(ctx, req.TemplateID, "", req.TemplateName, req.Repo, req.Ref, req.Commit, req.Subdir, req.Dockerfile, repoToken{given: req.Token}, railpack, nil, req.Env, req.SizeMb, req.MaxSizeMb, rootfs)
+		if req.StaticDir != "" {
+			inBuildVM.site = &siteFolder{dir: req.StaticDir, disk: rootfs}
+		}
+		return buildTemplateFromGit(ctx, req.TemplateID, "", req.TemplateName, req.Repo, req.Ref, req.Commit, req.Subdir, req.Dockerfile, repoToken{given: req.Token}, inBuildVM.site, railpack, nil, req.Env, req.SizeMb, req.MaxSizeMb, rootfs)
 	case "template.build_from_image":
 		loginOf := ""
 		if req.Login != nil {

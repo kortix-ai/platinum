@@ -1,0 +1,20 @@
+{
+  "about": "What a static site may hold. The control plane refuses the rest (apps/api/src/apps/siteUpload.ts), and the host agent must have refused it before it uploads a site it built (build_folder.go). Both tests read this: siteUpload.test.ts and build_folder_test.go. A name is written `times` times. says is in what both say.",
+  "maxFiles": 10000,
+  "maxFileBytes": 52428800,
+  "maxBytes": 262144000,
+  "maxPackedBytes": 262144000,
+  "names": [
+    { "files": ["a/b c.txt", "a/ä.txt", "a/.env.example", "x:y", "%2e%2e/f"], "says": "" },
+    { "files": ["a"], "times": 1024, "says": "" },
+    { "files": ["é"], "times": 512, "says": "" },
+    { "files": ["a"], "times": 1025, "says": "file names are limited to 1024 bytes" },
+    { "files": ["é"], "times": 513, "says": "file names are limited to 1024 bytes" },
+    { "files": ["a\\b.txt"], "says": "backslashes are not allowed in a file name" },
+    { "files": ["a/\\"], "says": "backslashes are not allowed in a file name" },
+    { "files": ["a\nb"], "says": "control characters are not allowed in a file name" },
+    { "files": ["a\u007fb"], "says": "control characters are not allowed in a file name" },
+    { "files": ["a/b.txt", "a/b.txt"], "says": "twice" },
+    { "files": ["a/b.txt", "./a/./b.txt"], "says": "twice" }
+  ]
+}

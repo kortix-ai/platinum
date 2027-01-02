@@ -68,8 +68,8 @@ func newFakeBuildVM(t *testing.T) *fakeBuildVM {
 	f := &fakeBuildVM{ready: func() bool { return true }, boot: func() error { return nil }}
 	buildVMDiskShort = f.short.Load
 	buildVMOps.boot = func(id string, cid uint32, ipIdx, _ int) error {
-		if _, err := os.Stat(filepath.Join(dataRoot, "vms", id, "build-ctx.ro.raw")); err != nil {
-			t.Errorf("booted before its disks were there: %v", err)
+		if disks, _ := filepath.Glob(filepath.Join(dataRoot, "vms", id, "build-*.raw")); len(disks) == 0 {
+			t.Error("booted before its disks were there")
 		}
 		if !usedIP(ipIdx) || !isBuildVM(id) || cid < buildVMFirstCid {
 			t.Errorf("booted as %s, cid %d, address %d (taken: %v)", id, cid, ipIdx, usedIP(ipIdx))

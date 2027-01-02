@@ -38,7 +38,7 @@ func (r repoToken) get(ctx context.Context, templateID string) (string, error) {
 		Token string `json:"token"`
 	}
 	const what = "the token of the repository"
-	if err := askForBuild(ctx, templateID, r.askAs, what, &got); err != nil {
+	if err := askForBuild(ctx, templateID, r.askAs, "build-login", what, nil, &got); err != nil {
 		return "", err
 	}
 	if got.Token == "" {

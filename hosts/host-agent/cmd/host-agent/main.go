@@ -1810,6 +1810,8 @@ func register() (string, error) {
 			"registryLoginV": registryLoginCapability(),
 			// A repository's token, asked for when the build starts (repo_token.go).
 			"repoTokenV": repoTokenWireVersion,
+			// One folder of a git build kept, as a static site (build_folder.go).
+			"siteFolderV": siteFolderCapability(),
 		},
 	}
 	if buildInVM() {
@@ -5691,6 +5693,7 @@ func handle(ctx context.Context, c hostCommand) {
 			Store   string `json:"store"` // "own" for a store of its own (build_store.go)
 
 			TokenSealed json.RawMessage `json:"tokenSealed"` // the token is asked for (repo_token.go)
+			StaticDir   string          `json:"staticDir"`   // only this folder is kept (build_folder.go)
 		}
 		_ = json.Unmarshal(c.Payload, &p)
 		railpack, done, err := startBuilder(ctx, p.TemplateID, p.Builder)
@@ -5700,18 +5703,22 @@ func handle(ctx context.Context, c hostCommand) {
 		if err == nil {
 			store, p.Dockerfile, err = startBuildStore(p.Store, p.Dockerfile, railpack)
 		}
+		var site *siteFolder
+		if err == nil {
+			site, p.Dockerfile, err = startSiteFolder(p.StaticDir, c.ID, p.Dockerfile)
+		}
 		env := buildEnv{p.BuildEnv, p.BuildEnvKey, p.BuildSecrets}
 		repoToken := repoTokenOf(c.ID, p.Token, p.TokenSealed)
 		if err == nil && buildInVM() {
 			logs, err = buildTemplateInVM(railpack.ctx, buildVMRequest{Op: c.Op, TemplateID: p.TemplateID, TemplateName: p.TemplateName,
 				Repo: p.Repo, Ref: p.Ref, Commit: p.Commit, Subdir: p.Subdir, RepoToken: repoToken, Builder: p.Builder, Dockerfile: p.Dockerfile,
-				SizeMb: p.SizeMb, MaxSizeMb: p.MaxSizeMb, Env: env}, "", p.RootfsPath)
+				SizeMb: p.SizeMb, MaxSizeMb: p.MaxSizeMb, Env: env, Site: site}, "", p.RootfsPath)
 		} else if err == nil {
-			logs, err = buildTemplateFromGit(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.Repo, p.Ref, p.Commit, p.Subdir, p.Dockerfile, repoToken, railpack, store, env, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
+			logs, err = buildTemplateFromGit(ctx, p.TemplateID, p.CacheScope, p.TemplateName, p.Repo, p.Ref, p.Commit, p.Subdir, p.Dockerfile, repoToken, site, railpack, store, env, p.SizeMb, p.MaxSizeMb, p.RootfsPath)
 			err = store.explain(err, logs)
 		}
 		built := map[string]any{"templateId": p.TemplateID, "buildLogs": logs}
-		if err == nil {
+		if err == nil && site == nil {
 			built, err = finishBuild(ctx, railpack, p.TemplateID, p.RootfsPath, logs)
 		}
 		if err != nil {

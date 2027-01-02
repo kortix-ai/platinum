@@ -34,7 +34,8 @@ export const files = (f: Record<string, string | Buffer>): Entry[] => Object.ent
 /** One pax record, its length counting itself. */
 export function pax(key: string, value: string): string {
   const rest = ` ${key}=${value}\n`;
-  let n = rest.length + 1;
-  while (String(n).length + rest.length !== n) n++;
+  const bytes = Buffer.byteLength(rest);
+  let n = bytes + 1;
+  while (String(n).length + bytes !== n) n++;
   return `${n}${rest}`;
 }

@@ -60,7 +60,12 @@ func TestExt4Size(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if got, err := ext4Size(p); got != c.want || (err == nil) != (c.want > 0) {
+		f, err := os.Open(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer f.Close()
+		if got, err := ext4Size(f); got != c.want || (err == nil) != (c.want > 0) {
 			t.Errorf("%s: %d, %v, want %d", c.name, got, err, c.want)
 		}
 	}
@@ -105,6 +110,21 @@ func TestTakeRootfs(t *testing.T) {
 		}
 		if _, err := os.Stat(dst); err == nil {
 			t.Error("it is a template all the same")
+		}
+	})
+	t.Run("another file in its place", func(t *testing.T) {
+		for name, put := range map[string]func(of, at string) error{"a link": os.Symlink, "its other name": os.Link} {
+			other, dst := mk(t)
+			disk := other + ".raw"
+			if err := put(other, disk); err != nil {
+				t.Fatal(err)
+			}
+			if err := takeRootfs(context.Background(), disk, dst); err == nil {
+				t.Errorf("%s was taken", name)
+			}
+			if st, err := os.Stat(other); err != nil || st.Size() != 64<<20 || st.Mode().Perm() != 0o600 {
+				t.Errorf("%s: the file it is of changed: %v, %v", name, st, err)
+			}
 		}
 	})
 	t.Run("cancelled", func(t *testing.T) {
@@ -704,5 +724,107 @@ func TestBuildVMGuest(t *testing.T) {
 	args, err := buildEnv{Vars: map[string]string{"A": "1"}, Key: strings.Repeat("a", 16)}.apply(df, work, nil)
 	if err != nil || len(args) != 2 || !strings.Contains(args[1], "src="+inBuildVM.memory+"/") {
 		t.Errorf("the variables' file: %v, %v", args, err)
+	}
+}
+
+// A build that keeps a folder: the guest packs it on its disk, and the host uploads as much of
+// that as the guest says, unread, and makes no template.
+func TestSiteOfABuildVM(t *testing.T) {
+	h := newSiteHost(t)
+	f := newFakeBuildVM(t)
+	hostForBuildVMs(t)
+	t.Setenv(buildRootlessEnv, "")
+	const packed = "a packed site"
+	for _, c := range []struct {
+		name   string
+		res    buildVMResult
+		linked bool // the disk is a link to another file by then
+		says   string
+	}{
+		{name: "a site", res: buildVMResult{OK: true, Logs: "1 files", SiteBytes: int64(len(packed))}},
+		{name: "none", res: buildVMResult{OK: true}, says: "the build left no site"},
+		{name: "a size below nothing", res: buildVMResult{OK: true, SiteBytes: -1}, says: "the build left no site"},
+		{name: "one over the limit", res: buildVMResult{OK: true, SiteBytes: siteMaxPacked + 1}, says: "the build left no site"},
+		{name: "a file of the host's", res: buildVMResult{OK: true, SiteBytes: 4}, linked: true, says: "too many levels of symbolic links"},
+		{name: "the owner's mistake", res: buildVMResult{Error: siteRefused + "there is no folder \"dist\" in the build.", SiteBytes: 4}, says: siteRefused},
+	} {
+		buildVMChecked.ok.Store(true)
+		f.stdin = ""
+		code := 0
+		if !c.res.OK {
+			code = 1
+		}
+		said, _ := json.Marshal(c.res)
+		out := guestOutput(`{"ready":true}`+"\n", string(said), code)
+		f.logs = func(r buildVMReq) (buildVMResp, error) {
+			disk := filepath.Join(dataRoot, "vms", f.booted[len(f.booted)-1], buildVMOut)
+			if c.linked {
+				_ = os.Remove(disk)
+				_ = os.Symlink("/etc/hostname", disk)
+			} else if d, err := os.OpenFile(disk, os.O_WRONLY, 0); err != nil {
+				t.Error(err)
+			} else {
+				if st, _ := d.Stat(); st.Size() != siteDiskBytes {
+					t.Errorf("%s: a disk of %d bytes", c.name, st.Size())
+				}
+				_, _ = d.WriteString(packed)
+				d.Close()
+			}
+			return out(r)
+		}
+		done, says := h.build(t, "dist", nil)
+		if c.says == "" && says != "" || c.says != "" && !strings.Contains(says, c.says) || c.says == siteRefused && !strings.HasPrefix(says, siteRefused) {
+			t.Errorf("%s: %q", c.name, says)
+		}
+		if c.says == "" {
+			if len(h.got) != 1 || string(h.got[0]) != packed || len(h.asked) != 1 {
+				t.Errorf("%s: uploaded %q, asked %v", c.name, h.got, h.asked)
+			}
+		} else if len(h.got)+len(h.asked) != 0 {
+			t.Errorf("%s: uploaded %q, asked %v", c.name, h.got, h.asked)
+		}
+		var req buildVMRequest
+		if err := json.Unmarshal([]byte(f.stdin), &req); err != nil || req.StaticDir != "dist" || req.Dockerfile != "" {
+			t.Errorf("%s: the guest was told %+v, %v", c.name, req, err)
+		}
+		if b, _ := json.Marshal(done); strings.Contains(string(b), madeUpRight) || h.podman() != "" {
+			t.Errorf("%s: %s, on the host: %s", c.name, b, h.podman())
+		}
+	}
+}
+
+// The guest's half: the folder comes out of its own podman and goes to the disk, and nobody is
+// asked for anything.
+func TestSiteInTheGuest(t *testing.T) {
+	h := newSiteHost(t)
+	inBuildVM = &buildVMGuest{say: func(buildVMSays) {}, memory: t.TempDir()}
+	defer func() { inBuildVM = nil }()
+	stream := filepath.Join(t.TempDir(), "folder.tar")
+	if err := os.WriteFile(stream, siteTar(t, siteEntry{name: "index.html", body: "home"}, siteEntry{name: ".env", body: "x"}), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "podman"), []byte("#!/bin/sh\n[ \"$1\" != cp ] || cat '"+stream+"'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+":"+os.Getenv("PATH"))
+	disk := filepath.Join(t.TempDir(), "disk")
+	if err := newDisk(disk, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	s := &siteFolder{dir: "dist", disk: disk}
+	logs, err := s.keep(context.Background(), "tpl_x", "tag", t.TempDir(), nil, nil, nil)
+	if err != nil || !strings.Contains(logs, "1 files") || s.size == 0 {
+		t.Fatalf("%v, %d bytes: %s", err, s.size, logs)
+	}
+	b, err := os.ReadFile(disk)
+	if err != nil || len(b) != 1<<20 {
+		t.Fatalf("the disk is %d bytes: %v", len(b), err)
+	}
+	if got := unpacked(t, b[:s.size]); len(got) != 1 || got["index.html"] != "home" {
+		t.Errorf("the site is %v", got)
+	}
+	if h.podman() != "" || len(h.asked) != 0 {
+		t.Errorf("the host's podman ran %q, asked %v", h.podman(), h.asked)
 	}
 }

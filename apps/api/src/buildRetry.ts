@@ -169,6 +169,8 @@ export const TERMINAL_BUILD_PATTERNS: ReadonlyArray<{ name: string; re: RegExp; 
   { name: 'own_store_full', re: /the build ran out of disk space, of which it can use \d+ gib: /, sample: 'the build ran out of disk space, of which it can use 64 GiB: podman build: exit status 125' },
   // The same registry, image and login on every host (IMAGE_NOT_GIVEN below).
   { name: 'image_not_given', re: /the registry refused the login for |the registry has no image |the registry is at a private address, |the login for \S+ was removed from the app/, sample: 'the registry refused the login for registry.example.com/acme/web:1' },
+  // The folder an app's site is built into, as it is (SITE_REFUSED below).
+  { name: 'site_refused', re: /the site was not published: /, sample: 'The site was not published: there is no folder "dist" in the build.' },
 ];
 
 /**
@@ -373,6 +375,8 @@ export const NO_RAILPACK_HOST = 'The host that took this build cannot build an a
 export const NO_OWN_STORE_HOST = 'The host that took this build cannot give it a store of its own';
 /** The same of an image that is pulled with a login, on a host that cannot. */
 export const NO_LOGIN_HOST = 'The host that took this build cannot pull an image with a login yet';
+/** The same of a static site, on a host that cannot keep a folder of a build. */
+export const NO_SITE_HOST = 'The host that took this build cannot build a static site yet';
 /** And on a host with too little free disk for one. How much it has is not for the tenant to read. */
 export const NO_ROOM_HOST = 'The host that took this build has no room for it';
 /** And on a host whose builds run in VMs, which cannot start one now (host-agent build_vm_room.go). */
@@ -387,6 +391,9 @@ export const NO_VM_HOST = 'The host that took this build cannot run one now, try
 const hostLacksRailpack = (payload: unknown, errorMessage?: string | null): boolean =>
   (payload as { noDockerfile?: unknown } | null)?.noDockerfile === true
   && /^Containerfile refused: there is no "[^"]*" in the (repository|uploaded context)|^dockerfile "[^"]*this-host-agent-cannot-build/.test(errorMessage ?? '');
+
+/** Whether a build's command is for a static site: of its image, one folder is kept (host-agent build_folder.go) and no template is made. */
+export const keepsFolder = (payload: unknown): boolean => typeof (payload as { staticDir?: unknown } | null)?.staticDir === 'string';
 
 /**
  * Why a host refused a build that another host may take, in the words kept of it, or null.
@@ -408,6 +415,8 @@ export function hostRefusal(payload: unknown, errorMessage?: string | null, buil
     if (/^no room on this host for a build with a store of its own: /.test(said)) return NO_ROOM_HOST;
     if (/^this host cannot give a build a store of its own: |^dockerfile ".*" escapes the build context$/.test(said)) return NO_OWN_STORE_HOST;
   }
+  // The second form is an older agent's, of the path it was given (api/templates.ts SITE_FOLDER_FENCE).
+  if (keepsFolder(payload) && /^this host cannot keep a folder of a build: |^dockerfile ".*" escapes the build context$/.test(said)) return NO_SITE_HOST;
   return hostLacksRailpack(payload, said) ? NO_RAILPACK_HOST : null;
 }
 
@@ -415,17 +424,22 @@ export function hostRefusal(payload: unknown, errorMessage?: string | null, buil
 // host's own words, at the start.
 const IMAGE_NOT_GIVEN = /^(the registry refused the login for |the registry has no image |the registry is at a private address, |the login for \S+ was removed from the app)/;
 
+// A static site whose folder is not one that can be served (host-agent build_folder.go): missing, over a limit, with a
+// secret in it. The host's own words, at the start.
+const SITE_REFUSED = /^The site was not published: /;
+
 export function isTenantBuildFault(errorMessage?: string | null, buildLogs?: string | null): boolean {
   const logs = stripEchoedDockerfile(buildLogs ?? '');
   const both = `${errorMessage ?? ''}\n${logs}`;
   // Their RUN step exited non-zero or hung past the active ceiling, their
   // image/repo reference was unusable, the build context they uploaded is not
   // a .tar.gz, the host refused their Containerfile before podman ran, or the
-  // build outgrew its own store or the memory a build may use, or the registry
-  // did not give the image.
+  // build outgrew its own store or the memory a build may use, the registry did not
+  // give the image, or the folder it was to publish is no site.
   return TENANT_RUN_STEP_FAILURE.test(both) || LOGIN_WANTED.test(both) || TENANT_INPUT_UNUSABLE.test(both) || BAD_BUILD_CONTEXT.test(both)
     || isTenantBuildTimeout(errorMessage) || CONTAINERFILE_REFUSED.test(errorMessage ?? '') || RAILPACK_FAILED.test(errorMessage ?? '')
-    || OWN_STORE_FULL.test(errorMessage ?? '') || IMAGE_NOT_GIVEN.test(errorMessage ?? '') || BUILD_MEMORY.test(errorMessage ?? '');
+    || OWN_STORE_FULL.test(errorMessage ?? '') || IMAGE_NOT_GIVEN.test(errorMessage ?? '') || BUILD_MEMORY.test(errorMessage ?? '')
+    || SITE_REFUSED.test(errorMessage ?? '');
 }
 
 export function isTerminalBuildFailure(errorMessage?: string | null, buildLogs?: string | null): boolean {

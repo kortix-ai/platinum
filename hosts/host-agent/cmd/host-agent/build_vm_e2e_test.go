@@ -25,8 +25,8 @@ func buildVMHost(t *testing.T) {
 	if os.Getenv("PT_BUILD_VM_E2E") != "1" {
 		t.Skip("needs a host: PT_BUILD_VM_E2E=1 (see the comment)")
 	}
-	old := dataRoot
-	dataRoot = "/var/platinum/data"
+	old, procs := dataRoot, chProcRoot
+	dataRoot, chProcRoot = "/var/platinum/data", "/proc" // the VMs are this machine's
 	kver, _ := filepath.Glob(filepath.Join(guestKmodDir(), "modules", "*"))
 	if len(kver) != 1 {
 		t.Fatalf("no guest kernel modules: %v", kver)
@@ -52,7 +52,7 @@ func buildVMHost(t *testing.T) {
 		if len(left) > 0 || len(taps) > 0 || len(vmms) > 0 || len(rules) > 0 || usedIPCount() > 0 {
 			t.Errorf("left behind: jails %v, taps %q, processes %v, rules %q, %d addresses", left, taps, vmms, rules, usedIPCount())
 		}
-		dataRoot = old
+		dataRoot, chProcRoot = old, procs
 	})
 }
 

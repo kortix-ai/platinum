@@ -517,15 +517,17 @@ func railpackEnv(dir string, env buildEnv) (names, planFlags []string, err error
 // railpackPlanArgs plans with nothing but the source, read-only, the build's
 // variables, and a directory for the plan: it reads the repo's config and runs a
 // version manager against it.
-func railpackPlanArgs(name, repoDir, planDir, envDir, app string, envFlags []string) []string {
+func railpackPlanArgs(name, repoDir, planDir, envDir, app string, envFlags []string, site bool) []string {
 	args := []string{
 		"run", "--rm", "--name", name, "--label", railpackLabel,
 		"--network=host", "--cgroups=disabled", "--log-driver=none",
 		"--cap-drop=all", "--security-opt=no-new-privileges", "--read-only", "--tmpfs", "/tmp:exec",
 		"-v", repoDir + ":/src:ro", "-v", planDir + ":/plan", "-v", filepath.Join(envDir, "plan") + ":/env/plan:ro",
 		"--entrypoint", "sh", railpackImage, "-c", railpackPlanScript, "sh",
-		"prepare", "--error-missing-start",
-		"--plan-out", "/plan/railpack-plan.json", "--info-out", "/plan/info.json",
+		"prepare", "--plan-out", "/plan/railpack-plan.json", "--info-out", "/plan/info.json",
+	}
+	if !site { // which nothing starts
+		args = append(args, "--error-missing-start")
 	}
 	return append(append(args, envFlags...), app)
 }
@@ -557,8 +559,9 @@ func railpackBuildArgs(name, repoDir, planDir, envDir, outDir, app string, vars 
 }
 
 // buildWithRailpack builds the app at repoDir/subdir into the image tag of
-// pt-builder's store. work is the build's own directory.
-func buildWithRailpack(b *railpackBuild, templateID, work, repoDir, subdir, tag string, env buildEnv, store *buildStore, sink func([]byte)) (logs string, err error) {
+// pt-builder's store. work is the build's own directory. site is a build that keeps a
+// folder of the image (build_folder.go).
+func buildWithRailpack(b *railpackBuild, templateID, work, repoDir, subdir, tag string, env buildEnv, store *buildStore, site bool, sink func([]byte)) (logs string, err error) {
 	if why := railpackRefusal(filepath.Join(repoDir, subdir), env); why != "" {
 		return "", fmt.Errorf("%s: %s", railpackFailedPrefix, why)
 	}
@@ -580,6 +583,9 @@ func buildWithRailpack(b *railpackBuild, templateID, work, repoDir, subdir, tag 
 			return "", err
 		}
 	}
+	if site {
+		env = siteRailpackEnv(env)
+	}
 	vars, planFlags, err := railpackEnv(envDir, env)
 	if err != nil {
 		return "", fmt.Errorf("railpack: %w", err)
@@ -597,7 +603,7 @@ func buildWithRailpack(b *railpackBuild, templateID, work, repoDir, subdir, tag 
 	app := path.Join("/src", filepath.ToSlash(subdir))
 	log.Printf("[host-agent] railpack build of %s (%s)", templateID, r.name)
 
-	out, err := r.run(railpackPlanArgs(r.name, repoDir, planDir, envDir, app, planFlags)...)
+	out, err := r.run(railpackPlanArgs(r.name, repoDir, planDir, envDir, app, planFlags, site)...)
 	logs += "\n---- railpack (plan) ----\n" + redactSecrets(string(out))
 	if err != nil {
 		return logs, railpackPlanError(err, filepath.Join(planDir, "info.json"))

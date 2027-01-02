@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -363,5 +364,35 @@ func TestBuildVME2ERailpack(t *testing.T) {
 	app["build.js"] = "process.exit(7)"
 	if _, logs, err = build(context.Background(), req, app); err == nil || !strings.HasPrefix(err.Error(), railpackFailedPrefix) {
 		t.Errorf("a step that fails: %v\n%s", err, logs)
+	}
+}
+
+// A repository of plain files with one folder kept: a site, and no template.
+func TestBuildVME2ESite(t *testing.T) {
+	build, _ := buildVMBuilds(t)
+	var site []byte
+	store := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { site, _ = io.ReadAll(r.Body) }))
+	defer store.Close()
+	cp := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]string{"url": store.URL})
+	}))
+	defer cp.Close()
+	cpURL = cp.URL // buildVMBuilds puts it back
+	req := buildVMRequest{Op: "template.build_from_git", Repo: "https://github.com/octocat/Spoon-Knife", Commit: "d0dd1f61b33d64e29d8bc1372a94ef6a2fee76a9",
+		Builder: railpackBuilder, Site: &siteFolder{dir: ".", commandID: "cmd_1"}}
+	rootfs, logs, err := build(context.Background(), req, nil)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, logs)
+	}
+	if got := unpacked(t, site); !strings.Contains(got["index.html"], "<html") || got["styles.css"] == "" || got["Caddyfile"] != "" {
+		t.Errorf("the site has %d files\n%s", len(got), logs)
+	}
+	if _, err := os.Stat(rootfs); err == nil {
+		t.Error("it is a template too")
+	}
+
+	site, req.Site = nil, &siteFolder{dir: "dist", commandID: "cmd_2"}
+	if _, _, err := build(context.Background(), req, nil); err == nil || !strings.HasPrefix(err.Error(), siteRefused+`there is no folder "dist"`) || site != nil {
+		t.Errorf("a folder that is not there: %v, %d bytes", err, len(site))
 	}
 }

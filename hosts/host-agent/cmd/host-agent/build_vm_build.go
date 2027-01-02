@@ -44,6 +44,9 @@ type buildVMRequest struct {
 	Repo, Ref, Commit, Subdir string
 	RepoToken                 repoToken `json:"-"` // the host gets it, and the guest has it as Token
 	Token                     string
+	// A build that keeps a folder and makes no template, and that folder for the guest.
+	Site      *siteFolder `json:"-"`
+	StaticDir string
 	// A spec's.
 	BaseImage string
 	Steps     []map[string]any
@@ -78,6 +81,8 @@ type buildVMResult struct {
 	Logs, Error string
 	// It failed, and the guest had killed one of its processes for memory.
 	OutOfMemory bool
+	// How much of its disk the packed site takes, of a build that keeps a folder.
+	SiteBytes int64
 	// It worked. A result that is cut short, or none, does not say so.
 	OK bool
 }
@@ -116,9 +121,12 @@ func buildTemplateInVM(ctx context.Context, req buildVMRequest, contextS3Key, ro
 	if err := ensureBuildVMWorks(ctx); err != nil {
 		return err.Error(), err
 	}
-	capMb := cmp.Or(req.MaxSizeMb, buildVMMaxTemplateMb)
+	outBytes := int64(cmp.Or(req.MaxSizeMb, buildVMMaxTemplateMb)) << 20
+	if req.Site != nil {
+		req.StaticDir, outBytes = req.Site.dir, siteDiskBytes
+	}
 	rootGb := buildVMRootGb(req.MaxSizeMb)
-	if err := buildVMRoom(rootGb, int64(capMb)<<20); err != nil {
+	if err := buildVMRoom(rootGb, outBytes); err != nil {
 		return err.Error(), err
 	}
 
@@ -147,7 +155,7 @@ func buildTemplateInVM(ctx context.Context, req buildVMRequest, contextS3Key, ro
 				req.ContextBytes, hostsOwn = n, true
 			}
 			follow.step(nil) // the VM's start
-			return newDisk(filepath.Join(jail, buildVMOut), int64(capMb)<<20)
+			return newDisk(filepath.Join(jail, buildVMOut), outBytes)
 		},
 		Cmd: buildVMCmd,
 		Stdin: func(ctx context.Context) ([]byte, error) {
@@ -162,7 +170,17 @@ func buildTemplateInVM(ctx context.Context, req buildVMRequest, contextS3Key, ro
 		Collect: func(ctx context.Context, jail string, result []byte) error {
 			follow.step(nil)
 			said = result
-			return takeBuild(ctx, result, filepath.Join(jail, buildVMOut), rootfsPath)
+			disk := filepath.Join(jail, buildVMOut)
+			if req.Site == nil {
+				return takeBuild(ctx, result, disk, rootfsPath)
+			}
+			res, err := goodResult(result)
+			if err != nil {
+				return err
+			}
+			// Neither the question nor the upload says how far it is, and both have an end.
+			follow.step(func() int64 { return time.Now().Unix() })
+			return req.Site.uploadDisk(ctx, req.TemplateID, disk, res.SiteBytes)
 		},
 	})
 	if err != nil && hostsOwn && !follow.isReady() && ctx.Err() == nil && !errors.Is(err, errBuildVMDiskFull) {
@@ -181,13 +199,40 @@ func buildTemplateInVM(ctx context.Context, req buildVMRequest, contextS3Key, ro
 // buildVMOut is the disk the template is written to, in the VM's jail.
 const buildVMOut = "build-out.raw"
 
+// goodResult is the result of a build that says it worked.
+func goodResult(said []byte) (res buildVMResult, err error) {
+	if json.Unmarshal(said, &res) != nil || !res.good() {
+		return res, &buildVMExit{Result: said}
+	}
+	return res, nil
+}
+
 // takeBuild takes the template of a build that says it worked.
 func takeBuild(ctx context.Context, said []byte, disk, dst string) error {
-	var res buildVMResult
-	if json.Unmarshal(said, &res) != nil || !res.good() {
-		return &buildVMExit{Result: said}
+	if _, err := goodResult(said); err != nil {
+		return err
 	}
 	return takeRootfs(ctx, disk, dst)
+}
+
+// openBuildDisk opens a disk that a VM wrote, in a jail that its hypervisor can write too: a
+// plain file with no other name, and never a link to one that is somebody else's.
+func openBuildDisk(disk string) (*os.File, error) {
+	f, err := os.OpenFile(disk, os.O_RDWR|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+	if err != nil {
+		return nil, err
+	}
+	st, err := f.Stat()
+	if err == nil {
+		if sys, ok := st.Sys().(*syscall.Stat_t); !st.Mode().IsRegular() || ok && sys.Nlink != 1 {
+			err = errors.New("the disk of the build is not the file it was")
+		}
+	}
+	if err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
 }
 
 // bytesIn is what the files of dir hold. A file that is written in any order is made as
@@ -259,29 +304,30 @@ func newDisk(path string, size int64) error {
 // is the customer's: this host reads the size it claims, and lets e2fsck, in its jail,
 // say whether it is a whole file system. It never mounts it.
 func takeRootfs(ctx context.Context, disk, dst string) error {
-	size, err := ext4Size(disk)
+	f, err := openBuildDisk(disk)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	size, err := ext4Size(f)
 	if err != nil {
 		return fmt.Errorf("the build left no template: %w", err)
 	}
-	if err := os.Truncate(disk, size); err != nil {
+	// Its hypervisor is gone: what e2fsck looks at is what is taken.
+	if err := errors.Join(f.Truncate(size), f.Chown(os.Geteuid(), os.Getegid()), f.Chmod(0o644)); err != nil {
 		return err
 	}
 	if out, err := guestFS(disk, "e2fsck", "-fn", disk).readOnly().until(ctx).combinedOutput(); err != nil {
 		return fmt.Errorf("the build left a broken template: %w: %s", err, lastLine(string(out)))
 	}
-	if err := errors.Join(os.Chown(disk, os.Geteuid(), os.Getegid()), os.Chmod(disk, 0o644), os.MkdirAll(filepath.Dir(dst), 0o755)); err != nil {
+	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
 		return err
 	}
 	return os.Rename(disk, dst)
 }
 
-// ext4Size is the length of the file system at the start of disk, by its superblock.
-func ext4Size(disk string) (int64, error) {
-	f, err := os.Open(disk)
-	if err != nil {
-		return 0, err
-	}
-	defer f.Close()
+// ext4Size is the length of the file system at the start of a disk, by its superblock.
+func ext4Size(f *os.File) (int64, error) {
 	st, err := f.Stat()
 	if err != nil {
 		return 0, err
