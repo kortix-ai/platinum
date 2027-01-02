@@ -26,7 +26,7 @@ dbTest('who may run a command in the app gets one, and nobody else', () => {
   const no = (status: number, code: string, state: string | null = null) => ({ status, code, state });
   expect(of('refused')).toEqual({
     reads: no(403, 'insufficient_scope'), theirs: no(404, 'not_found'), nobody: no(401, 'unauthorized'), otherVm: no(404, 'vm_not_found'), byQuery: no(400, 'bad_request'),
-    noUpgrade: no(426, 'upgrade_required'), person: no(426, 'upgrade_required'), preview: no(403, 'forbidden'), beside: no(403, 'forbidden'),
+    noUpgrade: no(426, 'upgrade_required'), person: no(426, 'upgrade_required'), preview: no(403, 'forbidden'), beside: no(403, 'forbidden'), besideOld: no(403, 'forbidden'),
   });
   expect(of('notRunning')).toEqual({ stopped: no(409, 'not_running', 'stopped'), asleep: no(409, 'not_running', 'sleeping'),
     // A plain GET, for a client whose WebSocket gives no reason.
@@ -52,8 +52,8 @@ dbTest('and when its app sleeps, is stopped or deleted, or goes on in another VM
 dbTest('and when whoever opened it may not any more', () => {
   const ended = ['opened', { type: 'ended', reason: 'access' }, true];
   expect(of('access')).toEqual(Object.fromEntries(['revoked', 'expired', 'left', 'keyOfWhoLeft', 'signedOut', 'sessionOver', 'keyOfBanned'].map((k) => [k, ended])));
-  // While all holds, in another organization, with the client switched off, signed out.
-  expect(of('oauth')).toEqual([true, false, false, false]);
+  // While all holds, once its token is over, in another organization, with the client switched off, signed out.
+  expect(of('oauth')).toEqual([true, false, false, false, false]);
   // However its path is written.
   const no = { status: 403, code: 'organization_suspended', state: null };
   expect(of('suspended')).toEqual([ended, no, no]);

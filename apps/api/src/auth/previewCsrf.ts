@@ -114,3 +114,13 @@ export function isPreviewTerminalHijack(headers: Headers, env: NodeJS.ProcessEnv
   if (origin.trim().toLowerCase() === 'null') return true;
   return isSandboxPreviewUrl(origin, env);
 }
+
+/**
+ * A WebSocket that a page opens with a visitor's session, and the page is not of ours. Stricter than the checks above:
+ * it goes by the Origin alone, which every browser sends with a WebSocket. Not every one sends Sec-Fetch-Site with it.
+ */
+export function isForeignSocket(headers: Headers, firstParty: () => readonly string[] = () => firstPartyOrigins()): boolean {
+  if (headers.get('authorization') || !headers.get('cookie')) return false;
+  const origin = headers.get('origin');
+  return origin !== null && !firstParty().includes(origin);
+}

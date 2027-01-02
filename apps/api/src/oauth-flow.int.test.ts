@@ -350,7 +350,9 @@ describe('agent OAuth flow', () => {
     const revoked = await request('/oauth2/revoke', { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded' }, body: new URLSearchParams({ client_id: clientId, token: renewedOne.refresh_token, token_type_hint: 'refresh_token' }) });
     expect(revoked.status).toBe(200);
     expect(await Promise.all(both.map(open))).toEqual([false, true]);
-    // One that asked for no refresh token has none that could be revoked.
-    expect(await open({ ...both[1]!, issued: 1, renewable: false } as typeof first)).toBe(true);
+    // One that asked for no refresh token opens none for longer than it lives itself.
+    const { exp, ...claims } = JSON.parse(Buffer.from(other.access_token.split('.')[1]!, 'base64url').toString());
+    const unrenewed = (exp: number) => openerOf(ctx!, `h.${Buffer.from(JSON.stringify({ ...claims, exp, scope: 'apps:write' })).toString('base64url')}.s`);
+    expect([await open(unrenewed(exp)), await open(unrenewed(Math.floor(Date.now() / 1000) - 1))]).toEqual([true, false]);
   });
 });

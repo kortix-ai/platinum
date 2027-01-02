@@ -125,6 +125,8 @@ say('refused', {
   person: await refused(path, null, { cookie, upgrade: 'h2c' }), preview: await refused(path, null, { cookie, origin: 'null' }),
   // A page beside ours that is neither ours nor a preview: the browser sends the session there, and says where it comes from.
   beside: await refused(path, null, { cookie, origin: 'https://someone.platinum.dev', 'sec-fetch-site': 'same-site' }),
+  // And from a browser that does not say it.
+  besideOld: await refused(path, null, { cookie, origin: 'https://someone.platinum.dev' }),
 });
 const stopped = await liveApp({ stopped_at: new Date() }), asleep = await liveApp({ sleep_after_minutes: 5 });
 await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${asleep.vm}`;
@@ -163,12 +165,13 @@ say('access', Object.fromEntries(await Promise.all(Object.entries({
   sessionOver: access({ cookie: old.cookie }, () => pg`UPDATE bauth_session SET expires_at = now() WHERE id = ${old.session}`.execute()),
   keyOfBanned: access(theirKey, () => pg`UPDATE bauth_user SET banned = true WHERE id = ${banned.user}`.execute()),
 }).map(async ([k, v]) => [k, await v]))));
-// An OAuth token: by what stands behind it, and not by its own few minutes.
+// An OAuth token that is never renewed: by what stands behind it, and by its own few minutes.
 const { mayStillOpen, openerOf } = await import('../apps/shellAccess');
 const app2 = await person(), CLIENT = `client_shell_${process.pid}`;
 await pg`INSERT INTO bauth_oauth_client ${pg({ id: CLIENT, client_id: CLIENT, redirect_uris: [] as string[] })}`;
-const token = ['{}', JSON.stringify({ sid: app2.session, azp: CLIENT, iat: 1, exp: 1, scope: 'apps:write' }), 'x'].map((x) => Buffer.from(x).toString('base64url')).join('.');
-const o = openerOf({ oauth: true, userId: app2.user, apiKeyId: `oauth:${CLIENT}`, orgId: ORG, role: 'org' }, token), oauth = [await mayStillOpen(o, ORG), await mayStillOpen(o, OTHER)];
+const until = (exp: number) => openerOf({ oauth: true, userId: app2.user, apiKeyId: `oauth:${CLIENT}`, orgId: ORG, role: 'org' },
+  ['{}', JSON.stringify({ sid: app2.session, azp: CLIENT, iat: 1, exp, scope: 'apps:write' }), 'x'].map((x) => Buffer.from(x).toString('base64url')).join('.'));
+const seconds = Math.floor(Date.now() / 1000), o = until(seconds + 600), oauth = [await mayStillOpen(o, ORG), await mayStillOpen(until(seconds - 1), ORG), await mayStillOpen(o, OTHER)];
 await pg`UPDATE bauth_oauth_client SET disabled = true WHERE id = ${CLIENT}`;
 oauth.push(await mayStillOpen(o, ORG));
 await pg`UPDATE bauth_oauth_client SET disabled = false WHERE id = ${CLIENT}`; await pg`DELETE FROM bauth_session WHERE id = ${app2.session}`;

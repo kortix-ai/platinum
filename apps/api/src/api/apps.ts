@@ -28,7 +28,7 @@ import { refusalText } from '../apps/loopback';
 import { capUtf8, execArgv } from '../apps/exec';
 import type { AppShell } from '../apps/shell';
 import { openerOf } from '../apps/shellAccess';
-import { isPreviewCsrf } from '../auth/previewCsrf';
+import { isForeignSocket, isPreviewCsrf } from '../auth/previewCsrf';
 import { serverRequest } from '../responseStream';
 import { upgradeUnderHold } from '../sandboxHolds';
 import { MAX_RPC_REPLY_BYTES } from '../invmAgent';
@@ -1731,7 +1731,7 @@ async function appShell(c: any, named?: string): Promise<Response> {
   if (!found) return c.json({ error: 'app not found' }, 404);
   // A WebSocket is outside CORS, and a GET outside the check for writes: a page that somebody else wrote opens none with a visitor's session.
   // So it is judged as the write that a command is.
-  if (isPreviewCsrf('POST', c.req.raw.headers)) return c.json({ error: 'this page cannot open a shell with your session', code: 'forbidden' }, 403);
+  if (isPreviewCsrf('POST', c.req.raw.headers) || isForeignSocket(c.req.raw.headers)) return c.json({ error: 'this page cannot open a shell with your session', code: 'forbidden' }, 403);
   const no = mayRun(c, auth); if (no) return no;
   if (c.req.query('vm') !== undefined) return c.json(ASK_THE_VM, 400);
   const at = await vmToRunIn(c, auth, found.id, named);

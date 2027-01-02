@@ -2,7 +2,7 @@
 // other caller is untouched.
 
 import { describe, it, expect } from 'bun:test';
-import { isAdminCrossSiteRead, isPreviewCsrf, isPreviewTerminalHijack } from './previewCsrf';
+import { isAdminCrossSiteRead, isForeignSocket, isPreviewCsrf, isPreviewTerminalHijack } from './previewCsrf';
 
 const env = { PT_SBX_DOMAIN: 'sbx.platinum.dev' } as NodeJS.ProcessEnv;
 const h = (o: Record<string, string>) => new Headers(o);
@@ -151,5 +151,15 @@ describe('isAdminCrossSiteRead', () => {
     expect(read('/v1/administrator', { 'sec-fetch-site': 'same-site' })).toBe(false);
     expect(read('/internalx', { 'sec-fetch-site': 'same-site' })).toBe(false);
     expect(read('/internal/admin/x', { 'sec-fetch-site': 'cross-site' }, 'POST')).toBe(false);   // isPreviewCsrf's
+  });
+});
+
+describe('isForeignSocket', () => {
+  const ours = () => ['https://platinum.dev'], foreign = (o: Record<string, string>) => isForeignSocket(h(o), ours);
+  it('refuses a session from any page that is not ours, also when the browser does not say where it is from', () => {
+    for (const origin of ['https://someone.platinum.dev', 'https://elsewhere.example', 'null', '', ...PREVIEWS]) expect(foreign({ cookie: 'a=b', origin })).toBe(true);
+  });
+  it('lets through our pages, what is no browser, and a bearer', () => {
+    for (const o of [{ cookie: 'a=b', origin: 'https://platinum.dev' }, { cookie: 'a=b' }, { origin: 'https://elsewhere.example' }, { authorization: 'Bearer x', cookie: 'a=b', origin: 'https://elsewhere.example' }]) expect(foreign(o as any)).toBe(false);
   });
 });
