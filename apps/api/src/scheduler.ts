@@ -2502,6 +2502,24 @@ export async function placeReserved(row: { id: string; pool: string }, tx?: DBOr
   return { hostId: row.id, vsockCid: await allocVsockCid(row.id, tx), pool: row.pool };
 }
 
+/**
+ * The host that `place` (schedule, scheduleOnHost) would take now, with nothing booked on it: the booking is undone with
+ * its transaction. For a move between hosts, whose copy may take minutes: the room is booked once, in the transaction
+ * that starts the sandbox there (reserveCapacity). `excludeSandboxId`: see ScheduleRequest.capacityReconcileExcludeSandboxId.
+ */
+export async function chooseHost(
+  place: (tx: DBOrTx, deferCapacityReconcile: CapacityReconcileDeferral) => Promise<Placement | null>, excludeSandboxId: string,
+): Promise<Placement | null> {
+  const undo = new Error('chosen only');
+  for (let again = false; ; again = true) {
+    const deferral = newCapacityReconcileDeferral();
+    let chosen: Placement | null = null;
+    await db.transaction(async (tx) => { chosen = await place(tx, deferral); throw undo; }).catch((e) => { if (e !== undo) throw e; });
+    if (chosen || again || !deferral.wanted) return chosen;
+    await reconcileHostCapacity(excludeSandboxId).catch(() => {});
+  }
+}
+
 // Place a sandbox on a SPECIFIC host (capacity-checked) — used by the warm
 // pool to build its snapshot template on every ready host, not just whichever
 // the scheduler happened to pick. Returns null if the host can't fit the
@@ -2807,30 +2825,6 @@ export async function releaseRamAboveLive(hostId: string, ramMb: number): Promis
 
 export async function releaseCapacity(hostId: string, cpu: number, ramMb: number, diskGb: number, gpus = 0, tx?: DBOrTx) {
   await (tx ?? db).execute(releaseCapacitySql(hostId, cpu, ramMb, diskGb, gpus));
-}
-
-/** The longest a move between hosts may take: its waits for the snapshot, the fetch and the transfer (migration.ts). */
-const MOVE_HOLD_S = 25 * 60;
-
-/**
- * Keep the room a move has booked on its target for as long as the move takes. A placement's own reservation counts for
- * RESERVATION_GRACE_S, and the recomputes see no sandbox there until the move's end. The hold is a reservation under the
- * sandbox's id, as a hot pause's (hotPause.ts). If the control plane dies meanwhile, the room is free again after
- * MOVE_HOLD_S.
- */
-export async function holdMoveCapacity(hostId: string, sandboxId: string, room: { cpu: number; ramMb: number; diskGb: number; gpus: number }): Promise<void> {
-  await db.insert(hostRecentReservations).values({
-    hostId, sandboxId, ...room, at: sql`clock_timestamp() + make_interval(secs => ${MOVE_HOLD_S})`,
-  });
-}
-
-/** Take the hold away, in the transaction that starts the sandbox there or gives the room back. false = the room is not
- *  this move's any more (the hold is past its bound, or was taken): a recompute may have given it to another sandbox. */
-export async function takeMoveHold(tx: DBOrTx, hostId: string, sandboxId: string): Promise<boolean> {
-  const held = await tx.execute(sql`
-    DELETE FROM ${hostRecentReservations} WHERE host_id = ${hostId} AND sandbox_id = ${sandboxId}
-    RETURNING at > now() - make_interval(secs => ${RESERVATION_GRACE_S}) AS counts`) as unknown as Array<{ counts: boolean }>;
-  return held.some((h) => h.counts);
 }
 
 /** releaseCapacity's statement, for a caller that sends it in a batch of its own (api/hosts.ts completeStopInTwoTrips). */

@@ -10,11 +10,10 @@
 //    cross-host resume threw "sandbox in migrating, can't migrate" before it
 //    moved a byte, and every stopped box on a saturated/lost host stayed put.
 //
-// 2. The target's capacity leaked on failure. schedule()/scheduleOnHost() BOOK
-//    cpu/ram/disk on the chosen host row as part of picking it. A migrate that
-//    is refused (no cross-host snapshot, incompatible target) or that dies
-//    mid-flight left that booking behind, so repeated failed resumes ate the
-//    target's schedulable capacity until the reconciler's next recompute.
+// 2. The target's capacity leaked on failure. The target was booked as it was
+//    picked, and a migrate that is refused (no cross-host snapshot, incompatible
+//    target) or that dies mid-flight left that booking behind. Nothing is booked
+//    now until the start on the target commits.
 //
 // WHAT THESE TESTS DRIVE
 // The real route, mounted on a real Hono app, against real Postgres, with a
@@ -331,11 +330,14 @@ describe('cross-host resume of an app\'s VM, woken by a visit (apps/sleep.ts)', 
           if (end === 'not queued' && cmd.op === 'sandbox.start') throw new Error('the database is away');
           return enqueue(cmd, ex);
         });
-        const booked = (await hostAlloc(tgt)).cpu;
         const agent = fakeAgent(at, 'done');
         try {
           if (end === 'started') await waitUntil('its start', async () => (await cmdOps(tgt)).includes('sandbox.start'));
-          else await waitUntil('its booking to be given back', async () => (await hostAlloc(tgt)).cpu < booked);
+          else {
+            await waitUntil('the move', async () => (await sbxRow(id)).host_id === at.at(-1));
+            await Bun.sleep(150);   // past the start that must not follow
+          }
+          expect((await hostAlloc(tgt)).cpu).toBe(end === 'started' ? 1 : 0);
           expect(await sbxRow(id)).toMatchObject({ host_id: at.at(-1), state: end === 'started' ? 'starting' : 'stopped' });
           expect((await cmdOps(tgt)).includes('sandbox.start')).toBe(end === 'started');
         } finally { await agent(); queue.mockRestore(); move.mockRestore(); }
@@ -636,7 +638,7 @@ describe('cross-host resume: a failed migrate must not eat the target', () => {
     expect(await cmdOps(tgt)).toEqual([]);
   });
 
-  dbTest('MID-FLIGHT failure (transfer never completes): the booking goes back', async () => {
+  dbTest('MID-FLIGHT failure (transfer never completes): nothing stays booked', async () => {
     // Refs are present and fresh, so the fast path is taken and the fetch is
     // dispatched — then everything the agent touches fails. migrateSandbox gets
     // as far as the rsync fallback and throws on the transfer deadline, which is
@@ -653,10 +655,8 @@ describe('cross-host resume: a failed migrate must not eat the target', () => {
       expect((await resume(id)).status).toBe(200);
       await waitUntil('the fetch + transfer to be attempted', async () =>
         (await cmdOps(tgt)).includes('sandbox.fetch_snap') && (await cmdOps(src)).includes('sandbox.transfer'));
-      await waitUntil('the target booking to be released', async () => {
-        const a = await hostAlloc(tgt);
-        return a.cpu === before.cpu && a.ram === before.ram && a.disk === before.disk;
-      });
+      await waitUntil('the resume to roll back', async () => (await sbxRow(id)).state === 'stopped');
+      expect(await hostAlloc(tgt)).toMatchObject(before);
       const row = await sbxRow(id);
       expect(row.state).toBe('stopped');
       expect(row.host_id).toBe(src);
@@ -666,11 +666,10 @@ describe('cross-host resume: a failed migrate must not eat the target', () => {
     }
   });
 
-  dbTest('REFUSED BEFORE the claim (cross-region target): the booking still goes back', async () => {
+  dbTest('REFUSED BEFORE the claim (cross-region target): nothing stays booked', async () => {
     // The other shape of refusal. crossHostTransferRefusal fires from inside
     // migrateSandbox's claim; the region gate fires BEFORE it, so the sandbox
-    // never becomes 'migrating' at all. A release that only ran on the
-    // post-claim path would miss this one entirely.
+    // never becomes 'migrating' at all.
     const fam = uniqFamily();
     const src = await readyHost(fam, { alive: false });
     const tgt = await readyHost(fam, { alive: true });
@@ -682,10 +681,7 @@ describe('cross-host resume: a failed migrate must not eat the target', () => {
     expect((await resume(id)).status).toBe(200);
 
     await waitUntil('the resume to roll back', async () => (await sbxRow(id)).state === 'stopped');
-    await waitUntil('the target booking to be released', async () => {
-      const a = await hostAlloc(tgt);
-      return a.cpu === before.cpu && a.ram === before.ram && a.disk === before.disk;
-    });
+    expect(await hostAlloc(tgt)).toMatchObject(before);
     const row = await sbxRow(id);
     expect(row.host_id).toBe(src);
     expect(row.metadata?.migratingSince).toBeUndefined();   // refused at the gate, before the claim
@@ -736,6 +732,12 @@ describe('cross-host resume: another start or an archive beside the move', () =>
     await arm(tgt);
     return { src, tgt, id, fam };
   };
+  /** The moves begun so far have ended, and what this resume does next had its time. */
+  const ended = async (move: { mock: { results: Array<{ value: any }> } }) => {
+    await waitUntil('the move to begin', async () => move.mock.results.length > 0);
+    await Promise.allSettled(move.mock.results.map((m) => m.value));
+    await Bun.sleep(150);
+  };
   const starts = async (hostId: string) => (await cmdOps(hostId)).filter((op) => op === 'sandbox.start').length;
 
   dbTest('a start sent before the move joins this resume: one start, on the new host', async () => {
@@ -745,8 +747,7 @@ describe('cross-host resume: another start or an archive beside the move', () =>
     const agent = fakeAgent([src, tgt], 'done');
     try {
       expect(await (await resume(id)).json()).toMatchObject({ state: 'migrating', host_id: tgt });
-      await waitUntil('the start on the target, or the move given up', async () =>
-        await starts(tgt) > 0 || (!!other && (await hostAlloc(tgt)).cpu === 0));
+      await waitUntil('the start on the target', async () => await starts(tgt) > 0);
       expect(await sbxRow(id)).toMatchObject({ state: 'starting', host_id: tgt });
       expect([await starts(src), await starts(tgt)]).toEqual([0, 1]);
       expect(other!.status).toBe(202);
@@ -761,8 +762,8 @@ describe('cross-host resume: another start or an archive beside the move', () =>
     } });
     try {
       expect((await resume(id)).status).toBe(200);
-      await waitUntil('the move to be given up', async () => (await starts(src)) > 0 && (await hostAlloc(tgt)).cpu === 0);
-      await Bun.sleep(100);   // past the write that used to follow
+      await ended(move);
+      expect((await hostAlloc(tgt)).cpu).toBe(0);
       expect(await sbxRow(id)).toMatchObject({ state: 'starting', host_id: src });
       expect(await cmdOps(tgt)).toEqual([]);
     } finally { move.mockRestore(); }
@@ -771,16 +772,15 @@ describe('cross-host resume: another start or an archive beside the move', () =>
   dbTest('another move that took the box right after this one: no start on the host it left again', async () => {
     const { src, tgt, id, fam } = await quietSource();
     const hosts = [src, tgt], real = migration.migrateSandbox;
-    let third = '', booked = -1;
+    let third = '';
     const move = beside({ after: async () => {
       hosts.push(third = await readyHost(fam));
       await real(id, { targetHostId: third });
-      booked = (await hostAlloc(tgt)).cpu;
     } });
     const agent = fakeAgent(hosts, 'done');
     try {
       expect((await resume(id)).status).toBe(200);
-      await waitUntil('this resume to end', async () => booked >= 0 && ((await hostAlloc(tgt)).cpu < booked || (await starts(tgt)) > 0));
+      await ended(move);
       expect(await sbxRow(id)).toMatchObject({ state: 'stopped', host_id: third });
       expect([await starts(tgt), await starts(third)]).toEqual([0, 0]);
     } finally { await agent(); move.mockRestore(); }
@@ -794,13 +794,13 @@ describe('cross-host resume: another start or an archive beside the move', () =>
     });
     try {
       expect((await resume(id)).status).toBe(200);
-      await waitUntil('its booking to be given back', async () => (await hostAlloc(tgt)).cpu === 0);
+      await ended(move);
       expect(await sbxRow(id)).toMatchObject({ state: 'stopped', host_id: src });
     } finally { move.mockRestore(); }
   });
 
   for (const [what, lands] of [['landed', true], ['did not land', false]] as const) {
-    dbTest(`the answer to the start's commit is lost, and it ${what}: its room is ${lands ? 'kept' : 'given back'}`, async () => {
+    dbTest(`the answer to the start's commit is lost, and it ${what}: its room is ${lands ? 'booked' : 'not'}`, async () => {
       const { src, tgt, id } = await quietSource();
       let tried = false;
       const move = beside({ after: async () => {
@@ -816,72 +816,100 @@ describe('cross-host resume: another start or an archive beside the move', () =>
       try {
         expect((await resume(id)).status).toBe(200);
         await waitUntil('the commit', async () => tried);
-        if (lands) await Bun.sleep(150);   // past the release that used to follow
-        else await waitUntil('its booking to be given back', async () => (await hostAlloc(tgt)).cpu === 0);
+        await Bun.sleep(150);   // past a release that must not follow
         expect(await sbxRow(id)).toMatchObject({ state: lands ? 'starting' : 'stopped', host_id: tgt });
         expect([await starts(tgt), (await hostAlloc(tgt)).cpu]).toEqual(lands ? [1, 2] : [0, 0]);
       } finally { await agent(); move.mockRestore(); }
     });
   }
 
-  /** What a placement's booking and a move's hold are after `ago`, and a recompute of the hosts' counters. */
-  const later = async (hostId: string, ago: string) => {
-    await pg!`UPDATE host_recent_reservations SET at = at - ${ago}::interval WHERE host_id = ${hostId}`;
-    await reconcileHostCapacity();
-    return (await hostAlloc(hostId)).cpu;
-  };
+  for (const warm of [false, true]) {
+    dbTest(`nothing is booked on the new host${warm ? ', one that holds a warm copy,' : ''} while the copy travels, and once when the box starts there`, async () => {
+      const { src, tgt, id } = await quietSource();
+      await neighbour(tgt, 1, 512, 2);
+      if (warm) await pg!`INSERT INTO sandbox_replicas (sandbox_id, host_id, snap_version) SELECT id, ${tgt}, snap_version FROM sandboxes WHERE id = ${id}`;
+      const seen: number[] = [];
+      const look = async () => { seen.push((await hostAlloc(tgt)).cpu); await reconcileHostCapacity(); seen.push((await hostAlloc(tgt)).cpu); };
+      const move = beside({ before: look, after: look });
+      const agent = fakeAgent([src, tgt], 'done');
+      try {
+        expect((await resume(id)).status).toBe(200);
+        await waitUntil('its start', async () => (await starts(tgt)) > 0);
+        await look();
+        expect(seen).toEqual([1, 1, 1, 1, 3, 3]);
+      } finally {
+        await agent(); move.mockRestore();
+        await pg!`DELETE FROM sandbox_replicas WHERE sandbox_id = ${id}`;
+      }
+    });
+  }
 
-  dbTest('a move that takes longer than a placement may keeps its room on the new host, and uses it once', async () => {
+  dbTest('the new host filled up during the copy: the box stays stopped there and says why, and starts once there is room', async () => {
+    const { src, tgt, id } = await quietSource();
+    const move = beside({ after: () => neighbour(tgt, 64, 512, 2) });
+    const agent = fakeAgent([src, tgt], 'done');
+    const said = async () => (await pg!`SELECT error_message AS e FROM sandboxes WHERE id = ${id}`)[0]!.e;
+    try {
+      expect((await resume(id)).status).toBe(200);
+      await waitUntil('the resume to end', async () => !!await said());
+      expect([await starts(tgt), (await hostAlloc(tgt)).cpu, await said()]).toEqual([0, 64, expect.stringContaining('no room')]);
+      expect(await sbxRow(id)).toMatchObject({ state: 'stopped', host_id: tgt });
+      await pg!`UPDATE sandboxes SET state = 'stopped' WHERE host_id = ${tgt} AND org_id = ${NEIGHBOUR}`;
+      await reconcileHostCapacity();
+      await pg!`UPDATE hosts SET cpu_allocated = 0, ram_allocated_mb = 0, disk_allocated_gb = 0 WHERE id = ${tgt}`;   // no live box: no recompute of it
+      await arm(tgt);
+      expect((await start(id)).ok).toBe(true);
+      expect([await starts(tgt), (await hostAlloc(tgt)).cpu]).toEqual([1, 2]);
+    } finally { await agent(); move.mockRestore(); }
+  });
+
+  dbTest('the new host only counts as full, for boxes that have ended: recounted, and the box starts', async () => {
     const { src, tgt, id } = await quietSource();
     await neighbour(tgt, 1, 512, 2);
-    const seen: number[] = [];
-    const move = beside({ before: async () => { seen.push(await later(tgt, '20 seconds')); }, after: async () => { seen.push(await later(tgt, '20 seconds')); } });
+    const move = beside({ after: () => pg!`UPDATE hosts SET cpu_allocated = 64 WHERE id = ${tgt}` });
     const agent = fakeAgent([src, tgt], 'done');
     try {
       expect((await resume(id)).status).toBe(200);
       await waitUntil('its start', async () => (await starts(tgt)) > 0);
-      expect([...seen, await later(tgt, '0 seconds')]).toEqual([3, 3, 3]);
-      expect(await pg!`SELECT 1 FROM host_recent_reservations WHERE sandbox_id = ${id}`).toHaveLength(0);
+      expect((await hostAlloc(tgt)).cpu).toBe(3);
     } finally { await agent(); move.mockRestore(); }
   });
 
-  for (const [what, fails] of [['its start finds the host full', false], ['it fails', true]] as const) {
-    dbTest(`a move that outlasted even its hold, whose room another sandbox has: ${what}, and that room is left alone`, async () => {
-      const { src, tgt, id } = await quietSource();
-      let over = false;
-      const outlast = async () => {
-        expect(await later(tgt, '2 hours')).toBe(0);
-        await neighbour(tgt, 64, 512, 2);
-        over = true;
-        if (fails) throw new Error('the copy failed');
-      };
-      const move = beside(fails ? { before: outlast } : { after: outlast });
-      const agent = fakeAgent([src, tgt], 'done');
-      try {
-        expect((await resume(id)).status).toBe(200);
-        await waitUntil('the move to end', async () => over && ((await starts(tgt)) > 0 || (await sbxRow(id)).state === 'stopped'));
-        await Bun.sleep(100);   // past the release that used to follow
-        expect([await starts(tgt), (await hostAlloc(tgt)).cpu]).toEqual([0, 64]);
-        expect(await sbxRow(id)).toMatchObject({ state: 'stopped', host_id: fails ? src : tgt });
-      } finally { await agent(); move.mockRestore(); }
-    });
-  }
+  dbTest('a slow move the reconciler gave up on, and a second resume of the box to the same host: one start, booked once', async () => {
+    const { src, tgt, id } = await quietSource();
+    await neighbour(tgt, 1, 512, 2);
+    let calls = 0;
+    const move = beside({ before: async () => {
+      if (++calls > 1) return;
+      await pg!`UPDATE sandboxes SET state = 'stopped' WHERE id = ${id}`;
+      expect((await resume(id)).status).toBe(200);
+      await waitUntil('the second one to start it', async () => (await starts(tgt)) > 0);
+    } });
+    const agent = fakeAgent([src, tgt], 'done');
+    try {
+      expect((await resume(id)).status).toBe(200);
+      await waitUntil('the second move', async () => calls > 1);
+      await ended(move);
+      expect([calls, await starts(tgt), (await hostAlloc(tgt)).cpu]).toEqual([2, 1, 3]);
+      expect(await sbxRow(id)).toMatchObject({ state: 'starting', host_id: tgt });
+    } finally { await agent(); move.mockRestore(); }
+  });
 
-  dbTest('a read that fails once the new host is booked: its room and the box are given back', async () => {
+  dbTest('a read that fails once the new host is chosen: the box is given back, and nothing is booked', async () => {
     const { src, tgt, id } = await quietSource();
     const select = db.select.bind(db) as any;
-    let booked = -1;
+    let asked = false;
     const spy = spyOn(db, 'select').mockImplementation(((fields: any) => {
       if (Object.keys(fields ?? {}).join() !== 'publicIp,internalIp') return select(fields);
       spy.mockRestore();
       const gone = { from: () => gone, where: () => gone, limit: async () => {
-        booked = (await hostAlloc(tgt)).cpu;
+        asked = true;
         throw new Error('write CONNECTION_CLOSED');
       } };
       return gone;
     }) as any);
     try { expect((await resume(id)).status).toBe(500); } finally { spy.mockRestore(); }
-    expect([booked, (await hostAlloc(tgt)).cpu]).toEqual([2, 0]);
+    expect([asked, (await hostAlloc(tgt)).cpu]).toEqual([true, 0]);
     expect(await sbxRow(id)).toMatchObject({ state: 'stopped', host_id: src });
   });
 
@@ -966,10 +994,10 @@ describe('cross-host resume: another start or an archive beside the move', () =>
       const agent = fakeAgent([src, tgt], 'done');
       try {
         expect((await resume(id)).status).toBe(200);
-        await waitUntil('this resume to end', async () => booked >= 0 && ((await hostAlloc(tgt)).cpu < booked || (await starts(tgt)) > (what === 'a start' ? 1 : 0)));
+        await ended(move);
         expect(await sbxRow(id)).toMatchObject({ state, host_id: tgt });
         expect((await cmdOps(tgt)).filter((o) => o !== 'sandbox.fetch_snap')).toEqual([op]);
-        expect((await hostAlloc(tgt)).cpu, 'its own booking given back, once').toBe(booked - 2);
+        expect((await hostAlloc(tgt)).cpu, 'the room of the other one left alone').toBe(booked);
       } finally { await agent(); move.mockRestore(); }
     });
   }
