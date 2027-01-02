@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-cron",
   "pr": 5623,
-  "commit": "8fa7d5078404029a8d42dee3c59dc24234727a27",
+  "commit": "61a91c77247f127e70bcbdb92c9681b6a0f238fe",
   "claim": "An app runs a command on a schedule, each time in a VM of its own, set from the API, the command line, platinum.toml, the TypeScript SDK or MCP.",
   "metrics": [
     {
@@ -12,23 +12,23 @@
       "after": 4,
       "n": 4,
       "where": "local",
-      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cron,apps.cli_cron,apps.sdk_ts_crons,apps.mcp_crons. After: a control plane, a host agent and real VMs on one throwaway machine, run 20270102T025418-4889be. Before: the sources of main 77b64e608c with the same four checks and a stand-in VM host, run 20270102T004129-13edd6"
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cron,apps.cli_cron,apps.sdk_ts_crons,apps.mcp_crons. After: a control plane, a host agent and real VMs on one throwaway machine, run 20270102T033320-f351b0. Before: the sources of main 77b64e608c with the same four checks and a stand-in VM host, run 20270102T004129-13edd6"
     },
     {
       "name": "parts of how a run is held and recorded that, undone alone, make a test fail",
       "unit": "parts",
-      "after": 24,
-      "n": 24,
+      "after": 29,
+      "n": 29,
       "where": "local",
-      "source": "each of 24 parts under apps/api/src undone in a copy of the sources, then bun test of ./src/apps/cron.int.test.ts, ./src/api/apps.crons.int.test.ts or ./src/api/hosts.complete-one-trip.int.test.ts"
+      "source": "each of 29 parts under apps/api/src undone in a copy of the sources, then bun test of ./src/apps/cron.int.test.ts, ./src/api/apps.crons.int.test.ts, ./src/apps/expose.int.test.ts or ./src/api/hosts.complete-one-trip.int.test.ts"
     },
     {
       "name": "VMs of cron jobs left on the host after the runs on real VMs",
       "unit": "VMs",
       "after": 0,
-      "n": 23,
+      "n": 31,
       "where": "local",
-      "source": "23 VMs made by the real-VM cases and the live checks. Counted for each: its row, its hypervisor process and its folder on the host"
+      "source": "31 VMs made by the real-VM cases and the live checks. Counted for each: its row, its hypervisor process and its folder on the host"
     }
   ],
   "tests": [
@@ -78,7 +78,15 @@
       "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/t_crons bun test ./src/api/apps.crons.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the sources as they were before the last fixes: 9 pass, 2 fail, the jobs of a deploy that go live with its release, and the least interval"
+      "without_change": "with the sources as they were before jobs were part of the request that queues a release: 10 pass, 3 fail, among them a deploy with a job that cannot be, which was queued"
+    },
+    {
+      "id": "apps/api/src/apps/expose.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:55731/t_expose NODE_ENV=test bun test ./src/apps/expose.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the whole config written back when the port is found: what was written into it meanwhile is gone, 7 pass, 1 fails"
     },
     {
       "id": "packages/cli/test/app-cron.test.ts",
@@ -113,9 +121,9 @@
   "eval": [
     {
       "kind": "giga",
-      "commit": "a83f0abec8df5130d725bde83ef38225d37f9933",
+      "commit": "61a91c77247f127e70bcbdb92c9681b6a0f238fe",
       "result": "pass",
-      "detail": "4 of 4 passed on real VMs: apps.cron in 130.8 s, the others, which start no VM, in 0.0 to 0.6 s.",
+      "detail": "4 of 4 passed on real VMs: apps.cron in 130.5 s, the others, which start no VM, in 0.0 to 0.5 s.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cron,apps.cli_cron,apps.sdk_ts_crons,apps.mcp_crons"
     }
   ],
@@ -123,6 +131,10 @@
     {
       "what": "a host that is lost for good during a run, on real machines",
       "why": "the test machine had one VM host. The case has a test with a stand-in host"
+    },
+    {
+      "what": "a release from a git repository that brings jobs, on real machines",
+      "why": "the test machine has no repository of its own. Two commits of one branch are tested on Postgres with a stand-in for the repository"
     },
     {
       "what": "pre-prod gate run on this head",
