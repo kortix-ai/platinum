@@ -939,6 +939,11 @@ func TestSomebodyComesBeforeTheRelease(t *testing.T) {
 		defer fd.mu.Unlock()
 		fd.mergeWait()
 	}
+	round := func(x *lateRig, name string, fd *fileData) { // and a round of appends that runs again
+		fd.mu.Lock()
+		defer fd.mu.Unlock()
+		fd.appendRound()
+	}
 	saves := func(x *lateRig, name string, fd *fileData) { // and with much to save
 		fd.mu.Lock()
 		fd.bgRun++
@@ -956,7 +961,7 @@ func TestSomebodyComesBeforeTheRelease(t *testing.T) {
 	}{
 		{"reads", 5000, "append", "no room", syscall.ENOSPC, reads, false}, {"reads", 2<<20 + 5000, "append", "no room", syscall.ENOSPC, reads, false},
 		{"reads", 5000, "append", "it does not get there", syscall.ETIMEDOUT, reads, false}, {"reads", 2<<20 + 5000, "append", "it does not get there", syscall.ETIMEDOUT, reads, false},
-		{"waits", 2<<20 + 5000, "in place", "it does not get there", syscall.ETIMEDOUT, waits, false},
+		{"waits", 2<<20 + 5000, "in place", "it does not get there", syscall.ETIMEDOUT, waits, false}, {"appends", 5000, "append", "no room", syscall.ENOSPC, round, false},
 		{"saves", (mergeKick + 1) << 20, "in place", "no room", syscall.ENOSPC, saves, false}, {"saves after it", (mergeKick + 1) << 20, "in place", "no room", syscall.ENOSPC, saves, true},
 	} {
 		t.Run(fmt.Sprintf("%s, %d bytes, %s, %s", c.who, c.size, c.kind, c.fail), func(t *testing.T) {
