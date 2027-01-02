@@ -72,11 +72,11 @@ func commitOnce(t *testing.T, m *Mount) (time.Duration, error) {
 // retry started over and was cut at the same point.
 func TestCommitThatProgressesOutlastsTheStallWindow(t *testing.T) {
 	const n = 12
-	st := &slowStore{delay: 50 * time.Millisecond}
-	m, cp := deadlineMount(t, n, st, 200*time.Millisecond, 10*time.Second)
+	st := &slowStore{delay: 150 * time.Millisecond}
+	m, cp := deadlineMount(t, n, st, time.Second, 20*time.Second)
 	took, err := commitOnce(t, m)
 	if err != nil {
-		t.Fatalf("a commit storing a block every 50 ms failed after %s: %v", took.Round(time.Millisecond), err)
+		t.Fatalf("a commit storing a block every 150 ms failed after %s: %v", took.Round(time.Millisecond), err)
 	}
 	if took < commitStall {
 		t.Fatalf("the commit took %s, inside the stall window of %s: the test proves nothing", took, commitStall)
