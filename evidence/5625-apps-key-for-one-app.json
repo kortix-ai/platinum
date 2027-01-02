@@ -61,7 +61,7 @@
       "kind": "giga",
       "commit": "70ef572bd08f76525e0da27a693667b7e3e85180",
       "result": "pass",
-      "detail": "2 of 2 checks passed, run 20270102T030544-7c1699: apps.key_for_one_app (49.5 s) and apps.cli_key_for_one_app. The head after it adds this file and the written-out API description, and nothing that runs.",
+      "detail": "2 of 2 checks passed, run 20270102T030544-7c1699: apps.key_for_one_app (49.5 s) and apps.cli_key_for_one_app. The head after it adds this file, the written-out API description and the types made from it, and nothing that runs.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.key_for_one_app,apps.cli_key_for_one_app"
     }
   ],
