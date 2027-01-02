@@ -14852,12 +14852,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
                     } } : {}) } }, tx);
                 return true;
               });
-              // Full by its counters, which may still hold what has ended: recounted, then asked once more.
-              const queued = await publish().catch(async (e) => {
-                if (e !== full) throw e;
-                await reconcileHostCapacity(id).catch(() => {});
-                return publish();
-              });
+              // Full: the box stays stopped there (below). No recount here: by now another start may have the box, and its room.
+              const queued = await publish();
               invalidateSbx(id);
               if (!queued) {
                 console.warn(`[resume] ${id}: deleted${byApp ? ', or its app no longer to be woken,' : ''} or taken by another operation after the migrate, start not queued`);

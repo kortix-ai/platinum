@@ -863,16 +863,33 @@ describe('cross-host resume: another start or an archive beside the move', () =>
     } finally { await agent(); move.mockRestore(); }
   });
 
-  dbTest('the new host only counts as full, for boxes that have ended: recounted, and the box starts', async () => {
+  dbTest('the new host was full, and another start takes the box before this resume has ended: that start keeps the room it booked', async () => {
     const { src, tgt, id } = await quietSource();
     await neighbour(tgt, 1, 512, 2);
-    const move = beside({ after: () => pg!`UPDATE hosts SET cpu_allocated = 64 WHERE id = ${tgt}` });
+    const warn = spyOn(console, 'warn');
+    const move = beside({ after: async () => {
+      await pg!`UPDATE hosts SET cpu_allocated = 64 WHERE id = ${tgt}`;
+      const transaction = db.transaction.bind(db) as any;
+      const publish = spyOn(db, 'transaction').mockImplementationOnce((async (...a: any[]) => {
+        publish.mockRestore();
+        try { return await transaction(...a); } catch (e) {
+          // Refused, and the box is stopped there: room comes free, and its owner starts it.
+          await pg!`UPDATE hosts SET cpu_allocated = 1 WHERE id = ${tgt}`;
+          await arm(tgt);
+          expect((await start(id)).ok).toBe(true);
+          await pg!`DELETE FROM host_recent_reservations WHERE host_id = ${tgt}`;   // as 15 seconds later
+          throw e;
+        }
+      }) as any);
+    } });
     const agent = fakeAgent([src, tgt], 'done');
     try {
       expect((await resume(id)).status).toBe(200);
-      await waitUntil('its start', async () => (await starts(tgt)) > 0);
-      expect((await hostAlloc(tgt)).cpu).toBe(3);
-    } finally { await agent(); move.mockRestore(); }
+      await waitUntil('the resume to end', async () => warn.mock.calls.some(([m]) => String(m).startsWith('[resume]') && String(m).includes(id)));
+      await Bun.sleep(100);   // past the write that ends it
+      expect([await starts(tgt), (await hostAlloc(tgt)).cpu]).toEqual([1, 3]);
+      expect(await sbxRow(id)).toMatchObject({ state: 'starting', host_id: tgt });
+    } finally { await agent(); move.mockRestore(); warn.mockRestore(); }
   });
 
   dbTest('a slow move the reconciler gave up on, and a second resume of the box to the same host: one start, booked once', async () => {
