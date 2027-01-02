@@ -577,6 +577,18 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const exempt = auth.role === 'admin';
     const made = await dbGlobal.transaction(async (tx) => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'org-create:' + auth.userId}))`);
+      // The new key never outlives the key that asked for it. That key is read
+      // here, not from the cached auth row, and locked against a revoke: one
+      // that committed first is seen, and one that comes later waits.
+      if (wantsKey && auth.apiKeyId) {
+        const [own] = await tx.select({ expiresAt: apiKeys.expiresAt, revokedAt: apiKeys.revokedAt })
+          .from(apiKeys).where(eq(apiKeys.id, auth.apiKeyId)).for('share');
+        if (!own || own.revokedAt || (own.expiresAt && own.expiresAt.getTime() <= Date.now())) return { refused: 'caller_gone' as const };
+        if (own.expiresAt) {
+          if (wantsKey.expires_at === undefined) keyExpiry = own.expiresAt;
+          else if (!keyExpiry || keyExpiry.getTime() > own.expiresAt.getTime()) return { refused: own.expiresAt };
+        }
+      }
       // Before the cap, which the first create may have filled.
       if (repeat) {
         const [org] = await tx.select({ name: bauthOrganization.name, slug: bauthOrganization.slug, role: bauthMember.role, deleted: orgTombstones.orgId })
@@ -593,18 +605,6 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (!exempt) {
         const owned = await ownedOrgCount(auth.userId!, tx as any);
         if (owned >= cap) return { overCap: { owned, cap } };
-      }
-      // The new key never outlives the key that asked for it. That key is read
-      // here, not from the cached auth row, and locked against a revoke: one
-      // that committed first is seen, and one that comes later waits.
-      if (wantsKey && auth.apiKeyId) {
-        const [own] = await tx.select({ expiresAt: apiKeys.expiresAt, revokedAt: apiKeys.revokedAt })
-          .from(apiKeys).where(eq(apiKeys.id, auth.apiKeyId)).for('share');
-        if (!own || own.revokedAt || (own.expiresAt && own.expiresAt.getTime() <= Date.now())) return { refused: 'caller_gone' as const };
-        if (own.expiresAt) {
-          if (wantsKey.expires_at === undefined) keyExpiry = own.expiresAt;
-          else if (!keyExpiry || keyExpiry.getTime() > own.expiresAt.getTime()) return { refused: own.expiresAt };
-        }
       }
       await tx.insert(bauthOrganization).values({ id, name: body.name, slug });
       await tx.insert(bauthMember).values({

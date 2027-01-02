@@ -3,7 +3,7 @@ import { hostname } from 'node:os';
 import { defineCommand } from 'citty';
 import { GLOBAL_ARGS, handler, note } from '../util';
 import { checkStoredKeys, storedToken, setNewToken, tokenSource } from '../auth';
-import { loadConfig, setProfileSettings } from '../config';
+import { setProfileSettings } from '../config';
 import { ApiError } from '../client';
 import { CliError } from '../context';
 import { render, paint, termSafe, type Column } from '../output';
@@ -97,8 +97,7 @@ const create = defineCommand({
     try {
       storedIn = setNewToken(profile, key.token, () => {
         // The first profile in the config becomes the default one. A new organization's must not.
-        if (!loadConfig().default_profile) setProfileSettings('default', {});
-        setProfileSettings(profile, { api_url: ctx.apiUrl });
+        setProfileSettings(profile, { api_url: ctx.apiUrl }, 'never');
       });
     } catch (e) {
       throw new CliError(`created ${termSafe(org.id)}, but its key ${termSafe(key.id)} could not be saved: ${(e as Error).message}`, login);

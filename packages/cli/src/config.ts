@@ -66,7 +66,7 @@ export function resolveSettings(opts: { profile?: string; apiUrl?: string; outpu
   return { profile, apiUrl, webUrl, region, output };
 }
 
-export function setProfileSettings(profile: string, patch: ProfileSettings, makeDefault = false): void {
+export function setProfileSettings(profile: string, patch: ProfileSettings, makeDefault: boolean | 'never' = false): void {
   const cfg = loadConfig();
   cfg.profile = cfg.profile ?? {};
   // Patch semantics: undefined fields must not clobber existing values (e.g.
@@ -74,7 +74,7 @@ export function setProfileSettings(profile: string, patch: ProfileSettings, make
   const clean: ProfileSettings = {};
   for (const [k, v] of Object.entries(patch)) if (v !== undefined) (clean as Record<string, unknown>)[k] = v;
   cfg.profile[profile] = { ...cfg.profile[profile], ...clean };
-  // First profile written becomes the default; explicit makeDefault overrides.
-  if (makeDefault || !cfg.default_profile) cfg.default_profile = profile;
+  // First profile written becomes the default, unless it must not; explicit makeDefault overrides.
+  if (makeDefault !== 'never' && (makeDefault || !cfg.default_profile)) cfg.default_profile = profile;
   saveConfig(cfg);
 }

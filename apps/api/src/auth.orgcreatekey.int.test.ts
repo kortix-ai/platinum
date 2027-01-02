@@ -155,6 +155,9 @@ describe('the new key never outlives the key that asked for it', () => {
   dbTest('a caller key revoked or expired since it signed in makes nothing', async () => {
     await refused(await caller({ revoked: true }), 401, 'unauthorized');
     await refused(await caller({ expiresAt: new Date(Date.now() - 1000) }), 401, 'unauthorized');
+    // Nor does it learn whether its user is at the cap.
+    __setConfigValueForTest(K.MAX_ORGS_PER_USER, 1);
+    try { await refused(await caller({ revoked: true }), 401, 'unauthorized'); } finally { __setConfigValueForTest(K.MAX_ORGS_PER_USER, undefined); }
   });
 });
 

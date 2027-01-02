@@ -198,7 +198,7 @@ test('create --save-profile saves the key and never prints it, in any output, wi
     expect(statSync(join(dir, 'credentials')).mode & 0o777).toBe(0o600);
     // The new profile keeps the API it was made on, and is not what a plain `pt` uses from now on.
     const cfg = readFileSync(join(dir, 'config.toml'), 'utf8');
-    expect(cfg).toContain('default_profile = "default"');
+    expect(cfg).not.toContain('default');
     expect(cfg).toContain(`api_url = "http://127.0.0.1:${server.port}"`);
   });
 });
