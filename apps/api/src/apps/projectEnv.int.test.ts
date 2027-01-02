@@ -348,6 +348,14 @@ dbTest('stopped apps are not asked, and each app that is asked counts, also one 
     const r = await deploy();
     expect([went(r), r.body.not_asked, r.body.next]).toEqual([[ids[2]], undefined, undefined]);
     await live(r.body.deployments[0].deployment.id);
+    // Only stopped ones are behind: there is nothing to pay for, so no credits is no reason to refuse.
+    const { K, resetConfig, setConfig } = await import('../config');
+    await setConfig(K.BILLING_ENFORCED, true, 'project-env');
+    await pg`UPDATE credit_accounts SET balance_micros = 0 WHERE org_id = ${rig.org}`;
+    try { expect(await deploy()).toMatchObject({ status: 200, body: { deployments: [], refused: [] } }); } finally {
+      await pg`UPDATE credit_accounts SET balance_micros = 1000000000000 WHERE org_id = ${rig.org}`;
+      await resetConfig(K.BILLING_ENFORCED, 'project-env');
+    }
   } finally { DEPLOY.atOnce = atOnce; }
   for (const id of ids) await done(id);
 });
@@ -382,7 +390,7 @@ dbTest('what is shared as a secret is in no answer, log, error or audit record, 
   const api = new Hono<{ Variables: { auth: any } }>();
   api.use('*', async (c, next) => { c.set('auth', { orgId: theirs, role: 'org' }); await next(); });
   api.route('/', appProjectsRoute);
-  await pg`INSERT INTO apps (id, org_id, slug, source, port) VALUES (${`app_${theirs}`}, ${theirs}, ${rig.slug()}, NULL, 80)`;
+  await pg`INSERT INTO apps (id, org_id, slug, source, port) VALUES (${`app_${theirs}`}, ${theirs}, ${rig.slug()}, ${pg.json({ kind: 'image', image: 'x' })}, 80)`;
   for (const [method, path] of [['GET', ''], ['PATCH', ''], ['DELETE', ''], ['POST', '/deploy']] as const) {
     const r = await api.request(`/${p}${path}`, { method, headers: { 'content-type': 'application/json' }, ...(method === 'GET' ? {} : { body: JSON.stringify(method === 'PATCH' ? { name: 'mine' } : {}) }) });
     expect([method, r.status, await r.json()]).toEqual([method, 404, { error: 'project not found', code: 'project_not_found' }]);
