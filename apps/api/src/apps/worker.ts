@@ -54,11 +54,12 @@ import { listensInstead, notListening } from './listening';
 import { platformLine, type Why } from './platformLines';
 import { HEALTH_LOG_MAX, NOT_SHOWN, appendLog, endedLog, followBuildLog, headBytes, logHas, readLog, releaseLogText, saveAppLog, storable, type Ran, type Tx } from './log';
 import { LIMITS, releaseCmdMs, startMs } from './limits';
-import { NotYet, Refused, VmNotWanted, platform, type Platform, type ReleaseCmdEnd } from './platform';
+import { NotYet, Refused, VmNotWanted, platform, refusalOf, type Platform, type ReleaseCmdEnd } from './platform';
 import { PREVIEWS, dropPullRequests } from './previews';
 import { appDeploymentLogs, appDeployments, appVms, apps, isSite } from './schema';
 import type { AppSource, DeployErrorCode, DeployStepName, ReleaseConfig } from './schema';
 import { vmSize } from './size';
+import { spendRefusal } from './spend';
 import { ACTIVE, PENDING, endedSteps, passes, refreshAppState, replicasOf, restorable, served, switchApp, withSteps, type AppRow, type DeploymentRow } from './state';
 import { backoffMs, HEALTH, markLive } from './monitor';
 import { NoSiteStorage, removeSite, sweepSites } from './siteStore';
@@ -331,6 +332,12 @@ async function appOf(d: DeploymentRow, ex: Pick<typeof db, 'select'> = dbGlobal)
 }
 
 // ── the steps ─────────────────────────────────────────────────────────────
+
+/**
+ * Why no VM may be made for this release now, or null. The request it comes of was checked when it was made, and its VM
+ * can be made much later. What starts the live release again brings back what ran, and is not asked.
+ */
+const spendStops = (d: DeploymentRow) => (d.status !== 'live' && d.restoreOf && !d.rollbackOf ? null : spendRefusal(d.orgId, d.createdBy));
 
 /** What a step asks for next: to run again after this long, or nothing (null). */
 type Next = number | null;
@@ -626,6 +633,8 @@ async function release(c: Claim, app: AppRow): Promise<Next> {
   if (!c.d.releaseSandboxId) {
     const refused = (why: string) => end(c, 'failed', { code: 'release_failed', message: `the release command's VM could not start: ${why}`, hint: notStarted });
     if (late && c.d.errorMessage) return refused(c.d.errorMessage);
+    const stops = await spendStops(c.d);
+    if (stops) throw refusalOf({ ...stops, retryAfterS: null }, 'release_failed');
     let id: string;
     try { id = await on.createReleaseVm(app, c.d, cfg); }
     catch (e) {
@@ -785,9 +794,10 @@ const NOT_APART = 'The VMs of this release were to run on different hosts, and o
 
 /**
  * One step of one VM: make it, see that it runs, ask it for its health path. `of`: how many VMs its release has.
+ * `beside`: others of the live release serve, so this one is an extra, and waits for as long as nothing more may be spent.
  * Throws what makes it impossible now (NotYet), or for good (Refused).
  */
-async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow, of: number): Promise<Look> {
+async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow, of: number, beside = false): Promise<Look> {
   // Since this began: for a try that had to wait for its turn, since that came.
   const spent = () => Date.now() - Math.max(v.stateAt.getTime(), v.nextRestartAt?.getTime() ?? 0);
   const to = async (patch: Parameters<typeof setVm>[1]) => { const n = await setVm(v, patch); if (!n) throw new VmNotWanted(); return n; };
@@ -800,6 +810,15 @@ async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow, of: 
       if (!waits && late() && c.d.errorMessage) return refused(c.d.errorMessage);
       let sandboxId: string;
       await pause('vm:asked', c.d);
+      const stops = c.d.status !== 'live' || beside ? await spendStops(c.d) : null;
+      if (stops && c.d.status !== 'live') throw refusalOf({ ...stops, retryAfterS: null }, 'boot_failed');
+      if (stops) {
+        // Its time to start begins when it may.
+        await to({ stateAt: sql`now()` });
+        const note = `\n[platinum] Another VM of this app waits, and those that serve go on: ${stops.body.error}.\n`;
+        if (v.error !== stops.body.error) await c.whileOurs(async (tx) => { if (!await logHas(tx, c.d.id, note)) await appendLog(tx, c.d.id, note); });
+        throw new NotYet(stops.body.error, TUNING.roomMs);
+      }
       try { sandboxId = await on.createVm(app, c.d, cfg, v, await keptApart(app, c.d, v, of, HEALTH.maxRecoveries)); }
       catch (e) {
         if (e instanceof NotYet && waits) throw late() ? new NotYet(e.message, Math.max(e.retryMs, TUNING.roomMs)) : e;
@@ -1042,7 +1061,7 @@ async function tend(c: Claim, app: AppRow): Promise<Next> {
     if (v.nextRestartAt && !v.sandboxId && v.nextRestartAt.getTime() > now) return void wait.push(v.nextRestartAt.getTime() - now);
     if (!v.sandboxId && free-- < 1) return; // the ones that hold a place are looked at again
     let look: Look;
-    try { look = await advance(c, app, cfg, v, own.length); }
+    try { look = await advance(c, app, cfg, v, own.length, own.some((o) => o.state === 'serving')); }
     catch (e) {
       if (e instanceof VmNotWanted) return void wait.push(TUNING.pollMs);
       if (e instanceof NotYet) { await setVm(v, { error: storable(e.message, c.d) }); return void wait.push(e.retryMs); }

@@ -422,5 +422,6 @@ A volume bills $0.0599 per GiB-month for the compressed unique data it stores, i
 ## See also
 
 - [Snapshots](snapshots.md): point-in-time copies of a sandbox's own disk
+- [Shared volume sandboxes](/blog/shared-volume-agent-sandboxes): when one agent sees another agent's files, compared by provider
 - [CLI](cli.md): every `pt vol` command
 - [TypeScript SDK](sdk/typescript.md) and [Python SDK](sdk/python.md): every volume method
