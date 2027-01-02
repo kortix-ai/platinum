@@ -2044,6 +2044,24 @@ async function parkedShareInGuest(m: { state: string; volumeId: string; shareEff
 }
 
 /**
+ * What a detach answers beside its commit when the folder can still refuse
+ * writes: the command that opens it. The folder under a mounted Drive is closed
+ * (immutable), and a conversion closes it under every mount of the volume, so
+ * that no write lands beside the volume. Only the guest agent opens it, as it
+ * takes a Drive off: nobody does for a Disk, or for a Drive that ended without
+ * its guest.
+ */
+async function closedFolder(m: MountRow, takenOffInGuest: boolean): Promise<{ note?: string }> {
+  const closed = m.shareEffective === 'node'
+    ? !takenOffInGuest && m.state !== 'pending' && m.state !== 'failed'
+    : (await db.execute(sql`SELECT 1 FROM volume_mounts m JOIN volume_convert_runs r ON r.volume_id = m.volume_id
+        WHERE m.id = ${m.id} AND (r.finished_at IS NULL OR r.finished_at > m.created_at)`).catch(() => []) as unknown[]).length > 0;
+  // To be pasted into a root shell, and whoever mounted the volume chose the path.
+  const path = /^[\w./-]+$/.test(m.mountPath) ? m.mountPath : `'${m.mountPath.replaceAll("'", `'\\''`)}'`;
+  return closed ? { note: `${m.mountPath} can still refuse writes (EPERM): the folder was closed so that nothing is written beside the volume. To open it, run as root in the sandbox: chattr -i ${path} (package e2fsprogs)` } : {};
+}
+
+/**
  * The answer to a held request whose commit (or pull) is still running: not a
  * failure, so `reason` says commit_pending (pull_pending). `code` stays
  * commit_failed, the retryable code every SDK already retries and polls on.
@@ -2781,7 +2799,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
         if (now && !now.ended) throw changed();
       });
       await audit(c, 'sandbox.volume.detach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id } });
-      return c.json({ commit: null });
+      return c.json({ commit: null, ...await closedFolder(m, false) });
     }
     const { cmdId, since } = await db.transaction(async (tx: any) => {
       const [{ now }] = await tx.execute(sql`SELECT now() AS now`) as Array<{ now: Date | string }>;
@@ -2805,7 +2823,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
       // The final commit is still running on the host. The row settles when
       // the command ends (or, if it never reports, via the vol reapers).
       const [row] = await mountsWithNames(eq(volumeMounts.id, m.id));
-      return c.json({ commit: null, mount: row, command_id: cmdId }, 202);
+      return c.json({ commit: null, mount: row, command_id: cmdId, ...await closedFolder(m, true) }, 202);
     }
     // The host's completion ends or parks the row (onVolCommandComplete) only after the command
     // reads done or failed, and not before waiters see it (hosts.ts runs it after the commit,
@@ -2816,7 +2834,7 @@ export const sandboxVolumesRoute = new Hono<Env>()
     await rowLeft(m.id, cmdId, 'unmounting', DETACH_SETTLE_MS);
     if (cmd.status === 'failed') throw hostFailure(cmd, 'commit_failed');
     const final = await hostCommitToApi(m.volumeId, (cmd.result as any)?.finalCommit);
-    return c.json({ commit: final ?? (commit ? null : await commitLandedSince(m, since)) });
+    return c.json({ commit: final ?? (commit ? null : await commitLandedSince(m, since)), ...await closedFolder(m, true) });
   }))
 
   .post('/:id/volumes/:mount/commit', wrap(async (c) => {

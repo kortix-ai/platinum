@@ -103,6 +103,8 @@ dbTest('a detach of a running sandbox\'s parked share sends the host its share d
   const cmds = await shareDetaches(sbx);
   expect(cmds).toHaveLength(1);
   expect(cmds[0]!.payload).toMatchObject({ sandboxId: sbx, attachmentId: mountId, mountPath: '/drives/me' });
+  // The guest agent opened the folder as it took the share off.
+  expect(await res.json()).toEqual({ commit: null });
   const row = await mountRow(mountId);
   expect(row.state).toBe('unmounted');
   expect(row.unmounted_at).not.toBeNull();
@@ -114,6 +116,14 @@ dbTest('a stopped sandbox\'s parked share ends at once: no guest has it', async 
   expect(res.status, await res.clone().text()).toBe(200);
   expect(await shareDetaches(sbx)).toHaveLength(0);
   expect((await mountRow(mountId)).state).toBe('unmounted');
+  // No guest agent opened its folder either.
+  expect(((await res.json()) as any).note).toContain('chattr -i /drives/stopped');
+}, 30_000);
+
+dbTest('a share that waits for its first mount never closed a folder', async () => {
+  const { sbx, mountId } = await parkedShare(sfsHost, 'running', '/drives/waiting', false);
+  await pg`UPDATE volume_mounts SET state = 'pending', retry_at = now() + interval '1 hour' WHERE id = ${mountId}`;
+  expect(await (await detach(sbx, '/drives/waiting')).json()).toEqual({ commit: null });
 }, 30_000);
 
 dbTest('a parked share a host without the shared-volume client was never handed ends at once', async () => {

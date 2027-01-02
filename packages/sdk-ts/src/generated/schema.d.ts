@@ -7127,6 +7127,8 @@ export interface operations {
                 content: {
                     "application/json": {
                         commit: components["schemas"]["CommitResult"] | null;
+                        /** @description Present when the folder can still refuse writes (EPERM) now that the volume is off it: names the command that opens it. */
+                        note?: string;
                     };
                 };
             };

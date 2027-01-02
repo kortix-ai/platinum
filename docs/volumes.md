@@ -213,6 +213,8 @@ curl -X DELETE "$PT_API_URL/v1/sandboxes/$SBX/volumes/%2Fscratch" -H "Authorizat
 
 Name a mount by its path (URL-encoded in the API) or its `vm_` id. On a Disk, `detach` commits first. Pass `commit: false` (`--no-commit`, `?commit=false`) to drop the uncommitted changes.
 
+If a write to the folder fails with `EPERM` after a detach, run `chattr -i /scratch` as root in the sandbox (package `e2fsprogs`). The folder can stay closed when the volume was [converted](#convert-between-a-disk-and-a-drive) while mounted, or when you detached a Drive from a stopped sandbox. The answer to the detach then names the command in `note`.
+
 ## Share a volume across sandboxes
 
 Share a volume by mounting the same Drive in each sandbox. Every mount reads and writes the same files.
