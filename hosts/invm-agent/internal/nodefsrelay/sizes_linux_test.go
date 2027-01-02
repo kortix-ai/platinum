@@ -7,6 +7,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -45,6 +46,17 @@ func (g *ownWriteGuest) opened() {
 	if _, err := os.Stat(g.mnt); err != nil { // answered after it
 		g.t.Error(err)
 	}
+}
+
+// forgetName has the server say that the name may be another file's now.
+func (g *ownWriteGuest) forgetName() {
+	g.t.Helper()
+	b := make([]byte, nodefswire.FuseOutHeaderLen+16)
+	binary.LittleEndian.PutUint32(b, uint32(len(b)+2))
+	binary.LittleEndian.PutUint32(b[4:], 3) // FUSE_NOTIFY_INVAL_ENTRY
+	binary.LittleEndian.PutUint64(b[16:], 1)
+	binary.LittleEndian.PutUint32(b[24:], 1)
+	g.notify(append(b, 'f', 0))
 }
 
 func (g *ownWriteGuest) asked(asks chan uint64) uint64 {
@@ -577,6 +589,140 @@ func TestAFileThatGoesOnChanging(t *testing.T) {
 	}
 }
 
+// The relay keeps a descriptor only on a file that it found changed, and only so
+// many.
+func TestDescriptorsThatAreNotKept(t *testing.T) {
+	if ownNamespace(t) {
+		return
+	}
+	kept := func(g *ownWriteGuest) int {
+		n := -2 // the programs'
+		fds, _ := filepath.Glob("/proc/self/fd/*")
+		for _, fd := range fds {
+			if to, _ := os.Readlink(fd); strings.HasPrefix(to, g.mnt) {
+				n++
+			}
+		}
+		return n
+	}
+	t.Run("the kernel has the size", func(t *testing.T) {
+		// It has it from a program that looked the file up by its name. The
+		// relay does not know that.
+		g := newOwnWriteGuest(t, 100)
+		var opens atomic.Int64
+		g.openAs(func() (int, error) { opens.Add(1); return unix.Open(filepath.Join(g.mnt, "f"), unix.O_PATH, 0) })
+		g.f.mu.Lock()
+		g.f.data = append(g.f.data, bytes.Repeat([]byte("n"), 5000)...)
+		g.f.mu.Unlock()
+		g.forgetName()
+		if st, err := os.Stat(g.mnt + "/f"); err != nil || st.Size() != 5100 {
+			t.Fatal(st, err)
+		}
+		for range 2 {
+			g.opened()
+			if n := g.end(); n != 5100 {
+				t.Errorf("the end is at %d of 5100", n)
+			}
+			if n := kept(g); n != 0 {
+				t.Errorf("%d descriptors kept", n)
+			}
+		}
+		if n := g.r.sizes.tries.Load(); opens.Load() != 1 || n != 0 {
+			t.Errorf("opened %d times, asked %d times", opens.Load(), n)
+		}
+	})
+	t.Run("there are too many", func(t *testing.T) {
+		g, _ := newGrownFile(t, 100, 5000)
+		g.askNoMore()
+		g.openAs(func() (int, error) { return unix.Open(filepath.Join(g.mnt, "f"), unix.O_PATH, 0) })
+		others := func(n int) {
+			g.r.sizes.mu.Lock()
+			defer g.r.sizes.mu.Unlock()
+			clear(g.r.sizes.handles)
+			for i := range uint64(n) {
+				g.r.sizes.handles[fileNode+1+i] = &sizeHandle{}
+			}
+		}
+		others(sizeAsks)
+		if n := g.end(); n != 5100 || kept(g) != 0 {
+			t.Errorf("the end is at %d of 5100, %d descriptors kept", n, kept(g))
+		}
+		others(sizeAsks - 1)
+		g.grown(1000)
+		g.askNoMore()
+		if n := g.end(); n != 6100 || kept(g) != 1 {
+			t.Errorf("one less: the end is at %d of 6100, %d descriptors kept", n, kept(g))
+		}
+	})
+}
+
+// Each question of the relay's own takes a thread. When there are too many, a
+// program's answer goes on as it is.
+func TestSoManyQuestionsAtATime(t *testing.T) {
+	if ownNamespace(t) {
+		return
+	}
+	const more = 50
+	g, _ := newGrownFile(t, 100, 5000)
+	asks := make(chan uint64, 2*sizeAsks+2*more)
+	g.f.mu.Lock()
+	g.f.asks = asks
+	g.f.mu.Unlock()
+	ended := make(chan int64, sizeAsks+more)
+	for range sizeAsks + more {
+		go func() {
+			var st unix.Stat_t
+			unix.Fstat(g.reader, &st)
+			ended <- st.Size
+		}()
+	}
+	var programs []uint64
+	for range sizeAsks + more {
+		programs = append(programs, g.asked(asks))
+	}
+	g.opened() // the kernel takes none of the answers
+	for _, u := range programs {
+		g.answer(u, 5100)
+	}
+	for n := range more {
+		select {
+		case <-ended:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("%d of %d programs have their answer", n, more)
+		}
+	}
+	var own []uint64
+	for range sizeAsks {
+		own = append(own, g.asked(asks))
+	}
+	select {
+	case <-asks:
+		t.Errorf("the relay asks more than %d questions", sizeAsks)
+	case <-ended:
+		t.Error("a program does not wait for the relay's question")
+	case <-time.After(100 * time.Millisecond):
+	}
+	if n := g.known(); n != noSize {
+		t.Errorf("the kernel is taken to have %d bytes, and may have taken an answer", n)
+	}
+	g.askNoMore()
+	for _, u := range own {
+		g.answer(u, 5100)
+	}
+	for range sizeAsks {
+		if n := <-ended; n != 5100 {
+			t.Errorf("%d bytes of 5100", n)
+		}
+	}
+	// It asks again for the next.
+	was := g.r.sizes.tries.Load()
+	g.grown(1000)
+	g.askNoMore()
+	if n := g.end(); n != 6100 || g.r.sizes.tries.Load() == was {
+		t.Errorf("then the end is at %d of 6100, asked %d times", n, g.r.sizes.tries.Load()-was)
+	}
+}
+
 // The relay finds the file by its handle, and does not keep the mount from being
 // removed.
 func TestTheHandleOfAFile(t *testing.T) {
@@ -608,7 +754,7 @@ func TestTheHandleOfAFile(t *testing.T) {
 		var own, st unix.Stat_t
 		unix.Stat(".", &own)
 		switch err := unix.Stat(dir, &st); {
-		case err == unix.ENOENT || err == unix.ESRCH: // it has ended
+		case err == unix.ENOENT || err == unix.ESRCH || err == unix.EACCES: // it has ended
 		case err != nil || st.Dev != own.Dev:
 			t.Fatalf("%s is on device %x, the process on %x, %v: the mount cannot go", dir, st.Dev, own.Dev, err)
 		}

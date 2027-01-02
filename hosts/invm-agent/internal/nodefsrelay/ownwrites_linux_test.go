@@ -206,13 +206,19 @@ func (g *ownWriteGuest) read(fd int, off int64, size int) []byte {
 // drop has the server drop pages of the file, as for a change by another client.
 func (g *ownWriteGuest) drop(off, size int) {
 	g.t.Helper()
+	g.notify(invalPages(fileNode, uint64(off), uint64(size)))
+}
+
+// notify sends the kernel a notification, and returns when it has it.
+func (g *ownWriteGuest) notify(msg []byte) {
+	g.t.Helper()
 	was := g.r.notesW.Load()
 	g.f.s.mu.Lock()
-	g.f.s.conn.Write(nodefswire.AppendFrame(nil, nodefswire.Reply, 0, g.f.s.recvSeq, invalPages(fileNode, uint64(off), uint64(size))))
+	g.f.s.conn.Write(nodefswire.AppendFrame(nil, nodefswire.Reply, 0, g.f.s.recvSeq, msg))
 	g.f.s.mu.Unlock()
 	for t := time.Now().Add(5 * time.Second); g.r.notesW.Load() == was; time.Sleep(time.Millisecond) {
 		if time.Now().After(t) {
-			g.t.Fatal("the pages are not dropped")
+			g.t.Fatal("the kernel does not get a notification")
 		}
 	}
 }
