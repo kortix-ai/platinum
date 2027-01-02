@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "runners-warm-pool",
   "pr": 4007,
-  "commit": "de6153d397f982060c1e7622f8ad6c8fbf618c37",
+  "commit": "e384f5a14f4746bd75a67d27e87cecdcb85744ce",
   "claim": "An organization can keep ready runner VMs per label; all labels share one budget of free CPU and RAM per host, so a refill never takes the room kept for queued jobs.",
   "metrics": [
     {
@@ -25,9 +25,17 @@
       "without_change": "planWarm with one host budget for all labels is new in this change; on main the import fails"
     },
     {
-      "id": "apps/api/src/runners: warmPool.test, warmPool.int, controller.int, image.pool, apiRunner.int, apiRunners.int",
+      "id": "apps/api/src/runners/controller.int.test.ts (39 tests)",
       "kind": "integration",
-      "command": "cd apps/api && bun test, one file at a time on postgres:17: 2, 1, 37, 4, 23 and 10 pass; bunx tsc --noEmit: clean",
+      "command": "cd apps/api && bun test src/runners/controller.int.test.ts: 39 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With controller.ts and warmPool.ts from the commit before, 2 of the 39 fail: the repository's disk switched on during the pass is mounted by a runner of the organization, and a refill without credits is written down as a spawn failure"
+    },
+    {
+      "id": "apps/api/src/runners: warmPool.test, warmPool.int, image.pool, apiRunner.int, apiRunners.int",
+      "kind": "integration",
+      "command": "cd apps/api && bun test, one file at a time on postgres:17: 2, 1, 4, 23 and 10 pass; bunx tsc --noEmit: clean",
       "result": "pass",
       "fails_without_change": false
     }
@@ -35,9 +43,9 @@
   "eval": [
     {
       "kind": "ci",
-      "commit": "de6153d397f982060c1e7622f8ad6c8fbf618c37",
+      "commit": "e384f5a14f4746bd75a67d27e87cecdcb85744ce",
       "result": "pass",
-      "detail": "The seven runner test files listed under tests: 90 pass, 0 fail; tsc clean",
+      "detail": "The seven runner test files listed under tests: 92 pass, 0 fail; tsc clean",
       "source": "one bun process per file on a build machine, against a throwaway postgres:17 migrated with db:migrate and migrations/*.sql"
     }
   ],
