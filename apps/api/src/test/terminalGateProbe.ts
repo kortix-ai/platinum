@@ -143,6 +143,8 @@ await probeWith({ cookie: COOKIE }, VM, 'session-no-origin');
 await probeWith({ cookie: COOKIE, origin: elsewhere }, VM, 'session-elsewhere');
 await probeWith({ cookie: COOKIE, origin: 'null' }, VM, 'session-opaque');
 await probeWith({ cookie: COOKIE, origin: elsewhere }, VM, 'session-elsewhere-junk-token', true, '?token=junk');
+await probeWith({ cookie: COOKIE, origin: elsewhere, authorization: 'Bearer pt_live_junk_junk' }, VM, 'session-elsewhere-junk-bearer');
+await probeWith({ cookie: COOKIE, origin: elsewhere, authorization: 'Basic eDp5' }, VM, 'session-elsewhere-basic');
 await probeWith({ cookie: COOKIE, origin: elsewhere }, VM, 'token-elsewhere', true, `?token=${K.writeOk}`);
 await probeWith({ origin: elsewhere }, VM, 'token-elsewhere-no-session', true, `?token=${K.writeOk}`);
 await probeWith({ cookie: COOKIE, origin: elsewhere, authorization: `Bearer ${K.writeOk}` }, VM, 'bearer-elsewhere');
