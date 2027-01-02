@@ -320,7 +320,7 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
     // It refuses the jobs then. They go with the deploy, whatever became of the edit, and with this upload: another can have been saved since.
     const change = (more: object) => ctx.client.patch(`/v1/apps/${app.id}`, { ...edit, source, ...more });
     if (names.length) r = await change(crons).catch(async (e: any) => { if (e?.body?.code !== 'crons_need_release') throw e; await change({}); });
-    if (!r?.deployment) r = await ctx.client.post(`/v1/apps/${app.id}/deploy`, { source, ...crons });
+    if (!r?.deployment) r = await ctx.client.post(`/v1/apps/${app.id}/deploy`, names.length && !('crons' in crons) ? {} : { source, ...crons });
   }
   const now = app ?? r, access = settings.access_mode ?? now.access_mode;
   saySet(ctx, args, fromFile, settings);
