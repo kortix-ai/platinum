@@ -52,7 +52,8 @@ export const MOUNT_TRANSITIONS: Readonly<Record<MountState, readonly MountState[
   mounted: ['pending', 'mounted', 'pulling', 'unmounting', 'unmounted', 'unflushed', 'parked', 'lost', 'failed'],
   pulling: ['pending', 'mounted', 'unmounting', 'unmounted', 'unflushed', 'parked', 'lost', 'failed'],
   unmounting: ['mounted', 'unmounting', 'unmounted', 'unflushed', 'parked', 'lost', 'failed'],
-  unflushed: ['pending', 'mounted', 'unflushed', 'unmounted', 'parked', 'lost', 'failed'],
+  // unflushed -> unmounting: its save landed after all, during its detach.
+  unflushed: ['pending', 'mounted', 'unmounting', 'unflushed', 'unmounted', 'parked', 'lost', 'failed'],
   // parked -> unmounting: the detach of a shared-volume attachment a running
   // guest got back from its start (api/volumes.ts parkedShareInGuest).
   parked: ['pending', 'mounted', 'unmounting', 'unmounted', 'unflushed', 'parked', 'lost', 'failed'],
