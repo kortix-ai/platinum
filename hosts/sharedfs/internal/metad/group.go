@@ -45,12 +45,10 @@ import (
 // disjoint subtrees, so the batches of a group commute and never conflict
 // with each other.
 
-const (
-	groupWinMax     = 2 * time.Millisecond
-	groupWinBatches = 16
-)
+const groupWinBatches = 16
 
 var (
+	groupWinMax   = 2 * time.Millisecond // tests only change it
 	groupConc     = envInt("SFS_GROUP_CONC", 32)
 	groupMaxOps   = envInt("SFS_GROUP_OPS", 500)
 	groupMaxBytes = envInt("SFS_GROUP_BYTES", 2<<20)
