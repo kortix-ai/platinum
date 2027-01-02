@@ -660,7 +660,8 @@ func (g volGuestFS) statStaged(ctx context.Context, sets []*volSQLiteSet) ([]vol
 // than the 10s where some 12,000 were open, and so no database was replaced.
 // A process whose files could not be listed (@cut) may hold any: that is a scan
 // that did not finish, unless the process is gone. A file it closed during the
-// listing only makes ls say 1.
+// listing only makes ls say 1, and if it was the only one, the next ls is fine.
+// The name of a file can have a line break and look like another line of ls.
 // Only absolute file targets can hold a SQLite inode. List the fd symlinks
 // without following them, then skip anonymous/socket/pipe fdinfo payloads:
 // those have descriptor-specific kernel readers unrelated to file holders.
@@ -674,15 +675,19 @@ if [ -n "$inventory" ] && command -v timeout >/dev/null 2>&1; then
     timeout -k 1 10 sh -c '
       for d in /proc/[0-9]*; do
         cat "$d/mountinfo" 2>/dev/null
-        fds=$(ls -l "$d/fd" 2>/dev/null)
-        case $?:$fds in 0:* | 1:*" -> "*) ;; *) [ ! -r "$d/fd" ] || echo @cut ;; esac
+        for try in 1 2; do
+          fds=$(ls -l "$d/fd" 2>/dev/null)
+          case $?:$fds in 0:* | 1:*" -> "*) break ;; esac
+          [ -r "$d/fd" ] || break
+          [ $try = 1 ] || echo @cut
+        done
         printf "%s\n" "$fds" | awk -v p="$d/fdinfo/" "$1" |
           while read -r files; do cat $files 2>/dev/null; done
         echo @@
       done | awk "$2"
     ' sh '
       { for (i = 2; i < NF; i++) if ($i == "->") {
-          if ($(i+1) ~ /^\//) printf "%s%s%s", p, $(i-1), ++n % 500 ? " " : "\n"
+          if ($(i+1) ~ /^\// && $(i-1) ~ /^[0-9]+$/) printf "%s%s%s", p, $(i-1), ++n % 500 ? " " : "\n"
           break
       } }
       END { if (n % 500) print "" }

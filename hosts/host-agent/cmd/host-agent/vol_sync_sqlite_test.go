@@ -568,6 +568,7 @@ func TestVolSQLiteSetWhereAListingFails(t *testing.T) {
 		{"fails", "exit 2", true},
 		{"is killed", "kill -9 $$", true},
 		{"has nothing, as busybox says it", "echo total 0; exit 1", true},
+		{"has nothing once: its only file was closed", `[ -e "$0.once" ] || { touch "$0.once"; echo total 0; exit 1; }`, false},
 		{"misses a file that was closed", `"$REAL_LS" "$@"; exit 1`, false},
 		{"is of a process that ends", `kill -9 "$GONE"; while [ -e "/proc/$GONE" ]; do sleep 0.01; done; exit 2`, false},
 	} {
@@ -602,6 +603,48 @@ func TestVolSQLiteSetWhereAListingFails(t *testing.T) {
 				t.Errorf("the sets say %v, want the database left alone: %v", tags, c.held)
 			}
 		})
+	}
+}
+
+// A file's name can hold a line break, and then look like one more open file.
+func TestVolSQLiteSetAmongFilesWithAnyName(t *testing.T) {
+	needPython3SQLite(t)
+	realCat, err := exec.LookPath("cat")
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(t.TempDir(), "n\nx .. -> ")
+	if err := os.Mkdir(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	named, err := os.Create(filepath.Join(dir, "y"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer named.Close()
+	shim := t.TempDir()
+	calls := filepath.Join(shim, "calls")
+	if err := os.WriteFile(filepath.Join(shim, "cat"), []byte(fmt.Sprintf("#!/bin/sh\nprintf '%%s\\n' \"$@\" >>%s\nexec %s \"$@\"\n", calls, realCat)), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	r := newSQLiteRig(t)
+	f := &volSQLiteFam{key: "x.db"}
+	f.m[0] = r.local("x.db", sqliteFixture(t, "wal-more.db"), "vc-guest")
+	f.h[0] = r.head("x.db", sqliteFixture(t, "wal.db"), "vc-head")
+	set, _, err := planSQLite(context.Background(), f, r.locals(), map[string]volSyncedFile{}, r.src())
+	if err != nil || set == nil {
+		t.Fatalf("plan: %v set=%v", err, set)
+	}
+	r.run([]*volSQLiteSet{set}, "PATH="+shim+string(os.PathListSeparator)+os.Getenv("PATH"), "PT_SQLITE_PATHSCAN=")
+	b, err := os.ReadFile(calls)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(b), fmt.Sprintf("/proc/%d/fdinfo/%d\n", os.Getpid(), named.Fd())) {
+		t.Error("the open file was not looked at")
+	}
+	if s := fmt.Sprintf("/proc/%d/fdinfo/..\n", os.Getpid()); strings.Contains(string(b), s) {
+		t.Errorf("a file's name had %q read", s)
 	}
 }
 
