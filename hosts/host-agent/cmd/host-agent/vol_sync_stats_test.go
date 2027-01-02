@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -251,6 +252,28 @@ func TestVolSyncAsksAgainAfterAFailedStatOfTheMount(t *testing.T) {
 				t.Errorf("the next sync says %v %q", r, msg)
 			}
 		})
+	}
+}
+
+// Two things that are no old stat: a guest whose clock began at 1970, and a
+// folder that stat cannot look at either.
+func TestVolSyncWithAStatThatIsFine(t *testing.T) {
+	const sbx = "sbx_finestat"
+	swapGuest(t, sbx, func([]volSwapReq) []string { return nil })
+	g := volGuestFS{sandboxID: sbx, root: t.TempDir()}
+	t.Setenv("ROOT", g.root)
+	back := guestStat(t, `for a; do :; done; [ "$a" != "$ROOT" ] || { echo "4096|2|directory|1970-01-01 00:00:00.000000000 +0000|1970-01-01 00:00:00.000000000 +0000"; exit; }; exec "$REAL" "$@"`)
+	if l, err := g.statAll(t.Context(), []string{"x"}); err != nil || l["x"].exists {
+		t.Errorf("a folder from 1970: %v, %v", l, err)
+	}
+	back()
+	file := filepath.Join(g.root, "file")
+	if err := os.WriteFile(file, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	g.root = filepath.Join(file, "data") // stat says ENOTDIR, as it would say EIO
+	if _, err := g.statAll(t.Context(), []string{"x"}); !errors.Is(err, errVolSyncStalled) {
+		t.Errorf("a folder that no one can look at: %v, want the sync put off", err)
 	}
 }
 

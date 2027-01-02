@@ -2038,7 +2038,7 @@ func (g volGuestFS) statAll(ctx context.Context, paths []string) (map[string]vol
 		}
 		if root := stats[len(part)]; root == "MISSING" {
 			return nil, fmt.Errorf("%w: guest stat: no answer for the mount's own folder", errVolSyncStalled)
-		} else if volParseLocal(root).ctimeNs == 0 {
+		} else if volParseLocal(root).cline == "" {
 			return nil, errVolGuestStat
 		}
 		for j, p := range part {
