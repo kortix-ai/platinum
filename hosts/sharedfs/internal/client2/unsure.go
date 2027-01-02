@@ -23,7 +23,8 @@ package client2
 //
 // When no program here has the file open for writing any more, the service is only
 // asked, and does not do it now (onlyIfDone): its close has failed, and another
-// mount may have saved the file since. The bytes stay unsaved here then.
+// mount may have saved the file since. The bytes stay unsaved here then
+// (lateclose.go).
 //
 // Programs go on writing meanwhile, a truncate waits. Under a lease the journal
 // does the same for the whole queue (lease.go), and an append has a request of
@@ -235,10 +236,18 @@ func (fd *fileData) asks() (ask, out bool) {
 	return ask, out
 }
 
-// onlyIfDone asks what became of the save req, and does nothing else. A request
+// lateCommit: metad does a request this long after its deadline at the latest (a
+// transaction's 5 s, and what its clock and ours differ).
+const lateCommit = 10 * time.Second
+
+// final is that time for a request that goes out at at.
+func (c *Client) final(at time.Time) time.Time { return at.Add(c.cfg.ReqTimeout + lateCommit) }
+
+// onlyIfDone asks what became of req, and does nothing else. A request
 // that metad has done is answered as it was then, whatever comes with its id now.
 // This one can not be done (no list has that name): ESTALE. But req may be done
-// later, until metad has ended what it began before the deadline (lateCommit).
+// later, until metad has ended what it began before the deadline (lateCommit). A save
+// does no harm then, the same bytes in the same place; an append is there twice.
 func onlyIfDone(req wire2.Req) wire2.Req {
 	return wire2.Req{Op: wire2.OPublish, Ino: req.Ino, ID: req.ID, First: req.First,
 		Size: 1, BaseRoot: "-", Patch: []wire2.PatchEnt{{}}}

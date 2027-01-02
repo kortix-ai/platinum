@@ -1,0 +1,106 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "db-wait-sampling",
+  "pr": 5654,
+  "commit": "0c3af6d898e31e864a20636fc773c5eae1f60c63",
+  "claim": "Default-off wait diagnostics captured 3 of 3 local five-second lock bursts; reads after each burst captured 0 of 3.",
+  "metrics": [
+    {
+      "name": "five-second lock bursts captured after burst versus during two-second sampling",
+      "unit": "bursts",
+      "before": 0,
+      "after": 3,
+      "n": 3,
+      "where": "local",
+      "source": "cd apps/api; DATABASE_URL=(owned localhost PostgreSQL16) bun-1.4.2 test src/dbWaitSampling.int.test.ts; real phase offsets0/900/1900ms; sampler-final-proof.log: after_burst_captures=0,captured_bursts=3"
+    },
+    {
+      "name": "aggregate server execution p50 from EXPLAIN ANALYZE",
+      "unit": "ms",
+      "after": 0.256,
+      "n": 10,
+      "where": "local",
+      "source": "cd apps/api; DATABASE_URL=(owned localhost PostgreSQL16) bun-1.4.2 test src/dbWaitSampling.int.test.ts; EXPLAIN (ANALYZE,FORMAT JSON) WAIT_SNAPSHOT_SQL; sampler-final-proof.log"
+    },
+    {
+      "name": "full diagnostic transaction tick p50",
+      "unit": "ms",
+      "after": 2.857195,
+      "n": 7,
+      "where": "local",
+      "source": "cd apps/api; DATABASE_URL=(owned localhost PostgreSQL16) bun-1.4.2 test src/dbWaitSampling.int.test.ts; performance.now around readWaitSnapshot; sampler-final-proof.log"
+    },
+    {
+      "name": "collector backends after real statement timeout and outer deadline recovery",
+      "unit": "backends",
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api; DATABASE_URL=(owned localhost PostgreSQL16) bun-1.4.2 test src/dbWaitSampling.int.test.ts; pg_stat_activity count for current process collector application name; sampler-final-proof.log"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/config.validate.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api; bun-1.4.2 test src/config.validate.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Copied only the new registry assertion onto clean origin/main17c9aa437afb: expected default0, received undefined;34pass/1fail. Restored source35pass/0fail. sampler-registry-red.log and sampler-config-tests.log."
+    },
+    {
+      "id": "apps/api/src/dbWaitSampling.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api; bun-1.4.2 test src/dbWaitSampling.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "apps/api/src/dbWaitSampling.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api; DATABASE_URL=(owned localhost PostgreSQL16) WAIT_TEST_UNPRIVILEGED_URL=(owned restricted local role) bun-1.4.2 test src/dbWaitSampling.int.test.ts",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_db_wait_sampling.py::admin.db_wait_sampling",
+      "kind": "giga",
+      "command": "GIGA_TARGETS=output/pr/targets.json python3 verify/giga/giga.py run --target local --check admin.db_wait_sampling --parallel 1 --out output/pr/giga-commit-enabled.jsonl",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "bench",
+      "commit": "0c3af6d898e31e864a20636fc773c5eae1f60c63",
+      "result": "pass",
+      "detail": "Owned local full CP git:0c3af6d898e3 and PostgreSQL16: Giga disabled/enabled each1pass0fail/error/skip; anonymous401, admin404off/200on,5fixed-aggregate samples,0sandboxes. Flag restored0. Real PG phase/timeout/permission tests4pass.",
+      "source": "output/pr/giga-commit-disabled.jsonl run20261231T211853-62c24d; output/pr/giga-commit-enabled.jsonl run20261231T211903-bcf09c; sampler-final-proof.log"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "Hosted Dev enabled diagnostics and pre-prod gate",
+      "why": "Scoped hosted Dev credential is org-owner, not admin. Actual local full CP/PG proves enabled behavior. No credential widening, Production activation, deployment or release workflow dispatch."
+    },
+    {
+      "what": "Production/provider overhead, visibility, retention and price",
+      "why": "Only owned local PG measured. No provider stats grant, paid tier or retention change. Existing operator verifies visibility and target overhead before activation; any spend needs actual provider quote and separate approval."
+    },
+    {
+      "what": "Eight Chromium environment files in full API unit suite",
+      "why": "All1147files ran:1139file passes/8failures. Identical8browser files fail on clean origin/main17c9aa437afb. Local browser build/extensions behavior differs; no tests weakened. Focused touched/config/collector tests pass."
+    },
+    {
+      "what": "Sub-two-second waits, client acquisition and ingress/network queues",
+      "why": "Point-in-time PostgreSQL stats cannot guarantee all bursts or attribute client-side waits. Event-loop delay, hidden roles, collector contention and leadership changes can miss evidence. This diagnostic is not a root-cause fix."
+    }
+  ],
+  "rollback": "Set flags.db_wait_sampling_until_ms to0 through existing audited admin API, or revert this PR. No schema migration, new pool slot, grant, storage or export. Production activation remains operator-owned.",
+  "links": [
+    "docs/internal/db-wait-sampling.md",
+    "https://github.com/kortix-ai/platinum/pull/5654",
+    "https://github.com/user-attachments/assets/aeb1a447-b76c-40dd-bb98-af1c1d3027da"
+  ]
+}

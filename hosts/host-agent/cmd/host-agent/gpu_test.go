@@ -454,9 +454,9 @@ func TestGPUSweepEndsATrackedVMThatIsGone(t *testing.T) {
 	})
 }
 
-// A hypervisor that answers recovery's probe and exits before the /proc scan is
-// not adopted: its entry would have no death-watcher and keep the GPU for good.
-func TestGPURecoverySkipsAVMThatExitedAfterItsProbe(t *testing.T) {
+// A hypervisor can answer recovery's probe and be gone before anybody looks at it
+// again. Whoever watches an adopted VM finds that, and its GPU does not stay with it.
+func TestGPUOfAVMThatExitedAfterItsProbeIsFree(t *testing.T) {
 	g := newGPUTree(t)
 	resetIPState(t)
 	g.device(gpuA, "0x030200", "1", "vfio-pci", "flr")
@@ -478,10 +478,10 @@ echo '{"state":"Running","config":{"net":[{"tap":"pt-tap-1","mac":"02:42:00:00:0
 	}
 	g.must(os.Remove(bin + "/ch-remote.asked"))
 	g.must(os.RemoveAll(g.root + "/proc/41"))
+	setBootRetrying("sbx_exits", true) // no report to a control plane
+	defer setBootRetrying("sbx_exits", false)
 	recoverRunningVMs()
-	if _, there := tracked("sbx_exits"); there {
-		t.Fatal("a VM that is gone was adopted")
-	}
+	waitGPU(t, "its VM untracked", func() bool { _, there := tracked("sbx_exits"); return !there })
 	reapLeakedGPUs()
 	waitGPU(t, "its GPU free", func() bool { return gpuStateOf(gpuA) == "free" })
 }

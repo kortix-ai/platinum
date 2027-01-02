@@ -795,6 +795,10 @@ func TestChunkCacheShared(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+	// One more, that looked in the cache just before the fetch ended.
+	if _, code, err := r.h.chunks.fetch(sha, ""); code != 200 || err != nil {
+		t.Errorf("fetch after the fetch: %d %v", code, err)
+	}
 	stored := int64(len(dedupe.Encode(data))) // metad compresses a bare body
 	if f := r.h.st.upFetchBytes.Load(); f != stored {
 		t.Fatalf("upstream fetched %d bytes for 32 readers, want one stored chunk (%d)", f, stored)

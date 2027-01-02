@@ -431,7 +431,11 @@ func (volCP) BlocksFlushedBatch(ctx context.Context, reports []vold.FlushedRepor
 	bodies := make([]any, len(reports))
 	shas := make([]int, len(reports))
 	for i, r := range reports {
-		bodies[i], shas[i] = flushedBody(r.CommitID, r.Shas), len(r.Shas)
+		body := flushedBody(r.CommitID, r.Shas)
+		if r.StoredBytes != nil {
+			body["storedBytes"] = *r.StoredBytes
+		}
+		bodies[i], shas[i] = body, len(r.Shas)
 	}
 	errs, err := volReports.doMany(ctx, volReportFlushed, bodies, shas, 0)
 	if !errors.Is(err, errVolReportsGone) {

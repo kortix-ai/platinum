@@ -136,10 +136,6 @@ type mflight struct {
 	asked  bool          // one was refused: from now on it is only asked for
 }
 
-// lateCommit: metad does a save this long after its deadline at the latest (a
-// transaction's 5 s, and what its clock and ours differ).
-const lateCommit = 10 * time.Second
-
 // mergeDepth: merge publishes of one file out at once from this mount
 // (metad runs them in order; the next one's bytes travel while the one
 // before merges).
@@ -308,6 +304,9 @@ func (fd *fileData) fillAll() error {
 // ones. errMergeOff: metad refused merge publishes, nothing done (the caller
 // publishes the classic way). fd.mu held.
 func (fd *fileData) publishMerge() syscall.Errno {
+	if fd.c.pubFault() {
+		return syscall.EIO // as in publishOnce
+	}
 	start := fd.wseq
 	for {
 		var idx []int
@@ -581,7 +580,7 @@ func (fd *fileData) mergeSend(fl *mflight, hold bool) syscall.Errno {
 		fd.mergeCond.Broadcast()
 	}
 	if sent && !ask {
-		fl.final = at.Add(c.cfg.ReqTimeout + lateCommit)
+		fl.final = c.final(at)
 	}
 	if errno != 0 && fl.req.Tail > 0 && r != nil && r.Resent && errno != syscall.ENOENT && !forgot(r) && at.Before(fl.final) {
 		// Refused, or not done yet: an earlier copy may still be. Under another id

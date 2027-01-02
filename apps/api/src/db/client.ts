@@ -11,6 +11,7 @@ import { withReadOnlyRetry } from './readOnlyRetry';
 import { inRequestScope, withBackgroundWatch } from './backgroundStatements';
 import { egressOption, poolLabel } from './egressMeter';
 import { lostBackendOption } from './lostBackends';
+import { requestQueryObserver } from '../reliabilityMetrics';
 
 const DEFAULT_URL = 'postgres://platinum_admin:devpass_change_me@127.0.0.1:5432/platinum';
 export const url = process.env.DATABASE_URL ?? DEFAULT_URL;
@@ -387,6 +388,7 @@ function stallOverflowClient(): ReturnType<typeof postgres> | null {
     stallOverflowSql = withAcquireDeadline(postgres(url, {
       ...baseOpts,
       ...egressOption('overflow'),
+      queryObserver: requestQueryObserver('overflow', inRequestScope),
       ...lostBackendOption(name),
       idle_timeout: 5,
       max_lifetime: 60,
@@ -402,6 +404,7 @@ export const sql = laneRouted(withReadOnlyRetry(withBackgroundWatch(withPrepared
   ...baseOpts,
   ...warmOptsFor('cp', dbPrepare),
   ...egressOption('req'),
+  queryObserver: requestQueryObserver('request', inRequestScope),
   ...lostBackendOption(`platinum-cp-${process.pid}`),
   max_lifetime: (() => requestLifetimeS() ?? baseOpts.max_lifetime) as unknown as number, // the driver's types say number; its timer() takes a function too
   max: poolMax,

@@ -36,7 +36,7 @@
 import { and, asc, desc, eq, getTableColumns, inArray, isNotNull, isNull, lte, ne, notInArray, or, sql, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { appAuthority } from '../appDomain';
-import { NO_LOGIN_HOST, NO_OWN_STORE_HOST, NO_RAILPACK_HOST, NO_ROOM_HOST } from '../buildRetry';
+import { LOGIN_WANTED, NO_LOGIN_HOST, NO_OWN_STORE_HOST, NO_RAILPACK_HOST, NO_ROOM_HOST } from '../buildRetry';
 import { appsEnabled, cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
@@ -47,12 +47,12 @@ import { AppGone, DRAIN_MS, RestoreRefused, act, WAITS_FOR_VOLUMES, hasVolumes, 
 import { appRouteChanged } from '../previewRouteCache';
 import { releaseSecrets } from './env';
 import { tellDeployEnded } from './deployWebhooks';
-import { LOGIN_HINT } from './imageLogin';
+import { LOGIN_COMMAND, LOGIN_HINT } from './imageLogin';
 import { healthOf, type Health } from './health';
 import { exposedPort, takesPort } from './expose';
 import { listensInstead, notListening } from './listening';
 import { platformLine, type Why } from './platformLines';
-import { NOT_SHOWN, appendLog, endedLog, followBuildLog, headBytes, logHas, readLog, releaseLogText, saveAppLog, storable, type Ran, type Tx } from './log';
+import { HEALTH_LOG_MAX, NOT_SHOWN, appendLog, endedLog, followBuildLog, headBytes, logHas, readLog, releaseLogText, saveAppLog, storable, type Ran, type Tx } from './log';
 import { LIMITS, releaseCmdMs, startMs } from './limits';
 import { NotYet, Refused, VmNotWanted, platform, type Platform, type ReleaseCmdEnd } from './platform';
 import { PREVIEWS, dropPullRequests } from './previews';
@@ -63,7 +63,7 @@ import { ACTIVE, PENDING, endedSteps, passes, refreshAppState, replicasOf, resto
 import { backoffMs, HEALTH, markLive } from './monitor';
 import { NoSiteStorage, removeSite, sweepSites } from './siteStore';
 import { ReleaseLost, SiteUploadError, SiteUploadMissing, UnpackTooLong, sweepUploads, unpackSite } from './siteUpload';
-import { drain, drainsOf, layOut, orphansOf, replaceVm, repoint, rowsOf, setVm, vmsOf, withVms, type VmRow } from './vms';
+import { drain, drainsOf, keptApart, layOut, orphansOf, replaceVm, repoint, rowsOf, setVm, vmsOf, withVms, type VmRow } from './vms';
 import { GUEST_AWAIT_CAP, recordGuestCaps } from '../vol/mounts';
 
 export const TUNING = {
@@ -499,6 +499,13 @@ async function build(c: Claim, app: AppRow): Promise<Next> {
   if (noHost) {
     return end(c, 'failed', { code: 'build_failed', message: `no host ${noHost} this build right now`, hint: 'Nothing is wrong with the app. Deploy again in a few minutes.' }, close);
   }
+  const src = c.d.source;
+  if (why && src.kind === 'image' && !src.username && LOGIN_WANTED.test(b.logs)) {
+    return end(c, 'failed', {
+      code: 'build_failed', message: `the registry asks for a login for ${src.image}`,
+      hint: `Save one in the app's settings, or ${LOGIN_COMMAND}. If the image is public, check its name.`,
+    }, close);
+  }
   return end(c, 'failed', {
     code: 'build_failed',
     message: b.state === 'gone' ? 'the build was deleted before it finished' : why ?? `the build failed ${NOT_SHOWN.trim()}`,
@@ -746,7 +753,8 @@ export function platformSaid(printed: string): string | null {
 }
 
 /** `printed`: what the app itself said, for the release's log. `why`: what the app's own log says, if that is more than the code. */
-type Failure = { code: DeployErrorCode; message: string; hint?: string | null; printed?: string; why?: Why; listensOn?: number };
+/** `printed`: by the app. `asked`: the health command that failed it, with what that printed. */
+type Failure = { code: DeployErrorCode; message: string; hint?: string | null; printed?: string; asked?: Ran; why?: Why; listensOn?: number };
 /** One VM after a look at it: what it came to, with the time it has `left` to pass its health check, or why it will not serve. */
 type Look = { v: VmRow; left?: number } | { v: VmRow; failed: Failure };
 /**
@@ -772,11 +780,14 @@ async function besideItsVm(d: DeploymentRow, app: AppRow): Promise<boolean> {
     && !!app.currentSandboxId && (await on.vmState(app.currentSandboxId)).state !== 'gone';
 }
 
+/** Of a release whose VMs were to run on different hosts, one of which did not start its VM. The next has no such wish (vms.ts keptApart). */
+const NOT_APART = 'The VMs of this release were to run on different hosts, and one of them did not start there. Deploy again: the next release starts its VMs on the host that has its image, where that has room.';
+
 /**
- * One step of one VM: make it, see that it runs, ask it for its health path.
+ * One step of one VM: make it, see that it runs, ask it for its health path. `of`: how many VMs its release has.
  * Throws what makes it impossible now (NotYet), or for good (Refused).
  */
-async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow): Promise<Look> {
+async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow, of: number): Promise<Look> {
   // Since this began: for a try that had to wait for its turn, since that came.
   const spent = () => Date.now() - Math.max(v.stateAt.getTime(), v.nextRestartAt?.getTime() ?? 0);
   const to = async (patch: Parameters<typeof setVm>[1]) => { const n = await setVm(v, patch); if (!n) throw new VmNotWanted(); return n; };
@@ -789,7 +800,7 @@ async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow): Pro
       if (!waits && late() && c.d.errorMessage) return refused(c.d.errorMessage);
       let sandboxId: string;
       await pause('vm:asked', c.d);
-      try { sandboxId = await on.createVm(app, c.d, cfg, v); }
+      try { sandboxId = await on.createVm(app, c.d, cfg, v, await keptApart(app, c.d, v, of, HEALTH.maxRecoveries)); }
       catch (e) {
         if (e instanceof NotYet && waits) throw late() ? new NotYet(e.message, Math.max(e.retryMs, TUNING.roomMs)) : e;
         if (e instanceof NotYet && late()) return refused(e.message);
@@ -803,7 +814,8 @@ async function advance(c: Claim, app: AppRow, cfg: ReleaseConfig, v: VmRow): Pro
     const vm = await on.vmState(v.sandboxId!);
     if (vm.state === 'running') return { v: await to({ state: 'checking' }) };
     if (late() || !['provisioning', 'starting'].includes(vm.state)) {
-      return { v, failed: { code: 'boot_failed', message: vm.error || (late() ? 'the VM did not start in time' : `the VM ended as ${vm.state}`) } };
+      return { v, failed: { code: 'boot_failed', message: vm.error || (late() ? 'the VM did not start in time' : `the VM ended as ${vm.state}`),
+        ...(c.d.status !== 'live' && await keptApart(app, c.d, v, of, HEALTH.maxRecoveries) ? { hint: NOT_APART } : {}) } };
     }
     return { v };
   }
@@ -842,10 +854,11 @@ async function checkInside(c: Claim, v: VmRow, health: Exclude<Health, { by: 'ht
   const left = leftMs();
   if (seen.is !== 'ended' && left > 0) return { v, left };
   const printed = await on.appLog(v.sandboxId!);
+  const asked = health.by === 'cmd' && seen.is === 'cmd_failed' ? { asked: { cmd: health.cmd, stdout: '', stderr: '', ...seen.printed, how: seen.detail } } : {};
   const hint = seen.is === 'ended' ? 'It has to keep running, in the foreground: a program that puts itself in the background counts as ended. What it printed is below the build log.'
-    : seen.is === 'unreachable' ? 'Deploy again in a few minutes.' : "The app's own log is below the build log.";
+    : seen.is === 'unreachable' ? 'Deploy again in a few minutes.' : seen.is === 'cmd_failed' ? "How the health command went is at the end of the build log, and the app's own log below it." : "The app's own log is below the build log.";
   return { v, failed: { code: 'health_failed', message: seen.is === 'unreachable' ? `the app could not be checked (${seen.detail})` : seen.detail,
-    hint: [platformSaid(printed), hint].filter(Boolean).join(' '), printed, ...(seen.is === 'unreachable' || seen.is === 'ended' ? { why: seen.is } : {}) } };
+    hint: [platformSaid(printed), hint].filter(Boolean).join(' '), printed, ...asked, ...(seen.is === 'unreachable' || seen.is === 'ended' ? { why: seen.is } : {}) } };
 }
 
 const NOT_WAITING: Failure = {
@@ -894,14 +907,17 @@ async function bringUp(c: Claim, app: AppRow): Promise<Next> {
   await pause('boot:begun', c.d);
   const rows = await withVms(app.id, async (tx, a) => layOut(tx, a, await c.hold(tx), TUNING.drainMs));
   if (!rows) throw new NotOurs();
-  const looks = await Promise.allSettled(rows.map((v) => advance(c, app, cfg, v)));
+  const looks = await Promise.allSettled(rows.map((v) => advance(c, app, cfg, v, rows.length)));
   const thrown = looks.flatMap((l) => (l.status === 'rejected' ? [l.reason] : []));
   const done = looks.flatMap((l) => (l.status === 'fulfilled' ? [l.value] : []));
   if (thrown.some((e) => e instanceof VmNotWanted)) throw new NotOurs();
   const failed = done.find((l) => 'failed' in l);
   if (failed && 'failed' in failed) {
-    const { printed, ...why } = failed.failed;
-    return end(c, 'failed', why, printed === undefined ? undefined : (tx) => saveAppLog(tx, c.d.id, printed, releaseSecrets(c.d)));
+    const { printed, asked, ...why } = failed.failed;
+    return end(c, 'failed', why, async (tx) => {
+      if (asked) await appendLog(tx, c.d.id, releaseLogText(asked, releaseSecrets(c.d), 'health', HEALTH_LOG_MAX));
+      if (printed !== undefined) await saveAppLog(tx, c.d.id, printed, releaseSecrets(c.d));
+    });
   }
   if (thrown.length) throw thrown.find((e) => e instanceof Refused) ?? thrown.find((e) => !(e instanceof NotYet)) ?? thrown[0];
   if (c.d.status === 'booting') {
@@ -1026,7 +1042,7 @@ async function tend(c: Claim, app: AppRow): Promise<Next> {
     if (v.nextRestartAt && !v.sandboxId && v.nextRestartAt.getTime() > now) return void wait.push(v.nextRestartAt.getTime() - now);
     if (!v.sandboxId && free-- < 1) return; // the ones that hold a place are looked at again
     let look: Look;
-    try { look = await advance(c, app, cfg, v); }
+    try { look = await advance(c, app, cfg, v, own.length); }
     catch (e) {
       if (e instanceof VmNotWanted) return void wait.push(TUNING.pollMs);
       if (e instanceof NotYet) { await setVm(v, { error: storable(e.message, c.d) }); return void wait.push(e.retryMs); }
@@ -1084,6 +1100,7 @@ async function serve(c: Claim, v: VmRow): Promise<boolean> {
  */
 async function again(c: Claim, v: VmRow, failed: Failure): Promise<number> {
   const why = storable(failed.message, c.d), ms = backoffMs(v.restarts);
+  // `unhealthy`: it goes where any sandbox would (vms.ts keptApart).
   const next = { restarts: Math.min(v.restarts + 1, HEALTH.maxRecoveries - (failed.why === 'unreachable' ? 1 : 0)), nextRestartAt: new Date(Date.now() + ms), error: why, health: 'unhealthy' as const, detail: why, unhealthySince: v.unhealthySince ?? new Date() };
   const done = await withVms(v.appId, async (tx) => {
     await c.hold(tx);
@@ -1181,7 +1198,7 @@ const ERROR_MAX = 500;
  * End the release without it going live, and add the last of its log (`also`, or
  * `ran`: how its release command ended). It stays due until it holds nothing.
  */
-async function end(c: Claim, status: 'failed' | 'cancelled' | 'superseded', e: Omit<Failure, 'printed'> | null, also?: (tx: Tx) => Promise<void>, ran?: Ran): Promise<Next> {
+async function end(c: Claim, status: 'failed' | 'cancelled' | 'superseded', e: Omit<Failure, 'printed' | 'asked'> | null, also?: (tx: Tx) => Promise<void>, ran?: Ran): Promise<Next> {
   const running = c.d.steps.find((s) => s.status === 'running')?.name ?? null;
   // Whatever said it: a build, a VM, a refusal, or the app's own health path in it.
   const said = e && { message: headBytes(storable(e.message, c.d), ERROR_MAX), hint: e.hint ? storable(e.hint, c.d) : null };

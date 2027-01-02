@@ -444,7 +444,9 @@ func (tr *truth) run(steps []step) (reqs []int, err error) {
 		w.c.settle(r.Stamp) // it has heard of the file before it does anything
 		w.fd, _ = w.c.file(tr.ino)
 		if tr.open {
+			w.fd.mu.Lock() // the mount looks at its files meanwhile
 			w.fd.writers = 1
+			w.fd.mu.Unlock()
 		}
 		w.fd.observe(r.Inode)
 	}
@@ -580,8 +582,9 @@ func (tr *truth) step(i int, s step) (int, error) {
 		size = int64(len(v))
 	}
 	w.fd.mu.Lock()
+	w.fd.unkFinal = time.Time{} // no request of an earlier step is still under way
 	for _, fl := range w.fd.flights {
-		fl.final = time.Time{} // no request of an earlier step is still under way
+		fl.final = time.Time{}
 	}
 	w.fd.mu.Unlock()
 	w.l.begin(s.failAt, s.refused)

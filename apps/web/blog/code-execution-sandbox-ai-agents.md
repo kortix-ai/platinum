@@ -59,7 +59,7 @@ None of them replaces credential scoping or network policy. See [Docker security
 | Stop, then start disk-only | Files only |
 | [Fork or clone](/docs/snapshots) | The disk, in a new sandbox that boots fresh |
 
-Check `memory_saved` on a waited stop and `restore` on a start that reaches `running` ([lifecycle reference](/docs/sandboxes-lifecycle)). Continue saved processes only with `restore: "memory"`; reinitialize them on `"disk_only"`, even if stop reported success. A fork cannot undo an external API call.
+Check `memory_saved` on a waited stop and `restore` on a start that reaches `running` ([lifecycle reference](/docs/sandboxes-lifecycle)). Continue saved processes only with `restore: "memory"`; reinitialize them on `"disk_only"`, even if stop reported success. A fork cannot undo an external API call. Python variables are a separate layer: see [code interpreter state](/blog/code-interpreter-state). To pass files between sandboxes, compare [shared volumes](/blog/shared-volume-agent-sandboxes).
 
 ## Run agent code with the SDK
 
