@@ -528,6 +528,10 @@ func (fd *fileData) mergeSend(fl *mflight, hold bool) syscall.Errno {
 	if fl.req.ID == 0 {
 		fl.req.ID, fl.req.First = c.k.nextID.Add(1), c.knownHead()
 	}
+	req, ask := fl.req, fd.writers == 0 && fl.tries > 0
+	if ask {
+		req = onlyIfDone(req)
+	}
 	if !hold {
 		fd.mu.Unlock()
 	}
@@ -542,7 +546,7 @@ func (fd *fileData) mergeSend(fl *mflight, hold bool) syscall.Errno {
 	if errno == 0 {
 		done, e := c.shared(c.parentOf(fd.ino), fd.ino)
 		if errno = e; e == 0 {
-			r, errno = c.call(fl.req)
+			r, errno = c.call(req)
 			done()
 			sent = true
 		}
@@ -586,6 +590,9 @@ func (fd *fileData) mergeSend(fl *mflight, hold bool) syscall.Errno {
 		}
 		if errno == syscall.ENOENT && r != nil {
 			return fd.dropGone(r)
+		}
+		if errno == syscall.ESTALE && ask { // it was never done
+			return 0
 		}
 		c.logf("publish ino=%d size=%d (merge): errno %d %s", fd.ino, fd.size, errno, detail(r))
 		return errno
