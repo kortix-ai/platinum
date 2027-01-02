@@ -348,8 +348,7 @@ async function step(c: Claim): Promise<Next> {
   }
   // A control plane from before the refusal in begin took it off the queue to build it again. Not once the app runs it:
   // that switch is finished. One that was only announced (switching_at) has moved nothing yet.
-  const made = stepOf(c.d, 'build')?.status;
-  if (c.d.restoreOf && (ACTIVE as string[]).includes(c.d.status) && app.currentDeploymentId !== c.d.id && (made === 'running' || made === 'done') && builtAgainDiffers(c.d, app)) return refuseRestore(c, app);
+  if ((ACTIVE as string[]).includes(c.d.status) && app.currentDeploymentId !== c.d.id && builtAgainDiffers(c.d, app) && await isBuiltAgain(c.d)) return refuseRestore(c, app);
   switch (c.d.status) {
     case 'queued': return begin(c, app);
     case 'building': return c.d.source.kind === 'static' || c.d.siteId ? unpack(c, app, c.d.source) : build(c, app);
@@ -365,6 +364,15 @@ async function ended(c: Claim, app: AppRow, rest: (c: Claim, app: AppRow) => Pro
   const told = await tellDeployEnded(c.d, app);
   const next = await rest(c, app);
   return told ? next : Math.min(next ?? TUNING.tellAgainMs, TUNING.tellAgainMs);
+}
+
+/** Whether this restore builds, or runs, another image than that of the release it goes back to. One that took over its VM, or has its image, does not. */
+async function isBuiltAgain(d: DeploymentRow): Promise<boolean> {
+  const build = stepOf(d, 'build')?.status;
+  if (!d.restoreOf || (build !== 'running' && build !== 'done')) return false;
+  if (!d.templateId) return true;
+  const [was] = await db.select({ templateId: appDeployments.templateId }).from(appDeployments).where(eq(appDeployments.id, d.restoreOf)).limit(1);
+  return was?.templateId !== d.templateId;
 }
 
 /** End a restore that would have to build its image again though that could bring other code (deploys.ts builtAgainDiffers). */
