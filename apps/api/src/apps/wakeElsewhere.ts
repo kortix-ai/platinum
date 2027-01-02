@@ -20,12 +20,15 @@ const wakes = new Map<string, Promise<boolean>>();
 
 /** Wake a sleeping app's VM on another host than its own. Whether it runs; a visitor who leaves is told at once that it does not, and the wake goes on for the others. */
 export function wakeElsewhere(id: string, visitor?: AbortSignal): Promise<boolean> {
+  if (visitor?.aborted) return Promise.resolve(false);
   const wake = wakes.get(id) ?? begin(id);
   if (!visitor) return wake;
-  return Promise.race([wake, new Promise<boolean>((up) => {
+  return new Promise<boolean>((up) => {
     const left = () => up(false);
-    if (visitor.aborted) left(); else visitor.addEventListener('abort', left, { once: true });
-  })]);
+    visitor.addEventListener('abort', left, { once: true });
+    // A connection can stay open for days after it.
+    void wake.then((ok) => { visitor.removeEventListener('abort', left); up(ok); });
+  });
 }
 
 function begin(id: string): Promise<boolean> {

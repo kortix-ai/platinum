@@ -277,7 +277,12 @@ describe('a visit to an app that sleeps on a host which will not start it again'
     await silent();
     try {
       await expect(openAppSocket(srv.port!, a.slug, { 'x-pt-activity': 'none' })).rejects.toThrow();
-      expect((await vmRow(a.vm)).state).toBe('stopped');
+      expect([(await vmRow(a.vm)).state, isShunned(a.vm, 8080)], 'it does not keep the next visitor away').toEqual(['stopped', false]);
+      // Nor does one who has left already.
+      const before = await claimed(a.vm);
+      expect(await (await import('./wakeElsewhere')).wakeElsewhere(a.vm, AbortSignal.abort())).toBe(false);
+      await Bun.sleep(300);
+      expect([(await vmRow(a.vm)).state, await claimed(a.vm)]).toEqual(['stopped', before]);
       await (await openAppSocket(srv.port!, a.slug)).echo('hello');
       expect(proxyWebSocketStats().active).toBe(1);
       expect(await vmRow(a.vm)).toMatchObject({ state: 'running', host_id: other });

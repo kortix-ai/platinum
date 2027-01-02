@@ -1400,7 +1400,8 @@ async function resolveUpgrade(req: Request, early?: EarlyRevocation, signal?: Ab
     if (signal?.aborted) return { kind: 'response', response: notFound('client-aborted', 499) };
     const answer = () => appVmGone('not-running');
     if (up) return resolveUpgrade(req, early, signal, visit, { appId: route.appAccess!.appId, orgId: route.orgId, dropAuthorization: access.dropAuthorization, answer, woken: true });
-    shun(route.sbxId);
+    // Nothing was tried for a connection that is no use of the app, so the next visitor's wake still comes here.
+    if (!plumbing) shun(route.sbxId);
     return { kind: 'response', response: answer() };
   }
 
