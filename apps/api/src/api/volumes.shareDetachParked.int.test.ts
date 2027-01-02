@@ -120,14 +120,16 @@ dbTest('a second detach of a share waits for the one that runs, whatever it says
   expect(await shareDetaches(sbx)).toHaveLength(1);
   expect((await mountRow(mountId)).state).toBe('unmounted');
 
-  // One that is over, on a mount that was not told (the control plane ended in between), ends it.
-  const over = await parkedShare(sfsHost, 'running', '/drives/over');
-  const cmd = `cmd_over_${over.mountId}`;
-  await pg`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, finished_at)
-           VALUES (${cmd}, ${sfsHost}, ${over.sbx}, 'volume.share.detach', ${pg.json({ sandboxId: over.sbx, attachmentId: over.mountId, mountPath: '/drives/over' })}, 'done', now())`;
-  await pg`UPDATE volume_mounts SET state = 'unmounting', command_id = ${cmd} WHERE id = ${over.mountId}`;
-  expect((await detach(over.sbx, '/drives/over')).status).toBe(200);
-  expect([(await mountRow(over.mountId)).state, (await shareDetaches(over.sbx)).length]).toEqual(['unmounted', 1]);
+  // One that is over, on a mount that was not told (the control plane ended in between), ends it; one that failed is sent again.
+  for (const [status, sent] of [['done', 1], ['failed', 2]] as const) {
+    const over = await parkedShare(sfsHost, 'running', '/drives/over');
+    const cmd = `cmd_over_${over.mountId}`;
+    await pg`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, result, finished_at)
+             VALUES (${cmd}, ${sfsHost}, ${over.sbx}, 'volume.share.detach', ${pg.json({ sandboxId: over.sbx, attachmentId: over.mountId, mountPath: '/drives/over' })}, ${status}, '{"code":"commit_failed"}', now())`;
+    await pg`UPDATE volume_mounts SET state = 'unmounting', command_id = ${cmd} WHERE id = ${over.mountId}`;
+    expect((await detach(over.sbx, '/drives/over')).status).toBe(200);
+    expect([(await mountRow(over.mountId)).state, (await shareDetaches(over.sbx)).length]).toEqual(['unmounted', sent]);
+  }
 }, 30_000);
 
 dbTest('a stopped sandbox\'s parked share ends at once: no guest has it', async () => {

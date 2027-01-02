@@ -41,7 +41,7 @@ const detach = async (sbx: string, path: string, query = '') => app.request(`/v1
 // with `unmountFailure` (then clears it) and completes later ones. Each
 // completion goes through onVolCommandComplete, as the real one does.
 let hostRunning = true;
-type Failure = { code: string; message: string; holders?: { pid: number; comm: string }[] };
+type Failure = { code: string; message: string; holders?: { pid: number; comm: string }[]; unmounted?: true };
 let unmountFailure = null as Failure | null;
 let completionLagMs = 0;
 // The host works on every volume.unmount for as long as this is set.
@@ -59,7 +59,7 @@ const hostLoop = (async () => {
         const fail: Failure | null = unmountFailure as Failure | null;
         unmountFailure = null;
         const body = fail
-          ? { status: 'failed' as const, result: { code: fail.code, retryable: true, holders: fail.holders ?? null }, errorMessage: fail.message }
+          ? { status: 'failed' as const, result: { code: fail.code, retryable: true, holders: fail.holders ?? null, ...(fail.unmounted ? { unmounted: true } : {}) }, errorMessage: fail.message }
           : { status: 'done' as const, result: { finalCommit } };
         await pg`UPDATE host_commands SET status = ${body.status}, result = ${pg.json(body.result)},
                    error_message = ${fail?.message ?? null}, finished_at = now() WHERE id = ${u.id}`;
@@ -172,7 +172,7 @@ dbTest('a second detach waits for the one that runs, and both answers name its c
   }
 }, 30_000);
 
-/** Detaches that come at once: all have read the mount by the time the first of them may change it. */
+/** Detaches that come at once: all have read the mount by the time the first of them may change it, and `meanwhile` happens. */
 async function atOnce(sbx: string, path: string, mountId: string, queries: readonly string[], meanwhile?: (tx: any) => Promise<unknown>): Promise<Response[]> {
   let answers!: Promise<Response[]>;
   await pg.begin(async (tx: any) => {
@@ -199,7 +199,7 @@ dbTest('a mount that another boot or another host has by the time it may be deta
 }, 30_000);
 
 /** A detach that its host has ended, and the control plane that took the answer ended before it wrote that to the mount. */
-async function untoldDetach(sbx: string, mountId: string, status: 'done' | 'failed', result: Record<string, unknown>, commit = true) {
+async function untoldDetach(sbx: string, mountId: string, status: 'done' | 'failed' | 'in_progress', result: Record<string, unknown>, commit = true) {
   const cmd = `cmd_untold_${mountId}`;
   await pg`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, result, finished_at)
            VALUES (${cmd}, ${hostId}, ${sbx}, 'volume.unmount', ${pg.json({ sandboxId: sbx, mountId, commit })}, ${status}, ${pg.json(result as any)}, now())`;
@@ -255,6 +255,93 @@ dbTest('a detach asked again, as a 503 says, goes to the host again', async () =
   expect([(await mountRow(stopped.mountId)).state, await unmountsOf(stopped.sbx)]).toEqual(['unmounted', 1]);
 }, 30_000);
 
+// The guest has unmounted the volume, and its disk is still in the VM. Stopped or moved
+// since, the sandbox has no say in it: the host that has the disk is asked.
+const HALF = { code: 'volume_unavailable', unmounted: true, message: 'the volume\'s disk is still in the VM, the detach is not finished' } as const;
+
+dbTest('a detach that is half done says so, and asked again it goes on', async () => {
+  const { sbx, mountId } = await mountedSandbox('/drives/half');
+  const since = async () => String((await pg`SELECT updated_at::text AS t FROM volume_mounts WHERE id = ${mountId}`)[0].t);
+  let began = null as string | null;
+  unmountFailure = HALF;
+  for (const [on, state] of [[hostId, 'running'], [hostId, 'running'], [hostId, 'stopping'], [null, 'stopped']] as const) {
+    await pg`UPDATE sandboxes SET host_id = ${on}, state = ${state} WHERE id = ${sbx}`;
+    const r = await detach(sbx, '/drives/half');
+    expect(r.status, state).toBe(503);
+    expect(await r.json()).toMatchObject({ code: 'unavailable', retryable: true, error: expect.stringContaining('its host has not released the disk yet') });
+    expect(await codeOf(await detach(sbx, '/drives/half', DROP))).toEqual([409, 'detach_in_progress']);
+    expect(await mountRow(mountId)).toEqual({ state: 'unmounting', unmounted_at: null });
+    // How long it takes stays to be seen.
+    expect(await since()).toBe(began ??= await since());
+    // Next time the guest stands still, and the host says that it changed nothing.
+    unmountFailure = { code: 'guest_unavailable', message: 'guest unmount: guest vsock unreachable after 3s: EOF; the detach changed nothing' };
+  }
+  unmountFailure = null;
+  expect((await detach(sbx, '/drives/half')).status).toBe(200);
+  expect(await unmountsOf(sbx)).toBe(5);
+  expect((await mountRow(mountId)).state).toBe('unmounted');
+  // What one of them throws away, a later one does not save.
+  const drop = await mountedSandbox('/drives/halfdrop');
+  unmountFailure = HALF;
+  expect((await detach(drop.sbx, '/drives/halfdrop', DROP)).status).toBe(503);
+  expect(await codeOf(await detach(drop.sbx, '/drives/halfdrop'))).toEqual([409, 'detach_in_progress']);
+  expect((await detach(drop.sbx, '/drives/halfdrop', DROP)).status).toBe(200);
+  expect(await pg`SELECT payload->'commit' AS save FROM host_commands WHERE sandbox_id = ${drop.sbx} AND op = 'volume.unmount'`).toMatchObject([{ save: false }, { save: false }]);
+}, 30_000);
+
+dbTest('a detach that turns out half done, or unsaved, by the time it is asked again is asked of its host, also once the sandbox has stopped', async () => {
+  for (const state of ['running', 'stopped']) {
+    const path = `/drives/halfsoon-${state}`;
+    const soon = await twoDetaches(path, SAVE, state);
+    const again = atOnce(soon.sbx, path, soon.mountId, [SAVE, SAVE], (tx) => tx`UPDATE host_commands SET status = 'failed', finished_at = now(),
+      result = '{"code":"volume_unavailable","retryable":true,"unmounted":true}' WHERE sandbox_id = ${soon.sbx} AND op = 'volume.unmount'`);
+    for (const until = Date.now() + 5_000; await unmountsOf(soon.sbx) < 2 && Date.now() < until;) await Bun.sleep(10);
+    expect((await soon.answers()).map((r) => r.status), state).toEqual([503, 503]);
+    expect((await again).map((r) => r.status), state).toEqual([200, 200]);
+    expect(await pg`SELECT payload->'unmounted' AS half FROM host_commands WHERE sandbox_id = ${soon.sbx} AND op = 'volume.unmount' ORDER BY created_at`)
+      .toMatchObject([{ half: null }, { half: true }]);
+  }
+  const unsaved = await mountedSandbox('/drives/unsaved');
+  await untoldDetach(unsaved.sbx, unsaved.mountId, 'failed', { code: 'commit_failed', retryable: true });
+  await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${unsaved.sbx}`;
+  expect(await codeOf(await detach(unsaved.sbx, '/drives/unsaved', DROP))).toEqual([409, 'detach_in_progress']);
+  expect((await detach(unsaved.sbx, '/drives/unsaved')).status).toBe(200);
+  expect([(await mountRow(unsaved.mountId)).state, await unmountsOf(unsaved.sbx)]).toEqual(['unmounted', 2]);
+}, 30_000);
+
+dbTest('a half done detach whose host has stopped answering is neither ended nor sent, and goes on once the host is back', async () => {
+  const { HOST_LOST_ERROR } = await import('../vol/mounts');
+  const { sbx, mountId } = await mountedSandbox('/drives/away');
+  await untoldDetach(sbx, mountId, 'failed', { code: 'volume_unavailable', retryable: true, unmounted: true });
+  try {
+    for (const [host, state] of [['lost', 'unmounting'], ['lost', 'lost'], ['gone', 'lost']]) {
+      await pg`UPDATE hosts SET state = ${host!} WHERE id = ${hostId}`;
+      await pg`UPDATE volume_mounts SET state = ${state!}, error = ${HOST_LOST_ERROR} WHERE id = ${mountId}`;
+      const r = await detach(sbx, '/drives/away');
+      expect([r.status, await r.json()]).toMatchObject([503, { code: 'unavailable', retryable: true, error: expect.stringContaining('has stopped answering') }]);
+      expect(await codeOf(await detach(sbx, '/drives/away', DROP))).toEqual([409, 'detach_in_progress']);
+      expect(await mountRow(mountId)).toEqual({ state, unmounted_at: null });
+    }
+    expect(await unmountsOf(sbx)).toBe(1);
+  } finally { await pg`UPDATE hosts SET state = 'ready' WHERE id = ${hostId}`; }
+  await pg`UPDATE sandboxes SET state = 'stopped' WHERE id = ${sbx}`;
+  unmountsRun = true;
+  const asked = detach(sbx, '/drives/away');
+  while (await unmountsOf(sbx) < 2) await Bun.sleep(10);
+  expect(await pg`SELECT state, error FROM volume_mounts WHERE id = ${mountId}`).toMatchObject([{ state: 'unmounting', error: expect.stringContaining('its host has not released the disk yet') }]);
+  unmountsRun = false;
+  expect((await asked).status).toBe(200);
+  expect([(await mountRow(mountId)).state, await unmountsOf(sbx)]).toEqual(['unmounted', 2]);
+  // Any other lost mount ends at once, as ever: no host owes an answer.
+  for (const [error, status, unmounted] of [[HOST_LOST_ERROR, 'failed', false], [HOST_LOST_ERROR, 'in_progress', false], ['its host restarted without it', 'failed', true]] as const) {
+    const gone = await mountedSandbox('/drives/gone');
+    await untoldDetach(gone.sbx, gone.mountId, status, { code: 'volume_unavailable', retryable: true, unmounted });
+    await pg`UPDATE volume_mounts SET state = 'lost', error = ${error} WHERE id = ${gone.mountId}`;
+    expect((await detach(gone.sbx, '/drives/gone')).status).toBe(200);
+    expect([(await mountRow(gone.mountId)).state, await unmountsOf(gone.sbx)]).toEqual(['unmounted', 1]);
+  }
+}, 30_000);
+
 dbTest('of two first detaches that come at once one is sent, and the other waits for it or is refused', async () => {
   const waits = await mountedSandbox('/drives/both');
   expect((await atOnce(waits.sbx, '/drives/both', waits.mountId, [SAVE, SAVE])).map((r) => r.status)).toEqual([200, 200]);
@@ -289,7 +376,7 @@ dbTest('the same failure answered as commit_failed parks the mount, and the retr
   unmountFailure = { code: 'commit_failed', message: 'guest vsock unreachable after 3s: EOF' };
   completionLagMs = 300;   // the 503 must wait for the parking, not race it
   try {
-    expect((await detach(sbx, '/drives/parked')).status).toBe(503);
+    expect(await codeOf(await detach(sbx, '/drives/parked'))).toEqual([503, 'commit_failed']);
   } finally {
     completionLagMs = 0;
   }

@@ -42,6 +42,15 @@ export const DEVICE_HELD_STATES = ['mounted', 'pending', 'pulling', 'unmounting'
 export const HOST_LOSABLE_STATES = LIVE_MOUNT_STATES.filter((s) => s !== 'unflushed') as readonly MountState[];
 
 /**
+ * Why markHostMountsLost marked a row lost. Only such a row (or one marked
+ * before it said so, error null) comes back to mounted when its host lists
+ * it again with the sandbox still running there (hostVolSave): every other
+ * lost row (its host restarted, its replica or fast-acked data was lost)
+ * names what was lost, and stays lost.
+ */
+export const HOST_LOST_ERROR = 'its host stopped answering; the mount is lost unless the host comes back with it';
+
+/**
  * The moves a writer may make. A self-move is a re-point or a refresh of the
  * same state (a pending row re-pointed again, a mounted report of a mounted
  * row). 'unmounted' ends the row; a 'failed' row ends too unless it is a held
@@ -52,7 +61,8 @@ export const MOUNT_TRANSITIONS: Readonly<Record<MountState, readonly MountState[
   mounted: ['pending', 'mounted', 'pulling', 'unmounting', 'unmounted', 'unflushed', 'parked', 'lost', 'failed'],
   pulling: ['pending', 'mounted', 'unmounting', 'unmounted', 'unflushed', 'parked', 'lost', 'failed'],
   unmounting: ['mounted', 'unmounting', 'unmounted', 'unflushed', 'parked', 'lost', 'failed'],
-  unflushed: ['pending', 'mounted', 'unflushed', 'unmounted', 'parked', 'lost', 'failed'],
+  // unflushed -> unmounting: its save landed after all, during its detach.
+  unflushed: ['pending', 'mounted', 'unmounting', 'unflushed', 'unmounted', 'parked', 'lost', 'failed'],
   // parked -> unmounting: the detach of a shared-volume attachment a running
   // guest got back from its start (api/volumes.ts parkedShareInGuest).
   parked: ['pending', 'mounted', 'unmounting', 'unmounted', 'unflushed', 'parked', 'lost', 'failed'],
@@ -83,27 +93,32 @@ export async function detachOf(ex: Tx, commandId: string | null): Promise<Pick<t
 }
 
 /**
- * A detach is half done when the guest has unmounted the volume and its disk
- * is not out of the VM yet: a guest that stands still does not let go of one.
- * The host says so in the result of its volume.unmount, and each resend
- * carries it on in its payload: what the host answers next ("the guest did not
- * answer, nothing changed") does not know of it. Such a mount serves nothing
- * and its disk is open: neither mounted again nor ended, it stays 'unmounting'
- * and is sent again until its host answers that the disk is closed, and whether
- * all of it is saved (a final commit that failed leaves it unflushed). Nothing
+ * A detach is half done once the guest has unmounted the volume and the rest is
+ * its host's alone: the disk is not out of the VM yet (a guest that stands still
+ * does not let go of one), or the last save failed. The host says so in the
+ * result of its volume.unmount, and each resend carries it on in its payload:
+ * what the host answers next ("the guest did not answer, nothing changed") does
+ * not know of it. Such a mount serves nothing, and only its host knows whether
+ * all of it is saved. So it is sent again until that host answers that the disk
+ * is closed: saved, and the mount ends, or not, and it is unflushed. Nothing
  * else ends it, parks it or mounts it again: not a stop of the sandbox, which
- * only ends what it waited for, nor a start, a delete or a move.
+ * only ends what the detach waited for, nor a start, a delete or a move, nor
+ * what the host reports meanwhile of a mount that is still open. Lost with its
+ * host, it waits for that one to come back, or until the host is given up
+ * (mounts.ts endSoleMountsOnLostHosts).
  */
-export function detachHalfDone(cmd: { payload: unknown; result: unknown }): boolean {
+export function detachHalfDone(cmd: { op: string; payload: unknown; result: unknown }): boolean {
   const r = cmd.result as any;
-  return r?.code !== 'commit_failed' && (r?.unmounted === true || (cmd.payload as any)?.unmounted === true);
+  return cmd.op === 'volume.unmount' && (r?.unmounted === true || r?.code === 'commit_failed' || (cmd.payload as any)?.unmounted === true);
 }
 export const DETACH_HALF_DONE = 'the volume is unmounted in the sandbox, but its host has not released the disk yet; the detach is retried by itself';
 /** The same in SQL, of the detach that the mount row `m` (its name in the query) was last sent: one look by its key, whatever the plan around it. */
-export const detachIsHalfDone = (m = 'm') => sql.raw(`COALESCE((SELECT 'true' IN (d.payload->>'unmounted', d.result->>'unmounted')
+export const detachIsHalfDone = (m = 'm') => sql.raw(`COALESCE((SELECT d.op = 'volume.unmount'
+    AND ('true' IN (d.payload->>'unmounted', d.result->>'unmounted') OR d.result->>'code' = 'commit_failed')
   FROM host_commands d WHERE d.id = ${m}.command_id), false)`);
-/** The row `m` waits on such a detach. */
-export const halfDetached = (m = 'm') => sql`(${sql.raw(m)}.state = 'unmounting' AND ${detachIsHalfDone(m)})`;
+/** The row `m` waits for its host's answer to such a detach. */
+export const halfDetached = (m = 'm') => sql`((${sql.raw(m)}.state = 'unmounting' OR ${sql.raw(m)}.state = 'lost' AND ${sql.raw(m)}.error = ${HOST_LOST_ERROR})
+  AND ${detachIsHalfDone(m)})`;
 
 /** What a guarded write re-checks besides the from-states: the row as the caller read it. */
 type MountFence = {
