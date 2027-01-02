@@ -34,6 +34,10 @@ describe('requiredScope', () => {
     expect(pathToResource('/v1/billing/terminal')).toBeNull();
     expect(requiredScope('GET', '/v1/templates/tpl_1').action).toBe('read');
   });
+  test('a project of apps asks for what its apps ask for', () => {
+    for (const path of ['/v1/apps/projects', '/v1/apps/projects/prj_1']) expect(requiredScope('GET', path)).toEqual({ resource: 'apps', action: 'read' });
+    for (const [method, path] of [['POST', ''], ['PATCH', '/prj_1'], ['DELETE', '/prj_1'], ['POST', '/prj_1/deploy']] as const) expect(requiredScope(method, `/v1/apps/projects${path}`)).toEqual({ resource: 'apps', action: 'write' });
+  });
 });
 
 describe('scopeAllows', () => {

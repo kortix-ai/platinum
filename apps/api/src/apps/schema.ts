@@ -103,6 +103,11 @@ export type ReleaseConfig = {
   /** How many minutes its VMs may take to start, and its release command to run (apps/limits.ts, which has the usual ones). Absent: those. */
   start_timeout_minutes?: number;
   release_timeout_minutes?: number;
+  /**
+   * Which of its variables the app's project gave it (apps/projects.ts), by name; the rest are the app's own. For a
+   * rollback, which gives the app back its own. Not part of the build. Absent: none.
+   */
+  project_env?: { runtime_env: string[]; build_env: string[] };
 };
 /** 'sleeping': a scale-to-zero app's VM stopped for idleness, and the next request wakes it. */
 export type AppHealth = 'healthy' | 'unhealthy' | 'sleeping' | 'unknown';

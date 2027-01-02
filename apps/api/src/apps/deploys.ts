@@ -2,7 +2,7 @@
 //
 // Postgres is the queue. Everything here only writes rows; apps/worker.ts does
 // the work, on any control plane, and picks up where a dead one stopped.
-import { and, desc, eq, inArray, isNotNull, isNull, sql, type SQL } from 'drizzle-orm';
+import { and, desc, eq, inArray, isNotNull, isNull, or, sql, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
@@ -17,6 +17,7 @@ import { maskEnv, sameEnv, sameSource } from './env';
 import { withoutPassword } from './imageLogin';
 import { waitMs } from './limits';
 import { resolveCommit } from './git';
+import { holdProject, sharedBy, type ProjectRow, type Shared } from './projects';
 import { apps, appAlertEvents, appAlertState, appCustomDomains, appDeployments, appLogTargets, appRuntime, appVms, isSite } from './schema';
 import type { AuthCtx } from '../auth';
 import { GUEST_AWAIT_CAP } from '../vol/mounts';
@@ -90,10 +91,10 @@ export const configOf = (a: AppRow): ReleaseConfig => ({
  * A release's shape without its sleep policy: what a VM must be rebuilt or
  * booted again for. The policy is set on the live VM in place (apps/monitor.ts),
  * where its traces go and what its address was are no edit of its owner's, and how long a start may take changes
- * nothing that runs: the next release has it.
+ * nothing that runs: the next release has it. A variable is the same whether the app or its project gave it.
  */
-const runShape = (c: ReleaseConfig): Omit<ReleaseConfig, 'sleep_after_minutes' | 'sleep_replaces' | 'traces_to' | 'app_url' | 'start_timeout_minutes' | 'release_timeout_minutes'> => {
-  const { sleep_after_minutes: _sleep, sleep_replaces: _was, traces_to: _ours, app_url: _at, start_timeout_minutes: _start, release_timeout_minutes: _release, ...shape } = c;
+const runShape = (c: ReleaseConfig): Omit<ReleaseConfig, 'sleep_after_minutes' | 'sleep_replaces' | 'traces_to' | 'app_url' | 'project_env' | 'start_timeout_minutes' | 'release_timeout_minutes'> => {
+  const { sleep_after_minutes: _sleep, sleep_replaces: _was, traces_to: _ours, app_url: _at, project_env: _from, start_timeout_minutes: _start, release_timeout_minutes: _release, ...shape } = c;
   return shape;
 };
 
@@ -115,8 +116,29 @@ export const mountsOf = (source: AppSource, config: Pick<ReleaseConfig, 'volumes
 export const hasVolumes = (d: DeploymentRow, a: AppRow): boolean => Object.keys(mountsOf(d.source, releaseConfig(d, a)) ?? {}).length > 0;
 /** Everything a release is made from. */
 type Made = Pick<DeploymentRow, 'source' | 'envSnapshot' | 'buildEnv'> & { config: ReleaseConfig };
-/** The app as it is now. */
-const madeOfApp = (a: AppRow): Made => ({ source: withoutPassword(a.source), envSnapshot: a.runtimeEnv, buildEnv: a.buildEnv, config: configOf(a) });
+/** The app as it is now, with what its project gives it. */
+const madeOfApp = (a: AppRow, shared: Shared): Made => {
+  const given = (own: object, all: object) => Object.keys(all).filter((k) => !Object.hasOwn(own, k)).sort();
+  const from = { runtime_env: given(a.runtimeEnv, shared.runtimeEnv), build_env: given(a.buildEnv, shared.buildEnv) };
+  return {
+    source: withoutPassword(a.source), envSnapshot: { ...shared.runtimeEnv, ...a.runtimeEnv }, buildEnv: { ...shared.buildEnv, ...a.buildEnv },
+    config: { ...configOf(a), ...(from.runtime_env.length || from.build_env.length ? { project_env: from } : {}) },
+  };
+};
+/**
+ * For a rollback to `d`. `own`: all that `d` ran with but those a project gave it, which are never the app's own: the
+ * project may have dropped or rotated one since. `gone`: the names of those that no project gives the app now. `d` still
+ * runs with them, and the release after it does not.
+ */
+export const envBackTo = (d: DeploymentRow, a: AppRow, shared: Shared) => {
+  const from = d.config?.project_env ?? { runtime_env: [], build_env: [] };
+  const own = <V>(env: Record<string, V>, given: string[]) => Object.fromEntries(Object.entries(env).filter(([k]) => !given.includes(k)));
+  const gone = (given: string[], now: object) => given.filter((k) => !Object.hasOwn(now, k));
+  return {
+    own: { runtimeEnv: own(d.envSnapshot ?? a.runtimeEnv, from.runtime_env), buildEnv: own(d.buildEnv ?? a.buildEnv, from.build_env) },
+    gone: { runtime_env: gone(from.runtime_env, shared.runtimeEnv), build_env: gone(from.build_env, shared.buildEnv) },
+  };
+};
 /** A release again, as it was made: never an edit saved since (one a failed deploy carried, say). */
 const madeOfRelease = (d: DeploymentRow, a: AppRow): Made => {
   // Not that it was itself a rollback: that took effect when it went live.
@@ -125,17 +147,20 @@ const madeOfRelease = (d: DeploymentRow, a: AppRow): Made => {
 };
 
 /**
- * Whether the app says something else than this release was made from. A secret is
+ * Whether the app, or what its project shares, says something else than this release was made from. A secret is
  * compared by its value. Not the sleep policy: the live VM is given it in place.
  */
-export const editedSince = (d: DeploymentRow, a: AppRow): boolean => {
-  const was = madeOfRelease(d, a), is = madeOfApp(a);
+export const editedSince = (d: DeploymentRow, a: AppRow, shared: Shared): boolean => {
+  const was = madeOfRelease(d, a), is = madeOfApp(a, shared);
   return !(sameAs(runShape(was.config), runShape(is.config)) && sameSource(was.source, is.source) && sameEnv(was.envSnapshot, is.envSnapshot) && sameEnv(was.buildEnv, is.buildEnv));
 };
 
 export class AppGone extends Error { constructor() { super('the app was deleted'); } }
 export class PreviewRefused extends Error { constructor(why = 'this app is a preview of a pull request. It follows the pull request and the app it was made from, and cannot be changed by itself') { super(why); } }
 export class SourceMoving extends Error { constructor() { super('the app was given another source each time its repository was read; try again'); } }
+
+/** What would be deployed is code that the app does not run, and is not about to. */
+export class SourceNotLive extends Error { constructor() { super('the app has another source than the one it runs, or the commit it runs is not known. Its project is deployed without new code: deploy this app by itself'); } }
 
 /** A release that is not to be restored: why, and what to do instead. */
 export class RestoreRefused extends Error {
@@ -191,6 +216,8 @@ type QueueOpts = {
 export type Acting = {
   /** The app as it is, and stays until the action ends. */
   app: AppRow;
+  /** What its project gives it, as it is now. */
+  shared: Shared;
   tx: Tx;
   /** Every save gives the row another updated_at. */
   save(patch: Partial<typeof apps.$inferInsert>): Promise<AppRow>;
@@ -245,10 +272,12 @@ export async function act<T>(appId: string, work: (x: Acting) => Promise<T>, o: 
           if (!app) throw new AppGone();
           if (app.previewOf && !o.preview) throw new PreviewRefused();
           const x: Acting = {
-            app, tx,
+            app, shared: await sharedBy(g, app.projectId), tx,
             save: async (patch) => {
+              if (patch.projectId) await holdProject(g, x.app.orgId, patch.projectId);
               wrote.push(x.app);
               const [row] = await g.update(apps).set({ ...patch, updatedAt: new Date(Math.max(Date.now(), x.app.updatedAt.getTime() + 1)) }).where(eq(apps.id, appId)).returning();
+              if (row!.projectId !== x.app.projectId) x.shared = await sharedBy(g, row!.projectId);
               return x.app = row!;
             },
             unmake: async () => { await g.delete(apps).where(eq(apps.id, appId)); },
@@ -259,7 +288,7 @@ export async function act<T>(appId: string, work: (x: Acting) => Promise<T>, o: 
               if (!asked || !sameAs(asked.ref, refOf(source))) throw new AskRepository(app.orgId, source);
               return asked.commit;
             },
-            queue: (o) => { wrote.push(x.app); return queue(tx, g, x.app, o); },
+            queue: (o) => { wrote.push(x.app); return queue(tx, g, x.app, x.shared, o); },
           };
           return work(x);
         };
@@ -285,11 +314,14 @@ export async function act<T>(appId: string, work: (x: Acting) => Promise<T>, o: 
  * to be there first; it is taken back only while nothing was released from it.
  */
 export async function createApp(row: typeof apps.$inferInsert, first: Pick<QueueOpts, 'by' | 'createdBy'> | null): Promise<DeploymentRow | null> {
-  const make = (g: Pick<Tx, 'insert'>) => g.insert(apps).values(row);
-  if (!first) { await make(dbGlobal); return null; }
+  const make = async (g: Tx) => {
+    if (row.projectId) await holdProject(g, row.orgId, row.projectId);
+    await g.insert(apps).values(row);
+  };
+  if (!first) { await dbGlobal.transaction(make); return null; }
   const ship = async (x: Acting) => x.queue({ ...first, trigger: 'create', commit: await x.commitOf(x.app.source) });
   if (!GLOBAL_DB_IS_SEPARATE) return act(row.id, ship, { make });
-  await make(dbGlobal);
+  await dbGlobal.transaction(make);
   try { return await act(row.id, ship); }
   catch (e) {
     await act(row.id, async (x) => { if (!await newestRelease(row.id, x.tx)) await x.unmake(); })
@@ -342,14 +374,45 @@ export async function queueEdited(x: Acting, by: AuthCtx, createdBy: string | nu
  */
 export async function alreadyShips(x: Acting, commit: DeployCommit): Promise<boolean> {
   const last = await newestRelease(x.app.id, x.tx);
-  return last?.commit?.sha === commit.sha && ['live', ...PENDING].includes(last.status) && !editedSince(last, x.app);
+  return last?.commit?.sha === commit.sha && ['live', ...PENDING].includes(last.status) && !editedSince(last, x.app, x.shared);
 }
+
+/**
+ * Which of these apps, all of one project or of none, say something else than what they run, or are about to: that waits
+ * for their next release. Not one that was never deployed: its first has it all.
+ */
+export async function appsBehind(of: AppRow[], shared: Shared): Promise<Set<string>> {
+  if (!of.length) return new Set();
+  const live = of.flatMap((a) => a.currentDeploymentId ?? []), byId = new Map(of.map((a) => [a.id, a]));
+  const newest = await db.selectDistinctOn([appDeployments.appId]).from(appDeployments)
+    .where(and(inArray(appDeployments.appId, of.map((a) => a.id)), or(inArray(appDeployments.status, PENDING as string[]), live.length ? inArray(appDeployments.id, live) : undefined)))
+    .orderBy(appDeployments.appId, desc(appDeployments.seq));
+  return new Set(newest.flatMap((d) => (editedSince(d, byId.get(d.appId)!, shared) ? [d.appId] : [])));
+}
+/** Those of project `p`. */
+export const behindIn = async (p: ProjectRow): Promise<Set<string>> =>
+  appsBehind(await dbGlobal.select().from(apps).where(and(eq(apps.projectId, p.id), isNull(apps.deletedAt))), p);
+
+/**
+ * A release of an app of project `id` as it and the project are now, of the code it has; null when what it runs, or is
+ * about to, is that already. Nor of one that is stopped, which has it all when it starts, or that was never deployed.
+ * No repository is asked: one whose saved source never went live, its release cancelled say, is for its owner to deploy.
+ */
+export async function catchUp(x: Acting, id: string, by: AuthCtx): Promise<DeploymentRow | null> {
+  if (x.app.projectId !== id || x.app.stoppedAt) return null;
+  const base = await pendingRelease(x.app.id, x.tx) ?? await liveRelease(x.app, x.tx);
+  if (!base || !editedSince(base, x.app, x.shared)) return null;
+  if (!sameSource(base.source, x.app.source) || (base.source.kind === 'git' && !base.commit)) throw new SourceNotLive();
+  return x.queue({ by, trigger: 'env', createdBy: by.userId ?? null, commit: base.commit });
+}
+
+export const isRelease = async (id: string): Promise<boolean> => (await db.select({ id: appDeployments.id }).from(appDeployments).where(eq(appDeployments.id, id))).length > 0;
 
 /** Queue what an edit made of the app, unless its newest release is that already; null = nothing to ship, or not yet. */
 export async function shipEdit(x: Acting, by: AuthCtx, moved: boolean): Promise<DeploymentRow | null> {
   const last = await newestRelease(x.app.id, x.tx);
   // An app that never deployed waits for its first deploy; a stopped one for its start.
-  return last && !x.app.stoppedAt && editedSince(last, x.app) ? queueEdited(x, by, by.userId ?? null, moved) : null;
+  return last && !x.app.stoppedAt && editedSince(last, x.app, x.shared) ? queueEdited(x, by, by.userId ?? null, moved) : null;
 }
 
 /** Where the app answers: at the first of its custom domains that serves, else at its own address. */
@@ -361,9 +424,9 @@ async function addressOf(g: Pick<Tx, 'select'>, app: AppRow): Promise<string | u
 }
 
 /** The number is taken under the app's lock, so two deploys in the same instant get two. */
-async function queue(tx: Tx, g: Tx, app: AppRow, o: QueueOpts): Promise<DeploymentRow> {
+async function queue(tx: Tx, g: Tx, app: AppRow, shared: Shared, o: QueueOpts): Promise<DeploymentRow> {
   if (o.restore && await mustNotRestore(o.restore, app, tx)) throw new RestoreRefused();
-  const made = o.restore ? madeOfRelease(o.restore, app) : madeOfApp(app);
+  const made = o.restore ? madeOfRelease(o.restore, app) : madeOfApp(app, shared);
   await admitAppVolumes(app.orgId, o.by, mountsOf(made.source, made.config), tx);
   const commit = o.commit ?? null;
   const last = await newestRelease(app.id, tx);
@@ -561,7 +624,7 @@ export function deploymentView(d: DeploymentRow) {
   return {
     id: d.id, appId: d.appId, orgId: d.orgId, seq: d.seq, status: d.status, source: maskSource(d.source),
     templateId: d.templateId, sandboxId: d.sandboxId, errorMessage: d.errorMessage && told(d, d.errorMessage),
-    createdAt: d.createdAt, createdBy: d.createdBy, env_snapshot: maskEnv(d.envSnapshot),
+    createdAt: d.createdAt, createdBy: d.createdBy, env_snapshot: maskEnv(d.envSnapshot), project_env: d.config?.project_env ?? null,
     trigger: d.trigger, commit: commitView(d.commit), rollback_of: d.rollbackOf,
     steps: d.steps, error: errorOf(d), ...mayHaveRun(d),
     started_at: iso(d.startedAt), finished_at: iso(d.finishedAt),

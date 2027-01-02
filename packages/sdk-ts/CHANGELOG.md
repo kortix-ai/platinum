@@ -40,6 +40,8 @@
   asks for one. It is kept while the image stays in its repository, and `token: null` removes it: on `apps.update` also without
   an `image`, which keeps the one the app has and deploys nothing. `apps.get` shows `username`
   and `has_token`, never the token.
+- `apps.projects`: `list`, `create`, `get`, `update`, `delete` and `deploy` for apps that belong together. `deploy`
+  deploys those that run without a saved edit. `project_id` on `apps.create` and `apps.update` puts an app in a project, and `null` takes it out.
 - `start_timeout_minutes` (1 to 15, usually 3) and `release_timeout_minutes` (1 to 30, usually 5) on `apps.create` and `apps.update`:
   how long an app may take to start, and its release command to run. `null` goes back to the usual time. A change deploys nothing: the
   next deploy has it. `waitForLive` waits as long as the release it queued may take, which `wait_ms` of a release says.

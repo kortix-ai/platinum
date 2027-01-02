@@ -20,6 +20,22 @@ export interface paths {
         patch: operations["patchV1AppsLogtargetsId"];
         trace?: never;
     };
+    "/v1/apps/projects/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsProjectsId"];
+        put?: never;
+        post?: never;
+        delete: operations["deleteV1AppsProjectsId"];
+        options?: never;
+        head?: never;
+        patch: operations["patchV1AppsProjectsId"];
+        trace?: never;
+    };
     "/v1/apps/{id}/alerts/{kind}": {
         parameters: {
             query?: never;
@@ -560,6 +576,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/apps/projects": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsProjects"];
+        put?: never;
+        post: operations["postV1AppsProjects"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/apps/{id}": {
         parameters: {
             query?: never;
@@ -573,7 +605,7 @@ export interface paths {
         delete?: never;
         options?: never;
         head?: never;
-        patch?: never;
+        patch: operations["patchV1AppsId"];
         trace?: never;
     };
     "/v1/apps/{id}/alerts": {
@@ -584,6 +616,22 @@ export interface paths {
             cookie?: never;
         };
         get: operations["getV1AppsIdAlerts"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/apps/{id}/deployments/{d}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["getV1AppsIdDeploymentsD"];
         put?: never;
         post?: never;
         delete?: never;
@@ -1872,6 +1920,22 @@ export interface paths {
         patch: operations["patchV1TemplatesId"];
         trace?: never;
     };
+    "/v1/apps": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1Apps"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/apps/log-targets/{id}/test": {
         parameters: {
             query?: never;
@@ -1882,6 +1946,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["postV1AppsLogtargetsIdTest"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/apps/projects/{id}/deploy": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1AppsProjectsIdDeploy"];
         delete?: never;
         options?: never;
         head?: never;
@@ -1946,6 +2026,22 @@ export interface paths {
         get?: never;
         put?: never;
         post: operations["postV1AppsIdPreviewsNumberDeploy"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/v1/apps/{id}/rollback": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1AppsIdRollback"];
         delete?: never;
         options?: never;
         head?: never;
@@ -3146,6 +3242,40 @@ export interface components {
                 /** @description Why it is not sent, or not to everybody: `over` before it went out, `newer` when a later alert tells it, `off`, `stopped`, `late` after 24 hours of trying, `no_mail` where mail is not set up, `nobody` to send it to, `untold` when nobody was told that it fired. */
                 skipped: string | null;
             }[];
+        };
+        /** @description Apps that belong together, and the variables that each of them is given. */
+        AppProject: {
+            id: string;
+            name: string;
+            /** @description What each of its apps runs with beside its own variables. An app's own of the same name wins. */
+            runtime_env: {
+                [key: string]: {
+                    secret: boolean;
+                    /** @description Absent for a secret. */
+                    value?: string;
+                };
+            };
+            /** @description The same, for their builds. */
+            build_env: {
+                [key: string]: {
+                    secret: boolean;
+                    /** @description Absent for a secret. */
+                    value?: string;
+                };
+            };
+            /** @description By slug. */
+            apps: {
+                id: string;
+                slug: string;
+                name: string | null;
+                /** @description An edit of the app or of the project waits for its next release. A changed time limit alone does not count. Not in the list of projects. */
+                changes_not_deployed?: boolean;
+            }[];
+            /** Format: date-time */
+            created_at: string;
+            created_by: string | null;
+            /** Format: date-time */
+            updated_at: string;
         };
         /** @description A place the log lines of apps are sent to. Its address and headers are not shown again: `host` and `header_names` say which it is. The counts are of the region that is asked. */
         AppLogTarget: {
@@ -5503,7 +5633,7 @@ export interface components {
                     value?: string;
                 };
             };
-            /** @description The variables of the app itself that its previews are not given, by name. */
+            /** @description The variables that the app has, its own and those its project shares, and that its previews are not given, by name. */
             missing: {
                 runtime_env: string[];
                 build_env: string[];
@@ -5713,6 +5843,158 @@ export interface operations {
             };
             /** @description OK */
             404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    getV1AppsProjectsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppProject"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    deleteV1AppsProjectsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        /** @enum {boolean} */
+                        deleted: true;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    patchV1AppsProjectsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Every project of the organization has another one. */
+                    name?: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppProject"];
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -8204,6 +8486,94 @@ export interface operations {
             };
         };
     };
+    getV1AppsProjects: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppProject"][];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    postV1AppsProjects: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description Every project of the organization has another one. */
+                    name: string;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AppProject"];
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            429: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     getV1AppsId: {
         parameters: {
             query?: never;
@@ -8225,6 +8595,10 @@ export interface operations {
                         id: string;
                         /** @description Its name in its URL. */
                         slug: string;
+                        /** @description The project that it is in; null: none. */
+                        project_id: string | null;
+                        /** @description An edit of the app or of its project waits for its next release. A changed time limit alone does not count. */
+                        changes_not_deployed: boolean;
                         /** @description What each VM of its next release gets: its own cpu, ramMb and diskGb, and the platform's usual size for each of them that is null. Null for a static site, which has no VM. */
                         size: {
                             cpu: number;
@@ -8289,6 +8663,69 @@ export interface operations {
             };
         };
     };
+    patchV1AppsId: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description The project to put it in; null: none. Its releases from then on also get the variables that the project shares. Whoever can deploy an app of the organization can put one there, and its code can read them, the secret ones too. Changed alone, it deploys nothing. */
+                    project_id?: string | null;
+                } & {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        slug: string;
+                        /** @description The project that it is in; null: none. */
+                        project_id: string | null;
+                    } & {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     getV1AppsIdAlerts: {
         parameters: {
             query?: never;
@@ -8325,6 +8762,64 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    getV1AppsIdDeploymentsD: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                d: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        seq: number;
+                        status: string;
+                        /** @description The variables that it runs with. */
+                        env_snapshot: {
+                            [key: string]: {
+                                secret: boolean;
+                                /** @description Absent for a secret. */
+                                value?: string;
+                            };
+                        };
+                        /** @description Which of its variables came from the app's project, by name, as it was made; null: none. */
+                        project_env: {
+                            runtime_env: string[];
+                            build_env: string[];
+                        } | null;
+                    } & {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };
@@ -13230,6 +13725,67 @@ export interface operations {
             };
         };
     };
+    postV1Apps: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    /** @description The project to put it in; null: none. Its releases from then on also get the variables that the project shares. Whoever can deploy an app of the organization can put one there, and its code can read them, the secret ones too. Changed alone, it deploys nothing. */
+                    project_id?: string | null;
+                } & {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        slug: string;
+                        /** @description The project that it is in; null: none. */
+                        project_id: string | null;
+                    } & {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
     postV1AppsLogtargetsIdTest: {
         parameters: {
             query?: never;
@@ -13283,6 +13839,175 @@ export interface operations {
             };
             /** @description OK */
             503: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    postV1AppsProjectsIdDeploy: {
+        parameters: {
+            query?: {
+                after?: string;
+            };
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description The apps that were deployed. */
+                        deployments: {
+                            app_id: string;
+                            slug: string;
+                            /** @description The release that was queued. */
+                            deployment: {
+                                id: string;
+                                seq: number;
+                                status: string;
+                            };
+                        }[];
+                        /** @description The apps that were not, each with why, as a deploy of it alone would say it. Code `source_not_live`: its saved source is not what it runs, and no new code is deployed here. Deploy that app by itself. */
+                        refused: ({
+                            app_id: string;
+                            slug: string;
+                            error: string;
+                            code: string;
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        /** @description How many apps were left for the next call. Absent when none was. */
+                        not_asked?: number;
+                        /** @description Send it as `after` to go on there. Absent when no app is left. */
+                        next?: string;
+                    };
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description The apps that were deployed. */
+                        deployments: {
+                            app_id: string;
+                            slug: string;
+                            /** @description The release that was queued. */
+                            deployment: {
+                                id: string;
+                                seq: number;
+                                status: string;
+                            };
+                        }[];
+                        /** @description The apps that were not, each with why, as a deploy of it alone would say it. Code `source_not_live`: its saved source is not what it runs, and no new code is deployed here. Deploy that app by itself. */
+                        refused: ({
+                            app_id: string;
+                            slug: string;
+                            error: string;
+                            code: string;
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        /** @description How many apps were left for the next call. Absent when none was. */
+                        not_asked?: number;
+                        /** @description Send it as `after` to go on there. Absent when no app is left. */
+                        next?: string;
+                    };
+                };
+            };
+            /** @description OK */
+            400: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            402: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description The apps that were deployed. */
+                        deployments: {
+                            app_id: string;
+                            slug: string;
+                            /** @description The release that was queued. */
+                            deployment: {
+                                id: string;
+                                seq: number;
+                                status: string;
+                            };
+                        }[];
+                        /** @description The apps that were not, each with why, as a deploy of it alone would say it. Code `source_not_live`: its saved source is not what it runs, and no new code is deployed here. Deploy that app by itself. */
+                        refused: ({
+                            app_id: string;
+                            slug: string;
+                            error: string;
+                            code: string;
+                        } & {
+                            [key: string]: unknown;
+                        })[];
+                        /** @description How many apps were left for the next call. Absent when none was. */
+                        not_asked?: number;
+                        /** @description Send it as `after` to go on there. Absent when no app is left. */
+                        next?: string;
+                    };
+                };
+            };
+            /** @description OK */
+            410: {
                 headers: {
                     [name: string]: unknown;
                 };
@@ -13560,6 +14285,85 @@ export interface operations {
             };
             /** @description OK */
             502: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+        };
+    };
+    postV1AppsIdRollback: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @description The variables, by name, that this release has from a project which does not give them to the app any more: the release after it is without them. Absent when there is none. */
+                        no_longer_shared?: {
+                            runtime_env: string[];
+                            build_env: string[];
+                        };
+                    } & {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description OK */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        /** @enum {boolean} */
+                        queued: true;
+                        /** @description The number of the release that it brings back. */
+                        rolling_back_to: number;
+                        deployment: {
+                            [key: string]: unknown;
+                        };
+                        /** @description The variables, by name, that this release has from a project which does not give them to the app any more: the release after it is without them. Absent when there is none. */
+                        no_longer_shared?: {
+                            runtime_env: string[];
+                            build_env: string[];
+                        };
+                    } & {
+                        [key: string]: unknown;
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            404: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

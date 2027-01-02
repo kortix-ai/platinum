@@ -2,7 +2,7 @@
 //
 // SEPARATE from src/secrets.ts on purpose. v2 decided the four other encrypted
 // columns (apps.runtime_env, app_deployments.env_snapshot, apps.source.token_enc,
-// git_connections.token_enc) keep the existing CONTEXT-FREE encrypt()/decrypt()
+// git_connections.token_enc; app_projects has joined them since) keep the existing CONTEXT-FREE encrypt()/decrypt()
 // unchanged — their call sites (encEnv, sealSource) have no context to bind, so
 // a mandatory-ctx signature is not a drop-in there. Org secrets therefore get
 // their own functions with mandatory context and no migration of anything else.

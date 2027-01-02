@@ -1,12 +1,12 @@
-// The kinds `app-env` and `release-env` over a real Postgres. Run: bun test src/rekey/appEnv.int.test.ts
+// The kinds `app-env`, `project-env` and `release-env` over a real Postgres. Run: bun test src/rekey/appEnv.int.test.ts
 import { afterAll, beforeAll, expect } from 'bun:test';
 import { decryptEnv, sealEnv } from '../apps/env';
 import { DB_READY, dbTest } from '../test/integration';
 import { KEYS, NOT_SEALED, RekeyRig, opens } from './testRig';
 
-const rig = new RekeyRig('app-env'), releases = new RekeyRig('release-env'), { pg } = rig, id = (n: number) => `app_rke${n}_${process.pid}`, dpl = (n: number) => `dpl_rke${n}_${process.pid}`;
+const rig = new RekeyRig('app-env'), releases = new RekeyRig('release-env'), projects = new RekeyRig('project-env'), { pg } = rig, id = (n: number) => `app_rke${n}_${process.pid}`, dpl = (n: number) => `dpl_rke${n}_${process.pid}`;
 beforeAll(async () => { if (DB_READY) await rig.up(); }, 30_000);
-afterAll(async () => { if (DB_READY) { await pg`DELETE FROM app_deployments WHERE org_id = ${rig.org}`; await pg`DELETE FROM apps WHERE org_id = ${rig.org}`; await rig.down(); } await releases.pg.end(); }, 30_000);
+afterAll(async () => { if (DB_READY) { await pg`DELETE FROM app_deployments WHERE org_id = ${rig.org}`; await pg`DELETE FROM apps WHERE org_id = ${rig.org}`; await pg`DELETE FROM app_projects WHERE org_id = ${rig.org}`; await rig.down(); } await releases.pg.end(); await projects.pg.end(); }, 30_000);
 const env = (secret: string) => sealEnv({ TOKEN: { value: secret, secret: true }, constructor: { value: `${secret}-2`, secret: true }, MODE: { value: 'prod' } });
 /** As a control plane that has only this key reads it: what does not open is null. */
 const read = (e: any, keys = KEYS.settled) => e && Object.fromEntries(Object.entries(e).map(([k, v]: any) => [k, v.secret ? { secret: opens(v.secret, null, keys) } : v]));
@@ -55,6 +55,41 @@ dbTest('a number beside the variables of previews that would come back as anothe
   expect([read(a!.runtime_env), read(a!.previews.runtime_env), a!.previews.repo]).toEqual([plain('r202'), plain('p202'), { repositoryId: 9007199254740991, installationId: 1.5 }]);
   await pg`DELETE FROM apps WHERE id = ANY(${[200, 201, 202].map(id)})`;
 }, 30_000);
+
+dbTest('so do those that a project shares, where they are', async () => {
+  await pg`INSERT INTO app_projects (id, org_id, name, runtime_env, build_env) VALUES (${`prj_rke1_${process.pid}`}, ${rig.org}, 'one', ${pg.json(env('shared-run') as any)}, ${pg.json(env('shared-build') as any)}), (${`prj_rke2_${process.pid}`}, ${rig.org}, 'two', '{}', '{}')`;
+  const rows = () => pg`SELECT * FROM app_projects WHERE org_id = ${rig.org} ORDER BY id`, was = await rows();
+  projects.org = rig.org; (projects as any).role = (rig as any).role;
+  const r = await projects.run(), now = await rows();
+  expect([r.err, r.n.previous, read(was[0]!.runtime_env)]).toEqual(['', 0, shut]);
+  expect([read(now[0]!.runtime_env), read(now[0]!.build_env)]).toEqual([plain('shared-run'), plain('shared-build')]);
+  same(now.slice(0, 1), was.slice(0, 1), ['runtime_env', 'build_env']);
+  expect(now[1]).toEqual(was[1]);
+}, 30_000);
+
+dbTest('stopped halfway with a write to a project in between, and run again, it leaves each under the new key, and the write is kept', async () => {
+  await pg`DELETE FROM app_projects WHERE org_id = ${rig.org}`;
+  const prj = (n: number) => `prj_rkh${n}_${process.pid}`, set = (sql: any, n: number, secret: string) => sql`UPDATE app_projects SET runtime_env = ${sql.json(env(secret) as any)} WHERE id = ${prj(n)}`;
+  for (const n of [1, 2, 3]) await pg`INSERT INTO app_projects (id, org_id, name, runtime_env) VALUES (${prj(n)}, ${rig.org}, ${`h${n}`}, ${pg.json(env(`h${n}`) as any)})`;
+  const now = async (keys = KEYS.settled) => (await pg`SELECT runtime_env FROM app_projects WHERE org_id = ${rig.org} ORDER BY id`).map((r) => read(r.runtime_env, keys));
+  projects.org = rig.org; (projects as any).role = (rig as any).role;
+  const hold = await pg.reserve();
+  try {
+    // It waits for the second, which somebody is editing, and is killed there.
+    await hold`BEGIN`;
+    await set(hold, 2, 'edited');
+    const c = projects.start([], KEYS.rotating, 1);
+    await projects.waits('app_projects');
+    c.kill('SIGKILL');
+    await c.exited;
+    await hold`COMMIT`;
+  } catch (e) { await hold`ROLLBACK`; throw e; } finally { hold.release(); }
+  expect([(await now())[0], (await now())[2], await now(KEYS.rotating)]).toEqual([plain('h1'), shut, ['h1', 'edited', 'h3'].map(plain)]);
+  // The one that was done is written by a control plane that seals with the old key still.
+  await set(pg, 1, 'later');
+  const r = await projects.run();
+  expect([r.code, r.err, r.n.previous, await now()]).toEqual([expect.any(Number), '', 0, ['later', 'edited', 'h3'].map(plain)]);
+}, 60_000);
 
 dbTest('so do those of its releases, where they are, and one that cannot be opened stays beside those that can', async () => {
   const lost = { n: Buffer.alloc(12).toString('base64'), c: Buffer.alloc(40).toString('base64') }, half = { ...env('half'), LOST: { secret: lost } };
