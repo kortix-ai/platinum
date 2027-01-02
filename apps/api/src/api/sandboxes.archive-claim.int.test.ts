@@ -6,7 +6,8 @@ import { DB_READY, dbTest, intPg } from '../test/integration';
 import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { ARCHIVE_OPEN_PER_ORG, ARCHIVE_RETRY_AFTER_S, cancelQueuedSandboxArchive, claimAndEnqueueSandboxArchive } from '../sandboxArchiveAdmission';
 import { claimHostCommands } from '../hostCommandClaim';
-import { reconcileStuckArchive } from '../reconciler';
+import { purgeEndedHostCommands, reconcileStuckArchive } from '../reconciler';
+import { LIFETIME_KEY } from '../browsers/lifetimeKey';
 import { billingSamplerCounters } from '../billingSamplerCounters';
 import { __setConfigValueForTest, K } from '../config';
 import { hostsRoute } from './hosts';
@@ -303,6 +304,49 @@ dbTest('a start or a resume that is refused leaves the queued archive in its pla
     expect(await archives(id)).toMatchObject([{id:queued,status:'pending',finished_at:null}]);
     await pg!`UPDATE host_commands SET status='done',finished_at=now() WHERE id=${queued}`;
   }
+});
+
+dbTest('a start or a resume that is refused once it has the sandbox puts the archive back in the queue',async()=>{
+  // Nowhere has room: known only after the claim.
+  await pg!`UPDATE hosts SET cpu_total=0,ram_total_mb=0,disk_total_gb=0 WHERE id=${hostId}`;
+  try{
+    for(const verb of ['start','resume']){
+      const id=await seed();
+      await pg!`UPDATE sandboxes SET started_at=now()-interval '1 hour' WHERE id=${id}`;
+      const first=(await claimAndEnqueueSandboxArchive(db,{sandboxId:id,hostId}))!;
+      expect([verb,(await post(id,verb)).status]).toEqual([verb,503]);
+      expect([verb,(await row(id)).state]).toEqual([verb,'archiving']);
+      expect(await archives(id)).toMatchObject([{id:first,status:'cancelled'},{status:'pending',finished_at:null}]);
+      await pg!`UPDATE host_commands SET status='done',finished_at=now() WHERE sandbox_id=${id}`;
+    }
+  }finally{await pg!`UPDATE hosts SET cpu_total=64,ram_total_mb=262144,disk_total_gb=2000 WHERE id=${hostId}`;}
+});
+
+dbTest('a start or a resume whose claim is refused never takes the archive back',async()=>{
+  for(const verb of ['start','resume']){
+    const id=await seed();
+    await pg!`UPDATE sandboxes SET started_at=now()-interval '1 hour' WHERE id=${id}`;
+    const queued=(await claimAndEnqueueSandboxArchive(db,{sandboxId:id,hostId}))!;
+    // The delete of an expired browser takes the sandbox after the request has read it.
+    const transaction=db.transaction.bind(db) as any;
+    const claim=spyOn(db,'transaction').mockImplementationOnce((async(...a:any[])=>{
+      claim.mockRestore();await pg!`UPDATE sandboxes SET metadata=metadata||${pg!.json({[LIFETIME_KEY]:{deleting:Date.now()}})} WHERE id=${id}`;return transaction(...a);
+    }) as any);
+    try{expect([verb,(await post(id,verb)).status]).toEqual([verb,409]);}finally{claim.mockRestore();}
+    expect((await row(id)).state).toBe('archiving');
+    expect(await archives(id)).toMatchObject([{id:queued,status:'pending',finished_at:null}]);
+    await pg!`UPDATE host_commands SET status='done',finished_at=now() WHERE id=${queued}`;
+  }
+});
+
+dbTest('commands that ended more than seven days ago are purged, a taken-back archive too',async()=>{
+  const id=await seed(),days=(n:number)=>new Date(Date.now()-n*86_400_000);
+  const old=await Promise.all(['done','failed','cancelled'].map(status=>makeHostCommand(pg!,{hostId,sandboxId:id},{op:'sandbox.archive',status,createdAt:days(8),finishedAt:days(8)})));
+  const kept=[await makeHostCommand(pg!,{hostId,sandboxId:id},{op:'sandbox.archive',status:'cancelled',createdAt:days(8),finishedAt:days(6)}),
+    await makeHostCommand(pg!,{hostId,sandboxId:id},{op:'sandbox.archive',status:'pending',createdAt:days(8)})];
+  await purgeEndedHostCommands();
+  expect((await pg!`SELECT id FROM host_commands WHERE id=ANY(${[...old,...kept]})`).map(r=>r.id).sort()).toEqual([...kept].sort());
+  await pg!`DELETE FROM host_commands WHERE id=ANY(${kept})`;
 });
 
 dbTest('the host takes the archive while a start takes it back: exactly one of them has it',async()=>{

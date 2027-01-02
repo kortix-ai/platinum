@@ -220,12 +220,12 @@ export class PoolRefusedError extends Error {
  * it was. A claim that took no row is not judged: another request holds the sandbox.
  */
 export async function claimWithinGpuLimit(
-  sbx: { id: string; orgId: string; gpus: number }, claim: SQL,
+  sbx: { id: string; orgId: string; gpus: number }, claim: SQL | ((tx: any) => Promise<any[]>),
 ): Promise<{ claimed: any[]; refusal: PoolRefusal | null }> {
   try {
     const claimed = await db.transaction(async (tx) => {
       await lockOrgGpus(tx, sbx.orgId);
-      const rows = await tx.execute(claim) as unknown as any[];
+      const rows = typeof claim === 'function' ? await claim(tx) : await tx.execute(claim) as unknown as any[];
       const over = rows.length ? await orgGpuViolation(tx, sbx.orgId, sbx.gpus, sbx.id) : null;
       if (over) throw new PoolRefusedError(over);
       return rows;

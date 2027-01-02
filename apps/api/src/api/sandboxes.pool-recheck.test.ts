@@ -118,7 +118,7 @@ test('clone and fork re-check the pool under the spawn lock before their sandbox
 
 test('/resume counts the pool after its claim, excluding itself, and gives the claim back on refusal', () => {
   const r = route('/:id/resume');
-  const claim = r.indexOf('const resumeClaim = await db.execute(');
+  const claim = r.indexOf('const resumeClaim = ');
   const pool = r.indexOf('await poolViolation(db, sbx.orgId, sbx.cpu, guestRamMb(sbx), sbx.diskGb, id)');
   expect(claim).toBeGreaterThan(-1);
   expect(pool).toBeGreaterThan(claim);
