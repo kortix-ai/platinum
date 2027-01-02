@@ -154,6 +154,87 @@ func TestASaveWithoutAnAnswerIsNotDoneTwice(t *testing.T) {
 	}
 }
 
+// A save went out and had no answer, its close failed, and nobody has the file open
+// there any more. The save had never arrived. It is not done later by itself: that
+// would undo what the other mount has saved meanwhile. It stays unsaved, until a
+// program there saves the file again.
+func TestASaveOfAClosedFileIsNotDoneLate(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name           string
+		size           int
+		rewrite, whole bool
+	}{
+		{"small, rewritten", 5000, true, false},
+		{"small, in place", 5000, false, false},
+		{"large, rewritten", 2<<20 + 5000, true, false},
+		{"large, in place", 2<<20 + 5000, false, false},
+		{"large, in place, by whole pieces", 2<<20 + 5000, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			r, _, _ := realPair(t, nil)
+			var tap *callTap
+			a := mkLeases(t, r, "a", false, func(c *Client) { tap = newCallTap(c) })
+			b := mkLeases(t, r, "b", false)
+			a.noMerge.Store(tc.whole)
+			ino := create(t, r, "f")
+			writeAll(t, r, ino, 0, rnd(tc.size))
+			program := func(c *Client, s string) syscall.Errno {
+				t.Helper()
+				f, errno := c.OpenName(wire2.RootIno, "f", true)
+				if errno != 0 {
+					t.Fatal(errno)
+				}
+				if tc.rewrite {
+					f.Truncate(0)
+				}
+				if errno := f.WriteAt([]byte(s), 0); errno != 0 {
+					t.Fatal(errno)
+				}
+				return f.Close()
+			}
+			starts := func(c *Client, s string) bool { return bytes.HasPrefix(readAll(t, c, "f"), []byte(s)) }
+			tap.onCall(func(q *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
+				if q.Op == wire2.OPublish {
+					return nil, syscall.ETIMEDOUT
+				}
+				return send()
+			})
+			if errno := program(a, "here"); errno != syscall.ETIMEDOUT {
+				t.Fatalf("a close without an answer: %v", errno)
+			}
+			if errno := program(b, "there"); errno != 0 {
+				t.Fatal(errno)
+			}
+			tap.onCall(func(q *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
+				return send()
+			})
+			fd := a.fileIf(ino)
+			known := time.Time{} // since when a knows what became of its save
+			for t0 := time.Now(); known.IsZero() || time.Since(known) < 2*openPubAfter; time.Sleep(50 * time.Millisecond) {
+				fd.mu.Lock()
+				if ask, _ := fd.asks(); !ask && known.IsZero() {
+					known = time.Now()
+				}
+				fd.mu.Unlock()
+				if !starts(b, "there") {
+					t.Fatal("what the other mount has saved is undone")
+				}
+				if time.Since(t0) > 20*time.Second {
+					t.Fatal("nobody asks what became of it")
+				}
+			}
+			if !starts(a, "here") {
+				t.Error("the mount has dropped what it could not save")
+			}
+			if errno := program(a, "anew"); errno != 0 || !starts(b, "anew") {
+				t.Errorf("the next program's save: %v", errno)
+			}
+		})
+	}
+}
+
 // readAt is n bytes of the file at off, as the mount has them.
 func (fd *fileData) readAt(off int64, n int) ([]byte, error) {
 	b := make([]byte, n)
