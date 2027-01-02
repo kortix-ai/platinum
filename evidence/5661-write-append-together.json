@@ -155,6 +155,14 @@
       "without_change": "The test does not compile without the change: the publish request has no field Tail."
     },
     {
+      "id": "hosts/sharedfs/internal/client2/together_test.go::TestSaveOfBothIsDoneAfterItWasAskedFor",
+      "kind": "unit",
+      "command": "cd hosts/sharedfs && go test ./internal/client2 -run '^TestSaveOfBothIsDoneAfterItWasAskedFor' -count=1",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "Without the wait the 100 appended bytes are there twice: 'reader reads 102700 bytes, want 102600', and 'saved anew (errno 0) while the first one may still be done'."
+    },
+    {
       "id": "hosts/sharedfs/internal/client2/together_test.go::TestSaveOfBothAtAnOlderService",
       "kind": "unit",
       "command": "cd hosts/sharedfs && go test ./internal/client2 -run '^TestSaveOfBothAtAnOlderService' -count=1",
