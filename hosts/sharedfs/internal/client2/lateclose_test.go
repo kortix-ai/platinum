@@ -939,17 +939,25 @@ func TestSomebodyComesBeforeTheRelease(t *testing.T) {
 		defer fd.mu.Unlock()
 		fd.mergeWait()
 	}
+	saves := func(x *lateRig, name string, fd *fileData) { // and with much to save
+		fd.mu.Lock()
+		fd.bgRun++
+		fd.mu.Unlock()
+		fd.bgMerge()
+	}
 	for _, c := range []struct {
-		who  string
-		size int
-		kind string
-		fail string
-		want syscall.Errno
-		does func(*lateRig, string, *fileData)
+		who   string
+		size  int
+		kind  string
+		fail  string
+		want  syscall.Errno
+		does  func(*lateRig, string, *fileData)
+		after bool // the release
 	}{
-		{"reads", 5000, "append", "no room", syscall.ENOSPC, reads}, {"reads", 2<<20 + 5000, "append", "no room", syscall.ENOSPC, reads},
-		{"reads", 5000, "append", "it does not get there", syscall.ETIMEDOUT, reads}, {"reads", 2<<20 + 5000, "append", "it does not get there", syscall.ETIMEDOUT, reads},
-		{"waits", 2<<20 + 5000, "in place", "it does not get there", syscall.ETIMEDOUT, waits},
+		{"reads", 5000, "append", "no room", syscall.ENOSPC, reads, false}, {"reads", 2<<20 + 5000, "append", "no room", syscall.ENOSPC, reads, false},
+		{"reads", 5000, "append", "it does not get there", syscall.ETIMEDOUT, reads, false}, {"reads", 2<<20 + 5000, "append", "it does not get there", syscall.ETIMEDOUT, reads, false},
+		{"waits", 2<<20 + 5000, "in place", "it does not get there", syscall.ETIMEDOUT, waits, false},
+		{"saves", (mergeKick + 1) << 20, "in place", "no room", syscall.ENOSPC, saves, false}, {"saves after it", (mergeKick + 1) << 20, "in place", "no room", syscall.ENOSPC, saves, true},
 	} {
 		t.Run(fmt.Sprintf("%s, %d bytes, %s, %s", c.who, c.size, c.kind, c.fail), func(t *testing.T) {
 			t.Parallel()
@@ -959,7 +967,11 @@ func TestSomebodyComesBeforeTheRelease(t *testing.T) {
 			x.must("lookup", errno)
 			stays, h := openH(t, x.a, in.Ino), openH(t, x.a, in.Ino)
 			x.failing(c.fail)
-			x.edit(h, edit{c.kind, 100, []byte("mine")})
+			mine := []byte("mine")
+			if c.size > mergeKick<<20 {
+				mine = bytes.Repeat(mine, mergeKick<<18)
+			}
+			x.edit(h, edit{c.kind, 100, mine})
 			if errno := h.Flush(bg); errno != c.want {
 				t.Fatalf("the close: %v", errno)
 			}
@@ -973,6 +985,9 @@ func TestSomebodyComesBeforeTheRelease(t *testing.T) {
 				time.Sleep(50 * time.Millisecond)
 				h.Release(bg)
 			}()
+			if c.after {
+				<-released
+			}
 			c.does(x, name, h.fd)
 			<-released
 			stays.Release(bg)
