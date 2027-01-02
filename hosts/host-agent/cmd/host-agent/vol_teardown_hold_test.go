@@ -28,7 +28,8 @@ import (
 
 // recordingVold answers the calls a teardown makes for one read/write mount
 // and records them in order: "commit" (or "commit without a freeze"), "hold",
-// "close". onCommit, if any, runs while the commit is on its way.
+// "close", and an "open" of any mount. onCommit, if any, runs while the commit is on its
+// way.
 func recordingVold(t *testing.T, sandboxID, mountID string, onCommit ...func()) func() []string {
 	t.Helper()
 	var mu sync.Mutex
@@ -53,6 +54,9 @@ func recordingVold(t *testing.T, sandboxID, mountID string, onCommit ...func()) 
 				out = append(out, mi)
 			}
 			_ = json.NewEncoder(w).Encode(out)
+		case p == "open":
+			calls = append(calls, p)
+			_, _ = w.Write([]byte(`{}`))
 		case strings.HasPrefix(p, "mounts/"+mountID+"/"):
 			action := strings.TrimPrefix(p, "mounts/"+mountID+"/")
 			call := action

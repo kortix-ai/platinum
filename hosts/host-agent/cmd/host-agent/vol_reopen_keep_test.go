@@ -159,7 +159,11 @@ func TestAbortedBootKeepsAReopenedGeneration(t *testing.T) {
 				disks := volBootDisks[sbx]
 				delete(volBootDisks, sbx)
 				volBootMu.Unlock()
-				(&volBootRefused{CodedError: &vold.CodedError{Code: "mount_failed", Msg: "guest mount failed"}, sandboxID: sbx, disks: disks}).closeDisks()
+				refused := &volBootRefused{CodedError: &vold.CodedError{Code: "mount_failed", Msg: "guest mount failed"}, sandboxID: sbx, disks: disks}
+				for _, d := range disks {
+					refused.reports = append(refused.reports, volCarriedReport{MountID: d.Mount.MountID, MountReport: vold.MountReport{State: "unmounted", Generation: d.Mount.Generation}})
+				}
+				refused.closeDisks(nil)
 			}
 			if closed, discard := v.closed(t, "vm_unflushed"); !closed || discard {
 				t.Fatalf("reopened generation closed=%v discard=%v; want closed, its writes kept", closed, discard)
@@ -171,7 +175,7 @@ func TestAbortedBootKeepsAReopenedGeneration(t *testing.T) {
 			if r["vm_unflushed"].State != "unflushed" || r["vm_unflushed"].Generation != 4 {
 				t.Fatalf("reopened generation reported %+v; want unflushed at g4", r["vm_unflushed"])
 			}
-			if how == "abortReport" && r["vm_req"].State != "unmounted" {
+			if how != "abort" && r["vm_req"].State != "unmounted" {
 				t.Fatalf("plain mount reported %+v; want unmounted", r["vm_req"])
 			}
 		})

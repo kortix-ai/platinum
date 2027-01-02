@@ -37,8 +37,10 @@ func volIsRootMount(m vold.MountInfo) bool { return m.MountPath == "/" }
 
 // volHasRootMount reports whether a running sandbox boots from a volume.
 func volHasRootMount(sandboxID string) bool {
-	for _, m := range volSandboxMounts(sandboxID) {
-		if volIsRootMount(m) {
+	_, ms := volTeardownMounts(sandboxID, volWaitStop)
+	for _, m := range ms {
+		// One whose state cannot be read does not say where it is mounted (volMountsOnDisk).
+		if volIsRootMount(m) || m.MountPath == "" && volRootBootMarked(sandboxID) {
 			return true
 		}
 	}
@@ -189,7 +191,7 @@ var hungStopCloseReserve = 3 * time.Second
 type hungStop struct {
 	budget, closeReserve time.Duration
 	kill                 func(sandboxID string) error
-	killKeepDisk         func(sandboxID string)
+	killKeepDisk         func(sandboxID string) error
 	commit               func(sandboxID string, budget, daemonWait time.Duration) map[string]bool
 	close                func(sandboxID string)
 }
@@ -217,6 +219,8 @@ func (h hungStop) commitAndClose(sandboxID string, deadline time.Time) (failed m
 		return failed, commitAt, true
 	case <-time.After(remainingBudget(deadline, time.Second)):
 		log.Printf("[host-agent] %s: hung-guest stop: the devices are still closing at the %s budget; the close finishes on its own and reports itself", sandboxID, h.budget)
+		_, ms := volTeardownMounts(sandboxID, volWaitStop)
+		volTellHeld(sandboxID, ms, "its device is still closing")
 		return failed, commitAt, false
 	}
 }
