@@ -3,7 +3,7 @@
   "feature": "apps-projects",
   "pr": 5624,
   "commit": "70d3904953b0e9432f7ecbe2da76ac9d7d2e2048",
-  "claim": "Apps that belong together can be put in a project that shares variables with them and deploys those an edit waits for, from the API, the TypeScript SDK, the command line and MCP. A release keeps the variables it was made with.",
+  "claim": "Apps can be put in a project that shares variables with them and deploys those an edit waits for, from the API, SDK, command line and MCP. A release keeps the variables it was made with.",
   "metrics": [
     {
       "name": "live checks of projects that pass: with the API, the command line, the SDK and MCP",
