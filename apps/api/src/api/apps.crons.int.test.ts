@@ -372,27 +372,66 @@ dbTest('while a control plane that knows no cron jobs still runs, no job is take
   await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id, 30_000);
 });
 
-dbTest('a release that an older control plane made live without its jobs runs none, says why, and a deploy puts it right', async () => {
-  const a = await rig.create('nginx:1', 'v1');
+dbTest('a release that an older control plane made live without its jobs runs none, nor does one made from it, says so, and a deploy puts it right', async () => {
+  const a = await rig.create('nginx:1', 'v1'), { rebuild } = await import('../apps/deploys');
   await rig.ended(a.d);
   const x = (await rig.call('POST', crons(a.id), { ...JOB, command: ['of other code'] })).body.id;
+  /** The live release has the mark, and not the jobs; none runs; and the API and its log say so. */
+  const without = async (d: string, names = ['nightly']) => {
+    expect((await rig.app(a.id)).current_deployment_id).toBe(d);
+    expect((await rig.call('POST', `${crons(a.id)}/${x}/run`)).body).toMatchObject({ code: 'cron_not_run', error: expect.stringContaining('without the cron jobs it brought') });
+    const seen = (await rig.call('GET', `/${a.id}/deployments/${d}`)).body;
+    expect([seen.crons_not_taken, (await rig.call('GET', `/${a.id}/deployments`)).body.find((o: any) => o.id === d).crons_not_taken]).toEqual([names, names]);
+    expect(seen.build_logs).toEndWith(`It went live without its cron jobs (${names.join(', ')}): deploy the app again\n`);
+    expect(await commands(a.id)).toEqual(['nightly of other code']);
+  };
+  const live = async (d: string) => { expect((await rig.ended(d)).status).toBe('live'); return d; };
   await leftWith(a.d, NEW);
-  expect((await rig.call('POST', `${crons(a.id)}/${x}/run`)).body).toMatchObject({ code: 'cron_not_run', error: expect.stringContaining('without the cron jobs it brought') });
+  await without(a.d);
   await pg`UPDATE app_crons SET next_run_at = now() WHERE id = ${x}`;
   await cron.startDue();
   expect((await rig.call('GET', `${crons(a.id)}/${x}/runs`)).body.runs).toEqual([expect.objectContaining({ status: 'skipped', error: expect.stringContaining('deploy the app again') })]);
-  // Made again by the older one, it has a copy of them. They are not taken: the job can have been deleted since.
+  // Its VM is lost and made again, twice: the same code, still without its jobs.
+  const again = await live((await rebuild(a.id, await rig.release(a.d), null))!.id);
+  expect((await rig.release(again)).config).not.toHaveProperty('crons');
+  await without(again);
+  await without(await live((await rebuild(a.id, await rig.release(again), null))!.id));
+  // An edit of a setting ships the same code.
+  const edit = async (v: string) => (await rig.call('PATCH', `/${a.id}`, { runtime_env: { RELEASE: { value: v } } })).body.deployment;
+  const edited = await edit('v2');
+  expect([edited.crons, edited.crons_not_taken]).toEqual([undefined, ['nightly']]);
+  await without(await live(edited.id));
+  // The mark itself is no edit: the same value once more ships nothing.
+  expect(await edit('v2')).toBeUndefined();
+  // Made again by the older one, it has a copy of the jobs. They are not taken, by it or by an edit that overtakes it: one can have been deleted since.
   rig.holdBoots = true;
-  const { rebuild } = await import('../apps/deploys'), again = (await rebuild(a.id, await rig.release(a.d), null))!.id;
-  await leftWith(again, NEW, MORE);
+  const copy = (await rebuild(a.id, await rig.release(edited.id), null))!.id;
+  await pg`UPDATE app_deployments SET config = config - 'crons_not_taken' WHERE id = ${copy}`;
+  await leftWith(copy, NEW, MORE);
+  const over = await edit('v3');
+  expect([over.crons, over.crons_not_taken]).toEqual([undefined, ['nightly', 'mail']]);
   rig.holdBoots = false;
-  expect((await rig.ended(again)).status).toBe('live');
-  expect(await commands(a.id)).toEqual(['nightly of other code']);
-  expect((await rig.call('POST', `${crons(a.id)}/${x}/run`)).body.code).toBe('cron_not_run');
-  await liveWith(a.id, image(2), { crons: [NEW] });
-  expect(await commands(a.id)).toEqual(['nightly new']);
+  expect(['live', 'superseded']).toContain((await rig.ended(copy)).status);
+  await without(await live(over.id), ['nightly', 'mail']);
+  // A deploy has its own say. One that is gone back to has not got its jobs since.
+  const put = await liveWith(a.id, image(2), { crons: [NEW] });
+  expect([await commands(a.id), (await rig.call('GET', `/${a.id}/deployments/${put}`)).body.crons_not_taken]).toEqual([['nightly new'], undefined]);
   expect((await rig.call('POST', `${crons(a.id)}/${x}/run`)).status).toBe(202);
+  const back = (await rig.call('POST', `/${a.id}/rollback`, { to_release: 1 })).body.deployment;
+  expect(back.crons_not_taken).toEqual(['nightly']);
+  await live(back.id);
+  expect((await rig.call('POST', `${crons(a.id)}/${x}/run`)).body).toMatchObject({ code: 'cron_not_run', error: expect.stringContaining('without the cron jobs it brought') });
+  await liveWith(a.id, image(3));
+  expect((await rig.call('GET', `/${a.id}`)).body.deployments[0]).not.toHaveProperty('crons_not_taken');
   await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id, 30_000);
+});
+
+dbTest('an answer that waits for the release names the jobs that were sent with it, as one that does not', async () => {
+  const wait = '?wait_for_state=live', made = await rig.call('POST', `/${wait}`, { slug: rig.slug(), port: 8080, source: image(1), crons: [NEW] }), id = made.body.id;
+  const asked = [made, await rig.call('POST', `/${id}/deploy${wait}`, { source: image(2), crons: [MORE] }), await rig.call('PATCH', `/${id}${wait}`, { source: image(3), crons: [NEW] })];
+  expect(asked.map((r) => [r.body.deployment.status, r.body.deployment.crons])).toEqual([['live', ['nightly']], ['live', ['mail']], ['live', ['nightly']]]);
+  expect(await commands(id)).toEqual(['mail mail', 'nightly new']);
+  await rig.call('DELETE', `/${id}`); await rig.settled(id, 30_000);
 });
 
 dbTest('a job deleted while a release that changes it is on its way stays deleted, and its VM keeps its place', async () => {
@@ -454,16 +493,19 @@ dbTest('a time that came while the app was stopped is not run after its start, h
 });
 
 dbTest('a job cannot be due more often than is allowed, however it is made or changed', async () => {
-  const id = await newApp(), one = `${crons(id)}/${(await rig.call('POST', crons(id), { ...JOB, schedule: '* * * * *' })).body.id}`;
-  cron.CRON.leastEveryMs = 5 * 60_000;
+  // Whatever it is now, and four times that.
+  const was = cron.CRON.leastEveryMs, now = was / 60_000, most = 4 * now, every = (minutes: number) => `*/${minutes} * * * *`;
+  const id = await newApp(), one = `${crons(id)}/${(await rig.call('POST', crons(id), { ...JOB, schedule: every(now) })).body.id}`;
+  cron.CRON.leastEveryMs = 4 * was;
   try {
-    for (const schedule of ['* * * * *', '*/4 * * * *', '0,3 * * * *', '0,59 0,23 * * *']) {
-      expect((await rig.call('POST', crons(id), { ...JOB, name: 'often', schedule })).body.code, schedule).toBe('bad_schedule');
-      expect((await rig.call('PATCH', one, { schedule })).body.code ?? 'same', schedule).toBe(schedule === '* * * * *' ? 'same' : 'bad_schedule');
+    for (const schedule of [every(now), every(most - 1), `0,${most - 1} * * * *`, `0,${61 - most} 0,23 * * *`]) {
+      const made = await rig.call('POST', crons(id), { ...JOB, name: 'often', schedule });
+      expect([made.body.code, made.body.error], schedule).toEqual(['bad_schedule', expect.stringContaining(`more often than every ${most} min`)]);
+      expect((await rig.call('PATCH', one, { schedule })).body.code ?? 'same', schedule).toBe(schedule === every(now) ? 'same' : 'bad_schedule');
     }
     // One from before stays as it is, and can be edited.
-    expect(await rig.call('PATCH', one, { command: ['other'] })).toMatchObject({ status: 200, body: { schedule: '* * * * *', enabled: true } });
-    expect((await rig.call('PATCH', one, { schedule: '*/5 * * * *' })).status).toBe(200);
-  } finally { cron.CRON.leastEveryMs = 60_000; }
+    expect(await rig.call('PATCH', one, { command: ['other'] })).toMatchObject({ status: 200, body: { schedule: every(now), enabled: true } });
+    expect((await rig.call('PATCH', one, { schedule: every(most) })).status).toBe(200);
+  } finally { cron.CRON.leastEveryMs = was; }
   await rig.call('DELETE', `/${id}`);
 });

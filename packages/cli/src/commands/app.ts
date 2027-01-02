@@ -90,13 +90,18 @@ async function follow(ctx: Ctx, app: string, id: string): Promise<any> {
   }
 }
 
+/** Say that a release runs no cron jobs, for it went live without those it brought. */
+function sayWithoutCrons(ctx: Ctx, app: string, d: { seq: number; crons_not_taken?: string[] } | undefined): void {
+  if (d?.crons_not_taken) note(ctx, paint.yellow('!') + ` release ${d.seq} went live without its cron jobs (${d.crons_not_taken.join(', ')}), and the app's are not run either: deploy ${app} again`);
+}
+
 /** Say a release was queued; with --wait, follow it and fail unless it went live. */
 async function queued(ctx: Ctx, args: Record<string, unknown>, app: string, d: Deployment | undefined, what: string): Promise<void> {
   if (!d) return note(ctx, paint.yellow('•') + ` ${what}: nothing to deploy`);
   note(ctx, paint.green('✓') + ` ${what} as release ${d.seq} (${d.id})`);
   if (!args.wait) return;
   const end = await follow(ctx, app, d.id);
-  if (end.status === 'live') return note(ctx, paint.green('✓') + ` release ${end.seq} is live`);
+  if (end.status === 'live') { note(ctx, paint.green('✓') + ` release ${end.seq} is live`); return sayWithoutCrons(ctx, app, end); }
   throw new CliError(`release ${end.seq} ${end.status}${end.error ? `: ${end.error.message}` : ''}`, end.error?.hint ?? undefined);
 }
 /**
@@ -468,11 +473,15 @@ const cancel = defineCommand({
 const deployments = defineCommand({
   meta: { name: 'deployments', description: 'List an app\'s deployments (release history).' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true } },
-  run: handler(async (ctx, args) => render(await ctx.client.get(`/v1/apps/${args.id}/deployments`), ctx.output, [
-    { key: 'seq', header: 'release' }, stateCol('status'), { key: 'trigger' },
-    { key: 'commit', get: (d) => (d.commit ? `${d.commit.sha.slice(0, 7)}${d.commit.branch ? ` ${d.commit.branch}` : ''}` : '-') },
-    { key: 'createdAt', header: 'created', get: (d) => (d.createdAt || d.created_at || '').slice(0, 19).replace('T', ' ') }, { key: 'id' },
-  ])),
+  run: handler(async (ctx, args) => {
+    const all = await ctx.client.get(`/v1/apps/${args.id}/deployments`);
+    render(all, ctx.output, [
+      { key: 'seq', header: 'release' }, stateCol('status'), { key: 'trigger' },
+      { key: 'commit', get: (d) => (d.commit ? `${d.commit.sha.slice(0, 7)}${d.commit.branch ? ` ${d.commit.branch}` : ''}` : '-') },
+      { key: 'createdAt', header: 'created', get: (d) => (d.createdAt || d.created_at || '').slice(0, 19).replace('T', ' ') }, { key: 'id' },
+    ]);
+    sayWithoutCrons(ctx, args.id, all.find?.((d: any) => d.status === 'live'));
+  }),
 });
 const rollback = defineCommand({
   meta: { name: 'rollback', description: 'Roll back to a previous release (default: the last one).' },

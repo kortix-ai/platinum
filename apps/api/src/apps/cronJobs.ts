@@ -8,7 +8,7 @@ import { CronError } from '../cronExpr';
 import { CRON, leastGap, nextCronTime } from './cronClock';
 import { appendLog, type Tx } from './log';
 import { appCronRuns, appCrons, appDeployments, isSite, type AppCronSpec, type AppSource } from './schema';
-import { PENDING, type AppRow, type CronRow, type DeploymentRow } from './state';
+import { PENDING, served, type AppRow, type CronRow, type DeploymentRow } from './state';
 import { olderRuns } from './vms';
 
 type Of = Pick<AppRow, 'id' | 'orgId'>;
@@ -24,7 +24,7 @@ export const tooManyJobs = () => new CronRefused('cron_limit', `an app has at mo
 /**
  * Throws while a control plane that knows no jobs works on this database: it would make a release live without the jobs it
  * brought. Where that cannot be told, behind a transaction pooler, jobs are taken: else such an installation would never
- * have any, for a mix that lasts minutes. A release that lost its jobs in one runs none at all (cron.ts verdict).
+ * have any, for a mix that lasts minutes. A release that lost its jobs in one runs none at all (jobsNotTaken).
  */
 export async function noneOlder(tx?: Tx): Promise<void> {
   if (await olderRuns('crons', tx)) throw new CronRefused('update_in_progress', 'the platform is being updated, and part of it does not know cron jobs yet; try again in a few minutes');
@@ -33,7 +33,7 @@ export async function noneOlder(tx?: Tx): Promise<void> {
 /** When a job with this schedule is next due. Throws CronError for one that no job can have: the only place that says so. */
 export function firstDue(schedule: string, timezone: string): Date | null {
   const next = nextCronTime(schedule, timezone, new Date());
-  if (leastGap(schedule) < CRON.leastEveryMs) throw new CronError(`'${schedule}' is due more often than every ${CRON.leastEveryMs / 60_000} minutes`);
+  if (leastGap(schedule) < CRON.leastEveryMs) throw new CronError(`'${schedule}' is due more often than every ${CRON.leastEveryMs / 60_000} min`);
   return next;
 }
 
@@ -116,6 +116,14 @@ export async function takeJobs(tx: Tx, d: DeploymentRow): Promise<void> {
   }
   await tx.update(appDeployments).set({ config: sql`${appDeployments.config} - 'crons'` }).where(and(eq(appDeployments.appId, d.appId), sql`${appDeployments.config}->'crons'->>'of' = ${brought.of}`));
 }
+
+/**
+ * The jobs, by name, that a release should have brought and did not: a control plane from before cron jobs made it live, and
+ * left them with it. The app's own can be of other code, so none is run from it, nor from one made from it, until a deploy
+ * (cron.ts verdict). One made again by such a control plane has a copy of them, which is never taken.
+ */
+export const jobsNotTaken = (d: Pick<DeploymentRow, 'config' | 'status' | 'steps' | 'restoreOf'>): string[] | undefined =>
+  d.config?.crons_not_taken ?? (d.config?.crons && (d.restoreOf || served(d)) ? d.config.crons.jobs.map((j) => j.name) : undefined);
 
 /** Delete a job and its runs. A release on its way does not bring it back: the owner's word is the later one. */
 export async function dropJob(tx: Tx, id: string): Promise<void> {

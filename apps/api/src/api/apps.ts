@@ -46,7 +46,7 @@ import { deletePreview, previewMessage, previewsHere } from '../apps/previews';
 import { CannotHavePreviews, PreviewsEditZ, bindingOf, editedPreviews } from '../apps/previewSwitch';
 import { APPS_PAGE_MAX, DEPLOYMENTS_PAGE_MAX, appsPage, deploymentsPage, parseCursor } from '../apps/list';
 import { deleteApp } from '../apps/remove';
-import { CronRefused, cancelAppRuns } from '../apps/cronJobs';
+import { CronRefused, cancelAppRuns, jobsNotTaken } from '../apps/cronJobs';
 import { CronError } from '../cronExpr';
 import { installerRefusal } from '../apps/githubInstaller';
 import { tooSmall, vmSize } from '../apps/size';
@@ -57,7 +57,7 @@ import { sleepMinutesOf, takeBackVisit } from '../apps/sleep';
 import { forget } from '../apps/autoscale';
 import { moreVmsRefusal, spendRefusal } from '../apps/spend';
 import { WatchPathsZ, skips } from '../apps/watchPaths';
-import { PENDING, healthOf, liveVmState, refreshAppState, type AppRow, type AppState, type DeploymentRow, type Health } from '../apps/state';
+import { PENDING, healthOf, liveVmState, refreshAppState, served, type AppRow, type AppState, type DeploymentRow, type Health } from '../apps/state';
 import { servesApp, servingVms, vmStates, type ServingVm } from '../apps/serving';
 import { chooseVm } from '../apps/vmChoice';
 import { vmsOf } from '../apps/vms';
@@ -945,7 +945,7 @@ const cronsSent = (b: { crons?: { name: string }[] }) => (b.crons?.length ? { cr
 async function queued(c: any, d: DeploymentRow, extra: Record<string, unknown> = {}): Promise<Response> {
   if (c.req.query('wait_for_state') !== 'live') return c.json({ queued: true, ...extra, deployment: deploymentRef(d) }, 202);
   const end = await waitForEnd(d.id);
-  return c.json({ ...deploymentRef(end), error: end.errorMessage, ...extra, deployment: deploymentRef(end) }, end.status === 'live' ? 200 : 502);
+  return c.json({ ...deploymentRef(end, d), error: end.errorMessage, ...extra, deployment: deploymentRef(end, d) }, end.status === 'live' ? 200 : 502);
 }
 
 /** Make an app and queue its first release, or say why not. The handler audits what was made, then answers with created(). */
@@ -1033,7 +1033,7 @@ async function created(c: any, { id, d }: { id: string; d: DeploymentRow | null 
   if (!d) return c.json({ ...await currentView(id), ...beside }, 201);
   if (c.req.query('wait_for_state') !== 'live') return c.json({ ...await currentView(id), deployment: deploymentRef(d), ...beside }, 201);
   const end = await waitForEnd(d.id);
-  return c.json({ ...await currentView(id), deployment: { ...deploymentRef(end), error: end.errorMessage }, ...beside }, end.status === 'live' ? 201 : 502);
+  return c.json({ ...await currentView(id), deployment: { ...deploymentRef(end, d), error: end.errorMessage }, ...beside }, end.status === 'live' ? 201 : 502);
 }
 
 /**
@@ -1321,7 +1321,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!d) return c.json({ ...await currentView(found.id), redeploy_queued: false });
     if (c.req.query('wait_for_state') === 'live') {
       const end = await waitForEnd(d.id);
-      return c.json({ ...await currentView(found.id), redeployed: true, redeploy_queued: true, deployment: { ...deploymentRef(end), error: end.errorMessage } });
+      return c.json({ ...await currentView(found.id), redeployed: true, redeploy_queued: true, deployment: { ...deploymentRef(end, d), error: end.errorMessage } });
     }
     return c.json({ ...await currentView(found.id), redeploy_queued: true, deployment: deploymentRef(d) });
   }))
@@ -1827,7 +1827,10 @@ async function loadRelease(c: any): Promise<{ app?: AppRow; d?: DeploymentRow; a
 }
 
 /** A release's whole log, as the worker kept it. */
-const buildLogOf = async (d: DeploymentRow): Promise<string> => logText(await readLog(d.id));
+const buildLogOf = async (d: DeploymentRow): Promise<string> => {
+  const text = logText(await readLog(d.id)), without = served(d) ? jobsNotTaken(d) : undefined;
+  return without ? `${text}\nIt went live without its cron jobs (${without.join(', ')}): deploy the app again\n` : text;
+};
 
 /** The caller named a VM that is not one of those that serve the app now. */
 const noSuchVm = (vms: ServingVm[]) => ({ error: 'no VM of this app that serves it now has this id', code: 'vm_not_found', vms: vms.map((v) => v.id) });

@@ -66,8 +66,10 @@ export interface AppDeploymentRef {
   seq: number;
   status: AppDeploymentStatus;
   error?: string | null;
-  /** The cron jobs that were sent with it, by name, until they have gone live with it. */
+  /** The cron jobs that were sent with it, by name. They are the app's once it is live. */
   crons?: string[];
+  /** Cron jobs, by name, that it or the release it was made from went live without: the app's jobs are not run either, until the next deploy. */
+  crons_not_taken?: string[];
   /** The release ended without going live after its release command was sent: the command may have run. */
   release_cmd_may_have_run?: true;
 }
@@ -120,6 +122,8 @@ export interface AppDeployment {
   duration_ms: number | null;
   /** True while this superseded release can be restored by `rollback`. */
   can_rollback: boolean;
+  /** Cron jobs, by name, that it or the release it was made from went live without: the app's jobs are not run either, until the next deploy. */
+  crons_not_taken?: string[];
   /** The release ended without going live after its release command was sent: the command may have run. */
   release_cmd_may_have_run?: true;
   [k: string]: unknown;
@@ -640,6 +644,30 @@ export class AppDeploymentNotLiveError extends PlatinumError {
   }
 }
 
+/**
+ * The change was made, but without cron jobs that were sent with it: the API was just being updated, and part of it
+ * did not know them yet. The app's jobs stay as they were; deploy again in a few minutes. `missing` has their names,
+ * `deployment` the release that was queued, if one was, and `body` the whole answer.
+ */
+export class AppCronsNotTakenError extends PlatinumError {
+  readonly deployment: AppDeploymentRef | null;
+  constructor(readonly missing: string[], deployment: unknown, body: unknown) {
+    const d = completeRef(deployment);
+    super(409, body, `${d ? `release ${d.seq} (${d.id}) was queued` : 'the change was made'} without these cron jobs: ${missing.join(', ')}. The API is being updated; deploy again in a few minutes`, 'crons_not_taken');
+    this.deployment = d;
+    this.name = 'AppCronsNotTakenError';
+  }
+}
+
+/** The answer to a change that brought `crons`, refused unless its release has every one of them. */
+function withCronsOrThrow<T>(r: T, crons: unknown): T {
+  if (!Array.isArray(crons)) return r;
+  const d = (r as { deployment?: Partial<AppDeploymentRef> } | null)?.deployment;
+  const missing = crons.map((j) => String(j?.name)).filter((n) => !d?.crons?.includes(n) || d.crons_not_taken?.includes(n));
+  if (missing.length) throw new AppCronsNotTakenError(missing, d, r);
+  return r;
+}
+
 /** A release reference with its id, number and status, or null. */
 function completeRef(d: unknown): AppDeploymentRef | null {
   const r = d as Partial<AppDeploymentRef> | null | undefined;
@@ -780,15 +808,18 @@ export class AppsClient {
   async get(id: string): Promise<AppDetail> { return this.read(this.base(id)); }
 
   /** POST /v1/apps — create an app; with a `source` its first release is queued.
-   *  With `waitForLive`, a first release that does not go live throws `AppDeploymentNotLiveError`. */
+   *  With `waitForLive`, a first release that does not go live throws `AppDeploymentNotLiveError`.
+   *  `crons` that the API did not take throw `AppCronsNotTakenError`: the app is made all the same. */
   async create(opts: AppCreateOptions, reqOpts?: AppWaitOptions): Promise<AppMutation> {
-    return this.change('POST', '/v1/apps', appBody(opts, 'apps.create'), reqOpts);
+    const body = appBody(opts, 'apps.create');
+    return withCronsOrThrow(await this.change('POST', '/v1/apps', body, reqOpts), body.crons);
   }
 
   /** PATCH /v1/apps/:id — edit the app. An edit that changes what runs queues a release (the name, sleep,
    *  access, deploy-on-push and watch path settings do not); with
    *  `waitForLive`, one that does not go live throws `AppDeploymentNotLiveError`. An edit naming
-   *  nothing is refused before any request. */
+   *  nothing is refused before any request. `crons` that the API did not take throw `AppCronsNotTakenError`:
+   *  the edit is made all the same. */
   async update(id: string, opts: AppUpdateOptions, reqOpts?: AppWaitOptions): Promise<AppMutation> {
     const path = this.base(id);
     const body = appBody(opts, 'apps.update');
@@ -797,15 +828,16 @@ export class AppsClient {
     }
     // env_mode alone, or only fields this SDK does not know, changes nothing it can name.
     if (!Object.keys(body).some((k) => UPDATE_FIELDS.has(k))) throw refuse('options', 'apps.update needs at least one field to change');
-    return this.change('PATCH', path, body, reqOpts);
+    return withCronsOrThrow(await this.change('PATCH', path, body, reqOpts), body.crons);
   }
 
   /** DELETE /v1/apps/:id — the app, its releases and its VM. */
   async delete(id: string): Promise<{ id: string; state: 'deleted'; release_cmd_may_have_run?: true }> { return this.change('DELETE', this.base(id)); }
 
-  /** POST /v1/apps/:id/deploy — queue a release from the app's source, or from `opts.source`. */
+  /** POST /v1/apps/:id/deploy — queue a release from the app's source, or from `opts.source`.
+   *  `crons` that the API did not take throw `AppCronsNotTakenError`: the release is queued all the same. */
   async deploy(id: string, opts?: AppDeployOptions, reqOpts?: AppWaitOptions): Promise<AppQueued> {
-    return this.change('POST', `${this.base(id)}/deploy`, { ...(opts?.source ? { source: opts.source } : {}), ...(opts?.crons ? { crons: opts.crons } : {}) }, reqOpts);
+    return withCronsOrThrow(await this.change('POST', `${this.base(id)}/deploy`, { ...(opts?.source ? { source: opts.source } : {}), ...(opts?.crons ? { crons: opts.crons } : {}) }, reqOpts), opts?.crons);
   }
 
   /** GET /v1/apps/deployments — the organization's latest 100 releases across its apps, newest first. */

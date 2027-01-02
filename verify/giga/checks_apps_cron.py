@@ -4,12 +4,12 @@ import time
 from checks_apps import IMAGE, apps_on
 from core import Fail, check
 
-OVER_S = 240
+OVER_S = 300
 
 
 @check("apps.cron", "lifecycle", kind="correctness", cost="light", serial=True)
 def cron(ctx):
-    """A job of every minute runs by its schedule, in a VM that is not the app's, sees the app's variables and leaves its output. Asked for while it runs, it does not run twice. One that fails says how, one that takes too long is ended, and none runs once the app is stopped."""
+    """A job that is due runs by its schedule, in a VM that is not the app's, sees the app's variables and leaves its output. Asked for while it runs, it does not run twice. One that fails says how, one that takes too long is ended, and none runs once the app is stopped."""
     with apps_on(ctx) as apps:
         done = 0
 
@@ -37,13 +37,15 @@ def cron(ctx):
                 time.sleep(2)
             raise Fail(f"after {OVER_S} s no run of the job is over: {apps.call('GET', crons)}")
 
-        minutely = apps.call("POST", crons, {"name": "greet", "schedule": "* * * * *", "command": ["sh", "-c", 'echo "$GREETING"; echo oops >&2']})
-        r = over(minutely["id"])
+        # Once, two minutes from now: so this holds whatever the shortest interval of a job is.
+        due = time.gmtime(time.time() + 120)
+        timed = apps.call("POST", crons, {"name": "greet", "schedule": f"{due.tm_min} {due.tm_hour} * * *", "command": ["sh", "-c", 'echo "$GREETING"; echo oops >&2']})
+        r = over(timed["id"])
         if (r["status"], r["exit_code"], r["output"]) != ("succeeded", 0, "hello from the app\noops\n"):
-            raise Fail(f"the job of every minute: {r}")
+            raise Fail(f"the job that was due: {r}")
         if apps.call("GET", f"/{a['id']}")["currentSandboxId"] != vm:
             raise Fail("the app's own VM was replaced by a run")
-        apps.call("PATCH", f"{crons}/{minutely['id']}", {"enabled": False})
+        apps.call("PATCH", f"{crons}/{timed['id']}", {"enabled": False})
         ok()
 
         slow = apps.call("POST", crons, {"name": "slow", "schedule": "@yearly", "command": ["sh", "-c", "echo begun; sleep 100"], "timeout_s": 10})

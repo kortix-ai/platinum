@@ -7,7 +7,7 @@ import { readAppFile } from '../src/commands/appConfig';
 
 const MAIN = join(import.meta.dir, '..', 'src', 'main.ts');
 let server: ReturnType<typeof Bun.serve>, dir = '';
-let calls: { line: string; body: any }[] = [], crons: any[] = [], runs: any[] = [], old = false, mixed = false, stopped = false, startedBetween = false, there = false, ends: any = {};
+let calls: { line: string; body: any }[] = [], crons: any[] = [], runs: any[] = [], old = false, mixed = false, stopped = false, startedBetween = false, there = false, ends: any = {}, without: any = {};
 const NIGHTLY = { id: 'crn_1', name: 'nightly', schedule: '30 3 * * *', timezone: 'UTC', command: ['sh', '-c', 'node clean.js'], timeout_s: 300, enabled: true, next_run_at: '2026-12-29T03:30:00.000Z', last_run: null };
 const RUN = { id: 'crr_2', status: 'succeeded', scheduled_at: '2026-12-28T03:30:00.000Z', started_at: '2026-12-28T03:30:03.000Z', finished_at: '2026-12-28T03:30:15.000Z', exit_code: 0, error: null, release: 4, times: 1 };
 const SKIPPED = { ...RUN, id: 'crr_3', status: 'skipped', started_at: null, exit_code: null, release: null, error: 'the run before it had not ended', times: 7 };
@@ -23,7 +23,8 @@ beforeAll(() => {
     calls.push({ line: `${req.method} ${p}`, body });
     const deployment = { id: 'dpl_1', seq: 4, status: 'queued' };
     if (p.endsWith('/logs')) return Response.json({ text: '', cursor: 0, done: true });
-    if (p.endsWith('/deployments/dpl_1')) return Response.json({ ...deployment, status: 'live' });
+    if (p.endsWith('/deployments')) return Response.json([{ ...deployment, status: 'live', ...without }]);
+    if (p.endsWith('/deployments/dpl_1')) return Response.json({ ...deployment, status: 'live', ...without });
     if (p.includes('/crons')) {
       if (old) return Response.json({ error: 'no such route', code: 'not_found' }, { status: 404 });
       if (p.startsWith('/v1/apps/app_none/')) return Response.json({ error: 'app not found' }, { status: 404 });
@@ -42,7 +43,7 @@ beforeAll(() => {
   } });
 });
 afterAll(() => { server?.stop(true); rmSync(dir, { recursive: true, force: true }); });
-beforeEach(() => { calls = []; crons = [NIGHTLY]; runs = [SKIPPED, RUN]; old = false; mixed = false; stopped = false; there = false; ends = {}; });
+beforeEach(() => { calls = []; crons = [NIGHTLY]; runs = [SKIPPED, RUN]; old = false; mixed = false; stopped = false; there = false; ends = {}; without = {}; });
 
 async function pt(...words: string[]) {
   const p = Bun.spawn([process.execPath, MAIN, 'app', ...words], { stdin: 'ignore', stdout: 'pipe', stderr: 'pipe',
@@ -150,6 +151,16 @@ test('a server without cron jobs gets nothing of a folder that has them; one tha
   toml(JOBS.replace('30 3 * * *', 'bad'));
   const r = await pt('deploy', dir);
   expect([r.code, r.err.includes('a schedule has five fields') || r.err, r.err.includes('release 4'), writes().length]).toEqual([1, true, false, 1]);
+}, 30_000);
+
+test('a release that went live without its jobs is said to have, by what waits for it and by the list', async () => {
+  there = true;
+  for (const words of [['deploy', 'app_1', '--wait'], ['deployments', 'app_1']]) {
+    without = {};
+    expect((await pt(...words)).err).not.toContain('cron jobs');
+    without = { crons_not_taken: ['nightly', 'mail'] };
+    expect(await pt(...words)).toMatchObject({ code: 0, err: expect.stringContaining('release 4 went live without its cron jobs (nightly, mail)') });
+  }
 }, 30_000);
 
 test('what a [[cron]] cannot mean is refused by line, and a password is not repeated', () => {

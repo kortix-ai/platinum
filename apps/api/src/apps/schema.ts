@@ -105,6 +105,8 @@ export type ReleaseConfig = {
   release_timeout_minutes?: number;
   /** The cron jobs the request that queued it brought, and who sent that. They go live with it (apps/cronJobs.ts), and are gone from here once they have, or never will. */
   crons?: { by: string | null; jobs: AppCronSpec[]; /** The release they were sent with: an edit that overtakes it on its way has them too. */ of: string };
+  /** The names of those that it, or the release it is made from, went live without (apps/cronJobs.ts jobsNotTaken). */
+  crons_not_taken?: string[];
 };
 /** A cron job as a deploy brings it. What it leaves out is the usual, or stays as it is. */
 export type AppCronSpec = { name: string; schedule: string; command: string[]; timezone?: string; timeout_s?: number };

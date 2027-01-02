@@ -34,6 +34,7 @@ import { appsEnabled, cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
 import { CRON, nextCronTime } from './cronClock';
+import { jobsNotTaken } from './cronJobs';
 import { liveRelease, lockApp, releaseConfig } from './deploys';
 import { releaseSecrets } from './env';
 import { NOT_SHOWN, tailBytes, type Tx } from './log';
@@ -80,7 +81,7 @@ export async function verdict(cron: Pick<CronRow, 'orgId' | 'createdBy'>, app: A
   // From before a release had its size written down: it would be that of the app as it is by then.
   if (!release.config) return { skip: 'the live release is from before cron jobs: deploy the app again' };
   // A control plane from before cron jobs made it live: its own jobs are not set, and the app's can be of other code.
-  if (release.config.crons) return { skip: 'the live release went live without the cron jobs it brought: deploy the app again' };
+  if (jobsNotTaken(release)) return { skip: 'the live release went live without the cron jobs it brought: deploy the app again' };
   const broke = await mayNotSpend(cron.orgId, cron.createdBy);
   if (broke) return { skip: broke };
   // The same question a deploy asks. A disk that one VM alone can write is the app's, and is never taken from it.
