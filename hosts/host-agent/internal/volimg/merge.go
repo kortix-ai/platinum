@@ -3,6 +3,7 @@ package volimg
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"regexp"
 	"sort"
@@ -283,6 +284,13 @@ type PlanOpts struct {
 	// journal, which head never took because that job made no transaction.
 	// nil: never.
 	SameSQLiteHead func(ctx context.Context, b, h SQLiteEntries) (bool, error)
+	// SQLiteCommit is asked about a job that only took a database's journal
+	// away (or emptied it), the database itself being B's still. It reports
+	// whether that is shown to have committed a transaction: B's journal is
+	// in use and undoes something in the database (SQLiteUndoes), and a sync
+	// did not bring the version. ErrSQLiteUnknown: it cannot be told. nil:
+	// never.
+	SQLiteCommit func(ctx context.Context, b, m SQLiteEntries) (bool, error)
 	// SameBytes (drive mode) reports whether two regular files of the same
 	// size hold the same bytes. Each is head's (as the batch has it now) or,
 	// with Side, this job's. A version equal to the one kept at the path, or
@@ -1065,6 +1073,12 @@ func sameVersion(a, b *Entry) bool {
 	return a.Type == b.Type && a.Vid == b.Vid
 }
 
+// ErrSQLiteUnknown is PlanOpts.SQLiteCommit's answer when it cannot tell.
+var ErrSQLiteUnknown = errors.New("volimg: not known whether that was a commit")
+
+// noLog: a -wal or -journal that is not there, or is empty, holds nothing.
+func noLog(e *Entry) bool { return e == nil || e.Size == 0 }
+
 // same compares the database, -wal and -journal; -shm is never content.
 func (s sqliteSide) same(o sqliteSide) bool {
 	for i := 0; i < 3; i++ {
@@ -1179,7 +1193,10 @@ next:
 //   - A job whose members are copies of head's versions (a drive sync wrote
 //     them), deletions and empty sidecars only, or whose version is a
 //     checkpoint or rollback of the one it was given (o.SameSQLite), made no
-//     transaction: dropped.
+//     transaction: dropped. Only taking the journal away (or emptying it) is
+//     how SQLite commits, so that is a write where it is shown to have been
+//     a commit (o.SQLiteCommit), or where that cannot be told and head still
+//     holds the content of the job's base.
 //   - Deleting the database loses to a newer remote change (R8).
 //   - Otherwise, when head changed it since the job's base (its committed
 //     content, o.SameSQLiteHead, not only its files), the later
@@ -1216,11 +1233,31 @@ func planSQLite(ctx context.Context, h *HeadView, b, m Tree, plan *Plan, k strin
 			own = true
 		}
 	}
+	// SQLite's last step of a commit: the database is written already, in an
+	// earlier job that was dropped or kept with its journal, and the journal
+	// goes. With rows in a -wal the journal says nothing.
+	commit := bs[0] != nil && sameVersion(bs[0], ms[0]) && noLog(bs[1]) && noLog(ms[1]) && !noLog(bs[2]) && noLog(ms[2])
+	if commit && o.SQLiteCommit != nil {
+		if own, err = o.SQLiteCommit(ctx, SQLiteEntries{k, bs[0], bs[1], bs[2]}, SQLiteEntries{k, ms[0], ms[1], ms[2]}); errors.Is(err, ErrSQLiteUnknown) {
+			// Where head still holds what the job started from, it takes the
+			// job's version: nobody else's is at stake. That job's own save
+			// before, with the transaction in flight, can have been dropped.
+			if own, err = bs.same(hs), nil; !own && !hs.empty() && o.SameSQLiteHead != nil {
+				own, err = o.SameSQLiteHead(ctx, SQLiteEntries{k, bs[0], bs[1], bs[2]}, SQLiteEntries{abs[0], hs[0], hs[1], hs[2]})
+				if Refused(err) {
+					own, err = false, nil
+				}
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+	}
 	deleted := ms.empty() && !bs.empty()
 	if !own && !deleted {
 		return nil, nil
 	}
-	if own && o.SameSQLite != nil {
+	if own && !commit && o.SameSQLite != nil {
 		same, err := o.SameSQLite(ctx, SQLiteEntries{k, bs[0], bs[1], bs[2]}, SQLiteEntries{k, ms[0], ms[1], ms[2]})
 		if err != nil {
 			return nil, err
@@ -1242,6 +1279,13 @@ func planSQLite(ctx context.Context, h *HeadView, b, m Tree, plan *Plan, k strin
 			return nil, err
 		}
 		remote = !same
+	}
+	if remote && !o.KeepBoth && own && ms[0] == nil && hs[0] != nil {
+		// A program goes on writing the log of a database file that is gone.
+		// Nobody can read that log, and head has a database that somebody else
+		// wrote: git mode would keep nothing of it.
+		plan.skip(abs[0], ReasonDeleteLost)
+		return nil, nil
 	}
 	if deleted {
 		if remote && !hs.empty() {

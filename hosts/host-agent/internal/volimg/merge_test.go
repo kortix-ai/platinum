@@ -2,6 +2,7 @@ package volimg
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"reflect"
@@ -322,6 +323,7 @@ func TestDriveMergeRules(t *testing.T) {
 		// HeadSame is what SameSQLiteHead says: head's database holds the
 		// base's committed content.
 		HeadSame bool
+		Commit   bool // what SQLiteCommit says
 	}
 	cases := []struct {
 		name      string
@@ -458,6 +460,67 @@ func TestDriveMergeRules(t *testing.T) {
 			overwrote: []string{"/rb (conflict).db conflict_copy"},
 		},
 		{
+			// What is shown is not asked a second time (Same).
+			name: "sqlite: a commit that only removed the journal is a write",
+			H:    spec{"rb.db": "f:P@10"},
+			jobs: []djob{{B: spec{"rb.db": "f:T@15", "rb.db-journal": "f:T@15"}, M: spec{"rb.db": "f:T@15"}, Side: "S", Commit: true, Same: true, HeadSame: true}},
+			want: spec{"rb.db": "f:T"},
+		},
+		{
+			name: "sqlite: a commit that only emptied the journal is a write",
+			H:    spec{"rb.db": "f:P@10"},
+			jobs: []djob{{B: spec{"rb.db": "f:T@15", "rb.db-journal": "f:T@15"}, M: spec{"rb.db": "f:T@15", "rb.db-journal": "f:S@16:0"}, Side: "S", Commit: true, HeadSame: true}},
+			want: spec{"rb.db": "f:T", "rb.db-journal": "f:S"},
+		},
+		{
+			name: "sqlite: a journal's removal that is not shown to be a commit is no write",
+			H:    spec{"rb.db": "f:H@20"},
+			jobs: []djob{{B: spec{"rb.db": "f:P", "rb.db-journal": "f:P@15"}, M: spec{"rb.db": "f:P"}, Side: "S"}},
+			want: spec{"rb.db": "f:H"},
+		},
+		{
+			name: "sqlite: a journal that goes together with the rows in a -wal is no commit",
+			H:    spec{"exp.db": "f:P", "exp.db-wal": "f:P", "exp.db-journal": "f:P"},
+			jobs: []djob{{B: spec{"exp.db": "f:P", "exp.db-wal": "f:P", "exp.db-journal": "f:P"}, M: spec{"exp.db": "f:P"}, Side: "S", Commit: true}},
+			want: spec{"exp.db": "f:P", "exp.db-wal": "f:P", "exp.db-journal": "f:P"},
+		},
+		{
+			name: "sqlite: a journal that goes from beside the rows in a -wal is no commit",
+			H:    spec{"exp.db": "f:H@20"},
+			jobs: []djob{{B: spec{"exp.db": "f:P", "exp.db-journal": "f:P"}, M: spec{"exp.db": "f:P", "exp.db-wal": "f:G@16"}, Side: "S", Commit: true}},
+			want: spec{"exp.db": "f:H"},
+		},
+		{
+			name: "sqlite: a sync's copy without the journal is no write",
+			H:    spec{"rb.db": "f:H@20"},
+			jobs: []djob{{B: spec{"rb.db": "f:P", "rb.db-journal": "f:P@15"}, M: spec{"rb.db": "f:G@16"}, Side: "S", Commit: true}},
+			want: spec{"rb.db": "f:H"},
+		},
+		{
+			name: "sqlite: the removal of an empty journal is no write",
+			H:    spec{"rb.db": "f:H@10"},
+			jobs: []djob{{B: spec{"rb.db": "f:P", "rb.db-journal": "f:P@15:0"}, M: spec{"rb.db": "f:P"}, Side: "S", Commit: true}},
+			want: spec{"rb.db": "f:H"},
+		},
+		{
+			name: "sqlite: a database deleted during a transaction is gone",
+			H:    spec{"rb.db": "f:P"},
+			jobs: []djob{{B: spec{"rb.db": "f:P", "rb.db-journal": "f:P@15"}, M: spec{}, Side: "S", Commit: true, HeadSame: true}},
+			want: spec{},
+		},
+		{
+			name: "sqlite: a transaction that goes on is no commit",
+			H:    spec{"rb.db": "f:H@10"},
+			jobs: []djob{{B: spec{"rb.db": "f:P", "rb.db-journal": "f:P@15"}, M: spec{"rb.db": "f:P", "rb.db-journal": "f:P@15", "rb.db-wal": "f:S@20:0"}, Side: "S", Commit: true}},
+			want: spec{"rb.db": "f:H"},
+		},
+		{
+			name: "sqlite: a journal that is left without its database is no commit",
+			H:    spec{"rb.db": "f:H@10"},
+			jobs: []djob{{B: spec{"rb.db-journal": "f:P@15"}, M: spec{"rb.db-wal": "f:S@20:0"}, Side: "S", Commit: true}},
+			want: spec{"rb.db": "f:H"},
+		},
+		{
 			name:    "sqlite: deleting a database head changed loses",
 			H:       spec{"exp.db": "f:H", "exp.db-wal": "f:H"},
 			jobs:    []djob{{B: spec{"exp.db": "f:0", "exp.db-wal": "f:0"}, M: spec{}, Side: "S"}},
@@ -574,7 +637,8 @@ func TestDriveMergeRules(t *testing.T) {
 					t.Fatal(err)
 				}
 				o := PlanOpts{KeepBoth: !tc.git, SameSQLite: func(context.Context, SQLiteEntries, SQLiteEntries) (bool, error) { return j.Same, nil },
-					SameSQLiteHead: func(context.Context, SQLiteEntries, SQLiteEntries) (bool, error) { return j.HeadSame, nil }}
+					SameSQLiteHead: func(context.Context, SQLiteEntries, SQLiteEntries) (bool, error) { return j.HeadSame, nil },
+					SQLiteCommit:   func(context.Context, SQLiteEntries, SQLiteEntries) (bool, error) { return j.Commit, nil }}
 				if j.Side != "" {
 					o.SideVid = vidOf(j.Side)
 				}
@@ -597,6 +661,50 @@ func TestDriveMergeRules(t *testing.T) {
 			}
 			if g, w := normReports(skip), tc.skipped; fmt.Sprint(g) != fmt.Sprint(w) {
 				t.Fatalf("skipped got %v want %v", g, w)
+			}
+		})
+	}
+}
+
+// A journal's removal that cannot be judged is taken where the volume still has
+// what the job started from, and left out where it has not, or where that is not
+// to be read. A read that fails fails the job.
+func TestMergeOfAJournalsRemovalThatCannotBeJudged(t *testing.T) {
+	outage := errors.New("connection reset")
+	for _, c := range []struct {
+		name string
+		same bool
+		err  error
+		want spec
+	}{
+		{"the same content", true, nil, spec{"x.db": "f:S"}},
+		{"another writer's", false, nil, spec{"x.db": "f:H"}},
+		{"a file that is not read", false, ErrUnsupportedExt4, spec{"x.db": "f:H"}},
+		{"an outage", false, outage, nil},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			ctx, st := context.Background(), NewMemStore()
+			h := NewHeadView(buildIndex(t, st, spec{"x.db": "f:H"}))
+			b, m := buildIndex(t, st, spec{"x.db": "f:S", "x.db-journal": "f:S"}), buildIndex(t, st, spec{"x.db": "f:S"})
+			changes, err := Diff(ctx, b, m)
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = PlanJobOpts(ctx, h, b, m, changes, "", PlanOpts{KeepBoth: true, SideVid: vidOf("S"),
+				SameSQLiteHead: func(context.Context, SQLiteEntries, SQLiteEntries) (bool, error) { return c.same, c.err },
+				SQLiteCommit:   func(context.Context, SQLiteEntries, SQLiteEntries) (bool, error) { return false, ErrSQLiteUnknown }})
+			if c.want == nil {
+				if !errors.Is(err, outage) {
+					t.Fatalf("PlanJobOpts = %v, want %v", err, outage)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			got := flatten(t, h)
+			if delete(got, ""); !reflect.DeepEqual(got, c.want) {
+				t.Errorf("head has %v, want %v", got, c.want)
 			}
 		})
 	}

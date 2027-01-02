@@ -250,7 +250,7 @@ func (g *Gateway) Merge(ctx context.Context, r MergeReq) (_ *MergeComplete, err 
 		}
 	}
 	// A drive mount's consecutive jobs apply once, folded (fold.go).
-	units := g.foldJobs(ctx, r.Jobs, subs, ins)
+	units := g.foldJobs(ctx, s.baseIdx, r.Jobs, subs, ins)
 	s.steps.mark("load")
 	given := map[string]*givenCommit{}
 	results := make([]JobResult, len(r.Jobs))
@@ -785,6 +785,32 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 		}
 		return func(e *volimg.Entry) *volimg.Layered { return imgs[e] }, nil
 	}
+	// The version of a database the mount's last sync gave it, from that head.
+	givenSQLite := func(ctx context.Context, path string) (volimg.SQLiteEntries, *givenCommit, error) {
+		ge := volimg.SQLiteEntries{Path: path}
+		gc, err := loadGiven()
+		if err != nil {
+			return ge, nil, err
+		}
+		if gc.img == nil {
+			gm, err := volimg.LoadImage(ctx, st, s.org, s.vol, *job.Given)
+			if err != nil {
+				return ge, nil, fmt.Errorf("given image: %w", err)
+			}
+			gc.img = volimg.NewLayered(ctx, st, s.org, gm, 1)
+		}
+		mem := volimg.SQLiteMembers(volimg.Join(sub, path))
+		for i, dst := range []**volimg.Entry{&ge.DB, &ge.WAL, &ge.Journal} {
+			e, ok, err := gc.idx.Lookup(ctx, mem[i])
+			if err != nil {
+				return ge, nil, err
+			}
+			if ok {
+				*dst = e
+			}
+		}
+		return ge, gc, nil
+	}
 	sameSQLite := func(ctx context.Context, be, me volimg.SQLiteEntries) (bool, error) {
 		bImg, err := baseImgs(be)
 		if err != nil {
@@ -793,30 +819,36 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 		if same, err := sqliteSame(bImg, oneImage(side), be, me); err != nil || same || job.Given == nil {
 			return same, err
 		}
-		// The version the mount's last sync gave it, from that head.
-		gc, err := loadGiven()
+		ge, gc, err := givenSQLite(ctx, me.Path)
 		if err != nil {
 			return false, err
 		}
-		if gc.img == nil {
-			gm, err := volimg.LoadImage(ctx, st, s.org, s.vol, *job.Given)
-			if err != nil {
-				return false, fmt.Errorf("given image: %w", err)
-			}
-			gc.img = volimg.NewLayered(ctx, st, s.org, gm, 1)
-		}
-		ge := volimg.SQLiteEntries{Path: me.Path}
-		mem := volimg.SQLiteMembers(volimg.Join(sub, me.Path))
-		for i, dst := range []**volimg.Entry{&ge.DB, &ge.WAL, &ge.Journal} {
-			e, ok, err := gc.idx.Lookup(ctx, mem[i])
+		return sqliteSame(oneImage(gc.img), oneImage(side), ge, me)
+	}
+	// A size, or a file that is no database or is not read by its extents,
+	// keeps it from being known. A read that fails says nothing about the
+	// files: the job fails with it, as in the other comparisons. Taken for "no
+	// commit" it would lose the transaction.
+	sqliteCommit := func(ctx context.Context, be, me volimg.SQLiteEntries) (bool, error) {
+		shown, err := func() (bool, error) {
+			bImg, err := baseImgs(be)
 			if err != nil {
 				return false, err
 			}
-			if ok {
-				*dst = e
+			if undoes, err := sqliteUndoes(bImg, be); err != nil || !undoes || job.Given == nil {
+				return undoes, err
 			}
+			ge, gc, err := givenSQLite(ctx, me.Path)
+			if err != nil {
+				return false, err
+			}
+			return sqliteDiffers(oneImage(gc.img), oneImage(side), ge, me)
+		}()
+		if errors.Is(err, errSQLiteTooLarge) || errors.Is(err, volimg.ErrNotSQLite) || volimg.Refused(err) {
+			g.cfg.Logf("[volgw] merge job %s: the journal of %s is gone, and it is not known whether that was a commit: %v", job.JobID, me.Path, err)
+			return false, volimg.ErrSQLiteUnknown
 		}
-		return sqliteSame(oneImage(gc.img), oneImage(side), ge, me)
+		return shown, err
 	}
 	// Head's version is read where the batch has it now (as sameBytes does);
 	// a member that is not there as a file of that size reads as changed.
@@ -887,6 +919,7 @@ func (g *Gateway) mergeJob(ctx context.Context, s *session, view *volimg.HeadVie
 	if in.fold != nil {
 		opts.SideVids, opts.Removed = in.fold.vids, in.fold.removed
 	}
+	opts.SQLiteCommit = sqliteCommit
 	plan, err := volimg.PlanJobOpts(ctx, view, b, m, in.changes, sub, opts)
 	if err != nil {
 		return nil, err
@@ -1050,7 +1083,11 @@ func (g *Gateway) jobBaseIndex(ctx context.Context, s *session, job MergeJob, su
 
 // maxSQLiteCompare bounds the bytes one SQLite comparison reads. A bigger
 // database a mount changed is taken as written (last write wins decides it).
-const maxSQLiteCompare = 256 << 20
+// A var for the tests that lower it.
+var maxSQLiteCompare int64 = 256 << 20
+
+// errSQLiteTooLarge: a comparison read maxSQLiteCompare bytes and has no answer.
+var errSQLiteTooLarge = errors.New("volgw: too large to compare")
 
 // maxSameBytesRead caps what a merge reads of each of two versions to tell
 // them apart: the blocks both store are compared by sha first, and only the
@@ -1066,44 +1103,85 @@ func oneImage(l *volimg.Layered) func(*volimg.Entry) *volimg.Layered {
 // sqliteSame compares a job's version of a SQLite database with its base's
 // (volimg.SQLiteSame), reading each entry from the image imgOf names.
 func sqliteSame(base, side func(*volimg.Entry) *volimg.Layered, b, m volimg.SQLiteEntries) (bool, error) {
-	var total int64
-	var refused error
-	guards := map[*volimg.Layered]*volimg.Ext4Guard{}
-	files := func(imgOf func(*volimg.Entry) *volimg.Layered, e volimg.SQLiteEntries) volimg.SQLiteFiles {
-		caches := map[*volimg.Layered]*cachedImage{}
-		f := func(x *volimg.Entry) volimg.SQLiteFile {
-			if x == nil || x.Type != volimg.TypeFile {
-				return nil
-			}
-			img := imgOf(x)
-			// Read by its extents, from the base, the side or the head: a
-			// file kept inside its inode, or encrypted, is refused.
-			g := guards[img]
-			if g == nil {
-				g = volimg.LayeredGuard(img)
-				guards[img] = g
-			}
-			if err := g.Content(x); err != nil && refused == nil {
-				refused = guardRefusal(err, x)
-			}
-			c := caches[img]
-			if c == nil {
-				c = &cachedImage{img: img, blocks: map[int64][]byte{}}
-				caches[img] = c
-			}
-			total += int64(x.Size)
-			return &volimg.ImageFile{Img: c, Entry: x}
-		}
-		return volimg.SQLiteFiles{DB: f(e.DB), WAL: f(e.WAL), Journal: f(e.Journal)}
+	r := sqliteReader{}
+	bf, mf := r.files(base, b), r.files(side, m)
+	if r.refused != nil {
+		return false, r.refused
 	}
-	bf, mf := files(base, b), files(side, m)
-	if refused != nil {
-		return false, refused
-	}
-	if total > maxSQLiteCompare {
+	if r.total > maxSQLiteCompare {
 		return false, nil
 	}
 	return volimg.SQLiteSame(bf, mf)
+}
+
+// sqliteUndoes and sqliteDiffers say yes only when they have seen it, and an
+// error is "not known". A difference is mostly in the first pages, so they stop
+// at what they read (maxSQLiteCompare), not at how large the database is.
+
+// sqliteUndoes reports whether a version's journal is in use and undoes
+// something in its database (volimg.SQLiteUndoes).
+func sqliteUndoes(imgOf func(*volimg.Entry) *volimg.Layered, e volimg.SQLiteEntries) (bool, error) {
+	r := sqliteReader{left: new(maxSQLiteCompare)}
+	f := r.files(imgOf, e)
+	if r.refused != nil {
+		return false, r.refused
+	}
+	return volimg.SQLiteUndoes(f.DB, f.Journal)
+}
+
+// sqliteDiffers reports whether two versions of a database hold different
+// committed content. (The first may not be there.)
+func sqliteDiffers(aImg, bImg func(*volimg.Entry) *volimg.Layered, a, b volimg.SQLiteEntries) (bool, error) {
+	if a.DB == nil {
+		return true, nil
+	}
+	r := sqliteReader{left: new(maxSQLiteCompare)}
+	af, bf := r.files(aImg, a), r.files(bImg, b)
+	if r.refused != nil {
+		return false, r.refused
+	}
+	same, err := volimg.SQLiteCompare(af, bf)
+	return err == nil && !same, err
+}
+
+// sqliteReader opens versions of a database for a comparison.
+type sqliteReader struct {
+	guards  map[*volimg.Layered]*volimg.Ext4Guard
+	total   int64  // the size of all files opened
+	refused error  // the first file that may not be read
+	left    *int64 // what may still be read; nil: no limit
+}
+
+// files opens one version, each entry from the image imgOf names.
+func (r *sqliteReader) files(imgOf func(*volimg.Entry) *volimg.Layered, e volimg.SQLiteEntries) volimg.SQLiteFiles {
+	caches := map[*volimg.Layered]*cachedImage{}
+	f := func(x *volimg.Entry) volimg.SQLiteFile {
+		if x == nil || x.Type != volimg.TypeFile {
+			return nil
+		}
+		img := imgOf(x)
+		// Read by its extents, from the base, the side or the head: a
+		// file kept inside its inode, or encrypted, is refused.
+		g := r.guards[img]
+		if g == nil {
+			if r.guards == nil {
+				r.guards = map[*volimg.Layered]*volimg.Ext4Guard{}
+			}
+			g = volimg.LayeredGuard(img)
+			r.guards[img] = g
+		}
+		if err := g.Content(x); err != nil && r.refused == nil {
+			r.refused = guardRefusal(err, x)
+		}
+		c := caches[img]
+		if c == nil {
+			c = &cachedImage{img: img, blocks: map[int64][]byte{}, left: r.left}
+			caches[img] = c
+		}
+		r.total += int64(x.Size)
+		return &volimg.ImageFile{Img: c, Entry: x}
+	}
+	return volimg.SQLiteFiles{DB: f(e.DB), WAL: f(e.WAL), Journal: f(e.Journal)}
 }
 
 // cachedImage reads an image through the last few whole blocks it read: a
@@ -1112,6 +1190,7 @@ type cachedImage struct {
 	img    *volimg.Layered
 	blocks map[int64][]byte
 	order  []int64
+	left   *int64 // see sqliteReader
 }
 
 func (c *cachedImage) ReadAt(p []byte, off int64) (int, error) {
@@ -1120,6 +1199,11 @@ func (c *cachedImage) ReadAt(p []byte, off int64) (int, error) {
 		i, bo := (off+int64(n))/volimg.BlockSize, (off+int64(n))%volimg.BlockSize
 		b, ok := c.blocks[i]
 		if !ok {
+			if c.left != nil {
+				if *c.left -= volimg.BlockSize; *c.left < 0 {
+					return n, errSQLiteTooLarge
+				}
+			}
 			b = make([]byte, volimg.BlockSize)
 			if _, err := c.img.ReadAt(b, i*volimg.BlockSize); err != nil {
 				return n, err
