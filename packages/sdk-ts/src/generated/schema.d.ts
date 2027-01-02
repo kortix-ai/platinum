@@ -13879,7 +13879,7 @@ export interface operations {
                                 status: string;
                             };
                         }[];
-                        /** @description The apps that were not, each with the answer that a deploy of it alone gets. */
+                        /** @description The apps that were not, each with why, as a deploy of it alone would say it. Code `source_not_live`: its saved source is not what it runs, and no new code is deployed here. Deploy that app by itself. */
                         refused: ({
                             app_id: string;
                             slug: string;
@@ -13913,7 +13913,7 @@ export interface operations {
                                 status: string;
                             };
                         }[];
-                        /** @description The apps that were not, each with the answer that a deploy of it alone gets. */
+                        /** @description The apps that were not, each with why, as a deploy of it alone would say it. Code `source_not_live`: its saved source is not what it runs, and no new code is deployed here. Deploy that app by itself. */
                         refused: ({
                             app_id: string;
                             slug: string;
@@ -13990,7 +13990,7 @@ export interface operations {
                                 status: string;
                             };
                         }[];
-                        /** @description The apps that were not, each with the answer that a deploy of it alone gets. */
+                        /** @description The apps that were not, each with why, as a deploy of it alone would say it. Code `source_not_live`: its saved source is not what it runs, and no new code is deployed here. Deploy that app by itself. */
                         refused: ({
                             app_id: string;
                             slug: string;
