@@ -309,7 +309,6 @@ describe('the commit is of the source that is deployed', () => {
     const start = await t.post('start');
     expect([start.deployment, start]).toEqual([undefined, expect.objectContaining(told)]);
     expect(await t.releases()).toBe(2);
-    await t.vmsOnly();
 
     const one = await t.edit(t.k('1'));
     expect(one).toMatchObject({ redeploy_queued: true, source: { ref: t.branch }, ...told });
@@ -330,6 +329,8 @@ describe('the commit is of the source that is deployed', () => {
     const again = await t.post('start');
     expect(again).toMatchObject(told);
     expect(await t.went(again)).toEqual(['live', t.was, 'trunk', '2']);
+    // After the lost VM: one that had several is restarted without a release.
+    await t.vmsOnly();
 
     expect(await t.went(await t.post('deploy'))).toEqual(['live', t.newest, t.branch, '2']);
     const last = await t.edit(t.k('3'));
