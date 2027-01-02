@@ -33,8 +33,8 @@
 - An `image` source of `app_deploy` takes `username` and `token`, the login of a registry that asks for one;
   `{ kind: "image", token: null }` removes it and deploys nothing. `app_get` says who
   the app signs in as, never the token.
-- Projects of apps, which belong together: `app_projects_list` and `app_project_get` (read), `app_project_save`,
-  `app_project_deploy` and `app_project_delete` (manage). `app_deploy` takes `project_id`, and
+- Projects of apps, which belong together and share variables: `app_projects_list` and `app_project_get` (read), `app_project_env`
+  (write), `app_project_save`, `app_project_deploy` and `app_project_delete` (manage). `app_deploy` takes `project_id`, and
   `app_get` shows it. No tool shows a shared value, only its key.
 - `browser_create` takes `profile_id` and `persist`: the browser starts from the saved profile and, with `persist`,
   saves itself into it at every stop. Browser rows carry `profile_id` and `persist`. `browser_load_profile` (manage)

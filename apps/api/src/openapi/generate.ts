@@ -163,7 +163,7 @@ const SUMMARIES: Record<string, string> = {
   'POST /v1/apps/projects':               'Create a project, to group apps in',
   'GET /v1/apps/projects':                'List the organization\'s projects',
   'GET /v1/apps/projects/{id}':           'Get a project',
-  'PATCH /v1/apps/projects/{id}':         'Rename a project',
+  'PATCH /v1/apps/projects/{id}':         'Rename a project, or edit the variables it shares',
   'POST /v1/apps/projects/{id}/deploy':   'Deploy the apps of a project that an edit waits for',
   'DELETE /v1/apps/projects/{id}':        'Delete a project; no app is deleted with it',
   'GET /v1/apps/log-targets':              'List the places the organization\'s app logs are sent to, and how each does',

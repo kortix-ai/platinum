@@ -5,8 +5,11 @@
 // All of it is secret, except the names given with --plain: one marked by mistake is only hidden, one that is not is shown
 // to everybody in the organization. No message repeats a line, or a word of one: it can be a piece of a secret.
 import { readFileSync } from 'node:fs';
-import { CliError } from '../context';
-import { entriesOf, type EnvIn } from './appSettings';
+import { CliError, type Ctx } from '../context';
+import { paint } from '../output';
+import { note } from '../util';
+import { checkSettings, entriesOf, parseEnv, type EnvIn } from './appSettings';
+import { readSecretValue } from './secret';
 
 /** What the platform itself puts in an app's VM, over anything the app has there (apps/api/src/apps/platform.ts vmCreateBody). */
 const RESERVED = ['PT_APP_CMD', 'PT_APP_AFTER'];
@@ -78,4 +81,35 @@ export function envFileOf(args: Record<string, any>): EnvIn {
 export function setFrom(path: string, fromFile: EnvIn, sent: Record<string, unknown>): string {
   const names = Object.keys(fromFile).filter((k) => sent[k] === fromFile[k]), plain = names.filter((k) => !fromFile[k]!.secret), secret = names.filter((k) => fromFile[k]!.secret);
   return `from ${path}: ${[secret.length ? `${secret.join(', ')} (secret)` : '', plain.length ? `${plain.join(', ')} (plain)` : ''].filter(Boolean).join('; ') || 'nothing, a flag sets each of them'}`;
+}
+/** Which variables --env-file set. Names only. */
+export function saySet(ctx: Ctx, args: Record<string, any>, fromFile: EnvIn, sent: unknown): void {
+  if (args['env-file'] !== undefined) note(ctx, paint.green('✓') + ` set ${setFrom(args['env-file'], fromFile, (sent ?? {}) as EnvIn)}`);
+}
+
+export const ENV_FILE_ARGS = {
+  'env-file': { type: 'string', description: 'A .env file: every variable in it is set, each as a secret. A flag that sets the same one wins' },
+  plain: { type: 'string', repeatable: true, description: 'The variables of --env-file that are no secrets, "K,K2": their values can be read again. Repeatable' },
+} as const;
+/** How the variables of an app, and those that a project shares, are edited. */
+export const ENV_ARGS = {
+  set: { type: 'string', repeatable: true, description: '"K=V,K2=V2". Repeatable' },
+  secret: { type: 'string', repeatable: true, description: 'A secret (never shown again): KEY asks for its value, or reads it from a pipe. Or "K=V,K2=V2". Repeatable' },
+  unset: { type: 'string', repeatable: true, description: '"K,K2". Repeatable' },
+  ...ENV_FILE_ARGS,
+} as const;
+/** What those flags change, as the API's edit of a map of variables; null: nothing. `command` is how to pipe a secret to it. */
+export async function envEdit(ctx: Ctx, args: Record<string, any>, command: string): Promise<{ env: Record<string, EnvIn[string] | null>; fromFile: EnvIn } | null> {
+  // Read before the API is asked: what is mistyped changes nothing.
+  const secrets: string[] = args.secret ?? [], toRead = entriesOf(secrets.filter((s) => !s.includes('=')), 'secret');
+  const set = parseEnv(args.set, 'set'), secret = parseEnv(secrets.filter((s) => s.includes('=')), 'secret', true);
+  const fromFile = envFileOf(args), gone = Object.fromEntries(entriesOf(args.unset, 'unset').map((k) => [k, null]));
+  if (toRead.length > 1) throw new CliError('--secret: only one value can be read at a time', 'run the command once for each KEY');
+  for (const key of toRead) {
+    checkSettings({ runtime_env: parseEnv(`${key}=`, 'secret') });   // its name, before its value is asked for
+    if ([set, secret, gone].some((named) => Object.hasOwn(named, key))) throw new CliError('--secret: the variable to read a value for is named twice', 'name it once');
+    secret[key] = { value: await readSecretValue(ctx, command), secret: true };
+    checkSettings({ runtime_env: secret });
+  }
+  return args.set || args.secret || args.unset || args['env-file'] ? { env: { ...fromFile, ...set, ...secret, ...gone }, fromFile } : null;
 }

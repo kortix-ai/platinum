@@ -47,9 +47,9 @@
 - `--image-user NAME` with `--image`, on `pt app create` and `pt app deploy ID`, is the login of a registry that asks for one. The
   password or access token comes from `PT_APP_IMAGE_TOKEN` or `--image-token`. Left out, an app keeps the login it has.
   `pt app set ID --clear-image-login` forgets it, from the next deploy on.
-- `pt app project` groups apps that belong together: `ls`, `get ID`, `create NAME`, `rename ID NAME`, `rm ID`, and `deploy ID`, which
-  deploys those of its apps that run without a saved edit. `pt app set ID --project PROJECT_ID` puts an app in one, `--clear-project`
-  takes it out, and `pt app create` takes `--project`.
+- `pt app project` groups apps that belong together: `ls`, `get ID`, `create NAME`, `rename ID NAME`, `rm ID`. `env ID` with the flags of
+  `pt app env`, and `--build`, changes the variables that all its apps are given and their code can read, and `deploy ID` deploys the apps that run without the
+  last edit. `pt app set ID --project PROJECT_ID` puts an app in one, `--clear-project` takes it out, and `pt app create` takes `--project`.
 - `pt sandbox expose --ttl 30d` sets how long a private link works, up to a year (default one day).
 
 ### Changed

@@ -4,7 +4,6 @@ import { defineCommand } from 'citty';
 import { GLOBAL_ARGS, handler, note, promptHidden, resourceIdSegment } from '../util';
 import { render, paint, termLines, termSafe, type Column } from '../output';
 import { openUrl, shownLink } from '../browser';
-import { readSecretValue } from './secret';
 import { CliError, type Ctx } from '../context';
 import { listing, readStrict, type Typed } from '../flags';
 import { ApiError } from '../client';
@@ -12,8 +11,8 @@ import { dockerfileOf, exposedPort, isFolder, isFolderHere, mustBeFolder, mustBe
 import { APP_FILE, readAppFile } from './appConfig';
 import { appLogTarget } from './appLogTarget';
 import { orNoProjects, project } from './appProject';
-import { changesTo, checkSettings, entriesOf, isProtected, parseEnv, pathNeedsPort, settingsOf, settingsOfExisting, type EnvIn, type Mounts } from './appSettings';
-import { envFileOf, setFrom } from './appEnvFile';
+import { changesTo, checkSettings, isProtected, parseEnv, pathNeedsPort, settingsOf, settingsOfExisting, type Mounts } from './appSettings';
+import { ENV_ARGS, ENV_FILE_ARGS, envEdit, envFileOf, saySet } from './appEnvFile';
 
 // Flags are read strictly here (../flags.ts): each command takes what its `args` declare and refuses anything else.
 
@@ -112,10 +111,6 @@ const SLEEP_ARG = { 'sleep-after': { type: 'string', description: 'Sleep after t
 const WATCH_ARG = { 'watch-path': { type: 'string', repeatable: true, description: 'With --repo: a folder or file, from the top of the repository, that a push has to change to be deployed. Repeatable (at most 20). None: every push deploys' } } as const;
 const REPLICAS_ARG = { replicas: { type: 'string', description: 'How many VMs run the app (1-10), each of its whole size and billed as one' } } as const;
 const VOLUME_ARG = { volume: { type: 'string', alias: 'v', repeatable: true, description: 'Mount a volume: NAME:/mount[:ro][:subdir=/path]. Repeatable. Writing needs a shared volume' } } as const;
-const ENV_FILE_ARGS = {
-  'env-file': { type: 'string', description: 'A .env file: every variable in it is set, each as a secret. A flag that sets the same one wins' },
-  plain: { type: 'string', repeatable: true, description: 'The variables of --env-file that are no secrets, "K,K2": their values can be read again. Repeatable' },
-} as const;
 const RUNTIME_ARGS = {
   'health-path': { type: 'string', description: 'Health check path (default /); it must answer 2xx or 3xx. none: well while its program runs, as for an app without a port' },
   'health-cmd': { type: 'string', description: 'Command run with sh -c in the app to see whether it is well, in place of the health path, e.g. "pg_isready -q"; it must exit 0 within 5 s' },
@@ -178,11 +173,6 @@ async function mustHaveLogin(ctx: Ctx, id: string, sent: Record<string, unknown>
   if (now?.source && now.source.has_token !== true) throw new CliError('this server does not support image logins: the release was queued without one, and the password was not stored', 'update the server');
 }
 
-/** Which variables --env-file set. Names only. */
-function saySet(ctx: Ctx, args: Record<string, any>, fromFile: EnvIn, sent: Record<string, unknown>): void {
-  if (args['env-file'] !== undefined) note(ctx, paint.green('✓') + ` set ${setFrom(args['env-file'], fromFile, (sent.runtime_env ?? {}) as EnvIn)}`);
-}
-
 const create = defineCommand({
   meta: { name: 'create', description: 'Create an app from a container image or a git repository, and deploy it.' },
   args: {
@@ -205,7 +195,7 @@ const create = defineCommand({
     if (args.project !== undefined) await ctx.client.get(`/v1/apps/projects/${resourceIdSegment(args.project, 'project id')}`).catch(orNoProjects);
     const r = await createApp(ctx, settings, async () => from);
     note(ctx, paint.green('✓') + ` created ${r.slug || args.slug} → ${r.id || ''}`);
-    saySet(ctx, args, fromFile, settings);
+    saySet(ctx, args, fromFile, (settings as Record<string, unknown>).runtime_env);
     if (args['watch-path'] && r.watch_paths === undefined) note(ctx, paint.yellow('•') + ' this server does not support --watch-path: every push deploys the app');
     sayPorts(ctx, r);
     await mustHaveLogin(ctx, r.id, source);
@@ -322,7 +312,7 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
     if (!r?.deployment) r = await ctx.client.post(`/v1/apps/${app.id}/deploy`, names.length ? {} : { source });
   }
   const now = app ?? r, access = settings.access_mode ?? now.access_mode;
-  saySet(ctx, args, fromFile, settings);
+  saySet(ctx, args, fromFile, settings.runtime_env);
   await queued(ctx, args, now.id, r.deployment, `${app ? 'deploying' : 'created'} ${slug}`);
   if (now.url && access !== 'none') note(ctx, `  ${now.url}`);
   sayPorts(ctx, r.port_urls ? r : now);
@@ -357,12 +347,6 @@ const deploy = defineCommand({
     await queued(ctx, args, id, r.deployment, 'queued');
   }, { resourceIds: false }),
 });
-const ENV_ARGS = {
-  set: { type: 'string', repeatable: true, description: '"K=V,K2=V2". Repeatable' },
-  secret: { type: 'string', repeatable: true, description: 'A secret (never shown again): KEY asks for its value, or reads it from a pipe. Or "K=V,K2=V2". Repeatable' },
-  unset: { type: 'string', repeatable: true, description: '"K,K2". Repeatable' },
-  ...ENV_FILE_ARGS,
-} as const;
 const env = defineCommand({
   meta: { name: 'env', description: 'Set or remove runtime variables. Deploys again; what you do not name stays.' },
   args: {
@@ -371,22 +355,11 @@ const env = defineCommand({
     ...WAIT_ARG,
   },
   run: handler(async (ctx, args) => {
-    // Read before the API is asked: what is mistyped changes nothing.
-    const secrets: string[] = args.secret ?? [], toRead = entriesOf(secrets.filter((s) => !s.includes('=')), 'secret');
-    const set = parseEnv(args.set, 'set'), secret = parseEnv(secrets.filter((s) => s.includes('=')), 'secret', true);
-    const fromFile = envFileOf(args), gone = Object.fromEntries(entriesOf(args.unset, 'unset').map((k) => [k, null]));
-    if (toRead.length > 1) throw new CliError('--secret: only one value can be read at a time', 'run the command once for each KEY');
-    for (const key of toRead) {
-      checkSettings({ runtime_env: parseEnv(`${key}=`, 'secret') });   // its name, before its value is asked for
-      if ([set, secret, gone].some((named) => Object.hasOwn(named, key))) throw new CliError('--secret: the variable to read a value for is named twice', 'name it once');
-      secret[key] = { value: await readSecretValue(ctx, 'app env APP_ID --secret KEY'), secret: true };
-      checkSettings({ runtime_env: secret });
-    }
-    if (!args.set && !args.secret && !args.unset && !args['env-file']) return render((await ctx.client.get(`/v1/apps/${args.id}`)).runtime_env, ctx.output);
-    const sent = { ...fromFile, ...set, ...secret, ...gone };
+    const edit = await envEdit(ctx, args, 'app env APP_ID --secret KEY');
+    if (!edit) return render((await ctx.client.get(`/v1/apps/${args.id}`)).runtime_env, ctx.output);
     // Only what is named is sent, and the API keeps the rest: a list read here first would remove what someone else adds meanwhile.
-    const r = await ctx.client.patch(`/v1/apps/${args.id}`, { env_mode: 'merge', runtime_env: sent });
-    saySet(ctx, args, fromFile, { runtime_env: sent });
+    const r = await ctx.client.patch(`/v1/apps/${args.id}`, { env_mode: 'merge', runtime_env: edit.env });
+    saySet(ctx, args, edit.fromFile, edit.env);
     await queued(ctx, args, args.id, r.deployment, 'saved, deploying');
   }),
 });

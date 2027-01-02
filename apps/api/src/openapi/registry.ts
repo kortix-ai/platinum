@@ -57,6 +57,11 @@ const ImageSpec: JSON = {
 // An app's variables as they are shown (apps/env.ts maskEnv).
 const APP_ENV: JSON = { type: 'object', additionalProperties: { type: 'object', properties: { secret: { type: 'boolean' }, value: { type: 'string', description: 'Absent for a secret.' } }, required: ['secret'] } };
 
+const SHARED_VALUE: JSON = { type: 'object', properties: { value: { type: 'string', maxLength: 65536 }, secret: { type: 'boolean', description: 'Kept encrypted, and never shown again. The code of every app in the project can read it.' } }, required: ['value'], additionalProperties: false };
+const SHARED_IN = 'By name. As each release of its apps keeps them, `runtime_env` and `build_env` take at most 64 KiB together: encrypted, and each name twice.';
+/** What a project is to share, and an edit of that (apps/env.ts EnvInZ, EnvEditZ). */
+const SHARED_SET: JSON = { type: 'object', additionalProperties: SHARED_VALUE, description: SHARED_IN };
+const SHARED_EDIT: JSON = { type: 'object', additionalProperties: { oneOf: [SHARED_VALUE, { type: 'object', properties: { keep: { type: 'boolean', enum: [true] } }, required: ['keep'], additionalProperties: false }, { type: 'null' }] }, description: `${SHARED_IN} null removes one, and \`{"keep": true}\` leaves it as it is.` };
 const PROJECT_NAME: JSON = { type: 'string', minLength: 1, maxLength: 64, description: 'Every project of the organization has another one.' };
 /** The project of an app: as it is shown, and as it is set (api/apps.ts ProjectIdZ). */
 const APP_PROJECT_ID: JSON = { type: ['string', 'null'], description: 'The project that it is in; null: none.' };
@@ -2979,8 +2984,11 @@ export const REQUEST_BODIES: Record<string, JSON> = {
   'PATCH /v1/apps/{id}': {
     type: 'object', description: 'It takes more fields than the one described here. What is left out stays as it is.', properties: { project_id: APP_PROJECT_ID_IN }, additionalProperties: true,
   },
-  'POST /v1/apps/projects': { type: 'object', properties: { name: PROJECT_NAME }, required: ['name'], additionalProperties: false },
-  'PATCH /v1/apps/projects/{id}': { type: 'object', properties: { name: PROJECT_NAME }, additionalProperties: false },
+  'POST /v1/apps/projects': { type: 'object', properties: { name: PROJECT_NAME, runtime_env: SHARED_SET, build_env: SHARED_SET }, required: ['name'], additionalProperties: false },
+  'PATCH /v1/apps/projects/{id}': { type: 'object', properties: {
+    name: PROJECT_NAME, runtime_env: SHARED_EDIT, build_env: SHARED_EDIT,
+    env_mode: { type: 'string', enum: ['replace', 'merge'], default: 'replace', description: 'How `runtime_env` and `build_env` apply. `replace`: a plain variable that they do not name is removed, a secret one is kept. `merge`: only those that they name change.' },
+  }, description: 'It deploys nothing: an app has an edit from its next release on.', additionalProperties: false },
   'POST /v1/apps/log-targets': {
     type: 'object',
     properties: {
@@ -3894,11 +3902,11 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'PATCH /v1/apps/{id}': { '200': APP_IN_PROJECT, '400': ref('ApiError'), '404': { ...ref('ApiError'), description: '`project_not_found`, or there is no such app, or no volume of a name in it.' } },
   'GET /v1/apps/projects': { '200': { type: 'array', maxItems: 50, items: ref('AppProject'), description: 'By name.' } },
   'POST /v1/apps/projects': {
-    '201': ref('AppProject'), '400': ref('ApiError'), '409': { ...ref('ApiError'), description: '`project_name_taken`, in any case of its letters.' },
+    '201': ref('AppProject'), '400': { ...ref('ApiError'), description: '`project_env_too_large`, with `max` and `bytes`, or a field is wrong.' }, '409': { ...ref('ApiError'), description: '`project_name_taken`, in any case of its letters.' },
     '429': { ...ref('ApiError'), description: '`project_limit_exceeded`: an organization can have 50.' },
   },
   'GET /v1/apps/projects/{id}': { '200': ref('AppProject'), '404': NO_PROJECT },
-  'PATCH /v1/apps/projects/{id}': { '200': ref('AppProject'), '400': ref('ApiError'), '404': NO_PROJECT, '409': { ...ref('ApiError'), description: '`project_name_taken`' } },
+  'PATCH /v1/apps/projects/{id}': { '200': ref('AppProject'), '400': { ...ref('ApiError'), description: '`project_env_too_large`, `env_key_not_stored` for a `keep` of one that is not there, or a field is wrong.' }, '404': NO_PROJECT, '409': { ...ref('ApiError'), description: '`project_name_taken`' } },
   'POST /v1/apps/projects/{id}/deploy': {
     '200': PROJECT_DEPLOYED('No app that was asked waited for an edit.'), '202': PROJECT_DEPLOYED('At least one app was deployed. Others can have been refused.'),
     '400': ref('ApiError'), '402': { ...ref('ApiError'), description: '`insufficient_credits`, `usage_limit_exceeded` or `user_usage_limit_exceeded`: no app was deployed.' },
