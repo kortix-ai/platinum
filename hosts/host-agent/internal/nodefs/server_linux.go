@@ -1266,9 +1266,9 @@ var testSuspendHook atomic.Pointer[func()]
 
 // suspendFiles closes the host fd of every open file (releasing its locks)
 // and directory, and leaves each to be reopened by path on its next use, but one
-// that a lock is for to guestIsBack. freed
-// is called as soon as no file has a lock of before, which is known sooner than
-// its host fd is closed: that can take as long as publishing what was written.
+// that a lock is for to guestIsBack. freed is called as soon as no op finds a
+// host fd of before. The locks go a little later, and the fds are closed: that
+// can take as long as publishing what was written.
 // An op running on an old fd keeps it open until it returns (os.File defers the
 // close), so no op ever lands on a reused fd number.
 func (s *Session) suspendFiles(freed func()) {

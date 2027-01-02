@@ -74,7 +74,7 @@ type channel struct {
 	linger      *time.Timer
 	expiry      *time.Timer
 	dormant     bool
-	freed       chan struct{} // closed once the locks of a session gone dormant are free
+	freed       chan struct{} // closed once no reply can grant a lock that a session gone dormant had
 
 	// wmu serializes writes to the connection and reply numbering.
 	wmu     sync.Mutex
