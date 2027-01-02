@@ -25,6 +25,7 @@ type lateRig struct {
 	before atomic.Value // func(): runs ahead of each save of a's that goes out
 	sent   atomic.Int64 // a's tries to save a file while they fail
 	last   sync.Map     // ino -> when its last request went out
+	newest atomic.Value // string: the name of the file made last
 	n      int
 	dir    uint64 // a's programs write under the lease for it, unless it is the root
 }
@@ -116,6 +117,7 @@ func (x *lateRig) file(content []byte) string {
 	x.must("create", errno)
 	x.must("write", f.WriteAt(content, 0))
 	x.must("close", f.Close())
+	x.newest.Store(name)
 	for _, c := range []*Client{x.a, x.b} {
 		if got := x.read(c, name); !bytes.Equal(got, content) {
 			x.Fatalf("%s starts as %d bytes, not %d", name, len(got), len(content))
@@ -477,12 +479,34 @@ func inTime(t *testing.T, ok func() bool) {
 	}
 }
 
+// reader is a program on a that reads the newest file all the while.
+func (x *lateRig) reader() {
+	stop, done := make(chan struct{}), make(chan struct{})
+	x.Cleanup(func() { close(stop); <-done })
+	go func() {
+		defer close(done)
+		for {
+			select {
+			case <-stop:
+				return
+			case <-time.After(3 * time.Millisecond):
+			}
+			name, _ := x.newest.Load().(string)
+			if f, errno := x.a.OpenName(x.dir, name, false); errno == 0 {
+				f.ReadAll()
+				f.Close()
+			}
+		}
+	}()
+}
+
 // Random closes that fail on both mounts, with the saves of the other and of later
 // programs in between: what was reported as saved is never undone.
 func TestLateSavesNeverUndoASave(t *testing.T) {
 	t.Parallel()
 	r := rand.New(rand.NewSource(time.Now().UnixNano()))
 	x := newLateRig(t)
+	x.reader()
 	const slots, slot = 8, 700
 	for round := range 40 {
 		base := make([]byte, slots*slot*(1+r.Intn(2)*200))
@@ -526,6 +550,7 @@ func TestLateAppendsDoNotComeBack(t *testing.T) {
 	t.Parallel()
 	r := rand.New(rand.NewSource(time.Now().UnixNano()))
 	x := newLateRig(t)
+	x.reader()
 	for round := range 3 {
 		name := x.file(make([]byte, 1+r.Intn(2)*(2<<20)))
 		want := map[int]int{} // of each record: 1 there, 0 there or not, -1 not there
