@@ -5955,6 +5955,34 @@ export interface operations {
                 "application/json": {
                     /** @description Every project of the organization has another one. */
                     name?: string;
+                    /** @description By name. As each release of its apps keeps them, `runtime_env` and `build_env` take at most 64 KiB together: encrypted, and each name twice. null removes one, and `{"keep": true}` leaves it as it is. */
+                    runtime_env?: {
+                        [key: string]: {
+                            value: string;
+                            /** @description Kept encrypted, and never shown again. The code of every app in the project can read it. */
+                            secret?: boolean;
+                        } | {
+                            /** @enum {boolean} */
+                            keep: true;
+                        } | null;
+                    };
+                    /** @description By name. As each release of its apps keeps them, `runtime_env` and `build_env` take at most 64 KiB together: encrypted, and each name twice. null removes one, and `{"keep": true}` leaves it as it is. */
+                    build_env?: {
+                        [key: string]: {
+                            value: string;
+                            /** @description Kept encrypted, and never shown again. The code of every app in the project can read it. */
+                            secret?: boolean;
+                        } | {
+                            /** @enum {boolean} */
+                            keep: true;
+                        } | null;
+                    };
+                    /**
+                     * @description How `runtime_env` and `build_env` apply. `replace`: a plain variable that they do not name is removed, a secret one is kept. `merge`: only those that they name change.
+                     * @default replace
+                     * @enum {string}
+                     */
+                    env_mode?: "replace" | "merge";
                 };
             };
         };
@@ -8525,6 +8553,22 @@ export interface operations {
                 "application/json": {
                     /** @description Every project of the organization has another one. */
                     name: string;
+                    /** @description By name. As each release of its apps keeps them, `runtime_env` and `build_env` take at most 64 KiB together: encrypted, and each name twice. */
+                    runtime_env?: {
+                        [key: string]: {
+                            value: string;
+                            /** @description Kept encrypted, and never shown again. The code of every app in the project can read it. */
+                            secret?: boolean;
+                        };
+                    };
+                    /** @description By name. As each release of its apps keeps them, `runtime_env` and `build_env` take at most 64 KiB together: encrypted, and each name twice. */
+                    build_env?: {
+                        [key: string]: {
+                            value: string;
+                            /** @description Kept encrypted, and never shown again. The code of every app in the project can read it. */
+                            secret?: boolean;
+                        };
+                    };
                 };
             };
         };

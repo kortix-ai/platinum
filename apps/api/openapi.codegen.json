@@ -8633,8 +8633,104 @@
                     "minLength": 1,
                     "maxLength": 64,
                     "description": "Every project of the organization has another one."
+                  },
+                  "runtime_env": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "value": {
+                              "type": "string",
+                              "maxLength": 65536
+                            },
+                            "secret": {
+                              "type": "boolean",
+                              "description": "Kept encrypted, and never shown again. The code of every app in the project can read it."
+                            }
+                          },
+                          "required": [
+                            "value"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "keep": {
+                              "type": "boolean",
+                              "enum": [
+                                true
+                              ]
+                            }
+                          },
+                          "required": [
+                            "keep"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "description": "By name. As each release of its apps keeps them, `runtime_env` and `build_env` take at most 64 KiB together: encrypted, and each name twice. null removes one, and `{\"keep\": true}` leaves it as it is."
+                  },
+                  "build_env": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "oneOf": [
+                        {
+                          "type": "object",
+                          "properties": {
+                            "value": {
+                              "type": "string",
+                              "maxLength": 65536
+                            },
+                            "secret": {
+                              "type": "boolean",
+                              "description": "Kept encrypted, and never shown again. The code of every app in the project can read it."
+                            }
+                          },
+                          "required": [
+                            "value"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "object",
+                          "properties": {
+                            "keep": {
+                              "type": "boolean",
+                              "enum": [
+                                true
+                              ]
+                            }
+                          },
+                          "required": [
+                            "keep"
+                          ],
+                          "additionalProperties": false
+                        },
+                        {
+                          "type": "null"
+                        }
+                      ]
+                    },
+                    "description": "By name. As each release of its apps keeps them, `runtime_env` and `build_env` take at most 64 KiB together: encrypted, and each name twice. null removes one, and `{\"keep\": true}` leaves it as it is."
+                  },
+                  "env_mode": {
+                    "type": "string",
+                    "enum": [
+                      "replace",
+                      "merge"
+                    ],
+                    "default": "replace",
+                    "description": "How `runtime_env` and `build_env` apply. `replace`: a plain variable that they do not name is removed, a secret one is kept. `merge`: only those that they name change."
                   }
                 },
+                "description": "It deploys nothing: an app has an edit from its next release on.",
                 "additionalProperties": false
               }
             }
@@ -8661,7 +8757,8 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ApiError"
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`project_env_too_large`, `env_key_not_stored` for a `keep` of one that is not there, or a field is wrong."
                 }
               }
             }
@@ -12571,6 +12668,48 @@
                     "minLength": 1,
                     "maxLength": 64,
                     "description": "Every project of the organization has another one."
+                  },
+                  "runtime_env": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "object",
+                      "properties": {
+                        "value": {
+                          "type": "string",
+                          "maxLength": 65536
+                        },
+                        "secret": {
+                          "type": "boolean",
+                          "description": "Kept encrypted, and never shown again. The code of every app in the project can read it."
+                        }
+                      },
+                      "required": [
+                        "value"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "description": "By name. As each release of its apps keeps them, `runtime_env` and `build_env` take at most 64 KiB together: encrypted, and each name twice."
+                  },
+                  "build_env": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "object",
+                      "properties": {
+                        "value": {
+                          "type": "string",
+                          "maxLength": 65536
+                        },
+                        "secret": {
+                          "type": "boolean",
+                          "description": "Kept encrypted, and never shown again. The code of every app in the project can read it."
+                        }
+                      },
+                      "required": [
+                        "value"
+                      ],
+                      "additionalProperties": false
+                    },
+                    "description": "By name. As each release of its apps keeps them, `runtime_env` and `build_env` take at most 64 KiB together: encrypted, and each name twice."
                   }
                 },
                 "required": [
@@ -12602,7 +12741,8 @@
             "content": {
               "application/json": {
                 "schema": {
-                  "$ref": "#/components/schemas/ApiError"
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`project_env_too_large`, with `max` and `bytes`, or a field is wrong."
                 }
               }
             }
