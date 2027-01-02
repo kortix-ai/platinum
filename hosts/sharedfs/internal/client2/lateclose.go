@@ -128,28 +128,32 @@ func (fd *fileData) onlyAsks() bool { return fd.late || fd.writers == 0 }
 // publishLate saves what is late, if nobody else has saved the file since. Nothing
 // is out. fd.mu held.
 func (fd *fileData) publishLate() syscall.Errno {
-	if !fd.unsaved() {
-		fd.late = false
-		return 0
-	}
-	// The save itself is refused on another version, too (publishOnce). This is before
-	// anything of a version is fetched for it that may be gone by now.
-	if errno := fd.stillOurs(); errno != 0 {
+	for fd.unsaved() {
+		// The save itself is refused on another version, too (publishOnce). This is
+		// before anything of a version is fetched for it that may be gone by now.
+		if errno := fd.stillOurs(); errno != 0 {
+			return errno
+		}
+		if err := fd.fillAll(); err != nil {
+			fd.c.logf("publish ino=%d: fill: %v", fd.ino, err)
+			return syscall.EIO
+		}
+		errno := fd.publishOnce()
+		switch {
+		case errno == 0:
+			fd.late = false
+		case errno == syscall.ENOLCK && fd.refused != nil:
+			if errno = fd.dropLocked(); errno == 0 {
+				continue
+			}
+		case errno == syscall.ESTALE:
+			fd.patchStale, fd.staleIn = false, nil
+			return fd.giveUp("another mount has saved it since")
+		}
 		return errno
 	}
-	if err := fd.fillAll(); err != nil {
-		fd.c.logf("publish ino=%d: fill: %v", fd.ino, err)
-		return syscall.EIO
-	}
-	errno := fd.publishOnce()
-	switch errno {
-	case 0:
-		fd.late = false
-	case syscall.ESTALE:
-		fd.patchStale, fd.staleIn = false, nil
-		return fd.giveUp("another mount has saved it since")
-	}
-	return errno
+	fd.late = false
+	return 0
 }
 
 // stillOurs asks metad if nobody else has saved the file since. If somebody has,

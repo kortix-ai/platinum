@@ -291,6 +291,8 @@ type Client struct {
 
 	// testCall, if set before Start, stands between this client and its metadata calls (tests only)
 	testCall func(req *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno)
+	// testCallL, if set before Start, stands between this client and its lease and lock requests (tests only)
+	testCallL func(req wire2.ReqL, send func(wire2.ReqL) (*wire2.RespL, syscall.Errno)) (*wire2.RespL, syscall.Errno)
 
 	lmu    sync.Mutex
 	losses []LostOp // reported losses (loss.go)

@@ -142,6 +142,10 @@ type HelloOK struct {
 	// locks (ReqL.LockDeleg, client2 dlocks.go): another client's lock or
 	// lock test on that file recalls the lease first.
 	LockDeleg bool `json:"ld,omitempty"`
+	// Held: metad checks the lock a publish names (Req.HeldVer). Absent: it
+	// ignores it, and a client that may have that lock no more must not have
+	// it applied (client2 conn.go writeReq).
+	Held bool `json:"hv,omitempty"`
 }
 
 // Inode is the attribute record (FDB ("i", ino)). Inline holds file bytes when
@@ -324,6 +328,19 @@ type Req struct {
 	// Mounts writing disjoint ranges of one chunk all keep their bytes, one
 	// round trip each. Older metads answer EINVAL (nothing done).
 	Merge bool `json:"mg,omitempty"`
+	// HeldVer, HeldGen (publish): the client has bytes of the file, in this
+	// publish or still to come, that were written under a write lock on it,
+	// over version HeldVer. HeldGen is the lock lease generation that lock
+	// rode on (RespL.LockGen), 0 if metad does not know the lock (any more).
+	// If that lease does not hold, the publish applies only if no other
+	// client has written the file since HeldVer or holds a lock on it, else
+	// ENOLCK carrying the current inode (nothing done). Older metads ignore
+	// both (HelloOK.Held).
+	HeldVer uint64 `json:"hv,omitempty"`
+	HeldGen int64  `json:"hg,omitempty"`
+	// HeldTill (client-local, never on the wire): until when the client has
+	// that lock for sure, as Dl (0: it may be gone).
+	HeldTill int64 `json:"-"`
 	// Void (publish): do nothing. If there is a record of this id, it is the answer.
 	// Else ESTALE, and metad keeps a record that says so (Resp.Void), deleted in its
 	// time as the others: a copy of the request that comes later, however late and to

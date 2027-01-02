@@ -99,6 +99,10 @@ type fileData struct {
 	// pages: the kernel's cached pages of a small file open for writing,
 	// as it read them (pagebase.go)
 	pages map[int64][]byte
+	// locked: which of the unpublished bytes were written under a lock, and
+	// metad's answer that some of them must not be published (lockbytes.go)
+	locked  []*lockedBytes
+	refused *refusal
 	// by: who has the file open and has changed it since it was all saved, or has
 	// closed it since, in vain. late: something is unsaved, and the closes of all who
 	// have a part in it have failed. undone: whose part in it was given up since, and
@@ -521,7 +525,7 @@ func (fd *fileData) nothingUnsaved() {
 	fd.unfilled, fd.wlast, fd.pre = nil, nil, nil
 	fd.sizeDirty, fd.cut, fd.grown, fd.fullNext = false, 0, 0, false
 	fd.appendOnly, fd.appendBuf = false, nil
-	fd.mtime = 0
+	fd.locked, fd.mtime = nil, 0
 }
 
 // adopt makes the file version in, with nothing unsaved. fd.mu held.
@@ -915,9 +919,10 @@ func (fd *fileData) write(data []byte, off int64) (int, error) {
 
 // writeBy: a write through who, an open file (nil: not through one).
 func (fd *fileData) writeBy(who any, data []byte, off int64) (int, error) {
+	w := fd.c.writeLock(who)
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
-	if errno := fd.ready(intent{who: who}); errno != 0 {
+	if errno := fd.ready(intent{who: who, lock: w}); errno != 0 {
 		return 0, errno
 	}
 	if !fd.isDirty() || !fd.have {
@@ -928,6 +933,7 @@ func (fd *fileData) writeBy(who any, data []byte, off int64) (int, error) {
 	n, err := fd.writeLockedL(data, off, true, fd.lazyOK())
 	if err == nil {
 		fd.appendOnly, fd.appendBuf = false, nil
+		fd.noteLocked(w, off, off+int64(n))
 		fd.notePageWrite(off, data[:n])
 		fd.kickMerge()
 	}
@@ -936,15 +942,17 @@ func (fd *fileData) writeBy(who any, data []byte, off int64) (int, error) {
 
 // intent is what a program is about to do to a file.
 type intent struct {
-	who     any  // through which open file (fileData.by)
-	appends bool // an O_APPEND write, else one with a place of its own
-	alone   bool // that is a truncate
-	empties bool // to nothing
+	who     any        // through which open file (fileData.by)
+	appends bool       // an O_APPEND write, else one with a place of its own
+	alone   bool       // that is a truncate
+	empties bool       // to nothing
+	lock    *writeLock // under which
 }
 
 // ready waits until the file may be changed. What is late is saved or given up first
 // (lateclose.go), and what is pending of the other kind, appends or bytes with a place
-// of their own, is published. An append goes behind whatever other mounts appended
+// of their own, is published, and so is what does not go together with regard to
+// locks (mixes). An append goes behind whatever other mounts appended
 // meanwhile, bytes with a place do not: pending together, the append had to take
 // a place as well, the end this mount knew, and lay over what another mount had
 // appended there. While that publish runs no writer adds to the file, else it
@@ -972,9 +980,9 @@ func (fd *fileData) ready(in intent) syscall.Errno {
 			errno = fd.settleLate(in.empties)
 		case fd.turning && !turn, fd.appending && !in.appends:
 			fd.pubCond.Wait()
-		case fd.unk != nil && !in.appends, fd.doubt != nil && in.alone:
+		case fd.unk != nil && !in.appends, fd.doubt != nil && (in.alone || !in.appends && fd.mixes(in.lock, false)):
 			errno = fd.resolveUnknown()
-		case fd.isDirty() && fd.appendOnly != in.appends:
+		case fd.isDirty() && (fd.appendOnly != in.appends || !in.appends && fd.mixes(in.lock, in.alone)):
 			fd.turning, turn = true, true
 			errno = fd.publishOne()
 		case len(fd.flights) > 0 && (in.appends || in.alone):
@@ -1138,6 +1146,7 @@ const maxFileSize = 1 << 40
 
 func (fd *fileData) truncate(n int64) error { return fd.truncateBy(nil, n) }
 
+// truncateBy: a truncate through who, as writeBy.
 func (fd *fileData) truncateBy(who any, n int64) error {
 	if n < 0 {
 		return syscall.EINVAL // a size past 2^63 (SETATTR carries a uint64)
@@ -1150,9 +1159,10 @@ func (fd *fileData) truncateBy(who any, n int64) error {
 			return syscall.EFBIG
 		}
 	}
+	w := fd.c.writeLock(who)
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
-	if errno := fd.ready(intent{who: who, alone: true, empties: n == 0}); errno != 0 {
+	if errno := fd.ready(intent{who: who, alone: true, empties: n == 0, lock: w}); errno != 0 {
 		return errno
 	}
 	if !fd.isDirty() || !fd.have {
@@ -1167,6 +1177,7 @@ func (fd *fileData) truncateBy(who any, n int64) error {
 		return err
 	}
 	fd.appendOnly, fd.appendBuf = false, nil
+	fd.noteLockedSize(w, n)
 	return nil
 }
 
@@ -1577,7 +1588,13 @@ func (fd *fileData) publishLocked() syscall.Errno {
 		return fd.publishLate()
 	}
 	if fd.isDirty() && fd.mergeOK() {
-		return fd.publishMerge()
+		errno := fd.publishMerge()
+		if errno == syscall.ENOLCK && fd.refused != nil {
+			if errno = fd.dropLocked(); errno == 0 {
+				return fd.publishLocked()
+			}
+		}
+		return errno
 	}
 	if fd.appendOnly && !fd.have { // the cache holds no version to publish them on (keepPending)
 		if err := fd.ensureCurrent(); err != nil {
@@ -1600,6 +1617,12 @@ func (fd *fileData) publishLocked() syscall.Errno {
 			return syscall.EIO
 		}
 		errno := fd.publishOnce()
+		if errno == syscall.ENOLCK && fd.refused != nil {
+			if errno := fd.dropLocked(); errno != 0 {
+				return errno
+			}
+			continue
+		}
 		if errno == syscall.ESTALE && fd.patchStale && try < 100 {
 			fd.patchStale = false
 			in := fd.staleIn
@@ -2060,7 +2083,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 	if fd.replaces() && req.BaseRoot == "" && !fd.late { // a patch lies on its base also then
 		base = 0
 	}
-	in, handled, lerr = c.leasedPublish(req, base, upload, needs) // not handled when multi-linked
+	in, handled, lerr = c.leasedPublish(req, base, upload, needs, fd.journalOK) // not handled when multi-linked
 	if handled && lerr == syscall.ENOENT {
 		// the inode is not in this mount's cache: an event of another
 		// mount's unlink or rename over it was applied while this close
@@ -2107,10 +2130,16 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		if mergeFull || fd.late { // a patch, too: its list is as good on a version that says the same again
 			req.BaseVer = fd.ver
 		}
+		if !fd.appendOnly {
+			fd.nameLock(&req)
+		}
 		at := time.Now()
 		r, errno = c.call(req)
 		done()
 		switch {
+		case errno == syscall.ENOLCK && r != nil:
+			fd.refused = &refusal{r.Inode, req.HeldGen, r.Detail}
+			return errno
 		case forgot(r) && fd.appendOnly:
 			return fd.forgotten(&req, fmt.Sprintf("%d appended bytes", len(fd.appendBuf)), r)
 		case forgot(r):

@@ -92,7 +92,7 @@ func TestMalformedFramesCloseOnlyTheirSession(t *testing.T) {
 				case 2:
 					binary.LittleEndian.PutUint32(hb[0:], nodefswire.MaxPayload+1+uint32(rnd.Intn(1<<30)))
 				case 3:
-					hb[5] = byte(9 + rnd.Intn(200))
+					hb[5] = nodefswire.Note + 1 + byte(rnd.Intn(200))
 				}
 				out.Write(hb[:])
 				out.Write(make([]byte, 8))

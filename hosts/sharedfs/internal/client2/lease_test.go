@@ -236,3 +236,75 @@ func TestLeaseCoalesceCreatePublishChmod(t *testing.T) {
 		t.Fatalf("B sees mode %o inline %q", in.Mode, in.Inline)
 	}
 }
+
+// A new file saved several times before its create went out: the version this
+// mount counts is never ahead of metad's, so it takes the next one another
+// mount publishes for what it is.
+func TestSavesFoldedIntoACreateAreNotOvercounted(t *testing.T) {
+	a, b, _ := realPair(t, nil)
+	d := sharedMkdir(t, a, 1, "d")
+	a.requestLease(d, "test")
+	waitLease(t, a, d)
+	for saves := 1; saves <= 5; saves++ {
+		ino, errno := a.LibCreateFile(d, fmt.Sprintf("f%d", saves), []byte("a1"))
+		if errno != 0 {
+			t.Fatal(errno)
+		}
+		fd, _ := a.file(ino)
+		for i := 2; i <= saves; i++ {
+			if _, err := fd.write([]byte{'a', byte('0' + i)}, 0); err != nil {
+				t.Fatal(err)
+			}
+			if errno := fd.publish(); errno != 0 {
+				t.Fatal(errno)
+			}
+		}
+		if errno := a.flushFor(ino); errno != 0 {
+			t.Fatal(errno)
+		}
+		r, errno := b.call(wire2.Req{Op: wire2.OGetattr, Ino: ino})
+		if errno != 0 {
+			t.Fatal(errno)
+		}
+		fd.mu.Lock()
+		ver := fd.ver
+		fd.mu.Unlock()
+		if ver > r.Inode.Ver {
+			t.Errorf("%d saves: this mount counts version %d, metad is at %d", saves, ver, r.Inode.Ver)
+		}
+	}
+	for saves := 1; saves <= 5; saves++ {
+		in, errno := b.lookup(d, fmt.Sprintf("f%d", saves))
+		if errno != 0 {
+			t.Fatal(errno)
+		}
+		bf, _ := b.file(in.Ino)
+		bf.observe(in)
+		if _, err := bf.write([]byte("b!"), 0); err != nil {
+			t.Fatal(err)
+		}
+		if errno := bf.publish(); errno != 0 {
+			t.Fatal(errno)
+		}
+		fd, _ := a.file(in.Ino)
+		got := make([]byte, 2)
+		for end := time.Now().Add(5 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+			fd.mu.Lock()
+			err := fd.ensureCurrent()
+			fd.mu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fd.read(got, 0); err != nil {
+				t.Fatal(err)
+			}
+			if string(got) == "b!" {
+				break
+			}
+			if time.Now().After(end) {
+				t.Errorf("%d saves, then one of another mount: this mount still reads %q", saves, got)
+				break
+			}
+		}
+	}
+}

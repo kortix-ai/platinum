@@ -65,7 +65,7 @@ func (h *holdUp) RoundTrip(r *http.Request) (*http.Response, error) {
 
 func (h *holdUp) call(req *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
 	if req.Op == wire2.OPublish && !h.pass("publish") {
-		return nil, syscall.EIO
+		return &wire2.Resp{Errno: wire2.EIO}, syscall.EIO
 	}
 	return send()
 }

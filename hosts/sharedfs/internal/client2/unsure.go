@@ -53,6 +53,7 @@ type sentSave struct {
 	cut       int64
 	grown     int64
 	fullNext  bool
+	locked    []*lockedBytes // lockbytes.go
 }
 
 // unsure: a request was sent (again: not for the first time), and this answer
@@ -76,6 +77,7 @@ func (fd *fileData) inDoubt(s *sentSave) {
 	s.sizeDirty, s.cut, s.grown, s.fullNext = fd.sizeDirty, fd.cut, fd.grown, fd.fullNext
 	fd.spans, fd.holes, fd.wlast, fd.pre = nil, nil, nil, nil
 	fd.sizeDirty, fd.grown, fd.fullNext = false, 0, false
+	s.locked, fd.locked = fd.locked, nil
 	s.doubt = true
 	fd.doubt = s
 }
@@ -91,6 +93,7 @@ func (fd *fileData) resolveSave() syscall.Errno {
 	if e != 0 {
 		return e
 	}
+	fd.nameLock(&s.req) // as it is now: the lock may be gone since the last try
 	req := s.req
 	if fd.onlyAsks() {
 		req = onlyIfDone(req)
@@ -107,6 +110,10 @@ func (fd *fileData) resolveSave() syscall.Errno {
 		return errno
 	case errno == syscall.ENOENT:
 		return fd.dropGone(r)
+	case errno == syscall.ENOLCK:
+		fd.notSaved(s)
+		fd.refused = &refusal{r.Inode, s.req.HeldGen, r.Detail}
+		return fd.dropLocked()
 	default:
 		fd.notSaved(s)
 	}
@@ -126,10 +133,12 @@ func (fd *fileData) notSaved(s *sentSave) {
 		}
 	}
 	for i, ss := range s.spans {
+		fd.unlockSpans(i, fd.spans[i], s.locked) // what was written since is not under its lock
 		for _, x := range ss {
 			fd.addSpan(i, x.a, x.b)
 		}
 	}
+	fd.locked = append(fd.locked, withBytes(s.locked)...)
 	if fd.wlast == nil {
 		fd.wlast = map[int]wmark{}
 	}

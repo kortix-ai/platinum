@@ -72,6 +72,13 @@ type ReqL struct {
 	LockWait   bool   `json:"lkw,omitempty"`
 	LockWaitMs int64  `json:"lkms,omitempty"` // blocking wait cap (default 30 s)
 	LockTest   bool   `json:"lkx,omitempty"`  // F_GETLK: report a conflicting lock, take nothing
+	LockOf     uint64 `json:"lkof,omitempty"` // OLockEnd: the id of the OLock
+	LockDrop   bool   `json:"lkdr,omitempty"` // OLockEnd: release what it took
+	// LockKeep (OLockEnd with LockDrop): what the owner held of that range
+	// before the request, which has it again. LockDl: the deadline (Dl) of the
+	// OLock, after which no copy of it is granted anyway.
+	LockKeep []LockSpan `json:"lkkp,omitempty"`
+	LockDl   int64      `json:"lkdl,omitempty"`
 	// LockDeleg (with LockTest, Lease, Gen): may this client serve the
 	// file's locks itself under its lease Lease (generation Gen)? Yes when
 	// that lease is the sender's, live, and covers the file, and no lock
@@ -157,6 +164,16 @@ type RespL struct {
 	LockGen  int64 `json:"lkg,omitempty"`
 	LockRep  bool  `json:"lkr,omitempty"`
 	LockNone bool  `json:"lkn,omitempty"`
+	// LockShort (OLockEnd with LockKeep): a write lock is not back. The request
+	// had turned it into a read lock, and another owner reads there since.
+	LockShort bool `json:"lksh,omitempty"`
+}
+
+// LockSpan is a locked range of a file.
+type LockSpan struct {
+	Type  string `json:"t"`
+	Start int64  `json:"s,omitempty"`
+	Len   int64  `json:"l,omitempty"` // 0: to EOF
 }
 
 type Recall struct {

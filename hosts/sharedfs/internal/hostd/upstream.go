@@ -161,6 +161,7 @@ func (u *upstream) dial(create bool) error {
 	}
 	u.v.setRoot(&ok.Root)
 	u.v.batchMark.Store(ok.BatchMark)
+	u.v.held.Store(ok.Held)
 	if u.sub {
 		u.v.ring.init(ok.Head)
 	}

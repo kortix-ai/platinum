@@ -28,7 +28,9 @@ package client2
 //     locks).
 //   - Served: a grant revalidates nothing and an unlock publishes nothing:
 //     under the lease nobody else changes the directory, and the next
-//     holder on another mount must recall the lease first.
+//     holder on another mount must recall the lease first. While this mount
+//     cannot say that the lease is still its own, an unlock publishes first,
+//     as at metad, and its caller hears of it if that fails.
 //   - End (the lease is released: recall, unmount): new lock ops on the
 //     file wait; what was written under the file's locks is published
 //     (lockRelease), the locks still held are taken at metad (they cannot
@@ -153,7 +155,7 @@ func (t *dlockTable) mayStart(ino uint64, c *Client) bool {
 			return false
 		}
 	}
-	for k := range c.locks.stray {
+	for k := range c.locks.owed {
 		if k.ino == ino {
 			return false
 		}
@@ -162,7 +164,8 @@ func (t *dlockTable) mayStart(ino uint64, c *Client) bool {
 }
 
 // dsetlk serves setlk under the file's lease when it can. served false:
-// the caller goes to metad, and calls done when its op there is over.
+// the caller goes to metad, and calls done when its op there is over; errno is
+// then how saving what was written under a lock that is let go went so far.
 func (c *Client) dsetlk(ctx context.Context, h *handle, ino, owner uint64, lk *fuse.FileLock, flags uint32, wait bool) (served bool, errno syscall.Errno, done func()) {
 	if c.cfg.NoLockDeleg || !c.k.lockDeleg.Load() {
 		return false, 0, func() {}
@@ -172,7 +175,7 @@ func (c *Client) dsetlk(ctx context.Context, h *handle, ino, owner uint64, lk *f
 	start, end := dlockSpan(lk, flags)
 	me := dlockEnt{space: space, owner: owner, write: lk.Typ == fWrlck, start: start, end: end}
 	deadline := time.Now().Add(c.cfg.ReqTimeout)
-	started := false
+	started, saved := false, false
 	t.mu.Lock()
 	for {
 		f := t.files[ino]
@@ -194,11 +197,20 @@ func (c *Client) dsetlk(ctx context.Context, h *handle, ino, owner uint64, lk *f
 			continue
 		}
 		if lk.Typ == fUnlck {
+			if !saved && f.touched && !f.l.usableNow() {
+				saved = true
+				t.mu.Unlock()
+				res := make(chan syscall.Errno, 1)
+				c.beforeYield(lockKey{ino, owner, space}, h, func(errno syscall.Errno) { res <- errno })
+				errno = <-res
+				t.mu.Lock()
+				continue // its locks may be at metad by now
+			}
 			f.carve(space, owner, start, end)
 			t.cond.Broadcast()
 			t.mu.Unlock()
 			c.stats.dlockOps.Add(1)
-			return true, 0, nil
+			return true, errno, nil
 		}
 		if !f.l.usableNow() {
 			// renewal late: no grant on a lease that may be lapsing
@@ -230,6 +242,7 @@ func (c *Client) dsetlk(ctx context.Context, h *handle, ino, owner uint64, lk *f
 			}
 			if h != nil {
 				hs[h] = true
+				h.served.Store(true)
 			}
 			f.carve(space, owner, start, end)
 			me.hs = hs
@@ -254,7 +267,7 @@ func (c *Client) dsetlk(ctx context.Context, h *handle, ino, owner uint64, lk *f
 	}
 	t.metad[ino]++
 	t.mu.Unlock()
-	return false, 0, func() {
+	return false, errno, func() {
 		t.mu.Lock()
 		if t.metad[ino]--; t.metad[ino] <= 0 {
 			delete(t.metad, ino)
@@ -286,7 +299,9 @@ func (c *Client) startDeleg(t *dlockTable, ino uint64) {
 		c.vlogf("lock ino=%d: not served under lease dir=%d: errno %d %s", ino, l.dir, errno, detail(respOf(r)))
 		return
 	}
-	c.lockBarrier(ino) // as a grant at metad does
+	if c.lockBarrier(ino) != 0 { // as a grant at metad does
+		return
+	}
 	t.mu.Lock()
 	defer t.mu.Unlock()
 	if t.files[ino] != nil || l.dlEnded || !t.mayStart(ino, c) || c.leaseFor(c.parentOf(ino)) != l || !l.usableNow() {
@@ -384,6 +399,7 @@ func (c *Client) endDeleg(l *lease, lost, recalled bool) {
 		}
 	}
 	t.mu.Unlock()
+	var unsaved []uint64
 	for _, x := range fs {
 		if !lost && x.f.touched {
 			// the lease goes after this: the kernel's pages written under
@@ -398,6 +414,7 @@ func (c *Client) endDeleg(l *lease, lost, recalled bool) {
 			}
 			if errno != 0 {
 				c.logf("lock ino=%d: publish before its locks leave lease dir=%d: %v", x.ino, l.dir, errno)
+				unsaved = append(unsaved, x.ino)
 			}
 		}
 		for _, e := range x.f.ents {
@@ -406,6 +423,9 @@ func (c *Client) endDeleg(l *lease, lost, recalled bool) {
 				c.noteDelegLost(k, e.hs, lost)
 			}
 		}
+	}
+	for _, ino := range unsaved {
+		c.unsavedUnder(l, ino)
 	}
 	t.mu.Lock()
 	for _, x := range fs {
@@ -438,18 +458,22 @@ func (t *dlockTable) coolFile(ino uint64, now time.Time) {
 
 // lockAtMetad takes a served lock at metad (the end of its delegation).
 func (c *Client) lockAtMetad(ino uint64, e *dlockEnt) bool {
-	typ := wire2.LockRead
+	typ, ftyp := wire2.LockRead, uint32(fRdlck)
 	if e.write {
-		typ = wire2.LockWrite
+		typ, ftyp = wire2.LockWrite, fWrlck
 	}
 	var ln int64
 	if e.end != math.MaxInt64 {
 		ln = e.end - e.start
 	}
 	k := lockKey{ino, e.owner, e.space}
-	c.claimStray(k)
+	if errno := c.pay(k); errno != 0 {
+		c.logf("lock ino=%d owner=%d: taking a served lock at metad: an earlier request is not settled: %v", ino, e.owner, errno)
+		return false
+	}
 	sent := time.Now()
-	r, errno := c.callLD(wire2.ReqL{Req: wire2.Req{Op: wire2.OLock, Ino: ino}, LockKind: spaceKind(e.space), LockType: typ,
+	id := c.k.nextID.Add(1)
+	r, errno := c.askLock(context.Background(), k, wire2.ReqL{Req: wire2.Req{Op: wire2.OLock, Ino: ino, ID: id}, LockKind: spaceKind(e.space), LockType: typ,
 		LockStart: e.start, LockLen: ln, LockOwner: e.owner}, sent.Add(c.cfg.ReqTimeout))
 	if errno != 0 {
 		c.logf("lock ino=%d owner=%d: taking a served lock at metad: errno %d %s", ino, e.owner, errno, detail(respOf(r)))
@@ -457,11 +481,12 @@ func (c *Client) lockAtMetad(ino uint64, e *dlockEnt) bool {
 	}
 	until := grantUntil(c, sent, r)
 	if len(e.hs) == 0 {
-		c.noteGrant(k, r.LockGen, until, nil)
+		c.noteGrant(k, r.LockGen, until, nil, true)
 	}
 	for h := range e.hs {
-		c.noteGrant(k, r.LockGen, until, h)
+		c.noteGrant(k, r.LockGen, until, h, true)
 	}
+	c.noteRange(k, ftyp, e.start, ln, id)
 	return true
 }
 
@@ -469,10 +494,10 @@ func (c *Client) lockAtMetad(ino uint64, e *dlockEnt) bool {
 // not be taken at metad when its delegation ended).
 func (c *Client) noteDelegLost(k lockKey, hs map[*handle]bool, leaseLost bool) {
 	if len(hs) == 0 {
-		c.noteGrant(k, 0, time.Time{}, nil)
+		c.noteGrant(k, 0, time.Time{}, nil, true)
 	}
 	for h := range hs {
-		c.noteGrant(k, 0, time.Time{}, h)
+		c.noteGrant(k, 0, time.Time{}, h, true)
 	}
 	why := "its lease could not be handed back with it"
 	if leaseLost {

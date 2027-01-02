@@ -114,17 +114,18 @@ type wmark struct {
 // write. It is out while somebody waits for its answer. Without one it stays,
 // with its bytes, and is asked for again (unsure.go).
 type mflight struct {
-	spans map[int][]span
-	first map[int]uint64
-	full  map[int]bool // the chunks it names whole
-	grown int64        // the length it asks for, if a truncate made the file longer
-	req   wire2.Req
-	snap  map[string][]byte // whole chunks to upload before it goes
-	t0    time.Time
-	out   bool
-	sent  bool          // it went out once
-	tries int           // how often no answer came
-	errno syscall.Errno // the last time
+	spans  map[int][]span
+	first  map[int]uint64
+	locked []*lockedBytes // the marks of what it carries (lockbytes.go)
+	full   map[int]bool   // the chunks it names whole
+	grown  int64          // the length it asks for, if a truncate made the file longer
+	req    wire2.Req
+	snap   map[string][]byte // whole chunks to upload before it goes
+	t0     time.Time
+	out    bool
+	sent   bool          // it went out once
+	tries  int           // how often no answer came
+	errno  syscall.Errno // the last time
 }
 
 // mergeDepth: merge publishes of one file out at once from this mount
@@ -168,7 +169,7 @@ func (fd *fileData) mergeWait() syscall.Errno {
 			n, waited := tries[fl]
 			switch {
 			case !fl.out:
-				return fd.mergeSend(fl, false)
+				return fd.noLock(fd.mergeSend(fl, false))
 			case !waited:
 				tries[fl] = fl.tries
 			case fl.tries > n+1:
@@ -501,7 +502,7 @@ func (fd *fileData) mergeOnce(idx []int, hold bool) syscall.Errno {
 			}
 		}
 	}
-	fl := &mflight{spans: pub, first: map[int]uint64{}, full: full, grown: fd.grown, snap: snap, t0: t0,
+	fl := &mflight{spans: pub, first: map[int]uint64{}, locked: fd.takeLocked(pub), full: full, grown: fd.grown, snap: snap, t0: t0,
 		req: wire2.Req{Op: wire2.OPublish, Ino: fd.ino, Size: floor, Mtime: mt, Merge: true, Patch: ents, Data: data}}
 	fd.grown = 0 // asked for once: with the next publish as well it would undo a cut that comes between
 	if fd.wlast == nil {
@@ -531,6 +532,7 @@ func (fd *fileData) mergeSend(fl *mflight, hold bool) syscall.Errno {
 	if fl.req.ID == 0 {
 		fl.req.ID, fl.req.First = c.k.nextID.Add(1), new(wire2.Sent)
 	}
+	fd.nameLock(&fl.req) // as it is now: the lock may be gone since the last try
 	req, ask := fl.req, fl.tries > 0 && fd.onlyAsks()
 	if ask {
 		req = onlyIfDone(req)
@@ -577,6 +579,7 @@ func (fd *fileData) mergeSend(fl *mflight, hold bool) syscall.Errno {
 	}
 	if errno != 0 {
 		for i, ss := range fl.spans { // still ours to publish: with what came since
+			fd.unlockSpans(i, fd.spans[i], fl.locked)
 			for _, s := range ss {
 				fd.addSpan(i, s.a, s.b)
 			}
@@ -585,6 +588,11 @@ func (fd *fileData) mergeSend(fl *mflight, hold bool) syscall.Errno {
 			fd.wlast[i] = m
 		}
 		fd.grown = max(fd.grown, fl.grown)
+		fd.locked = append(fd.locked, withBytes(fl.locked)...)
+		if errno == syscall.ENOLCK && r != nil {
+			fd.refused = &refusal{r.Inode, fl.req.HeldGen, r.Detail}
+			return errno
+		}
 		if errno == syscall.EINVAL && !c.noMerge.Load() {
 			c.noMerge.Store(true)
 			c.logf("publish ino=%d: metad refused a merge publish (%s): classic publishes from now on", fd.ino, detail(r))

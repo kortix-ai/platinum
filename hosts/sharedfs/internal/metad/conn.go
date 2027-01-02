@@ -183,7 +183,7 @@ func conflictKeys(r *wire2.Req) []ckey {
 		return []ckey{ino(r.Ino, 'W')}
 	case wire2.OGetxattrs:
 		return []ckey{ino(r.Ino, 'R')}
-	case wire2.OLock, wire2.OUnlock:
+	case wire2.OLock, wire2.OUnlock, wire2.OLockEnd:
 		// not ordered: one connection carries many local lock owners, and an
 		// unlock must be able to overtake another owner's blocked lock
 		return nil
@@ -323,7 +323,7 @@ func (c *conn) handshake() (*wire2.HelloOK, error) {
 		return nil, fmt.Errorf("volume %s (store %s): %w", v.name, c.srv.storeID, err)
 	}
 	org, _ = v.org()
-	return &wire2.HelloOK{Head: stampHex(h), Root: *root, BatchMark: true, Org: org, Store: c.srv.storeID, ChunkWait: !c.hello.Mux, LockDeleg: !c.hello.Mux}, nil
+	return &wire2.HelloOK{Head: stampHex(h), Root: *root, BatchMark: true, Org: org, Store: c.srv.storeID, ChunkWait: !c.hello.Mux, LockDeleg: !c.hello.Mux, Held: true}, nil
 }
 
 // errStoreMismatch: a hello refused because this store is not the one the

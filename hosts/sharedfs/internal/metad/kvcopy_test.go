@@ -405,7 +405,7 @@ func TestVerifyComparesTheRowsNoReadReturns(t *testing.T) {
 		t.Fatal(err)
 	}
 	src := cloneMem(e.kv.(*memKV))
-	for name, key := range map[string][]byte{"opfloor": v.k.opFloor()} {
+	for name, key := range map[string][]byte{"opfloor": v.k.opFloor(), "lke": v.k.lke("A", "e1", 1)} {
 		dst := cloneMem(src)
 		dst.Update(func(tx Tx) (any, error) { tx.Set(key, []byte("x")); return nil, nil })
 		rep, err := VerifyStores(src, dst, VerifyOptions{NoFork: true})

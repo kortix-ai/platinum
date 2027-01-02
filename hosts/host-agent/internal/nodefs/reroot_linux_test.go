@@ -333,6 +333,56 @@ func TestRerootMovesALiveSessionOffTheOldMount(t *testing.T) {
 	}
 }
 
+// The new mount hears of a file that the guest has just made a moment later: it is
+// moved all the same. One that does not come stays on the old mount, after a while.
+func TestRerootLooksAgainForAFileJustMade(t *testing.T) {
+	needFuse(t)
+	files := t.TempDir()
+	old, next := filepath.Join(files, "old"), filepath.Join(files, "next") // one file system: a link has the same inode number
+	for _, d := range []string{old, next} {
+		if err := os.Mkdir(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	a, b := bindMount(t, old), bindMount(t, next)
+	hub := newTestHub()
+	g := mountGuest(t, hub, Options{Root: a})
+	made := openFile(t, g.path("made"), os.O_RDWR|os.O_CREATE)
+	defer made.Close()
+	never := openFile(t, g.path("never"), os.O_RDWR|os.O_CREATE)
+	defer never.Close()
+	for _, f := range []*os.File{made, never} {
+		if _, err := f.WriteString("before"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	linked := make(chan error, 1)
+	time.AfterFunc(100*time.Millisecond, func() { linked <- os.Link(filepath.Join(old, "made"), filepath.Join(next, "made")) })
+	t0 := time.Now()
+	st, err := hub.Reroot(a, b, 10*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := <-linked; err != nil {
+		t.Fatal(err)
+	}
+	if took := time.Since(t0); st.Moved != 1 || st.Kept != 1 || took > lateNameMax+2*time.Second {
+		t.Errorf("reroot in %v: %+v, want one file moved and one kept", took, st)
+	}
+	for _, f := range []*os.File{made, never} {
+		if _, err := f.WriteString(" after"); err != nil {
+			t.Error(err)
+		}
+	}
+	made.Close()
+	never.Close()
+	for _, p := range []string{filepath.Join(next, "made"), filepath.Join(old, "never")} {
+		if got, err := os.ReadFile(p); err != nil || string(got) != "before after" {
+			t.Errorf("%s: %q, %v", p, got, err)
+		}
+	}
+}
+
 // A file the guest unlinked while holding it open exists only on the old
 // mount: it stays there, readable, and the old mount stays busy until the
 // guest closes it.
@@ -352,12 +402,13 @@ func TestRerootKeepsAnUnlinkedOpenFileOnTheOldMount(t *testing.T) {
 	if err := os.Remove(g.path("tmp")); err != nil {
 		t.Fatal(err)
 	}
+	t0 := time.Now()
 	st, err := hub.Reroot(a, b, 10*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if st.Kept != 1 || st.Moved != 0 {
-		t.Errorf("reroot %+v, want the unlinked file kept", st)
+	if took := time.Since(t0); st.Kept != 1 || st.Moved != 0 || took > lateNameMax {
+		t.Errorf("reroot in %v: %+v, want the unlinked file kept, and not looked for again", took, st)
 	}
 	buf := make([]byte, 16)
 	if n, err := unix.Pread(fd, buf, 0); err != nil || string(buf[:n]) != "scratch" {

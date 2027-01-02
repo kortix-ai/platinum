@@ -1,10 +1,12 @@
 package metad
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"time"
 
 	"github.com/kortix-ai/platinum/hosts/sharedfs/internal/wire2"
@@ -40,6 +42,22 @@ import (
 // written by its client's renew and when a generation starts; it and the
 // sums go with the client's last unlock, the renew that finds nothing
 // live, or TrimLocks (the GC pass) once it has expired.
+//
+// Late requests. A client sends a request again after a reconnect, and gives
+// up at its deadline without an answer, so a copy of a lock or an unlock may
+// run here long after its caller went on. Each acts only as of its place in
+// the caller's order, which is its id: an unlock leaves what the same owner
+// took with a later request (Acq); a lock is not granted after its deadline
+// (Dl), nor after its client declared it over (OLockEnd, lockEnd). For that
+// lockEnd leaves a mark, ("lke", cid, ep, id) → the time (ns) from which nothing
+// needs it, a little after that deadline. Later OLockEnds of the client clear the
+// marks that are past it, and TrimLocks those of a client that sends none.
+
+// Late publishes. The bytes a client wrote under a lock may reach metad when
+// that lock has expired, and another client has locked and changed the file:
+// laid over it they would undo the change. Such a publish names the lock
+// lease its lock rode on (HeldGen, HeldVer) and is checked against it in its
+// own transaction (lockHeld).
 
 type lockEnt struct {
 	Kind  string `json:"k"`
@@ -54,6 +72,9 @@ type lockEnt struct {
 	// for an entry written before lock leases (its own Exp only, until its
 	// client's next renew or lock moves it onto a lease)
 	Gen int64 `json:"g,omitempty"`
+	// Acq: the id of the request that took it (of its client's epoch, where
+	// ids only grow); 0 for an entry written before there was one
+	Acq uint64 `json:"a,omitempty"`
 }
 
 // maxLockEnts bounds the entries of one inode's lock row. The row is one
@@ -85,6 +106,8 @@ func (k *keys) lk(ino uint64) []byte                   { return cat(k.p, pack("l
 func (k *keys) lkby(cid, ep string, ino uint64) []byte { return cat(k.p, pack("lkby", cid, ep, ino)) }
 func (k *keys) lkbyPrefix(cid, ep string) []byte       { return cat(k.p, pack("lkby", cid, ep)) }
 func (k *keys) lkl(cid, ep string) []byte              { return cat(k.p, pack("lkl", cid, ep)) }
+func (k *keys) lkePrefix(cid, ep string) []byte        { return cat(k.p, pack("lke", cid, ep)) }
+func (k *keys) lke(cid, ep string, id uint64) []byte   { return cat(k.p, pack("lke", cid, ep, id)) }
 func (k *keys) lknFiles(cid, ep string) []byte         { return cat(k.p, pack("lkn", cid, ep, "f")) }
 func (k *keys) lknEnts(cid, ep string) []byte          { return cat(k.p, pack("lkn", cid, ep, "e")) }
 
@@ -213,6 +236,19 @@ func (v *Volume) liveLocks(tx Tx, raw []byte, now int64, known map[lockHolder]lo
 	return out
 }
 
+// before: the entries of ls that me's owner did not take after request id
+// (id 0: a caller that has none, all of them), and the others.
+func before(ls []lockEnt, me *lockEnt, id uint64) (old, later []lockEnt) {
+	for _, l := range ls {
+		if id != 0 && l.Acq > id && l.sameOwner(me) {
+			later = append(later, l)
+		} else {
+			old = append(old, l)
+		}
+	}
+	return old, later
+}
+
 // carve removes owner's coverage of [s, e) from ls (POSIX split semantics).
 func carve(ls []lockEnt, me *lockEnt) []lockEnt {
 	var out []lockEnt
@@ -297,7 +333,7 @@ func (v *Volume) lockReq(cid, ep string, r *wire2.ReqL) *lockEnt {
 	if kind == wire2.LockFlock {
 		start, end = 0, math.MaxInt64
 	}
-	return &lockEnt{Kind: kind, Type: r.LockType, Start: start, End: end, Cid: cid, Ep: ep, Owner: r.LockOwner}
+	return &lockEnt{Kind: kind, Type: r.LockType, Start: start, End: end, Cid: cid, Ep: ep, Owner: r.LockOwner, Acq: r.ID}
 }
 
 func (v *Volume) lock(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
@@ -333,6 +369,10 @@ func (v *Volume) lock(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 				return v.delegCheck(tc, r)
 			}
 			rowF, dlF := tx.Get(v.k.lk(r.Ino)), tx.Get(v.k.lkd(r.Ino))
+			var endF Future
+			if !r.LockTest && r.ID != 0 {
+				endF = tx.Get(v.k.lke(cid, ep, r.ID)) // lockEnd's mark
+			}
 			var byF, leaseF Future
 			var heldF RangeFuture
 			var cntF func() lockCount
@@ -342,6 +382,12 @@ func (v *Volume) lock(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 				leaseF = tx.SnapGet(v.k.lkl(cid, ep))
 				cntF = readCount(tx, v.k, cid, ep)
 				heldF = tx.SnapGetRange(byB, byE, 2) // other files held: only a new generation needs it
+			}
+			if endF != nil && must(endF) != nil {
+				return nil, fail(wire2.ETIMEDOUT, "its client declared it over: not granted")
+			}
+			if !r.LockTest && r.Dl != 0 && now > r.Dl {
+				return nil, fail(wire2.ETIMEDOUT, "client deadline passed: not granted")
 			}
 			// a lease holder may serve the locks of a file under its lease
 			// itself (client2 dlocks.go) once delegCheck marked the file:
@@ -567,26 +613,111 @@ func (v *Volume) unlock(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
 		leaseF, cntF := tx.SnapGet(v.k.lkl(cid, ep)), readCount(tx, v.k, cid, ep)
 		raw := must(rowF)
 		ls := v.liveLocks(tx, raw, time.Now().UnixNano(), map[lockHolder]lockLease{{cid, ep}: decLockLease(must(leaseF))})
-		d := v.writeLocks(tx, r.Ino, carve(ls, me), me, lkbyCount(must(byF)))
-		if d == (lockCount{}) {
-			return nil, nil
-		}
-		if c := cntF(); d.files < 0 && c.files+d.files <= 0 {
-			// the client's last locked file: its lease and sums go. A lock
-			// of the client racing this one adds to the sums, so one of
-			// the two retries.
-			tx.AddReadConflictKey(v.k.lknFiles(cid, ep))
-			tx.Clear(v.k.lkl(cid, ep))
-			setCount(tx, v.k, cid, ep, lockCount{})
-			return nil, nil
-		}
-		addCount(tx, v.k, cid, ep, d)
+		ls, later := before(ls, me, r.ID)
+		v.writeReleased(tx, r.Ino, append(carve(ls, me), later...), me, lkbyCount(must(byF)), cntF)
 		return nil, nil
 	})
 	if err != nil {
 		return resultL(nil, err), n
 	}
 	return &wire2.RespL{}, n
+}
+
+// writeReleased stores ino's lock row after a release by me's client, which
+// had entries on it before, and moves the client's sums.
+func (v *Volume) writeReleased(tx Tx, ino uint64, ls []lockEnt, me *lockEnt, had int, cntF func() lockCount) {
+	d := v.writeLocks(tx, ino, ls, me, had)
+	if d == (lockCount{}) {
+		return
+	}
+	if c := cntF(); d.files < 0 && c.files+d.files <= 0 {
+		// the client's last locked file: its lease and sums go. A lock
+		// of the client racing this one adds to the sums, so one of
+		// the two retries.
+		tx.AddReadConflictKey(v.k.lknFiles(me.Cid, me.Ep))
+		tx.Clear(v.k.lkl(me.Cid, me.Ep))
+		setCount(tx, v.k, me.Cid, me.Ep, lockCount{})
+		return
+	}
+	addCount(tx, v.k, me.Cid, me.Ep, d)
+}
+
+// lockEndGrace: a lock that lock() began to grant by its deadline is granted
+// this long after it at the latest (a transaction's 5 s, and what the clocks of
+// two metads differ).
+const lockEndGrace = 10 * time.Second
+
+// handBack is what entry l, which a request is to give up again, had replaced
+// (keep: what its owner had locked before), among the entries ls of the file.
+// short: a write lock of keep is a read lock now and cannot be more, as another
+// owner has a lock there.
+func handBack(l lockEnt, keep []wire2.LockSpan, ls []lockEnt) (out []lockEnt, short bool) {
+	for _, k := range keep {
+		p, end := l, int64(math.MaxInt64)
+		if k.Len > 0 && k.Start <= math.MaxInt64-k.Len {
+			end = k.Start + k.Len
+		}
+		if p.Start, p.End = max(l.Start, k.Start), min(l.End, end); p.Start >= p.End {
+			continue
+		}
+		p.Type = k.Type
+		if l.Type == wire2.LockRead && slices.ContainsFunc(ls, func(o lockEnt) bool { return o.conflicts(&p) }) {
+			p.Type, short = wire2.LockRead, true
+		}
+		out = append(out, p)
+	}
+	return out, short
+}
+
+// lockEnd: the client's lock request r.LockOf is over (OLockEnd).
+func (v *Volume) lockEnd(cid, ep string, r *wire2.ReqL) (*wire2.RespL, int) {
+	me := v.lockReq(cid, ep, r)
+	if r.LockOf == 0 {
+		return &wire2.RespL{Resp: wire2.Resp{Errno: wire2.EINVAL, Detail: "no request named"}}, 0
+	}
+	rr, _, n, err := v.srv.kv.Update(func(tx Tx) (any, error) {
+		rowF, byF := tx.Get(v.k.lk(r.Ino)), tx.SnapGet(v.k.lkby(cid, ep, r.Ino))
+		leaseF, cntF := tx.SnapGet(v.k.lkl(cid, ep)), readCount(tx, v.k, cid, ep)
+		markB, markE := prefixRange(v.k.lkePrefix(cid, ep))
+		marksF := tx.SnapGetRange(markB, markE, 16)
+		now := time.Now().UnixNano()
+		ls := v.liveLocks(tx, must(rowF), now, map[lockHolder]lockLease{{cid, ep}: decLockLease(must(leaseF))})
+		out := &wire2.RespL{}
+		var rest []lockEnt
+		for i := range ls {
+			l := &ls[i]
+			if l.sameOwner(me) && l.Acq == 0 {
+				return nil, fail(wire2.EINVAL, "ino %d has entries of owner %d taken by an unnamed request", r.Ino, r.LockOwner)
+			}
+			if l.sameOwner(me) && l.Acq == r.LockOf {
+				out.Lock, out.LockGen, out.LockTTL = l.info(), l.Gen, int64(v.ttl())
+				back, short := handBack(*l, r.LockKeep, ls)
+				rest, out.LockShort = append(rest, back...), out.LockShort || short
+				continue
+			}
+			rest = append(rest, *l)
+		}
+		for _, m := range mustRange(marksF) {
+			if leInt(m.Value) < now {
+				tx.Clear(m.Key)
+			}
+		}
+		until := now + int64(OpRetain) // a client that does not say
+		if r.LockDl != 0 {
+			until = r.LockDl + int64(lockEndGrace)
+		}
+		if until > now {
+			tx.Set(v.k.lke(cid, ep, r.LockOf), leBytes(until))
+		}
+		if out.Lock != nil && r.LockDrop {
+			v.writeReleased(tx, r.Ino, rest, me, lkbyCount(must(byF)), cntF)
+		}
+		return out, nil
+	})
+	if err != nil {
+		return resultL(nil, err), n
+	}
+	return rr.(*wire2.RespL), n
 }
 
 // holdsLocks: (cid, ep) has a lock entry, by a read without the volume's
@@ -615,6 +746,97 @@ func (v *Volume) lockLeaseGen(cid, ep string) (int64, error) {
 		return 0, err
 	}
 	return r.(int64), nil
+}
+
+// heldF reads the lock lease a publish of bytes written under a lock names
+// (nil: it names none).
+func (c *txc) heldF() Future {
+	if c.req.HeldVer == 0 {
+		return nil
+	}
+	return c.tx.SnapGet(c.k.lkl(c.cid, c.ep))
+}
+
+// lockHeld: no other client can have locked the file since bytes of it were
+// written under the lock this publish names, or none that did has changed it.
+// A version this client wrote itself after HeldVer is none of another's
+// (onlyOwn). (Under a directory lease it counts the versions itself, and may be
+// behind.)
+//
+// With more than half a TTL left the lease outlives this transaction, so the
+// snapshot of it is enough. Else the lock row is read as well: another
+// client's grant writes that row, and one that commits first runs this
+// transaction again.
+func (c *txc) lockHeld(in *wire2.Inode, lF Future) error {
+	r := c.req
+	if lF == nil {
+		return nil
+	}
+	l := decLockLease(must(lF))
+	held := r.HeldGen != 0 && r.HeldGen == l.gen
+	if held && l.exp-c.now > int64(c.v.ttl()/2) {
+		return nil
+	}
+	ls := c.v.liveLocks(c.tx, must(c.tx.Get(c.k.lk(in.Ino))), c.now, nil)
+	if held && l.live(c.now) {
+		return nil
+	}
+	why := fmt.Sprintf("it was written over version %d, the file is at %d", r.HeldVer, in.Ver)
+	if in.Ver == r.HeldVer || c.onlyOwn(in, r.HeldVer) {
+		i := slices.IndexFunc(ls, func(l lockEnt) bool { return l.Cid != c.cid || l.Ep != c.ep })
+		if i < 0 {
+			return nil
+		}
+		why = "client " + ls[i].Cid + " holds a lock on the file"
+	}
+	c.v.srv.stats.lateLocked.Add(1)
+	return &errnoErr{r: &wire2.Resp{Errno: wire2.ENOLCK, Detail: "publish under a lock that is gone: " + why, Inode: c.withBytes(in)}}
+}
+
+// onlyOwn: this client wrote every version of the file after ver. That it wrote
+// the last one does not say so: a request it sent before it had bytes under a
+// lock names none, and may arrive after another client's change. The history has
+// the writer of each version; a range read of it stops at ver. What it has no more
+// (GC), another client may have written. A group of appends is one row for several
+// versions, so only from a row that GC has passed on a missing version is a gap.
+// On a volume without a history GC deletes none of them.
+func (c *txc) onlyOwn(in *wire2.Inode, ver uint64) bool {
+	if in.Writer != c.cid {
+		return false
+	}
+	if !c.v.mvcc {
+		for v := in.Ver - 1; v > ver; v-- {
+			if h, _ := decInode(must(c.tx.Get(c.k.hist(in.Ino, v)))); h != nil && h.Writer != c.cid {
+				return false
+			}
+		}
+		return true
+	}
+	hp, floor := c.k.vhist(kI, in.Ino), must(c.tx.SnapGet(c.k.gcFloorKey()))
+	last, whole := in.Ver, false // the version looked at last, and if the row before it is there for sure
+	for end, n := cat(hp, []byte{0xff}), 16; ; {
+		kvs := mustRange(c.tx.GetRangeRev(hp, end, n))
+		for _, kv := range kvs {
+			h, _ := decInode(kv.Value)
+			if h == nil || h.Ver+1 < last && !whole {
+				return false
+			}
+			if h.Ver <= ver {
+				return true
+			}
+			if h.Writer != c.cid {
+				return false
+			}
+			if h.Ver == ver+1 {
+				return true
+			}
+			last, whole = h.Ver, bytes.Compare(kv.Key[len(kv.Key)-stampLen:], floor) > 0
+		}
+		if len(kvs) < n { // what a fork began with is older than any client of it
+			return whole
+		}
+		end = kvs[len(kvs)-1].Key
+	}
 }
 
 // lockRenew: what a renew of a client's locks did.
@@ -793,12 +1015,46 @@ func TrimLocks(kv KV, prefix, vol string, now int64) (int64, error) {
 	if err != nil {
 		return n, err
 	}
+	d, err := trimLockEnds(kv, k, now)
+	if n += d; err != nil {
+		return n, err
+	}
 	for _, h := range order {
 		d, err := trimHolder(kv, k, h[0], h[1], now)
 		n += d
 		if err != nil {
 			return n, err
 		}
+	}
+	return n, nil
+}
+
+// trimLockEnds drops the marks of requests declared over that are past their
+// time (lockEnd).
+func trimLockEnds(kv KV, k *keys, now int64) (n int64, err error) {
+	lo, hi := prefixRange(cat(k.p, pack("lke")))
+	for lo != nil {
+		r, _, _, err := kv.Update(func(tx Tx) (any, error) {
+			kvs := mustRange(tx.GetRange(lo, hi, trimLocksPage))
+			var done [2]any // how many went, and where to go on
+			gone := int64(0)
+			for _, m := range kvs {
+				if leInt(m.Value) < now {
+					tx.Clear(m.Key)
+					gone++
+				}
+			}
+			if done[0] = gone; len(kvs) == trimLocksPage {
+				done[1] = cat(kvs[len(kvs)-1].Key, []byte{0x00})
+			}
+			return done, nil
+		})
+		if err != nil {
+			return n, err
+		}
+		done := r.([2]any)
+		n += done[0].(int64)
+		lo, _ = done[1].([]byte)
 	}
 	return n, nil
 }

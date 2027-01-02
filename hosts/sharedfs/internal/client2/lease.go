@@ -270,6 +270,17 @@ func (l *lease) readable() bool {
 	return l.active && !l.lost && (l.c.testNoFence || time.Since(l.renewedAt) < l.ttl)
 }
 
+// heldTill: until when metad keeps every other client out for sure, and with
+// that from the locks served under the lease. Zero: the lease is gone.
+func (l *lease) heldTill() time.Time {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if !l.active || l.lost {
+		return time.Time{}
+	}
+	return l.renewedAt.Add(l.ttl)
+}
+
 // progressed: a wait for this lease's commits reached its deadline. If the
 // lease committed anything since *mark, the store is slow, not stalled: the
 // wait gets another request deadline from now (*deadline, *mark updated) and

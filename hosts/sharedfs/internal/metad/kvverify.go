@@ -385,7 +385,7 @@ func listVolumes(s *vside, prefix string) (map[string]bool, error) {
 }
 
 // rowTags: the volume's rows that no read op returns whole, compared as rows.
-var rowTags = []string{"lease", "lgen", "lsub", "lby", "cool", "rq", "rqt", "lk", "lkby", "snap", "snapm", "child",
+var rowTags = []string{"lease", "lgen", "lsub", "lby", "cool", "rq", "rqt", "lk", "lkby", "lke", "snap", "snapm", "child",
 	"qh", "clk", "lmap", "lland", "lstage", "op", "w", "log"}
 
 func (vf *verifier) volume(prefix, name string) {

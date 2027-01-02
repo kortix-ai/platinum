@@ -497,16 +497,17 @@ func (c *Client) putDeltaOr(ctx context.Context, sha string, deltas map[string]c
 // publish waits for the upload first, or (needs: every chunk the upload
 // PUTs, to a metad that waits for them) names them in its Needs and goes
 // at once. A file with several names is never published under a lease
-// (multiLinked): not handled. base is the version req was built on (0: any):
-// ESTALE with the current inode, and nothing queued, if another mount
-// published after it, before this one had the lease.
-func (c *Client) leasedPublish(req wire2.Req, base uint64, upload chan error, needs []string) (*wire2.Inode, bool, syscall.Errno) {
+// (multiLinked), nor one ok says no to (journalOK): not handled. base is the
+// version req was built on (0: any): ESTALE with the current inode, and
+// nothing queued, if another mount published after it, before this one had
+// the lease.
+func (c *Client) leasedPublish(req wire2.Req, base uint64, upload chan error, needs []string, ok func(*lease) bool) (*wire2.Inode, bool, syscall.Errno) {
 	p := c.parentOf(req.Ino)
 	if p == 0 {
 		return nil, false, 0
 	}
 	var out *wire2.Inode
-	multi := false
+	not := false
 	handled, errno := c.withLease([]uint64{p}, func(l *lease) syscall.Errno {
 		c.mu.Lock()
 		cur := c.inodes[req.Ino]
@@ -514,9 +515,9 @@ func (c *Client) leasedPublish(req wire2.Req, base uint64, upload chan error, ne
 			c.mu.Unlock()
 			return syscall.ENOENT
 		}
-		if multiLinkedL(cur) {
+		if multiLinkedL(cur) || !ok(l) {
 			c.mu.Unlock()
-			multi = true
+			not = true
 			return 0
 		}
 		was := *cur
@@ -528,6 +529,13 @@ func (c *Client) leasedPublish(req wire2.Req, base uint64, upload chan error, ne
 		// journaled without c.mu (leasedNew): l.mu orders it against every
 		// other leased change of this inode, fd.mu against its publishes
 		req.BaseVer = 0 // sole writer under the lease
+		if was.Ver >= 2 {
+			// A create that carries its content (coalesce) makes version 2,
+			// whether one publish was folded into it or two. A third is an op
+			// of its own: folded too, it would count here and not at metad,
+			// and the next version another mount publishes would pass for ours.
+			delete(l.created, req.Ino)
+		}
 		if errno := l.enqueue(req, req.Ino); errno != 0 {
 			return errno
 		}
@@ -566,7 +574,7 @@ func (c *Client) leasedPublish(req wire2.Req, base uint64, upload chan error, ne
 		out = &cp
 		return 0
 	})
-	if multi {
+	if not {
 		return nil, false, 0
 	}
 	return out, handled, errno
