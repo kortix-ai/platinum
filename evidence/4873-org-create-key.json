@@ -6,12 +6,13 @@
   "claim": "Creating an organization can return 1 key for it, once; pt org create saves it as a profile, and a repeat with the same Idempotency-Key makes no second organization.",
   "metrics": [
     {
-      "name": "organizations after a create and its repeat with one Idempotency-Key",
+      "name": "organizations made by one create sent 8 times at once with the same Idempotency-Key",
       "unit": "organizations",
+      "before": 4,
       "after": 1,
       "n": 1,
       "where": "local",
-      "source": "cd apps/api && bun test src/auth.orgcreatekey.int.test.ts, the repeat cases"
+      "source": "cd apps/api && bun test src/auth.orgcreatekey.int.test.ts, 'eight at once make one org and one key'. Before: the same test with main's auth.ts, where 4 of the 8 sends answered 200, each with an organization of its own, and 4 answered 409"
     },
     {
       "name": "keys kept of 120 written by 6 processes at once to one credentials file",
@@ -29,7 +30,7 @@
       "command": "cd apps/api && bun test src/auth.orgcreatekey.int.test.ts: 19 pass",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "main's POST /v1/auth/orgs has no api_key in its body and no Idempotency-Key, so no key comes back and a repeat makes a second organization"
+      "without_change": "With main's auth.ts 16 of the 19 fail: no key comes back, a create that must be refused is answered 200, and a repeat makes another organization. The 3 that pass check what stays as it was"
     },
     {
       "id": "packages/cli/test: org, profile-key, login-org, login-exit",
