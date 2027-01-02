@@ -7,7 +7,7 @@ import { readAppFile } from '../src/commands/appConfig';
 
 const MAIN = join(import.meta.dir, '..', 'src', 'main.ts');
 let server: ReturnType<typeof Bun.serve>, dir = '';
-let calls: { line: string; body: any }[] = [], crons: any[] = [], runs: any[] = [], old = false, mixed = false, stopped = false, there = false, ends: any = {};
+let calls: { line: string; body: any }[] = [], crons: any[] = [], runs: any[] = [], old = false, mixed = false, stopped = false, startedBetween = false, there = false, ends: any = {};
 const NIGHTLY = { id: 'crn_1', name: 'nightly', schedule: '30 3 * * *', timezone: 'UTC', command: ['sh', '-c', 'node clean.js'], timeout_s: 300, enabled: true, next_run_at: '2026-12-29T03:30:00.000Z', last_run: null };
 const RUN = { id: 'crr_2', status: 'succeeded', scheduled_at: '2026-12-28T03:30:00.000Z', started_at: '2026-12-28T03:30:03.000Z', finished_at: '2026-12-28T03:30:15.000Z', exit_code: 0, error: null, release: 4, times: 1 };
 const SKIPPED = { ...RUN, id: 'crr_3', status: 'skipped', started_at: null, exit_code: null, release: null, error: 'the run before it had not ended', times: 7 };
@@ -37,7 +37,7 @@ beforeAll(() => {
     }
     if (req.method === 'GET') return Response.json(there ? [{ id: 'app_1', slug: 'shop', source: { kind: 'source' }, port: 8080, start_cmd: null, runtime_env: {}, build_env: {} }] : []);
     if (body.crons?.some((c: any) => c.schedule === 'bad')) return Response.json({ error: 'a schedule has five fields', code: 'bad_schedule' }, { status: 400 });
-    if (stopped && req.method === 'PATCH') return body.crons ? Response.json({ error: 'this edit queues no release', code: 'crons_need_release' }, { status: 409 }) : Response.json({ id: 'app_1', redeploy_queued: false });
+    if (stopped && req.method === 'PATCH' && (body.crons || !startedBetween)) return body.crons ? Response.json({ error: 'this edit queues no release', code: 'crons_need_release' }, { status: 409 }) : Response.json({ id: 'app_1', redeploy_queued: false });
     return Response.json({ id: 'app_1', slug: 'shop', ...(req.method === 'POST' && p === '/v1/apps' && !body.source ? { start_cmd: body.start_cmd } : { deployment: { ...deployment, ...(body.crons && !mixed ? { crons: body.crons.map((c: any) => c.name) } : {}) } }) }, { status: 202 });
   } });
 });
@@ -124,7 +124,12 @@ test('a deploy sends the jobs of the file in the request that queues its release
   // Of a stopped app it queues none, so they go with the deploy that starts it.
   calls = []; stopped = true;
   expect((await pt('deploy', dir, '--start-cmd', 'node a.js')).code).toBe(0);
-  expect(writes().slice(1)).toEqual([{ line: 'PATCH /v1/apps/app_1', body: { start_cmd: ['sh', '-c', 'node a.js'], source } }, { line: 'POST /v1/apps/app_1/deploy', body: { crons: FILE } }]);
+  expect(writes().slice(1)).toEqual([{ line: 'PATCH /v1/apps/app_1', body: { start_cmd: ['sh', '-c', 'node a.js'], source } }, { line: 'POST /v1/apps/app_1/deploy', body: { source, crons: FILE } }]);
+  // Started just then, the edit queues a release, without the jobs: they are sent all the same.
+  calls = []; startedBetween = true;
+  expect((await pt('deploy', dir, '--start-cmd', 'node a.js')).code).toBe(0);
+  expect(writes().at(-1)).toEqual({ line: 'POST /v1/apps/app_1/deploy', body: { source, crons: FILE } });
+  startedBetween = false;
   // A new app: with its first release, also when that is queued after the app is made.
   calls = []; there = false; stopped = false;
   expect((await pt('deploy', dir)).code).toBe(0);

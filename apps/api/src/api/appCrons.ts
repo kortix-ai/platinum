@@ -5,7 +5,7 @@ import type { AuthCtx } from '../auth';
 import { audit } from '../audit';
 import { db } from '../db/client';
 import { CRON, runNow } from '../apps/cron';
-import { cancelRuns, changeJob, makeJob, noVm, tooManyJobs } from '../apps/cronJobs';
+import { cancelRuns, changeJob, makeJob, noVm, takeJobs, tooManyJobs } from '../apps/cronJobs';
 import { PreviewRefused, liveRelease, lockApp, releaseConfig } from '../apps/deploys';
 import { appCronRuns, appCrons, isSite } from '../apps/schema';
 import { spendRefusal } from '../apps/spend';
@@ -100,7 +100,8 @@ export const editCron = (c: any): Promise<Response> => withCron(c, async (h) => 
   const { app, cron } = h, edit = EditZ.parse(await c.req.json().catch(() => null));
   // Turning it off runs nothing, so nothing that stands in the way of a run stands in the way of that.
   if (edit.enabled !== false || Object.keys(edit).length > 1) await mayRun(h);
-  const now = await db.transaction(async (tx) => { await lockApp(tx, app.id); return changeJob(tx, cron.id, edit); });
+  const now = await db.transaction(async (tx) => { await lockApp(tx, app.id); await takeJobs(tx, app.id); return changeJob(tx, cron.id, edit); });
+  if (now === 'full') throw tooManyJobs();
   if (now === 'taken') return nameTaken(c, edit.name!);
   if (!now) return c.json(NO_CRON, 404);
   await record(c, 'app.cron.update', app, { cron: cron.id, name: now.name, fields: Object.keys(edit) });
@@ -109,6 +110,8 @@ export const editCron = (c: any): Promise<Response> => withCron(c, async (h) => 
 
 export const deleteCron = (c: any): Promise<Response> => withCron(c, async ({ app, cron }) => {
   await db.transaction(async (tx) => {
+    await lockApp(tx, app.id);
+    await takeJobs(tx, app.id);
     await tx.delete(appCrons).where(eq(appCrons.id, cron.id));
     await cancelRuns(tx, eq(appCronRuns.cronId, cron.id), 'the job was deleted');
     await tx.delete(appCronRuns).where(and(eq(appCronRuns.cronId, cron.id), isNull(appCronRuns.lookAt)));

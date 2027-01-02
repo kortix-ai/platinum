@@ -21,7 +21,7 @@ import type { AuthCtx } from '../auth';
 import { GUEST_AWAIT_CAP } from '../vol/mounts';
 import { admitAppVolumes } from './volumes';
 import type { AppCronSpec, AppSource, DeployCommit, DeployError, DeployTrigger, ReleaseConfig } from './schema';
-import { CronRefused, admitJobs } from './cronJobs';
+import { CronRefused, admitJobs, skipDue } from './cronJobs';
 import { ACTIVE, PENDING, endedSteps, newSteps, refreshAppState, restorable, runningStep, type AppRow, type DeploymentRow } from './state';
 
 /** How long a replaced release's VM keeps running, for its open requests and for an instant rollback. */
@@ -64,10 +64,8 @@ export function buildKeyOf(source: AppSource, commit: DeployCommit | null, build
   return sha256hex(canonicalJson([...builtFrom(source, commit), buildEnv ?? {}])).slice(0, 32);
 }
 type Build = Pick<DeploymentRow, 'source' | 'commit' | 'buildEnv'>;
-/** Whether two releases are of the same code: the same upload, the same commit, or an image of the same name. */
-export const sameCode = (a: Omit<Build, 'buildEnv'>, b: Omit<Build, 'buildEnv'>): boolean => sameAs(builtFrom(a.source, a.commit), builtFrom(b.source, b.commit));
 /** Whether two releases would build the same thing, each secret by its value. */
-export const sameBuild = (a: Build, b: Build): boolean => sameCode(a, b) && sameEnv(a.buildEnv, b.buildEnv);
+export const sameBuild = (a: Build, b: Build): boolean => sameAs(builtFrom(a.source, a.commit), builtFrom(b.source, b.commit)) && sameEnv(a.buildEnv, b.buildEnv);
 
 /**
  * The app's shape for its next release. Not in the build key: a change of
@@ -183,8 +181,10 @@ type QueueOpts = {
   trigger: DeployTrigger;
   createdBy: string | null;
   commit?: DeployCommit | null;
-  /** The cron jobs its code is written for. They are the app's once it is live (apps/cronJobs.ts jobsGoLive). */
+  /** The cron jobs its code is written for. They are the app's once it is live (apps/cronJobs.ts takeJobs). */
   crons?: AppCronSpec[];
+  /** The release on its way that this one overtakes with an edit of its settings: it brings the same jobs, if it brings none of its own. */
+  overtakes?: DeploymentRow;
   /** Restore this release: its template or its site, its VM when that still runs, and everything it was made from. */
   restore?: DeploymentRow;
   /** Recorded as a rollback to `restore` (a rebuild of the live release restores it without being one). */
@@ -252,6 +252,7 @@ export async function act<T>(appId: string, work: (x: Acting) => Promise<T>, o: 
             app, tx,
             save: async (patch) => {
               wrote.push(x.app);
+              if (patch.stoppedAt === null && x.app.stoppedAt) await skipDue(tx, appId);
               const [row] = await g.update(apps).set({ ...patch, updatedAt: new Date(Math.max(Date.now(), x.app.updatedAt.getTime() + 1)) }).where(eq(apps.id, appId)).returning();
               return x.app = row!;
             },
@@ -336,7 +337,8 @@ export const rebuild = (appId: string, d: DeploymentRow, by: AuthCtx | null): Pr
  */
 export async function queueEdited(x: Acting, by: AuthCtx, createdBy: string | null, moved = false, crons?: AppCronSpec[]): Promise<DeploymentRow> {
   const base = moved ? null : await baseRelease(x.app, x.tx);
-  return base && sameSource(base.source, x.app.source) ? x.queue({ by, trigger: 'env', createdBy, crons, commit: base.commit })
+  const overtakes = base && (PENDING as string[]).includes(base.status) ? base : undefined;
+  return base && sameSource(base.source, x.app.source) ? x.queue({ by, trigger: 'env', createdBy, crons, overtakes, commit: base.commit })
     : x.queue({ by, trigger: 'manual', createdBy, crons, commit: await x.commitOf(x.app.source) });
 }
 
@@ -371,10 +373,11 @@ async function queue(tx: Tx, g: Tx, app: AppRow, o: QueueOpts): Promise<Deployme
   if (o.restore && await mustNotRestore(o.restore, app, tx)) throw new RestoreRefused();
   const made = o.restore ? madeOfRelease(o.restore, app) : madeOfApp(app);
   await admitAppVolumes(app.orgId, o.by, mountsOf(made.source, made.config), tx);
-  if (o.crons) await admitJobs(tx, app.id, made.source, o.crons);
   const commit = o.commit ?? null;
   const last = await newestRelease(app.id, tx);
   await supersedeQueued(tx, app.id);
+  if (o.crons) await admitJobs(tx, app.id, made.source, o.crons);
+  const id = `dpl_${ulid()}`, crons = o.crons ? { by: o.createdBy, jobs: o.crons, of: id } : o.overtakes?.config?.crons;
   const adopted = o.restore ? await adoptVm(tx, o.restore.id) : null;
   const early = !!o.restore && !!o.by && !adopted && await startsEarly(o.restore, app, tx);
   if (early && made.config.release_cmd?.length) throw new RestoreRefused('its image was built before an app could wait for its volumes');
@@ -384,12 +387,12 @@ async function queue(tx: Tx, g: Tx, app: AppRow, o: QueueOpts): Promise<Deployme
   const siteId = made.source.kind === 'static' ? await siteOf(tx, app.id, made.source.bundle_s3_key, o.restore?.id)
     : isSite(made.source) && !o.restore?.templateDeletedAt ? o.restore?.siteId ?? null : null;
   const [d] = await tx.insert(appDeployments).values({
-    id: `dpl_${ulid()}`, appId: app.id, orgId: app.orgId, seq: (last?.seq ?? 0) + 1,
+    id, appId: app.id, orgId: app.orgId, seq: (last?.seq ?? 0) + 1,
     source: made.source, commit, envSnapshot: made.envSnapshot, buildEnv: made.buildEnv,
     // A rollback brings the release's sleep policy too, as it goes live: what serves until then sleeps
     // and wakes by its own. One from before the policy was always on. Booting the live release again
     // changes nothing about the app: its policy stays what the owner last set, in place.
-    config: { ...config, ...(o.restore && o.rollbackOf ? { sleep_after_minutes: config.sleep_after_minutes ?? null, sleep_replaces: app.sleepAfterMinutes } : {}), ...(at ? { app_url: at } : {}), ...(o.crons ? { crons: { by: o.createdBy, jobs: o.crons } } : {}) },
+    config: { ...config, ...(o.restore && o.rollbackOf ? { sleep_after_minutes: config.sleep_after_minutes ?? null, sleep_replaces: app.sleepAfterMinutes } : {}), ...(at ? { app_url: at } : {}), ...(crons ? { crons } : {}) },
     buildKey: buildKeyOf(made.source, commit, made.buildEnv),
     templateId: early ? null : o.restore?.templateId ?? null, sandboxId: adopted, siteId, rollbackOf: o.rollbackOf ?? null, restoreOf: o.restore?.id ?? null,
     status: 'queued', trigger: o.trigger, steps: newSteps(), createdBy: o.createdBy, runAt: sql`now()`,

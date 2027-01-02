@@ -1,6 +1,6 @@
 // /v1/apps/:id/crons: what is accepted, what is shown, and who may (apps/cron.int.test.ts has the runs themselves).
 // Run: bun test src/api/apps.crons.int.test.ts
-import { afterAll, beforeAll, expect, setDefaultTimeout, spyOn } from 'bun:test';
+import { afterAll, beforeAll, expect, setDefaultTimeout } from 'bun:test';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { Rig } from '../apps/testRig';
 
@@ -219,14 +219,14 @@ dbTest('the jobs a deploy brings go live with its release: not before, not if it
   expect((await rig.ended(two.id)).status).toBe('live');
   expect(await jobs()).toEqual(is);
   expect((await rig.release(two.id)).config).not.toHaveProperty('crons');
-  // One that fails changes no job. An edit of a variable ships the same code, and with it the jobs.
+  // One that fails changes no job, then or later.
   rig.builds.set('docker.io/library/nginx:3', { fail: 'no such image' });
   expect((await rig.ended((await bring(image(3), [{ ...NEW, command: ['three'] }])).body.deployment.id)).status).toBe('failed');
   expect(await jobs()).toEqual(is);
   rig.builds.delete('docker.io/library/nginx:3');
   const edit = await rig.call('PATCH', `/${a.id}`, { runtime_env: { RELEASE: { value: 'v3' } } });
   expect((await rig.ended(edit.body.deployment.id)).status).toBe('live');
-  expect((await jobs())[1]).toEqual(['nightly', 'three', 'Asia/Kolkata']);
+  expect(await jobs()).toEqual(is);
   // Changed by hand since: neither another deploy without any, nor a rollback, undoes it.
   await rig.call('PATCH', `${crons(a.id)}/${old.id}`, { command: ['by hand'] });
   const back = await rig.call('POST', `/${a.id}/rollback`, { to_release: 2 });
@@ -275,33 +275,139 @@ dbTest('a deploy whose jobs cannot be is refused as a whole: no release is queue
   for (const id of [a.id, made.body.id]) { await rig.call('DELETE', `/${id}`); await rig.settled(id, 30_000); }
 });
 
-dbTest('the jobs of a release that failed go live with the same commit or upload, and never with another', async () => {
-  const REPO = 'https://github.com/acme/jobs';
-  let sha = 'a';
-  const commit = spyOn(await import('../apps/git'), 'resolveCommit').mockImplementation(async () => ({ sha: sha.repeat(40), branch: 'main', message: null, author: null }));
-  try {
-    const a = (await rig.call('POST', '/', { slug: rig.slug(), port: 8080, source: { kind: 'git', repo: REPO } })).body, now = () => jobsOf(a.id);
-    await rig.ended(a.deployment.id);
-    const deploy = async (body: object, ends: string) => expect((await rig.ended((await rig.call('POST', `/${a.id}/deploy`, body)).body.deployment.id)).status).toBe(ends);
-    const fails = async (body: object) => { rig.builds.set('*', { fail: 'it does not build' }); await deploy(body, 'failed'); rig.builds.delete('*'); };
-    // Commit B fails with its job. Commit C of the same branch has not that code.
-    sha = 'b'; await fails({ crons: [NEW] });
-    sha = 'c'; await deploy({}, 'live');
-    expect(await now()).toEqual([]);
-    // The same commit once more has.
-    sha = 'd'; await fails({ crons: [NEW] });
-    await deploy({}, 'live');
-    expect(await now()).toEqual([['nightly', 'new', 'UTC']]);
-    // And so it is with a folder: another upload brings its own jobs, or none.
-    const folder = (n: number) => ({ kind: 'source', context_s3_key: `build-contexts/01M8KNMSHBBP55RPEQV5ZTCJD${n}.tar.gz` });
-    await fails({ source: folder(1), crons: [MORE] });
-    await deploy({ source: folder(2) }, 'live');
-    expect(await now()).toEqual([['nightly', 'new', 'UTC']]);
-    await fails({ source: folder(3), crons: [MORE] });
-    await deploy({}, 'live');
-    expect((await now()).map((j: any) => j[0])).toEqual(['mail', 'nightly']);
-    await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id, 30_000);
-  } finally { commit.mockRestore(); rig.builds.delete('*'); }
+/** A release with jobs that a control plane from before cron jobs made live: they are still in its config. */
+const leftWith = (d: string, ...jobs: object[]) => pg`UPDATE app_deployments SET config = config || ${pg.json({ crons: { by: null, jobs, of: d } } as any)} WHERE id = ${d}`;
+const liveWith = async (id: string, source: object, more: object = {}) => {
+  const d = (await rig.call('POST', `/${id}/deploy`, { source, ...more })).body.deployment.id as string;
+  expect((await rig.ended(d)).status).toBe('live');
+  return d;
+};
+const commands = async (id: string) => (await jobsOf(id)).map((j: any) => `${j[0]} ${j[1]}`);
+
+dbTest('the jobs of a release that failed are of no later one, also of the same image name: it can be other code by then', async () => {
+  const a = await rig.create('nginx:1', 'v1');
+  await rig.ended(a.d);
+  rig.builds.set('*', { fail: 'it does not build' });
+  expect((await rig.ended((await rig.call('POST', `/${a.id}/deploy`, { source: image(2), crons: [NEW] })).body.deployment.id)).status).toBe('failed');
+  rig.builds.delete('*');
+  await liveWith(a.id, image(2));
+  expect(await jobsOf(a.id)).toEqual([]);
+  // Nor of an edit of a setting, which ships what is live, when that is of the same name too.
+  rig.builds.set('*', { fail: 'it does not build' });
+  expect((await rig.ended((await rig.call('POST', `/${a.id}/deploy`, { source: image(2), crons: [NEW] })).body.deployment.id)).status).toBe('failed');
+  rig.builds.delete('*');
+  const edit = (await rig.call('PATCH', `/${a.id}`, { runtime_env: { RELEASE: { value: 'v2' } } })).body.deployment;
+  expect(edit).not.toHaveProperty('crons');
+  expect((await rig.ended(edit.id)).status).toBe('live');
+  expect(await jobsOf(a.id)).toEqual([]);
+  await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id, 30_000);
+});
+
+dbTest('an edit of a setting that overtakes a release on its way brings its jobs, and what the owner does to them in between stays', async () => {
+  const a = await rig.create('nginx:1', 'v1');
+  await rig.ended(a.d);
+  const edit = async (v: string) => (await rig.call('PATCH', `/${a.id}`, { runtime_env: { RELEASE: { value: v } } })).body.deployment;
+  // The first fails as it builds; the edit has the jobs.
+  rig.builds.set('*', { ms: 700, fail: 'it does not build' });
+  const one = (await rig.call('POST', `/${a.id}/deploy`, { source: image(2), crons: [NEW] })).body.deployment.id;
+  await rig.until('it builds', async () => (await rig.release(one)).status === 'building');
+  const two = await edit('v2');
+  expect(two.crons).toEqual(['nightly']);
+  expect((await rig.ended(one)).status).toBe('failed');
+  rig.builds.delete('*');
+  expect((await rig.ended(two.id)).status).toBe('live');
+  expect(await commands(a.id)).toEqual(['nightly new']);
+  // Both go live: the jobs come with the first. Deleted then, they do not come back with the second.
+  rig.holdBoots = true;
+  const three = (await rig.call('POST', `/${a.id}/deploy`, { source: image(3), crons: [{ ...NEW, command: ['three'] }, MORE] })).body.deployment.id;
+  await rig.until('it boots', async () => (await rig.release(three)).status === 'booting');
+  const four = await edit('v4');
+  expect(four.crons).toEqual(['nightly', 'mail']);
+  rig.holdBoots = false;
+  expect(['live', 'superseded']).toContain((await rig.ended(three)).status);
+  const { takeJobs } = await import('../apps/cronJobs');
+  expect(await commands(a.id)).toEqual(['mail mail', 'nightly three']);
+  expect((await rig.release(four.id)).config).not.toHaveProperty('crons');
+  const mail = (await rig.call('GET', crons(a.id))).body.crons.find((c: any) => c.name === 'mail');
+  await rig.call('DELETE', `${crons(a.id)}/${mail.id}`);
+  expect((await rig.ended(four.id)).status).toBe('live');
+  const { db } = await import('../db/client');
+  await db.transaction((tx) => takeJobs(tx, a.id));
+  expect(await commands(a.id)).toEqual(['nightly three']);
+  await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id, 30_000);
+});
+
+dbTest('jobs that came with a release which an older control plane made live are taken later, once, and before anything the owner does', async () => {
+  const a = await rig.create('nginx:1', 'v1');
+  await rig.ended(a.d);
+  await leftWith(a.d, NEW, MORE);
+  await cron.takeLeft();
+  expect(await commands(a.id)).toEqual(['mail mail', 'nightly new']);
+  const all = async () => (await rig.call('GET', crons(a.id))).body.crons as any[], named = async (n: string) => `${crons(a.id)}/${(await all()).find((c) => c.name === n).id}`;
+  // Not again: what was deleted or changed since stays so.
+  await rig.call('DELETE', await named('mail')); await rig.call('PATCH', await named('nightly'), { command: ['by hand'] });
+  await cron.takeLeft();
+  expect(await commands(a.id)).toEqual(['nightly by hand']);
+  // The owner comes first: his change is to the jobs as the release has them.
+  const was = await named('nightly');
+  await leftWith(a.d, NEW, MORE);
+  await rig.call('DELETE', was);
+  await cron.takeLeft();
+  expect(await commands(a.id)).toEqual(['mail mail']);
+  await leftWith(a.d, { ...NEW, command: ['again'] });
+  expect((await rig.call('POST', crons(a.id), JOB)).body.code).toBe('name_taken');
+  expect(await commands(a.id)).toEqual(['mail mail', 'nightly again']);
+  await leftWith(a.d, NEW);
+  await rig.call('PATCH', await named('nightly'), { command: ['mine'] });
+  await cron.takeLeft();
+  expect(await commands(a.id)).toEqual(['mail mail', 'nightly mine']);
+  // And a release of other code does not lose those of the one before it, which was live; its own come after.
+  await leftWith(a.d, { ...NEW, command: ['left'] }, { ...MORE, command: ['left'] });
+  await liveWith(a.id, image(2), { crons: [{ ...NEW, command: ['two'] }] });
+  expect(await commands(a.id)).toEqual(['mail left', 'nightly two']);
+  // Of two that were left, the newer has the last word.
+  const three = await liveWith(a.id, image(3));
+  await leftWith(three, { ...NEW, command: ['newer'] }); await leftWith(a.d, { ...NEW, command: ['older'] });
+  await cron.takeLeft();
+  expect(await commands(a.id)).toEqual(['mail left', 'nightly newer']);
+  await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id, 30_000);
+});
+
+dbTest('the jobs of a release on its way have their places: nothing else takes them meanwhile', async () => {
+  const a = await rig.create('nginx:1', 'v1');
+  await rig.ended(a.d);
+  for (let i = 0; i < 9; i++) expect((await rig.call('POST', crons(a.id), { ...MORE, name: `j${i}` })).status).toBe(201);
+  rig.holdBoots = true;
+  const two = (await rig.call('POST', `/${a.id}/deploy`, { source: image(2), crons: [{ ...MORE, name: 'j0' }, NEW] })).body.deployment.id;
+  expect((await rig.call('POST', crons(a.id), { ...MORE, name: 'late' })).body.code).toBe('cron_limit');
+  const all = (await rig.call('GET', crons(a.id))).body.crons, one = (n: string) => `${crons(a.id)}/${all.find((c: any) => c.name === n).id}`;
+  // j0 would come back beside its new name; j1 would not.
+  expect((await rig.call('PATCH', one('j0'), { name: 'other' })).body.code).toBe('cron_limit');
+  expect((await rig.call('PATCH', one('j1'), { name: 'other' })).status).toBe(200);
+  rig.holdBoots = false;
+  expect((await rig.ended(two)).status).toBe('live');
+  expect((await commands(a.id)).filter((c: string) => c.startsWith('nightly'))).toEqual(['nightly new']);
+  expect(await jobsOf(a.id)).toHaveLength(10);
+  await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id, 30_000);
+});
+
+dbTest('a time that came while the app was stopped is not run after its start, however it is started', async () => {
+  const a = await rig.create('nginx:1', 'v1');
+  await rig.ended(a.d);
+  const job = (await rig.call('POST', crons(a.id), JOB)).body, next = async () => new Date((await pg`SELECT next_run_at FROM app_crons WHERE id = ${job.id}`)[0]!.next_run_at).getTime();
+  for (const start of [() => rig.call('POST', `/${a.id}/start`), () => rig.call('POST', `/${a.id}/deploy`, { source: image(2) }), () => rig.call('POST', `/${a.id}/rollback`, { to_release: 1 })]) {
+    await rig.call('POST', `/${a.id}/stop`);
+    await pg`UPDATE app_crons SET next_run_at = now() - interval '10 seconds' WHERE id = ${job.id}`;
+    const r = await start();
+    expect(r.status).toBeLessThan(300);
+    expect(await next()).toBeGreaterThan(Date.now());
+    if (r.body.deployment) expect((await rig.ended(r.body.deployment.id)).status).toBe('live');
+  }
+  // One that is due while the app runs is left to run.
+  await pg`UPDATE app_crons SET next_run_at = now() - interval '10 seconds' WHERE id = ${job.id}`;
+  await liveWith(a.id, image(3));
+  expect(await next()).toBeLessThan(Date.now());
+  await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id, 30_000);
 });
 
 dbTest('a job cannot be due more often than is allowed, however it is made or changed', async () => {

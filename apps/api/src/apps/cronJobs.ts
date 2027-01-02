@@ -2,14 +2,13 @@
 //
 // Everything here is done with the app's lock held (deploys.ts lockApp), as is the admission of a run. So a run is
 // admitted by the job, the release and the app as they are together, and who stops the app finds every run there is.
-import { and, desc, eq, inArray, isNotNull, lte, sql, type SQL } from 'drizzle-orm';
+import { and, eq, inArray, isNotNull, sql, type SQL } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { CronError } from '../cronExpr';
 import { CRON, leastGap, nextCronTime } from './cronClock';
-import { sameCode } from './deploys';
 import { appendLog, type Tx } from './log';
 import { appCronRuns, appCrons, appDeployments, isSite, type AppCronSpec, type AppSource } from './schema';
-import type { AppRow, CronRow, DeploymentRow } from './state';
+import { PENDING, type AppRow, type CronRow, type DeploymentRow } from './state';
 
 type Of = Pick<AppRow, 'id' | 'orgId'>;
 type Edit = Partial<AppCronSpec> & { enabled?: boolean };
@@ -29,24 +28,32 @@ export function firstDue(schedule: string, timezone: string): Date | null {
 }
 
 const jobsOf = (tx: Tx, appId: string) => tx.select().from(appCrons).where(eq(appCrons.appId, appId));
-/** Whether an app that would have `n` jobs has too many. A deleted job whose VM has not ended still has a row, and can still write: it takes a place too. */
-export async function tooMany(tx: Tx, appId: string, n: number): Promise<boolean> {
+/**
+ * Whether an app would have too many jobs with these `more` and without the job `but`. Those of a release on its way have
+ * their places already, so that they are there when it goes live. A deleted job whose VM has not ended still has a row, and
+ * can still write: it takes a place too.
+ */
+async function tooMany(tx: Tx, appId: string, more: string[], but?: string): Promise<boolean> {
+  const coming = await tx.select({ config: appDeployments.config }).from(appDeployments).where(and(eq(appDeployments.appId, appId), inArray(appDeployments.status, PENDING as string[])));
+  const names = new Set([...more, ...(await jobsOf(tx, appId)).filter((o) => o.id !== but).map((o) => o.name), ...coming.flatMap((d) => d.config?.crons?.jobs ?? []).map((j) => j.name)]);
   const ending = await tx.select({ id: appCronRuns.id }).from(appCronRuns).where(and(eq(appCronRuns.appId, appId), isNotNull(appCronRuns.lookAt),
     sql`NOT EXISTS (SELECT 1 FROM ${appCrons} j WHERE j.id = ${appCronRuns.cronId})`));
-  return n + ending.length > CRON.perApp;
+  return names.size + ending.length > CRON.perApp;
 }
 
 export async function makeJob(tx: Tx, app: Of, job: AppCronSpec & { enabled?: boolean }, by: string | null): Promise<CronRow | 'taken' | 'full'> {
+  await takeJobs(tx, app.id);
+  if ((await jobsOf(tx, app.id)).some((o) => o.name === job.name)) return 'taken';
+  return await tooMany(tx, app.id, [job.name]) ? 'full' : addJob(tx, app, job, by);
+}
+async function addJob(tx: Tx, app: Of, job: AppCronSpec & { enabled?: boolean }, by: string | null): Promise<CronRow> {
   const { timeout_s = 300, timezone = 'UTC', enabled = true, ...rest } = job, next = firstDue(job.schedule, timezone);
-  const there = await jobsOf(tx, app.id);
-  if (there.some((o) => o.name === job.name)) return 'taken';
-  if (await tooMany(tx, app.id, there.length + 1)) return 'full';
   const [row] = await tx.insert(appCrons).values({ id: `crn_${ulid()}`, appId: app.id, orgId: app.orgId, ...rest, timezone, timeoutS: timeout_s, nextRunAt: enabled ? next : null, createdBy: by }).returning();
   return row!;
 }
 
 /** What is not named stays as it is. Null: there is no such job any more. */
-export async function changeJob(tx: Tx, id: string, edit: Edit): Promise<CronRow | 'taken' | null> {
+export async function changeJob(tx: Tx, id: string, edit: Edit): Promise<CronRow | 'taken' | 'full' | null> {
   const { timeout_s, enabled, ...rest } = edit;
   // As it is now, and not as it was when this was asked for: another edit can have turned it off or moved it since, and a run can have started.
   const [was] = await tx.select().from(appCrons).where(eq(appCrons.id, id)).for('update');
@@ -56,6 +63,7 @@ export async function changeJob(tx: Tx, id: string, edit: Edit): Promise<CronRow
   const retimed = on !== (was.nextRunAt !== null) || schedule !== was.schedule || timezone !== was.timezone;
   const next = retimed ? firstDue(schedule, timezone) : null;
   if (edit.name && (await jobsOf(tx, was.appId)).some((o) => o.name === edit.name && o.id !== id)) return 'taken';
+  if (edit.name && edit.name !== was.name && await tooMany(tx, was.appId, [edit.name], id)) return 'full';
   const [row] = await tx.update(appCrons).set({ ...rest, ...(timeout_s === undefined ? {} : { timeoutS: timeout_s }), ...(retimed ? { nextRunAt: on ? next : null } : {}), updatedAt: sql`now()` })
     .where(eq(appCrons.id, id)).returning();
   return row!;
@@ -76,8 +84,8 @@ export async function admitJobs(tx: Tx, appId: string, source: AppSource, jobs: 
     try { firstDue(j.schedule, j.timezone ?? 'UTC'); }
     catch (e) { throw e instanceof CronError ? new CronError(`cron job ${j.name}: ${e.message}`) : e; }
   }
-  for (const o of await jobsOf(tx, appId)) names.add(o.name);
-  if (await tooMany(tx, appId, names.size)) throw tooManyJobs();
+  await takeJobs(tx, appId);
+  if (await tooMany(tx, appId, [...names])) throw tooManyJobs();
 }
 
 /** Make the jobs a deploy brought that the app has not, and change those that differ. One that only the app has stays: it can have been made by hand. What cannot be is said in the release's log. */
@@ -86,26 +94,37 @@ export async function setJobs(tx: Tx, d: DeploymentRow, { by, jobs }: { by: stri
   for (const job of jobs) {
     const was = there.find((o) => o.name === job.name);
     let no: string | null = null;
-    try { if ((was ? await changeJob(tx, was.id, job) : await makeJob(tx, { id: d.appId, orgId: d.orgId }, job, by)) === 'full') no = `the app has ${CRON.perApp} already`; }
+    try { await (was ? changeJob(tx, was.id, job) : addJob(tx, { id: d.appId, orgId: d.orgId }, job, by)); }
     catch (e) { if (!(e instanceof CronError)) throw e; no = e.message; }
     if (no) await appendLog(tx, d.id, `\nThe cron job ${job.name} was not set: ${no}\n`);
   }
 }
 
+/** A release that has been live, and brought jobs that are not the app's yet. */
+export const JOBS_WAIT: SQL = and(sql`${appDeployments.config} ? 'crons'`, sql`${appDeployments.steps} @> '[{"name": "switch", "status": "done"}]'`)!;
 /**
- * A release goes live: so do the jobs that were brought with it, in the same transaction, so that no command is run from a
- * release it was not written for. Until then, and if it never does, the jobs stay as they are.
+ * The jobs that a release brought become the app's when it goes live, in the same transaction, so that no command is run from
+ * a release it was not written for. Until then, and if it never does, the jobs stay as they are. They are taken once.
  *
- * Those of a release before it that never went live are taken if that was of the same code: an edit of a variable, say,
- * took its place, or it is tried again. Another upload or commit brings its own, or none. A rollback leaves the jobs alone, and what was still to come is no longer wanted.
+ * So whatever goes live, or changes the jobs, asks here first, with the app's lock held: a control plane from before cron
+ * jobs can have made a release live and left its jobs (cron.ts takeLeft). Oldest first, and what an owner does comes after.
  */
-export async function jobsGoLive(tx: Tx, d: DeploymentRow): Promise<void> {
-  // The live release, booted again: nothing of the app changes.
-  if (d.restoreOf && !d.rollbackOf) return;
-  const waiting = await tx.select().from(appDeployments)
-    .where(and(eq(appDeployments.appId, d.appId), lte(appDeployments.seq, d.seq), sql`${appDeployments.config} ? 'crons'`)).orderBy(desc(appDeployments.seq));
-  if (!waiting.length) return;
-  const from = d.rollbackOf ? null : waiting.find((w) => sameCode(w, d));
-  if (from) await setJobs(tx, d, from.config!.crons!);
-  await tx.update(appDeployments).set({ config: sql`${appDeployments.config} - 'crons'` }).where(inArray(appDeployments.id, waiting.map((w) => w.id)));
+export async function takeJobs(tx: Tx, appId: string): Promise<void> {
+  const taken = new Set<string>();
+  for (const d of await tx.select().from(appDeployments).where(and(eq(appDeployments.appId, appId), JOBS_WAIT)).orderBy(appDeployments.seq)) {
+    const { of } = d.config!.crons!;
+    if (!taken.has(of)) await setJobs(tx, d, d.config!.crons!);
+    taken.add(of);
+  }
+  if (taken.size) await tx.update(appDeployments).set({ config: sql`${appDeployments.config} - 'crons'` }).where(and(eq(appDeployments.appId, appId), inArray(sql`${appDeployments.config}->'crons'->>'of'`, [...taken])));
+}
+
+/** A stopped app is started: what was due until now is not run. */
+export async function skipDue(tx: Tx, appId: string): Promise<void> {
+  const due = await tx.select({ job: appCrons, now: sql<number>`extract(epoch FROM clock_timestamp()) * 1000`.mapWith(Number) }).from(appCrons).where(and(eq(appCrons.appId, appId), sql`${appCrons.nextRunAt} <= clock_timestamp()`)).for('update', { of: appCrons });
+  for (const { job, now } of due) {
+    let next: Date | null;
+    try { next = nextCronTime(job.schedule, job.timezone, new Date(now)); } catch { continue; } // cron.ts fire turns it off, and says so
+    await tx.update(appCrons).set({ nextRunAt: next }).where(eq(appCrons.id, job.id));
+  }
 }

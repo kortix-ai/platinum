@@ -34,6 +34,7 @@ import { appsEnabled, cfgBool, K } from '../config';
 import { db } from '../db/client';
 import { GLOBAL_DB_IS_SEPARATE, dbGlobal } from '../db/global';
 import { CRON, nextCronTime } from './cronClock';
+import { JOBS_WAIT, takeJobs } from './cronJobs';
 import { liveRelease, lockApp, releaseConfig } from './deploys';
 import { releaseSecrets } from './env';
 import { NOT_SHOWN, tailBytes, type Tx } from './log';
@@ -407,6 +408,12 @@ export async function sweepRuns(): Promise<void> {
        AND (r.created_at < now() - ${`${CRON.keepDays} days`}::interval OR NOT EXISTS (SELECT 1 FROM app_crons c WHERE c.id = r.cron_id))`);
 }
 
+/** The jobs of releases that a control plane from before cron jobs made live. It reads all releases, so it is asked as one begins to lead, and then only now and then. */
+export async function takeLeft(): Promise<void> {
+  const left = await db.selectDistinct({ id: appDeployments.appId }).from(appDeployments).innerJoin(apps, and(eq(apps.id, appDeployments.appId), isNull(apps.deletedAt))).where(JOBS_WAIT);
+  for (const { id } of left) await db.transaction(async (tx) => { await lockApp(tx, id); await takeJobs(tx, id); });
+}
+
 let started = false;
 export function startAppCrons(isLeader: () => boolean): void {
   if (started) return;
@@ -416,6 +423,7 @@ export function startAppCrons(isLeader: () => boolean): void {
   setInterval(() => {
     if (!isLeader()) return;
     if (n % 720 === 0) void sweepRuns().catch(failed);
+    if (n % 120 === 0) void takeLeft().catch(failed);
     if (n++ % 120 === 0) void stuckVms().catch(failed);
     // With Apps off no run starts, and those under way still end.
     if (cfgBool(K.APPS_ENABLED) && !starting) { starting = true; void startDue().catch(failed).finally(() => { starting = false; }); }
