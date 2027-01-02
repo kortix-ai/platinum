@@ -136,8 +136,9 @@ func (c *Client) noteBack(k lockKey, id uint64, had []lockedRange) {
 	}
 }
 
-// writeLock: the write lock h holds on its file, nil if none.
-func (c *Client) writeLock(h *handle) *writeLock {
+// writeLock: the write lock that who, an open file, holds on it, nil if none.
+func (c *Client) writeLock(who any) *writeLock {
+	h, _ := who.(*handle)
 	if h == nil {
 		return nil
 	}

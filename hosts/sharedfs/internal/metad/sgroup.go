@@ -435,11 +435,16 @@ func (v *Volume) sharedTxn(rtx Tx, os []*sgOp) (any, error) {
 			}
 			continue
 		}
-		res.Seq = seq
-		seq++
+		if !res.Void {
+			res.Seq = seq
+			seq++
+		}
 		b, _ := json.Marshal(res)
 		layer.SetVersionstampedValue(o.opKey, cat(make([]byte, stampLen), b), 0)
 		layer.merge()
+		if out.resp = res; res.Void { // nothing but its record: no event has this stamp
+			continue
+		}
 		c.uc.mergeUp()
 		lead.events = append(lead.events, c.events...)
 		lead.dFiles += c.dFiles

@@ -400,10 +400,21 @@ func TestAnAppendOfAClosedFileIsNotDoneLate(t *testing.T) {
 	}
 }
 
-// The service is still at the append when the mount asks what became of it, and has
-// no record of it yet. It is done after that, and is there once.
-func TestAnAppendOfAClosedFileIsDoneAfterItWasAskedFor(t *testing.T) {
+// The mount asks what became of an append, and the service has no record of it. The
+// append is still on its way, and its deadline does not stop it (the service's clock
+// was set back): it comes after the mount has saved the bytes anew. They are there
+// once. An older service does not say that it will refuse it: the mount waits then.
+func TestAnAppendOfAClosedFileComesAfterItWasAskedFor(t *testing.T) {
 	t.Parallel()
+	for _, older := range []bool{false, true} {
+		t.Run(fmt.Sprintf("an older service: %v", older), func(t *testing.T) {
+			t.Parallel()
+			anAppendComesLate(t, older)
+		})
+	}
+}
+
+func anAppendComesLate(t *testing.T, older bool) {
 	r, _, _ := realPair(t, nil)
 	var tap *callTap
 	a := mkLeases(t, r, "a", false, func(c *Client) {
@@ -420,6 +431,7 @@ func TestAnAppendOfAClosedFileIsDoneAfterItWasAskedFor(t *testing.T) {
 			}
 			return nil, syscall.ETIMEDOUT
 		}
+		q.Void = q.Void && !older
 		return send()
 	})
 	open := func(s string) *File {
@@ -436,14 +448,24 @@ func TestAnAppendOfAClosedFileIsDoneAfterItWasAskedFor(t *testing.T) {
 	if errno := f.Close(); errno != syscall.ETIMEDOUT {
 		t.Fatalf("a close without an answer: %v", errno)
 	}
-	if f.fd.askAgain() == 0 {
-		t.Error("the mount takes it for not done")
-	}
 	done = true
-	if _, errno := first(); errno != 0 {
-		t.Fatal(errno)
+	if errno := f.fd.askAgain(); (errno == 0) == older {
+		t.Errorf("asked what became of it: %v", errno)
 	}
-	if errno := open("next;").Close(); errno != 0 {
+	comes := func(want syscall.Errno) {
+		t.Helper()
+		if _, errno := first(); errno != want {
+			t.Errorf("the append comes late: %v, want %v", errno, want)
+		}
+	}
+	if older {
+		comes(0)
+	}
+	next := open("next;")
+	if !older {
+		comes(syscall.ESTALE)
+	}
+	if errno := next.Close(); errno != 0 {
 		t.Fatal(errno)
 	}
 	if got := readAll(t, r, "f"); string(got) != "before;mine;next;" {
@@ -451,15 +473,16 @@ func TestAnAppendOfAClosedFileIsDoneAfterItWasAskedFor(t *testing.T) {
 	}
 }
 
-// The service has never had the append of a file that is closed by now, and can
-// still get it for a while. What a program there does to the file next waits until
-// then, and does not fail. The append comes before it, or is given up if the other
+// The service has never had the append of a file that is closed by now. An older one
+// can still get it for a while, and what a program there does to the file next waits
+// until then, and does not fail. The append comes before it, or is given up if the other
 // mount has saved the file.
 func TestWhatComesAfterAnAppendWithoutAnAnswer(t *testing.T) {
 	t.Parallel()
-	for _, cut := range []bool{false, true} {
-		for _, theirs := range []bool{false, true} {
-			t.Run(fmt.Sprintf("a truncate by path: %v, the other mount saves: %v", cut, theirs), func(t *testing.T) {
+	for i := range 8 {
+		cut, theirs, older := i&1 > 0, i&2 > 0, i&4 > 0
+		{
+			t.Run(fmt.Sprintf("a truncate by path: %v, the other mount saves: %v, an older service: %v", cut, theirs, older), func(t *testing.T) {
 				t.Parallel()
 				r, _, _ := realPair(t, nil)
 				var tap *callTap
@@ -490,6 +513,7 @@ func TestWhatComesAfterAnAppendWithoutAnAnswer(t *testing.T) {
 					t.Fatalf("a close without an answer: %v", errno)
 				}
 				tap.onCall(func(q *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
+					q.Void = q.Void && !older
 					return send()
 				})
 				want := "before;mine;"

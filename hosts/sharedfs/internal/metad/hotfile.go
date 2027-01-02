@@ -490,7 +490,7 @@ func hotReplay(prev []byte) *wire2.Resp {
 	if json.Unmarshal(prev[stampLen:], &rec) != nil {
 		return &wire2.Resp{Errno: wire2.EIO, Detail: "bad op record"}
 	}
-	return &wire2.Resp{Inode: rec.Inode, Off: rec.Off, Seq: rec.Seq, Stamp: stampHex(prev[:stampLen]), Detail: "replayed"}
+	return &wire2.Resp{Inode: rec.Inode, Off: rec.Off, Seq: rec.Seq, Stamp: stampHex(prev[:stampLen]), Detail: "replayed", Errno: rec.Errno, Void: rec.Void}
 }
 
 var errHotRetry = errors.New("hot: an op left the group; rerun without it")
@@ -610,6 +610,8 @@ type hotRec struct {
 	Inode *wire2.Inode `json:"in,omitempty"`
 	Off   int64        `json:"off,omitempty"`
 	Seq   int          `json:"sq,omitempty"`
+	Errno int          `json:"e,omitempty"` // with Void: it was asked for before it came (wire2.Req.Void)
+	Void  bool         `json:"vd,omitempty"`
 }
 
 func (v *Volume) hotTxn(rtx Tx, kind byte, ops []*hotOp, excluded map[*hotOp]bool) (any, error) {

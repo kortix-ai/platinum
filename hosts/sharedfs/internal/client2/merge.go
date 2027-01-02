@@ -66,7 +66,7 @@ func (fd *fileData) mergeOK() bool {
 // mergeable: metad can lay what is unsaved of fd, which is size long, over the
 // version it has. fd.mu held.
 func (fd *fileData) mergeable(size int64) bool {
-	return fd.unk == nil && fd.doubt == nil && !fd.pubRunning && !fd.sizeDirty && !fd.fullNext && fd.have && fd.ver > 0 &&
+	return !fd.late && fd.unk == nil && fd.doubt == nil && !fd.pubRunning && !fd.sizeDirty && !fd.fullNext && fd.have && fd.ver > 0 &&
 		!fd.baseInline && size > wire2.InlineMax && !fd.gone && !fd.lost && !fd.c.noMerge.Load()
 }
 
@@ -352,7 +352,7 @@ func (fd *fileData) bgMerge() {
 	defer fd.mu.Unlock()
 	defer func() { fd.bgRun-- }()
 	var errno syscall.Errno
-	for !fd.dropped && fd.mergeOK() && len(fd.dirty) >= mergeKick {
+	for !fd.dropped && fd.mergeOK() && !fd.leaving(nil) && len(fd.dirty) >= mergeKick {
 		if errno != 0 {
 			fd.c.vlogf("background publish ino=%d: %v", fd.ino, errno)
 			return
@@ -548,7 +548,7 @@ func (fd *fileData) mergeSend(fl *mflight, hold bool) syscall.Errno {
 		fl.req.ID, fl.req.First = c.k.nextID.Add(1), new(wire2.Sent)
 	}
 	fd.nameLock(&fl.req) // as it is now: the lock may be gone since the last try
-	req, ask := fl.req, fl.tries > 0 && (fd.writers == 0 || fl.asked)
+	req, ask := fl.req, fl.tries > 0 && (fd.onlyAsks() || fl.asked)
 	if ask {
 		req = onlyIfDone(req)
 	}
@@ -582,7 +582,7 @@ func (fd *fileData) mergeSend(fl *mflight, hold bool) syscall.Errno {
 	if sent && !ask {
 		fl.final = c.final(at)
 	}
-	if errno != 0 && fl.req.Tail > 0 && r != nil && r.Resent && errno != syscall.ENOENT && !forgot(r) && at.Before(fl.final) {
+	if errno != 0 && fl.req.Tail > 0 && r != nil && r.Resent && !r.Void && errno != syscall.ENOENT && !forgot(r) && at.Before(fl.final) {
 		// Refused, or not done yet: an earlier copy may still be. Under another id
 		// the appended bytes would be there twice then.
 		if fl.asked = true; ask {

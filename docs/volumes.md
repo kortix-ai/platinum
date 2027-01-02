@@ -263,7 +263,7 @@ What every mount of a Drive can count on:
 | Locks | `flock`, POSIX `fcntl` and OFD locks hold across every mount. The next holder of a lock sees what was written under it. Only `fsync` makes a write survive a crash. The locks of a sandbox that stops answering expire with its lease. A sandbox that comes back after a pause gets its locks back if nobody changed the file. Otherwise its open files answer `EIO` until the program opens them again. |
 | Writer limit | A Drive takes 10,000 live read/write mounts by default. Read-only mounts and stopped sandboxes do not count. |
 
-A `close` that returns an error may not have saved the file. Only programs in that sandbox see what is missing. It is saved together with the next change there, or when the volume is unmounted. If another sandbox has saved the file since, it is dropped instead, appended bytes too.
+A `close` that returns an error may not have saved the file. Only programs in that sandbox see what is missing. It is saved before the next change there, which fails if that is still not possible, or when the volume is unmounted. If another sandbox has saved the file since, or the next change empties it, it is dropped instead, appended bytes too.
 
 ## Commit and pull a Disk
 

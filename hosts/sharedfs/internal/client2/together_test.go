@@ -23,6 +23,7 @@ type both struct {
 	want, tail  []byte
 	saves       atomic.Int64 // requests that change the file
 	tails       atomic.Int64 // those that take appended bytes and other changes
+	older       bool         // the service does not know wire2.Req.Void
 }
 
 func newBoth(t *testing.T, size int) *both {
@@ -46,6 +47,7 @@ func (b *both) count(q *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*w
 	if q.Tail > 0 {
 		b.tails.Add(1)
 	}
+	q.Void = q.Void && !b.older
 	return send()
 }
 
@@ -286,10 +288,14 @@ func TestSaveOfBothIsDoneAfterItWasAskedFor(t *testing.T) {
 	for _, tc := range []struct {
 		name          string
 		refused, done bool
-	}{{"asked for, then done", false, true}, {"asked for, never done", false, false},
-		{"refused, then done", true, true}, {"refused, never done", true, false}} {
+		older         bool
+	}{{"asked for, then it comes", false, true, false}, {"asked for, never done", false, false, false},
+		{"refused, then it comes", true, true, false}, {"refused, never done", true, false, false},
+		{"asked for, then done by an older service", false, true, true}, {"asked for, never done by an older service", false, false, true},
+		{"refused, then done by an older service", true, true, true}, {"refused, never done by an older service", true, false, true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			b := newBoth(t, 100<<10)
+			b.older = tc.older
 			writers := func(n int) {
 				b.fd.mu.Lock()
 				b.fd.writers = n
@@ -308,6 +314,7 @@ func TestSaveOfBothIsDoneAfterItWasAskedFor(t *testing.T) {
 				case tc.refused && q.Tail > 0:
 					return &wire2.Resp{Errno: wire2.ENOSPC, Resent: true}, syscall.ENOSPC
 				}
+				q.Void = q.Void && !tc.older
 				return send()
 			})
 			if errno := b.fd.publish(); errno == 0 {
@@ -320,16 +327,20 @@ func TestSaveOfBothIsDoneAfterItWasAskedFor(t *testing.T) {
 				}
 				writers(0)
 			}
-			b.fd.askAgain()
+			if errno := b.fd.askAgain(); (errno == 0) == tc.older {
+				t.Errorf("asked what became of it: %v", errno)
+			}
 			if tc.done {
-				if _, errno := first(); errno != 0 {
-					t.Fatal(errno)
+				switch _, errno := first(); {
+				case !tc.older && errno != syscall.ESTALE, tc.older && errno != 0:
+					t.Fatalf("the save comes late: %v", errno)
+				case tc.older:
+					b.want, b.tail = append(b.want, b.tail...), nil
 				}
-				b.want, b.tail = append(b.want, b.tail...), nil
 			}
 			b.theirs(70)
 			b.tap.onCall(b.count)
-			if !tc.done {
+			if !tc.done && tc.older {
 				if errno := b.fd.publish(); errno == 0 || b.tails.Load() > 0 {
 					t.Errorf("saved anew (%v) while the first one may still be done", errno)
 				}
@@ -350,39 +361,44 @@ func TestSaveOfBothIsDoneAfterItWasAskedFor(t *testing.T) {
 	}
 }
 
-// The close of a program could not save both, and has no answer. The service may
-// still be at it: the next program here waits until it can not be done any more, and
-// both are saved once, before what it writes.
-func TestTheNextProgramWaitsForASaveOfBoth(t *testing.T) {
-	b := newBoth(t, 100<<10)
-	b.write(100, 40)
-	b.append(100)
-	b.tap.onCall(func(q *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
-		if q.Tail > 0 {
-			q.First.Note(b.c.knownHead()) // it was sent
-			return nil, syscall.ETIMEDOUT
-		}
-		return send()
-	})
-	if errno := b.fd.publishClose(); errno == 0 {
-		t.Fatal("the answer was not lost")
+// The close of a program could not save both, and has no answer. Both are saved
+// once, before what the next program here writes. With an older service, which may
+// still be at it, that one waits until it can not be done any more.
+func TestTheNextProgramComesAfterASaveOfBoth(t *testing.T) {
+	for _, older := range []bool{false, true} {
+		t.Run(fmt.Sprintf("an older service: %v", older), func(t *testing.T) {
+			b := newBoth(t, 100<<10)
+			b.older = older
+			b.write(100, 40)
+			b.append(100)
+			b.tap.onCall(func(q *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
+				if q.Tail > 0 {
+					q.First.Note(b.c.knownHead()) // it was sent
+					return nil, syscall.ETIMEDOUT
+				}
+				return send()
+			})
+			who := new(int)
+			if errno := b.fd.publishClose(who); errno == 0 {
+				t.Fatal("the answer was not lost")
+			}
+			b.tap.onCall(b.count)
+			until := time.Now().Add(time.Second)
+			b.fd.mu.Lock()
+			b.fd.left(who)
+			for _, fl := range b.fd.flights {
+				fl.final = until
+			}
+			b.fd.mu.Unlock()
+			b.write(5, 10)
+			if d := time.Until(until); d > 0 == older {
+				t.Errorf("the next program writes %v before the save can not be done any more", d)
+			}
+			b.want, b.tail = append(b.want, b.tail...), nil
+			b.append(30)
+			b.saved(1)
+		})
 	}
-	b.tap.onCall(b.count)
-	until := time.Now().Add(time.Second)
-	b.fd.mu.Lock()
-	b.fd.late = true
-	for _, fl := range b.fd.flights {
-		fl.final = until
-	}
-	b.fd.addOpen()
-	errno := b.fd.addWriter()
-	b.fd.mu.Unlock()
-	if errno != 0 || time.Now().Before(until) {
-		t.Fatalf("the next program opens the file: %v, %v before the save can not be done any more", errno, time.Until(until))
-	}
-	b.write(5, 10)
-	b.append(30)
-	b.saved(1)
 }
 
 // A metad that does not know of it refuses, and the two go one after the other

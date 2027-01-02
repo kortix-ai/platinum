@@ -23,6 +23,7 @@ type lateRig struct {
 	a, b   *Client
 	fail   atomic.Value // string: what becomes of a's saves
 	before atomic.Value // func(): runs ahead of each save of a's that goes out
+	looks  atomic.Value // func(): and ahead of each question of a's for a file's version
 	sent   atomic.Int64 // a's tries to save a file while they fail
 	last   sync.Map     // ino -> when its last request went out
 	newest atomic.Value // string: the name of the file made last
@@ -37,6 +38,7 @@ func lateRigOf(t *testing.T, lease bool) *lateRig {
 	x := &lateRig{T: t, b: mkLeases(t, r, "lb", false), dir: wire2.RootIno}
 	x.fail.Store("")
 	x.before.Store(func() {})
+	x.looks.Store(func() {})
 	var tap *callTap
 	x.a = mkLeases(t, r, "la", lease, func(c *Client) {
 		tap = newCallTap(c)
@@ -45,6 +47,9 @@ func lateRigOf(t *testing.T, lease bool) *lateRig {
 	})
 	tap.onCall(func(q *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
 		how := x.fail.Load().(string)
+		if q.Op == wire2.OGetattr {
+			x.looks.Load().(func())()
+		}
 		if q.Op != wire2.OPublish && q.Op != wire2.OAppend {
 			return send()
 		}
@@ -174,9 +179,19 @@ func (e edit) play(b []byte) []byte {
 
 func (x *lateRig) program(c *Client, name string, e edit) syscall.Errno {
 	x.Helper()
+	return x.end(x.begin(c, name), e)
+}
+
+func (x *lateRig) begin(c *Client, name string) *File {
+	x.Helper()
 	f, errno := c.OpenName(x.dir, name, true)
 	x.must("open to write", errno)
-	x.edit(f.fd, e)
+	return f
+}
+
+func (x *lateRig) end(f *File, e edit) syscall.Errno {
+	x.Helper()
+	x.edit(f, e)
 	if x.fail.Load() == "" {
 		x.save(f.fd)
 	}
@@ -193,28 +208,39 @@ func (x *lateRig) save(fd *fileData) (errno syscall.Errno) {
 	return errno
 }
 
-func (x *lateRig) edit(fd *fileData, e edit) {
+// edit: a program changes the file through by, a *File or a *handle.
+func (x *lateRig) edit(by any, e edit) {
 	x.Helper()
-	var err error
-	switch e.kind {
-	case "in place":
-		_, err = fd.write(e.data, e.off)
-	case "append":
-		_, err = fd.appendWrite(e.data)
-	case "both":
-		if _, err = fd.write(e.data, e.off); err == nil {
-			_, err = fd.appendWrite(e.data)
-		}
-	case "rewrite":
-		if err = fd.truncate(0); err == nil {
-			_, err = fd.write(e.data, 0)
-		}
-	case "cut", "extend":
-		err = fd.truncate(e.off)
-	}
-	if err != nil {
+	if err := e.through(by); err != nil {
 		x.Fatalf("%s: %v", e.kind, err)
 	}
+}
+
+func (e edit) through(by any) (err error) {
+	fd := (*fileData)(nil)
+	switch f := by.(type) {
+	case *File:
+		fd = f.fd
+	case *handle:
+		fd = f.fd
+	}
+	switch e.kind {
+	case "in place":
+		_, err = fd.writeBy(by, e.data, e.off)
+	case "append":
+		_, err = fd.appendBy(by, e.data)
+	case "both":
+		if _, err = fd.writeBy(by, e.data, e.off); err == nil {
+			_, err = fd.appendBy(by, e.data)
+		}
+	case "rewrite":
+		if err = fd.truncateBy(by, 0); err == nil {
+			_, err = fd.writeBy(by, e.data, 0)
+		}
+	case "cut", "extend":
+		err = fd.truncateBy(by, e.off)
+	}
+	return err
 }
 
 func (fd *fileData) isLate() bool {
@@ -241,8 +267,11 @@ func TestLateSaves(t *testing.T) {
 					x := lateRigOf(t, fail == "under a lease")
 					for _, theirs := range []*edit{nil, {"in place", at + 100, fill('t', 700)}, {"in place", 10, fill('t', 20)}, {"append", 0, fill('t', 300)}, {"cut", 0, nil}, {"rewrite", 0, fill('t', 1200)},
 						{"in place", at + 200, digits(size)[at+200:][:700]}} { // the last one saves what was there before
-						for _, again := range []*edit{nil, {"in place", at + 200, fill('a', 100)}, {"append", 0, fill('a', 200)}} {
-							name := "late"
+						for i, again := range []*edit{nil, {"in place", at + 200, fill('a', 100)}, {"append", 0, fill('a', 200)}, {"in place", at + 200, fill('a', 100)}, {"append", 0, fill('a', 200)}, {"rewrite", 0, fill('a', 200)}} {
+							name, early := "late", i > 2
+							if early {
+								name += ", and opened again"
+							}
 							if theirs != nil {
 								name += ", then there " + theirs.kind + fmt.Sprint(theirs.off)
 							}
@@ -251,7 +280,7 @@ func TestLateSaves(t *testing.T) {
 							}
 							t.Run(name, func(t *testing.T) {
 								x.T = t
-								x.play(size, mine, fail, theirs, again)
+								x.play(size, mine, fail, theirs, again, early)
 							})
 						}
 					}
@@ -263,7 +292,7 @@ func TestLateSaves(t *testing.T) {
 
 func digits(n int) []byte { return bytes.Repeat([]byte("0123456789"), n/10+1)[:n] }
 
-func (x *lateRig) play(size int, mine edit, fail string, theirs, again *edit) {
+func (x *lateRig) play(size int, mine edit, fail string, theirs, again *edit, early bool) {
 	base := digits(size)
 	name := x.file(base)
 	r := x.open(name) // a program that reads all the while
@@ -279,6 +308,10 @@ func (x *lateRig) play(size int, mine edit, fail string, theirs, again *edit) {
 		x.Fatal("a does not read what was written there")
 	}
 	wants := [][]byte{mine.play(base)}
+	var next *File
+	if early {
+		next = x.begin(x.a, name)
+	}
 	if theirs != nil {
 		x.must("the other mount's close", x.program(x.b, name, *theirs))
 		after := theirs.play(mine.play(base))
@@ -293,7 +326,10 @@ func (x *lateRig) play(size int, mine edit, fail string, theirs, again *edit) {
 		}
 	}
 	if again != nil {
-		x.must("the next program's close", x.program(x.a, name, *again))
+		if next == nil {
+			next = x.begin(x.a, name)
+		}
+		x.must("the next program's close", x.end(next, *again))
 		for i := range wants {
 			wants[i] = again.play(wants[i])
 		}
@@ -368,7 +404,7 @@ func TestAFileIsLateFromTheCloseThatFailed(t *testing.T) {
 		x.must("lookup", errno)
 		h := openH(t, x.a, in.Ino)
 		x.failing("it does not get there")
-		x.edit(h.fd, e)
+		x.edit(h, e)
 		if errno := h.Flush(bg); errno != syscall.ETIMEDOUT {
 			t.Fatalf("the program's close: %v", errno)
 		}
@@ -404,7 +440,7 @@ func TestAFileIsLateFromTheCloseThatFailed(t *testing.T) {
 		x.failing("")
 		if more {
 			want.data = []byte("more")
-			x.edit(h.fd, want)
+			x.edit(h, want)
 		} else {
 			time.Sleep(openPubAfter)
 		}
@@ -532,12 +568,13 @@ func TestLateSavesNeverUndoASave(t *testing.T) {
 			} else if r.Intn(2) == 0 {
 				x.fail.Store([]string{"it does not get there", "its answer is lost", "no room"}[r.Intn(3)])
 			}
-			f, errno := c.OpenName(wire2.RootIno, name, true)
+			f := x.begin(c, name)
+			errno := f.WriteAt(bytes.Repeat([]byte{v}, slot), int64(s*slot))
+			if e := f.Close(); errno == 0 { // else what is late could not be saved before it
+				errno = e
+			}
 			if errno == 0 {
-				x.must("write", f.WriteAt(bytes.Repeat([]byte{v}, slot), int64(s*slot)))
-				if errno = f.Close(); errno == 0 {
-					saved[s] = v
-				}
+				saved[s] = v
 			}
 			x.fail.Store("")
 			if fd := x.late(name); fd != nil && r.Intn(3) == 0 {
@@ -580,10 +617,11 @@ func TestLateAppendsDoNotComeBack(t *testing.T) {
 					continue // nothing to save: what is late is still on its own version
 				}
 			}
-			f, errno := c.OpenName(wire2.RootIno, name, true)
-			if errno == 0 { // else metad does not say what became of the one before
-				x.edit(f.fd, e)
-				errno = f.Close()
+			f := x.begin(c, name)
+			err := e.through(f)
+			errno := f.Close()
+			if err != nil { // what is late could not be saved before it
+				errno = ioErrno(err)
 			}
 			x.fail.Store("")
 			switch {
@@ -602,6 +640,260 @@ func TestLateAppendsDoNotComeBack(t *testing.T) {
 			for k, w := range want {
 				if n := bytes.Count(got, fmt.Appendf(nil, "<%02d>", k)); w == 1 && n != 1 || w == -1 && n != 0 || n > 1 {
 					t.Fatalf("round %d step %d: record %d is there %d times, want %d: %q", round, i, k, n, w, bytes.Trim(got, "\x00"))
+				}
+			}
+		}
+	}
+}
+
+// Two programs here, one of them runs twice, and the other mount empties the file and
+// saves that, in every order. Some closes here fail. A record whose close says that it
+// is saved is there, and no record of a close that failed comes back into a file that
+// the other mount has saved since.
+func TestLateSavesInEveryOrder(t *testing.T) {
+	t.Parallel()
+	const first, second, other, there = 0, 1, 2, 3 // whose steps: the first program's two runs, the other one's, the other mount's
+	var orders [][]int
+	var order func(done []int, left [4]int)
+	order = func(done []int, left [4]int) {
+		if left == [4]int{} {
+			orders = append(orders, slices.Clone(done))
+		}
+		for who := range left {
+			if left[who] > 0 && (who != second || left[first] == 0) {
+				l := left
+				l[who]--
+				order(append(done, who), l)
+			}
+		}
+	}
+	order(nil, [4]int{3, 3, 3, 1})
+	for _, kind := range []string{"append", "in place"} {
+		for _, size := range []int{5000, 2<<20 + 5000} {
+			for part := range 2 {
+				t.Run(fmt.Sprintf("%s, %d bytes, %d", kind, size, part), func(t *testing.T) {
+					t.Parallel()
+					x := newLateRig(t)
+					for i, o := range orders {
+						if i%2 != part {
+							continue
+						}
+						for _, fails := range [][3]bool{{first: true}, {first: true, other: true}, {other: true, second: i%4 < 2}} {
+							x.T = t
+							x.inOrder(kind, size, o, fails)
+							if t.Failed() {
+								return
+							}
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+func (x *lateRig) inOrder(kind string, size int, order []int, fails [3]bool) {
+	name := x.file(digits(size))
+	type run struct {
+		f                            *File
+		steps, opened, wrote, closed int
+		failed                       bool
+		saved                        int // by the close of whichever program
+	}
+	var rs [3]run
+	emptied := 0
+	rec := func(who int) edit {
+		return edit{kind, int64(10 * who), fmt.Appendf(nil, "<record%d>", who)}
+	}
+	for i, who := range order {
+		i++
+		if who == 3 {
+			emptied = i
+			x.must("the other mount's close", x.program(x.b, name, edit{"rewrite", 0, bytes.Repeat([]byte("t"), 50)}))
+			continue
+		}
+		r := &rs[who]
+		switch r.steps++; r.steps {
+		case 1:
+			r.f, r.opened = x.begin(x.a, name), i
+		case 2:
+			x.edit(r.f, rec(who))
+			r.wrote = i
+		case 3:
+			if fails[who] {
+				x.failing("no room")
+			}
+			errno := r.f.Close()
+			x.failing("")
+			r.closed = i
+			if r.failed = errno != 0; r.failed {
+				if !fails[who] {
+					x.Fatalf("%v, failing %v: close of %d: %v", order, fails, who, errno)
+				}
+				break
+			}
+			for k := range rs {
+				if o := &rs[k]; o.wrote > 0 && o.saved == 0 && !o.failed {
+					o.saved = i
+				}
+			}
+		}
+	}
+	if errno := x.save(x.late(name)); errno != 0 && errno != syscall.ESTALE {
+		x.Fatalf("%v, failing %v: the late save: %v", order, fails, errno)
+	}
+	// What a close could not save goes with the next close, if another program has
+	// something unsaved then. The one it ends with saves all of that, or has failed too.
+	end := func(who int) int {
+		for rs[who].failed {
+			at, next, more := rs[who].closed, -1, false
+			for q, o := range rs {
+				more = more || o.wrote > 0 && o.wrote < at && at < o.closed && (o.saved == 0 || o.saved > at)
+				if o.closed > at && (next < 0 || o.closed < rs[next].closed) {
+					next = q
+				}
+			}
+			if !more {
+				break
+			}
+			who = next
+		}
+		return who
+	}
+	got := x.read(x.b, name)
+	for who, r := range rs {
+		saved, late := r.saved, false
+		if saved == 0 {
+			saved, late = rs[end(who)].closed, rs[end(who)].failed
+		}
+		want := 1
+		if saved < emptied {
+			want = 0
+		} else if late { // it is on the version that the first of them opened
+			for q, o := range rs {
+				if o.failed && end(q) == end(who) && o.opened < emptied {
+					want = -1 // either: that is the one of before, or the other mount's
+				}
+			}
+		}
+		if n := bytes.Count(got, rec(who).data); want >= 0 && n != want || n > 1 {
+			x.Errorf("%v (0 and 1: one program, 2: another one, 3: the other mount), failing %v: the record of %d is there %d times, want %d: %.120q", order, fails, who, n, want, got)
+		}
+	}
+	if here := x.read(x.a, name); !bytes.Equal(here, got) {
+		x.Errorf("%v, failing %v: this mount reads: %s", order, fails, diff(here, got))
+	}
+}
+
+// Two programs open the file again and write, while the service is asked what became
+// of the late save. The other mount saves as soon as one of them has written. That
+// one's bytes are its own, and not late: they stay.
+func TestTwoProgramsWaitForALateSave(t *testing.T) {
+	t.Parallel()
+	for range 4 {
+		t.Run("", func(t *testing.T) {
+			t.Parallel()
+			x := newLateRig(t)
+			for round := range 10 {
+				name := x.file(digits(2<<20 + 5000)) // its saves leave the file to others while they are out
+				x.failing("it does not get there")
+				if errno := x.program(x.a, name, edit{"in place", 100, []byte("late")}); errno != syscall.ETIMEDOUT {
+					t.Fatalf("close: %v", errno)
+				}
+				x.failing("")
+				var asked, saved atomic.Bool
+				var wrote atomic.Int32
+				theirs := edit{"in place", 5000, []byte("theirs")}
+				save := func() {
+					if !saved.Swap(true) {
+						x.must("the other mount's close", x.program(x.b, name, theirs))
+					}
+				}
+				x.before.Store(func() {
+					if !asked.Swap(true) {
+						time.Sleep(50 * time.Millisecond) // both wait for the answer by then
+					}
+				})
+				x.looks.Store(func() {
+					if wrote.Load() > 0 {
+						save()
+					}
+				})
+				want := theirs.play(digits(2<<20 + 5000))
+				var wg sync.WaitGroup
+				for i := range 2 {
+					e := edit{"in place", int64(1000 * (i + 1)), fmt.Appendf(nil, "program %d", i)}
+					want = e.play(want)
+					wg.Go(func() {
+						f, errno := x.a.OpenName(x.dir, name, true)
+						if errno == 0 {
+							errno = f.WriteAt(e.data, e.off)
+						}
+						wrote.Add(1)
+						for end := time.Now().Add(5 * time.Second); wrote.Load() < 2 && time.Now().Before(end); {
+							time.Sleep(time.Millisecond)
+						}
+						if errno == 0 {
+							save()
+							errno = f.Close()
+						}
+						if errno != 0 {
+							t.Errorf("round %d, program %d: %v", round, i, errno)
+						}
+					})
+				}
+				wg.Wait()
+				x.before.Store(func() {})
+				x.looks.Store(func() {})
+				got := x.read(x.b, name)
+				if copy(want[100:], got[100:104]); !bytes.Equal(got, want) { // the late ones are there, or not
+					t.Fatalf("round %d: %s", round, diff(got, want))
+				}
+			}
+		})
+	}
+}
+
+// The kernel hands a close on and its release behind it, and a program may have the
+// file open again before that one is here, or have had it open all the time.
+func TestTheReleaseComesAfterTheNextWrite(t *testing.T) {
+	t.Parallel()
+	x := newLateRig(t)
+	for _, size := range []int{5000, 2<<20 + 5000} {
+		for _, kind := range []string{"append", "in place"} {
+			for _, before := range []bool{false, true} {
+				name := x.file(digits(size))
+				in, errno := x.a.lookup(x.dir, name)
+				x.must("lookup", errno)
+				var next *handle
+				if before {
+					next = openH(t, x.a, in.Ino)
+				}
+				h := openH(t, x.a, in.Ino)
+				x.failing("no room")
+				x.edit(h, edit{kind, 100, []byte("mine")})
+				if errno := h.Flush(bg); errno != syscall.ENOSPC {
+					t.Fatalf("the close: %v", errno)
+				}
+				x.failing("")
+				if !before {
+					next = openH(t, x.a, in.Ino)
+				}
+				theirs := edit{"rewrite", 0, bytes.Repeat([]byte("t"), 200)}
+				x.must("the other mount's close", x.program(x.b, name, theirs))
+				released := make(chan struct{})
+				go func() {
+					defer close(released)
+					time.Sleep(50 * time.Millisecond)
+					h.Release(bg)
+				}()
+				again := edit{kind, 50, []byte("next")}
+				x.edit(next, again)
+				x.must("the next close", next.Flush(bg))
+				next.Release(bg)
+				<-released
+				if got, want := x.read(x.b, name), again.play(theirs.play(nil)); !bytes.Equal(got, want) {
+					t.Errorf("%s, %d bytes, open before: %v: %.220q", kind, size, before, got)
 				}
 			}
 		}

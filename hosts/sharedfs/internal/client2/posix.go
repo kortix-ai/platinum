@@ -649,7 +649,7 @@ func (h *handle) Allocate(ctx context.Context, off uint64, size uint64, mode uin
 		if off > math.MaxInt64 || size > math.MaxInt64-off {
 			return syscall.EFBIG
 		}
-		return fd.zeroRange(ctx, h, int64(off), int64(size), mode&fallocKeepSize == 0)
+		return h.zeroRange(ctx, int64(off), int64(size), mode&fallocKeepSize == 0)
 	}
 	return syscall.EOPNOTSUPP
 }
@@ -665,7 +665,8 @@ const zeroRangeMax = 1 << 30
 
 // zeroRange writes zeros over [off, off+n) (clipped to the size unless
 // grow). Zeros past the size are a truncate up, not writes.
-func (fd *fileData) zeroRange(ctx context.Context, h *handle, off, n int64, grow bool) syscall.Errno {
+func (h *handle) zeroRange(ctx context.Context, off, n int64, grow bool) syscall.Errno {
+	fd := h.fd
 	fd.mu.Lock()
 	size := fd.length()
 	fd.mu.Unlock()

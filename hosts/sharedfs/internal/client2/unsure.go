@@ -21,10 +21,9 @@ package client2
 //     behind the others they do;
 //   - no answer again: it stays in doubt, and the caller is told so.
 //
-// When no program here has the file open for writing any more, the service is only
-// asked, and does not do it now (onlyIfDone): its close has failed, and another
-// mount may have saved the file since. The bytes stay unsaved here then
-// (lateclose.go).
+// Once its close has failed, the service is only asked, and does not do it now or
+// later (onlyIfDone): another mount may have saved the file since. The bytes stay
+// unsaved here then (lateclose.go).
 //
 // Programs go on writing meanwhile, a truncate waits. Under a lease the journal
 // does the same for the whole queue (lease.go), and an append has a request of
@@ -98,7 +97,7 @@ func (fd *fileData) resolveSave() syscall.Errno {
 	}
 	fd.nameLock(&s.req) // as it is now: the lock may be gone since the last try
 	req := s.req
-	if fd.writers == 0 {
+	if fd.onlyAsks() {
 		req = onlyIfDone(req)
 	}
 	r, errno := c.call(req)
@@ -245,11 +244,12 @@ func (c *Client) final(at time.Time) time.Time { return at.Add(c.cfg.ReqTimeout 
 
 // onlyIfDone asks what became of req, and does nothing else. A request
 // that metad has done is answered as it was then, whatever comes with its id now.
-// This one can not be done (no list has that name): ESTALE. But req may be done
-// later, until metad has ended what it began before the deadline (lateCommit). A save
-// does no harm then, the same bytes in the same place; an append is there twice.
+// Else metad notes that it was not (Void), and refuses a copy that is still on its
+// way, however late it comes: ESTALE. A metad that does not know Void refuses this one
+// (no list has that name), but may do req later, until it has ended what it began
+// before the deadline (lateCommit): an append would be there twice then.
 func onlyIfDone(req wire2.Req) wire2.Req {
-	return wire2.Req{Op: wire2.OPublish, Ino: req.Ino, ID: req.ID, First: req.First,
+	return wire2.Req{Op: wire2.OPublish, Ino: req.Ino, ID: req.ID, First: req.First, Void: true,
 		Size: 1, BaseRoot: "-", Patch: []wire2.PatchEnt{{}}}
 }
 

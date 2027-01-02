@@ -237,3 +237,114 @@ func TestAnOpenCommitIsNotCalledAFailure(t *testing.T) {
 		})
 	}
 }
+
+// A client gives a request up that had no answer, and asks what became of it. It was
+// not done. A copy of it still comes later, with its deadline ahead (the clock here was
+// set back meanwhile), and to another metad. It is not done then either. One that was
+// done is answered as it was.
+func TestARequestThatWasAskedForIsNotDoneLater(t *testing.T) {
+	defer func(r time.Duration, hot bool, n int) { OpRetain, hotOn, sgroupMaxOps = r, hot, n }(OpRetain, hotOn, sgroupMaxOps)
+	OpRetain = 0
+	for _, path := range []struct {
+		name string
+		hot  bool
+		n    int
+	}{{"in groups", true, 128}, {"in shared groups", false, 128}, {"one by one", false, 1}} {
+		for i, op := range []struct {
+			name string
+			req  wire2.Req
+		}{
+			{"append", wire2.Req{Op: wire2.OAppend, Data: []byte("one;")}},
+			{"save", wire2.Req{Op: wire2.OPublish, Size: 4, Data: []byte("one;")}},
+			{"save over a known version", wire2.Req{Op: wire2.OPublish, Size: 4, BaseVer: 2, Data: []byte("one;")}},
+			{"truncate", wire2.Req{Op: wire2.OSetattr, Set: wire2.SetSize}},
+		} {
+			t.Run(path.name+"/"+op.name, func(t *testing.T) {
+				hotOn, sgroupMaxOps = path.hot, path.n
+				kv, prefix := testKV(t)
+				e, e2 := newEnvOn(t, kv, prefix, nil), newEnvOn(t, kv, prefix, nil)
+				vol := fmt.Sprintf("void%d", i)
+				a, b := e.dial(vol, "A", false, ""), e2.dial(vol, "A", false, "")
+				ino := a.ok(create(root, "f")).Inode.Ino
+				if v := a.ok(wire2.Req{Op: wire2.OAppend, Ino: ino, Data: []byte("zero;")}).Inode.Ver; v != 2 {
+					t.Fatalf("version %d", v)
+				}
+				state := func() string {
+					in := a.ok(wire2.Req{Op: wire2.OGetattr, Ino: ino}).Inode
+					return fmt.Sprint(in.Ver, string(in.Inline))
+				}
+				was, known := state(), stampHex(volHead(t, e, vol))
+				q := wire2.ReqL{Req: op.req}
+				q.ID, q.Ino, q.Dl = 4711, ino, time.Now().Add(time.Hour).UnixNano()
+				ask := wire2.ReqL{Req: wire2.Req{ID: q.ID, Op: wire2.OPublish, Ino: ino, Void: true, Size: 1, BaseRoot: "-", Patch: []wire2.PatchEnt{{}}}}
+				for range 2 {
+					if r := a.sendIDData(ask); r.Errno != wire2.ESTALE || !r.Void || state() != was {
+						t.Fatalf("asked: %+v, state %s, was %s", r.Resp, state(), was)
+					}
+					if r := b.sendIDData(q); r.Errno != wire2.ESTALE || state() != was {
+						t.Fatalf("it comes later: %+v, state %s, was %s", r.Resp, state(), was)
+					}
+				}
+				// its record goes like the others, and the request is as good as forgotten
+				if n, err := TrimOps(e.kv, prefix, vol, func() []byte { h := cat(volHead(t, e, vol)); h[0]++; return h }()); err != nil || n == 0 {
+					t.Fatalf("deleted %d records, %v", n, err)
+				}
+				b.ok(wire2.Req{Op: wire2.OSetattr, Ino: ino, Set: wire2.SetMode, Mode: 0o600}) // the volume goes on
+				if _, err := TrimOps(e.kv, prefix, vol, volHead(t, e, vol)); err != nil {
+					t.Fatal(err)
+				}
+				was, q.Since = state(), known
+				if r := b.sendIDData(q); r.Errno != wire2.EFORGOT || state() != was {
+					t.Fatalf("it comes after its record is deleted: %+v, state %s, was %s", r.Resp, state(), was)
+				}
+
+				q.ID, ask.ID, q.Since = 4712, 4712, ""
+				if q.BaseVer != 0 {
+					q.BaseVer = a.ok(wire2.Req{Op: wire2.OGetattr, Ino: ino}).Inode.Ver
+				}
+				if r := b.sendIDData(q); r.Errno != 0 {
+					t.Fatalf("%+v", r.Resp)
+				}
+				was = state()
+				if r := a.sendIDData(ask); r.Errno != 0 || r.Void || r.Inode == nil || state() != was {
+					t.Fatalf("asked after it was done: %+v, state %s, was %s", r.Resp, state(), was)
+				}
+			})
+		}
+	}
+}
+
+// The two come to two metads at the same time. Either it was done, and the answer says
+// so, or it was not and never is.
+func TestARequestComesWhileItIsAskedFor(t *testing.T) {
+	kv, prefix := testKV(t)
+	e, e2 := newEnvOn(t, kv, prefix, nil), newEnvOn(t, kv, prefix, nil)
+	a, b := e.dial("meet", "A", false, ""), e2.dial("meet", "A", false, "")
+	ino := a.ok(create(root, "f")).Inode.Ino
+	want, done := "", 0
+	const rounds = 200
+	for i := range uint64(rounds) {
+		q := wire2.ReqL{Req: wire2.Req{ID: 5000 + i, Op: wire2.OAppend, Ino: ino, Data: fmt.Appendf(nil, "%d;", i)}}
+		ask := wire2.ReqL{Req: wire2.Req{ID: q.ID, Op: wire2.OPublish, Ino: ino, Void: true, Size: 1, BaseRoot: "-", Patch: []wire2.PatchEnt{{}}}}
+		sent := make(chan struct{})
+		go func() {
+			defer close(sent)
+			time.Sleep(time.Duration(i%8) * 40 * time.Microsecond)
+			b.sendIDData(q)
+		}()
+		time.Sleep(time.Duration(i/8%8) * 40 * time.Microsecond)
+		r := a.sendIDData(ask)
+		<-sent
+		switch {
+		case r.Errno == 0:
+			want += string(q.Data)
+			done++
+		case r.Errno != wire2.ESTALE || !r.Void:
+			t.Fatalf("round %d: %+v", i, r.Resp)
+		}
+		if got := string(a.ok(wire2.Req{Op: wire2.OGetattr, Ino: ino}).Inode.Inline); got != want {
+			t.Fatalf("round %d, asked: %+v: the file is %q, want %q", i, r.Resp, got, want)
+		}
+	}
+	t.Logf("%d of %d were done", done, rounds)
+}
