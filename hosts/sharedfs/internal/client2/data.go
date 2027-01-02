@@ -433,7 +433,7 @@ func (fd *fileData) foldMtime(mt int64) bool {
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
 	if mt <= 0 || fd.writers == 0 || !fd.have || !fd.isDirty() || fd.gone || fd.lost || fd.dropped ||
-		fd.appendOnly || fd.unk != nil || fd.doubt != nil || fd.appending || fd.pubRunning || len(fd.flights) > 0 || fd.bgRun > 0 || fd.late {
+		fd.appendOnly || fd.unk != nil || fd.doubt != nil || fd.appending || fd.pubRunning || len(fd.flights) > 0 || fd.bgRun > 0 {
 		return false
 	}
 	fd.mtime = mt
@@ -1330,10 +1330,11 @@ func (fd *fileData) publish() syscall.Errno { return fd.publishFor(nil, nil) }
 func (fd *fileData) publishFor(who any, said func(syscall.Errno)) syscall.Errno {
 	fd.mu.Lock()
 	fd.awaitLeaving(who)
-	ver, late := fd.ver, fd.late
+	ver := fd.ver
+	_, its := fd.by[who]
 	errno := fd.publishOne()
-	if errno == syscall.ESTALE && late && who != nil {
-		errno = 0 // given up, and nothing of it was who's
+	if errno == syscall.ESTALE && who != nil && !its {
+		errno = 0 // what was late is given up, and nothing of it was who's
 	}
 	first := errno == 0 && fd.sharedNew && fd.ver != ver
 	if first {
@@ -1353,7 +1354,7 @@ func (fd *fileData) publishOne() syscall.Errno {
 	if len(fd.tail) > 0 && !fd.placed() {
 		fd.layTail()
 	}
-	if (fd.appendOnly || fd.pubRunning) && !fd.late {
+	if fd.appendOnly || fd.pubRunning {
 		if fd.c.serverAppend(fd.ino) {
 			return fd.appendRounds()
 		}

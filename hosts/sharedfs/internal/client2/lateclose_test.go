@@ -22,7 +22,7 @@ type lateRig struct {
 	*testing.T
 	a, b   *Client
 	fail   atomic.Value // string: what becomes of a's saves
-	before atomic.Value // func(): runs ahead of each save of a's that goes out
+	before atomic.Value // func(): runs ahead of each save of a's
 	looks  atomic.Value // func(): and ahead of each question of a's for a file's version
 	sent   atomic.Int64 // a's tries to save a file while they fail
 	last   sync.Map     // ino -> when its last request went out
@@ -53,8 +53,8 @@ func lateRigOf(t *testing.T, lease bool) *lateRig {
 		if q.Op != wire2.OPublish && q.Op != wire2.OAppend {
 			return send()
 		}
+		x.before.Load().(func())()
 		if how == "" {
-			x.before.Load().(func())()
 			return send()
 		}
 		// one without an answer is sent again until its deadline: one try
@@ -910,6 +910,77 @@ func TestTheReleaseComesAfterTheNextWrite(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// A program closes the file and waits for another one's append, which fails. The other
+// mount saves the file before the release of that one comes, so its bytes are given
+// up. That is not what the waiting close says: nothing of it was its own.
+func TestACloseThatWaitedForAnothersAppend(t *testing.T) {
+	t.Parallel()
+	for _, size := range []int{5000, 2<<20 + 5000} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			t.Parallel()
+			x := newLateRig(t)
+			name := x.file(digits(size))
+			in, errno := x.a.lookup(x.dir, name)
+			x.must("lookup", errno)
+			h, waits := openH(t, x.a, in.Ino), openH(t, x.a, in.Ino)
+			x.edit(h, edit{"append", 0, []byte("mine")})
+			out, goOn, once := make(chan struct{}), make(chan struct{}), sync.Once{}
+			x.failing("no room")
+			x.before.Store(func() { once.Do(func() { close(out); <-goOn }) })
+			first, second := make(chan syscall.Errno, 1), make(chan syscall.Errno, 1)
+			go func() { first <- h.Flush(bg) }()
+			<-out
+			go func() { second <- waits.Flush(bg) }()
+			time.Sleep(50 * time.Millisecond) // it waits for the append
+			close(goOn)
+			if errno := <-first; errno != syscall.ENOSPC {
+				t.Fatalf("the close of the append: %v", errno)
+			}
+			x.failing("")
+			theirs := edit{"rewrite", 0, bytes.Repeat([]byte("t"), 200)}
+			x.must("the other mount's close", x.program(x.b, name, theirs))
+			h.Release(bg)
+			if errno := <-second; errno != 0 {
+				t.Errorf("the close that had nothing to save: %v", errno)
+			}
+			waits.Release(bg)
+			for _, c := range []*Client{x.b, x.a} {
+				if got := x.read(c, name); !bytes.Equal(got, theirs.data) {
+					t.Errorf("%s reads %.220q", c.cfg.ID, got)
+				}
+			}
+		})
+	}
+}
+
+// A program puts a copy of a file into an empty one. Another one that has it open closes
+// it, and has changed nothing. What is unsaved is the first one's, and not late.
+func TestACopyIsNotLate(t *testing.T) {
+	t.Parallel()
+	x := newLateRig(t)
+	want := digits(3<<20 + 5000)
+	from, to := x.file(want), x.file([]byte("x"))
+	open := func(name string) *handle {
+		in, errno := x.a.lookup(x.dir, name)
+		x.must("lookup", errno)
+		return openH(t, x.a, in.Ino)
+	}
+	src, dst, other := open(from), open(to), open(to)
+	x.edit(dst, edit{"cut", 0, nil})
+	x.must("the save of the empty file", x.save(dst.fd))
+	if n, ok := cfrClone(src, dst, 0, 0, 1<<30); !ok || int(n) != len(want) {
+		t.Fatalf("the copy: %d bytes, %v", n, ok)
+	}
+	other.Release(bg)
+	x.must("the other mount's close", x.program(x.b, to, edit{"append", 0, []byte("theirs")}))
+	x.must("the close", dst.Flush(bg))
+	dst.Release(bg)
+	src.Release(bg)
+	if got := x.read(x.b, to); !bytes.HasPrefix(got, want) {
+		t.Errorf("the other mount reads %s", diff(got, want))
 	}
 }
 

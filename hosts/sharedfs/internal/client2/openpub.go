@@ -53,7 +53,7 @@ func (c *Client) openPublisher() {
 			fd.mu.Lock()
 			ask, out := fd.asks()
 			all := fd.writers > 0 && len(fd.dirty) <= openPubMaxChunks
-			due := (all || ask) && fd.isDirty() && !fd.lost && !fd.gone && !fd.pubRunning && !out && !fd.leaving(nil)
+			due := (all || ask) && fd.isDirty() && !fd.lost && !fd.gone && !fd.pubRunning && !out
 			fd.mu.Unlock()
 			if !due {
 				continue
