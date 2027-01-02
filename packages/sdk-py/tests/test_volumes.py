@@ -10,7 +10,7 @@ import httpx
 import pytest
 
 from platinum import (
-    AsyncPlatinum, Sandbox, CommitFailedError, ConflictError, Platinum, VolumeBusyError,
+    AsyncPlatinum, Sandbox, CommitFailedError, ConflictError, NotFoundError, Platinum, VolumeBusyError,
     VolumeExistsError, QuotaExceededError, VolumeNotFoundError, ValidationError, PlatinumTimeoutError,
 )
 from platinum.aio import AsyncSandbox
@@ -328,6 +328,41 @@ def test_detach_does_not_name_a_commit_the_mount_made_before(detach):
     saved = (202, {**_DETACHING[1], "mount": {**_LEAVING, "last_commit_id": "vc_3"}})
     r, calls = detach([saved, _GONE, _HISTORY, _READ])
     assert r == {"commit": None} and len(calls) == 3
+
+
+def test_detach_names_a_commit_that_landed_before_the_202_when_it_is_no_older_than_the_detach(detach):
+    # As the API answers after 20 s: the mount already names it, whoever made it.
+    began = (202, {**_DETACHING[1], "mount": {**_LEAVING, "last_commit_id": "vc_3"}, "started_at": "2027-01-02T10:00:00.500Z"})
+
+    def made(at):
+        return (200, {"next_cursor": None, "commits": [{**c, "created_at": at} for c in _COMMITS]})
+
+    assert detach([began, _GONE, made("2027-01-02T10:00:00.500Z"), _READ])[0]["commit"]["commit_id"] == "vc_3"
+    assert detach([began, _GONE, made("2027-01-02T10:00:00.499Z"), _READ])[0] == {"commit": None}
+    # Sent again: what the first try saved counts as well.
+    again = (202, {**began[1], "started_at": "2027-01-02T10:05:00.000Z"})
+    r, _ = detach([began, "mounted", again, _GONE, made("2027-01-02T10:01:00.000Z"), _READ])
+    assert r["commit"]["commit_id"] == "vc_3"
+
+
+def test_detach_raises_for_a_sandbox_that_is_gone(detach):
+    e, _ = detach([_DETACHING, (404, {"code": "sandbox_not_found", "error": "no"})])
+    assert isinstance(e, NotFoundError) and e.code == "sandbox_not_found"
+
+
+def test_detach_waits_for_a_mount_whose_host_is_lost(detach):
+    r, calls = detach([_DETACHING, "unmounting", "lost", "lost", "unmounting", _GONE, _HISTORY, _READ])
+    assert r["commit"]["commit_id"] == "vc_3" and len([c for c in calls if c.startswith("DELETE")]) == 1
+
+
+def test_detach_keeps_the_note_of_the_last_answer(detach):
+    note = "run as root in the sandbox: chattr -i /data"
+    noted = (202, {**_DETACHING[1], "note": note})
+    assert detach([_DETACHING, "mounted", (200, {"commit": None, "note": note}),
+                   (200, {"next_cursor": None, "commits": []})])[0] == {"commit": None, "note": note}
+    assert detach([noted, _GONE], commit=False)[0] == {"commit": None, "note": note}
+    r, _ = detach([noted, _GONE, _HISTORY, _READ])
+    assert r["commit"]["commit_id"] == "vc_3" and r["note"] == note
 
 
 def test_detach_sends_nothing_past_the_callers_timeout_and_no_request_outlasts_it(detach, monkeypatch):

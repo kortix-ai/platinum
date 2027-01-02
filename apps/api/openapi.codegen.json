@@ -10439,7 +10439,7 @@
               "application/json": {
                 "schema": {
                   "type": "object",
-                  "description": "The detach is still running after 20 s, and goes on. GET the mount by its id until it is no longer unmounting: a 404 means that the volume is out of the sandbox; any other state that the detach did not go through, so send the DELETE again to finish it or for the reason.",
+                  "description": "The detach is still running after 20 s, and goes on. GET the mount by its id until it is no longer unmounting, nor lost (its host does not answer, and may still hold the last writes): a 404 mount_not_found means that the volume is out of the sandbox; any other state that the detach did not go through, so send the DELETE again to finish it or for the reason.",
                   "properties": {
                     "commit": {
                       "type": "null"
@@ -10449,12 +10449,18 @@
                     },
                     "command_id": {
                       "type": "string"
+                    },
+                    "started_at": {
+                      "type": "string",
+                      "format": "date-time",
+                      "description": "When the detach began. A commit of this mount created since then is the one the detach made."
                     }
                   },
                   "required": [
                     "commit",
                     "mount",
-                    "command_id"
+                    "command_id",
+                    "started_at"
                   ]
                 }
               }

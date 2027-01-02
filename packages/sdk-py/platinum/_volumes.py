@@ -31,6 +31,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any, AsyncIterator, BinaryIO, Callable, Dict, Iterator, List, Optional, Tuple, Union
 from urllib.parse import quote
 
@@ -1346,6 +1347,8 @@ def _detach_pause(deadline: float) -> float:
 
 def _detach_runs(first: Dict[str, Any], now: Dict[str, Any], command_id: Optional[str], path: str) -> bool:
     """Whether the detach of ``first`` still runs, by a later look at the mount.
+    Lost: its host does not answer, and may still hold the last writes; a DELETE
+    then would end the mount without them, so it is waited for as well.
     A later start of the sandbox mounted it anew: that mount holds writes made
     after this call, so it is not the caller's to end, and this raises."""
     if now.get("generation") != first.get("generation"):
@@ -1353,14 +1356,33 @@ def _detach_runs(first: Dict[str, Any], now: Dict[str, Any], command_id: Optiona
             409, {"mount": now, "command_id": command_id},
             f"DELETE {path}: the sandbox started again before the detach was over, and the volume "
             "is mounted in it; detach it again if it should go", "detach_interrupted")
-    return bool(now["state"] == "unmounting")
+    return now["state"] in ("unmounting", "lost")
 
 
-def _detach_commit_id(commits: List[Dict[str, Any]], mount: Dict[str, Any]) -> Optional[str]:
+def _mount_out(e: NotFoundError) -> None:
+    """Only the mount is out. A sandbox that is gone says nothing about it: raised."""
+    if e.code != "mount_not_found":
+        raise e
+
+
+def _detach_commit_id(commits: List[Dict[str, Any]], first: Dict[str, Any]) -> Optional[str]:
     """The commit a detach that outlived its request made: the mount's newest
-    one, unless the mount already had it when the detach was under way."""
+    one, if it was made since the detach began (``started_at`` of its first
+    202; an API that does not say: unless the mount already had it then)."""
+    mount, since = first["mount"], first.get("started_at")
     c = next((x for x in commits if x["author"].get("mount_id") == mount["id"]), None)
-    return None if c is None or c["id"] == mount.get("last_commit_id") else c["id"]
+    if c is None or (_when(c["created_at"]) < _when(since) if since else c["id"] == mount.get("last_commit_id")):
+        return None
+    return str(c["id"])
+
+
+def _when(iso: str) -> datetime:
+    return datetime.fromisoformat(iso.replace("Z", "+00:00"))
+
+
+def _detach_answer(commit: Optional[Dict[str, Any]], last: Dict[str, Any]) -> Dict[str, Any]:
+    """``commit``, and the ``note`` of the API's ``last`` answer when it had one."""
+    return {"commit": commit, **({"note": last["note"]} if last.get("note") is not None else {})}
 
 
 def _detach_commit(c: Dict[str, Any], commits: List[Dict[str, Any]]) -> Dict[str, Any]:
@@ -1616,10 +1638,12 @@ class SandboxVolume:
         that took longer than 20 s when that cannot be told. Raises
         :class:`VolumeBusyError` (with ``holders``) while a process holds a file
         open, and a :class:`ConflictError` (``detach_interrupted``) when the
-        sandbox started again meanwhile, with the volume mounted anew."""
+        sandbox started again meanwhile, with the volume mounted anew. ``note``,
+        when there is one, says what is left to do in the sandbox."""
         deadline = time.monotonic() + (_COMMIT_WAIT_BUDGET_S if timeout is None else timeout)
         command_id: Optional[str] = None
-        first: Dict[str, Any] = {}
+        first: Dict[str, Any] = {}  # the first and the last answer of the API
+        running: Dict[str, Any] = {}
 
         def call(method: str, base: str, **kw: Any) -> Any:
             left = _detach_left(deadline, command_id, self._base)
@@ -1638,26 +1662,27 @@ class SandboxVolume:
             while r.status_code == 202:
                 running = r.json()
                 command_id = running["command_id"]
-                first = first or running["mount"]
-                base = SandboxVolume(self._c, self.sandbox_id, first["id"])._base
+                first = first or running
+                base = SandboxVolume(self._c, self.sandbox_id, first["mount"]["id"])._base
                 time.sleep(_detach_pause(deadline))
-                while _detach_runs(first, call("GET", base), command_id, self._base):
+                while _detach_runs(first["mount"], call("GET", base), command_id, self._base):
                     time.sleep(_detach_pause(deadline))
                 r = call("DELETE", base, **drop)  # mounted again: once more, to finish it or to say why
-            if r.json()["commit"]:
-                return dict(r.json())
-        except NotFoundError:
-            pass
+            running = r.json()
+            if running["commit"]:
+                return dict(running)
+        except NotFoundError as e:
+            _mount_out(e)
         if not commit:
-            return {"commit": None}
-        commits = f"/v1/volumes/{first['volume_id']}/commits"
+            return _detach_answer(None, running)
+        commits = f"/v1/volumes/{first['mount']['volume_id']}/commits"
         try:
             page = (call("GET", commits, query={"limit": 200, "include_side": "true"}))["commits"]
             own = _detach_commit_id(page, first)
             # The list leaves out which paths a commit replaced or skipped.
-            return {"commit": _detach_commit(call("GET", f"{commits}/{own}"), page) if own else None}
+            return _detach_answer(_detach_commit(call("GET", f"{commits}/{own}"), page) if own else None, running)
         except PlatinumError:  # no time left, or a key that cannot read the volume
-            return {"commit": None}
+            return _detach_answer(None, running)
 
 
 class _SandboxVolumes:
@@ -2292,7 +2317,8 @@ class AsyncSandboxVolume(SandboxVolume):
     async def detach(self, *, commit: bool = True, timeout: Optional[float] = None) -> Dict[str, Any]:  # type: ignore[override]
         deadline = time.monotonic() + (_COMMIT_WAIT_BUDGET_S if timeout is None else timeout)
         command_id: Optional[str] = None
-        first: Dict[str, Any] = {}
+        first: Dict[str, Any] = {}  # the first and the last answer of the API
+        running: Dict[str, Any] = {}
 
         async def call(method: str, base: str, **kw: Any) -> Any:
             left = _detach_left(deadline, command_id, self._base)
@@ -2311,26 +2337,27 @@ class AsyncSandboxVolume(SandboxVolume):
             while r.status_code == 202:
                 running = r.json()
                 command_id = running["command_id"]
-                first = first or running["mount"]
-                base = SandboxVolume(self._c, self.sandbox_id, first["id"])._base
+                first = first or running
+                base = SandboxVolume(self._c, self.sandbox_id, first["mount"]["id"])._base
                 await asyncio.sleep(_detach_pause(deadline))
-                while _detach_runs(first, await call("GET", base), command_id, self._base):
+                while _detach_runs(first["mount"], await call("GET", base), command_id, self._base):
                     await asyncio.sleep(_detach_pause(deadline))
                 r = await call("DELETE", base, **drop)  # mounted again: once more, to finish it or to say why
-            if r.json()["commit"]:
-                return dict(r.json())
-        except NotFoundError:
-            pass
+            running = r.json()
+            if running["commit"]:
+                return dict(running)
+        except NotFoundError as e:
+            _mount_out(e)
         if not commit:
-            return {"commit": None}
-        commits = f"/v1/volumes/{first['volume_id']}/commits"
+            return _detach_answer(None, running)
+        commits = f"/v1/volumes/{first['mount']['volume_id']}/commits"
         try:
             page = (await call("GET", commits, query={"limit": 200, "include_side": "true"}))["commits"]
             own = _detach_commit_id(page, first)
             # The list leaves out which paths a commit replaced or skipped.
-            return {"commit": _detach_commit(await call("GET", f"{commits}/{own}"), page) if own else None}
+            return _detach_answer(_detach_commit(await call("GET", f"{commits}/{own}"), page) if own else None, running)
         except PlatinumError:  # no time left, or a key that cannot read the volume
-            return {"commit": None}
+            return _detach_answer(None, running)
 
 
 class _AsyncSandboxVolumes:

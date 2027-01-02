@@ -27,7 +27,8 @@
   than 20 s, as with much left to save, returned `{"commit": None}` while it was still running, also when it failed later.
   It now waits for up to 15 minutes (`timeout`), names the commit the detach made (`None` when that cannot be told), and
   raises what a failed detach answers (`VolumeBusyError`). If the sandbox started again meanwhile it raises a
-  `ConflictError` (`detach_interrupted`) and leaves the new mount alone.
+  `ConflictError` (`detach_interrupted`) and leaves the new mount alone. While the mount is `lost` (its host does not
+  answer) it waits and sends nothing. The answer carries the API's `note` when it has one.
 - `platinum.inspect_ai`: a command that ended right after its start could be reported as timed out, once its whole
   `timeout` had passed.
 

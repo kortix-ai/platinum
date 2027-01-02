@@ -299,6 +299,14 @@ export interface CommitResult {
   duration_ms: number;
 }
 
+/** The answer to a detach. */
+export interface DetachResult {
+  /** The commit it made, or null. */
+  commit: CommitResult | null;
+  /** What is left to do in the sandbox, when there is something: the command that opens a folder that still refuses writes. */
+  note?: string;
+}
+
 export interface VolumeCommit {
   id: string;
   volume_id: string;
@@ -2007,9 +2015,10 @@ export class SandboxVolume {
    * null when it made none, or for one that took longer than 20 s when that
    * cannot be told. Throws `VolumeBusyError` (with `holders`) while a process
    * holds a file open, and a `ConflictError` (`detach_interrupted`) when the
-   * sandbox started again meanwhile, with the volume mounted anew.
+   * sandbox started again meanwhile, with the volume mounted anew. `note`, when
+   * there is one, says what is left to do in the sandbox.
    */
-  async detach(opts?: { commit?: boolean; timeoutMs?: number }): Promise<{ commit: CommitResult | null }> {
+  async detach(opts?: { commit?: boolean; timeoutMs?: number }): Promise<DetachResult> {
     const deadline = Date.now() + (opts?.timeoutMs ?? COMMIT_WAIT_BUDGET_MS);
     const commit = opts?.commit !== false;
     let commandId: string | undefined;
@@ -2027,22 +2036,27 @@ export class SandboxVolume {
     const send = (base: string) => within((timeoutMs) => this.client.request<Response>('DELETE', base, undefined,
       { query: { commit: String(commit) }, timeoutMs, rawResponse: true }));
     let res = await send(this.base);
-    if (res.status !== 202) return await res.json() as { commit: CommitResult | null };
+    if (res.status !== 202) return await res.json() as DetachResult;
     // A 202 is the detach still running, and the mount says when it is over.
     // The DELETE is not repeated meanwhile: an older API answers that one by
     // ending the mount with its last writes still on their way.
     let first: VolumeMount | undefined;
+    let since: string | undefined;
+    let note: string | undefined;
     try {
       do {
-        const running = await res.json() as { mount: VolumeMount; command_id: string };
+        const running = await res.json() as { mount: VolumeMount; command_id: string; started_at?: string; note?: string };
         commandId = running.command_id;
-        first ??= running.mount;
+        if (!first) { first = running.mount; since = running.started_at; }
+        note = running.note;
         const { base } = new SandboxVolume(this.client, this.sandboxId, first.id);
         let now = running.mount;
         do {
           await sleep(Math.max(0, Math.min(DETACH_POLL_MS, deadline - Date.now())));
           now = await within((timeoutMs) => this.client.request<VolumeMount>('GET', base, undefined, { timeoutMs }));
-        } while (now.state === 'unmounting' && now.generation === first.generation);
+          // Lost: its host does not answer, and may still hold the last writes.
+          // A DELETE now would end the mount without them.
+        } while ((now.state === 'unmounting' || now.state === 'lost') && now.generation === first.generation);
         // A later start of the sandbox mounted it anew: that mount holds writes
         // made after this call, so it is not the caller's to end.
         if (now.generation !== first.generation) {
@@ -2051,20 +2065,23 @@ export class SandboxVolume {
         // Mounted again: once more, to finish it or to say why.
         res = await send(base);
       } while (res.status === 202);
-      const { commit: c } = await res.json() as { commit: CommitResult | null };
-      if (c) return { commit: c };
+      const ended = await res.json() as DetachResult;
+      if (ended.commit) return ended;
+      note = ended.note;
     } catch (e) {
-      if (!(e instanceof NotFoundError)) throw e;
+      // Only the mount is out. A sandbox that is gone says nothing about it.
+      if (!(e instanceof NotFoundError) || e.code !== 'mount_not_found') throw e;
     }
-    return { commit: commit ? await this.detachCommit(first!, deadline) : null };
+    return { commit: commit ? await this.detachCommit(first!, since, deadline) : null, ...(note === undefined ? {} : { note }) };
   }
 
   /**
    * The commit a detach that outlived its request made: this mount's newest
-   * one, unless the mount already had it when the detach was under way. Null
+   * one, if it was made since the detach began (`since`; an API that does not
+   * say: unless the mount already had it when the detach was under way). Null
    * when there is none, or when the time left or the key does not let it be read.
    */
-  private async detachCommit(m: VolumeMount, deadline: number): Promise<CommitResult | null> {
+  private async detachCommit(m: VolumeMount, since: string | undefined, deadline: number): Promise<CommitResult | null> {
     const read = <T>(path: string, query?: Record<string, string>) => {
       const left = deadline - Date.now();
       if (left <= 0) throw new PlatinumTimeoutError(null, `GET ${path}: no time left`);
@@ -2073,7 +2090,7 @@ export class SandboxVolume {
     try {
       const { commits } = await read<{ commits: VolumeCommit[] }>('', { limit: '200', include_side: 'true' });
       const own = commits.find((x) => x.author.mount_id === m.id);
-      if (!own || own.id === m.last_commit_id) return null;
+      if (!own || (since ? Date.parse(own.created_at) < Date.parse(since) : own.id === m.last_commit_id)) return null;
       // The list leaves out which paths a commit replaced or skipped.
       const c = await read<VolumeCommit & { overwritten?: VolumeOverwrite[]; skipped?: VolumeSkip[] }>(`/${own.id}`);
       return {
@@ -2112,7 +2129,7 @@ export class SandboxVolumes {
   }
 
   /** Unmount the volume at `path`; see `SandboxVolume.detach`. */
-  async detach(path: string, opts?: { commit?: boolean; timeoutMs?: number }): Promise<{ commit: CommitResult | null }> {
+  async detach(path: string, opts?: { commit?: boolean; timeoutMs?: number }): Promise<DetachResult> {
     return new SandboxVolume(this.client, this.sandboxId, path).detach(opts);
   }
 

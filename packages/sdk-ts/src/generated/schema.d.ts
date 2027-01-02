@@ -7140,6 +7140,11 @@ export interface operations {
                         commit: null;
                         mount: components["schemas"]["VolumeMount"];
                         command_id: string;
+                        /**
+                         * Format: date-time
+                         * @description When the detach began. A commit of this mount created since then is the one the detach made.
+                         */
+                        started_at: string;
                     };
                 };
             };

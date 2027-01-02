@@ -2805,7 +2805,9 @@ export const sandboxVolumesRoute = new Hono<Env>()
       // The final commit is still running on the host. The row settles when
       // the command ends (or, if it never reports, via the vol reapers).
       const [row] = await mountsWithNames(eq(volumeMounts.id, m.id));
-      return c.json({ commit: null, mount: row, command_id: cmdId }, 202);
+      // `started_at`: the row can name the detach's own commit by now, so who
+      // follows the detach tells that one from an older commit by its date.
+      return c.json({ commit: null, mount: row, command_id: cmdId, started_at: since.toISOString() }, 202);
     }
     // The host's completion ends or parks the row (onVolCommandComplete) only after the command
     // reads done or failed, and not before waiters see it (hosts.ts runs it after the commit,

@@ -1913,7 +1913,7 @@ export {
   VOLUME_BLOCK_SIZE, VOLUME_MAX_PUT_BYTES, VOLUME_CONVERT_TARGETS,
 } from './volumes.js';
 export type {
-  VolumeData, SyncMode, VolumeType, VolumeRetention, VolumeConvertRun, VolumeConvertCheck, VolumeConvertTarget, VolumeFileEntry, VolumeStat, VolumeOverwrite, VolumeSkip, CommitResult, VolumeCommit,
+  VolumeData, SyncMode, VolumeType, VolumeRetention, VolumeConvertRun, VolumeConvertCheck, VolumeConvertTarget, VolumeFileEntry, VolumeStat, VolumeOverwrite, VolumeSkip, CommitResult, DetachResult, VolumeCommit,
   VolumeMount, VolumeShareMode, VolumeShareFallback, VolumeDurability, VolumeTag, VolumeLimits, VolumeHealth, VolumeHealthReason, VolumePage, VolumeHistoryPage, VolumeWriteResult, VolumePublish, VolumeWaitResult,
   VolumeUploadResult, PullResult, VolumeMountInput, VolumeReadOptions, VolumeWriteOptions, UploadFileOptions,
   VolumeUploadOptions, VolumeUploadInfo, VolumeFilePage, VolumeWriteData,

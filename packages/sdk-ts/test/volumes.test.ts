@@ -496,6 +496,35 @@ describe('detach still running', () => {
     expect(calls).toHaveLength(3);
   });
 
+  test('a commit that landed before the 202 is the detach\'s own when it is no older than the detach', async () => {
+    // As the API answers after 20 s: the mount already names it, whoever made it.
+    const began = { ...RUNNING, mount: { ...RUNNING.mount, last_commit_id: 'vc_3' }, started_at: '2027-01-02T10:00:00.500Z' };
+    const made = (at: string) => json(200, { commits: HISTORY.map((c) => ({ ...c, created_at: at })), next_cursor: null });
+    expect((await fake(json(202, began), GONE, made('2027-01-02T10:00:00.500Z'), READ).mount.detach('/data')).commit!.commit_id).toBe('vc_3');
+    expect(await fake(json(202, began), GONE, made('2027-01-02T10:00:00.499Z'), READ).mount.detach('/data')).toEqual({ commit: null });
+    // Sent again: what the first try saved counts as well.
+    const again = json(202, { ...began, started_at: '2027-01-02T10:05:00.000Z' });
+    expect((await fake(json(202, began), 'mounted', again, GONE, made('2027-01-02T10:01:00.000Z'), READ).mount.detach('/data')).commit!.commit_id).toBe('vc_3');
+  });
+
+  test('a sandbox that is gone says nothing about the volume: it is thrown, not read as detached', async () => {
+    const e: any = await fake(json(202, RUNNING), json(404, { code: 'sandbox_not_found', error: 'no' })).mount.detach('/data').catch((x) => x);
+    expect(e.code).toBe('sandbox_not_found');
+  });
+
+  test('a mount whose host is lost is waited for, with no second DELETE', async () => {
+    const { mount, calls } = fake(json(202, RUNNING), 'unmounting', 'lost', 'lost', 'unmounting', GONE, LIST, READ);
+    expect((await mount.detach('/data')).commit!.commit_id).toBe('vc_3');
+    expect(calls.filter((c) => c.startsWith('DELETE'))).toHaveLength(1);
+  });
+
+  test('the note of the last answer comes along, with a commit and without one', async () => {
+    const note = 'run as root in the sandbox: chattr -i /data';
+    expect(await fake(json(202, RUNNING), 'mounted', json(200, { commit: null, note }), json(200, { commits: [], next_cursor: null })).mount.detach('/data')).toEqual({ commit: null, note });
+    expect(await fake(json(202, { ...RUNNING, note }), GONE).mount.detach('/data', { commit: false })).toEqual({ commit: null, note });
+    expect(await fake(json(202, { ...RUNNING, note }), GONE, LIST, READ).mount.detach('/data')).toMatchObject({ commit: { commit_id: 'vc_3' }, note });
+  });
+
   test("no request outlasts the caller's timeout, and none is sent after it", async () => {
     // Each answer takes `ms`, unless the client gives up first.
     const slow = (ms: number, ...answers: Response[]) => {

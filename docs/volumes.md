@@ -211,7 +211,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$SBX/volumes/_" \
 curl -X DELETE "$PT_API_URL/v1/sandboxes/$SBX/volumes/%2Fscratch" -H "Authorization: Bearer $PT_TOKEN"
 ```
 
-Name a mount by its path (URL-encoded in the API) or its `vm_` id. On a Disk, `detach` commits first. Pass `commit: false` (`--no-commit`, `?commit=false`) to drop the uncommitted changes. The SDKs and the CLI return once the volume is out of the sandbox. The API answers `202` when that takes longer than 20 seconds: read the mount by its `id` until it answers `404`. A mount that is there and no longer `unmounting` was not detached. Send the request again, unless its `generation` changed: then the sandbox started again and mounted the volume anew. The SDKs raise `detach_interrupted` for that.
+Name a mount by its path (URL-encoded in the API) or its `vm_` id. On a Disk, `detach` commits first. Pass `commit: false` (`--no-commit`, `?commit=false`) to drop the uncommitted changes. The SDKs and the CLI return once the volume is out of the sandbox. The API answers `202` when that takes longer than 20 seconds: read the mount by its `id` until it answers `404` with `mount_not_found`. Wait also while it says `lost`: its host does not answer and may still hold the last writes. A commit of the mount made since `started_at` in the `202` is the one the detach made. A mount in any other state than `unmounting` or `lost` was not detached. Send the request again, unless its `generation` changed: then the sandbox started again and mounted the volume anew. The SDKs raise `detach_interrupted` for that.
 
 ## Share a volume across sandboxes
 
