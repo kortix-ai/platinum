@@ -1,5 +1,5 @@
 // The spend gates of a deploy that no request of a person asks for: a push, or a pull request.
-import { creditGateBlockReason } from '../billingGate';
+import { creditGateBlockReason, type GateBlockReason } from '../billingGate';
 import { db } from '../db/client';
 import { orgPoolViolation, poolExceededBody } from '../orgPool';
 import { isOverLimit } from '../spendLimits';
@@ -9,6 +9,18 @@ import type { AppRow } from './state';
 import { olderRuns } from './vms';
 
 export type SpendCode = 'organization_deleted' | 'organization_suspended' | 'usage_limit_exceeded' | 'user_usage_limit_exceeded' | 'insufficient_credits';
+
+type Refusal = { status: 402 | 403 | 410; body: { error: string; code: SpendCode } };
+const OF_GATE: Record<GateBlockReason, Refusal> = {
+  org_deleted: { status: 410, body: { error: 'this organization has been deleted', code: 'organization_deleted' } },
+  org_suspended: { status: 403, body: { error: 'this organization is suspended', code: 'organization_suspended' } },
+  insufficient_credits: { status: 402, body: { error: 'insufficient credits — add credits to deploy', code: 'insufficient_credits' } },
+};
+/** Why the start of a VM that is there would be refused now (api/sandboxes.ts /start), or null. The spending limits are not asked there. */
+export async function startRefusal(orgId: string): Promise<Refusal | null> {
+  const reason = await creditGateBlockReason(orgId);
+  return reason && OF_GATE[reason];
+}
 
 /**
  * Why the organization may not spend on a deploy now, as the caller is told; null: it may. Asked because nothing else on
@@ -20,22 +32,18 @@ export type SpendCode = 'organization_deleted' | 'organization_suspended' | 'usa
  * for "deploy on push", who turned previews on for a pull request's. Neither could ask for it through POST
  * /v1/apps/:id/deploy once capped. Fail-open like every one of these gates.
  */
-export async function spendRefusal(orgId: string, by: string | null): Promise<{ status: 402 | 403 | 410; body: { error: string; code: SpendCode } } | null> {
+export async function spendRefusal(orgId: string, by: string | null): Promise<Refusal | null> {
   // tombstone, suspension and the prepaid-credit check in one round trip
   // (allowlist scoping and the internal-org exemption live inside it).
   const reason = await creditGateBlockReason(orgId);
-  if (reason === 'org_deleted') return { status: 410, body: { error: 'this organization has been deleted', code: 'organization_deleted' } };
-  if (reason === 'org_suspended') return { status: 403, body: { error: 'this organization is suspended', code: 'organization_suspended' } };
+  if (reason === 'org_deleted' || reason === 'org_suspended') return OF_GATE[reason];
   if (isOverLimit(orgId)) {
     return { status: 402, body: { error: 'usage limit reached — raise it under Billing → Limits or wait for the period to reset', code: 'usage_limit_exceeded' } };
   }
   if (by && isUserOverLimit(orgId, by)) {
     return { status: 402, body: { error: "the app creator's personal spend cap for this period is reached", code: 'user_usage_limit_exceeded' } };
   }
-  if (reason === 'insufficient_credits') {
-    return { status: 402, body: { error: 'insufficient credits — add credits to deploy', code: 'insufficient_credits' } };
-  }
-  return null;
+  return reason && OF_GATE[reason];
 }
 
 /** Why an app cannot be given more VMs now, or null: `more` of them, each of the size of `a`. */
