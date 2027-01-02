@@ -33,7 +33,8 @@ const SITE = /cpu_?[Tt]otal\}?\s*\*\s*(\$\{[^}]+\})(::float8)?/g;
 // every ratio it renders as ::float8 itself; the last test below checks the
 // default render, scheduler.poolCpuRatio.int.test.ts runs a fractional per-pool
 // CASE (0.4) against real Postgres.
-const SELF_CAST = /^\$\{cpuAllocRatioSql\(/;
+// The set-wise batch (statementFor) carries that same fragment as `s0.cpuRatio`.
+const SELF_CAST = /^\$\{(?:cpuAllocRatioSql\(|s0\.cpuRatio\})/;
 
 function sites() {
   const out: { file: string; line: number; expr: string; cast: boolean }[] = [];
