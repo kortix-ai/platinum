@@ -189,19 +189,19 @@ const locked = () => { let free!: () => void; const held = new Promise<void>((r)
 const usual = { ...SHELL_ENDS }, lastOf = (r: Seen) => [r.notices.at(-1)?.reason ?? null, r.code];
 SHELL_ENDS.uncheckedMs = 8_000;
 const unheard: string[] = [], ws3 = { data: { shell: { ...ws.data.shell } }, send: (t: string) => unheard.push(JSON.parse(t).reason ?? 'opened'), close: () => unheard.push('closed') };
-shellOpened(ws3 as any);
+shellOpened(ws3 as any); await Bun.sleep(11_000); shellClosed(ws3.data);
 let unlock = () => {};
-const mute = await shell(`/v1/apps/${g.id}/shell`, full, async () => { unlock = await locked(); }, 25_000); unlock(); shellClosed(ws3.data);
+const mute = await shell(`/v1/apps/${g.id}/shell`, full, async () => { unlock = await locked(); }, 25_000); unlock();
 say('unchecked', [unheard, lastOf(mute)]);
 // Nobody types and nothing is shown; something is typed; something is shown; and both, but for too long. All in seconds here.
 const every = (then: () => void) => { const t = setInterval(then, 1_500); setTimeout(() => clearInterval(t), 11_000); };
 const spell = async (then?: (send: (t: string) => void, show: () => void) => void, max = 12_000) => {
-  const on = await liveApp(); let live!: WebSocket;
-  const r = shell(`/v1/apps/${on.id}/shell`, full, () => { const t = tunnels.findLast((x) => x.vm === on.vm)!; then?.((x) => live.send(new TextEncoder().encode(x)), t.show); }, max, 'ls\n', (w) => { live = w; });
+  const at = tunnels.length; let live!: WebSocket;
+  const r = shell(`/v1/apps/${g.id}/shell`, full, () => { const t = tunnels[at]!; then?.((x) => live.send(new TextEncoder().encode(x)), t.show); }, max, 'ls\n', (w) => { live = w; });
   return lastOf(await r);
 };
 Object.assign(SHELL_ENDS, usual, { idleMs: 4_000 });
-const spells = await Promise.all([spell(), spell((send) => every(() => send('quiet'))), spell((_, show) => every(show))]);
+const spells = [await spell(), await spell((send) => every(() => send('quiet'))), await spell((_, show) => every(show))];
 Object.assign(SHELL_ENDS, usual, { wholeMs: 7_000 });
 spells.push(await spell((_, show) => every(show)));
 Object.assign(SHELL_ENDS, usual);
