@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-key-for-one-app",
   "pr": 5625,
-  "commit": "e5647f7e5f852f2497d20c952568dfa213c407d1",
+  "commit": "70ef572bd08f76525e0da27a693667b7e3e85180",
   "claim": "An API key can be bound to one app: it reads, edits, deploys and runs commands in that app, is refused everything else, and ends with the app.",
   "metrics": [
     {
@@ -12,7 +12,7 @@
       "after": 1,
       "n": 1,
       "where": "local",
-      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.key_for_one_app. A control plane with Postgres 17, its host and VMs played by apps/api/src/apps/standInHost.fixture.ts. After: commit e5647f7e5f, run 20270102T013246-40500b. Before: the API of main 77b64e608c, run 20270102T015324-f94653, which refuses to make such a key"
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.key_for_one_app. A control plane with Postgres 17, its host and VMs played by apps/api/src/apps/standInHost.fixture.ts. After: commit 70ef572bd0, run 20270102T030544-7c1699. Before: the API of main 77b64e608c, run 20270102T015324-f94653, which refuses to make such a key"
     }
   ],
   "tests": [
@@ -38,14 +38,30 @@
       "result": "pass",
       "fails_without_change": true,
       "without_change": "with appScope.ts, server.ts, apps/keys.ts and apps/deploys.ts of c8484ddad9, before the last fixes: a deleted app keeps its OIDC trusts, and a rollback brings back a git token that was removed"
+    },
+    {
+      "id": "apps/api/src/oidc/oidc.test.ts",
+      "kind": "unit",
+      "command": "cd apps/api && bun test src/oidc/oidc.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with oidc/match.ts of c090228c11: an older trust with the scope * is taken before the equally specific one for an app"
+    },
+    {
+      "id": "apps/api/src/api/observe/usage.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=a-test-database PT_INT_TELEMETRY_URL=a-test-store bun test src/api/observe/usage.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with api/observe/usage.ts of c090228c11: the key of one app is told the rows and bytes of the whole organization"
     }
   ],
   "eval": [
     {
       "kind": "giga",
-      "commit": "e5647f7e5f852f2497d20c952568dfa213c407d1",
+      "commit": "70ef572bd08f76525e0da27a693667b7e3e85180",
       "result": "pass",
-      "detail": "2 of 2 checks passed, run 20270102T013246-40500b: apps.key_for_one_app (59.5 s) and apps.cli_key_for_one_app. The head after it changes one test and adds this file, and nothing else.",
+      "detail": "2 of 2 checks passed, run 20270102T030544-7c1699: apps.key_for_one_app (49.5 s) and apps.cli_key_for_one_app. The head after it adds this file, and nothing else.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.key_for_one_app,apps.cli_key_for_one_app"
     }
   ],
