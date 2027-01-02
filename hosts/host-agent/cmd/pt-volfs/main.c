@@ -2278,6 +2278,49 @@ static errcode_t need_rw(void)
 	return opened_rw ? 0 : EXT2_ET_RO_FILSYS;
 }
 
+/*
+ * Set the free totals in memory to the sums of the group descriptors' counts;
+ * a session that writes flushes them. Linux changes a descriptor in the
+ * transaction of the bitmap it counts, but writes the superblock's totals only
+ * at a freeze or an unmount (and about once an hour) and sums them anew at
+ * every mount (ext4_percpu_param_init), as e2fsck does before it checks
+ * (check_if_skip). So an image taken without a freeze carries old totals, and
+ * that is no damage. libext2fs only adds to the totals it read: without this
+ * the old error stayed in every image built on that one, and FSCK refused it.
+ * The descriptors are never put right: one that disagrees with its bitmap is
+ * damage, which FSCK finds as a total that disagrees.
+ */
+static void count_free(void)
+{
+	blk64_t clusters = 0;
+	ext2_ino_t inodes = 0;
+	for (dgrp_t g = 0; g < fs->group_desc_count; g++) {
+		clusters += ext2fs_bg_free_blocks_count(fs, g);
+		inodes += ext2fs_bg_free_inodes_count(fs, g);
+	}
+	ext2fs_free_blocks_count_set(fs->super, EXT2FS_C2B(fs, clusters));
+	fs->super->s_free_inodes_count = inodes;
+}
+
+/*
+ * Whether the journal's log is empty, and the image then as complete as an
+ * unmounted one. A thaw sets needs_recovery again at once, so an image cut
+ * just after one (a resume and an unmount thaw too) has the flag over the
+ * empty log its freeze left. The kernel recovers nothing from such a log
+ * (jbd2_journal_recover), so neither does this.
+ */
+static int log_is_empty(void)
+{
+	blk64_t blk = 0;
+	uint8_t *sb = malloc(fs->blocksize);
+	int empty = sb && fs->super->s_journal_inum &&
+		    !ext2fs_bmap2(fs, fs->super->s_journal_inum, NULL, NULL, 0, 0, NULL, &blk) && blk &&
+		    !io_channel_read_blk64(fs->io, blk, 1, sb) &&
+		    be32(sb) == JBD2_MAGIC && be32(sb + 28) == 0;
+	free(sb);
+	return empty;
+}
+
 static errcode_t cmd_open(struct in *r, struct out *o)
 {
 	uint8_t rw = in_u8(r);
@@ -2296,9 +2339,12 @@ static errcode_t cmd_open(struct in *r, struct out *o)
 		return err;
 	}
 	if (rw && ext2fs_has_feature_journal_needs_recovery(fs->super)) {
-		errmsg = "image journal needs recovery";
-		ext2fs_close_free(&fs);
-		return EUCLEAN;
+		if (!log_is_empty()) {
+			errmsg = "image journal needs recovery";
+			ext2fs_close_free(&fs);
+			return EUCLEAN;
+		}
+		ext2fs_clear_feature_journal_needs_recovery(fs->super);
 	}
 	if (rw) {
 		/*
@@ -2314,6 +2360,7 @@ static errcode_t cmd_open(struct in *r, struct out *o)
 			return err;
 		}
 	}
+	count_free();
 	opened_rw = rw;
 	out_u64(o, ext2fs_blocks_count(fs->super));
 	out_u32(o, fs->blocksize);

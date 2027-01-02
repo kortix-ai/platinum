@@ -168,6 +168,12 @@ func realImageOf(t *testing.T, r *mergeRig, size, features string, files map[str
 			t.Fatalf("debugfs %s: %v %s", c, err, out)
 		}
 	}
+	return imageFile(r, raw)
+}
+
+// imageFile is a commit of the filesystem in the file raw.
+func imageFile(r *mergeRig, raw string) (volimg.CommitRef, map[string]*volimg.Entry) {
+	r.t.Helper()
 	b, err := os.ReadFile(raw)
 	r.must(err)
 	img := volimg.NewLayered(r.ctx, r.st, r.org, volimg.NewEmptyMap(int64(len(b)), volimg.FSInfo{Type: "ext4", BlockSize: 4096}), 1<<30)

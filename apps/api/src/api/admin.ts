@@ -3013,8 +3013,9 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   // POST /internal/admin/vol/merge-jobs/:id/retry: requeue a merge job the
   // FIFO parked as failed (aec_vol_merge_failed). Its attempts start over and
   // it keeps its place (seq): it merges ahead of the jobs still pending, onto
-  // the current head, so its files overwrite any newer versions of them. A job
-  // its mount has already committed again (superseded) is refused with 409.
+  // the current head. A newer version of a file it changed stays, with this
+  // one beside it as a conflict copy (on a git mode volume it is overwritten).
+  // A job its mount has already committed again (superseded) is refused: 409.
   .post('/vol/merge-jobs/:id/retry', async (c) => {
     const { retryFailedMergeJob } = await import('../vol/commits');
     const res = await retryFailedMergeJob(c.req.param('id'));

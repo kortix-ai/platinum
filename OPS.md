@@ -493,6 +493,14 @@ This is incident headroom, not a diagnosis of measured storage. It never runs re
 - `/metrics` of each control plane counts how these commits ended since it started: `aec_vol_settled_commits_total`, `aec_vol_settled_freed_bytes_total` and `aec_vol_settle_kept_whole_total`. Grant one org first: settled commits rise within a minute of its next saves. Only kept-whole rising means the reports carry no certain figure. Neither rising means its hosts run an older host-agent or its saves are stored before they are acknowledged.
 - A settled save counts only the chunks it added. Data another volume of the org already stored is not counted again, as for a save stored before its ack. If that volume is deleted, or the data was first stored by a save that never landed, the budgets read low by those bytes until the next sweep.
 
+**A block volume's saves do not reach its head (`vol_merge_failed`, `vol_merge_backlog`):** where several sandboxes write to one volume, its gateway host (`volumes.gateway_host_id`) merges each save onto the head. Saves that wait are kept, but no other sandbox sees them, and once their sandbox is gone a new mount of the volume answers `409 volume_flushing`. A save whose merge failed five times is parked, and the next one is tried.
+
+1. Read what is parked and why: `SELECT id, volume_id, seq, error FROM volume_merge_jobs WHERE state = 'failed' AND superseded_at IS NULL ORDER BY volume_id, seq`. For one volume, `GET /internal/admin/vol/volumes/{id}/merge-queue` also shows what waits and its gateway.
+2. Take the cause away first. `free block count disagrees with the bitmap` and `image journal needs recovery`, on a volume that mounts and reads as usual, come from an older `pt-volfs` on the gateway's host: it refused a head that was saved without a freeze (the VM had died or was deleted while it wrote), or while the guest thawed the disk. Update the host agent on the gateway's host; which host made the save does not matter.
+3. What waits lands by itself at its next try, within five minutes. `POST /internal/admin/vol/volumes/{id}/merge-queue/kick` tries now.
+4. What is parked: a mount its host still follows sends its changes again by itself, and the parked job gets `superseded_at`. For every other one `POST /internal/admin/vol/merge-jobs/{id}/retry`, lowest `seq` first. A file changed since keeps its newer version, and the older one lands beside it as a conflict copy. Only on a volume with `sync_mode = 'git'` the retried save overwrites it: fork its side commit there instead.
+5. `the side commit carries none of its own versions` says that everything in this save landed with a later one of the same mount. Do not retry it: `POST /internal/admin/vol/merge-jobs/{id}/abandon` with `{"reason": "…"}`.
+
 **Pause the warm pool (e.g. during maintenance):** edit `POOL_CONFIGS` in `apps/api/src/warmPool.ts` (set `size: 0`) + restart CP.
 
 ---
