@@ -1,15 +1,18 @@
 package nodefs
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
+	"github.com/hanwen/go-fuse/v2/fuse"
 	"golang.org/x/sys/unix"
 )
 
@@ -159,5 +162,195 @@ for (k,) in c.execute("SELECT k FROM t"): print(k)`
 	}
 	if lost > 0 || len(acked) != 40 {
 		t.Fatalf("%d of %d acknowledged commits lost (%d acknowledged of 40)", lost, len(acked), len(acked))
+	}
+}
+
+// A guest that was away for long is back, and asks for a lock on the -shm file
+// again while the host still closes the descriptors of before. The end of those
+// must not end the turn it has now.
+func TestShmGateStaysWithAGuestThatIsBack(t *testing.T) {
+	if ownNamespace(t) {
+		return
+	}
+	needFuse(t)
+	root := t.TempDir()
+	p := filepath.Join(root, "db-shm")
+	if err := os.WriteFile(p, make([]byte, 32768), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	g := mountGuest(t, newTestHub(Config{Linger: 200 * time.Millisecond}), Options{Root: root})
+	fd, host := mustOpen(t, g.path("db-shm"), unix.O_RDWR), mustOpen(t, p, unix.O_RDWR)
+	defer unix.Close(fd)
+	defer unix.Close(host)
+	lock := func() error {
+		return unix.FcntlFlock(uintptr(fd), unix.F_SETLK, &unix.Flock_t{Type: unix.F_RDLCK, Start: 128, Len: 1})
+	}
+	turnIsTaken := func() bool {
+		lk := unix.Flock_t{Type: unix.F_WRLCK, Start: gateByte, Len: 1}
+		if err := unix.FcntlFlock(uintptr(host), unix.F_OFD_GETLK, &lk); err != nil {
+			t.Fatal(err)
+		}
+		return lk.Type != unix.F_UNLCK
+	}
+	if err := lock(); err != nil || !turnIsTaken() {
+		t.Fatalf("the first lock: %v", err)
+	}
+
+	closing, goOn := make(chan struct{}), make(chan struct{})
+	hold := func() { closing <- struct{}{}; <-goOn }
+	testSuspendHook.Store(&hold)
+	defer testSuspendHook.Store(nil)
+	g.link.down.Store(true)
+	g.link.kill(false)
+	<-closing
+	g.link.down.Store(false)
+	waitFor(t, "the guest", 5*time.Second, g.sess.Attached)
+	if err := lock(); err != nil {
+		t.Fatal(err)
+	}
+	close(goOn)
+	for end := time.Now().Add(500 * time.Millisecond); time.Now().Before(end); time.Sleep(time.Millisecond) {
+		if !turnIsTaken() {
+			t.Fatal("another guest could use the file beside this one")
+		}
+	}
+	unix.Close(fd)
+	waitFor(t, "the end of the turn", 5*time.Second, func() bool { return !turnIsTaken() })
+}
+
+// A lock was on its way to a descriptor that is closed by now: it takes no turn,
+// as nothing would end that.
+func TestShmGateIsNotTakenOnAClosedDescriptor(t *testing.T) {
+	if ownNamespace(t) {
+		return
+	}
+	needFuse(t)
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "db-shm"), make([]byte, 32768), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	g := mountGuest(t, newTestHub(Config{Linger: 200 * time.Millisecond}), Options{Root: root})
+	fd := mustOpen(t, g.path("db-shm"), unix.O_RDWR)
+	defer unix.Close(fd)
+	g.sess.filesMu.Lock()
+	var f *file
+	for f = range g.sess.files {
+	}
+	g.sess.filesMu.Unlock()
+	h := f.cur.Load()
+	g.link.down.Store(true)
+	g.link.kill(false)
+	waitFor(t, "the end of the descriptor", 5*time.Second, func() bool { return f.cur.Load() != h })
+	if errno := f.gateTry(h); errno != syscall.EBADF || f.n.gate.held {
+		t.Fatalf("%v, and the turn is taken: %v", errno, f.n.gate.held)
+	}
+	g.link.down.Store(false)
+}
+
+// shmOnTwoMounts is a guest with an open -shm file, on the first of two mounts
+// of its volume.
+func shmOnTwoMounts(t *testing.T, cfg Config) (hub *Hub, g *guest, a, b, p string, fd int) {
+	t.Helper()
+	files := t.TempDir()
+	p = filepath.Join(files, "db-shm")
+	if err := os.WriteFile(p, make([]byte, 32768), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	a, b = bindMount(t, files), bindMount(t, files)
+	hub = newTestHub(cfg)
+	g = mountGuest(t, hub, Options{Root: a})
+	fd = mustOpen(t, g.path("db-shm"), unix.O_RDWR)
+	t.Cleanup(func() { unix.Close(fd) })
+	return hub, g, a, b, p, fd
+}
+
+// A Reroot waits for the lock request that runs on the file it moves. That one
+// is about to ask for the turn, and must not wait for the Reroot in return.
+func TestShmGateDoesNotWaitForTheRerootThatWaitsForIt(t *testing.T) {
+	if ownNamespace(t) {
+		return
+	}
+	needFuse(t)
+	hub, g, a, b, _, _ := shmOnTwoMounts(t, Config{})
+	files, _ := g.sess.openHandles()
+	f := files[0]
+	h, done, errno := f.use() // as setlk does for a lock that does not block
+	if errno != 0 {
+		t.Fatal(errno)
+	}
+	moved := make(chan error, 1)
+	begin := time.Now()
+	go func() {
+		st, err := hub.Reroot(a, b, time.Second)
+		if err == nil && (st.Moved != 1 || st.Lingering != 0) {
+			err = fmt.Errorf("%+v", st)
+		}
+		moved <- err
+	}()
+	waitFor(t, "the Reroot", 5*time.Second, func() bool { return g.sess.moving.Load() != nil })
+	errno = f.gate(context.Background(), h, &fuse.FileLock{Typ: syscall.F_WRLCK, Start: 120, End: 127}, false)
+	done()
+	if err := <-moved; err != nil {
+		t.Error(err)
+	}
+	if took := time.Since(begin); took > 3*time.Second {
+		t.Errorf("the Reroot took %v", took)
+	}
+	if errno != 0 && errno != syscall.EBADF {
+		t.Errorf("the turn: %v", errno)
+	}
+	f.n.gate.mu.Lock()
+	defer f.n.gate.mu.Unlock()
+	if f.n.gate.held {
+		t.Error("the turn was not given back with the file on the old mount")
+	}
+}
+
+// A program waits for a lock on the -shm file, which is another guest's for now,
+// and the host closes the file under it: because the guest was away for long, or
+// to move it to another mount. The program goes on waiting, and gets the lock.
+func TestShmLockGoesOnWaitingOnTheNextDescriptor(t *testing.T) {
+	if ownNamespace(t) {
+		return
+	}
+	needFuse(t)
+	for _, how := range []string{"away", "moved"} {
+		t.Run(how, func(t *testing.T) {
+			hub, g, a, b, p, fd := shmOnTwoMounts(t, Config{Linger: 50 * time.Millisecond})
+			host := mustOpen(t, p, unix.O_RDWR)
+			defer unix.Close(host)
+			turn := func(typ int16) error {
+				return unix.FcntlFlock(uintptr(host), unix.F_OFD_SETLK, &unix.Flock_t{Type: typ, Start: gateByte, Len: 1})
+			}
+			if err := turn(unix.F_WRLCK); err != nil {
+				t.Fatal(err)
+			}
+			c := make(chan error, 1)
+			go func() {
+				c <- unix.FcntlFlock(uintptr(fd), unix.F_OFD_SETLKW, &unix.Flock_t{Type: unix.F_WRLCK, Start: 120, Len: 8})
+			}()
+			time.Sleep(100 * time.Millisecond) // it waits on the host
+			if how == "away" {
+				g.link.down.Store(true)
+				g.link.kill(false)
+				waitFor(t, "dormancy", 5*time.Second, g.sess.Dormant)
+				time.Sleep(100 * time.Millisecond)
+				g.link.down.Store(false)
+			} else if st, err := hub.Reroot(a, b, 5*time.Second); err != nil || st.Moved != 1 {
+				t.Fatalf("reroot: %+v, %v", st, err)
+			}
+			select {
+			case err := <-c:
+				t.Fatalf("the program has its answer while it is another guest's turn: %v", err)
+			case <-time.After(300 * time.Millisecond):
+			}
+			if err := turn(unix.F_UNLCK); err != nil {
+				t.Fatal(err)
+			}
+			granted(t, c)
+			if err := turn(unix.F_WRLCK); err != unix.EAGAIN {
+				t.Errorf("another guest's turn while the program has the lock: %v, want EAGAIN", err)
+			}
+		})
 	}
 }
