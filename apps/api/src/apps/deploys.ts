@@ -15,6 +15,7 @@ import { SERVING } from './domainChecks';
 import { uploadExpired } from './siteUpload';
 import { maskEnv, sameEnv, sameSource } from './env';
 import { withoutPassword } from './imageLogin';
+import { waitMs } from './limits';
 import { resolveCommit } from './git';
 import { apps, appAlertEvents, appAlertState, appCustomDomains, appDeployments, appLogTargets, appRuntime, appVms, isSite } from './schema';
 import type { AuthCtx } from '../auth';
@@ -565,6 +566,8 @@ export function deploymentView(d: DeploymentRow) {
     steps: d.steps, error: errorOf(d), ...mayHaveRun(d),
     started_at: iso(d.startedAt), finished_at: iso(d.finishedAt),
     duration_ms: d.startedAt ? (d.finishedAt ?? new Date()).getTime() - d.startedAt.getTime() : null,
+    // How long who waits for it does, by the limits it was queued with: as ?wait_for_state=live (waitForEnd).
+    wait_ms: waitMs(d.config),
     // One that served can be restored while its template, or its static site, is there.
     can_rollback: d.status === 'superseded' && restorable(d),
   };
@@ -577,12 +580,12 @@ export const deploymentRef = (d: DeploymentRow) => ({ id: d.id, seq: d.seq, stat
  * For ?wait_for_state=live: the release once it ended (or as it is when the wait ran out). Another process may have
  * done the switch, so this one forgets the app's route: who is told it is live and asks again here gets that release.
  */
-export async function waitForEnd(id: string, maxMs = 20 * 60_000): Promise<DeploymentRow> {
-  const until = Date.now() + maxMs;
+export async function waitForEnd({ id, config }: Pick<DeploymentRow, 'id' | 'config'>, gone = () => false): Promise<DeploymentRow> {
+  const until = Date.now() + waitMs(config);
   for (;;) {
     const [d] = await db.select().from(appDeployments).where(eq(appDeployments.id, id)).limit(1);
     if (!d) throw new AppGone();
-    if (!(PENDING as string[]).includes(d.status) || Date.now() > until) {
+    if (!(PENDING as string[]).includes(d.status) || gone() || Date.now() > until) {
       const [a] = await db.select({ id: apps.id, slug: apps.slug }).from(apps).where(eq(apps.id, d.appId)).limit(1);
       if (a) forgetAppRoute(a);
       return { ...d, errorMessage: d.errorMessage && told(d, d.errorMessage) };

@@ -241,7 +241,7 @@ async function takeBack(tx: Tx, d: DeploymentRow, all: VmRow[], want: number): P
   if (lacks < 1 || mine.length === own.length) return false;
   const back = await tx.update(appVms).set({ state: 'checking', stateAt: sql`now()`, drainUntil: null }).where(sql`${appVms.id} IN (
     SELECT v.id FROM app_vms v JOIN sandboxes s ON s.id = v.sandbox_id AND s.state = 'running' AND s.deleted_at IS NULL
-     WHERE v.deployment_id = ${d.id} AND v.state = 'draining' AND v.drain_until > now() AND v.healthy_since IS NOT NULL
+     WHERE v.deployment_id = ${d.id} AND v.state = 'draining' AND v.drain_until > now() AND v.healthy_since IS NOT NULL AND v.unhealthy_since IS NULL
      ORDER BY v.created_at, v.id LIMIT ${lacks})`).returning({ id: appVms.id });
   const over = back.length && mine.length + back.length - want;
   if (over > 0) await tx.delete(appVms).where(inArray(appVms.id, empty.slice(-over).map((r) => r.id)));

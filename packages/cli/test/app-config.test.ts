@@ -25,6 +25,8 @@ region = "eu"
 dockerfile = "docker/web.Dockerfile"
 start_cmd = "node worker.js --name 'a b'"
 release_cmd = "psql postgres://shop:$DB_PASSWORD@db/shop -f up.sql"
+start_timeout = 10
+release_timeout = 0
 volumes = ["uploads:/data", "assets:/srv/assets:ro:subdir=/img"]
 sleep = 15
 access = "password"
@@ -39,7 +41,7 @@ test('the file reads as the flags it stands for, and its variables whole', () =>
   toml(FULL);
   expect(readAppFile(dir)).toMatchObject({
     args: { app: 'shop', port: '3000', 'extra-port': 'admin=9000', 'health-path': 'healthz', cpu: '2', ram: '1024', replicas: '2', region: 'eu', dockerfile: 'docker/web.Dockerfile',
-      'start-cmd': "node worker.js --name 'a b'", 'release-cmd': 'psql postgres://shop:$DB_PASSWORD@db/shop -f up.sql',
+      'start-cmd': "node worker.js --name 'a b'", 'release-cmd': 'psql postgres://shop:$DB_PASSWORD@db/shop -f up.sql', 'start-timeout': '10', 'release-timeout': '0',
       volume: ['uploads:/data', 'assets:/srv/assets:ro:subdir=/img'], 'sleep-after': '15', access: 'password' },
     env: { LOG_LEVEL: 'info', LIST: 'a,b=c', EMPTY: '' },
   });
@@ -119,7 +121,8 @@ beforeAll(() => {
     if (req.method === 'GET') return Response.json(app ? [app] : []);
     // An edit of a stopped app is kept for its start: it queues no release.
     if (req.method === 'PATCH') return Response.json(app!.stopped_at ? { ...app, redeploy_queued: false } : { ...app, redeploy_queued: true, deployment });
-    return Response.json({ id: 'app_9', slug: 'shop', deployment, start_cmd: body.start_cmd, release_cmd: body.release_cmd, ports: body.ports }, { status: 202 });
+    return Response.json({ id: 'app_9', slug: 'shop', deployment, start_cmd: body?.start_cmd, release_cmd: body?.release_cmd, ports: body?.ports,
+      start_timeout_minutes: body?.start_timeout_minutes, release_timeout_minutes: body?.release_timeout_minutes }, { status: 202 });
   } });
 });
 afterAll(() => server?.stop(true));
@@ -143,7 +146,7 @@ test('the first deploy creates the app the file describes; a flag wins over it',
   expect([r.code, writes()]).toEqual([0, [{ method: 'POST', path: '/v1/apps', body: {
     slug: 'shop', port: 3000, ports: { admin: 9000 }, health_path: '/healthz', cpu: 2, ram_mb: 1024, replicas: 2, region: 'eu',
     start_cmd: ['sh', '-c', "node worker.js --name 'a b'"], release_cmd: ['sh', '-c', 'psql postgres://shop:$DB_PASSWORD@db/shop -f up.sql'],
-    sleep_after_minutes: 15, access_mode: 'public', volumes: { '/data': { volume: VOLUMES.uploads }, '/srv/assets': { volume: VOLUMES.assets, read_only: true, subdir: '/img' } },
+    start_timeout_minutes: 10, release_timeout_minutes: null, sleep_after_minutes: 15, access_mode: 'public', volumes: { '/data': { volume: VOLUMES.uploads }, '/srv/assets': { volume: VOLUMES.assets, read_only: true, subdir: '/img' } },
     runtime_env: { LOG_LEVEL: { value: 'info' }, LIST: { value: 'a,b=c' }, EMPTY: { value: '' } } } },
     // Its code goes in once the answer has the setting: a server from before it would run the app without.
     { method: 'POST', path: '/v1/apps/app_9/deploy', body: { source: { ...NEW, dockerfile: 'docker/web.Dockerfile' } } }]]);
