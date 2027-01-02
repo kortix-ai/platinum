@@ -50,8 +50,15 @@ func LoadIndexAt(ctx context.Context, st BlockStore, org, dir, wantSha string) (
 		return nil, err
 	}
 	x := &Index{st: st, org: org, Root: root, Sha: sha, Raw: raw}
-	rootCache.put(sha, x)
+	cacheRoot(x)
 	return x, nil
+}
+
+// cacheRoot keeps x's root for the next load, which brings its own store. With
+// x's the cache kept everything alive that the store holds, and counted only
+// the root.
+func cacheRoot(x *Index) {
+	rootCache.put(x.Sha, &Index{Root: x.Root, Sha: x.Sha, Raw: x.Raw})
 }
 
 // LoadIndex loads the index a CommitRef names.
@@ -648,7 +655,7 @@ func BuildIndex(ctx context.Context, st BlockStore, org string, base *Index, ops
 	}
 	raw := root.Encode()
 	x := &Index{st: st, org: org, vol: base.vol, Root: root, Raw: raw, Sha: Sum(raw).String()}
-	rootCache.put(x.Sha, x)
+	cacheRoot(x)
 	return x, uploads, nil
 }
 
