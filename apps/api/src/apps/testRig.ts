@@ -14,6 +14,8 @@
 // So nothing here proves a build or a boot. It proves what the control plane
 // asks for, in what order, and what it does with every answer.
 import { Hono } from 'hono';
+import { REQUEST_BODIES, RESPONSES } from '../openapi/registry';
+import { unlike } from '../openapi/unlike.fixture';
 import { cleanupOrg, makeOrg } from '../test/factories';
 import { intPg } from '../test/integration';
 
@@ -406,4 +408,18 @@ export async function openAppSocket(port: number, slug: string, headers: Record<
   ws.onclose = (e) => { s.closed = { code: e.code, reason: e.reason }; };
   await until('open socket', () => ws.readyState === WebSocket.OPEN);
   return s;
+}
+
+/** From here on, each answer of a project's routes, and each good one of an app that says something of its project, has to be as the
+ *  reference describes it, and so has what was sent for a good one. An error can say more than is described. */
+export function heldToReference(rig: Rig): void {
+  const call = rig.call.bind(rig), ofApp = ['POST /v1/apps', 'PATCH /v1/apps/{id}', 'POST /v1/apps/{id}/rollback', 'GET /v1/apps/{id}/deployments/{d}'];
+  rig.call = async (method, path, body) => {
+    const r = await call(method, path, body), good = r.status < 300, [a, b, c] = path.split('?')[0]!.split('/').filter(Boolean), ofProject = a === 'projects';
+    const op = `${method} /v1/apps${ofProject ? `/projects${b ? '/{id}' : ''}${c ? `/${c}` : ''}` : `${a ? '/{id}' : ''}${b ? `/${b}` : ''}${c ? '/{d}' : ''}`}`, said = RESPONSES[op]?.[r.status];
+    if (!ofProject && !(good && ofApp.includes(op))) return r;
+    const wrong = [...(said ? unlike(said, r.body).filter((w) => good || !w.endsWith('is not described')) : ['not described']), ...(good && body && REQUEST_BODIES[op] ? unlike(REQUEST_BODIES[op]!, body, 'the request') : [])];
+    if (wrong.length) throw new Error(`${op} ${r.status} is not as the reference has it: ${wrong.join('; ')}`);
+    return r;
+  };
 }
