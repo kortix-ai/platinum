@@ -1,6 +1,6 @@
-Platinum patch revision 26. Bump this line's number with every change to this file: bun keys its install cache on a hash of the start of the patch, so an edit further down alone leaves a warm cache serving the old patched postgres.
+Platinum patch revision 27. Bump this line's number with every change to this file: bun keys its install cache on a hash of the start of the patch, so an edit further down alone leaves a warm cache serving the old patched postgres.
 diff --git a/src/connection.js b/src/connection.js
-index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..10c090f121c82f1e4b81ade5af962038c7e655c2 100644
+index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..4d22ba6f1588033b468d807b09cb8bf66c8a4420 100644
 --- a/src/connection.js
 +++ b/src/connection.js
 @@ -75,6 +75,7 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
@@ -759,7 +759,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..10c090f121c82f1e4b81ade5af962038
      if (initial) {
        if (target_session_attrs) {
          if (!backendParameters.in_hot_standby || !backendParameters.default_transaction_read_only)
-@@ -561,21 +1114,42 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
+@@ -561,26 +1114,47 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
  
        if (needsTypes) {
          initial.reserve && (initial = null)
@@ -804,7 +804,15 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..10c090f121c82f1e4b81ade5af962038
 +
      connection.reserved
        ? !connection.reserved.release && x[5] === 73 // I
-         ? ending
+-        ? ending
+-          ? terminate()
+-          : (connection.reserved = null, onopen(connection))
++        // Platinum: the transaction is over either way. A connection whose lifetime
++        // ended during it closes with nothing on it, and that close is not its loss.
++        ? (connection.reserved = null, ending ? terminate() : onopen(connection))
+         : connection.reserved()
+       : ending
+         ? terminate()
 @@ -600,11 +1174,18 @@ function Connection(options, queues = {}, { onopen = noop, onend = noop, onclose
        }
      }
@@ -909,7 +917,7 @@ index 1b1cccde43b4570d5d071d6ffaab2669b3c2065a..10c090f121c82f1e4b81ade5af962038
  
    /* c8 ignore next 3 */
 diff --git a/src/index.js b/src/index.js
-index c7fba3dace20173f4cb13f3f138bb6d213b43683..9439e6dffc0c09d2678c177a968c38bde33068f9 100644
+index c7fba3dace20173f4cb13f3f138bb6d213b43683..3c9057be50d277df9cf678f60edacadb7cc55242 100644
 --- a/src/index.js
 +++ b/src/index.js
 @@ -85,6 +85,7 @@ function Postgres(a, b) {
@@ -950,7 +958,7 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..9439e6dffc0c09d2678c177a968c38bd
        return query
      }
  
-@@ -237,45 +243,175 @@ function Postgres(a, b) {
+@@ -237,45 +243,177 @@ function Postgres(a, b) {
      let savepoints = 0
        , connection
        , prepare = null
@@ -1004,11 +1012,13 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..9439e6dffc0c09d2678c177a968c38bd
 -        new Promise((_, reject) => connection.onclose = reject)
 +        // The connection went away: nothing more of this body may run, not
 +        // in autocommit on the reconnected connection.
-+        new Promise((_, reject) => connection.onclose = e => {
++        // Once the server answered that the transaction is over, a close is not its
++        // failure: a body still working after its own COMMIT keeps its result.
++        new Promise((_, reject) => connection.onclose = (e, held) => {
 +          failed = failed || e
 +          while (queries.length)
 +            queries.shift().reject(e)
-+          if (!commitAcknowledged) reject(e)
++          if (held === ownReserved && !commitAcknowledged) reject(e)
 +        })
        ])
 -    } catch (error) {
@@ -1137,7 +1147,7 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..9439e6dffc0c09d2678c177a968c38bd
        }
  
        return result
-@@ -290,18 +426,99 @@ function Postgres(a, b) {
+@@ -290,18 +428,99 @@ function Postgres(a, b) {
  
        function handler(q) {
          q.catch(e => uncaughtError || (uncaughtError = e))
@@ -1241,7 +1251,18 @@ index c7fba3dace20173f4cb13f3f138bb6d213b43683..9439e6dffc0c09d2678c177a968c38bd
      }
    }
  
-@@ -495,7 +712,51 @@ function parseOptions(a, b) {
+@@ -420,8 +639,9 @@ function Postgres(a, b) {
+ 
+   function onclose(c, e) {
+     move(c, closed)
++    const held = c.reserved
+     c.reserved = null
+-    c.onclose && (c.onclose(e), c.onclose = null)
++    c.onclose && (c.onclose(e, held), c.onclose = null)
+     options.onclose && options.onclose(c.id)
+     queries.length && connect(c, queries.shift())
+   }
+@@ -495,7 +715,51 @@ function parseOptions(a, b) {
      socket          : o.socket,
      transform       : parseTransform(o.transform || { undefined: undefined }),
      parameters      : {},
