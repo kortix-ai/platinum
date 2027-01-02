@@ -898,6 +898,9 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 	}
 	synced, _ := volSynced.LoadOrStore(mountID, map[string]volSyncedFile{})
 	done := synced.(map[string]volSyncedFile)
+	// The first database that waits for a program to close it, and the first
+	// that waits since it could not be told whether one has it open.
+	var openDB, unsureDB string
 	sqlSrc := volSQLiteSrc{
 		m: func(e *volimg.Entry) (volimg.SQLiteFile, error) {
 			x, err := mountImg()
@@ -937,6 +940,13 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 				abs[i] = g.abs(t)
 			}
 			volNoteStaged(mountID, abs, false)
+		},
+		open: func(key string, unsure bool) {
+			if unsure && unsureDB == "" {
+				unsureDB = key
+			} else if !unsure && openDB == "" {
+				openDB = key
+			}
 		},
 	}
 	var adopt []vold.AdoptEntry
@@ -1314,6 +1324,11 @@ func volSync(ctx context.Context, sandboxID, mountID string) (_ map[string]any, 
 		// (volSyncFollowUp); the minute reconcile backs that up.
 		delete(out, "mountedCommitId")
 		out["behind"], out["applied"], out["conflicts"] = behind, applied, conflicts
+		if openDB != "" {
+			out["openDatabase"] = openDB // told to the owner (GET /v1/volumes/:v/health)
+		} else if unsureDB != "" {
+			out["unsureDatabase"] = unsureDB // the same
+		}
 		volSyncApplied(out, h.CommitID, hr.Behind)
 		return out, nil
 	}
@@ -2369,7 +2384,7 @@ type volGuardOp struct {
 }
 
 type volGuardResult struct {
-	tag           string // the script's answer: OK, DEL, KEPT, HELD, ERR
+	tag           string // the script's answer: OK, DEL, KEPT, HELD, UNSURE, ERR
 	done          bool
 	again         bool // not done, and the guest did not change the file either
 	size, mtimeMs int64

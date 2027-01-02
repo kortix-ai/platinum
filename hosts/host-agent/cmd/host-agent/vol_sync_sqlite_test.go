@@ -332,7 +332,7 @@ exec "$SQLITE_REAL_SCAN_TOOL" "$@"
 				t.Fatal(err)
 			}
 			for _, result := range res[0] {
-				if result.done || result.tag != "HELD" {
+				if result.done || result.tag != "UNSURE" {
 					t.Fatalf("incomplete inventory acknowledged a change: %+v", res)
 				}
 			}
@@ -897,11 +897,18 @@ func TestVolSyncLeavesAnOpenDatabaseToALaterSync(t *testing.T) {
 			t.Errorf("%s holds %d bytes, not the %d wanted", p, len(b), len(want))
 		}
 	}
-	for _, answer = range []string{"HELD", "ERR no lease: invalid argument"} {
+	for _, answer = range []string{"HELD", "UNSURE", "ERR no lease: invalid argument"} {
 		asked = 0
 		r := d.rig.sync(t)
 		if _, at := r["mountedCommitId"]; at || r["behind"] != 4 {
 			t.Fatalf("%s: result %v, want the databases behind", answer, r)
+		}
+		// The owner is told which database waits for a program to close it.
+		if at, said := r["openDatabase"]; said != (answer == "HELD") || said && at != "gone" {
+			t.Errorf("%s: says %v is open", answer, at)
+		}
+		if at, said := r["unsureDatabase"]; said != (answer == "UNSURE") || said && at != "gone" {
+			t.Errorf("%s: says it is not sure of %v", answer, at)
 		}
 		if slices.Sort(dbs); !reflect.DeepEqual(dbs, []string{"gone", "linked.db", "other", "state"}) {
 			t.Errorf("%s: asked for the databases %q", answer, dbs)
