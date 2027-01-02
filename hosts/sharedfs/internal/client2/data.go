@@ -103,10 +103,12 @@ type fileData struct {
 	// metad's answer that some of them must not be published (lockbytes.go)
 	locked  []*lockedBytes
 	refused *refusal
-	// late: the last close could not save it, and nobody here has opened it for
-	// writing since (lateclose.go)
+	// by: who has changed the file since it was all saved and has it open still, and
+	// whether its close has said that this could not be saved. late: nobody of them is
+	// left, and something is unsaved. told: what the last close said, and about what.
+	// (lateclose.go)
+	by   map[any]bool
 	late bool
-	// told: what the last close said, and about what
 	told struct {
 		errno syscall.Errno
 		at    time.Time
@@ -428,7 +430,7 @@ func (fd *fileData) foldMtime(mt int64) bool {
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
 	if mt <= 0 || fd.writers == 0 || !fd.have || !fd.isDirty() || fd.gone || fd.lost || fd.dropped ||
-		fd.appendOnly || fd.unk != nil || fd.doubt != nil || fd.appending || fd.pubRunning || len(fd.flights) > 0 || fd.bgRun > 0 {
+		fd.appendOnly || fd.unk != nil || fd.doubt != nil || fd.appending || fd.pubRunning || len(fd.flights) > 0 || fd.bgRun > 0 || fd.late {
 		return false
 	}
 	fd.mtime = mt
@@ -496,7 +498,7 @@ func (fd *fileData) ensureCurrent() error {
 		return nil
 	}
 	if ask, out := fd.asks(); fd.late && fd.isDirty() && !ask && !out {
-		fd.giveUp()
+		fd.giveUp("another mount has saved it since")
 	}
 	if fd.have && fd.isDirty() {
 		fd.c.vlogf("ino %d: remote ver %d while dirty on ver %d (local publish will win)", fd.ino, t.Ver, fd.ver)
@@ -912,12 +914,12 @@ func (fd *fileData) write(data []byte, off int64) (int, error) {
 	return fd.writeBy(nil, data, off)
 }
 
-// writeBy: a write through h (nil: not through an open file).
-func (fd *fileData) writeBy(h *handle, data []byte, off int64) (int, error) {
-	w := fd.c.writeLock(h)
+// writeBy: a write through who, an open file (nil: not through one).
+func (fd *fileData) writeBy(who any, data []byte, off int64) (int, error) {
+	w := fd.c.writeLock(who)
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
-	if errno := fd.ready(false, false, w); errno != 0 {
+	if errno := fd.ready(intent{who: who, lock: w}); errno != 0 {
 		return 0, errno
 	}
 	if !fd.isDirty() || !fd.have {
@@ -935,10 +937,19 @@ func (fd *fileData) writeBy(h *handle, data []byte, off int64) (int, error) {
 	return n, err
 }
 
-// ready waits until a write may be made: appends, an O_APPEND one, else one
-// with a place of its own (alone: a truncate), under w. What is pending of the
-// other kind is published first, and so is what does not go together with regard
-// to locks (mixes). An append goes behind whatever other mounts appended
+// intent is what a program is about to do to a file.
+type intent struct {
+	who     any        // through which open file (fileData.by)
+	appends bool       // an O_APPEND write, else one with a place of its own
+	alone   bool       // that is a truncate
+	empties bool       // to nothing
+	lock    *writeLock // under which
+}
+
+// ready waits until the file may be changed. What is late is saved or given up first
+// (lateclose.go), and what is pending of the other kind, appends or bytes with a place
+// of their own, is published, and so is what does not go together with regard to
+// locks (mixes). An append goes behind whatever other mounts appended
 // meanwhile, bytes with a place do not: pending together, the append had to take
 // a place as well, the end this mount knew, and lay over what another mount had
 // appended there. While that publish runs no writer adds to the file, else it
@@ -946,7 +957,7 @@ func (fd *fileData) writeBy(h *handle, data []byte, off int64) (int, error) {
 //
 // Each wait lets other programs at the file, so everything is looked at again
 // after it. When ready returns, fd.mu was held since the last look.
-func (fd *fileData) ready(appends, alone bool, w *writeLock) syscall.Errno {
+func (fd *fileData) ready(in intent) syscall.Errno {
 	if fd.pubCond == nil {
 		fd.pubCond = sync.NewCond(&fd.mu)
 	}
@@ -960,16 +971,21 @@ func (fd *fileData) ready(appends, alone bool, w *writeLock) syscall.Errno {
 	for {
 		var errno syscall.Errno
 		switch {
-		case fd.turning && !turn, fd.appending && !appends:
+		case fd.leaving(in.who):
+			fd.awaitLeaving(in.who)
+		case fd.late:
+			errno = fd.settleLate(in.empties)
+		case fd.turning && !turn, fd.appending && !in.appends:
 			fd.pubCond.Wait()
-		case fd.unk != nil && !appends, fd.doubt != nil && (alone || !appends && fd.mixes(w, false)):
+		case fd.unk != nil && !in.appends, fd.doubt != nil && (in.alone || !in.appends && fd.mixes(in.lock, false)):
 			errno = fd.resolveUnknown()
-		case fd.isDirty() && (fd.appendOnly != appends || !appends && fd.mixes(w, alone)):
+		case fd.isDirty() && (fd.appendOnly != in.appends || !in.appends && fd.mixes(in.lock, in.alone)):
 			fd.turning, turn = true, true
 			errno = fd.publishOne()
-		case len(fd.flights) > 0 && (appends || alone):
+		case len(fd.flights) > 0 && (in.appends || in.alone):
 			errno = fd.mergeWait()
 		default:
+			fd.changes(in.who)
 			return 0
 		}
 		if errno != 0 {
@@ -980,10 +996,12 @@ func (fd *fileData) ready(appends, alone bool, w *writeLock) syscall.Errno {
 
 // appendWrite: an O_APPEND write lands at our EOF (the kernel's offset may
 // be based on a stale i_size) and is remembered for rebasing.
-func (fd *fileData) appendWrite(data []byte) (int, error) {
+func (fd *fileData) appendWrite(data []byte) (int, error) { return fd.appendBy(nil, data) }
+
+func (fd *fileData) appendBy(who any, data []byte) (int, error) {
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
-	if errno := fd.ready(true, false, nil); errno != 0 {
+	if errno := fd.ready(intent{who: who, appends: true}); errno != 0 {
 		return 0, errno
 	}
 	if !fd.isDirty() {
@@ -1125,8 +1143,8 @@ const maxFileSize = 1 << 40
 
 func (fd *fileData) truncate(n int64) error { return fd.truncateBy(nil, n) }
 
-// truncateBy: a truncate through h (nil: not through an open file).
-func (fd *fileData) truncateBy(h *handle, n int64) error {
+// truncateBy: a truncate through who, as writeBy.
+func (fd *fileData) truncateBy(who any, n int64) error {
 	if n < 0 {
 		return syscall.EINVAL // a size past 2^63 (SETATTR carries a uint64)
 	}
@@ -1138,10 +1156,10 @@ func (fd *fileData) truncateBy(h *handle, n int64) error {
 			return syscall.EFBIG
 		}
 	}
-	w := fd.c.writeLock(h)
+	w := fd.c.writeLock(who)
 	fd.mu.Lock()
 	defer fd.mu.Unlock()
-	if errno := fd.ready(false, true, w); errno != 0 {
+	if errno := fd.ready(intent{who: who, alone: true, empties: n == 0, lock: w}); errno != 0 {
 		return errno
 	}
 	if !fd.isDirty() || !fd.have {
@@ -1278,13 +1296,21 @@ func (fd *fileData) waitOut() syscall.Errno {
 // that opens it after the close would read it empty until the batch
 // commits). Files created under the lease need no wait: their create
 // commits together with this publish (atomic create, lease.go).
-func (fd *fileData) publish() syscall.Errno {
+func (fd *fileData) publish() syscall.Errno { return fd.publishFor(nil, nil) }
+
+// publishFor: publish for who (nil: not for an open file). said hears what it says,
+// with fd.mu held since.
+func (fd *fileData) publishFor(who any, said func(syscall.Errno)) syscall.Errno {
 	fd.mu.Lock()
+	fd.awaitLeaving(who)
 	ver := fd.ver
 	errno := fd.publishOne()
 	first := errno == 0 && fd.sharedNew && fd.ver != ver
 	if first {
 		fd.sharedNew = false
+	}
+	if said != nil {
+		said(errno)
 	}
 	fd.mu.Unlock()
 	if first {
@@ -1406,16 +1432,17 @@ const appendChunkMax = 64 << 10
 // (released while the request is out).
 func (fd *fileData) appendRound() syscall.Errno {
 	c := fd.c
+	fd.awaitLeaving(nil)
 	if errno := fd.resolveUnknown(); errno != 0 {
 		return errno
 	}
 	if !fd.isDirty() || fd.lost || fd.gone {
 		return fd.publishOnce() // nothing to send, or the old bookkeeping (lost/gone)
 	}
-	if !fd.appendOnly || len(fd.appendBuf) == 0 || len(fd.appendBuf) > appendChunkMax ||
+	if fd.late || !fd.appendOnly || len(fd.appendBuf) == 0 || len(fd.appendBuf) > appendChunkMax ||
 		(fd.have && fd.size > wire2.InlineMax && c.noChunkAppend.Load()) {
-		// not appendable at metad (too much at once, or a metad that
-		// appends only to inline files): publish it
+		// late by now, or not appendable at metad (too much at once, or a
+		// metad that appends only to inline files): publish it
 		return fd.publishLocked()
 	}
 	t0 := time.Now()
@@ -2374,7 +2401,7 @@ func (fd *fileData) resolveUnknown() syscall.Errno {
 	if e != 0 {
 		return e
 	}
-	q, ask, at := *fd.unk, fd.writers == 0, time.Now()
+	q, ask, at := *fd.unk, fd.onlyAsks(), time.Now()
 	if ask { // its close has failed: as for a save (unsure.go)
 		q = onlyIfDone(q)
 	}
@@ -2395,7 +2422,7 @@ func (fd *fileData) resolveUnknown() syscall.Errno {
 	case syscall.ESTALE, syscall.EFBIG:
 		// never committed (a committed request returns its stored
 		// result): the bytes are still pending and go out again
-		if ask && r != nil && r.Resent && at.Before(fd.unkFinal) {
+		if ask && r != nil && r.Resent && !r.Void && at.Before(fd.unkFinal) {
 			return syscall.ETIMEDOUT // but it may still be
 		}
 		fd.unk = nil

@@ -3,17 +3,21 @@ package client2
 // Files whose last close could not save them.
 //
 // A close that cannot save says so, and the bytes stay on this mount, where its
-// programs read them. They go along with what the next program here writes to the
-// file, or with the unmount. Other mounts may have saved the file since, and were
-// told so, and the program may have saved its bytes somewhere else. So what is late
-// is saved on the very version it was written on, or not at all: appended bytes do
-// not go behind what is there by now either, the file may have been emptied. When
-// another mount has saved the file, the late bytes are given up, as their close had
-// said.
+// programs read them. Other mounts may have saved the file since, and were told so,
+// and the program may have saved its bytes somewhere else. So what is late is saved
+// on the very version it was written on, or not at all: appended bytes do not go
+// behind what is there by now either, the file may have been emptied. When another
+// mount has saved the file, the late bytes are given up, as their close had said.
 //
+// What is late never shares a save with what is new, which may go onto any version:
+// it is saved, or given up, before a program here changes the file again (ready). If
+// it cannot be saved then either, that change fails. The unmount saves it, too.
+//
+//   - It is late once nobody here who has the file open has a part in what is
+//     unsaved (by). If somebody has, all of it is theirs, and goes with their save.
+//   - The release comes after the close that failed, and the next program may be
+//     there before it: it waits (leaving).
 //   - A request that had no answer is only asked for (unsure.go).
-//   - Once a program here opens the file for writing, and nobody else has saved it,
-//     what is late is a part of its unsaved bytes, and written before them.
 
 import (
 	"syscall"
@@ -28,33 +32,94 @@ func (fd *fileData) unsaved() bool {
 	return !fd.gone && !fd.lost && (fd.isDirty() || fd.unk != nil || len(fd.flights) > 0)
 }
 
-// closeFailed is what the last close said, if it could not save the file, and there
-// is nothing new to save since. When a sandbox's program closes its last descriptor,
-// more closes come here right behind: of the other processes that have it, and of
-// the host's own. They must not save it after all. fd.mu held.
-func (fd *fileData) closeFailed() syscall.Errno {
+// changes: who (an open file, mostly) is about to change the file, and nothing in it
+// is late. fd.mu held.
+func (fd *fileData) changes(who any) {
+	if !fd.unsaved() {
+		fd.by, fd.late = nil, false
+	}
+	if who == nil {
+		return
+	}
+	if fd.by == nil {
+		fd.by = map[any]bool{}
+	}
+	fd.by[who] = false
+}
+
+// left: who is done with the file, and has saved what it could. fd.mu held.
+func (fd *fileData) left(who any) {
+	delete(fd.by, who)
+	fd.late = fd.unsaved() && (fd.writers == 0 || len(fd.by) == 0)
+}
+
+// dropWriter: who had the file open for writing. fd.mu held.
+func (fd *fileData) dropWriter(who any) {
+	fd.writers--
+	fd.left(who)
+}
+
+// publishClose: publish, for the close of who.
+func (fd *fileData) publishClose(who any) syscall.Errno {
+	fd.mu.Lock()
+	errno := fd.closeFailed(who)
+	fd.mu.Unlock()
+	if errno != 0 {
+		return errno
+	}
+	return fd.publishFor(who, func(errno syscall.Errno) {
+		t := &fd.told
+		t.errno, t.at, t.wseq, t.tail, t.size = errno, time.Now(), fd.wseq, len(fd.appendBuf), fd.size
+		if errno != 0 && fd.unsaved() {
+			if fd.by == nil {
+				fd.by = map[any]bool{}
+			}
+			fd.by[who] = true
+		}
+	})
+}
+
+// closeFailed is what a close of who has just said, if it could not save the file,
+// and there is nothing new to save since. When a sandbox's program closes its last
+// descriptor, more closes of the same open file come here right behind: of the other
+// processes that have it, and of the host's own. They must not save it after all.
+// fd.mu held.
+func (fd *fileData) closeFailed(who any) syscall.Errno {
 	t := &fd.told
-	if t.wseq != fd.wseq || t.tail != len(fd.appendBuf) || t.size != fd.size || !fd.unsaved() {
+	if t.errno == 0 || !fd.by[who] || t.wseq != fd.wseq || t.tail != len(fd.appendBuf) || t.size != fd.size || !fd.unsaved() || time.Since(t.at) >= openPubAfter {
 		return 0
 	}
 	return t.errno
 }
 
-// publishClose: publish, for a close.
-func (fd *fileData) publishClose() syscall.Errno {
-	fd.mu.Lock()
-	if errno := fd.closeFailed(); errno != 0 && time.Since(fd.told.at) < openPubAfter {
-		fd.mu.Unlock()
-		return errno
+// leaving: somebody else than who has just been told that its close could not save,
+// and its release is on the way. If none comes for a while, another process has the
+// same open file still, and what is unsaved stays its own. fd.mu held.
+func (fd *fileData) leaving(who any) bool {
+	if fd.told.errno == 0 || time.Since(fd.told.at) >= openPubAfter || !fd.unsaved() {
+		return false
 	}
-	fd.mu.Unlock()
-	errno := fd.publish()
-	fd.mu.Lock()
-	t := &fd.told
-	t.errno, t.at, t.wseq, t.tail, t.size = errno, time.Now(), fd.wseq, len(fd.appendBuf), fd.size
-	fd.mu.Unlock()
-	return errno
+	for o, told := range fd.by {
+		if told && o != who {
+			return true
+		}
+	}
+	return false
 }
+
+// awaitLeaving waits until nobody else than who is leaving. fd.mu held, and released
+// meanwhile.
+func (fd *fileData) awaitLeaving(who any) {
+	for fd.leaving(who) {
+		fd.mu.Unlock()
+		time.Sleep(time.Millisecond)
+		fd.mu.Lock()
+	}
+}
+
+// onlyAsks: a request without an answer is not done any more if it was not yet: its
+// close has failed. fd.mu held.
+func (fd *fileData) onlyAsks() bool { return fd.late || fd.writers == 0 || fd.leaving(nil) }
 
 // publishLate saves what is late, if nobody else has saved the file since. Nothing
 // is out. fd.mu held.
@@ -72,16 +137,19 @@ func (fd *fileData) publishLate() syscall.Errno {
 		}
 		errno := fd.publishOnce()
 		switch {
+		case errno == 0:
+			fd.late = false
 		case errno == syscall.ENOLCK && fd.refused != nil:
 			if errno = fd.dropLocked(); errno == 0 {
 				continue
 			}
 		case errno == syscall.ESTALE:
 			fd.patchStale, fd.staleIn = false, nil
-			return fd.giveUp()
+			return fd.giveUp("another mount has saved it since")
 		}
 		return errno
 	}
+	fd.late = false
 	return 0
 }
 
@@ -97,14 +165,14 @@ func (fd *fileData) stillOurs() syscall.Errno {
 	case errno == syscall.ENOENT && r != nil:
 		return fd.dropGone(r)
 	case errno == 0 && (!fd.have || r.Inode.Ver != fd.ver):
-		return fd.giveUp()
+		return fd.giveUp("another mount has saved it since")
 	}
 	return errno
 }
 
-// giveUp drops what is late: another mount has saved the file since. fd.mu held.
-func (fd *fileData) giveUp() syscall.Errno {
-	fd.c.logf("ino=%d: what its last close could not save is given up: another mount has saved it since", fd.ino)
+// giveUp drops what is unsaved. All of it is late. fd.mu held.
+func (fd *fileData) giveUp(why string) syscall.Errno {
+	fd.c.logf("ino=%d: what its last close could not save is given up: %s", fd.ino, why)
 	fd.late = false
 	fd.nothingUnsaved()
 	fd.have, fd.present, fd.known = false, nil, nil // what the cache holds is no version of it
@@ -115,47 +183,32 @@ func (fd *fileData) giveUp() syscall.Errno {
 	return syscall.ESTALE
 }
 
-// addWriter counts an open for writing, which is counted as an open already, and is
-// not after an error. fd.mu held, and released while metad is asked.
-func (fd *fileData) addWriter() syscall.Errno {
-	if errno := fd.writeAgain(); errno != 0 {
-		fd.dropOpen()
-		return errno
+// settleLate: a program here is about to change the file, or to empty it. What is
+// late is saved before that, or given up. After 0 the caller looks again: others were
+// at the file if this had to wait. fd.mu held.
+func (fd *fileData) settleLate(empties bool) syscall.Errno {
+	errno := fd.waitOut()
+	if errno == 0 && fd.late {
+		errno = fd.resolveUnknown()
 	}
-	fd.writers++
-	return 0
-}
-
-// dropWriter: an open for writing is closed, and has saved what it could. fd.mu held.
-func (fd *fileData) dropWriter() {
-	fd.writers--
-	fd.late = fd.writers == 0 && fd.unsaved()
-}
-
-// writeAgain: a program here is about to change the file. What is late comes before
-// that, or is given up. fd.mu held.
-func (fd *fileData) writeAgain() syscall.Errno {
-	for fd.late {
-		errno := fd.waitOut()
-		if errno == 0 {
-			errno = fd.resolveUnknown()
-		}
-		if errno == 0 && fd.unsaved() {
-			errno = fd.stillOurs()
-		}
-		if errno == 0 || errno == syscall.ESTALE {
-			fd.late = false
-			if err := fd.ensureCurrent(); err != nil {
-				return ioErrno(err)
-			}
-			return 0
-		}
-		if fd.unk == nil || !time.Now().Before(fd.unkFinal) {
-			return errno
-		}
+	if !fd.late {
+		return 0
+	}
+	if errno == 0 && empties && fd.unsaved() {
+		fd.giveUp("the file is emptied")
+		return 0
+	}
+	if errno == 0 {
+		errno = fd.publishLate()
+	}
+	switch {
+	case errno == syscall.ESTALE && !fd.late:
+		return 0
+	case errno != 0 && fd.unk != nil && time.Now().Before(fd.unkFinal):
 		fd.mu.Unlock() // metad may still be at it, and that ends soon
 		time.Sleep(200 * time.Millisecond)
 		fd.mu.Lock()
+		return 0
 	}
-	return 0
+	return errno
 }

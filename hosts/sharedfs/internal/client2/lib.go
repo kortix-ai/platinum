@@ -119,15 +119,13 @@ func (c *Client) LibWriteFile(ino uint64, data []byte, trunc bool) syscall.Errno
 	}
 	err := fd.ensureCurrent()
 	fd.addOpen()
-	if errno := fd.addWriter(); errno != 0 {
-		fd.mu.Unlock()
-		return errno
-	}
+	fd.writers++
 	fd.mu.Unlock()
+	who := new(int) // this open file (fileData.by)
 	defer func() {
 		fd.mu.Lock()
 		fd.dropOpen()
-		fd.dropWriter()
+		fd.dropWriter(who)
 		fd.mu.Unlock()
 		fd.closeIdle()
 	}()
@@ -135,16 +133,16 @@ func (c *Client) LibWriteFile(ino uint64, data []byte, trunc bool) syscall.Errno
 		return syscall.EIO
 	}
 	if trunc {
-		if err := fd.truncate(0); err != nil {
+		if err := fd.truncateBy(who, 0); err != nil {
 			return syscall.EIO
 		}
 	}
 	if len(data) > 0 {
-		if _, err := fd.write(data, 0); err != nil {
+		if _, err := fd.writeBy(who, data, 0); err != nil {
 			return ioErrno(err)
 		}
 	}
-	return fd.publish()
+	return fd.publishClose(who)
 }
 
 func (c *Client) LibRename(p1 uint64, n1 string, p2 uint64, n2 string) syscall.Errno {
@@ -192,23 +190,21 @@ func (c *Client) LibWriteFrom(ino uint64, r io.Reader) (int64, syscall.Errno) {
 	}
 	err := fd.ensureCurrent()
 	fd.addOpen()
-	if errno := fd.addWriter(); errno != 0 {
-		fd.mu.Unlock()
-		return 0, errno
-	}
+	fd.writers++
 	fd.streamed = true
 	fd.mu.Unlock()
+	who := new(int) // this open file (fileData.by)
 	defer func() {
 		fd.mu.Lock()
 		fd.dropOpen()
-		fd.dropWriter()
+		fd.dropWriter(who)
 		fd.mu.Unlock()
 		fd.closeIdle()
 	}()
 	if err != nil {
 		return 0, syscall.EIO
 	}
-	if err := fd.truncate(0); err != nil {
+	if err := fd.truncateBy(who, 0); err != nil {
 		return 0, syscall.EIO
 	}
 	buf := make([]byte, wire2.ChunkSize)
@@ -216,7 +212,7 @@ func (c *Client) LibWriteFrom(ino uint64, r io.Reader) (int64, syscall.Errno) {
 	for {
 		n, rerr := io.ReadFull(r, buf)
 		if n > 0 {
-			if _, err := fd.write(buf[:n], off); err != nil {
+			if _, err := fd.writeBy(who, buf[:n], off); err != nil {
 				return off, ioErrno(err)
 			}
 			off += int64(n)
@@ -229,7 +225,7 @@ func (c *Client) LibWriteFrom(ino uint64, r io.Reader) (int64, syscall.Errno) {
 			return off, syscall.EIO
 		}
 	}
-	return off, fd.publish()
+	return off, fd.publishClose(who)
 }
 
 // LibSetMtime: utimes(2) of the modification time only (unix ns).
