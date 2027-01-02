@@ -1598,6 +1598,10 @@ func (m *Mount) AdoptFor(ctx context.Context, entries []AdoptEntry) error {
 func (m *Mount) adoptLocked(e AdoptEntry) {
 	cur, ok := m.adopt[e.Path]
 	switch {
+	case e.Refused:
+		if ok && cur.Gone && cur.Vid == e.Vid {
+			delete(m.adopt, e.Path)
+		}
 	case ok && sameAdopt(cur, e):
 		if e.PlacedAt > cur.PlacedAt {
 			if e.CtimeNs == 0 {
@@ -1987,7 +1991,8 @@ func (e AdoptEntry) removable(cut int64) bool {
 // carrierWanted reports whether a record placed before cut is still
 // unsettled: no commit has indexed its copy, so if the guest removed it the
 // removal has not been carried. A carrier commit (an empty epoch) looks.
-// Whole-volume mounts only: a sub_path mount's merge takes no removals.
+// Whole-volume mounts only: a sub_path mount's base may be a derived image,
+// not a commit to send again. Its next commit with data carries the removal.
 func (m *Mount) carrierWanted(cut int64) bool {
 	if m.st.SubPath != "" {
 		return false

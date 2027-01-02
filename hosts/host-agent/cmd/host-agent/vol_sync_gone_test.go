@@ -336,7 +336,8 @@ func TestVolSyncRecordsHeadsDeletesFirst(t *testing.T) {
 	if _, _, _, err := volSyncRemoveFiles(ctx, dels, ops, func(context.Context, []vold.AdoptEntry) error { return errors.New("vold down") }, guarded); err == nil || len(seq) != 0 {
 		t.Fatalf("err = %v, steps %v: nothing may be removed unrecorded", err, seq)
 	}
-	a, k, ag, err := volSyncRemoveFiles(ctx, dels, ops, nil, func(context.Context, []volGuardOp) ([]volGuardResult, error) {
+	three := append(ops, volGuardOp{del: true, path: "c", expect: "z"})
+	a, k, ag, err := volSyncRemoveFiles(ctx, dels, three, nil, func(context.Context, []volGuardOp) ([]volGuardResult, error) {
 		return []volGuardResult{{done: true}, {done: false}, {again: true}}, nil
 	})
 	if err != nil || a != 1 || k != 1 || ag != 1 {

@@ -1326,6 +1326,11 @@ func (a *volLogApplier) step(ctx context.Context, s volLogStep) error {
 			return fmt.Errorf("logapply: record removals: %w", err)
 		}
 		res, err := a.g.guarded(ctx, dels)
+		refused := map[string]bool{}
+		for i, r := range res {
+			refused[dels[i].path] = !r.done
+		}
+		volRefused(ctx, func(ctx context.Context, back []vold.AdoptEntry) error { return c.Adopt(ctx, a.mountID, a.gen, back) }, gone, refused)
 		release()
 		if err != nil {
 			return err

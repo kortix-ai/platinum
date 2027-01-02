@@ -480,6 +480,8 @@ type CommitStats struct {
 	// RemovedCopies (IndexResult.Removed) go to the merge job with the
 	// commit: a commit that carries any is never a noop or foreign-only.
 	RemovedCopies []RemovedCopy `json:"removed_copies,omitempty"`
+	// ForeignRemoved (IndexResult.ForeignRemoved) go to the merge job too.
+	ForeignRemoved []string `json:"foreign_removed,omitempty"`
 	// ResubmitOf: this commit is the mount's resubmission of a side commit
 	// whose merge job failed (the first one, through any resubmissions in
 	// between): a copy of the mount's image under a new id, whose entries
@@ -902,6 +904,10 @@ type AdoptEntry struct {
 	// is never adopted as anything, and the drive change log does not send
 	// it back.
 	Gone bool `json:"gone,omitempty"`
+	// Refused, with Gone: the guest answered that it did not remove version Vid,
+	// so the record of that goes again. Whoever removes the path later does it on
+	// this mount's account.
+	Refused bool `json:"refused,omitempty"`
 	// LogAt (unix ms), when set, says the drive change log brought this
 	// change (a copy at Vid, or the removal of Vid), so the mount also keeps
 	// it as a log-applied record (Mount.LogApplied) after the commit settles
@@ -967,6 +973,10 @@ type IndexResult struct {
 	// image no longer holds and the delta does not decide: see RemovedCopy.
 	// Their paths are in Adopted too.
 	Removed []RemovedCopy
+	// ForeignRemoved names the removals in the delta that a sync or the change
+	// log made (AdoptEntry.Gone), as volimg.ForeignRemoved reads them: the merge
+	// does not take them for this mount's own.
+	ForeignRemoved []string
 	// Files are the regular files the commit created or changed, with their
 	// extents: a format 2 commit cuts their data along each file
 	// (ChunkWriter), so the same file stores the same chunks in any image.

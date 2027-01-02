@@ -75,6 +75,9 @@ func dbChanges(job MergeJob, in jobInput) map[string]*dbChange {
 	for _, r := range removedCopies(job.Removed) {
 		out[databaseOf(r.Path)] = &dbChange{} // no write
 	}
+	for p := range in.foreign {
+		out[databaseOf(p)] = &dbChange{}
+	}
 	return out
 }
 

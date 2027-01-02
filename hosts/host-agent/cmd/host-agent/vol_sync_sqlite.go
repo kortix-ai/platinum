@@ -252,9 +252,10 @@ type volSQLiteSrc struct {
 	// drop removes staged files a set will not use.
 	drop func(ctx context.Context, tmps []string) error
 	// record, when set, records the copies with vold before the sets run
-	// (their stat is the staged file's: a rename keeps it), and settled
-	// hears of the staged files the sets renamed or removed. Without it
-	// the copies are returned for the caller to record after.
+	// (their stat is the staged file's: a rename keeps it), and the removal of
+	// a whole database. settled hears of the staged files the sets renamed or
+	// removed. Without record the copies are returned for the caller to record
+	// after.
 	record  func(ctx context.Context, entries []vold.AdoptEntry) error
 	settled func(tmps []string)
 }
@@ -481,6 +482,25 @@ func planSQLiteFiles(ctx context.Context, set *volSQLiteSet, f *volSQLiteFam, l 
 	return stage(0, "MISSING")
 }
 
+// gone are the records of the set's removals when head has removed the whole
+// database f (volSyncRemoveFiles has them for other files). A -wal that goes
+// because head's version has none is no removal of a file: the set brings the
+// database it belongs to.
+func (s *volSQLiteSet) gone(f *volSQLiteFam) (out []vold.AdoptEntry) {
+	if f.h != ([3]*volimg.Entry{}) {
+		return nil
+	}
+	mem := volimg.SQLiteMembers(f.key)
+	for _, a := range s.acts {
+		for i, e := range f.m {
+			if a.rm && a.path == mem[i] && e != nil {
+				out = append(out, vold.AdoptEntry{Path: a.path, Vid: volimg.VidString(e.Vid), Gone: true})
+			}
+		}
+	}
+	return out
+}
+
 // volSQLiteTemplate is e with the size of the file staged for it.
 func volSQLiteTemplate(e *volimg.Entry, size int64) *volimg.Entry {
 	t := *e
@@ -515,6 +535,7 @@ func (g volGuestFS) applySQLite(ctx context.Context, fams []*volSQLiteFam, local
 		swap = g.swapSets
 	}
 	var sets []*volSQLiteSet
+	var gone []vold.AdoptEntry
 	for _, f := range fams {
 		set, k, err := planSQLite(ctx, f, locals, done, src)
 		if err != nil {
@@ -528,6 +549,7 @@ func (g volGuestFS) applySQLite(ctx context.Context, fams []*volSQLiteFam, local
 		}
 		if set != nil {
 			sets = append(sets, set)
+			gone = append(gone, set.gone(f)...)
 		}
 	}
 	// Under a step hold (a sync's), commits are held from the record
@@ -543,7 +565,7 @@ func (g volGuestFS) applySQLite(ctx context.Context, fams []*volSQLiteFam, local
 		defer release()
 	}
 	entries, err := g.statStaged(ctx, sets)
-	if err == nil && src.record != nil && len(entries) > 0 {
+	if entries = append(entries, gone...); err == nil && src.record != nil && len(entries) > 0 {
 		err = src.record(ctx, entries)
 	}
 	if err != nil {
@@ -556,6 +578,15 @@ func (g volGuestFS) applySQLite(ctx context.Context, fams []*volSQLiteFam, local
 	res, err := swap(ctx, sets)
 	if err != nil {
 		return applied, kept, adopt, err
+	}
+	refused := map[string]bool{}
+	for i, set := range sets {
+		for j, a := range set.acts {
+			refused[a.path] = a.rm && !res[i][j].done
+		}
+	}
+	if src.record != nil {
+		volRefused(ctx, src.record, gone, refused)
 	}
 	if src.settled != nil {
 		var tmps []string

@@ -2183,7 +2183,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 	for i := range adoptSent {
 		// A copy placed after the image was taken may not be in it yet: it
 		// decides nothing about a removal here.
-		if !adoptSent[i].removable(e.cut) || st.SubPath != "" {
+		if !adoptSent[i].removable(e.cut) {
 			adoptSent[i].PlacedAt = 0
 		}
 	}
@@ -2998,7 +2998,7 @@ func (m *Mount) commitEpochFinish(ctx context.Context, e *epoch, fin *commitFini
 		stats.UploadedBytes += int64(len(bjob.Blocks)) * BlockSize
 	}
 	stats.DurationMs = time.Since(t0).Milliseconds()
-	stats.RemovedCopies = idx.Removed
+	stats.RemovedCopies, stats.ForeignRemoved = idx.Removed, idx.ForeignRemoved
 	req.Stats = stats
 	var planned CommitResult
 	if fin != nil {
