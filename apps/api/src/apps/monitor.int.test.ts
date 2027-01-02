@@ -254,6 +254,25 @@ describe('health after going live', () => {
     expect(back.error.message).toContain('neither its VM nor its image is left');
     expect((await rig.app(a.id)).current_sandbox_id).toBe(v2.sandbox_id);
 
+    // A control plane from before this refusal took the rollback off the queue: nothing built yet, a build that runs, one that is done.
+    await rig.settled(a.id);
+    for (const [status, step, template] of [['building', 'running', null], ['building', 'running', 'building'], ['building', 'running', 'ready'], ['booting', 'done', 'ready']] as const) {
+      await pg`UPDATE templates SET state = 'ready' WHERE id = ${v1.template_id}`;
+      worker.TUNING.perProcess = 0;
+      const { id } = (await rig.call('POST', `/${a.id}/rollback`, { to_release: 1 })).body.deployment, made = template && `tpl_again${id.slice(-8)}`;
+      await loseImage(v1);
+      if (made) await pg`INSERT INTO templates SELECT (jsonb_populate_record(t, ${pg.json({ id: made, name: made, slug: made, state: template })})).* FROM templates t WHERE id = ${v1.template_id}`;
+      await pg`UPDATE app_deployments SET status = ${status}, started_at = now(), template_id = ${made}, run_at = now(),
+        steps = (SELECT jsonb_agg(CASE WHEN s->>'name' = 'build' THEN s || ${pg.json({ status: step })} ELSE s END) FROM jsonb_array_elements(steps) s) WHERE id = ${id}`;
+      worker.TUNING.perProcess = perProcess; worker.kickApps();
+      const taken = await rig.ended(id);
+      expect([status, template, taken.status, taken.error?.code]).toEqual([status, template, 'failed', 'build_failed']);
+      expect(taken.error.message).toContain('neither its VM nor its image is left');
+      await rig.settled(a.id);
+      // What was built for it is given back.
+      expect([(await rig.app(a.id)).current_sandbox_id, rig.built.size, made && (await pg`SELECT state FROM templates WHERE id = ${made}`)[0]?.state]).toEqual([v2.sandbox_id, 0, made && 'deprecated']);
+    }
+
     // What serves loses both: neither the monitor, a restart nor a start builds it.
     const v4 = await rig.ended(await rig.deploy(a.id, 'web:2'));
     await rig.settled(a.id);

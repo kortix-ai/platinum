@@ -346,6 +346,9 @@ async function step(c: Claim): Promise<Next> {
     if (c.d.releaseSandboxId && await endReleaseCmd(c)) await c.write({ releaseSandboxId: null });
     return 5000;
   }
+  // A control plane from before the refusal in begin took it off the queue to build it again.
+  const build = stepOf(c.d, 'build')?.status;
+  if (c.d.restoreOf && (ACTIVE as string[]).includes(c.d.status) && !c.d.switchingAt && (build === 'running' || build === 'done') && builtAgainDiffers(c.d, app)) return refuseRestore(c, app);
   switch (c.d.status) {
     case 'queued': return begin(c, app);
     case 'building': return c.d.source.kind === 'static' || c.d.siteId ? unpack(c, app, c.d.source) : build(c, app);
@@ -363,13 +366,24 @@ async function ended(c: Claim, app: AppRow, rest: (c: Claim, app: AppRow) => Pro
   return told ? next : Math.min(next ?? TUNING.tellAgainMs, TUNING.tellAgainMs);
 }
 
+/** End a restore that would have to build its image again though that could bring other code (deploys.ts builtAgainDiffers). */
+async function refuseRestore(c: Claim, app: AppRow): Promise<Next> {
+  const why = { code: releaseConfig(c.d, app).release_cmd?.length ? 'release_failed' as const : 'build_failed' as const, message: new RestoreRefused().message };
+  // One whose build runs already, whether or not that was written down.
+  const id = stepOf(c.d, 'build')?.status !== 'running' ? null : c.d.templateId ?? await on.findBuild(app, c.d);
+  if (!id) return end(c, 'failed', why);
+  lastLook.delete(c.d.id);
+  await on.stopBuild(c.d, id);
+  return end(c, 'failed', why, closeBuild(c.d, id, (await on.buildState(id)).logs, await buildSecrets(c.d, id)));
+}
+
 /** Take the release off the queue, at the first step it needs. */
 async function begin(c: Claim, app: AppRow): Promise<Next> {
   const site = isSite(c.d.source);
   const ready = site ? null : await reusableTemplate(c.d, app);
   // Its image went after the restore was queued (deploys.ts mustNotRestore), or a control plane from before that queued it to be built again.
   if (c.d.restoreOf && !c.d.sandboxId && !ready && builtAgainDiffers(c.d, app)) {
-    return end(c, 'failed', { code: releaseConfig(c.d, app).release_cmd?.length ? 'release_failed' : 'build_failed', message: new RestoreRefused().message });
+    return refuseRestore(c, app);
   }
   return db.transaction(async (tx) => {
     await lockApp(tx, app.id);
