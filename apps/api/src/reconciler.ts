@@ -5505,10 +5505,14 @@ export async function reconcileStuckTransitions(sandboxId?: string): Promise<voi
       }
       console.warn(`[reconciler] ${why} ${id}: capacity released, host artifacts KEPT (row has data) — no sandbox.delete`);
     };
-    const redriveStop = (why: string) => ifUnchanged(row, async (tx) => {
-      if (row.host_id) await enqueueHostCommand({ hostId: row.host_id, sandboxId: id, op: 'sandbox.stop', payload: { sandboxId: id } }, tx);
+    const redriveStop = async (why: string) => {
+      const queued = await ifUnchanged(row, async (tx) => {
+        if (row.host_id) await enqueueHostCommand({ hostId: row.host_id, sandboxId: id, op: 'sandbox.stop', payload: { sandboxId: id } }, tx);
+      });
+      if (!queued) return;
+      if (row.host_id) wakeHost(row.host_id);
       console.log(`[reconciler] stuck stopping (${why}) → re-enqueued stop: ${id}`);
-    });
+    };
     // THE 2026-08-12 DELETION. `latest` is the most recent lifecycle command by
     // created_at — which is NOT the command driving this row's state, and the
     // whole pass then reasons as if it were.
@@ -5581,7 +5585,9 @@ export async function reconcileStuckTransitions(sandboxId?: string): Promise<voi
         await tx.execute(sql`UPDATE ${sandboxes} SET state='failed-start', error_message=COALESCE(error_message, ${msg}), stopped_at=COALESCE(stopped_at, NOW()) WHERE id=${id}`);
         await releaseAndMaybeReap(tx, 'failed start cmd');
       });
-      if (failed) console.log(`[reconciler] ${row.state} w/ failed cmd (${row.cmd_status}) → failed-start (release capacity): ${id}`);
+      if (!failed) continue;
+      if (row.host_id) wakeHost(row.host_id);   // its delete, if one was queued
+      console.log(`[reconciler] ${row.state} w/ failed cmd (${row.cmd_status}) → failed-start (release capacity): ${id}`);
       continue;
     }
     let ping: PingResult = await pingInvm(id, 5000).catch(() => 'host-unreachable' as PingResult);
@@ -5612,7 +5618,7 @@ export async function reconcileStuckTransitions(sandboxId?: string): Promise<voi
       } else {
         let conv: any;
         if (!await ifUnchanged(row, async (tx) => {
-          [conv] = await tx.execute(sql`UPDATE ${sandboxes} SET state='stopped', stopped_at=NOW() WHERE id=${id} RETURNING stopped_at`) as any[];
+          [conv] = await tx.execute(sql`UPDATE ${sandboxes} SET state='stopped', stopped_at=NOW() WHERE id=${id} AND state='stopping' RETURNING stopped_at`) as any[];
           // With the transition, and only for it: a stop the host finished first gave this room back itself.
           if (row.host_id) await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
         })) continue;
@@ -5666,7 +5672,9 @@ export async function reconcileStuckTransitions(sandboxId?: string): Promise<voi
           await tx.execute(sql`UPDATE ${sandboxes} SET state='failed-start', error_message=COALESCE(error_message, ${msg}), stopped_at=COALESCE(stopped_at, NOW()) WHERE id=${id}`);
           await releaseAndMaybeReap(tx, 'stuck start, guest dead');
         });
-        if (failed) console.log(`[reconciler] stuck ${row.state} (guest dead) → failed-start: ${id}`);
+        if (!failed) continue;
+        if (row.host_id) wakeHost(row.host_id);
+        console.log(`[reconciler] stuck ${row.state} (guest dead) → failed-start: ${id}`);
       }
     }
   }
