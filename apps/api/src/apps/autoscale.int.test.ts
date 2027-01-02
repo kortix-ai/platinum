@@ -314,6 +314,54 @@ dbTest('a VM whose CPU nobody reports: the others still bring one more, none is 
 const patch = (id: string, body: Record<string, unknown>) => rig.call('PATCH', `/${id}`, body);
 const view = async (id: string) => (await rig.call('GET', `/${id}`)).body;
 
+dbTest('a minute in which one of its VMs says nothing of its CPU is kept as such, and no VM goes for it', async () => {
+  const a = await rig.create('web:1', 'v1', { autoscale: { min: 1, max: 3 }, replicas: 2 });
+  expect((await rig.ended(a.d)).status).toBe('live');
+  await rig.settled(a.id);
+  await cpu(a.id, 5);
+  const [one] = await pg`SELECT sandbox_id AS id FROM app_vms WHERE app_id = ${a.id} ORDER BY id`;
+  await pg`UPDATE sandboxes SET metadata = metadata - 'res' WHERE id = ${one!.id}`;
+  await pg`UPDATE app_runtime SET metrics = '[]' WHERE app_id = ${a.id}`;
+  await monitorPass();
+  const kept = (await pg`SELECT metrics->-1 AS p FROM app_runtime WHERE app_id = ${a.id}`)[0]!.p;
+  expect([kept.cpu_pct, kept.cpu_missing]).toEqual([5, 1]);
+  // Ten such minutes, and now both are heard of again.
+  await quiet(a.id, 5, 1);
+  await pg`UPDATE app_runtime SET metrics = (SELECT jsonb_agg(p || '{"cpu_missing": 1}') FROM jsonb_array_elements(metrics) p) WHERE app_id = ${a.id}`;
+  await cpu(a.id, 5); await monitorPass();
+  expect(await wants(a.id)).toBe(2);
+  await quiet(a.id, 5, 2); await monitorPass();
+  expect(await wants(a.id)).toBe(1);
+  await remove(a.id);
+});
+
+for (const how of ['the load', 'its owner']) dbTest(`a spending limit that is reached after ${how} asked for more: the app says that it waits, keeps its range, and gets them once more may be spent`, async () => {
+  const worker = await import('./worker'), limits = await import('../spendLimits'), a = await live(), { roomMs } = worker.TUNING;
+  let set = false;
+  worker.TUNING.roomMs = 100;
+  worker.__setAppsPauseForTests(async (at) => {
+    if (at !== 'vm:asked' || set) return;
+    set = true;
+    await pg`INSERT INTO billing_events (id, org_id, sandbox_id, event_type, size_class, quantity, unit_price_micros, ts) VALUES (${`bill_scale_${a.id}`}, ${rig.org}, ${`sbx_scale_${a.id}`}, 'sandbox.uptime', 'cpu', 50000, 1, now())`;
+    await limits.setUsageLimits(rig.org, 1_000, null);
+  });
+  const lift = async () => { await limits.setUsageLimits(rig.org, null, null); await pg`DELETE FROM billing_events WHERE id = ${`bill_scale_${a.id}`}`; };
+  try {
+    if (how === 'the load') { await cpu(a.id, 92); await monitorPass(); } else expect((await patch(a.id, { autoscale: { ...RANGE, min: 2 } })).status).toBe(200);
+    const waits = () => rig.until('it to say that it waits', async () => { await monitorPass(); return (await view(a.id)).autoscale_waits?.includes('usage limit reached'); });
+    await waits();
+    // For longer than they would have had to come.
+    await pg`UPDATE app_runtime SET autoscale = jsonb_set(autoscale, '{adding}', '"2026-01-01T00:00:00.000Z"') WHERE app_id = ${a.id}`;
+    await waits();
+    expect([await wants(a.id), await serving(a.id), (await view(a.id)).autoscale.max, (await rig.vms()).length]).toEqual([2, 1, 4, 1]);
+    await lift();
+    await rig.until('two VMs', async () => { await monitorPass(); return await serving(a.id) === 2; });
+    await rig.until('it to say nothing more', async () => { await monitorPass(); return (await view(a.id)).autoscale_waits === null; });
+    expect(await wants(a.id)).toBe(2);
+  } finally { worker.__setAppsPauseForTests(null); worker.TUNING.roomMs = roomMs; await lift(); }
+  await remove(a.id);
+});
+
 dbTest('its owner sets a range: at once within it, no release, and what the platform did with it is there to read', async () => {
   const a = await rig.create('web:1', 'v1', { autoscale: { min: 2, max: 4 } });
   expect((await rig.ended(a.d)).status).toBe('live');

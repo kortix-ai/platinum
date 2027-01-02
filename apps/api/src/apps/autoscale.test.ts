@@ -42,6 +42,9 @@ describe('one decision', () => {
     expect(to({ cpu: 10, points: calm(10, 2, SCALE.calmPoints - 1) })).toBeNull();
     // 2 x 29 = 58 under 0.85 x 70 = 59.5; 2 x 30 = 60 over it. One minute in ten is enough.
     expect([to({ cpu: 10, points: calm(29, 2) }), to({ cpu: 10, points: [...calm(10, 2, 9), ...calm(30, 2, 1)] })]).toEqual([1, null]);
+    // Minutes in which one VM was not heard of do not count as calm, and one that was busy all the same does.
+    const part = (pct: number, n: number) => calm(pct, 1, n).map((p) => ({ ...p, cpu_missing: 1 }));
+    expect([to({ cpu: 10, points: [...calm(10, 2, 7), ...part(10, 3)] }), to({ cpu: 10, points: [...calm(10, 2, 8), ...part(10, 2)] }), to({ cpu: 10, points: [...calm(10, 2, 9), ...part(65, 1)] })]).toEqual([null, 1, null]);
     expect(to({ cpu: 1, points: calm(1, 2), rule: { min: 2, max: 5, cpu: 70 } })).toBeNull();
   });
   test('not down within ten minutes of a step up, nor within two of a step down', () => {
