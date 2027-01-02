@@ -427,9 +427,6 @@ dbTest('a mount a move has off can be detached once it is back, and stays gone t
     await pg`UPDATE volume_mounts SET state = 'unmounted', unmounted_at = now() WHERE id = ${id}`;
     expect([await detach(sbx), await detach(sbx, id)], `${back}, off`).toEqual(refused);
     expect(await detach(await sandbox()), back).toEqual([404, 'mount_not_found']);
-    // Another volume mounted there meanwhile is detached as ever.
-    expect((await attach(sbx, { volume: (await blockVolume()).name })).status, back).toBe(201);
-    expect(await detach(sbx), back).toEqual([200, undefined]);
 
     // Back: attached, waiting for a sandbox that took the volume meanwhile, or for the next start of its own.
     if (back === 'pending') await db.transaction((await oneWriter(vol, 'exclusive')).create);
@@ -454,6 +451,47 @@ dbTest('a mount a move has off can be detached once it is back, and stays gone t
     await recoverVolumeMoves();
     expect([(await liveRows(sbx)).length, (await liveRows(starting)).length, (await journalOf(vol)).length], back).toEqual([0, 1, 0]);
   }
+}, 60_000);
+
+dbTest('a mount a move has off keeps its path: an attach there is asked to retry, and one over a mount that waits ends that one for good', async () => {
+  const { recoverVolumeMoves } = await import('../vol/driveToShared');
+  const { db } = await import('../db/client');
+  const asked = async (sbx: string, path: string, body: Record<string, unknown>) => {
+    const res = await post(`/v1/sandboxes/${sbx}/volumes/${encodeURIComponent(path)}`, body);
+    return [res.status, ((await res.json()) as any).code ?? undefined];
+  };
+  const names = async (sbx: string) => (await mountsOf(sbx)).map((m) => `${m.mount_path} ${m.volume_name} ${m.state}`).sort();
+  const [vol, taken, other] = [await blockVolume(), await blockVolume(), await blockVolume()];
+  const [sbx, waits, starting, later] = [await sandbox(), await sandbox(), await sandbox('starting'), await sandbox('starting')];
+  await db.transaction((await oneWriter(taken, 'exclusive')).create);
+  await movedOff(taken, [waits, later]);
+
+  // Off, the first time since the attach asked for its sandbox's lock: its path and one below it, for another volume and for its own.
+  let first!: Promise<any>;
+  await pg.begin(async (tx: any) => {
+    await tx`SELECT 1 FROM sandboxes WHERE id = ${sbx} FOR UPDATE`;
+    first = asked(sbx, '/data', { volume: other.name });
+    await rowWaiter();
+    await movedOff(vol, [sbx, starting]);
+  });
+  expect(await first).toEqual([503, 'volume_converting']);
+  for (const [path, body] of [['/data/sub', { volume: other.name }], ['/data', { volume: vol.name }], ['/data', { volume: other.name, required: false }]] as const) {
+    expect(await asked(sbx, path, body), `${path} ${JSON.stringify(body)}`).toEqual([503, 'volume_converting']);
+  }
+  expect(await asked(sbx, '/else', { volume: other.name })).toEqual([201, undefined]);
+  expect(await asked(await sandbox(), '/data', { volume: other.name })).toEqual([201, undefined]);
+
+  // Back, while both moves still wait for another sandbox: as with any mount.
+  await recoverVolumeMoves();
+  expect(await names(sbx)).toEqual([`/data ${vol.name} mounted`, `/else ${other.name} mounted`]);
+  expect(await asked(sbx, '/data', { volume: other.name })).toEqual([409, 'path_exists']);
+  expect(await asked(sbx, '/data', { volume: vol.name })).toEqual([200, undefined]);
+  expect(await names(waits)).toEqual([`/data ${taken.name} pending`]);
+  expect(await asked(waits, '/data', { volume: other.name })).toEqual([201, undefined]);
+  await pg`UPDATE sandboxes SET state = 'running' WHERE id IN ${pg([starting, later])}`;
+  await recoverVolumeMoves();
+  expect(await names(waits)).toEqual([`/data ${other.name} mounted`]);
+  expect([...await journalOf(vol), ...await journalOf(taken)]).toHaveLength(0);
 }, 60_000);
 
 dbTest('a mount detached while a pass of its move waits for another sandbox is not put back by that pass', async () => {

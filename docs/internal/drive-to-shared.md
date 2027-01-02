@@ -74,8 +74,9 @@ lists the shared commits made since the flip and then the drive's block commits,
    drive is worse than a drive not moved.
 
 While a mount is off, a detach of it answers 503 `volume_converting` (retryable): ended there, it
-would come back. Once it is back, the detach also takes it off the journal (`leaveMove`), so no
-later pass of the same move puts it back again.
+would come back. So does an attach at its path: with another mount there it could not be put back.
+Once it is back, the detach also takes it off the journal (`leaveMove`), so no later pass of the
+same move puts it back again; an attach that takes the path of one that waits does so too.
 
 The writers' pause is step 4 to step 7's answer. During it a write fails (`EPERM`, retried by a
 well-behaved writer); none is silently lost.
