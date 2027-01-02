@@ -1,17 +1,19 @@
 // Computer use's contract: what each action makes the guest run, what is refused
 // before anything runs, and how the guest's answer reads back.
 import { test, expect } from 'bun:test';
-import { existsSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
-  ComputerActionBody, ComputerInputError, GUEST_SCRIPT, parseKeyCombos, parseReply, planAction, planScreenshot,
+  ComputerActionBody, ComputerInputError, GUEST_SCRIPT, imageTooLarge, parseKeyCombos, parseReply, planAction, planScreenshot,
   EXIT_ACTION_FAILED, EXIT_NO_DISPLAY, EXIT_NO_TOOLS, EXIT_SCREENSHOT_FAILED, MAX_TYPE_CHARS,
   type ComputerAction,
 } from './actions';
 import { runtimeRefusal } from '../runtimeGate';
 import { sealedRouteFor } from '../browsers/sealedSandbox';
 
-/** The xdotool argv of a plan (after sh -c SCRIPT $0 mode settle). */
-const xargs = (b: ComputerAction) => planAction(ComputerActionBody.parse(b)).argv.slice(6);
+/** The xdotool argv of a plan (after sh -c SCRIPT $0 mode settle releases). */
+const xargs = (b: ComputerAction) => planAction(ComputerActionBody.parse(b)).argv.slice(7);
 const head = (b: ComputerAction) => planAction(ComputerActionBody.parse(b)).argv.slice(0, 6);
 
 test('every plan is the one fixed script, its $0, the reply mode and the settle time', () => {
@@ -21,7 +23,12 @@ test('every plan is the one fixed script, its $0, the reply mode and the settle 
   expect(settle).toBe('0.300');
   expect(head({ action: 'left_click', coordinate: [10, 20], screenshot: false })[4]).toBe('pos');
   expect(head({ action: 'cursor_position' }).slice(4)).toEqual(['pos', '0.000']);
-  expect(planScreenshot().argv.slice(4)).toEqual(['shot', '0.000']);
+  const releases = (b: ComputerAction) => planAction(b).argv[6];
+  expect(releases({ action: 'left_click', text: 'ctrl' })).toBe('mouseup 1 keyup ctrl');
+  expect(releases({ action: 'hold_key', text: 'a shift+b', duration: 1 })).toBe('keyup shift+b keyup a');
+  expect(releases({ action: 'key', text: 'ctrl+l Tab' })).toBe('keyup ctrl+l keyup Tab');
+  for (const action of ['left_mouse_down', 'screenshot', 'cursor_position'] as const) expect(releases({ action })).toBe('');
+  expect(planScreenshot().argv.slice(4)).toEqual(['shot', '0.000', '']);
   expect(head({ action: 'wait', duration: 1.5 }).slice(4)).toEqual(['shot', '1.500']);
 });
 
@@ -48,6 +55,7 @@ test('each action maps onto xdotool commands', () => {
   expect(xargs({ action: 'key', text: 'ctrl+l' })).toEqual(['key', '--delay', '20', 'ctrl+l']);
   expect(xargs({ action: 'key', text: 'Enter cmd+a  Page_Down' })).toEqual(['key', '--delay', '20', 'Return', 'super+a', 'Page_Down']);
   expect(xargs({ action: 'hold_key', text: 'shift', duration: 1 })).toEqual(['keydown', 'shift', 'sleep', '1.000', 'keyup', 'shift']);
+  expect(xargs({ action: 'hold_key', text: 'a b', duration: 1 })).toEqual(['keydown', 'a', 'keydown', 'b', 'sleep', '1.000', 'keyup', 'b', 'keyup', 'a']);
   expect(xargs({ action: 'type', text: 'hello world' })).toEqual(['type', '--delay', '12', '--', 'hello world']);
   expect(xargs({ action: 'cursor_position' })).toEqual([]);
   expect(xargs({ action: 'wait', duration: 2 })).toEqual([]);
@@ -87,6 +95,12 @@ test('bad input is refused before anything runs', () => {
   refused({ action: 'key', text: 'ctrl+' }, /not a key combination/);
   refused({ action: 'key', text: 'ctrl+;' }, /not a key combination/);
   refused({ action: 'key', text: 'a$(id)' }, /not a key combination/);
+  // Names of xdotool's own commands, in any case, and names it would skip without a word.
+  for (const k of ['sleep', 'exec', 'Exec', 'CLICK', 'search', 'type', 'windowkill', 'a exec id', 'a+sleep', 'Retrun', 'constructor']) {
+    refused({ action: 'key', text: k }, /not a key combination/);
+    refused({ action: 'hold_key', text: k, duration: 1 }, /not a key combination/);
+  }
+  refused({ action: 'left_click', text: 'exec' }, /not a modifier list/);
   refused({ action: 'key', text: Array(17).fill('a').join(' ') }, /at most 16/);
   refused({ action: 'hold_key', text: 'a' }, /duration is required/);
   refused({ action: 'hold_key', text: 'a', duration: 31 }, /./);
@@ -157,6 +171,52 @@ test('an input with no proof that it was done says so, a refused one does not', 
     expect(text(parseReply('shot', false, r))).not.toContain('may have been done');
   }
   expect(text(parseReply('shot', true, { ok: false, exit_code: EXIT_ACTION_FAILED }))).not.toContain('may have been done');
+});
+
+test('key names: any case of a known one, the families, and nothing else', () => {
+  expect(parseKeyCombos('page_down f5 KP_Enter XF86AudioMute U20AC CTRL+Shift+T')).toEqual(['Page_Down', 'F5', 'KP_Enter', 'XF86AudioMute', 'U20AC', 'ctrl+shift+T']);
+});
+
+test('an image too big for the reply: the input was done, a screenshot alone is an error', () => {
+  const pos = parseReply('pos', false, { ok: true, exit_code: 0, stdout: 'X=3\nY=4\n' });
+  expect(imageTooLarge(true, pos)).toEqual({ ok: true, reply: { cursor: { x: 3, y: 4 }, screenshot_error: expect.any(String) } });
+  expect(imageTooLarge(true, null)).toMatchObject({ ok: false, error: expect.stringContaining('do not repeat') });
+  expect(imageTooLarge(false, null)).toMatchObject({ ok: false, status: 502, code: 'screenshot_failed' });
+});
+
+// The real script with a stand-in xdotool that writes down what it was asked.
+test.skipIf(!Bun.which('setsid'))('keys do not stay down when xdotool fails, or when the script is killed', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'pt-cu-'));
+  const srv = Bun.listen({ unix: join(dir, 'X1'), socket: { data() {} } });
+  try {
+    mkdirSync(join(dir, 'bin')); mkdirSync(join(dir, 'tmp'));
+    const log = join(dir, 'log'), asked = () => (existsSync(log) ? readFileSync(log, 'utf8').trim().split('\n') : []);
+    writeFileSync(join(dir, 'bin', 'xdotool'), `#!/bin/sh\necho "$*" >>'${log}'\ncase "$*" in keydown*XF86Hang*) sleep 30;; keydown*XF86Fail*) exit 1;; esac\n`);
+    writeFileSync(join(dir, 'bin', 'scrot'), '#!/bin/sh\n');
+    for (const f of ['xdotool', 'scrot']) chmodSync(join(dir, 'bin', f), 0o755);
+    const run = (text: string) => {
+      const argv = planAction({ action: 'hold_key', text, duration: 1, screenshot: false }).argv;
+      argv[2] = argv[2]!.replaceAll('/tmp/.X11-unix', dir);
+      return Bun.spawn(['setsid', ...argv], { env: { ...process.env, PATH: `${dir}/bin:${process.env.PATH}`, TMPDIR: join(dir, 'tmp') }, stdout: 'ignore', stderr: 'ignore' });
+    };
+    const until = async (ok: () => boolean) => { for (let i = 0; i < 100 && !ok(); i++) await Bun.sleep(50); expect(ok()).toBe(true); };
+
+    expect(await run('ctrl+a XF86Fail').exited).toBe(EXIT_ACTION_FAILED);
+    expect(asked()).toEqual(expect.arrayContaining(['keyup XF86Fail', 'keyup ctrl+a']));
+    await until(() => readdirSync(join(dir, 'tmp')).length === 0);
+
+    rmSync(log);
+    const p = run('ctrl+a XF86Hang');
+    await until(() => asked().length === 1);
+    process.kill(-p.pid, 'SIGKILL');   // what the guest agent does on a timeout
+    await until(() => asked().includes('keyup ctrl+a') && asked().includes('keyup XF86Hang'));
+
+    await until(() => readdirSync(join(dir, 'tmp')).length === 0);
+    rmSync(log);
+    expect(await run('ctrl+a').exited).toBe(0);
+    await Bun.sleep(300);
+    expect(asked().filter((l) => l.startsWith('keyup'))).toEqual([]);   // done well: nothing is lifted a second time
+  } finally { srv.stop(true); rmSync(dir, { recursive: true, force: true }); }
 });
 
 test('a machine with no X display :1 gets exit 90 from the real script', () => {

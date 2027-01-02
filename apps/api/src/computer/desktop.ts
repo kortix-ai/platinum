@@ -64,7 +64,7 @@ as_user() { setpriv --reuid=$U --regid=$U --init-groups env HOME=/home/$U USER=$
 wait_x() { until [ -S $X/X${X_N} ]; do sleep 0.1; done; }
 mkdir -p -m 1777 $X && rm -rf ${DESKTOP_RUN_DIR} && mkdir -p -m 755 ${DESKTOP_RUN_DIR}
 (while :; do
-  rm -f $X/X${X_N} /tmp/.X${X_N}-lock
+  rm -f ${DESKTOP_READY} $X/X${X_N} /tmp/.X${X_N}-lock
   as_user Xtigervnc ${DESKTOP_DISPLAY} -geometry \${W}x\${H} -depth 24 -dpi 96 -ac -nolisten tcp -rfbport -1 -SecurityTypes None -desktop desktop
   echo "[pt-desktop] the display server exited ($?); starting it again"; sleep 1
 done) &
@@ -80,10 +80,13 @@ done) &
 wait_x && echo "[pt-desktop] display ${DESKTOP_DISPLAY} up at \${W}x\${H}"
 # Ready once the window manager answers and the taskbar is mapped, plus a second for
 # the taskbar's launchers: computer/actions.ts waits for this mark before any action.
-n=0
+# A new display server takes the mark away, and it is set again for that one.
+while :; do
+wait_x; n=0
 until { as_user xprop -root _NET_SUPPORTING_WM_CHECK 2>/dev/null | grep -q 'window id'; } && as_user xdotool search --onlyvisible --class tint2 >/dev/null 2>&1 || [ $n -ge 300 ]; do sleep 0.1; n=$((n + 1)); done
 sleep 1; : >${DESKTOP_READY}; echo "[pt-desktop] ready"
-wait
+while [ -f ${DESKTOP_READY} ]; do sleep 2; done
+done
 `;
 
 const b64 = (s: string) => Buffer.from(s).toString('base64');

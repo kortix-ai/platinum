@@ -228,7 +228,7 @@ import {
   denySecretsMutation, type AttachSpec, type ResolvedAttach,
 } from './sandboxSecrets';
 import { sandboxAgentRoute } from './sandboxAgent';
-import { ComputerActionBody, ComputerInputError, ComputerScreenshotBody, parseReply, planAction, planScreenshot, type ComputerPlan } from '../computer/actions';
+import { ComputerActionBody, ComputerInputError, ComputerScreenshotBody, imageTooLarge, parseReply, planAction, planScreenshot, type ComputerOutcome, type ComputerPlan } from '../computer/actions';
 import { SecretInputError } from './secrets';
 import { expandForCreate as expandProfileForCreate } from '../agentProfiles/service';
 import { deliverChatgptLogins } from '../agentProfiles/chatgpt/deliver';
@@ -4770,8 +4770,17 @@ async function computerCall(c: any, which: 'action' | 'screenshot'): Promise<Res
   const t = await loadProcTarget(c);
   if (t instanceof Response) return t;
   const started = performance.now();
-  const r = await execInvmRetry(t.id, plan.argv, plan.timeoutMs);
-  const out = parseReply(plan.mode, plan.input, r);
+  let out: ComputerOutcome;
+  try {
+    out = parseReply(plan.mode, plan.input, await execInvmRetry(t.id, plan.argv, plan.timeoutMs));
+  } catch (e) {
+    if (!isRpcReplyTooLarge(e)) throw e;
+    // The script ran to its end and its PNG does not fit in one reply. Nothing of the reply
+    // is left, so the pointer is asked for again: an input that was done must not read as an error.
+    const pos = planAction({ action: 'cursor_position' });
+    const after = plan.input ? await execInvmRetry(t.id, pos.argv, pos.timeoutMs) : null;
+    out = imageTooLarge(plan.input, after && parseReply(pos.mode, false, after));
+  }
   fireForget('audit', audit(t.auth, 'sandbox.computer', t.id, c, { action, ok: out.ok }));
   if (!out.ok) return err(c, out.status, out.code, out.error);
   return c.json({ action, ...out.reply, duration_ms: Math.round(performance.now() - started) });

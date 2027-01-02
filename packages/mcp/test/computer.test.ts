@@ -44,6 +44,19 @@ describe('computer tools', () => {
     await close();
   });
 
+  it('computer_screenshot is a read: it does not start a stopped sandbox', async () => {
+    const m = routeMock([
+      { method: 'POST', path: '/v1/sandboxes/sbx_s/computer/screenshot', respond: () => ({ status: 409, json: { error: 'not running', code: 'sandbox_not_running' } }) },
+      { method: 'GET', path: '/v1/sandboxes/sbx_s', respond: () => ({ json: { id: 'sbx_s', state: 'stopped' } }) },
+    ]);
+    const { client, close } = await connectServer(pt(m.fetch), { permissions: ALL_PERMISSIONS });
+    const res = await callTool(client, 'computer_screenshot', { sandbox_id: 'sbx_s' });
+    expect(res.isError).toBe(true);
+    expect(res.text).toContain('Read tools do not start sandboxes');
+    expect(m.calls.filter((c) => c.method === 'POST')).toHaveLength(1);
+    await close();
+  });
+
   it('a sandbox with no desktop is a tool error naming the template', async () => {
     const m = routeMock([{ method: 'POST', path: '/v1/sandboxes/sbx_b/computer/action', respond: () => ({
       status: 409, json: { error: 'this sandbox has no desktop to drive (no X display :1). Create it from the pt-desktop template', code: 'desktop_unavailable' } }) }]);

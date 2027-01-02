@@ -631,7 +631,7 @@ export function buildServer(client: Platinum, opts: BuildServerOpts = {}): McpSe
     const notes: string[] = [];
     try {
       const { id } = await resolveSandbox(sandbox_id, 'net', notes);
-      const { id: ranOn, value } = await withRecovery(id, true, true, notes,
+      const { id: ranOn, value } = await withRecovery(id, true, false, notes,
         (sbx) => sbx.computer.screenshot({ signal: extra.signal }));
       return computerResult(ranOn, notes, value);
     } catch (e) {

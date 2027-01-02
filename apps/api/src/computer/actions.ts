@@ -95,48 +95,58 @@ export interface ComputerPlan {
 
 // ── keys ────────────────────────────────────────────────────────────────────
 
-/** One combination: keysym names joined by '+' ("ctrl+shift+t", "Return", "KP_Enter",
- *  "a", "F5", "XF86AudioMute"). Letters, digits and '_' only in a name, which every X
- *  keysym name is; punctuation keys go by their names ("minus", "slash", "comma"). */
-const KEYSYM = /^[A-Za-z0-9_]{1,40}$/;
+/**
+ * Every key name that is accepted. A list and not a pattern: xdotool ends a key
+ * command at any argument that is the name of one of its commands, in any case, so a
+ * key called "exec" or "Sleep" would run that command. It also skips a name it does not
+ * know and says nothing, so a typo would look like a key that was pressed.
+ */
+const KEY_NAMES = new Map<string, string>([
+  'shift ctrl alt super',
+  'Return Escape BackSpace Delete Tab space Insert Home End Page_Up Page_Down Prior Next Up Down Left Right Begin',
+  'Pause Break Print Sys_Req Scroll_Lock Num_Lock Caps_Lock Menu Help Undo Redo Find Cancel Clear Linefeed Select Execute Multi_key Mode_switch ISO_Left_Tab ISO_Level3_Shift',
+  'Shift_L Shift_R Control_L Control_R Alt_L Alt_R Super_L Super_R Meta_L Meta_R Hyper_L Hyper_R',
+  'exclam at numbersign dollar percent asciicircum ampersand asterisk parenleft parenright minus underscore equal plus',
+  'bracketleft bracketright braceleft braceright backslash bar semicolon colon apostrophe quoteright quotedbl comma period less greater slash question grave quoteleft asciitilde',
+  'sterling EuroSign yen cent section degree plusminus mu onehalf',
+].flatMap((l) => l.split(' ')).map((k) => [k.toLowerCase(), k]));
+/** Names models commonly send that xdotool spells differently. */
+const KEY_ALIASES: Record<string, string> = {
+  enter: 'Return', esc: 'Escape', del: 'Delete', pageup: 'Page_Up', pagedown: 'Page_Down',
+  arrowup: 'Up', arrowdown: 'Down', arrowleft: 'Left', arrowright: 'Right',
+  control: 'ctrl', cmd: 'super', command: 'super', win: 'super', meta: 'super', option: 'alt',
+};
+/** The families too long to list. None of xdotool's commands has one of these forms. */
+const KEY_FAMILY = /^(?:[A-Za-z0-9]|[Ff](?:[1-9]|[12][0-9]|3[0-5])|KP_[A-Za-z0-9_]{1,20}|XF86[A-Za-z0-9_]{1,30}|U[0-9A-Fa-f]{4,6})$/;
+/** The name as xdotool spells it, or undefined for one that is not a key. */
+function keyName(k: string): string | undefined {
+  const l = k.toLowerCase();
+  if (KEY_FAMILY.test(k)) return /^f\d/.test(k) ? `F${k.slice(1)}` : k;
+  return (Object.hasOwn(KEY_ALIASES, l) ? KEY_ALIASES[l] : undefined) ?? KEY_NAMES.get(l);
+}
 
-/** Splits "ctrl+a Delete" into ["ctrl+a", "Delete"] and checks every keysym. A lone
+/** Splits "ctrl+a Delete" into ["ctrl+a", "Delete"], every key by its xdotool name. A lone
  *  '+' or a trailing '+' ("ctrl++") is refused: xdotool would read it as no key. */
 export function parseKeyCombos(text: string | undefined, what = 'text'): string[] {
   if (text === undefined || text.trim() === '') throw new ComputerInputError(`${what} is required: an xdotool key name or combination such as "Return" or "ctrl+l"`);
   if (text.length > MAX_KEY_CHARS) throw new ComputerInputError(`${what} is at most ${MAX_KEY_CHARS} characters`);
   const combos = text.trim().split(/\s+/);
   if (combos.length > MAX_KEY_COMBOS) throw new ComputerInputError(`${what} has at most ${MAX_KEY_COMBOS} key combinations`);
-  for (const combo of combos) {
-    for (const k of combo.split('+')) {
-      if (!KEYSYM.test(k)) {
-        throw new ComputerInputError(`${what}: "${combo.slice(0, 64)}" is not a key combination: use X keysym names joined by "+" `
-          + '(letters, digits and "_" only; punctuation by name, such as "minus", "plus" or "slash")');
-      }
+  return combos.map((combo) => combo.split('+').map((k) => {
+    const name = keyName(k);
+    if (name === undefined) {
+      throw new ComputerInputError(`${what}: "${combo.slice(0, 64)}" is not a key combination: use X key names joined by "+" `
+        + '("ctrl+l", "Page_Down", "F5"; punctuation by name, such as "minus" or "slash"; any other character as U and its hex code, such as "U00E9")');
     }
-  }
-  return combos.map(normalizeCombo);
-}
-
-/** Names models commonly send that xdotool spells differently. Applied per key, case-insensitively. */
-const KEY_ALIASES: Record<string, string> = {
-  enter: 'Return', return: 'Return', esc: 'Escape', escape: 'Escape', backspace: 'BackSpace',
-  del: 'Delete', delete: 'Delete', tab: 'Tab', space: 'space', pageup: 'Page_Up', pagedown: 'Page_Down',
-  page_up: 'Page_Up', page_down: 'Page_Down', home: 'Home', end: 'End', insert: 'Insert',
-  up: 'Up', down: 'Down', left: 'Left', right: 'Right',
-  arrowup: 'Up', arrowdown: 'Down', arrowleft: 'Left', arrowright: 'Right',
-  control: 'ctrl', ctrl: 'ctrl', cmd: 'super', command: 'super', win: 'super', meta: 'super', super: 'super',
-  option: 'alt', alt: 'alt', shift: 'shift',
-};
-function normalizeCombo(combo: string): string {
-  return combo.split('+').map((k) => KEY_ALIASES[k.toLowerCase()] ?? k).join('+');
+    return name;
+  }).join('+'));
 }
 
 /** Modifiers held during a click or scroll (`text: "shift"`, `"ctrl+shift"`). */
 const MODIFIERS = new Set(['shift', 'ctrl', 'alt', 'super']);
 function parseModifiers(text: string | undefined): string[] {
   if (text === undefined || text === '') return [];
-  const mods = text.trim().split('+').map((k) => KEY_ALIASES[k.toLowerCase()] ?? k.toLowerCase());
+  const mods = text.trim().split('+').map((k) => keyName(k) ?? '');
   for (const m of mods) {
     if (!MODIFIERS.has(m)) throw new ComputerInputError(`text: "${text.slice(0, 64)}" is not a modifier list: use shift, ctrl, alt or super, joined by "+"`);
   }
@@ -159,8 +169,8 @@ function refuse(b: ComputerAction, fields: Array<keyof ComputerAction>): void {
 // does (15 s until xdotool gives up, measured). X applies the move before the next
 // request on the same connection anyway.
 const moveTo = (c: [number, number] | undefined): string[] => (c ? ['mousemove', String(c[0]), String(c[1])] : []);
-/** Modifiers down, the action, modifiers up: one xdotool chain, so a failure part-way
- *  still runs in the same process (xdotool releases nothing on its own). */
+/** Modifiers down, the action, modifiers up: one xdotool chain. xdotool releases nothing
+ *  when it stops part-way: that is GUEST_SCRIPT's work, from releasesOf. */
 const withModifiers = (mods: string[], args: string[]): string[] => (mods.length
   ? ['keydown', mods.join('+'), ...args, 'keyup', mods.join('+')]
   : args);
@@ -173,12 +183,24 @@ function presses(button: string, n: number, gapS: string): string[] {
   return out;
 }
 
+/** What an action puts down and lifts again, as "keyup ctrl+l mouseup 1": GUEST_SCRIPT lifts
+ *  it when xdotool fails or is killed in between. A mouse button that the caller holds on
+ *  purpose (left_mouse_down) is not in it. */
+function releasesOf(action: ComputerAction['action'], x: string[]): string {
+  if (action === 'left_mouse_down') return '';
+  if (action === 'type') return 'keyup shift';
+  const out = new Set<string>();
+  if (action === 'key') for (const k of x.slice(3)) out.add(`keyup ${k}`);
+  else x.forEach((a, i) => { if (a === 'keyup' || a === 'mouseup') out.add(`${a} ${x[i + 1]}`); });
+  return [...out].join(' ');
+}
+
 /**
  * The guest argv for one action, or ComputerInputError. Pure.
  *
  * xdotool reads its argv as a chain of commands; every value here is a number, a
- * checked keysym, or (for `type`, which is always last) text after `--`, so no value
- * can start a command or an option of its own.
+ * key name from the list above, or (for `type`, which is always last) text after `--`, so
+ * no value can start a command or an option of its own.
  */
 export function planAction(b: ComputerAction): ComputerPlan {
   let x: string[] = [];
@@ -246,7 +268,7 @@ export function planAction(b: ComputerAction): ComputerPlan {
       refuse(b, ['coordinate', 'start_coordinate', 'scroll_direction', 'scroll_amount']);
       const combos = parseKeyCombos(b.text);
       const d = need(b.duration, 'duration', 'hold_key');
-      x = ['keydown', ...combos, 'sleep', d.toFixed(3), 'keyup', ...[...combos].reverse()];
+      x = [...combos.flatMap((k) => ['keydown', k]), 'sleep', d.toFixed(3), ...[...combos].reverse().flatMap((k) => ['keyup', k])];
       actionMs = Math.round(d * 1000);
       break;
     }
@@ -266,7 +288,7 @@ export function planAction(b: ComputerAction): ComputerPlan {
   if (mode !== 'shot') settleMs = b.action === 'wait' ? settleMs : 0;
   const timeoutMs = 5_000 + READY_WAIT_S * 1000 + actionMs + settleMs + (mode === 'shot' ? 5_000 : 0);
   return {
-    argv: ['sh', '-c', GUEST_SCRIPT, 'pt-computer', mode, seconds(settleMs), ...x],
+    argv: ['sh', '-c', GUEST_SCRIPT, 'pt-computer', mode, seconds(settleMs), releasesOf(b.action, x), ...x],
     mode,
     input: x.length > 0,
     timeoutMs,
@@ -295,11 +317,19 @@ export const DESKTOP_RUN_DIR = '/run/pt-desktop';
 export const DESKTOP_READY = `${DESKTOP_RUN_DIR}/ready`;
 export const READY_WAIT_S = 10;
 
+/** Lifts what `$u` names, each on its own, so one that fails does not keep the others down. */
+const RELEASE = 'set -- $u; while [ $# -gt 1 ]; do xdotool "$1" "$2" >/dev/null 2>&1; shift 2; done';
+const WATCHER = `p=$1 h=$2 u=$3; while kill -0 $p 2>/dev/null && [ -e "$h" ]; do sleep 0.1; done; [ -e "$h" ] || exit 0; ${RELEASE}; rm -f "$h"`;
+
 /**
- * Run by the guest as `sh -c GUEST_SCRIPT pt-computer <mode> <settle> <xdotool args...>`.
+ * Run by the guest as `sh -c GUEST_SCRIPT pt-computer <mode> <settle> <releases> <xdotool args...>`.
  * Fixed text: nothing a caller sends is part of it. Prints, by mode:
  *   pos:  X=<x>\nY=<y>
  *   shot: X=<x>\nY=<y>\n<width> <height>\n<PNG as base64>
+ * <releases> (releasesOf) are keys and buttons that must not stay down. A file marks them as
+ * held. This script lifts them when xdotool fails. When the guest agent kills the script (a
+ * timeout kills its whole process group), a watcher in a session of its own does, if the
+ * file is still there.
  * The PNG goes through base64 because exec's stdout is a JSON string.
  */
 export const GUEST_SCRIPT = [
@@ -307,8 +337,9 @@ export const GUEST_SCRIPT = [
   `[ -S /tmp/.X11-unix/X${DESKTOP_DISPLAY.slice(1)} ] || { echo 'no X display ${DESKTOP_DISPLAY}' >&2; exit ${EXIT_NO_DISPLAY}; }`,
   `command -v xdotool >/dev/null 2>&1 && command -v scrot >/dev/null 2>&1 || { echo 'xdotool or scrot is missing' >&2; exit ${EXIT_NO_TOOLS}; }`,
   `if [ -d ${DESKTOP_RUN_DIR} ]; then n=0; until [ -f ${DESKTOP_READY} ] || [ $n -ge ${READY_WAIT_S * 10} ]; do sleep 0.1; n=$((n+1)); done; fi`,
-  'm=$1 s=$2; shift 2',
-  `if [ $# -gt 0 ]; then xdotool "$@" || exit ${EXIT_ACTION_FAILED}; fi`,
+  'm=$1 s=$2 u=$3; shift 3',
+  `if [ -n "$u" ]; then h=$(mktemp) || exit ${EXIT_ACTION_FAILED}; setsid sh -c '${WATCHER}' pt-computer-release $$ "$h" "$u" </dev/null >/dev/null 2>&1 & fi`,
+  `if [ $# -gt 0 ]; then xdotool "$@"; r=$?; [ $r = 0 ] || [ -z "$u" ] || { ${RELEASE}; }; [ -z "$u" ] || rm -f "$h"; [ $r = 0 ] || exit ${EXIT_ACTION_FAILED}; fi`,
   '[ "$m" = none ] && exit 0',
   'case $s in 0|0.000) ;; *) sleep "$s";; esac',
   "xdotool getmouselocation --shell | sed -n '1,2p'",
@@ -335,6 +366,13 @@ export interface ComputerReply {
 export type ComputerOutcome =
   | { ok: true; reply: ComputerReply }
   | { ok: false; status: 409 | 422 | 502; code: string; error: string };
+
+/** The outcome when the PNG did not fit in the guest's reply. `after` is where the pointer is now, for an input. */
+export function imageTooLarge(input: boolean, after: ComputerOutcome | null): ComputerOutcome {
+  const error = 'the screenshot is over 16 MiB: use a smaller PT_DESKTOP_RESOLUTION';
+  if (input && after?.ok) return { ok: true, reply: { cursor: after.reply.cursor, screenshot_error: error } };
+  return { ok: false, status: 502, code: 'screenshot_failed', error: input ? `${error}. The action was done: do not repeat it` : error };
+}
 
 /**
  * The exec's result read back. `r` is null when the guest gave no answer.
