@@ -108,6 +108,8 @@ export interface AppDeployment {
   createdAt: string;
   createdBy: string | null;
   env_snapshot: Record<string, AppEnvView>;
+  /** The names of the variables it has from the app's project, as they were when it was made; null: none. */
+  project_env?: { runtime_env: string[]; build_env: string[] } | null;
   /** What queued it: a create, a deploy by hand, a push, an edit, or a rollback. */
   trigger: 'create' | 'manual' | 'push' | 'env' | 'rollback' | 'hook';
   commit: DeployCommit | null;
@@ -147,6 +149,10 @@ export interface AppInfo {
   port_urls?: Record<string, string>;
   /** What is run in the app to see whether it is well, in place of `healthPath`; null: none. Absent: this API cannot set it yet. */
   health_cmd?: string[] | null;
+  /** The project it is in; null: none. Absent: this API cannot put an app in one yet. */
+  project_id?: string | null;
+  /** Whether an edit of the app or of its project waits for the next release; a changed time limit alone does not count. In `apps.get` only, and absent from an API that does not tell yet. */
+  changes_not_deployed?: boolean;
   /** How many minutes the app may take to start; null: the usual 3. Absent: this API cannot set it yet. */
   start_timeout_minutes?: number | null;
   /** How many minutes the release command may run; null: the usual 5. Absent: this API cannot set it yet. */
@@ -281,6 +287,8 @@ export interface AppCreateOptions {
    *  (`port_urls`), to whom it lets in on the main one. At most one. null or {}: none.
    *  An API that cannot set it yet refuses it (400, `not available yet`). */
   ports?: Record<string, number> | null;
+  /** The project to make it in, whose shared variables its releases get. */
+  project_id?: string | null;
   /** How many minutes the app may take to start, 1 to 15, before a release is given up. null: the usual 3.
    *  An API that cannot set it yet refuses it (400, `not available yet`). */
   start_timeout_minutes?: number | null;
@@ -330,6 +338,8 @@ export interface AppUpdateOptions {
    *  (`port_urls`), to whom it lets in on the main one. At most one; setting it deploys the image the app has, without a
    *  build. null or {}: none. An API that cannot set it yet refuses it (400, `not available yet`). */
   ports?: Record<string, number> | null;
+  /** The project to put it in; null takes it out. Neither deploys anything: the next release has the variables of the project it is in then. */
+  project_id?: string | null;
   /** How many minutes the app may take to start, 1 to 15, before a release is given up. Setting it deploys nothing: the next deploy has it.
    *  null: the usual 3.
    *  An API that cannot set it yet refuses it (400, `not available yet`). */
@@ -373,6 +383,8 @@ export interface AppQueued {
   deployment: AppDeploymentRef;
   rolling_back_to?: number;
   rolled_back_to?: number;
+  /** The names of the variables that the release a rollback restores has from a project, and that no project gives the app now: the release after it is without them. Absent: none. */
+  no_longer_shared?: { runtime_env: string[]; build_env: string[] };
   /** The release this ended had sent its release command, which may have run. */
   release_cmd_may_have_run?: true;
   [k: string]: unknown;
@@ -607,6 +619,45 @@ export interface AppLogTargetUpdateOptions {
 /** What a log target answered to a test line. `error` says why there was no answer. */
 export type AppLogTargetTest = { ok: boolean; http_status: number | null; error: AppLogTarget['error'] };
 
+/** An app of a project. `changes_not_deployed`: what runs is without an edit of the project or of the app, which `projects.deploy`
+ *  puts in use; false for one that is stopped or was never deployed. */
+export interface AppInProject { id: string; slug: string; name: string | null; changes_not_deployed: boolean }
+
+/** Apps that belong together, and the variables that each of them is given. */
+export interface AppProject {
+  id: string;
+  name: string;
+  /** Given to each of its apps; an app's own value wins. A secret's value never comes back. This version of the SDK cannot set them. Absent, as `build_env` is: this API shares none yet. */
+  runtime_env?: Record<string, AppEnvView>;
+  build_env?: Record<string, AppEnvView>;
+  created_at: string;
+  created_by: string | null;
+  updated_at: string;
+  /** Absent: this API cannot put an app in one yet. */
+  apps?: AppInProject[];
+}
+
+/** One entry of `apps.projects.list()`: it does not say which of the apps wait for an edit. */
+export type AppProjectSummary = Omit<AppProject, 'apps'> & { apps?: Array<Omit<AppInProject, 'changes_not_deployed'>> };
+
+export interface AppProjectCreateOptions {
+  /** A name no other project of the organization has, in capitals or not. */
+  name: string;
+}
+
+export type AppProjectUpdateOptions = AppProjectCreateOptions;
+
+/** What `apps.projects.deploy()` did: a release for each app that an edit waited for, and those refused one, with why. */
+export interface AppProjectDeployed {
+  deployments: Array<{ app_id: string; slug: string; deployment: AppDeploymentRef }>;
+  /** `internal`: it failed on the API's side; try again. */
+  refused: Array<{ app_id: string; slug: string; error: string; code: string }>;
+  /** So many more were left when the call had done the most it does. Absent: none. */
+  not_asked?: number;
+  /** Where the next call goes on: its `after`. Absent: nothing is left. */
+  next?: string;
+}
+
 /** What the API gives a command that names no `timeout_ms`, and the room its answer gets beyond the command's own time. */
 const EXEC_DEFAULT_MS = 30_000, EXEC_ANSWER_MS = 30_000;
 /** How a waited release is asked for: how long in all when the API does not say, how often (less and less), and for how long it may not be read. */
@@ -712,8 +763,13 @@ const mayPass = (e: unknown): boolean => e instanceof PlatinumError && (e.status
 const UPDATE_FIELDS = new Set([
   'name', 'source', 'port', 'runtime_env', 'build_env', 'health_path', 'health_allow_auth', 'auto_deploy', 'watch_paths',
   'cpu', 'ram_mb', 'disk_gb', 'replicas', 'sleep_after_minutes', 'access_mode', 'access_secret',
-  'volumes', 'release_cmd', 'start_cmd', 'ports', 'health_cmd', 'start_timeout_minutes', 'release_timeout_minutes',
+  'volumes', 'release_cmd', 'start_cmd', 'ports', 'health_cmd', 'project_id', 'start_timeout_minutes', 'release_timeout_minutes',
 ]);
+
+const projectBody = (opts: AppProjectCreateOptions, what: string): { name: string } => {
+  if (!isPlainObject(opts) || typeof opts.name !== 'string' || !opts.name.trim()) throw refuse('name', `${what} needs { name }`);
+  return opts;
+};
 
 const LOG_TARGETS = '/v1/apps/log-targets';
 const logTargetPath = (id: string) => `${LOG_TARGETS}/${resourceIdSegment(id, 'log target id')}`;
@@ -806,7 +862,7 @@ export class AppsClient {
     return this.change('POST', '/v1/apps', appBody(opts, 'apps.create'), reqOpts, { none: () => !opts.source });
   }
 
-  /** PATCH /v1/apps/:id — edit the app. An edit that changes what runs queues a release (the name, sleep,
+  /** PATCH /v1/apps/:id — edit the app. An edit that changes what runs queues a release (the name, project, sleep,
    *  access, deploy-on-push and watch path settings do not); with
    *  `waitForLive`, one that does not go live throws `AppDeploymentNotLiveError`. An edit naming
    *  nothing is refused before any request. */
@@ -1032,6 +1088,36 @@ export class AppsClient {
     delete: async (id: string): Promise<{ ok: true }> => this.change('DELETE', logTargetPath(id)),
     /** POST /v1/apps/log-targets/:id/test — send it one line now. A target that does not take it is an answer with `ok: false`, not an error. */
     test: async (id: string): Promise<AppLogTargetTest> => this.change('POST', `${logTargetPath(id)}/test`, {}),
+  };
+
+  private project(id: string): string { return `/v1/apps/projects/${resourceIdSegment(id, 'project id')}`; }
+
+  /** Projects: apps that belong together, and the variables each of them is given. An app is put in one by its `project_id`. */
+  readonly projects = {
+    /** GET /v1/apps/projects */
+    list: async (): Promise<AppProjectSummary[]> => this.read('/v1/apps/projects'),
+    /** POST /v1/apps/projects — a name in use is a 409 `project_name_taken`. */
+    create: async (opts: AppProjectCreateOptions): Promise<AppProject> => {
+      return this.change('POST', '/v1/apps/projects', projectBody(opts, 'projects.create'));
+    },
+    /** GET /v1/apps/projects/:id — with which of its apps wait for an edit. */
+    get: async (id: string): Promise<AppProject> => this.read(this.project(id)),
+    /** PATCH /v1/apps/projects/:id — its name. */
+    update: async (id: string, opts: AppProjectUpdateOptions): Promise<AppProject> => {
+      const path = this.project(id);
+      return this.change('PATCH', path, projectBody(opts, 'projects.update'));
+    },
+    /** DELETE /v1/apps/projects/:id — one that still has apps is a 409 `project_has_apps`, with their slugs in the error's body. */
+    delete: async (id: string): Promise<{ id: string; deleted: true }> => this.change('DELETE', this.project(id)),
+    /** POST /v1/apps/projects/:id/deploy — deploy the running apps that an edit waits for, each with the code it has. One whose saved
+     *  source is not what it runs is refused (`source_not_live`): deploy it by itself. An app that is refused does not keep the others
+     *  back, so look at `refused`: this throws only when it did nothing for the project as a whole. One call asks a limited number of
+     *  apps: with a `next` in the answer, give it as `after` to go on. */
+    deploy: async (id: string, opts: { after?: string } = {}): Promise<AppProjectDeployed> => this.change('POST', `${this.project(id)}/deploy${opts.after ? `?after=${encodeURIComponent(opts.after)}` : ''}`, {}).catch((e) => {
+      // Every app refused is a 409 with the same answer.
+      if (e instanceof PlatinumError && e.status === 409 && Array.isArray((e.body as Partial<AppProjectDeployed> | null)?.refused)) return e.body as AppProjectDeployed;
+      throw e;
+    }),
   };
 
   /** Saved git credentials a git source names by `connection_id`. */

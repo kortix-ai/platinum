@@ -57,6 +57,14 @@ const ImageSpec: JSON = {
 // An app's variables as they are shown (apps/env.ts maskEnv).
 const APP_ENV: JSON = { type: 'object', additionalProperties: { type: 'object', properties: { secret: { type: 'boolean' }, value: { type: 'string', description: 'Absent for a secret.' } }, required: ['secret'] } };
 
+const PROJECT_NAME: JSON = { type: 'string', minLength: 1, maxLength: 64, description: 'Every project of the organization has another one.' };
+/** The project of an app: as it is shown, and as it is set (api/apps.ts ProjectIdZ). */
+const APP_PROJECT_ID: JSON = { type: ['string', 'null'], description: 'The project that it is in; null: none.' };
+const APP_PROJECT_ID_IN: JSON = { type: ['string', 'null'], minLength: 1, maxLength: 64, description: 'The project to put it in; null: none. Its releases from then on also get the variables that the project shares. Whoever can deploy an app of the organization can put one there, and its code can read them, the secret ones too. Changed alone, it deploys nothing.' };
+const SHARED_NAMES: JSON = { type: 'object', properties: { runtime_env: { type: 'array', items: { type: 'string' } }, build_env: { type: 'array', items: { type: 'string' } } }, required: ['runtime_env', 'build_env'] };
+
+const NO_LONGER_SHARED: JSON = { ...SHARED_NAMES, description: 'The variables, by name, that this release has from a project which does not give them to the app any more: the release after it is without them. Absent when there is none.' };
+
 const LOG_TARGET_HEADERS: JSON = { type: 'object', maxProperties: 5, additionalProperties: { type: 'string', maxLength: 2048 }, description: 'Sent with every request, such as {"authorization": "Bearer …"}. Kept encrypted and never shown again.' };
 
 // ── shared component schemas (referenced by $ref) ──
@@ -100,6 +108,22 @@ export const COMPONENTS: Record<string, JSON> = {
       }, required: ['channel', 'of', 'at', 'to', 'sent', 'skipped'] } },
     },
     required: ['id', 'kind', 'ref', 'fired_at', 'resolved_at', 'resolution', 'value', 'limit', 'detail', 'notices'],
+  },
+  // api/appProjects.ts view.
+  AppProject: {
+    type: 'object',
+    description: 'Apps that belong together, and the variables that each of them is given.',
+    properties: {
+      id: { type: 'string' }, name: { type: 'string' },
+      runtime_env: { ...APP_ENV, description: 'What each of its apps runs with beside its own variables. An app\'s own of the same name wins.' },
+      build_env: { ...APP_ENV, description: 'The same, for their builds.' },
+      apps: { type: 'array', description: 'By slug.', items: { type: 'object', properties: {
+        id: { type: 'string' }, slug: { type: 'string' }, name: { type: ['string', 'null'] },
+        changes_not_deployed: { type: 'boolean', description: 'An edit of the app or of the project waits for its next release. A changed time limit alone does not count. Not in the list of projects.' },
+      }, required: ['id', 'slug', 'name'] } },
+      created_at: { type: 'string', format: 'date-time' }, created_by: { type: ['string', 'null'] }, updated_at: { type: 'string', format: 'date-time' },
+    },
+    required: ['id', 'name', 'runtime_env', 'build_env', 'apps', 'created_at', 'created_by', 'updated_at'],
   },
   AppLogTarget: {
     type: 'object',
@@ -2264,7 +2288,7 @@ export const COMPONENTS: Record<string, JSON> = {
       paused_by: { type: ['string', 'null'], enum: ['moved', 'disconnected', null], description: 'Why they get none though previews were turned on. `moved`: the app is built from another repository, or through another connection, than it was then. `disconnected`: that connection was removed.' },
       runtime_env: { ...APP_ENV, description: 'What a preview is given, and nothing of the app\'s own. `PT_PREVIEW_PR` and `PT_PREVIEW_URL` come with it.' },
       build_env: { ...APP_ENV, description: 'The same, for its build.' },
-      missing: { type: 'object', description: 'The variables of the app itself that its previews are not given, by name.', properties: {
+      missing: { type: 'object', description: 'The variables that the app has, its own and those its project shares, and that its previews are not given, by name.', properties: {
         runtime_env: { type: 'array', items: { type: 'string' } }, build_env: { type: 'array', items: { type: 'string' } },
       }, required: ['runtime_env', 'build_env'] },
       estimate: { type: 'object', description: 'What one preview costs, at today\'s prices and the size that the app has.', properties: {
@@ -2949,6 +2973,14 @@ export const REQUEST_BODIES: Record<string, JSON> = {
     properties: {},
     additionalProperties: false,
   },
+  'POST /v1/apps': {
+    type: 'object', description: 'It takes more fields than the one described here.', properties: { project_id: APP_PROJECT_ID_IN }, additionalProperties: true,
+  },
+  'PATCH /v1/apps/{id}': {
+    type: 'object', description: 'It takes more fields than the one described here. What is left out stays as it is.', properties: { project_id: APP_PROJECT_ID_IN }, additionalProperties: true,
+  },
+  'POST /v1/apps/projects': { type: 'object', properties: { name: PROJECT_NAME }, required: ['name'], additionalProperties: false },
+  'PATCH /v1/apps/projects/{id}': { type: 'object', properties: { name: PROJECT_NAME }, additionalProperties: false },
   'POST /v1/apps/log-targets': {
     type: 'object',
     properties: {
@@ -3500,6 +3532,18 @@ export const RESPONSE_ALSO: Record<string, Record<string, { content?: Record<str
 };
 
 // ── responses: "METHOD path" -> { status -> schema } ──
+const NO_PROJECT: JSON = { ...ref('ApiError'), description: '`project_not_found`' };
+const APP_IN_PROJECT: JSON = { type: 'object', description: 'The app. It has more fields than the ones described here.', properties: { id: { type: 'string' }, slug: { type: 'string' }, project_id: APP_PROJECT_ID }, required: ['id', 'slug', 'project_id'], additionalProperties: true };
+const PROJECT_DEPLOYED = (description: string): JSON => ({ type: 'object', description, properties: {
+  deployments: { type: 'array', description: 'The apps that were deployed.', items: { type: 'object', properties: {
+    app_id: { type: 'string' }, slug: { type: 'string' }, deployment: { type: 'object', description: 'The release that was queued.', properties: { id: { type: 'string' }, seq: { type: 'integer' }, status: { type: 'string' } }, required: ['id', 'seq', 'status'] },
+  }, required: ['app_id', 'slug', 'deployment'] } },
+  refused: { type: 'array', description: 'The apps that were not, each with why, as a deploy of it alone would say it. Code `source_not_live`: its saved source is not what it runs, and no new code is deployed here. Deploy that app by itself.', items: { type: 'object', properties: {
+    app_id: { type: 'string' }, slug: { type: 'string' }, error: { type: 'string' }, code: { type: 'string' },
+  }, required: ['app_id', 'slug', 'error', 'code'], additionalProperties: true } },
+  not_asked: { type: 'integer', description: 'How many apps were left for the next call. Absent when none was.' },
+  next: { type: 'string', description: 'Send it as `after` to go on there. Absent when no app is left.' },
+}, required: ['deployments', 'refused'] });
 const LOG_TARGETS_OFF = { ...ref('ApiError'), description: '`telemetry_off`: the logs of apps are not read here, so none can be sent. Also: no such log target, or no such app.' } as JSON;
 /** How the routes that read an app's saved logs and metrics refuse. */
 const OBSERVE_REFUSALS: Record<string, JSON> = {
@@ -3846,6 +3890,34 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     },
     '400': ref('ApiError'),
   },
+  'POST /v1/apps': { '201': APP_IN_PROJECT, '400': ref('ApiError'), '404': { ...ref('ApiError'), description: '`project_not_found`, or there is no volume of a name in it.' } },
+  'PATCH /v1/apps/{id}': { '200': APP_IN_PROJECT, '400': ref('ApiError'), '404': { ...ref('ApiError'), description: '`project_not_found`, or there is no such app, or no volume of a name in it.' } },
+  'GET /v1/apps/projects': { '200': { type: 'array', maxItems: 50, items: ref('AppProject'), description: 'By name.' } },
+  'POST /v1/apps/projects': {
+    '201': ref('AppProject'), '400': ref('ApiError'), '409': { ...ref('ApiError'), description: '`project_name_taken`, in any case of its letters.' },
+    '429': { ...ref('ApiError'), description: '`project_limit_exceeded`: an organization can have 50.' },
+  },
+  'GET /v1/apps/projects/{id}': { '200': ref('AppProject'), '404': NO_PROJECT },
+  'PATCH /v1/apps/projects/{id}': { '200': ref('AppProject'), '400': ref('ApiError'), '404': NO_PROJECT, '409': { ...ref('ApiError'), description: '`project_name_taken`' } },
+  'POST /v1/apps/projects/{id}/deploy': {
+    '200': PROJECT_DEPLOYED('No app that was asked waited for an edit.'), '202': PROJECT_DEPLOYED('At least one app was deployed. Others can have been refused.'),
+    '400': ref('ApiError'), '402': { ...ref('ApiError'), description: '`insufficient_credits`, `usage_limit_exceeded` or `user_usage_limit_exceeded`: no app was deployed.' },
+    '403': { ...ref('ApiError'), description: '`organization_suspended`, or the key may not change apps.' }, '404': NO_PROJECT,
+    '409': PROJECT_DEPLOYED('Every app that was asked and waited for an edit was refused.'), '410': { ...ref('ApiError'), description: '`organization_deleted`' },
+  },
+  'DELETE /v1/apps/projects/{id}': {
+    '200': { type: 'object', properties: { id: { type: 'string' }, deleted: { type: 'boolean', enum: [true] } }, required: ['id', 'deleted'] },
+    '404': NO_PROJECT, '409': { ...ref('ApiError'), description: '`project_has_apps`: `apps` names them.' },
+  },
+  'POST /v1/apps/{id}/rollback': { '200': { type: 'object', description: 'With `wait_for_state=live`: the release, which is live.', properties: { no_longer_shared: NO_LONGER_SHARED }, additionalProperties: true }, '202': { type: 'object', description: 'It is queued.', properties: {
+    queued: { type: 'boolean', enum: [true] }, rolling_back_to: { type: 'integer', description: 'The number of the release that it brings back.' },
+    deployment: { type: 'object', additionalProperties: true },
+    no_longer_shared: NO_LONGER_SHARED,
+  }, required: ['queued', 'rolling_back_to', 'deployment'], additionalProperties: true }, '404': ref('ApiError'), '409': ref('ApiError') },
+  'GET /v1/apps/{id}/deployments/{d}': { '200': { type: 'object', description: 'One release. It has more fields than the ones described here.', properties: {
+    id: { type: 'string' }, seq: { type: 'integer' }, status: { type: 'string' }, env_snapshot: { ...APP_ENV, description: 'The variables that it runs with.' },
+    project_env: { ...SHARED_NAMES, type: ['object', 'null'], description: 'Which of its variables came from the app\'s project, by name, as it was made; null: none.' },
+  }, required: ['id', 'seq', 'status', 'env_snapshot', 'project_env'], additionalProperties: true }, '404': ref('ApiError') },
   'GET /v1/apps/log-targets': { '200': { type: 'object', properties: {
     log_targets: { type: 'array', items: ref('AppLogTarget') }, limit: { type: 'integer', description: 'How many an organization can have.' },
   }, required: ['log_targets', 'limit'] }, '404': LOG_TARGETS_OFF },
@@ -3866,7 +3938,8 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
   'PUT /v1/apps/{id}/alerts/{kind}': { '200': ref('AppAlert') },
   'DELETE /v1/apps/{id}/alerts/{kind}': { '200': ref('AppAlert') },
   'GET /v1/apps/{id}': { '200': { type: 'object', description: 'The app, its latest releases and the VMs that serve it. It has more fields than the ones described here.', properties: {
-    id: { type: 'string' }, slug: { type: 'string', description: 'Its name in its URL.' },
+    id: { type: 'string' }, slug: { type: 'string', description: 'Its name in its URL.' }, project_id: APP_PROJECT_ID,
+    changes_not_deployed: { type: 'boolean', description: 'An edit of the app or of its project waits for its next release. A changed time limit alone does not count.' },
     size: { type: ['object', 'null'], description: 'What each VM of its next release gets: its own cpu, ramMb and diskGb, and the platform\'s usual size for each of them that is null. Null for a static site, which has no VM.',
       properties: { cpu: { type: 'integer' }, ram_mb: { type: 'integer' }, disk_gb: { type: 'integer' } }, required: ['cpu', 'ram_mb', 'disk_gb'] },
     github_access: { ...ref('AppGithubAccess'), description: 'Absent for an app that is not built from a repository on GitHub.' },
@@ -3882,7 +3955,7 @@ export const RESPONSES: Record<string, Record<string, JSON>> = {
     preview_of: { type: 'object', description: 'Absent for an app that is not the preview of a pull request. One that is follows the pull request and the app it is of: it cannot be changed by itself.', properties: {
       app_id: { type: 'string' }, app_slug: { type: ['string', 'null'], description: 'Null once that app is gone.' }, pull_request: { type: 'integer', description: 'Its number on GitHub.' },
     }, required: ['app_id', 'app_slug', 'pull_request'] },
-  }, required: ['id', 'slug', 'size'] }, '404': ref('ApiError') },
+  }, required: ['id', 'slug', 'project_id', 'changes_not_deployed', 'size'] }, '404': ref('ApiError') },
   'POST /v1/apps/{id}/deploy-hook': { '201': { type: 'object', description: 'The hook, and the end of the one before it.', properties: {
     path: { type: 'string', description: 'Its secret address on this API, shown this once. One POST to it, with no body, deploys the app as it is. What follows `?key=` is its key: a tool that can send a header sends it as `Authorization: Bearer` instead, as a proxy on the way can log an address.' }, created_at: { type: 'string', format: 'date-time' },
   }, required: ['path', 'created_at'] }, '404': ref('ApiError') },
@@ -4559,6 +4632,7 @@ export const QUERY_PARAMS: Record<string, JSON[]> = {
     q('ref', 'string', false, { description: 'A branch or a tag. Without it, the default branch.' }),
     q('dir', 'string', false, { description: 'The folder that holds `platinum.json`. Without it, the root.' }),
   ],
+  'POST /v1/apps/projects/{id}/deploy': [q('after', 'string', false, { maxLength: 64, description: '`next` of the answer before. One call asks at most 100 apps, and has `next` and `not_asked` while there are more.' })],
   'GET /v1/apps/{id}/logs': [q('lines', 'integer')],
   'GET /v1/apps/{id}/vms/{vm}/logs': [q('lines', 'integer')],
   'GET /v1/apps/{id}/logs/search': [

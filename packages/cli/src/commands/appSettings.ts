@@ -88,6 +88,7 @@ export function settingsOf(args: Record<string, any>, env: Record<string, string
   // 0: the usual time, which the API calls null.
   for (const [flag, field] of [['start-timeout', 'start_timeout_minutes'], ['release-timeout', 'release_timeout_minutes']] as const) if (args[flag] !== undefined) body[field] = digits(args[flag]) || (/^0+$/.test(args[flag]) ? null : NaN);
   if (args.region !== undefined) body.region = args.region;
+  if (args.project !== undefined) body.project_id = args.project;
   if (args.access !== undefined) body.access_mode = args.access;
   // The variable is for a rule that needs it: `--access public` and `none` leave it alone, no --access at all is refused below.
   const secret = args['access-secret'] ?? (args.access === 'public' || args.access === 'none' ? undefined : process.env.PT_APP_ACCESS_SECRET || undefined);

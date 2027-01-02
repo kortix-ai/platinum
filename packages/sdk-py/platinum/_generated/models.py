@@ -85,6 +85,37 @@ class AppAlertEvent(BaseModel):
     notices: list[Notice] = Field(..., description='What was told of it.')
 
 
+class RuntimeEnv(BaseModel):
+    secret: bool
+    value: str | None = Field(None, description='Absent for a secret.')
+
+
+class BuildEnv(BaseModel):
+    secret: bool
+    value: str | None = Field(None, description='Absent for a secret.')
+
+
+class App(BaseModel):
+    id: str
+    slug: str
+    name: str | None
+    changes_not_deployed: bool | None = Field(None, description='An edit of the app or of the project waits for its next release. A changed time limit alone does not count. Not in the list of projects.')
+
+
+class AppProject(BaseModel):
+    """
+    Apps that belong together, and the variables that each of them is given.
+    """
+    id: str
+    name: str
+    runtime_env: dict[str, RuntimeEnv] = Field(..., description="What each of its apps runs with beside its own variables. An app's own of the same name wins.")
+    build_env: dict[str, BuildEnv] = Field(..., description='The same, for their builds.')
+    apps: list[App] = Field(..., description='By slug.')
+    created_at: AwareDatetime
+    created_by: str | None
+    updated_at: AwareDatetime
+
+
 class Format(Enum):
     otlp = 'otlp'
     jsonl = 'jsonl'
@@ -1201,7 +1232,7 @@ class Browser1(BaseModel):
     profile_id: str | None = Field(..., description='The saved profile (bpf_…) the browser started from; null when none.')
 
 
-class App(BaseModel):
+class App1(BaseModel):
     """
     Only with include=app: the app whose VM the charge is for, deleted apps included; null for any other sandbox, a build and a volume. A deleted VM still names its app for 30 days.
     """
@@ -1225,7 +1256,7 @@ class BillingEvent(BaseModel):
     ts: AwareDatetime = Field(..., description='When the charge settled.')
     resource: BillingEventResource | None = Field(..., description='Set on `volume.storage` events; null on the others.')
     browser: Browser1 | None = Field(None, description='Only with include=browser: the browser whose sandbox the charge is for, with its owner tags and saved profile; null for any other sandbox.')
-    app: App | None = Field(None, description='Only with include=app: the app whose VM the charge is for, deleted apps included; null for any other sandbox, a build and a volume. A deleted VM still names its app for 30 days.')
+    app: App1 | None = Field(None, description='Only with include=app: the app whose VM the charge is for, deleted apps included; null for any other sandbox, a build and a volume. A deleted VM still names its app for 30 days.')
 
 
 class BillingEventPage(BaseModel):
@@ -2507,19 +2538,9 @@ class PausedBy(Enum):
     NoneType_None = None
 
 
-class RuntimeEnv(BaseModel):
-    secret: bool
-    value: str | None = Field(None, description='Absent for a secret.')
-
-
-class BuildEnv(BaseModel):
-    secret: bool
-    value: str | None = Field(None, description='Absent for a secret.')
-
-
 class Missing(BaseModel):
     """
-    The variables of the app itself that its previews are not given, by name.
+    The variables that the app has, its own and those its project shares, and that its previews are not given, by name.
     """
     runtime_env: list[str]
     build_env: list[str]
@@ -2817,7 +2838,7 @@ class AppPreviews(BaseModel):
     paused_by: PausedBy | None = Field(..., description='Why they get none though previews were turned on. `moved`: the app is built from another repository, or through another connection, than it was then. `disconnected`: that connection was removed.')
     runtime_env: dict[str, RuntimeEnv] = Field(..., description="What a preview is given, and nothing of the app's own. `PT_PREVIEW_PR` and `PT_PREVIEW_URL` come with it.")
     build_env: dict[str, BuildEnv] = Field(..., description='The same, for its build.')
-    missing: Missing = Field(..., description='The variables of the app itself that its previews are not given, by name.')
+    missing: Missing = Field(..., description='The variables that the app has, its own and those its project shares, and that its previews are not given, by name.')
     estimate: Estimate = Field(..., description="What one preview costs, at today's prices and the size that the app has.")
     limits: Limits
     total: int = Field(..., description='How many pull requests there are to list.')

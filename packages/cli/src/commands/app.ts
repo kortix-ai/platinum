@@ -11,6 +11,7 @@ import { ApiError } from '../client';
 import { dockerfileOf, exposedPort, isFolder, isFolderHere, mustBeFolder, mustBeSent, pack, packStatic, slugOf } from './appFolder';
 import { APP_FILE, readAppFile } from './appConfig';
 import { appLogTarget } from './appLogTarget';
+import { orNoProjects, project } from './appProject';
 import { changesTo, checkSettings, entriesOf, isProtected, parseEnv, pathNeedsPort, settingsOf, settingsOfExisting, type EnvIn, type Mounts } from './appSettings';
 import { envFileOf, setFrom } from './appEnvFile';
 
@@ -195,6 +196,7 @@ const create = defineCommand({
     ...SOURCE_ARGS,
     port: { type: 'string', description: 'Port the app listens on (0.0.0.0). With --repo it can be left out: the EXPOSE of its Dockerfile, else 3000. An app with --access none needs none' },
     ...WATCH_ARG, ...RUNTIME_ARGS, region: { type: 'string' },
+    project: { type: 'string', description: 'Id of the project to put it in (`pt app project ls`)' },
     ...WAIT_ARG,
   },
   run: handler(async (ctx, args) => {
@@ -204,6 +206,8 @@ const create = defineCommand({
     if (args['watch-path'] && !args.repo) throw new CliError('--watch-path goes with --repo: only an app from a repository is deployed by a push');
     const fromFile = envFileOf(args), { source: from, ...settings } = checkSettings({ slug: args.slug, source, ...settingsOf(args, {}, fromFile) });
     if (args.access === 'none' && source.kind !== 'git') pathNeedsPort(settings);
+    // Asked first: a server from before projects would make the app, and in none.
+    if (args.project !== undefined) await ctx.client.get(`/v1/apps/projects/${resourceIdSegment(args.project, 'project id')}`).catch(orNoProjects);
     const r = await createApp(ctx, settings, async () => from);
     note(ctx, paint.green('✓') + ` created ${r.slug || args.slug} → ${r.id || ''}`);
     saySet(ctx, args, fromFile, settings);
@@ -408,13 +412,15 @@ const SET_ARGS = {
   'clear-start-cmd': { type: 'boolean', description: 'Start with the image\'s own command again' },
   'extra-port': RUNTIME_ARGS['extra-port'],
   'clear-extra-port': { type: 'boolean', description: 'Answer on the main port only' },
+  project: { type: 'string', description: 'Put it in this project, by id (`pt app project ls`)' },
+  'clear-project': { type: 'boolean', description: 'Take it out of its project' },
   'clear-image-login': { type: 'boolean', description: 'Forget the login of the image\'s registry (--image-user), from the next deploy on' },
   'start-timeout': RUNTIME_ARGS['start-timeout'], 'release-timeout': RUNTIME_ARGS['release-timeout'],
   access: { type: 'string', description: 'Who may open the URL: public, password, token, or none for an app without an address (a worker, a bot, a database)' },
   'access-secret': { type: 'string', description: 'The password or token, 8+ characters (or PT_APP_ACCESS_SECRET, which keeps it out of shell history)' },
 } as const;
 const set = defineCommand({
-  meta: { name: 'set', description: 'Change an app\'s settings. A new port, health path, health command, volumes, release command, start command or extra port deploy again; a name, --replicas, --sleep-after, --watch-path or --access needs no redeploy, and --start-timeout and --release-timeout count from the next deploy.' },
+  meta: { name: 'set', description: 'Change an app\'s settings. A new port, health path, health command, volumes, release command, start command or extra port deploy again; a name, --replicas, --sleep-after, --watch-path, --project or --access needs no redeploy, and --start-timeout and --release-timeout count from the next deploy.' },
   args: { ...GLOBAL_ARGS, id: { type: 'positional', required: true }, ...SET_ARGS, ...WAIT_ARG },
   run: handler(async (ctx, args) => {
     if (args.volume && args['clear-volumes']) throw new CliError('--volume and --clear-volumes: give one');
@@ -422,10 +428,11 @@ const set = defineCommand({
     if (args['release-cmd'] !== undefined && args['clear-release-cmd']) throw new CliError('--release-cmd and --clear-release-cmd: give one');
     if (args['start-cmd'] !== undefined && args['clear-start-cmd']) throw new CliError('--start-cmd and --clear-start-cmd: give one');
     if (args['extra-port'] !== undefined && args['clear-extra-port']) throw new CliError('--extra-port and --clear-extra-port: give one');
+    if (args.project !== undefined && args['clear-project']) throw new CliError('--project and --clear-project: give one');
     if (args['health-cmd'] !== undefined && args['clear-health-cmd']) throw new CliError('--health-cmd and --clear-health-cmd: give one');
     const body: Record<string, unknown> = checkSettings({
       ...settingsOfExisting(args), ...(args['clear-volumes'] ? { volumes: {} } : {}), ...(args['clear-watch-paths'] ? { watch_paths: [] } : {}), ...(args['clear-release-cmd'] ? { release_cmd: null } : {}), ...(args['clear-start-cmd'] ? { start_cmd: null } : {}), ...(args['clear-extra-port'] ? { ports: null } : {}),
-      ...(args['clear-health-cmd'] ? { health_cmd: null } : {}),
+      ...(args['clear-health-cmd'] ? { health_cmd: null } : {}), ...(args['clear-project'] ? { project_id: null } : {}),
     });
     // No image is named: one read here first would undo a deploy of another that comes meanwhile.
     if (args['clear-image-login']) body.source = { kind: 'image', token: null };
@@ -438,6 +445,7 @@ const set = defineCommand({
       throw args['clear-image-login'] && e instanceof ApiError && e.status === 400 && e.message.startsWith('source.image:')
         ? new CliError('this server does not support --clear-image-login, so nothing was changed', 'update the server') : e;
     });
+    if ('project_id' in body && r?.project_id !== body.project_id) throw new CliError('this server does not support projects: the app is in none', 'update the server');
     // An API from before access rules ignores them, and the app would stay as open as it was.
     if (body.access_mode && r?.access_mode !== body.access_mode) throw new CliError('this server does not support --access: who can open the app did not change', 'update the server');
     if (args['watch-path'] && r?.watch_paths === undefined) throw new CliError('this server does not support --watch-path: every push still deploys the app', 'update the server');
@@ -446,8 +454,9 @@ const set = defineCommand({
     if (body.volumes && r?.source?.kind === 'git') note(ctx, paint.yellow('•') + ` if this changed the mounts, the push webhook has a new secret: \`pt app get ${args.id}\` shows it, and the repository's webhook needs it`);
     if (body.ports) sayPorts(ctx, r);
     if (r?.redeploy_queued) return queued(ctx, args, args.id, r.deployment, 'saved, deploying');
-    const now = Object.keys(body).every((k) => ['name', 'replicas', 'sleep_after_minutes', 'watch_paths', 'access_mode', 'access_secret'].includes(k));
+    const now = Object.keys(body).every((k) => ['name', 'project_id', 'replicas', 'sleep_after_minutes', 'watch_paths', 'access_mode', 'access_secret'].includes(k));
     note(ctx, paint.green('✓') + (now ? ' saved; no redeploy needed' : ' saved; it takes effect with the next deploy'));
+    if ('project_id' in body) note(ctx, paint.dim('  the variables a project shares come and go with the next deploy'));
     // A stopped app neither sleeps nor wakes on a request until it is started.
     if ('sleep_after_minutes' in body) note(ctx, paint.dim((r?.state === 'stopped' ? '  once started: ' : '  ') + (body.sleep_after_minutes ? `sleeps after ${body.sleep_after_minutes} idle minutes; the next request wakes it` : 'always on')));
     if (body.sleep_after_minutes) note(ctx, paint.dim('  background jobs stop while your app sleeps'));
@@ -480,6 +489,8 @@ const rollback = defineCommand({
   run: handler(async (ctx, args) => {
     const r = await ctx.client.post(`/v1/apps/${args.id}/rollback`, args.release ? { to_release: Number(args.release) } : {});
     warnIfRan(r);
+    const gone = [...new Set<string>([...r.no_longer_shared?.runtime_env ?? [], ...r.no_longer_shared?.build_env ?? []])];
+    if (gone.length) note(ctx, paint.yellow('•') + ` this release has ${gone.join(', ')} from a project that does not share ${gone.length === 1 ? 'it' : 'them'} any more; the next one will not`);
     await queued(ctx, args, args.id, r.deployment, `rolling back to release ${r.rolling_back_to}`);
     note(ctx, paint.dim('auto-deploy is paused until you deploy by hand'));
   }),
@@ -1026,7 +1037,7 @@ export const appCommand = defineCommand({
   subCommands: {
     list, ls: list, get, create, deploy, set, update: set, env, deployments, cancel, rollback, logs, exec, open,
     start: lifecycle('start', 'start', 'starting'), stop: lifecycle('stop', 'stop', 'stopped'), restart: lifecycle('restart', 'restart', 'restarting'),
-    domain, traces, trace, alert, preview, template, hook, 'log-target': appLogTarget, rm, delete: rm,
+    domain, traces, trace, alert, preview, project, template, hook, 'log-target': appLogTarget, rm, delete: rm,
   },
 });
 

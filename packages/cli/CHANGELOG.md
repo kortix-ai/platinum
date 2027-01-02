@@ -47,6 +47,9 @@
 - `--image-user NAME` with `--image`, on `pt app create` and `pt app deploy ID`, is the login of a registry that asks for one. The
   password or access token comes from `PT_APP_IMAGE_TOKEN` or `--image-token`. Left out, an app keeps the login it has.
   `pt app set ID --clear-image-login` forgets it, from the next deploy on.
+- `pt app project` groups apps that belong together: `ls`, `get ID`, `create NAME`, `rename ID NAME`, `rm ID`, and `deploy ID`, which
+  deploys those of its apps that run without a saved edit. `pt app set ID --project PROJECT_ID` puts an app in one, `--clear-project`
+  takes it out, and `pt app create` takes `--project`.
 - `--start-timeout MINUTES` (1-15, usually 3) and `--release-timeout MINUTES` (1-30, usually 5) on `pt app create`, `pt app deploy
   <folder>` and `pt app set` are how long an app may take to start, and its release command to run; 0 goes back to the usual time.
   `pt app set` with these alone deploys nothing: they count from the next deploy. `start_timeout` and `release_timeout` in

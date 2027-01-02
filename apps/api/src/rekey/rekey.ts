@@ -50,6 +50,7 @@ export const kind = <R extends Record<string, unknown>>(k: Kind<R>): Kind => k;
 export const SEALED: Record<string, string | null> = {
   'apps.access_secret_enc': null, 'apps.runtime_env': null, 'apps.build_env': null, 'apps.previews': null, 'apps.source': null,
   'app_deployments.env_snapshot': null, 'app_deployments.build_env': null, 'app_deployments.source': null,
+  'app_projects.runtime_env': null, 'app_projects.build_env': null,
   'git_connections.token_enc': null,
   'agent_sessions.env_enc': null, 'agent_sessions.worker_token_enc': null, 'agent_sessions.worker_preview_token_enc': null,
   'browser_credentials.secret_enc': null, 'browser_profiles.state_enc': null, 'browser_profiles.archives': null,

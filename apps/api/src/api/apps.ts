@@ -28,7 +28,7 @@ import { refusalText } from '../apps/loopback';
 import { capUtf8, execArgv } from '../apps/exec';
 import { MAX_RPC_REPLY_BYTES } from '../invmAgent';
 import {
-  AppGone, PreviewRefused, RestoreRefused, SourceMoving, act, alreadyShips, cancelDeploy, cancelPending, commandMayHaveRun, configOf, createApp, deploymentRef, deploymentView, editedSince, liveRelease, makeDue, mountsOf,
+  AppGone, PreviewRefused, RestoreRefused, SourceMoving, SourceNotLive, act, alreadyShips, appsBehind, cancelDeploy, cancelPending, commandMayHaveRun, configOf, createApp, deploymentRef, deploymentView, editedSince, liveRelease, makeDue, mountsOf, envBackTo,
   maskSource, mustNotRestore, newestRelease, pendingIds, pendingRelease, queueEdited, rebuild, releaseConfig, restoreLive, sameAs, shipEdit, startsEarly, uploadGone, waitForEnd, wanted, type Acting,
 } from '../apps/deploys';
 import { NOT_SHOWN, logPage, logText, readLog, type Tx } from '../apps/log';
@@ -46,6 +46,7 @@ import { isPreviewSlug } from '../apps/previewName';
 import { deletePreview, previewMessage, previewsHere } from '../apps/previews';
 import { CannotHavePreviews, PreviewsEditZ, bindingOf, editedPreviews } from '../apps/previewSwitch';
 import { APPS_PAGE_MAX, DEPLOYMENTS_PAGE_MAX, appsPage, deploymentsPage, parseCursor } from '../apps/list';
+import { ProjectGone, sharedBy } from '../apps/projects';
 import { deleteApp } from '../apps/remove';
 import { installerRefusal } from '../apps/githubInstaller';
 import { tooSmall, vmSize } from '../apps/size';
@@ -263,7 +264,7 @@ const mayHaveRun = async (ids: string[]) => (await commandMayHaveRun(ids) ? { re
 const autoDeploys = (a: AppRow) => a.autoDeploy && a.autoDeployHold === null;
 
 function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?: DeploymentRow[] } = {}) {
-  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, autoscale: _autoscale, healthCmd, alerts: _alerts, projectId: _project, portTaken: _portTaken, startTimeoutMinutes, releaseTimeoutMinutes, watchPaths, skippedPush: _skipped, deployHook,
+  const { runtimeEnv, buildEnv, currentSeq: _seq, autoDeploy: _auto, autoDeployHold, stoppedAt, healthAllowAuth, sleepAfterMinutes, accessMode, accessSecretEnc, releaseCmd, startCmd, autoscale: _autoscale, healthCmd, alerts: _alerts, projectId, portTaken: _portTaken, startTimeoutMinutes, releaseTimeoutMinutes, watchPaths, skippedPush: _skipped, deployHook,
     previews: _previews, previewOf: _of, previewRepository: _repository, previewNumber: _number, ...rest } = a;
   return {
     ...rest,
@@ -274,6 +275,7 @@ function appView(a: AppRow, x: { health?: string; state?: AppState; deployments?
     source: maskSource(a.source),
     // Empty when it has no address.
     url: a.accessMode === 'none' ? '' : appUrl(a.slug),
+    project_id: projectId,
     runtime_env: maskEnv(runtimeEnv),
     // What a VM of its next release gets, by the same call: cpu, ramMb and diskGb with the usual size for each that is null.
     // A static site has no VM.
@@ -710,8 +712,8 @@ const StartCmdZ = z.array(execWord(4096)).min(1).max(64)
 /** What a deploy takes from the app as it is. Given here it was ignored, and the caller was not told. */
 const notOnDeploy = (runs: string) => z.never({ message: `a deploy ${runs}; change that with PATCH /v1/apps/:id` }).optional();
 
-/** A control plane from before projects would take one and forget it. */
-const NoProjectYetZ = z.null({ message: 'not available yet; an app is in no project' }).optional();
+/** The project it is in (apps/projects.ts); null = none. */
+const ProjectIdZ = z.string().min(1).max(64).nullable().optional();
 
 /** Whole minutes; null = the usual time (apps/limits.ts). Kept but without effect on a static site: it has no VM. */
 const MinutesZ = (max: number) => z.number().int().min(1).max(max).nullable().optional();
@@ -758,7 +760,7 @@ const CreateBody = z.object({
   release_cmd: ReleaseCmdZ.nullable().optional(),
   start_cmd: StartCmdZ.nullable().optional(),
   ports: PortsZ,
-  project_id: NoProjectYetZ,
+  project_id: ProjectIdZ,
   health_cmd: StartCmdZ.nullable().optional(),
   start_timeout_minutes: MinutesZ(LIMITS.start.max),
   release_timeout_minutes: MinutesZ(LIMITS.release.max),
@@ -810,7 +812,7 @@ const PatchBody = z.object({
   release_cmd: ReleaseCmdZ.nullable().optional(),
   start_cmd: StartCmdZ.nullable().optional(),
   ports: PortsZ,
-  project_id: NoProjectYetZ,
+  project_id: ProjectIdZ,
   health_cmd: StartCmdZ.nullable().optional(),
   start_timeout_minutes: MinutesZ(LIMITS.start.max),
   release_timeout_minutes: MinutesZ(LIMITS.release.max),
@@ -854,7 +856,7 @@ async function portNameTaken(slug: string, ports: Record<string, number> | null 
 }
 
 /** Fields of a PATCH that no release has. */
-const NOT_IN_RELEASE = new Set(['name', 'auto_deploy', 'watch_paths', 'env_mode', 'sleep_after_minutes', 'replicas', 'autoscale', 'access_mode', 'access_secret', 'previews',
+const NOT_IN_RELEASE = new Set(['name', 'project_id', 'auto_deploy', 'watch_paths', 'env_mode', 'sleep_after_minutes', 'replicas', 'autoscale', 'access_mode', 'access_secret', 'previews',
   // The next release has them, but they are no reason for one.
   'start_timeout_minutes', 'release_timeout_minutes']);
 
@@ -921,9 +923,11 @@ export async function refusals(c: any, work: () => Promise<Response>): Promise<R
     if (e instanceof Refused || e instanceof LoginRefused) return c.json({ error: e.message, code: e instanceof LoginRefused ? e.code : 'bad_source', hint: e.hint }, 400);
     if (e instanceof GitHubError) return c.json({ error: `could not read the repository: ${e.message}`, code: 'git_unreachable' }, 502);
     if (e instanceof AppGone) return c.json({ error: 'app not found' }, 404);
+    if (e instanceof ProjectGone) return c.json({ error: e.message, code: 'project_not_found' }, 404);
     if (e instanceof PreviewRefused) return c.json({ error: e.message, code: 'app_is_preview' }, 409);
     if (e instanceof AppStopped) return c.json({ error: e.message, code: 'app_stopped' }, 409);
     if (e instanceof SourceMoving) return c.json({ error: e.message, code: 'source_changed' }, 409);
+    if (e instanceof SourceNotLive) return c.json({ error: e.message, code: 'source_not_live' }, 409);
     if (e instanceof RestoreRefused) return c.json({ error: e.message, code: 'restore_refused' }, 409);
     if (e instanceof UnknownEnvKey) return c.json({ error: e.message, code: 'env_key_not_stored', key: e.key }, 400);
     if (e instanceof AccessRefused) return c.json({ error: e.message, code: e.code }, 400);
@@ -1013,7 +1017,7 @@ async function create(c: any, body: z.infer<typeof CreateBody>): Promise<Respons
     // not there is the answer to this request, not a release that fails a
     // moment later; refused, there is no app, and its slug is free.
     d = await createApp({
-      id, orgId: auth.orgId, slug: body.slug, name: body.name ?? null,
+      id, orgId: auth.orgId, slug: body.slug, name: body.name ?? null, projectId: body.project_id ?? null,
       source: source ?? { kind: 'image', image: '' },
       buildEnv: sealEnv(body.build_env),
       runtimeEnv: sealEnv(body.runtime_env),
@@ -1222,11 +1226,11 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const auth = c.get('auth') as AuthCtx;
     // A push deploys the app's mounts: the secret also needs the scope to mount them.
     const canWrite = (!Array.isArray(auth.scopes) || scopeAllows(auth.scopes, 'apps', 'write')) && !volumeScopeRefusal(auth, app.volumes);
-    const [view] = await viewsOf([app], deployments);
+    const [[view], behind] = await Promise.all([viewsOf([app], deployments), sharedBy(dbGlobal, app.projectId).then((shared) => appsBehind([app], shared))]);
     // Of the newest release only: a deploy since then may have brought it.
     const { release, ...skipped } = app.skippedPush ?? {};
     // The VMs that serve it: /v1/apps/:id/vms/<one of these ids>/exec and /logs.
-    return c.json({ ...view!, skipped_push: release && deployments[0]?.commit?.sha === release ? skipped : null, vms: await servingVms(app), git_webhook: hook && !canWrite ? { ...hook, secret: null } : hook, github_access: access, preview_of: await previewFor(app) });
+    return c.json({ ...view!, changes_not_deployed: behind.has(app.id), skipped_push: release && deployments[0]?.commit?.sha === release ? skipped : null, vms: await servingVms(app), git_webhook: hook && !canWrite ? { ...hook, secret: null } : hook, github_access: access, preview_of: await previewFor(app) });
   })
 
   // PATCH: edit the app. Anything a release is made from queues one, which
@@ -1273,6 +1277,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const previews = body.previews && await editedPreviews(x, source ?? app.source, body.previews, { bound, merge, by: auth.userId ?? null });
       await x.save({
         ...(body.name !== undefined ? { name: body.name } : {}),
+        ...(body.project_id !== undefined ? { projectId: body.project_id } : {}),
         ...(source ? { source } : {}),
         ...(body.port !== undefined ? { port: body.port, portTaken: null } : {}),
         // What was left out was by the paths it had: the next push is looked at anew.
@@ -1446,18 +1451,19 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // What is building now would be replaced the moment it went live.
       const pending = await pendingIds(app.id, x.tx);
       await cancelPending(x, `replaced by a rollback to release ${target.seq}`);
-      const cfg = releaseConfig(target, app);
+      const cfg = releaseConfig(target, app), env = envBackTo(target, app, x.shared);
       await x.save({
-        source: keepLogin(target.source, app.source), runtimeEnv: target.envSnapshot ?? app.runtimeEnv, buildEnv: target.buildEnv ?? app.buildEnv,
+        source: keepLogin(target.source, app.source), ...env.own,
         port: cfg.port, healthPath: cfg.health_path, healthAllowAuth: cfg.health_allow_auth, cpu: cfg.cpu, ramMb: cfg.ram_mb, diskGb: cfg.disk_gb, volumes: cfg.volumes ?? {}, releaseCmd: cfg.release_cmd ?? null, startCmd: cfg.start_cmd ?? null, healthCmd: cfg.health_cmd ?? null, ports: cfg.ports ?? null, startTimeoutMinutes: cfg.start_timeout_minutes ?? null, releaseTimeoutMinutes: cfg.release_timeout_minutes ?? null,
         autoDeployHold: 'rollback', stoppedAt: null,
       });
-      return { target, pending, d: await x.queue({ by: auth, trigger: 'rollback', createdBy: auth.userId ?? null, commit: target.commit, restore: target, rollbackOf: target.id }) };
+      return { target, pending, gone: env.gone, d: await x.queue({ by: auth, trigger: 'rollback', createdBy: auth.userId ?? null, commit: target.commit, restore: target, rollbackOf: target.id }) };
     });
     if (back instanceof Response) return back;
-    const { target, pending, d } = back;
+    const { target, pending, gone, d } = back;
     await audit(auth, 'app.rollback', found.id, c);
-    const sent = await mayHaveRun(pending);
+    // Variables this release has from a project that shares them no more: the next one is without them.
+    const sent = { ...await mayHaveRun(pending), ...(gone.runtime_env.length || gone.build_env.length ? { no_longer_shared: gone } : {}) };
     return queued(c, d, c.req.query('wait_for_state') === 'live' ? { rolled_back_to: target.seq, ...sent } : { rolling_back_to: target.seq, ...sent });
   }))
 
@@ -1918,7 +1924,7 @@ async function startApp(c: any): Promise<Response> {
   const t = await appOp(c, 'start', async (x, d, auth) => {
     const { stoppedAt } = x.app;
     // Edited while it was stopped: what starts is the app as it is now.
-    const edited = editedSince(d, x.app);
+    const edited = editedSince(d, x.app, x.shared);
     if (!edited) await admitAppVolumes(x.app.orgId, auth, mountsOf(d.source, releaseConfig(d, x.app)), x.tx); // a new release is asked as it is queued
     await x.save({ stoppedAt: null });
     await comingUp(x);

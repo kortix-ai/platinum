@@ -33,6 +33,7 @@ beforeAll(async () => {
   [previews, { act }] = [await import('./previews'), await import('./deploys')];
   agreed = { ...previews.PREVIEWS };
   connection = `gc_${rig.org}`;
+  await pg`INSERT INTO app_projects (id, org_id, name, runtime_env, build_env) VALUES (${project}, ${rig.org}, 'mark-project', ${pg.json({ SHARED: { value: 'mark-shared' }, SHUT: { secret: sealed } } as any)}, ${pg.json({ SHUT: { secret: sealed } } as any)})`;
   await pg`INSERT INTO git_connections (id, org_id, provider, kind, installation_id) VALUES (${connection}, ${rig.org}, 'github', 'github_app_installation', ${REPO.installationId})`;
   set(K.GITHUB_APP_ID, 'previews');
   set(K.GITHUB_APP_PRIVATE_KEY, generateKeyPairSync('rsa', { modulusLength: 2048 }).privateKey.export({ type: 'pkcs8', format: 'pem' }));
@@ -45,12 +46,12 @@ afterEach(async () => {
 });
 afterAll(async () => {
   github.mockRestore();
-  if (DB_READY) { await pg`DELETE FROM git_connections WHERE org_id = ${rig.org}`; await rig.down(); }
+  if (DB_READY) { await pg`DELETE FROM git_connections WHERE org_id = ${rig.org}`; await pg`DELETE FROM apps WHERE org_id = ${rig.org}`; await pg`DELETE FROM app_projects WHERE org_id = ${rig.org}`; await rig.down(); }
   await pg.end();
 });
 
 /** Everything an app can have. What starts with `mark` is its own: no preview has it. */
-const sealed = encrypt('mark-sealed'), ownToken = encrypt('mark-token');
+const sealed = encrypt('mark-sealed'), project = `prj_mark-${process.pid}`, ownToken = encrypt('mark-token');
 const source = (): AppSource => ({ kind: 'git', repo: 'https://github.com/acme/shop', ref: 'main', subdir: 'web', dockerfile: 'Dockerfile.web', connection_id: connection, token_enc: ownToken });
 const chosen = (): AppPreviews => ({ on_since: '2026-12-01T00:00:00Z', on_by: 'user_who', repo: REPO, address: 'https://github.com/acme/shop', connection_id: connection,
   runtime_env: { DATABASE_URL: { value: 'for previews' }, KEY: { secret: encrypt('a key for previews') } }, build_env: { STAGE: { value: 'preview' } } });
@@ -58,7 +59,7 @@ const everything = () => ({
   name: 'mark-name', source: source(), port: 3000, portTaken: 3000, healthPath: '/ok', healthAllowAuth: true, cpu: 2, ramMb: 1024, diskGb: 3, region: 'fr-par',
   runtimeEnv: { DATABASE_URL: { value: 'mark-database' }, OWN: { value: 'mark-plain' }, SEALED: { secret: sealed } }, buildEnv: { OWN: 'mark-build', SEALED: { secret: sealed } },
   volumes: { '/data': { volume: 'vol_mark' } }, releaseCmd: ['mark-migrate'], startCmd: ['node', 'server.js'], healthCmd: ['ask'], ports: { admin: 9000 }, startTimeoutMinutes: 9, releaseTimeoutMinutes: 20, replicas: 3, autoscale: { min: 2, max: 5, cpu: 70 }, sleepAfterMinutes: 60, autoDeploy: true, autoDeployHold: 'rollback', watchPaths: ['web'], skippedPush: { sha: 'b'.repeat(40), message: 'mark-push', author: 'ada', files: 1, at: '2026-12-01T00:00:00Z', release: 'a'.repeat(40) }, deployHook: { hash: 'mark-hash', created_at: '2026-12-01T00:00:00Z' },
-  accessMode: 'password' as const, accessSecretEnc: encrypt('let me in'), alerts: { app_down: { on: true } }, previews: chosen(), createdBy: 'mark-user', projectId: 'prj_mark',
+  accessMode: 'password' as const, accessSecretEnc: encrypt('let me in'), alerts: { app_down: { on: true } }, previews: chosen(), createdBy: 'mark-user', projectId: project,
 });
 let n = 0;
 async function parent(over: Partial<typeof apps.$inferInsert> = {}): Promise<AppRow> {

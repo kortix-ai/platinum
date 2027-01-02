@@ -236,6 +236,110 @@
           "notices"
         ]
       },
+      "AppProject": {
+        "type": "object",
+        "description": "Apps that belong together, and the variables that each of them is given.",
+        "properties": {
+          "id": {
+            "type": "string"
+          },
+          "name": {
+            "type": "string"
+          },
+          "runtime_env": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "secret": {
+                  "type": "boolean"
+                },
+                "value": {
+                  "type": "string",
+                  "description": "Absent for a secret."
+                }
+              },
+              "required": [
+                "secret"
+              ]
+            },
+            "description": "What each of its apps runs with beside its own variables. An app's own of the same name wins."
+          },
+          "build_env": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "object",
+              "properties": {
+                "secret": {
+                  "type": "boolean"
+                },
+                "value": {
+                  "type": "string",
+                  "description": "Absent for a secret."
+                }
+              },
+              "required": [
+                "secret"
+              ]
+            },
+            "description": "The same, for their builds."
+          },
+          "apps": {
+            "type": "array",
+            "description": "By slug.",
+            "items": {
+              "type": "object",
+              "properties": {
+                "id": {
+                  "type": "string"
+                },
+                "slug": {
+                  "type": "string"
+                },
+                "name": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "changes_not_deployed": {
+                  "type": "boolean",
+                  "description": "An edit of the app or of the project waits for its next release. A changed time limit alone does not count. Not in the list of projects."
+                }
+              },
+              "required": [
+                "id",
+                "slug",
+                "name"
+              ]
+            }
+          },
+          "created_at": {
+            "type": "string",
+            "format": "date-time"
+          },
+          "created_by": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "updated_at": {
+            "type": "string",
+            "format": "date-time"
+          }
+        },
+        "required": [
+          "id",
+          "name",
+          "runtime_env",
+          "build_env",
+          "apps",
+          "created_at",
+          "created_by",
+          "updated_at"
+        ]
+      },
       "AppLogTarget": {
         "type": "object",
         "description": "A place the log lines of apps are sent to. Its address and headers are not shown again: `host` and `header_names` say which it is. The counts are of the region that is asked.",
@@ -7903,7 +8007,7 @@
           },
           "missing": {
             "type": "object",
-            "description": "The variables of the app itself that its previews are not given, by name.",
+            "description": "The variables that the app has, its own and those its project shares, and that its previews are not given, by name.",
             "properties": {
               "runtime_env": {
                 "type": "array",
@@ -8384,6 +8488,205 @@
                 "schema": {
                   "$ref": "#/components/schemas/ApiError",
                   "description": "`telemetry_off`: the logs of apps are not read here, so none can be sent. Also: no such log target, or no such app."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/apps/projects/{id}": {
+      "delete": {
+        "operationId": "deleteV1AppsProjectsId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "deleted": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "deleted"
+                  ]
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`project_not_found`"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`project_has_apps`: `apps` names them."
+                }
+              }
+            }
+          }
+        }
+      },
+      "get": {
+        "operationId": "getV1AppsProjectsId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppProject"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`project_not_found`"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "patchV1AppsProjectsId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Every project of the organization has another one."
+                  }
+                },
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppProject"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`project_not_found`"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`project_name_taken`"
                 }
               }
             }
@@ -12226,6 +12529,112 @@
         }
       }
     },
+    "/v1/apps/projects": {
+      "get": {
+        "operationId": "getV1AppsProjects",
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "array",
+                  "maxItems": 50,
+                  "items": {
+                    "$ref": "#/components/schemas/AppProject"
+                  },
+                  "description": "By name."
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          }
+        }
+      },
+      "post": {
+        "operationId": "postV1AppsProjects",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "name": {
+                    "type": "string",
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "Every project of the organization has another one."
+                  }
+                },
+                "required": [
+                  "name"
+                ],
+                "additionalProperties": false
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/AppProject"
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`project_name_taken`, in any case of its letters."
+                }
+              }
+            }
+          },
+          "429": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`project_limit_exceeded`: an organization can have 50."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/apps/{id}": {
       "get": {
         "operationId": "getV1AppsId",
@@ -12259,6 +12668,17 @@
                     "slug": {
                       "type": "string",
                       "description": "Its name in its URL."
+                    },
+                    "project_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "The project that it is in; null: none."
+                    },
+                    "changes_not_deployed": {
+                      "type": "boolean",
+                      "description": "An edit of the app or of its project waits for its next release. A changed time limit alone does not count."
                     },
                     "size": {
                       "type": [
@@ -12416,6 +12836,8 @@
                   "required": [
                     "id",
                     "slug",
+                    "project_id",
+                    "changes_not_deployed",
                     "size"
                   ]
                 }
@@ -12431,6 +12853,104 @@
               "application/json": {
                 "schema": {
                   "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          }
+        }
+      },
+      "patch": {
+        "operationId": "patchV1AppsId",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "It takes more fields than the one described here. What is left out stays as it is.",
+                "properties": {
+                  "project_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "The project to put it in; null: none. Its releases from then on also get the variables that the project shares. Whoever can deploy an app of the organization can put one there, and its code can read them, the secret ones too. Changed alone, it deploys nothing."
+                  }
+                },
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "The app. It has more fields than the ones described here.",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "slug": {
+                      "type": "string"
+                    },
+                    "project_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "The project that it is in; null: none."
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "slug",
+                    "project_id"
+                  ],
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`project_not_found`, or there is no such app, or no volume of a name in it."
                 }
               }
             }
@@ -12506,6 +13026,123 @@
           },
           "401": {
             "description": "Unauthorized"
+          }
+        }
+      }
+    },
+    "/v1/apps/{id}/deployments/{d}": {
+      "get": {
+        "operationId": "getV1AppsIdDeploymentsD",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "d",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "One release. It has more fields than the ones described here.",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "seq": {
+                      "type": "integer"
+                    },
+                    "status": {
+                      "type": "string"
+                    },
+                    "env_snapshot": {
+                      "type": "object",
+                      "additionalProperties": {
+                        "type": "object",
+                        "properties": {
+                          "secret": {
+                            "type": "boolean"
+                          },
+                          "value": {
+                            "type": "string",
+                            "description": "Absent for a secret."
+                          }
+                        },
+                        "required": [
+                          "secret"
+                        ]
+                      },
+                      "description": "The variables that it runs with."
+                    },
+                    "project_env": {
+                      "type": [
+                        "object",
+                        "null"
+                      ],
+                      "properties": {
+                        "runtime_env": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "build_env": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      },
+                      "required": [
+                        "runtime_env",
+                        "build_env"
+                      ],
+                      "description": "Which of its variables came from the app's project, by name, as it was made; null: none."
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "seq",
+                    "status",
+                    "env_snapshot",
+                    "project_env"
+                  ],
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
           }
         }
       }
@@ -21610,6 +22247,96 @@
         }
       }
     },
+    "/v1/apps": {
+      "post": {
+        "operationId": "postV1Apps",
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "description": "It takes more fields than the one described here.",
+                "properties": {
+                  "project_id": {
+                    "type": [
+                      "string",
+                      "null"
+                    ],
+                    "minLength": 1,
+                    "maxLength": 64,
+                    "description": "The project to put it in; null: none. Its releases from then on also get the variables that the project shares. Whoever can deploy an app of the organization can put one there, and its code can read them, the secret ones too. Changed alone, it deploys nothing."
+                  }
+                },
+                "additionalProperties": true
+              }
+            }
+          }
+        },
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "201": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "The app. It has more fields than the ones described here.",
+                  "properties": {
+                    "id": {
+                      "type": "string"
+                    },
+                    "slug": {
+                      "type": "string"
+                    },
+                    "project_id": {
+                      "type": [
+                        "string",
+                        "null"
+                      ],
+                      "description": "The project that it is in; null: none."
+                    }
+                  },
+                  "required": [
+                    "id",
+                    "slug",
+                    "project_id"
+                  ],
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`project_not_found`, or there is no volume of a name in it."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/v1/apps/log-targets/{id}/test": {
       "post": {
         "operationId": "postV1AppsLogtargetsIdTest",
@@ -21695,6 +22422,374 @@
                 "schema": {
                   "$ref": "#/components/schemas/ApiError",
                   "description": "`telemetry_unavailable`: ask again."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/apps/projects/{id}/deploy": {
+      "post": {
+        "operationId": "postV1AppsProjectsIdDeploy",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          },
+          {
+            "name": "after",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "maxLength": 64,
+              "description": "`next` of the answer before. One call asks at most 100 apps, and has `next` and `not_asked` while there are more."
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "No app that was asked waited for an edit.",
+                  "properties": {
+                    "deployments": {
+                      "type": "array",
+                      "description": "The apps that were deployed.",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "app_id": {
+                            "type": "string"
+                          },
+                          "slug": {
+                            "type": "string"
+                          },
+                          "deployment": {
+                            "type": "object",
+                            "description": "The release that was queued.",
+                            "properties": {
+                              "id": {
+                                "type": "string"
+                              },
+                              "seq": {
+                                "type": "integer"
+                              },
+                              "status": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "id",
+                              "seq",
+                              "status"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "app_id",
+                          "slug",
+                          "deployment"
+                        ]
+                      }
+                    },
+                    "refused": {
+                      "type": "array",
+                      "description": "The apps that were not, each with why, as a deploy of it alone would say it. Code `source_not_live`: its saved source is not what it runs, and no new code is deployed here. Deploy that app by itself.",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "app_id": {
+                            "type": "string"
+                          },
+                          "slug": {
+                            "type": "string"
+                          },
+                          "error": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "app_id",
+                          "slug",
+                          "error",
+                          "code"
+                        ],
+                        "additionalProperties": true
+                      }
+                    },
+                    "not_asked": {
+                      "type": "integer",
+                      "description": "How many apps were left for the next call. Absent when none was."
+                    },
+                    "next": {
+                      "type": "string",
+                      "description": "Send it as `after` to go on there. Absent when no app is left."
+                    }
+                  },
+                  "required": [
+                    "deployments",
+                    "refused"
+                  ]
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "At least one app was deployed. Others can have been refused.",
+                  "properties": {
+                    "deployments": {
+                      "type": "array",
+                      "description": "The apps that were deployed.",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "app_id": {
+                            "type": "string"
+                          },
+                          "slug": {
+                            "type": "string"
+                          },
+                          "deployment": {
+                            "type": "object",
+                            "description": "The release that was queued.",
+                            "properties": {
+                              "id": {
+                                "type": "string"
+                              },
+                              "seq": {
+                                "type": "integer"
+                              },
+                              "status": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "id",
+                              "seq",
+                              "status"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "app_id",
+                          "slug",
+                          "deployment"
+                        ]
+                      }
+                    },
+                    "refused": {
+                      "type": "array",
+                      "description": "The apps that were not, each with why, as a deploy of it alone would say it. Code `source_not_live`: its saved source is not what it runs, and no new code is deployed here. Deploy that app by itself.",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "app_id": {
+                            "type": "string"
+                          },
+                          "slug": {
+                            "type": "string"
+                          },
+                          "error": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "app_id",
+                          "slug",
+                          "error",
+                          "code"
+                        ],
+                        "additionalProperties": true
+                      }
+                    },
+                    "not_asked": {
+                      "type": "integer",
+                      "description": "How many apps were left for the next call. Absent when none was."
+                    },
+                    "next": {
+                      "type": "string",
+                      "description": "Send it as `after` to go on there. Absent when no app is left."
+                    }
+                  },
+                  "required": [
+                    "deployments",
+                    "refused"
+                  ]
+                }
+              }
+            }
+          },
+          "400": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "402": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`insufficient_credits`, `usage_limit_exceeded` or `user_usage_limit_exceeded`: no app was deployed."
+                }
+              }
+            }
+          },
+          "403": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`organization_suspended`, or the key may not change apps."
+                }
+              }
+            }
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`project_not_found`"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "Every app that was asked and waited for an edit was refused.",
+                  "properties": {
+                    "deployments": {
+                      "type": "array",
+                      "description": "The apps that were deployed.",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "app_id": {
+                            "type": "string"
+                          },
+                          "slug": {
+                            "type": "string"
+                          },
+                          "deployment": {
+                            "type": "object",
+                            "description": "The release that was queued.",
+                            "properties": {
+                              "id": {
+                                "type": "string"
+                              },
+                              "seq": {
+                                "type": "integer"
+                              },
+                              "status": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "id",
+                              "seq",
+                              "status"
+                            ]
+                          }
+                        },
+                        "required": [
+                          "app_id",
+                          "slug",
+                          "deployment"
+                        ]
+                      }
+                    },
+                    "refused": {
+                      "type": "array",
+                      "description": "The apps that were not, each with why, as a deploy of it alone would say it. Code `source_not_live`: its saved source is not what it runs, and no new code is deployed here. Deploy that app by itself.",
+                      "items": {
+                        "type": "object",
+                        "properties": {
+                          "app_id": {
+                            "type": "string"
+                          },
+                          "slug": {
+                            "type": "string"
+                          },
+                          "error": {
+                            "type": "string"
+                          },
+                          "code": {
+                            "type": "string"
+                          }
+                        },
+                        "required": [
+                          "app_id",
+                          "slug",
+                          "error",
+                          "code"
+                        ],
+                        "additionalProperties": true
+                      }
+                    },
+                    "not_asked": {
+                      "type": "integer",
+                      "description": "How many apps were left for the next call. Absent when none was."
+                    },
+                    "next": {
+                      "type": "string",
+                      "description": "Send it as `after` to go on there. Absent when no app is left."
+                    }
+                  },
+                  "required": [
+                    "deployments",
+                    "refused"
+                  ]
+                }
+              }
+            }
+          },
+          "410": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError",
+                  "description": "`organization_deleted`"
                 }
               }
             }
@@ -22126,6 +23221,142 @@
                 "schema": {
                   "$ref": "#/components/schemas/ApiError",
                   "description": "`git_unreachable`: GitHub did not say, just now."
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/v1/apps/{id}/rollback": {
+      "post": {
+        "operationId": "postV1AppsIdRollback",
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "security": [
+          {
+            "bearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "With `wait_for_state=live`: the release, which is live.",
+                  "properties": {
+                    "no_longer_shared": {
+                      "type": "object",
+                      "properties": {
+                        "runtime_env": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "build_env": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      },
+                      "required": [
+                        "runtime_env",
+                        "build_env"
+                      ],
+                      "description": "The variables, by name, that this release has from a project which does not give them to the app any more: the release after it is without them. Absent when there is none."
+                    }
+                  },
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "202": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "type": "object",
+                  "description": "It is queued.",
+                  "properties": {
+                    "queued": {
+                      "type": "boolean",
+                      "enum": [
+                        true
+                      ]
+                    },
+                    "rolling_back_to": {
+                      "type": "integer",
+                      "description": "The number of the release that it brings back."
+                    },
+                    "deployment": {
+                      "type": "object",
+                      "additionalProperties": true
+                    },
+                    "no_longer_shared": {
+                      "type": "object",
+                      "properties": {
+                        "runtime_env": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        },
+                        "build_env": {
+                          "type": "array",
+                          "items": {
+                            "type": "string"
+                          }
+                        }
+                      },
+                      "required": [
+                        "runtime_env",
+                        "build_env"
+                      ],
+                      "description": "The variables, by name, that this release has from a project which does not give them to the app any more: the release after it is without them. Absent when there is none."
+                    }
+                  },
+                  "required": [
+                    "queued",
+                    "rolling_back_to",
+                    "deployment"
+                  ],
+                  "additionalProperties": true
+                }
+              }
+            }
+          },
+          "401": {
+            "description": "Unauthorized"
+          },
+          "404": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
+                }
+              }
+            }
+          },
+          "409": {
+            "description": "OK",
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/ApiError"
                 }
               }
             }
