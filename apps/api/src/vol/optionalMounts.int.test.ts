@@ -405,6 +405,38 @@ dbTest('a stop parks a held mount; the next boot leaves it out and makes it due'
   expect(new Date(r.retry_at).getTime()).toBeLessThanOrEqual(Date.now() + 1_000);
 });
 
+dbTest('a mount that failed for good is not opened by the next boot: it is tried once the sandbox runs, and waits while another one has the volume', async () => {
+  const { onSandboxState, reportMount, volMountsForCommand } = await import('./mounts');
+  const { retryHeldMounts } = await import('./optionalMounts');
+  const { db } = await import('../db/client');
+  const data = await volume();
+  const res = await create({ '/opt': { volume: data.name, required: false } });
+  expect(res.status, await res.clone().text()).toBe(201);
+  const sbx = (await res.json() as any).id as string;
+  await running(sbx);
+  await quiet(async () => reportMount(HOST, (await row(sbx, '/opt')).id, { state: 'failed', code: 'template_lacks_volume_support', error: 'guest agent lacks vol1' }));
+  await onSandboxState(sbx, 'stopped');
+  expect([(await row(sbx, '/opt')).state, (await row(sbx, '/opt')).retry_at]).toEqual(['failed', null]);
+
+  // Meanwhile a sandbox boots from the volume and is its one writer.
+  const root = `vm_root_${data.volId}`;
+  await pg`INSERT INTO volume_mounts (id, volume_id, org_id, sandbox_id, host_id, mount_path, generation, base_commit_id, mounted_commit_id, state)
+           VALUES (${root}, ${data.volId}, ${ORG}, ${`sbx_root_${data.volId}`}, ${HOST}, '/', 1, ${data.c2}, ${data.c2}, 'mounted')`;
+  const boot = await db.transaction((tx: any) => volMountsForCommand(tx, sbx, HOST, 'sandbox.start', true));
+  expect(boot.volMounts ?? []).toEqual([]);
+  let r = await row(sbx, '/opt');
+  expect([r.state, r.generation, r.retry_at !== null, r.unmounted_at]).toEqual(['pending', 1, true, null]);
+  await running(sbx);
+  await quiet(() => retryHeldMounts());
+  r = await row(sbx, '/opt');
+  expect([r.state, r.error_code, r.generation]).toEqual(['pending', 'root_volume_in_use', 1]);
+  await pg`DELETE FROM volume_mounts WHERE id = ${root}`;
+  await pg`UPDATE volume_mounts SET retry_at = now() WHERE id = ${r.id}`;
+  await quiet(() => retryHeldMounts());
+  r = await row(sbx, '/opt');
+  expect([r.state, r.retry_at, r.generation]).toEqual(['pending', null, 2]);
+});
+
 // ── attach ────────────────────────────────────────────────────────────────
 
 dbTest('an optional hot attach that cannot be prepared answers 202 with the mount held; a detach ends it', async () => {
