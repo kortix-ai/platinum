@@ -32,7 +32,7 @@ import (
 // "mode set" is "1" after a transaction that only changed the journal mode, and
 // "mode written" is before its last step.
 //
-// "large 1" has x.db with row 1 and 1500 pages of data (6 MB), and a transaction that
+// "large 1" has x.db with row 1 and 1100 pages of data (4.5 MB), and a transaction that
 // does not fit in the cache changes all of it to "large 2". "large cut" is taken
 // where the process is killed before the commit: many pages are written. In
 // "large cut, gone" somebody has removed (or emptied) the journal by hand.
@@ -115,9 +115,9 @@ def wal():
 killed(wal); shutil.copytree("m", "mode written"); os.remove("m/x.db-journal"); shutil.copytree("m", "mode set"); assert rows("m") == [1]
 
 os.mkdir("s"); c = connect("s"); c.execute("INSERT INTO t VALUES(1)"); c.execute("CREATE TABLE b(b)")
-c.executemany("INSERT INTO b VALUES(?)", [(bytes(3200),)] * 1500); c.close(); shutil.copytree("s", "large 1")
+c.executemany("INSERT INTO b VALUES(?)", [(bytes(3200),)] * 1100); c.close(); shutil.copytree("s", "large 1")
 def large(stop):
-    c = connect("s"); c.execute("PRAGMA cache_size=4"); killed_at(steps); c.execute("BEGIN IMMEDIATE")
+    c = connect("s"); c.execute("PRAGMA cache_size=200"); killed_at(steps); c.execute("BEGIN IMMEDIATE")
     c.execute("UPDATE t SET v=2"); c.execute("UPDATE b SET b=randomblob(3200)")
     if stop: os.kill(os.getpid(), 9)
     c.execute("COMMIT")
@@ -202,7 +202,7 @@ func TestMergeOfAJournalsRemoval(t *testing.T) {
 
 			{name: "a transaction larger than the cache", first: "large 1", saves: []string{"large written", "large 2"}, want: "large 2", ways: all},
 			{name: "a journal removed by hand", first: "large 1", saves: []string{"large cut", "large cut, gone"}, want: "large 1", ways: all},
-			{name: "a journal removed by hand, half as large as what is read", first: "large 1", saves: []string{"large cut", "large cut, gone"}, want: "large cut", ways: all, limit: 11 << 20},
+			{name: "a journal removed by hand, half as large as what is read", first: "large 1", saves: []string{"large cut", "large cut, gone"}, want: "large cut", ways: all, limit: 8 << 20},
 			{name: "another journal mode", first: "1", saves: []string{"mode written", "mode set"}, other: "9", want: "9", ways: all},
 			{name: "a journal that was ended", first: "ended", saves: []string{"ended, gone"}, other: "ended, 9", want: "ended, 9", ways: all},
 			{name: "a journal that was ended, too large to compare", first: "ended", saves: []string{"ended, gone"}, other: "ended, 9", want: "ended, 9", ways: all, limit: 1},
@@ -217,99 +217,104 @@ func TestMergeOfAJournalsRemoval(t *testing.T) {
 			{name: "no database, nobody else wrote it", first: "no database", saves: []string{"no database, gone"}, want: "no database, gone", ways: all},
 			{name: "no database", first: "no database", saves: []string{"no database, gone"}, other: "no database, 9", want: "no database, 9", ways: all},
 		} {
-			for _, w := range c.ways {
-				name := mode + "/" + c.name + map[bool]string{true: "/drive", false: "/git"}[w.drive] + map[bool]string{true: "/in a batch", false: "/one by one"}[w.batch]
-				t.Run(name, func(t *testing.T) {
-					if maxSQLiteCompare = limit; c.limit > 0 {
-						maxSQLiteCompare = c.limit
-					}
-					r := newMergeRig(t, 0)
-					names := func(state string) (out []string) {
-						ds, _ := os.ReadDir(filepath.Join(dir, state))
-						for _, d := range ds {
-							out = append(out, d.Name())
-						}
-						return out
-					}
-					n := int64(0)
-					save := func(base volimg.CommitRef, had, state string) volimg.CommitRef {
-						n++
-						return r.side(base, func(fs *volimg.Volfs, img *volimg.Layered) {
-							writeBench(r, fs, img, "a/other", benchBytes(int(n), 1000))
-							for _, name := range names(had) {
-								if file(state, name) == nil {
-									r.must(fs.Remove("a/"+name, false))
-								}
-							}
-							for _, name := range names(state) {
-								was, is := file(had, name), file(state, name)
-								if was != nil && bytes.Equal(was, is) {
-									continue
-								}
-								if was != nil {
-									r.must(fs.Remove("a/"+name, false))
-								}
-								// Each save's files are newer than those of the one before.
-								_, err := volimg.WriteFile(fs, img, "a/"+name, volimg.Attrs{Mode: 0o644, MtimeNs: rigTime + n*1000}, &volimg.BytesFile{Data: is}, nil)
-								r.must(err)
-							}
-						})
-					}
-					job := func(id, mount string, side, base volimg.CommitRef, baseSide bool) MergeJob {
-						j := driveJob(id, mount, side, base, baseSide)
-						j.KeepBoth = w.drive
-						return j
-					}
-					first := save(foldHead(r), "none", c.first)
-					head, base, had := first, first, c.first
-					var jobs []MergeJob
-					for i, state := range c.saves {
-						if c.other != "" && i == c.at {
-							jobs = append(jobs, job("other", "mB", save(first, c.first, c.other), first, false))
-						}
-						side := save(base, had, state)
-						jobs = append(jobs, job(state, "mA", side, base, i > 0))
-						base, had = side, state
-					}
-					g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir(), Logf: t.Logf})
-					r.must(err)
-					t.Cleanup(g.WaitAudits)
-					var tree string
-					for len(jobs) > 0 {
-						now := jobs[:1]
-						if w.batch {
-							now = jobs
-						}
-						out, err := g.Merge(r.ctx, MergeReq{VolumeID: r.vol, OrgID: r.org, Head: head, NewCommitID: r.commitID(), Jobs: now})
-						r.must(err)
-						head, tree = volimg.CommitRef{CommitID: out.CommitID, ImageSha: out.ImageSha, IndexSha: out.IndexSha, SizeBytes: out.SizeBytes}, headTree(r, out)
-						jobs = jobs[len(now):]
-					}
-					// The files of the databases that are not empty, by their content.
-					var got, want []string
-					for _, l := range strings.Split(tree, "\n") {
-						if p, rest, _ := strings.Cut(strings.TrimPrefix(l, "a/"), " t="); (p[:min(1, len(p))] == "x" || p[:min(1, len(p))] == "y") && !strings.Contains(rest, " size=0 ") {
-							if strings.Contains(p, "conflict") {
-								p = "copy" + p[strings.LastIndex(p, ")")+1:]
-							}
-							got = append(got, p+" "+rest[strings.Index(rest, "sum="):])
-						}
-					}
-					for _, name := range names(c.want) {
-						if b := file(c.want, name); len(b) > 0 {
-							want = append(want, name+" "+sumOf(b))
-						}
-					}
-					if c.copy != "" {
-						want = append(want, "copy.db "+sumOf(file(c.copy, "x.db")))
-					}
-					slices.Sort(got)
-					slices.Sort(want)
-					if !slices.Equal(got, want) {
-						t.Errorf("want %q (beside it %q), the volume has\n%s", c.want, c.copy, tree)
-					}
-				})
+			if f, _, _ := strings.Cut(c.first, " "); mode != "delete" && (f == "ended" || f == "wal" || f == "no") {
+				continue // the same files in each mode
 			}
+			t.Run(mode+"/"+c.name, func(t *testing.T) {
+				if maxSQLiteCompare = limit; c.limit > 0 {
+					maxSQLiteCompare = c.limit
+				}
+				r := newMergeRig(t, 0)
+				names := func(state string) (out []string) {
+					ds, _ := os.ReadDir(filepath.Join(dir, state))
+					for _, d := range ds {
+						out = append(out, d.Name())
+					}
+					return out
+				}
+				n := int64(0)
+				save := func(base volimg.CommitRef, had, state string) volimg.CommitRef {
+					n++
+					return r.side(base, func(fs *volimg.Volfs, img *volimg.Layered) {
+						writeBench(r, fs, img, "a/other", benchBytes(int(n), 1000))
+						for _, name := range names(had) {
+							if file(state, name) == nil {
+								r.must(fs.Remove("a/"+name, false))
+							}
+						}
+						for _, name := range names(state) {
+							was, is := file(had, name), file(state, name)
+							if was != nil && bytes.Equal(was, is) {
+								continue
+							}
+							if was != nil {
+								r.must(fs.Remove("a/"+name, false))
+							}
+							// Each save's files are newer than those of the one before.
+							_, err := volimg.WriteFile(fs, img, "a/"+name, volimg.Attrs{Mode: 0o644, MtimeNs: rigTime + n*1000}, &volimg.BytesFile{Data: is}, nil)
+							r.must(err)
+						}
+					})
+				}
+				first := save(foldHead(r), "none", c.first)
+				base, had := first, c.first
+				var jobs []MergeJob
+				for i, state := range c.saves {
+					if c.other != "" && i == c.at {
+						jobs = append(jobs, driveJob("other", "mB", save(first, c.first, c.other), first, false))
+					}
+					side := save(base, had, state)
+					jobs = append(jobs, driveJob(state, "mA", side, base, i > 0))
+					base, had = side, state
+				}
+				// The same saves, merged each way.
+				for _, w := range c.ways {
+					t.Run(map[bool]string{true: "drive", false: "git"}[w.drive]+map[bool]string{true: "/in a batch", false: "/one by one"}[w.batch], func(t *testing.T) {
+						r.t = t
+						head, jobs := first, slices.Clone(jobs)
+						for i := range jobs {
+							jobs[i].KeepBoth = w.drive
+						}
+						g, err := New(Config{Store: r.st, Helper: r.helper, ScratchDir: t.TempDir(), Logf: t.Logf})
+						r.must(err)
+						t.Cleanup(g.WaitAudits)
+						var tree string
+						for len(jobs) > 0 {
+							now := jobs[:1]
+							if w.batch {
+								now = jobs
+							}
+							out, err := g.Merge(r.ctx, MergeReq{VolumeID: r.vol, OrgID: r.org, Head: head, NewCommitID: r.commitID(), Jobs: now})
+							r.must(err)
+							head, tree = volimg.CommitRef{CommitID: out.CommitID, ImageSha: out.ImageSha, IndexSha: out.IndexSha, SizeBytes: out.SizeBytes}, headTree(r, out)
+							jobs = jobs[len(now):]
+						}
+						// The files of the databases that are not empty, by their content.
+						var got, want []string
+						for _, l := range strings.Split(tree, "\n") {
+							if p, rest, _ := strings.Cut(strings.TrimPrefix(l, "a/"), " t="); (p[:min(1, len(p))] == "x" || p[:min(1, len(p))] == "y") && !strings.Contains(rest, " size=0 ") {
+								if strings.Contains(p, "conflict") {
+									p = "copy" + p[strings.LastIndex(p, ")")+1:]
+								}
+								got = append(got, p+" "+rest[strings.Index(rest, "sum="):])
+							}
+						}
+						for _, name := range names(c.want) {
+							if b := file(c.want, name); len(b) > 0 {
+								want = append(want, name+" "+sumOf(b))
+							}
+						}
+						if c.copy != "" {
+							want = append(want, "copy.db "+sumOf(file(c.copy, "x.db")))
+						}
+						slices.Sort(got)
+						slices.Sort(want)
+						if !slices.Equal(got, want) {
+							t.Errorf("want %q (beside it %q), the volume has\n%s", c.want, c.copy, tree)
+						}
+					})
+				}
+			})
 		}
 	}
 }
