@@ -455,7 +455,7 @@ test('its own process: :80 relays the CP\'s close over the unix socket, and pass
   const sockDir = mkdtempSync('/tmp/edc-');
   const sock = join(sockDir, 'c.sock');
   const directProc = makeRouting({ EDGE_DIRECT_CONTROL_SOCKET: sock });
-  directProc.startControl();
+  await directProc.startControl();
   const proxyProc = makeRouting({ EDGE_DIRECT_CONTROL_SOCKET: sock }, { fetchImpl: fetch });
   const SBX2 = `sbx_${'01kdvrect0test0sandb0x0ccc'.toUpperCase()}`;
   const claim = await signDirectClose(SECRET, { s: SBX2, b: 1000, iat: Math.floor(Date.now() / 1000) });
@@ -492,9 +492,9 @@ test('its own process: :80 relays the CP\'s close over the unix socket, and pass
   } finally { directProc.stop(); squatter?.stop(true); }
 });
 
-test('the close socket cannot be bound: startControl throws (server.ts exits), it never serves without one', () => {
+test('the close socket cannot be bound: startControl throws (server.ts exits), it never serves without one', async () => {
   const r = makeRouting({ EDGE_DIRECT_CONTROL_SOCKET: '/tmp/edc-no-such-dir-x9/c.sock' });
-  expect(() => r.startControl()).toThrow();
+  await expect(r.startControl()).rejects.toThrow();
 });
 
 test('WebSocket caps per org and per address, not per /24: the org past its cap is refused, another address of the same /24 is not', async () => {

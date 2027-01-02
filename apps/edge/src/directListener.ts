@@ -41,6 +41,7 @@ import { normalizePeerAddress } from './peerGate';
 import { edgeVerdict } from './verdict';
 import { msFromEnv } from './routeLookup';
 import { makeDirectCertManager } from './directCert';
+import { listenUnix } from './unixListener';
 
 /**
  * One request's way to its guest, judged already (route, port, token and wake): what server.ts's
@@ -380,10 +381,10 @@ export function makeDirectRouting(deps: DirectRoutingDeps) {
    * can reach would let a handoff open beside an agent's socket. Answers are signed
    * (signDirectCloseAck); GET /health is the watchdog's probe (infra/scripts/edge-watchdog.sh).
    */
-  function startControl(): void {
+  async function startControl(): Promise<void> {
     if (controlServer || !enabled) return;
-    controlServer = (deps.serve ?? Bun.serve)({
-      unix: controlSocket,
+    controlServer = await listenUnix(controlSocket, (unix) => (deps.serve ?? Bun.serve)({
+      unix,
       fetch: async (req: Request) => {
         const url = new URL(req.url, 'http://localhost');
         if ((req.headers.get('host') ?? '').toLowerCase() !== DIRECT_CONTROL_HOST) return deps.notFound('direct-control');
@@ -395,7 +396,7 @@ export function makeDirectRouting(deps: DirectRoutingDeps) {
         if (deps.hmacSecret) h.set(DIRECT_CLOSE_ACK_HEADER, await signDirectCloseAck(deps.hmacSecret, claim, res.status, body));
         return new Response(body, { status: res.status, headers: h });
       },
-    } as any);
+    } as any));
     try { chmodSync(controlSocket, 0o600); } catch {}
     log(`[edge-direct] control on unix:${controlSocket}`);
   }
@@ -498,6 +499,7 @@ export function makeDirectRouting(deps: DirectRoutingDeps) {
     const tick = setInterval(() => { void sync(); }, syncMs); tick.unref?.();
     timers.push(reload, tick);
   }
+  /** The direct sockets first, then the close socket: once that is gone, :80 confirms every close (forwardControl). */
   function stop(): void {
     for (const t of timers) clearInterval(t);
     timers.length = 0;

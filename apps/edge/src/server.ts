@@ -468,8 +468,9 @@ if (directTcp) {
 // graceful-shutdown path; default signal handling would exit immediately).
 // Connections go on meanwhile. What they have not delivered by then is lost,
 // and both sides must see that: the exit alone looks like a normal end.
+// The direct listener is closed last: the file of its close socket goes with it.
 for (const sig of ['SIGTERM', 'SIGINT'] as const) {
-  process.on(sig, async () => { await flushSentry(); breakOff(); process.exit(0); });
+  process.on(sig, async () => { await flushSentry(); breakOff(); try { direct.stop(); } finally { process.exit(0); } });
 }
 
 // Auto-resume can wait up to AUTO_RESUME_MS (default 30 s) for a paused
@@ -883,7 +884,7 @@ if (EDGE_ROLE === 'proxy') {
   // serving direct sockets no close can reach would let a handoff open beside an agent's socket;
   // exiting hands the restart to systemd (platinum-edge-direct.service) and its alert.
   if (EDGE_ROLE === 'direct') {
-    try { direct.startControl(); }
+    try { await direct.startControl(); }
     catch (e: any) {
       console.error(`[edge-direct] FATAL: the close socket could not be bound (${e?.code ?? ''} ${e?.message ?? e}); not serving direct`);
       process.exit(1);
