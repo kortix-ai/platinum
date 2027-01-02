@@ -126,6 +126,28 @@ func lastOfStamp(es []wire2.Event, i int) bool {
 	return i+1 >= len(es) || es[i+1].Stamp != es[i].Stamp
 }
 
+// listedL: the cached record of ino comes from a listing that has the change with
+// this stamp already (dirc.asOf). c.mu held.
+func (c *Client) listedL(ino uint64, stamp string) bool {
+	return c.dirs[ino].has(stamp) || c.dirs[c.parentOfLocked(ino)].has(stamp)
+}
+
+// stillListedL: the same for an inode that lost a name in dir with this change. A
+// listing that has the change says nothing of ino unless it has another name of it,
+// and then the cached record is older. c.mu held.
+func (c *Client) stillListedL(ino, dir uint64, stamp string) bool {
+	d := c.dirs[dir]
+	if !d.has(stamp) || c.parentOfLocked(ino) != dir {
+		return c.listedL(ino, stamp)
+	}
+	for _, e := range d.ents {
+		if e.Ino == ino {
+			return true
+		}
+	}
+	return false
+}
+
 // applyEvent updates caches for one committed mutation and queues the kernel
 // invalidation (never called with a FUSE op waiting on us; the notify itself
 // runs on the notifier goroutine).
@@ -154,18 +176,21 @@ func (c *Client) applyEvent(e *wire2.Event) {
 	case wire2.EvCreate, wire2.EvMkdir, wire2.EvSymlink, wire2.EvLink:
 		if e.Inode != nil {
 			c.mu.Lock()
-			if d := c.dirs[e.Parent]; d != nil {
-				d.set(e.Name, wire2.Dirent{Name: e.Name, Ino: e.Inode.Ino, Type: e.Inode.Type})
-			}
-			c.dl.lmu.Lock()
-			c.dl.parent[e.Inode.Ino] = e.Parent
-			c.dl.lmu.Unlock()
-			if _, cached := c.inodes[e.Inode.Ino]; cached || c.dirs[e.Parent] != nil {
-				cp := *e.Inode
-				c.putInodeL(e.Inode.Ino, &cp)
-			}
-			if e.Kind == wire2.EvMkdir {
-				c.putDirL(e.Inode.Ino, &dirc{ents: map[string]wire2.Dirent{}, complete: true})
+			if d := c.dirs[e.Parent]; !d.has(e.Stamp) {
+				if d != nil {
+					d.set(e.Name, wire2.Dirent{Name: e.Name, Ino: e.Inode.Ino, Type: e.Inode.Type})
+				}
+				listed := c.listedL(e.Inode.Ino, e.Stamp)
+				if !listed {
+					c.setParent(e.Inode.Ino, e.Parent)
+				}
+				if _, cached := c.inodes[e.Inode.Ino]; !listed && (cached || d != nil) {
+					cp := *e.Inode
+					c.putInodeL(e.Inode.Ino, &cp)
+				}
+				if e.Kind == wire2.EvMkdir && !c.dirs[e.Inode.Ino].has(e.Stamp) {
+					c.putDirL(e.Inode.Ino, &dirc{ents: map[string]wire2.Dirent{}, complete: true})
+				}
 			}
 			c.mu.Unlock()
 		}
@@ -178,13 +203,17 @@ func (c *Client) applyEvent(e *wire2.Event) {
 		}
 	case wire2.EvUnlink, wire2.EvRmdir:
 		c.mu.Lock()
-		if d := c.dirs[e.Parent]; d != nil {
+		d := c.dirs[e.Parent]
+		late := d.has(e.Stamp)
+		if d != nil && !late {
 			d.del(e.Name)
 		}
 		if e.Inode != nil {
-			if _, ok := c.inodes[e.Ino]; ok {
+			if _, ok := c.inodes[e.Ino]; ok && !c.listedL(e.Ino, e.Stamp) {
 				cp := *e.Inode
 				c.putInodeL(e.Ino, &cp)
+			} else if ok && !c.stillListedL(e.Ino, e.Parent, e.Stamp) {
+				delete(c.inodes, e.Ino) // this mount may have removed another name since
 			}
 		} else {
 			delete(c.inodes, e.Ino)
@@ -194,7 +223,7 @@ func (c *Client) applyEvent(e *wire2.Event) {
 		}
 		c.mu.Unlock()
 		if kern {
-			if pk := c.knode(e.Parent); pk != nil {
+			if pk := c.knode(e.Parent); pk != nil && (!late || pk.names(e.Name, e.Ino)) {
 				pk.RmChild(e.Name)
 			}
 			c.notif.del(e.Parent, e.Name, e.Ino)
@@ -217,8 +246,12 @@ func (c *Client) applyEvent(e *wire2.Event) {
 				other = &wire2.Inode{Ino: e.Ino2, Nlink: 1}
 			}
 		}
-		c.applyRename(e.Parent, e.Name, e.Parent2, e.Name2, e.Flags, e.Ino, moved, other, false)
-		if e.Flags&2 == 0 {
+		c.mu.Lock()
+		late1, late2 := c.dirs[e.Parent].has(e.Stamp), c.dirs[e.Parent2].has(e.Stamp)
+		listed := late2 || c.listedL(e.Ino, e.Stamp)
+		c.mu.Unlock()
+		c.applyRename(e.Parent, e.Name, e.Parent2, e.Name2, e.Flags, e.Ino, moved, other, false, e.Stamp)
+		if e.Flags&2 == 0 && !listed {
 			c.setParent(e.Ino, e.Parent2)
 		}
 		if !kern {
@@ -226,6 +259,13 @@ func (c *Client) applyEvent(e *wire2.Event) {
 		}
 		p1, p2 := c.knode(e.Parent), c.knode(e.Parent2)
 		switch {
+		case late1 || late2: // each name by itself: it may stand for a newer file by now
+			if p1 != nil && p1.names(e.Name, e.Ino) {
+				p1.RmChild(e.Name)
+			}
+			if p2 != nil && !late2 {
+				p2.RmChild(e.Name2)
+			}
 		case p1 != nil && p2 != nil && e.Flags&2 != 0:
 			p1.ExchangeChild(e.Name, &p2.Inode, e.Name2)
 		case p1 != nil && p2 != nil:
@@ -242,11 +282,13 @@ func (c *Client) applyEvent(e *wire2.Event) {
 	case wire2.EvAttr, wire2.EvPublish:
 		if e.Inode == nil {
 			c.mu.Lock()
-			delete(c.inodes, e.Ino)
+			if !c.listedL(e.Ino, e.Stamp) {
+				delete(c.inodes, e.Ino)
+			}
 			c.mu.Unlock()
 		} else {
 			c.mu.Lock()
-			if old, ok := c.inodes[e.Inode.Ino]; !ok || old.Ver <= e.Inode.Ver {
+			if old, ok := c.inodes[e.Inode.Ino]; (!ok || old.Ver <= e.Inode.Ver) && !c.listedL(e.Inode.Ino, e.Stamp) {
 				cp := *e.Inode
 				c.putInodeL(e.Inode.Ino, &cp)
 			}
