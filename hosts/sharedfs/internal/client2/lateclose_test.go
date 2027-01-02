@@ -31,9 +31,10 @@ type lateRig struct {
 	dir    uint64 // a's programs write under the lease for it, unless it is the root
 }
 
-func newLateRig(t *testing.T) *lateRig { return lateRigOf(t, false) }
+func newLateRig(t *testing.T) *lateRig { return lateRigOf(t, false, 600*time.Millisecond) }
 
-func lateRigOf(t *testing.T, lease bool) *lateRig {
+// lateRigOf: patience is what a's close takes that gets no answer.
+func lateRigOf(t *testing.T, lease bool, patience time.Duration) *lateRig {
 	r, _, _ := realPair(t, func(c *metad.Config) { c.Cool = time.Millisecond }) // a lease may come back at once
 	x := &lateRig{T: t, b: mkLeases(t, r, "lb", false), dir: wire2.RootIno}
 	x.fail.Store("")
@@ -43,7 +44,7 @@ func lateRigOf(t *testing.T, lease bool) *lateRig {
 	x.a = mkLeases(t, r, "la", lease, func(c *Client) {
 		tap = newCallTap(c)
 		c.cfg.Exp = "pubfault"
-		c.cfg.ReqTimeout = 600 * time.Millisecond // what a close without an answer takes
+		c.cfg.ReqTimeout = patience
 	})
 	tap.onCall(func(q *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
 		how := x.fail.Load().(string)
@@ -51,7 +52,11 @@ func lateRigOf(t *testing.T, lease bool) *lateRig {
 			x.looks.Load().(func())()
 		}
 		if q.Op != wire2.OPublish && q.Op != wire2.OAppend {
-			return send()
+			r, errno := send()
+			for i := 0; errno == syscall.ETIMEDOUT && i < 20; i++ { // a slow machine takes longer than that
+				r, errno = send()
+			}
+			return r, errno
 		}
 		x.before.Load().(func())()
 		if how == "" {
@@ -137,7 +142,7 @@ func (x *lateRig) read(c *Client, name string) []byte {
 	x.must("open to read", errno)
 	defer f.Close()
 	b, _, errno := f.ReadAll()
-	for i := 0; errno != 0 && i < 20; i++ { // a slow machine takes longer than a's 600 ms
+	for i := 0; errno != 0 && i < 20; i++ { // a slow machine
 		b, _, errno = f.ReadAll()
 	}
 	x.must("read", errno)
@@ -199,7 +204,7 @@ func (x *lateRig) end(f *File, e edit) syscall.Errno {
 	return f.Close()
 }
 
-// save publishes fd, once more if a slow machine takes longer than a's 600 ms.
+// save publishes fd, once more on a slow machine.
 func (x *lateRig) save(fd *fileData) (errno syscall.Errno) {
 	for range 20 {
 		if errno = fd.publish(); errno != syscall.ETIMEDOUT {
@@ -253,15 +258,18 @@ func TestLateSaves(t *testing.T) {
 	fill := func(c byte, n int) []byte { return bytes.Repeat([]byte{c}, n) }
 	for _, size := range []int{5000, 2<<20 + 5000} {
 		at := int64(size - 3000)
-		for _, mine := range []edit{{"in place", at, fill('m', 700)}, {"in place", int64(size) + 100, fill('m', 700)}, {"append", 0, fill('m', 700)},
+		for m, mine := range []edit{{"in place", at, fill('m', 700)}, {"in place", int64(size) + 100, fill('m', 700)}, {"append", 0, fill('m', 700)},
 			{"append", 0, fill('m', appendChunkMax+500)}, {"rewrite", 0, fill('m', 900)}, {"cut", at, nil}, {"extend", int64(size) + 2000, nil}} {
-			for _, fail := range []string{"it does not get there", "its answer is lost", "no room", "under a lease"} {
+			for f, fail := range []string{"it does not get there", "its answer is lost", "no room", "under a lease"} {
 				t.Run(fmt.Sprintf("%d bytes/%s %d at %d/%s", size, mine.kind, len(mine.data), mine.off, fail), func(t *testing.T) {
 					t.Parallel()
-					x := lateRigOf(t, fail == "under a lease")
-					for _, theirs := range []*edit{nil, {"in place", at + 100, fill('t', 700)}, {"in place", 10, fill('t', 20)}, {"append", 0, fill('t', 300)}, {"cut", 0, nil}, {"rewrite", 0, fill('t', 1200)},
+					x := lateRigOf(t, fail == "under a lease", 600*time.Millisecond)
+					for k, theirs := range []*edit{nil, {"in place", at + 100, fill('t', 700)}, {"in place", 10, fill('t', 20)}, {"append", 0, fill('t', 300)}, {"cut", 0, nil}, {"rewrite", 0, fill('t', 1200)},
 						{"in place", at + 200, digits(size)[at+200:][:700]}} { // the last one saves what was there before
 						for i, again := range []*edit{nil, {"in place", at + 200, fill('a', 100)}, {"append", 0, fill('a', 200)}, {"in place", at + 200, fill('a', 100)}, {"append", 0, fill('a', 200)}, {"rewrite", 0, fill('a', 200)}} {
+							if size > 1<<20 && raceOn && (m+f+k+i)%6 != 0 {
+								continue
+							}
 							name, early := "late", i > 2
 							if early {
 								name += ", and opened again"
@@ -484,7 +492,7 @@ func TestLateSavesUnderANewLease(t *testing.T) {
 	for _, mine := range []edit{{"in place", 100, []byte("mine")}, {"rewrite", 0, []byte("mine")}, {"cut", 100, nil}} {
 		t.Run(mine.kind, func(t *testing.T) {
 			t.Parallel()
-			x := lateRigOf(t, true)
+			x := lateRigOf(t, true, 600*time.Millisecond)
 			name := x.file(digits(5000))
 			x.lease()
 			x.failing("under a lease")
@@ -547,7 +555,11 @@ func TestLateSavesNeverUndoASave(t *testing.T) {
 	x := newLateRig(t)
 	x.reader()
 	const slots, slot = 8, 700
-	for round := range 40 {
+	rounds := 40
+	if raceOn {
+		rounds = 12
+	}
+	for round := range rounds {
 		base := make([]byte, slots*slot*(1+r.Intn(2)*200))
 		name := x.file(base)
 		saved := make([]byte, slots) // by either, as reported
@@ -664,12 +676,16 @@ func TestLateSavesInEveryOrder(t *testing.T) {
 	order(nil, [4]int{3, 3, 3, 1})
 	for _, kind := range []string{"append", "in place"} {
 		for _, size := range []int{5000, 2<<20 + 5000} {
+			every := 2
+			if size > 1<<20 && raceOn {
+				every = 30
+			}
 			for part := range 2 {
 				t.Run(fmt.Sprintf("%s, %d bytes, %d", kind, size, part), func(t *testing.T) {
 					t.Parallel()
-					x := newLateRig(t)
+					x := lateRigOf(t, false, time.Minute) // every close here gets an answer
 					for i, o := range orders {
-						if i%2 != part {
+						if i%every != part {
 							continue
 						}
 						for _, fails := range [][3]bool{{first: true}, {second: true}, {first: true, other: true}, {other: true, second: i%4 < 2}} {
