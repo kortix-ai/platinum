@@ -11,7 +11,7 @@
 // a detach in flight; a late pull completion revived a parked mount).
 
 import { and, eq, inArray, isNull, lte, type SQL } from 'drizzle-orm';
-import { volumeMounts } from '../db/schema';
+import { hostCommands, volumeMounts } from '../db/schema';
 
 type Tx = any;
 
@@ -66,6 +66,19 @@ export const isMountState = (s: unknown): s is MountState => typeof s === 'strin
 /** Whether `from` may move to `to` (MOUNT_TRANSITIONS). */
 export function canMoveMount(from: MountState, to: MountState): boolean {
   return MOUNT_TRANSITIONS[from].includes(to);
+}
+
+/**
+ * The detach that a mount names (command_id), null when it names none. While
+ * the sandbox runs, a mount that is being detached is that command's alone:
+ * as long as it runs, nothing else ends the mount or gives it back, and a
+ * second detach waits for it; once it is done, the mount ends; once it has
+ * failed, the mount is there again, or the detach is sent anew.
+ */
+export async function detachOf(ex: Tx, commandId: string | null): Promise<Pick<typeof hostCommands.$inferSelect, 'id' | 'op' | 'status' | 'createdAt' | 'payload'> | null> {
+  const [cmd] = await ex.select({ id: hostCommands.id, op: hostCommands.op, status: hostCommands.status, createdAt: hostCommands.createdAt, payload: hostCommands.payload })
+    .from(hostCommands).where(eq(hostCommands.id, commandId ?? '')).limit(1);
+  return cmd ?? null;
 }
 
 /** What a guarded write re-checks besides the from-states: the row as the caller read it. */

@@ -108,6 +108,28 @@ dbTest('a detach of a running sandbox\'s parked share sends the host its share d
   expect(row.unmounted_at).not.toBeNull();
 }, 30_000);
 
+dbTest('a second detach of a share waits for the one that runs, whatever it says about its changes: a share saves none', async () => {
+  const { sbx, mountId } = await parkedShare(sfsHost, 'running', '/drives/twice');
+  let all!: Promise<Response[]>;
+  await pg.begin(async (tx: any) => {
+    await tx`SELECT 1 FROM volume_mounts WHERE id = ${mountId} FOR UPDATE`;
+    all = Promise.all(['', '?commit=false', '?commit=false'].map((q) => app.request(`/v1/sandboxes/${sbx}/volumes/${mountId}${q}`, { method: 'DELETE' })));
+    while ((await pg`SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%volume_mounts%'`).length < 3) await Bun.sleep(10);
+  });
+  expect((await all).map((r) => r.status)).toEqual([200, 200, 200]);
+  expect(await shareDetaches(sbx)).toHaveLength(1);
+  expect((await mountRow(mountId)).state).toBe('unmounted');
+
+  // One that is over, on a mount that was not told (the control plane ended in between), ends it.
+  const over = await parkedShare(sfsHost, 'running', '/drives/over');
+  const cmd = `cmd_over_${over.mountId}`;
+  await pg`INSERT INTO host_commands (id, host_id, sandbox_id, op, payload, status, finished_at)
+           VALUES (${cmd}, ${sfsHost}, ${over.sbx}, 'volume.share.detach', ${pg.json({ sandboxId: over.sbx, attachmentId: over.mountId, mountPath: '/drives/over' })}, 'done', now())`;
+  await pg`UPDATE volume_mounts SET state = 'unmounting', command_id = ${cmd} WHERE id = ${over.mountId}`;
+  expect((await detach(over.sbx, '/drives/over')).status).toBe(200);
+  expect([(await mountRow(over.mountId)).state, (await shareDetaches(over.sbx)).length]).toEqual(['unmounted', 1]);
+}, 30_000);
+
 dbTest('a stopped sandbox\'s parked share ends at once: no guest has it', async () => {
   const { sbx, mountId } = await parkedShare(sfsHost, 'stopped', '/drives/stopped');
   const res = await detach(sbx, '/drives/stopped');
