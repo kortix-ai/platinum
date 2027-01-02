@@ -128,9 +128,11 @@ export function isDashboardPage(origin: string, host: string | null, env: NodeJS
  * A WebSocket upgrade that carries a visitor's session from a page that is not the dashboard. A WebSocket is outside
  * CORS, and a shell's upgrade is a GET, so neither CORS nor isPreviewCsrf stops one. It goes by the Origin, which every
  * browser sends with a WebSocket; not every one sends Sec-Fetch-Site. The CLI and the SDKs send a bearer and no Origin.
+ * An Authorization header beside the cookie changes nothing: whether it signs anybody in is not known here. What the
+ * caller does with the answer is leave the cookie unread, or refuse whoever it signed in.
  */
 export function isForeignSocket(headers: Headers, env: NodeJS.ProcessEnv = process.env): boolean {
-  if (headers.get('authorization') || !headers.get('cookie')) return false;
+  if (!headers.get('cookie')) return false;
   const origin = headers.get('origin');
   return origin !== null && !isDashboardPage(origin, headers.get('host'), env);
 }

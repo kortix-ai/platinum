@@ -108,8 +108,8 @@ dbTest("a session opens a terminal from the dashboard's own pages", () => {
   for (const label of ['session-console', 'session-own-host', 'session-no-origin']) expect(probeFor(label).code, label).toBe(101);
 });
 
-dbTest('a session opens none from any other page, also beside a junk token', () => {
-  for (const label of ['session-elsewhere', 'session-opaque', 'session-elsewhere-junk-token']) {
+dbTest('a session opens none from any other page, also beside a key that signs nobody in', () => {
+  for (const label of ['session-elsewhere', 'session-opaque', 'session-elsewhere-junk-token', 'session-elsewhere-junk-bearer', 'session-elsewhere-basic']) {
     const p = probeFor(label);
     expect(p.code, label).toBe(403);
     expect(p.reason).toContain("the dashboard's own pages only");

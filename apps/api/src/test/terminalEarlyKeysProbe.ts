@@ -27,7 +27,7 @@ const cert = readFileSync(join(dir, 'host.crt'));
 const key = readFileSync(join(dir, 'host.key'));
 writeFileSync(join(dir, 'ca.pem'), cert);
 
-type Session = { request: string; after: string; afterBeforeReady: string };
+type Session = { request: string; after: string; afterBeforeReady: string; closed?: true };
 const sessions: Session[] = [];
 const ACK = (() => {
   const body = new TextEncoder().encode('{"ok":true,"exit_code":0}');
@@ -65,6 +65,7 @@ const fakeHost = Bun.listen<{ head: string; upgraded: boolean; s: Session }>({
       }
       st.s.after += new TextDecoder().decode(chunk);
     },
+    close(sock) { sock.data.s.closed = true; },
   },
 });
 
@@ -134,6 +135,19 @@ await probe('same-tick-2', 'echo EARLY_SAME_TICK_2\n', { delayMs: 0 });
 await probe('late-client', 'echo EARLY_LATE_CLIENT\n', { delayMs: 300 });
 // A 1 MiB paste as soon as the shell is there: more than one socket write takes.
 await probe('paste', 'echo BEFORE_PASTE\n', { delayMs: 300, paste: 1024 * 1024 });
+
+// Clients that are gone as soon as they are in: what each had opened towards the guest is closed as well.
+await keepRunning();
+const before = sessions.length;
+for (let i = 0; i < 10; i++) {
+  await new Promise<void>((gone) => {
+    const ws = new WebSocket(`ws://127.0.0.1:${srv.port}/v1/sandboxes/${VM}/terminal?token=${encodeURIComponent(process.env.ADMIN_TOKEN!)}`);
+    ws.onopen = () => ws.terminate();
+    ws.onclose = () => gone();
+  });
+}
+await Bun.sleep(2_000);
+console.log(`PROBE ${JSON.stringify({ label: 'dropped', opened: sessions.length - before, left: sessions.slice(before).filter((s) => !s.closed).length })}`);
 
 await pg`DELETE FROM sandbox_billing_watermark WHERE sandbox_id = ${VM}`;
 await pg`DELETE FROM sandboxes WHERE org_id = ${ORG}`;

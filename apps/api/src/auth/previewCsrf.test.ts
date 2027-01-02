@@ -118,8 +118,10 @@ describe('isForeignSocket', () => {
       __resetDashboardOriginsForTests();
     }
   });
-  it('keeps a bearer, a caller that is no browser, and a page with no session', () => {
-    expect(foreign({ origin: PREVIEWS[0], authorization: 'Bearer pt_live_x' })).toBe(false);
+  it('an Authorization header makes a page no other one', () => {
+    for (const authorization of ['Bearer pt_live_x', 'Basic eDp5']) expect([foreign({ origin: PREVIEWS[0], authorization }), foreign({ origin: 'https://www.platinum.dev', authorization })]).toEqual([true, false]);
+  });
+  it('keeps a caller that is no browser, and a page with no session', () => {
     expect(foreign({})).toBe(false);
     expect(isForeignSocket(h({ origin: PREVIEWS[0] }), hosted)).toBe(false);
   });

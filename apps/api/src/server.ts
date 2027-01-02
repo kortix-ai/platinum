@@ -4516,14 +4516,22 @@ const server = Bun.serve(scopeServe({
       // The session opens a terminal from the dashboard's own pages only
       // (auth/previewCsrf.ts): a WebSocket is outside CORS and this branch runs
       // before authMiddleware. On any other page the cookie is not read, so a
-      // `?token=` there stands on its own and a junk one opens nothing.
+      // key there, in the header or in `?token=`, stands on its own and a junk
+      // one opens nothing.
       const foreign = isForeignSocket(req.headers);
+      let asked: Request = req;
+      if (foreign) {
+        const headers = new Headers(req.headers);
+        headers.delete('cookie');
+        asked = new Request(req.url, { headers });
+        bindServerRequest(asked, req);
+      }
       const token = url.searchParams.get('token');
       try {
-        auth = (foreign ? null : await authenticateRequest(
-          req.headers.get('authorization') ?? undefined,
-          req.headers.get('cookie') ?? undefined,
-          req,
+        auth = (await authenticateRequest(
+          asked.headers.get('authorization') ?? undefined,
+          asked.headers.get('cookie') ?? undefined,
+          asked,
         )) ?? (token ? await authenticate(token) : null);
       } catch (e: any) {
         if (e instanceof AuthOverloadedError || e?.name === 'AuthOverloadedError') {
@@ -4785,6 +4793,10 @@ const server = Bun.serve(scopeServe({
           },
         });
         (ws.data as any).sock = sock;
+        // The client went while this was connecting: close() has run, found no
+        // socket to end, and will not run again. Left open, the guest's shell
+        // would stay, with its slot already given back.
+        if (ws.readyState !== WebSocket.OPEN) sock.end();
       } catch (e) {
         try { ws.close(1011, String(e)); } catch {}
       }

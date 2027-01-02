@@ -17,6 +17,7 @@ type Probe = {
   label: string; tunnel: boolean; request: string;
   firstLineDelivered: boolean; lateDelivered: boolean; inOrder: boolean;
   pasteDelivered: boolean | null; sentBeforeReady: number; prompt: boolean;
+  opened?: number; left?: number;
 };
 let probes: Probe[] = [];
 let stderrTail = '';
@@ -69,4 +70,10 @@ dbTest('a 1 MiB paste arrives whole', () => {
   const p = probeFor('paste');
   expect(p.pasteDelivered, 'the tail of a paste larger than one socket write was dropped').toBe(true);
   expect(p.lateDelivered).toBe(true);
+});
+
+dbTest('a client that leaves right after the 101 leaves no shell open behind it', () => {
+  const p = probeFor('dropped');
+  expect(p.opened, 'none of them was connected to the guest, so this shows nothing').toBeGreaterThan(0);
+  expect(p.left).toBe(0);
 });
