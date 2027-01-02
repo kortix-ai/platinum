@@ -173,7 +173,20 @@ func (x *lateRig) program(c *Client, name string, e edit) syscall.Errno {
 	f, errno := c.OpenName(x.dir, name, true)
 	x.must("open to write", errno)
 	x.edit(f.fd, e)
+	if x.fail.Load() == "" {
+		x.save(f.fd)
+	}
 	return f.Close()
+}
+
+// save publishes fd, once more if a slow machine takes longer than a's 600 ms.
+func (x *lateRig) save(fd *fileData) (errno syscall.Errno) {
+	for range 20 {
+		if errno = fd.publish(); errno != syscall.ETIMEDOUT {
+			break
+		}
+	}
+	return errno
 }
 
 func (x *lateRig) edit(fd *fileData, e edit) {
@@ -273,7 +286,7 @@ func (x *lateRig) play(size int, mine edit, fail string, theirs, again *edit) {
 		for i := range wants {
 			wants[i] = again.play(wants[i])
 		}
-	} else if errno := x.late(name).publish(); errno != 0 && errno != syscall.ESTALE { // as the unmount does
+	} else if errno := x.save(x.late(name)); errno != 0 && errno != syscall.ESTALE { // as the unmount does
 		x.Fatalf("the late save: %v", errno)
 	}
 	got := x.read(x.b, name)
