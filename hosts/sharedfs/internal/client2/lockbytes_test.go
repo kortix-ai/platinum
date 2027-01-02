@@ -459,6 +459,68 @@ func TestBytesLeftOverByAnUnlock(t *testing.T) {
 	}
 }
 
+// The last close of a file could not save it. Some of its bytes were written under a
+// lock that is gone, and another mount has the lock now, and has not changed the file.
+// Those bytes go, and the others are saved later (lateclose.go).
+func TestLateBytesWithAndWithoutALock(t *testing.T) {
+	for _, size := range []int{100, 200 << 10} {
+		t.Run(fmt.Sprint(size), func(t *testing.T) {
+			e := newLockHost(t)
+			b, _ := e.host("hostB", false)
+			cache := t.TempDir()
+			a, err := New(Config{Metad: e.ops, HTTP: e.hl, Vol: "lockhost", Cache: cache, ID: "hostA", Mountpoint: "/x", Exp: "pubfault"})
+			if err == nil {
+				err = a.Start()
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(a.Close)
+			want := bytes.Repeat([]byte("."), size)
+			ino, errno := b.LibCreateFile(1, "f", want)
+			if errno != 0 || b.flushFor(ino) != 0 {
+				t.Fatal(errno)
+			}
+			h, plain := openH(t, a, ino), openH(t, a, ino)
+			if errno := h.Setlkw(bg, 1, posixW(0, 9), 0); errno != 0 {
+				t.Fatal(errno)
+			}
+			for h, at := range map[*handle]int64{h: 0, plain: 20} {
+				if _, errno := h.Write(bg, []byte("mine"), at); errno != 0 {
+					t.Fatal(errno)
+				}
+			}
+			copy(want[20:], "mine")
+			fault := filepath.Join(cache, "pubfault") // while it is there, no publish of A's works
+			if err := os.WriteFile(fault, nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			closeH(h, 1)
+			if errno := plain.Flush(bg); errno != syscall.EIO {
+				t.Errorf("close: %v, want EIO", errno)
+			}
+			closeH(plain)
+			hb := openH(t, b, ino)
+			if errno := hb.Setlkw(bg, 2, posixW(0, 9), 0); errno != 0 {
+				t.Fatal(errno)
+			}
+			defer closeH(hb, 2)
+			os.Remove(fault)
+			if !h.fd.isLate() {
+				t.Error("it is not late")
+			}
+			if errno := h.fd.publish(); errno != 0 { // as the unmount does
+				t.Errorf("the late save: %v", errno)
+			}
+			for _, c := range []*Client{a, b} {
+				if got := readAll(t, c, "f"); !bytes.Equal(got, want) {
+					t.Errorf("%s reads %q ..., want %q ...", c.cfg.ID, got[:30], want[:30])
+				}
+			}
+		})
+	}
+}
+
 // The same for a lock served under a directory lease: what was written under
 // it goes with the lease, published into the lease or not.
 func TestBytesWrittenUnderALockOfALostLease(t *testing.T) {
