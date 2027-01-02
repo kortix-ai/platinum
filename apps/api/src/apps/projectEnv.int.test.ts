@@ -1,14 +1,13 @@
 // What a project shares with its apps, in their releases, over the real routes and a real Postgres (apps/testRig.ts
 // says what stands in for a host). Run: bun test src/apps/projectEnv.int.test.ts
 import { afterAll, beforeAll, expect, setDefaultTimeout } from 'bun:test';
-import postgres from 'postgres';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { Rig } from './testRig';
 
 setDefaultTimeout(60_000);
 const pg = intPg(4);
 const rig = new Rig(pg);
-const { decryptEnv } = await import('./env');
+const { decryptEnv, sealEnv } = await import('./env');
 
 beforeAll(async () => {
   if (!DB_READY) return;
@@ -22,12 +21,7 @@ type Env = Record<string, { value: string; secret?: boolean }>;
 let n = 0;
 const project = async () => (await rig.call('POST', '/projects', { name: `p${++n}` })).body.id as string;
 /** The project shares these from now on, and nothing else. */
-const share = async (id: string, runtime_env: Env, build_env: Env = {}) => {
-  const was = (await rig.call('GET', `/projects/${id}`)).body;
-  const gone = (env: object) => Object.fromEntries(Object.keys(env).map((k) => [k, null]));
-  const r = await rig.call('PATCH', `/projects/${id}`, { runtime_env: { ...gone(was.runtime_env), ...runtime_env }, build_env: { ...gone(was.build_env), ...build_env } });
-  expect(r.status).toBe(200);
-};
+const share = (id: string, runtime_env: Env, build_env: Env = {}) => pg`UPDATE app_projects SET runtime_env = ${pg.json(sealEnv(runtime_env) as any)}, build_env = ${pg.json(sealEnv(build_env) as any)} WHERE id = ${id}`;
 const live = async (d: string) => { const r = await rig.ended(d); expect([r.status, r.error_message]).toEqual(['live', null]); return r; };
 /** The variables of the VM that release `d` runs in, without those the platform gives. */
 const inVm = async (d: any) => { const { PORT: _port, PT_APP_URL: _url, ...env } = (await pg`SELECT env_vars FROM sandboxes WHERE id = ${d.sandbox_id}`)[0]!.env_vars; return env; };
@@ -171,23 +165,9 @@ dbTest("a project's variables are edited and shown as an app's are, and changed 
   await refused({ env_mode: 'merge', build_env: { BIG: half } }, 'project_env_too_large');
   expect(await rig.call('POST', '/projects', { name: 'big', runtime_env: { BIG: half }, build_env: { BIG: half } })).toMatchObject({ status: 400, body: { code: 'project_env_too_large', max: 65536 } });
   expect((await rig.call('GET', `/projects/${id}`)).body.build_env).toEqual({ B: { secret: false, value: 'b' } });
-});
-
-dbTest('while a control plane from before projects still runs, none can be shared, but taken away', async () => {
-  const p = await project();
-  await share(p, { K: { value: '1' } });
-  const old = postgres((await import('../db/client')).url, { max: 1, connection: { application_name: 'platinum-cp-ctl-vms-4711' } });
-  const env = { runtime_env: { K: { value: '2' } } }, late = { status: 409, body: { code: 'update_in_progress' } };
-  await old`SELECT 1`;
-  try {
-    expect(await rig.call('PATCH', `/projects/${p}`, env)).toMatchObject(late);
-    expect(await rig.call('POST', '/projects', { name: 'too early', build_env: env.runtime_env })).toMatchObject(late);
-    expect((await rig.call('PATCH', `/projects/${p}`, { name: 'renamed', runtime_env: { K: null } })).body).toMatchObject({ name: 'renamed', runtime_env: {} });
-    // It knows several VMs of an app: that is not held up.
-    expect(await (await import('./vms')).olderRuns()).toBe(false);
-  } finally { await old.end({ timeout: 2 }); }
-  // Its connection is gone a moment after it.
-  await rig.until('shared', async () => (await rig.call('PATCH', `/projects/${p}`, env)).status === 200);
+  // Nor does a great many of names without a value: a release lists them once more.
+  const names = Object.fromEntries(Array.from({ length: 200 }, (_, i) => [`N${i}_`.padEnd(250, 'x'), { value: '' }]));
+  expect(await rig.call('POST', '/projects', { name: 'names', runtime_env: names })).toMatchObject({ status: 400, body: { code: 'project_env_too_large' } });
 });
 
 dbTest('which apps of a project an edit waits for: not one never deployed, one on its way, or one with its own value', async () => {

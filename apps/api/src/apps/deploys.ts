@@ -379,11 +379,11 @@ export async function alreadyShips(x: Acting, commit: DeployCommit): Promise<boo
  */
 export async function appsBehind(of: AppRow[], shared: Shared): Promise<Set<string>> {
   if (!of.length) return new Set();
-  const live = of.flatMap((a) => a.currentDeploymentId ?? []);
+  const live = of.flatMap((a) => a.currentDeploymentId ?? []), byId = new Map(of.map((a) => [a.id, a]));
   const newest = await db.selectDistinctOn([appDeployments.appId]).from(appDeployments)
     .where(and(inArray(appDeployments.appId, of.map((a) => a.id)), or(inArray(appDeployments.status, PENDING as string[]), live.length ? inArray(appDeployments.id, live) : undefined)))
     .orderBy(appDeployments.appId, desc(appDeployments.seq));
-  return new Set(newest.flatMap((d) => (editedSince(d, of.find((a) => a.id === d.appId)!, shared) ? [d.appId] : [])));
+  return new Set(newest.flatMap((d) => (editedSince(d, byId.get(d.appId)!, shared) ? [d.appId] : [])));
 }
 /** Those of project `p`. */
 export const behindIn = async (p: ProjectRow): Promise<Set<string>> =>

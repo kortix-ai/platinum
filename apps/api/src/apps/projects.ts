@@ -13,10 +13,10 @@ export const MAX_PROJECTS = 50;
 export class TooManyProjects extends Error {
   constructor() { super(`an organization can have at most ${MAX_PROJECTS} projects; delete one first`); }
 }
-/** The most its variables take, as they are stored: a secret one is a third longer than its value. Each release of its apps keeps a copy. */
+/** The most that what a project shares adds to a release: the variables as they are stored, where a secret one is a third longer than its value, and the list of their names. */
 export const MAX_SHARED_BYTES = 64 * 1024;
 export class SharesTooMuch extends Error {
-  constructor(readonly bytes: number) { super(`the variables of a project can take ${MAX_SHARED_BYTES} bytes in all, as they are stored; these take ${bytes}`); }
+  constructor(readonly bytes: number) { super(`the variables of a project can take ${MAX_SHARED_BYTES} bytes in all, as a release keeps them: encrypted, and each name once more; these take ${bytes}`); }
 }
 export class ProjectGone extends Error { constructor() { super('project not found'); } }
 export class ProjectHasApps extends Error {
@@ -24,7 +24,7 @@ export class ProjectHasApps extends Error {
 }
 
 const notTooMuch = (s: Shared): void => {
-  const bytes = Buffer.byteLength(JSON.stringify([s.runtimeEnv, s.buildEnv]));
+  const bytes = Buffer.byteLength(JSON.stringify([s.runtimeEnv, s.buildEnv, Object.keys(s.runtimeEnv), Object.keys(s.buildEnv)]));
   if (bytes > MAX_SHARED_BYTES) throw new SharesTooMuch(bytes);
 };
 
@@ -61,10 +61,10 @@ export async function saveProject(tx: Tx, p: ProjectRow, patch: Partial<Pick<Pro
 }
 
 /** An app of a project, as the project shows it. */
-export type AppIn = { id: string; slug: string; name: string | null; projectId: string | null };
+export type AppIn = { id: string; slug: string; name: string | null; projectId: string | null; stoppedAt: Date | null };
 /** The apps of an organization that are in a project, or those in `id` only. */
 export const appsIn = (orgId: string, id?: string, on: Pick<Tx, 'select'> = dbGlobal): Promise<AppIn[]> =>
-  on.select({ id: apps.id, slug: apps.slug, name: apps.name, projectId: apps.projectId }).from(apps)
+  on.select({ id: apps.id, slug: apps.slug, name: apps.name, projectId: apps.projectId, stoppedAt: apps.stoppedAt }).from(apps)
     .where(and(eq(apps.orgId, orgId), isNull(apps.deletedAt), id ? eq(apps.projectId, id) : isNotNull(apps.projectId))).orderBy(asc(apps.slug));
 
 /** For an app that is put in it: the project is one of `orgId`, and is not deleted before `g` ends. Throws ProjectGone. */

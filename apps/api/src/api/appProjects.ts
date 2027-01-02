@@ -8,14 +8,12 @@ import { EnvEditZ, EnvInZ, UnknownEnvKey, editEnv, maskEnv, patchEnv, sealEnv } 
 import { MAX_SHARED_BYTES, ProjectGone, ProjectHasApps, SharesTooMuch, TooManyProjects, appsIn, createProject, deleteProject, onProject, projectOf, projectsOf, saveProject, type AppIn, type ProjectRow } from '../apps/projects';
 import type { DeploymentRow } from '../apps/state';
 import { spendRefusal } from '../apps/spend';
-import { olderRuns } from '../apps/vms';
 import { audit } from '../audit';
 import type { AuthCtx } from '../auth';
-import { db } from '../db/client';
 import { isUniqueViolation } from '../db/pgErrors';
 import { gate, refusals } from './apps';
 
-/** The most apps that one call to deploy a project makes a release for or is refused for. It says where the next goes on. */
+/** The most apps that one call to deploy a project asks. It says where the next goes on. */
 export const DEPLOY = { atOnce: 100 };
 
 const NameZ = z.string().trim().min(1).max(64).refine((s) => !s.includes('\0'), 'must not contain NUL');
@@ -23,11 +21,6 @@ const CreateBody = z.object({ name: NameZ, runtime_env: EnvInZ.optional(), build
 /** The variables as an app's own are edited (PATCH /v1/apps/:id). */
 const PatchBody = z.object({ name: NameZ.optional(), runtime_env: EnvEditZ.optional(), build_env: EnvEditZ.optional(), env_mode: z.enum(['replace', 'merge']).optional() }).strict();
 
-/** One from before projects would release an app without what its project shares, and by a rollback give it that as its own. */
-class OlderRuns extends Error { constructor() { super('the platform is being updated, and part of it does not know the variables of a project yet; try again in a few minutes'); } }
-/** Where it cannot be told, they are shared: then only the release made in those minutes is without them, and its app says so. */
-const mayShare = async (): Promise<void> => { if (await olderRuns(db, undefined, 'env')) throw new OlderRuns(); };
-const sets = (...envs: Array<object | undefined>) => envs.some((env) => Object.values(env ?? {}).some((v) => v !== null));
 /** `after`: the `next` of the call before. */
 const DeployQuery = z.object({ after: z.string().max(64).default('') });
 
@@ -49,7 +42,6 @@ async function answered(c: any, work: (auth: AuthCtx) => Promise<Response>): Pro
     if (e instanceof ProjectGone) return c.json({ error: e.message, code: 'project_not_found' }, 404);
     if (e instanceof ProjectHasApps) return c.json({ error: e.message, code: 'project_has_apps', apps: e.apps.map((a) => a.slug) }, 409);
     if (e instanceof SharesTooMuch) return c.json({ error: e.message, code: 'project_env_too_large', max: MAX_SHARED_BYTES, bytes: e.bytes }, 400);
-    if (e instanceof OlderRuns) return c.json({ error: e.message, code: 'update_in_progress' }, 409);
     if (e instanceof UnknownEnvKey) return c.json({ error: e.message, code: 'env_key_not_stored', key: e.key }, 400);
     if (e instanceof TooManyProjects) return c.json({ error: e.message, code: 'project_limit_exceeded' }, 429);
     if (isUniqueViolation(e)) return c.json({ error: 'the organization has a project with this name', code: 'project_name_taken' }, 409);
@@ -60,7 +52,6 @@ async function answered(c: any, work: (auth: AuthCtx) => Promise<Response>): Pro
 export const appProjectsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/', (c) => answered(c, async (auth) => {
     const body = CreateBody.parse(await c.req.json());
-    if (sets(body.runtime_env, body.build_env)) await mayShare();
     const p = await createProject({ orgId: auth.orgId, name: body.name, createdBy: auth.userId ?? null, runtimeEnv: sealEnv(body.runtime_env), buildEnv: sealEnv(body.build_env) });
     await audit(c, 'app_project.create', { resourceType: 'app_project', resourceId: p.id, sync: true });
     return c.json(await viewOf(p), 201);
@@ -76,7 +67,6 @@ export const appProjectsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   }))
   .patch('/:id', (c) => answered(c, async (auth) => {
     const body = PatchBody.parse(await c.req.json());
-    if (sets(body.runtime_env, body.build_env)) await mayShare();
     const edit = (stored: ProjectRow['runtimeEnv'], to: z.infer<typeof EnvEditZ>) => (body.env_mode === 'merge' ? patchEnv(stored, to) : editEnv(stored, to));
     // Made to the project as it then is: two people each adding a variable both keep theirs.
     const p = await onProject(auth.orgId, c.req.param('id'), (p, tx) => saveProject(tx, p, {
@@ -95,11 +85,11 @@ export const appProjectsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (!p) throw new ProjectGone();
     const behind = await behindIn(p), deployments: object[] = [], refused: object[] = [];
     // Ordered here, as `after` is compared: the database may sort a hyphen in another way.
-    const waiting = (await appsIn(auth.orgId, p.id)).filter((a) => behind.has(a.id) && a.slug > after).sort((a, b) => (a.slug < b.slug ? -1 : 1));
-    let asked = 0;
-    for (const { id, slug } of waiting) {
-      if (deployments.length + refused.length >= DEPLOY.atOnce) break;
-      asked++;
+    // A stopped one has it all when it starts.
+    const waiting = (await appsIn(auth.orgId, p.id)).filter((a) => behind.has(a.id) && !a.stoppedAt && a.slug > after).sort((a, b) => (a.slug < b.slug ? -1 : 1));
+    // Each counts that is asked, also one that turns out to have been deployed or stopped since.
+    const asked = waiting.slice(0, DEPLOY.atOnce);
+    for (const { id, slug } of asked) {
       const got: { release?: DeploymentRow | null; spent?: Awaited<ReturnType<typeof spendRefusal>> } = {};
       const r = await refusals(c, async () => {
         // Before each: the ones before it may have used up what was left.
@@ -116,14 +106,14 @@ export const appProjectsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       if (!r.ok) {
         // Nothing was done yet, and it is not about this app.
         if (got.spent && !deployments.length && !refused.length) return c.json(got.spent.body, got.spent.status);
-        refused.push({ app_id: id, slug, ...await r.json() as object });
+        refused.push({ app_id: id, slug, code: 'not_found', ...await r.json() as object });
       } else if (got.release) {
         await audit(c, 'app.deploy', { resourceType: 'app', resourceId: id, metadata: { project: p.id }, sync: true });
         deployments.push({ app_id: id, slug, deployment: deploymentRef(got.release) });
       }
     }
-    const left = waiting.length - asked;
-    return c.json({ deployments, refused, ...(left ? { not_asked: left, next: waiting[asked - 1]!.slug } : {}) }, deployments.length ? 202 : refused.length ? 409 : 200);
+    const left = waiting.length - asked.length;
+    return c.json({ deployments, refused, ...(left ? { not_asked: left, next: asked.at(-1)!.slug } : {}) }, deployments.length ? 202 : refused.length ? 409 : 200);
   }))
   .delete('/:id', (c) => answered(c, async (auth) => {
     const id = c.req.param('id');
