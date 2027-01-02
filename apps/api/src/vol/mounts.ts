@@ -716,10 +716,11 @@ async function assertMountableFromLive(
   // Only an exclusive request asks whether any mount is live, and how many
   // for its refusal: a shared mount's check never counts them. A held one
   // (retry_at set, optionalMounts.ts) has no device: it only waits for the
-  // volume, and is refused in its turn while this one has it.
+  // volume, and is refused in its turn while this one has it. So has one that
+  // failed for good: the next start of its sandbox only makes it wait again.
   const [live] = await ex.execute(sql`
     SELECT count(*)::int AS n, min(sandbox_id) AS sandbox FROM volume_mounts
-     WHERE volume_id = ${vol.id} AND unmounted_at IS NULL AND retry_at IS NULL
+     WHERE volume_id = ${vol.id} AND unmounted_at IS NULL AND retry_at IS NULL AND state <> 'failed'
   `) as Array<{ n: number; sandbox: string | null }>;
   if (Number(live?.n ?? 0) > 0) {
     const n = Number(live!.n);

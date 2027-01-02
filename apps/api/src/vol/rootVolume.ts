@@ -326,10 +326,10 @@ export async function createRootVolume(orgId: string, tpl: TemplateLike, sizeGiB
   return row;
 }
 
-/** Live (or parked) mounts of a volume: a root volume has exactly one writer, ever. A held one only waits (assertSingleWriter asks the same). */
+/** Live (or parked) mounts of a volume: a root volume has exactly one writer, ever. A held one only waits, one that failed for good has no device (assertSingleWriter asks the same). */
 async function volumeMountCount(volumeId: string, ex: Tx = db): Promise<number> {
   const [r] = await ex.execute(sql`
-    SELECT count(*)::int AS n FROM volume_mounts WHERE volume_id = ${volumeId} AND unmounted_at IS NULL AND retry_at IS NULL
+    SELECT count(*)::int AS n FROM volume_mounts WHERE volume_id = ${volumeId} AND unmounted_at IS NULL AND retry_at IS NULL AND state <> 'failed'
   `) as any[];
   return Number(r?.n ?? 0);
 }
@@ -421,11 +421,11 @@ export async function assertSingleWriter(tx: Tx, prepared: PreparedMount[], sand
   // buffers per mount in every create. Both answers come from partial indexes
   // (migrations/2026-11-04-volume-mounts-live-indexes.sql).
   // A held mount (retry_at set, optionalMounts.ts) has no device and only waits for the volume: it is
-  // not counted. Whether one is held is in the row, not in the index: only a volume that has a root or
+  // not counted, nor is one that failed for good (its next start makes it wait, mounts.ts volMountsForCommand). Whether one is held is in the row, not in the index: only a volume that has a root or
   // exclusive mount is asked, and that one has few.
   const mounts = prepared.map((p) => send(tx.execute(sql`
     SELECT s.*, CASE WHEN s.sole_path IS NULL THEN 0 ELSE (SELECT count(*) FROM (SELECT 1 FROM volume_mounts
-             WHERE volume_id = ${p.vol.id} AND unmounted_at IS NULL AND retry_at IS NULL LIMIT 2) t) END::int AS live
+             WHERE volume_id = ${p.vol.id} AND unmounted_at IS NULL AND retry_at IS NULL AND state <> 'failed' LIMIT 2) t) END::int AS live
       FROM (SELECT (SELECT mount_path FROM volume_mounts
              WHERE volume_id = ${p.vol.id} AND unmounted_at IS NULL AND (mount_path = '/' OR exclusive)
              ORDER BY (mount_path = '/') DESC LIMIT 1) AS sole_path,

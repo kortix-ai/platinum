@@ -127,7 +127,7 @@ beforeAll(async () => {
   if (!DB_READY) return;
   ORG = await makeOrg(pg);
   HOST = await makeHost(pg, { state: 'ready' });
-  await pg`UPDATE hosts SET cpu_total = 64, ram_total_mb = 131072, disk_total_gb = 2048, last_heartbeat = now(),
+  await pg`UPDATE hosts SET cpu_total = 256, ram_total_mb = 131072, disk_total_gb = 2048, last_heartbeat = now(),
                             metadata = ${pg.json({ cpu_used_pct: 1 })},
                             vol_v = 1, vol_config_fingerprint = ${FP}, internal_ip = '127.0.0.1', proxy_reachable = true
            WHERE id = ${HOST}`;
@@ -473,6 +473,38 @@ dbTest('a mount that only waits for a volume keeps no one-writer mount out, and 
       expect([d.body.mounts, d.body.sandbox_id]).toEqual([1, b.body.id]);
       expect(d.body.error).toContain(b.body.id);
     }
+  }
+});
+
+dbTest('a mount that failed for good keeps no one-writer mount out, and the next start of its sandbox does not open the volume beside that one', async () => {
+  auth = keyAuth(null);
+  const { db } = await import('../db/client');
+  const { onSandboxState, volMountsForCommand } = await import('./mounts');
+  const { holdAfterHostFailure } = await import('./optionalMounts');
+  for (const mountOf of [
+    (volume: string) => ({ volumes: { '/data': { volume, exclusive: true } } }),
+    (volume: string) => ({ root_volume: { volume } }),
+  ]) {
+    __resetBucketsForTest();
+    const work = await volume(false);
+    const b = await post('/v1/sandboxes', { template: TPL, volumes: { '/data': { volume: work.name, required: false } } });
+    expect(b.status, JSON.stringify(b.body)).toBeLessThan(300);
+    await pg`UPDATE sandboxes SET state = 'running', host_id = ${HOST} WHERE id = ${b.body.id}`;
+    const [m] = await liveMounts(b.body.id);
+    // It has the volume until its host says that the guest cannot take one.
+    expect((await post('/v1/sandboxes', { template: TPL, ...mountOf(work.name) })).status).toBe(409);
+    expect(await holdAfterHostFailure(m!.id, { code: 'template_lacks_volume_support' })).toBe(true);
+    const c = await post('/v1/sandboxes', { template: TPL, ...mountOf(work.name) });
+    expect(c.status, JSON.stringify(c.body)).toBeLessThan(300);
+
+    await onSandboxState(b.body.id, 'stopped');
+    const boot = await db.transaction((tx: any) => volMountsForCommand(tx, b.body.id, HOST, 'sandbox.start', true));
+    expect(boot.volMounts ?? []).toEqual([]);
+    await pg`UPDATE sandboxes SET state = 'running' WHERE id = ${b.body.id}`;
+    await pg`UPDATE volume_mounts SET retry_at = now() WHERE id = ${m!.id}`;
+    await retryHeldMounts();
+    const [w] = await pg`SELECT state, generation, retry_at IS NOT NULL AS waits FROM volume_mounts WHERE id = ${m!.id}`;
+    expect(w).toEqual({ state: 'pending', generation: m!.generation, waits: true });
   }
 });
 
