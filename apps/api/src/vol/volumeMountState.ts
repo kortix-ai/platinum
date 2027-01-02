@@ -120,6 +120,21 @@ export const detachIsHalfDone = (m = 'm') => sql.raw(`COALESCE((SELECT d.op = 'v
 export const halfDetached = (m = 'm') => sql`((${sql.raw(m)}.state = 'unmounting' OR ${sql.raw(m)}.state = 'lost' AND ${sql.raw(m)}.error = ${HOST_LOST_ERROR})
   AND ${detachIsHalfDone(m)})`;
 
+/**
+ * The detach that a mount still waits for, null when there is none: the one it
+ * was sent last while it is unmounting; one that is half done on a host that
+ * stopped answering; and one that its host still works on when the stop of its
+ * sandbox has parked the mount, as only that host knows which of the two saved
+ * it. One that never ran, or failed, has no say in a parked mount any more.
+ */
+export async function detachAwaited(ex: Tx, m: { state: string; error: string | null; commandId: string | null }): ReturnType<typeof detachOf> {
+  if (!['unmounting', 'parked', 'lost'].includes(m.state)) return null;
+  const cmd = await detachOf(ex, m.commandId);
+  if (!cmd || m.state === 'unmounting') return cmd;
+  const waits = m.state === 'parked' ? cmd.op === 'volume.unmount' && cmd.status === 'in_progress' : m.error === HOST_LOST_ERROR && detachHalfDone(cmd);
+  return waits ? cmd : null;
+}
+
 /** What a guarded write re-checks besides the from-states: the row as the caller read it. */
 type MountFence = {
   /** The host the row must still be placed on. */

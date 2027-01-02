@@ -1437,17 +1437,20 @@ async function resumeDetach(hostId: string, deadCmdId: string, p: Record<string,
 
 /**
  * Detaches that are half done (volumeMountState.ts) past their quick resends:
- * one more each, two minutes after the last ended. A done one too: this
- * control plane ended before it took the mount off, and its host finds
- * nothing to do. So does one whose host was lost and is back. Run by the
- * reapers every minute, and at once for a sandbox that has stopped or was
- * deleted: its VM was all that the detach waited for.
+ * one more each, two minutes after the last ended, or an hour after it once
+ * the mount has waited for an hour (each one is a row that is kept for a week;
+ * a stop and the loss of the host count anew). Also for one whose host was
+ * lost and is back, and for a done one: this control plane ended before it
+ * took the mount off, and its host finds nothing to do. Run by the reapers
+ * every minute, and at once for a sandbox that has stopped or was deleted: its
+ * VM was all that the detach waited for.
  */
 export async function resendHalfDoneDetaches(sandboxId?: string): Promise<void> {
   const rows = await db.execute(sql`
     SELECT c.id, c.host_id, c.payload FROM volume_mounts m JOIN host_commands c ON c.id = m.command_id JOIN hosts h ON h.id = m.host_id
      WHERE m.unmounted_at IS NULL AND ${halfDetached()} AND h.state NOT IN ('lost', 'gone') AND c.status IN ('done', 'failed')
-       AND ${sandboxId ? sql`m.sandbox_id = ${sandboxId}` : sql`COALESCE(c.finished_at, c.created_at) < now() - interval '2 minutes'`}
+       AND ${sandboxId ? sql`m.sandbox_id = ${sandboxId}` : sql`COALESCE(c.finished_at, c.created_at)
+           < now() - CASE WHEN m.updated_at > now() - interval '1 hour' THEN interval '2 minutes' ELSE interval '1 hour' END`}
   `) as any[];
   for (const c of rows) {
     await resumeDetach(c.host_id, c.id, { ...c.payload, unmounted: true, detachResumes: DETACH_RESUMES_MAX - 1 })

@@ -146,7 +146,7 @@ const MIRRORS: Array<{
     cp: 'isDetachGoingOn',
     host: null,
     hostSideOnly: 'no host says yet that a detach is half done; the change that makes it say so brings its side of this',
-    incident: 'none: a guest that stands still would page every two minutes',
+    incident: 'none: a guest that stands still would page with every try',
   },
 ];
 

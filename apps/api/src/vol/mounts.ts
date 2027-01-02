@@ -3423,7 +3423,10 @@ export async function markHostMountsLost(hostId: string): Promise<number> {
   // the next reaper pass marks them (and records them) again.
   const rows = await db.transaction((tx: any) => takeLostHostMounts(tx, hostId,
     sql`m.state IN (${sql.join(HOST_LOSABLE_STATES.map((s) => sql`${s}`), sql`, `)})`,
-    sql`state = 'lost', error = ${HOST_LOST_ERROR}, updated_at = now()`));
+    // A mount in use may still name a detach that an older control plane gave up:
+    // lost, it would be taken for one that was being detached.
+    sql`state = 'lost', error = ${HOST_LOST_ERROR}, updated_at = now(),
+        command_id = CASE WHEN m.state = 'unmounting' OR NOT ${detachIsHalfDone()} THEN m.command_id END`));
   for (const r of rows) notifyVol(mountKey(r.id));
   return rows.length;
 }

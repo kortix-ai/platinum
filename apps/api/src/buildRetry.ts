@@ -639,7 +639,7 @@ export function isOptionalMountAttach(op?: string | null, payload?: unknown): bo
 
 /**
  * A detach sent again because it is half done (vol/volumeMountState.ts): its
- * first answer said so, and the mount shows it. It may fail every two minutes
+ * first answer said so, and the mount shows it. It may fail again and again
  * until the disk is released, and pages for the first time only.
  */
 export function isDetachGoingOn(op?: string | null, payload?: unknown): boolean {

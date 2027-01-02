@@ -337,6 +337,46 @@ dbTest('past its quick tries a half done detach is sent again by the reapers; an
   expect(await since()).toBe(began);
 }, 30_000);
 
+dbTest('a half done detach that goes on for more than an hour is asked again once an hour', async () => {
+  const { runReapers } = await import('../vol/gc');
+  const due = [await halfDone('3 minutes'), await halfDone('61 minutes')], not = [await halfDone('1 minute'), await halfDone('59 minutes', { sandboxState: 'stopping' })];
+  const waits = (d: { mount: string }, ago: string) => pg!`UPDATE volume_mounts SET updated_at = now() - ${ago}::interval WHERE id = ${d.mount}`;
+  for (const d of [due[0]!, not[0]!]) await waits(d, '58 minutes');
+  for (const d of [due[1]!, not[1]!]) await waits(d, '62 minutes');
+  await runReapers();
+  for (const d of due) await detachNo(d.mount, 2);
+  for (const d of not) await detachNo(d.mount, 1);
+  // Its sandbox stops: at once, as its VM is gone now, and as often as at first.
+  await ends(not[1]!.sbx, 'stopped');
+  const next = await detachNo(not[1]!.mount, 2);
+  await tried(next.id, '3 minutes');
+  await runReapers();
+  await detachNo(not[1]!.mount, 3);
+}, 30_000);
+
+// A control plane from before "half done" gives such a mount back after two minutes, and the
+// row keeps the name of that detach. The mount is in use again, or its user has detached it anew.
+dbTest('a mount that was given back is not detached by its old detach when its host is lost', async () => {
+  const { runReapers } = await import('../vol/gc');
+  const { hostVolSave } = await import('../vol/hostApi');
+  const back = await halfDone(), elsewhere = await halfDone(), under = await halfDone(), pulls = await detaching();
+  for (const d of [back, elsewhere]) await pg!`UPDATE volume_mounts SET state = 'mounted', error = 'the detach did not finish; detach again' WHERE id = ${d.mount}`;
+  await pg!`UPDATE volume_mounts SET state = 'pulling' WHERE id = ${pulls.mount}`;
+  await pg!`UPDATE host_commands SET op = 'volume.pull' WHERE id = ${pulls.cmd}`;
+  await pg!`UPDATE hosts SET state = 'lost' WHERE id = ${HOST}`;
+  try {
+    await runReapers();
+    for (const d of [back, elsewhere, under, pulls]) expect((await mountRow(d.mount)).state).toBe('lost');
+    expect((await mountRow(pulls.mount)).command_id).toBe(pulls.cmd);
+    expect(await started(elsewhere.sbx, OTHER)).toMatchObject([{ mountId: elsewhere.mount, generation: 2 }]);
+  } finally { await pg!`UPDATE hosts SET state = 'ready' WHERE id = ${HOST}`; }
+  await hostVolSave(HOST, [back, under].map((d) => ({ mountId: d.mount, generation: 1, dirtyBytes: 0 })), true);
+  await runReapers();
+  expect((await mountRow(back.mount)).state).toBe('mounted');
+  await detachNo(back.mount, 1);
+  await detachNo(under.mount, 2);
+}, 30_000);
+
 // Whatever becomes of the sandbox meanwhile, only the host knows whether all of the
 // volume is saved: nothing but its answer ends the mount.
 /** Detaches past their quick tries, the last one failed this long ago. */
