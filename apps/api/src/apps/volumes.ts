@@ -10,7 +10,9 @@
 // Stored by volume id, never by name: a rename must not change what the next
 // release or a rollback mounts.
 import type { AuthCtx } from '../auth';
+import { boundApp, mayChangeApp } from '../appScope';
 import { orgVolumesEnabled, volLimits } from '../config';
+import { canonicalJson } from '../idempotency';
 import { mountScopeAllowed, parseSandboxVolumes, privateMountRefusal, type MountSpec } from '../vol/mounts';
 import { VolPathError, apiPath } from '../vol/paths';
 import { resolveVolume } from '../vol/service';
@@ -18,6 +20,7 @@ import { isSharedfs } from '../vol/sharedfs';
 import { VolConflict } from '../vol/volConflict';
 import { scopedVolumeIds } from '../volumeScope';
 import type { AppVolumesMap } from './schema';
+import type { AppRow } from './state';
 
 type Tx = Parameters<typeof resolveVolume>[2];
 
@@ -75,10 +78,13 @@ const insufficient = (required: string) =>
  * volumes (volumeScope.ts), every volume one it names. A release mounts them
  * as the app's org, whoever queued it (apps/platform.ts releaseAuth), so every
  * route that queues or boots a release of an app with volumes asks here first.
+ * A key bound to the app (appScope.ts) holds no volumes scope: it may have these
+ * mounted when they are what `app` has now, as somebody who may mount them left it.
  */
-export function volumeScopeRefusal(auth: AuthCtx, volumes: AppVolumesMap | null | undefined): AppVolumeRefusal | null {
+export function volumeScopeRefusal(auth: AuthCtx, volumes: AppVolumesMap | null | undefined, app?: Mounting): AppVolumeRefusal | null {
   const required = volumeScopeNeeded(volumes);
   if (!required) return null;
+  if (boundApp(auth.scopes)) return app && mayChangeApp(auth, app.id) && sameVolumes(volumes, app.volumes) ? null : notItsVolumes();
   if (!mountScopeAllowed(auth, specsOf(volumes))) return insufficient(required);
   // A key confined to some volumes holds no apps scope (scopes.ts
   // normalizeScopes); checked again here so an older key cannot mount around it.
@@ -87,6 +93,13 @@ export function volumeScopeRefusal(auth: AuthCtx, volumes: AppVolumesMap | null 
   if (outside) return new AppVolumeRefusal(403, { error: 'this API key is not scoped to this volume', code: 'volume_out_of_scope', volume: outside.volume });
   return null;
 }
+
+type Mounting = Pick<AppRow, 'id' | 'volumes'>;
+const sameVolumes = (a: AppVolumesMap | null | undefined, b: AppVolumesMap | null | undefined) => canonicalJson(a ?? {}) === canonicalJson(b ?? {});
+const notItsVolumes = () => new AppVolumeRefusal(403, { error: 'an API key bound to an app runs it with the volumes that it has now, and cannot change them', code: 'insufficient_scope', required: 'volumes:write' });
+/** The refusal of an action by such a key that would leave the app with other volumes than it has, or null. */
+export const volumesChangeRefusal = (auth: AuthCtx, app: Mounting, next: AppVolumesMap | null | undefined): AppVolumeRefusal | null =>
+  (boundApp(auth.scopes) && !sameVolumes(app.volumes, next) ? notItsVolumes() : null);
 
 const notShared = (volume: string) => new AppVolumeRefusal(400, {
   error: 'writable mounts on apps require a shared (sharedfs) volume so blue-green deploys can mount both VMs during switchover; use a sharedfs volume or set read_only: true',
@@ -112,11 +125,25 @@ async function revalidate(orgId: string, volumes: AppVolumesMap | null | undefin
   }
 }
 
-/** Who asks for a release of these mounts may (`by` null: the platform itself), and they can still be mounted. */
-export async function admitAppVolumes(orgId: string, by: AuthCtx | null, volumes: AppVolumesMap | null | undefined, tx?: Tx): Promise<void> {
-  const refused = by && volumeScopeRefusal(by, volumes);
+/** Who asks for a release of `app` with these mounts may (`by` null: the platform itself), and they can still be mounted. */
+export async function admitAppVolumes(app: Mounting & Pick<AppRow, 'orgId'>, by: AuthCtx | null, volumes: AppVolumesMap | null | undefined, tx?: Tx): Promise<void> {
+  const refused = by && volumeScopeRefusal(by, volumes, app);
   if (refused) throw refused;
-  await revalidate(orgId, volumes, tx);
+  await revalidate(app.orgId, volumes, tx);
+}
+
+const asStored = (s: MountSpec, volume: string) => ({ volume, ...(s.readOnly ? { read_only: true } : {}), ...(s.subdir ? { subdir: apiPath(s.subdir) } : {}) });
+
+/**
+ * The volumes that a key bound to `app` names in an edit: the ones that it has, as a settings file sent whole names them,
+ * so they stay as they are then. Any other is refused in one way, whether there is such a volume or not.
+ */
+export async function keepsVolumes(auth: AuthCtx, app: Mounting, specs: MountSpec[]): Promise<undefined> {
+  const named: AppVolumesMap = {};
+  for (const s of specs) named[s.mountPath] = asStored(s, (await resolveVolume(auth.orgId, s.volume))?.id ?? '');
+  const refused = volumesChangeRefusal(auth, app, named);
+  if (refused) throw refused;
+  return undefined;
 }
 
 /**
@@ -138,7 +165,7 @@ export async function appVolumes(auth: AuthCtx, specs: MountSpec[]): Promise<App
     if (!s.readOnly && !isSharedfs(vol)) throw notShared(s.volume);
     // The VM would be refused for it (vol/mounts.ts insertMountRows).
     if (!isSharedfs(vol) && ++disks > max) throw new AppVolumeRefusal(403, { error: privateMountRefusal(max).message, code: 'quota_exceeded', limit: 'mounts', max });
-    out[s.mountPath] = { volume: vol.id, ...(s.readOnly ? { read_only: true } : {}), ...(s.subdir ? { subdir: apiPath(s.subdir) } : {}) };
+    out[s.mountPath] = asStored(s, vol.id);
   }
   const refused = volumeScopeRefusal(auth, out);
   if (refused) throw refused;

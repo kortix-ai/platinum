@@ -14,6 +14,8 @@ export class Observed {
   store!: TestStore;
   private api!: { request: (url: string) => Response | Promise<Response> };
   private as = '';
+  /** What the key that asks may do; without: a person, who may do all. */
+  scopes?: string[];
   constructor(readonly pg: ReturnType<typeof intPg>) {}
 
   async up(): Promise<void> {
@@ -26,7 +28,7 @@ export class Observed {
     await setConfig(K.APPS_ENABLED, true, 'observe-test');
     await setConfig(K.ORG_OVERRIDES, Object.fromEntries(this.orgs.map((o) => [o, { apps: 20 }])), 'observe-test');
     const api = new Hono<{ Variables: { auth: any } }>();
-    api.use('*', async (c, next) => { c.set('auth', { orgId: this.as, role: 'org', apiKeyId: null, userId: undefined }); await next(); });
+    api.use('*', async (c, next) => { c.set('auth', { orgId: this.as, role: 'org', apiKeyId: null, userId: undefined, scopes: this.scopes }); await next(); });
     api.route('/', appsRoute);
     api.onError(apiOnError);
     this.api = api;

@@ -15,7 +15,7 @@ import { makeClient } from '../client';
 import { CliError, type Ctx } from '../context';
 import { paint, termSafe } from '../output';
 import { openUrl, shownLink } from '../browser';
-import { cliAuthUrl, orgLabel, orgMatches } from '../login-org';
+import { cliAuthUrl, orgLabel, orgMatches, signedInAs } from '../login-org';
 
 // Spin a localhost server, open /cli-auth, resolve when the token comes back.
 function loopbackLogin(ctx: Ctx, dash: string, org?: string): Promise<string> {
@@ -91,7 +91,7 @@ export async function performLogin(ctx: Ctx, args: any) {
   await INTERNAL?.checkLogin(me);
   const credPath = setToken(profile, token);
   setProfileSettings(profile, { api_url: args['api-url'] as string | undefined });
-  note(ctx, paint.green('✓') + ` logged in as ${termSafe(me?.user?.email ?? me?.userId)} @ ${termSafe(me?.activeOrg?.name ?? me?.orgId)}`
+  note(ctx, paint.green('✓') + ` logged in as ${termSafe(signedInAs(me))} @ ${termSafe(me?.activeOrg?.name ?? me?.orgId)}`
     + paint.dim(`  (key in ${credPath})`));
   return me;
 }

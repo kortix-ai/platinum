@@ -16,6 +16,7 @@ import { uploadExpired } from './siteUpload';
 import { maskEnv, sameEnv, sameSource } from './env';
 import { withoutPassword } from './imageLogin';
 import { resolveCommit } from './git';
+import { endKeysOf, type Ended } from './keys';
 import { apps, appAlertEvents, appAlertState, appCustomDomains, appDeployments, appLogTargets, appRuntime, appVms, isSite } from './schema';
 import type { AuthCtx } from '../auth';
 import { GUEST_AWAIT_CAP } from '../vol/mounts';
@@ -199,6 +200,8 @@ export type Acting = {
   dropDomains(): Promise<string[]>;
   /** Take away the places where the logs of this app alone are sent. Those of all apps of its organization stay. */
   dropLogTargets(): Promise<void>;
+  /** Revoke the API keys that are bound to this app, and end the trusts that make them, once it is deleted (keys.ts). */
+  endKeys(): Promise<Ended>;
   /** The commit a source's branch holds now. The repository is asked with nothing held, and the action begins again. */
   commitOf(source: AppSource): Promise<DeployCommit | null>;
   /**
@@ -253,6 +256,7 @@ export async function act<T>(appId: string, work: (x: Acting) => Promise<T>, o: 
             unmake: async () => { await g.delete(apps).where(eq(apps.id, appId)); },
             dropDomains: async () => (await g.delete(appCustomDomains).where(eq(appCustomDomains.appId, appId)).returning({ hostname: appCustomDomains.hostname })).map((r) => r.hostname),
             dropLogTargets: async () => { await g.delete(appLogTargets).where(eq(appLogTargets.appId, appId)); },
+            endKeys: async () => (app.previewOf ? { keys: [], trusts: [] } : endKeysOf(g, app)),
             commitOf: async (source) => {
               if (source.kind !== 'git') return null;
               if (!asked || !sameAs(asked.ref, refOf(source))) throw new AskRepository(app.orgId, source);
@@ -363,7 +367,7 @@ async function addressOf(g: Pick<Tx, 'select'>, app: AppRow): Promise<string | u
 async function queue(tx: Tx, g: Tx, app: AppRow, o: QueueOpts): Promise<DeploymentRow> {
   if (o.restore && await mustNotRestore(o.restore, app, tx)) throw new RestoreRefused();
   const made = o.restore ? madeOfRelease(o.restore, app) : madeOfApp(app);
-  await admitAppVolumes(app.orgId, o.by, mountsOf(made.source, made.config), tx);
+  await admitAppVolumes(app, o.by, mountsOf(made.source, made.config), tx);
   const commit = o.commit ?? null;
   const last = await newestRelease(app.id, tx);
   await supersedeQueued(tx, app.id);
@@ -556,11 +560,12 @@ function commitView(c: DeployCommit | null): Omit<DeployCommit, 'repo'> | null {
   return shown;
 }
 
-export function deploymentView(d: DeploymentRow) {
+/** `values`: with those of its plain variables (appScope.ts seesValues). */
+export function deploymentView(d: DeploymentRow, values = true) {
   return {
     id: d.id, appId: d.appId, orgId: d.orgId, seq: d.seq, status: d.status, source: maskSource(d.source),
     templateId: d.templateId, sandboxId: d.sandboxId, errorMessage: d.errorMessage && told(d, d.errorMessage),
-    createdAt: d.createdAt, createdBy: d.createdBy, env_snapshot: maskEnv(d.envSnapshot),
+    createdAt: d.createdAt, createdBy: d.createdBy, env_snapshot: maskEnv(d.envSnapshot, values),
     trigger: d.trigger, commit: commitView(d.commit), rollback_of: d.rollbackOf,
     steps: d.steps, error: errorOf(d), ...mayHaveRun(d),
     started_at: iso(d.startedAt), finished_at: iso(d.finishedAt),

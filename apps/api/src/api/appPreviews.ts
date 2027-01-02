@@ -3,6 +3,8 @@
 // that is what its owner decides by. And POST /v1/apps/:id/previews/:number/deploy, for what does not come by itself.
 import { and, desc, eq, inArray, isNotNull, isNull, or, sql } from 'drizzle-orm';
 import { audit } from '../audit';
+import { seesValues } from '../appScope';
+import type { AuthCtx } from '../auth';
 import { quotedPrices } from '../billingFinalize';
 import { meterCpuMicros, meterCpuSecs, meterRamGibSecs, meterRamMicros, meterStorageGibSecs, meterStorageMicros } from '../billingMeter';
 import { K } from '../config';
@@ -77,7 +79,7 @@ const limitsOf = async (app: AppRow) => ({
  * then those whose commit is held back. `on`: the app has previews now. If not nothing waits, and what is there is on its
  * way out. `only`: this one alone, whatever is written of it.
  */
-async function pullRequestsOf(app: AppRow, on: boolean, only?: number) {
+async function pullRequestsOf(app: AppRow, to: AuthCtx, on: boolean, only?: number) {
   if (!app.previews) return { total: 0, pull_requests: [] };
   const { repositoryId, number, orgId, said, eventAt } = appPullRequests, its = sql<PullRequestApp | null>`${appPullRequests.apps}->${app.id}::text`;
   const rows = await dbGlobal.select({ number, said, eventAt, its, preview: apps, total: sql<number>`(count(*) OVER ())::int` }).from(appPullRequests)
@@ -90,11 +92,11 @@ async function pullRequestsOf(app: AppRow, on: boolean, only?: number) {
 
   const there = rows.flatMap((r) => r.preview ?? []), live = there.flatMap((p) => p.currentDeploymentId ?? []);
   const [views, newest, serves] = !there.length ? [[], [], []] : await Promise.all([
-    viewsOf(there),
+    viewsOf(there, to),
     db.selectDistinctOn([appDeployments.appId]).from(appDeployments).where(inArray(appDeployments.appId, there.map((p) => p.id))).orderBy(appDeployments.appId, desc(appDeployments.seq)),
     live.length ? db.select({ appId: appDeployments.appId, commit: appDeployments.commit }).from(appDeployments).where(inArray(appDeployments.id, live)) : [],
   ]);
-  const page = plainRepoUrl(app.previews.address).replace(/(\.git)?\/*$/i, '');
+  const values = seesValues(to, app.id), page = plainRepoUrl(app.previews.address).replace(/(\.git)?\/*$/i, '');
   return {
     total: rows[0]?.total ?? 0,
     pull_requests: rows.map(({ number, said, eventAt, its, preview: p }) => {
@@ -104,7 +106,7 @@ async function pullRequestsOf(app: AppRow, on: boolean, only?: number) {
         updated_at: eventAt?.toISOString() ?? null,
         preview: view ? {
           id: view.id, slug: view.slug, url: view.url, port_urls: view.port_urls, state: view.state, health: view.health,
-          live_sha: serves.find((s) => s.appId === view.id)?.commit?.sha ?? null, deployment: d ? deploymentView(d) : null,
+          live_sha: serves.find((s) => s.appId === view.id)?.commit?.sha ?? null, deployment: d ? deploymentView(d, values) : null,
         } : null,
         // Its row goes then, if it names no preview (apps/previews.ts dropPullRequests).
         waits: code ? { code, message: WAITS[code as Waits] ?? LATER, until: !p && eventAt ? new Date(eventAt.getTime() + PREVIEWS.rowKeepMs).toISOString() : null } : null,
@@ -121,16 +123,17 @@ export const NOT_HERE = { error: 'pull request previews are not available in thi
 
 export async function appPreviews(c: any): Promise<Response> {
   const g = gate(c); if (g) return g;
-  const { app } = await loadApp(c);
+  const { app, auth } = await loadApp(c);
   if (!app) return c.json({ error: 'app not found' }, 404);
   if (!previewsHere()) return c.json(NOT_HERE, 409);
+  const values = seesValues(auth, app.id);
   const why = noPreview({ of: app, disconnected: await disconnected(db, app) }), { runtime_env, build_env } = app.previews ?? {};
   return c.json({
     enabled: !why, paused_by: why === 'off' ? null : why,
-    runtime_env: maskEnv(runtime_env), build_env: maskEnv(build_env),
+    runtime_env: maskEnv(runtime_env, values), build_env: maskEnv(build_env, values),
     missing: { runtime_env: missing(app.runtimeEnv, runtime_env), build_env: missing(app.buildEnv, build_env) },
     estimate: estimateOf(app), limits: await limitsOf(app),
-    ...await pullRequestsOf(app, !why),
+    ...await pullRequestsOf(app, auth, !why),
   });
 }
 
@@ -148,7 +151,7 @@ const REFUSED: Record<Exclude<NoPreview, 'app_deleted' | 'uninstalled' | 'idle'>
 /** Deploy the newest commit of a pull request, whatever became of it. It gets in line, and waits as any other does. */
 export const deployPreview = (c: any): Promise<Response> => refusals(c, async () => {
   const g = gate(c); if (g) return g;
-  const { app } = await loadApp(c), n = c.req.param('number'), number = /^\d+$/.test(n) ? Number(n) : 0;
+  const { app, auth } = await loadApp(c), n = c.req.param('number'), number = /^\d+$/.test(n) ? Number(n) : 0;
   if (!app) return c.json({ error: 'app not found' }, 404);
   if (!previewsHere()) return c.json(NOT_HERE, 409);
   // No column holds a greater one.
@@ -156,5 +159,5 @@ export const deployPreview = (c: any): Promise<Response> => refusals(c, async ()
   if (why === 'not_found') return c.json({ error: 'the GitHub App has no access to the repository, or there is no pull request of that number', code: 'pull_request_not_found' }, 404);
   if (why) return c.json({ error: REFUSED[why as keyof typeof REFUSED] ?? LATER, code: 'no_preview', reason: why }, 409);
   await audit(c, 'app.preview_deploy', { resourceType: 'app', resourceId: app.id, metadata: { pull_request: number }, sync: true });
-  return c.json((await pullRequestsOf(app, true, number)).pull_requests[0], 202);
+  return c.json((await pullRequestsOf(app, auth, true, number)).pull_requests[0], 202);
 });

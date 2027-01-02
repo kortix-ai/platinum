@@ -226,6 +226,16 @@ test('pickTrust: most specific wins inside one org; two orgs are ambiguous unles
   expect(t.ok && t.trust.id).toBe(twinA.id);
 });
 
+test('pickTrust: of equally specific trusts the one bound to an app wins, however old the others are, and never over a more specific one', () => {
+  const won = (...of: TrustRow[]) => { const p = pickTrust(of, githubClaims()); return p.ok && p.trust.id; };
+  const all = trust({ scopes: ['*'] }), deploys = trust({ scopes: ['apps:write'] }), app = trust({ scopes: ['app:app_1'] }), reads = trust({ scopes: ['app:app_1:read'] });
+  expect([won(all, app), won(app, all), won(deploys, app), won(app, reads)]).toEqual([app.id, app.id, app.id, reads.id]);
+  // Between others nothing changes: the oldest.
+  expect(won(deploys, all)).toBe(all.id);
+  const main = trust({ scopes: ['*'], subjectPattern: 'repo:acme/app:ref:refs/heads/main' });
+  expect(won(app, main)).toBe(main.id);
+});
+
 test('trustPinsToken: who may hear of a refused token is an org whose trust names its tenant', () => {
   const c = githubClaims({ ref: 'refs/tags/v1' });
   // Same tenant, a globbed part fails: told.

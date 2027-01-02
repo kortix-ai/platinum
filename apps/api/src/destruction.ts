@@ -448,6 +448,12 @@ export const DESTROY_SITES = {
        + 'revokes the short-lived API keys it minted. No sandbox, volume or backup is touched.',
   },
 
+  'app-delete-trusts': {
+    file: 'apps/keys.ts', sites: 1, safety: 'not-a-sandbox',
+    why: 'DELETE /v1/apps/:id soft-deletes the oidc_trusts rows whose scope is that app, in the transaction that '
+       + 'deletes it. They make API keys for it and for nothing else. No sandbox, volume or backup is touched.',
+  },
+
   // ── UNSAFE TODAY — being fixed on sibling branches ────────────────────────
   // These are the paths the 08-12 loss came out of. They are listed, not
   // excused: an entry here does NOT mean the path is safe, it means the path is

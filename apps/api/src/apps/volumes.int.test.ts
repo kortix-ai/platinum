@@ -307,6 +307,44 @@ describe('what a release mounts is what its caller was allowed', () => {
     await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
   });
 
+  dbTest('a key bound to the app runs it with the volumes that it has, and leaves it with no others', async () => {
+    const one = await volume(rig.org, 'sharedfs'), two = await volume(rig.org, 'sharedfs');
+    const has = { '/data': { volume: one.id } }, more = { ...has, '/more': { volume: two.id, read_only: true } };
+    const a = await rig.create('web:vol-key', 'k', { volumes: has });
+    await rig.ended(a.d);
+    const key = asKey([`app:${a.id}`]), of = async () => (await pg`SELECT volumes, port, current_deployment_id FROM apps WHERE id = ${a.id}`)[0]!;
+    const goes = async (r: { status: number; body: any }) => { const d = await rig.ended(r.body.deployment.id); return [r.status, d.status, d.config.volumes]; };
+    expect(await goes(await key('POST', `/${a.id}/deploy`, { source: { kind: 'image', image: 'web:vol-key-2' } }))).toEqual([202, 'live', has]);
+    expect(await goes(await key('PATCH', `/${a.id}`, { port: 9090 }))).toEqual([200, 'live', has]);
+    // No guest answers here: past the check, the VM is not reached.
+    expect((await key('POST', `/${a.id}/exec`, { cmd: ['true'] })).body.code).toBe('guest_unreachable');
+    expect((await key('POST', `/${a.id}/restart`)).status).toBe(202);
+    // A settings file is sent whole: the volumes in it that the app has are no change, by name or by id.
+    expect(await goes(await key('PATCH', `/${a.id}`, { port: 9191, volumes: { '/data': one.name } }))).toEqual([200, 'live', has]);
+    expect((await key('PATCH', `/${a.id}`, { volumes: has })).body.redeploy_queued).toBe(false);
+    const said = await Promise.all([two.name, 'no-such-volume'].map((name) => key('PATCH', `/${a.id}`, { volumes: { '/data': name } })));
+    expect(said.map((r) => r.status)).toEqual([403, 403]);
+    expect(said[0]!.body).toEqual(said[1]!.body);
+
+    // Somebody who may mount another gives the app one: the key goes on with both, and cannot go back to before.
+    expect(await goes(await rig.call('PATCH', `/${a.id}`, { volumes: more }))).toEqual([200, 'live', more]);
+    expect(await goes(await key('POST', `/${a.id}/deploy`))).toEqual([202, 'live', more]);
+    const none = await rig.call('PATCH', `/${a.id}`, { volumes: null });
+    expect(await goes(none)).toEqual([200, 'live', undefined]);
+    for (const now of [undefined, more]) {
+      if (now) await goes(await rig.call('PATCH', `/${a.id}`, { volumes: now }));
+      const was = await of();
+      for (const [method, path, body] of [['PATCH', '', { volumes: has }], ['POST', '/rollback', { to_release: 1 }], ...(now ? [['PATCH', '', { volumes: null }], ['POST', '/rollback', { to_deployment_id: none.body.deployment.id }]] as const : [])] as const) {
+        const r = await key(method, `/${a.id}${path}`, body);
+        expect([path, body, r.status, r.body.code]).toEqual([path, body, 403, 'insufficient_scope']);
+      }
+      expect(await of()).toEqual(was);
+    }
+    // Another app's key has none of it, and neither has one that only reads.
+    for (const other of ['app:app_other', `app:${a.id}:read`]) expect([other, (await asKey([other])('POST', `/${a.id}/exec`, { cmd: ['true'] })).status]).toEqual([other, 403]);
+    await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id);
+  });
+
   dbTest('start and restart ask only for the mounts they boot', async () => {
     const sfs = await volume(rig.org, 'sharedfs');
     const appsOnly = asKey(['apps:write']);
