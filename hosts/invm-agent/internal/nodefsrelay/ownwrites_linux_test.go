@@ -4,8 +4,10 @@ import (
 	"bytes"
 	"context"
 	"encoding/binary"
+	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -315,6 +317,17 @@ func TestAProgramReadsWhatItWrote(t *testing.T) {
 // What a program makes of the bytes it reads goes back to the file. If they are
 // from before its last write, that write is lost there too.
 func TestOldBytesAreNotSavedBack(t *testing.T) {
+	if os.Getenv("NODEFSRELAY_MAPPING") != "" { // the process below
+		m, err := unix.Mmap(3, 0, 4096, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m[3000] = '+'
+		if err := unix.Msync(m, unix.MS_SYNC); err != nil {
+			t.Fatal(err)
+		}
+		return
+	}
 	if ownNamespace(t) {
 		return
 	}
@@ -329,26 +342,21 @@ func TestOldBytesAreNotSavedBack(t *testing.T) {
 			return err
 		}, "b+"},
 		{"it changes the page elsewhere, through a mapping", func(g *ownWriteGuest) error {
-			m, err := unix.Mmap(g.writer, 0, 4096, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_SHARED)
+			// In a process of its own: a thread that waits for its page in a
+			// fault keeps others of its process from serving that page.
+			fd, err := unix.Dup(g.writer)
 			if err != nil {
 				return err
 			}
-			defer unix.Munmap(m)
-			// In a system call: this process also serves the page, which a
-			// fault outside of one can keep it from.
-			var p [2]int
-			if err := unix.Pipe(p[:]); err != nil {
-				return err
+			f := os.NewFile(uintptr(fd), "f")
+			defer f.Close()
+			cmd := exec.Command(os.Args[0], "-test.run=^TestOldBytesAreNotSavedBack$")
+			cmd.Env = append(os.Environ(), "NODEFSRELAY_MAPPING=1")
+			cmd.ExtraFiles = []*os.File{f}
+			if out, err := cmd.CombinedOutput(); err != nil {
+				return fmt.Errorf("%v\n%s", err, out)
 			}
-			defer unix.Close(p[0])
-			defer unix.Close(p[1])
-			if _, err := unix.Write(p[1], []byte("+")); err != nil {
-				return err
-			}
-			if _, err := unix.Read(p[0], m[3000:3001]); err != nil {
-				return err
-			}
-			return unix.Msync(m, unix.MS_SYNC)
+			return nil
 		}, "bo"},
 	} {
 		for _, order := range []string{"the read is answered first", "the write is answered first"} {
