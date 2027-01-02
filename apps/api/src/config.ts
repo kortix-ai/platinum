@@ -989,6 +989,47 @@ export function validateRunnerCaches(v: unknown): string | null {
   return null;
 }
 
+/**
+ * runners.warm_pool: runner VMs started ahead of demand (runners/warmPool.ts).
+ * Per org, per label, how many ready runners to keep waiting for a job, in
+ * each of the org's pools (runner scope and label) that ran a job of the
+ * label in the last `activeMinutes`. A warm VM is an ordinary runner VM,
+ * registered and idle: GitHub hands it the next job at once. It is billed to
+ * the org like any idle runner VM, so the list is per org. `idleMinutes` is how
+ * long one waits before it is replaced; a refill starts only while the pool's
+ * hosts keep `reserveSlots` slots of the label's size free beyond it.
+ */
+export type RunnerWarmPool = { on: boolean; orgs: Record<string, Record<string, number>>; activeMinutes: number; idleMinutes: number; reserveSlots: number };
+export const RUNNER_WARM_POOL_DEFAULT: RunnerWarmPool = { on: false, orgs: {}, activeMinutes: 60, idleMinutes: 30, reserveSlots: 1 };
+/** The most warm VMs one (org, label) may ask for: the org's runner cap still bounds them all. */
+export const RUNNER_WARM_MAX = 20;
+export function validateRunnerWarmPool(v: unknown): string | null {
+  const obj = (x: unknown) => x !== null && typeof x === 'object' && !Array.isArray(x);
+  if (!obj(v)) return `must be an OBJECT {on, orgs, activeMinutes, idleMinutes, reserveSlots}, got ${j(v)}`;
+  for (const [k, x] of Object.entries(v as Record<string, unknown>)) {
+    if (k === 'on') { if (typeof x !== 'boolean') return `on must be a boolean, got ${j(x)}`; continue; }
+    if (k === 'activeMinutes' || k === 'idleMinutes') {
+      if (!(typeof x === 'number' && Number.isInteger(x) && x >= 1 && x <= 1440)) return `${k} must be an integer 1-1440, got ${j(x)}`;
+      continue;
+    }
+    if (k === 'reserveSlots') {
+      if (!(typeof x === 'number' && Number.isInteger(x) && x >= 0 && x <= 1000)) return `reserveSlots must be an integer 0-1000, got ${j(x)}`;
+      continue;
+    }
+    if (k !== 'orgs') return `unknown key ${JSON.stringify(k)}: one of on, orgs, activeMinutes, idleMinutes, reserveSlots`;
+    if (!obj(x)) return `orgs must be an OBJECT {"<org id>": {"<label>": count}}, got ${j(x)}`;
+    for (const [org, labels] of Object.entries(x as Record<string, unknown>)) {
+      if (!/^org_[A-Za-z0-9_-]{1,80}$/.test(org)) return `orgs: key ${JSON.stringify(org)} must be an org id`;
+      if (!obj(labels)) return `orgs[${org}] must be an OBJECT {"<label>": count}, got ${j(labels)}`;
+      for (const [label, n] of Object.entries(labels as Record<string, unknown>)) {
+        if (!/^[a-z0-9][a-z0-9-]{0,63}$/.test(label)) return `orgs[${org}]: key ${JSON.stringify(label)} must be a runner label`;
+        if (!(typeof n === 'number' && Number.isInteger(n) && n >= 0 && n <= RUNNER_WARM_MAX)) return `orgs[${org}][${label}] must be an integer 0-${RUNNER_WARM_MAX}, got ${j(n)}`;
+      }
+    }
+  }
+  return null;
+}
+
 /** Max templates in templates.page_cache_warm, and the longest warm command. */
 export const PAGE_CACHE_WARM_MAX_TEMPLATES = 32;
 export const PAGE_CACHE_WARM_MAX_CMD = 512;
@@ -2033,6 +2074,7 @@ export const REGISTRY: Record<string, CfgDef> = {
   'runners.api_free_minutes':       { type: 'number', default: 3000, min: 0, max: 10_000_000, category: 'runners', description: 'API runner VMs: free 2-vCPU runner minutes per org per calendar month (UTC), given back as a billing credit (a grant ledger row) for what the month\'s runner-tagged sandboxes (metadata runner=api) were actually charged (their settled uptime debits; usage metered while debits were off for the org earns nothing), up to what that many 2-vCPU minutes cost at the live prices. Each region credits its own sandboxes\' charges and all regions share the one cap (runners/allowance.ts, every 30 min on each region\'s leader). 0 = off. One org (or its tier): limits.org_overrides[org].apiRunnerFreeMinutes or limits.tiers[tier].apiRunnerFreeMinutes, 0 included.' },
   'runners.github_app_webhook_secret': { type: 'string', secret: true, default: process.env.RUNNERS_GITHUB_APP_WEBHOOK_SECRET ?? '', category: 'runners', description: 'Runners GitHub App webhook secret: verifies X-Hub-Signature-256 on its webhook deliveries.' },
   'runners.caches': { type: 'json', default: RUNNER_CACHES_DEFAULT, validate: validateRunnerCaches, category: 'runners', description: 'Runners: the caches beside actions/cache that a runner VM uses, each served by its host\'s runner cache (apps/runner-cache) and switched on per VM through run-job.sh\'s stdin (runners/caches.ts). Every one is off by default and each "on" is its kill switch, read at every spawn. {"git": {"on", "repos": [GitHub repository ids], "owners": [GitHub account ids], "autoMinJobs": N}: the git warm cache: a runner VM gets its job\'s repository\'s mirror (the default branch alone) during that job\'s checkout, once GitHub has said which job it took and that the checkout\'s token can read the repository, never at boot or job start; the listed repositories and owners, plus with autoMinJobs > 0 any repository with that many runner VMs that took a job in the last 24 h; no list and autoMinJobs 0 = every repository. "actions": {"on"}: the action archive cache. "releases": {"on", "redirect"}: Electron\'s release downloads through the cache, and with redirect JavaScript actions\' release downloads too. "eslint": {"on", "repos": {"<repository id>": "safe"|"local"|"all"}, "owners": {"<account id>": mode}}: the ESLint result cache for those repositories only. "dockerMirror": the Docker Hub mirror URL runner templates were built with (PT_DOCKER_MIRROR), kept in the VM; "" = taken out before dockerd starts. "dockerMirrorAll": true = dockerMirror on templates built without one too (daemon.json written, a plain http:// mirror listed as insecure); false (the default) = only where the template has a daemon.json. "aptProxy": the host\'s apt proxy, "http://10.42.0.1:3142" (infra/scripts/install-apt-proxy.sh): the stock Ubuntu and Debian http:// archives through it while it answers, directly otherwise; every other source directly; "" = off. "warm": {"on", "repos": {"<repository id>": ["2404", ...]}, "branches": {"<repository id>": "<branch>"}, "maxGb": 8, "minHours": 6}: warm templates (runners/images/warm.ts), the org\'s own template per listed repository and image with its pnpm store and the Docker images it lists in .github/runner-images.txt baked in, rebuilt when those inputs change, at most once per minHours.' },
+  'runners.warm_pool': { type: 'json', default: RUNNER_WARM_POOL_DEFAULT, validate: validateRunnerWarmPool, category: 'runners', description: 'Runners: ready runner VMs kept waiting ahead of demand (runners/warmPool.ts), so a job is picked up by a runner that is already registered instead of waiting for a VM to be created and booted. {"on": kill switch, "orgs": {"<org id>": {"<label>": count}}, "activeMinutes": 60, "idleMinutes": 30, "reserveSlots": 1}. Each listed org keeps `count` idle runners of the label in every pool (runner scope and label) of its that ran a job of the label in the last activeMinutes, within its runner cap; queued jobs come first. A warm VM is an ordinary runner VM and is billed to the org like any idle runner VM (per second it exists). One idle for idleMinutes is replaced. A refill starts only while the hosts the org\'s runners are placed on keep reserveSlots slots of the label\'s size free beyond it, and never spills from runners.host_pool to the general fleet. Off, or an org not listed: VMs start on demand only, as before.' },
   'runners.runner_group': { type: 'string', default: '', validate: (v) => (typeof v === 'string' && v.length <= 200 ? null : 'must be a runner group name of at most 200 characters, or empty'), category: 'runners', description: 'The runner group an organization\'s runner VMs register in, by name (runners/github.ts runnerGroupId). Empty (the default): GitHub\'s Default group (id 1). The name is resolved to an id per installation through GitHub\'s runner-groups list and cached for 10 minutes; a name the organization has no group of falls back to Default, with one warning per installation. While the list cannot be read no runner is registered: the start fails and is tried again. A personal account\'s repository runners take no group. Set it when an organization keeps Default closed to some repositories (public ones, say) and makes a group for these runners.' },
   'runners.host_pool': { type: 'string', default: '', validate: (v) => (typeof v === 'string' && (v === '' || /^[a-z0-9][a-z0-9-]{0,31}$/.test(v)) ? null : 'must be empty or a pool name: 1-32 of [a-z0-9-], starting with a letter or digit'), category: 'runners', description: 'The dedicated host pool runner VMs ask for first (hostPools.ts), falling back to the general fleet when it has no room: the controller creates each runner sandbox with pool=<this> and pool_fallback from runners.host_pool_fallback. An org without a grant for the pool (limits.org_overrides[org].pools) gets the general fleet. Empty (the default) or "general": the general fleet only.' },
   'runners.host_pool_fallback': { type: 'boolean', default: true, category: 'runners', description: 'Runners: whether a runner VM may spill onto the general fleet when runners.host_pool has no room (hostPools.ts pool_fallback). ON (the default) = pool_fallback any: the general fleet takes it. OFF = pool_fallback none: the create gets the no-capacity 503, which the runner controller paces (the job stays queued and the next pass tries again, no spawn failure recorded), so runner VMs never land on general hosts. Applies to the image pipeline\'s boot check VM too. No effect while runners.host_pool is empty or the org has no grant for it. Read at every create.' },
@@ -2301,6 +2343,7 @@ export const K = {
   RUNNERS_API_MAX_VCPU:              'runners.api_max_vcpu',
   RUNNERS_API_FREE_MINUTES:          'runners.api_free_minutes',
   RUNNERS_CACHES:                    'runners.caches',
+  RUNNERS_WARM_POOL:                 'runners.warm_pool',
   BROWSER_ACTION_SPEED: 'flags.browser_action_speed',
   BROWSER_LEAN_LAUNCH: 'flags.browser_lean_launch',
   BROWSER_FAST_READY: 'flags.browser_fast_ready',

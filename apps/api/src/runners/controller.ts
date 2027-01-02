@@ -40,6 +40,9 @@
 //   5. demand   queued jobs per (repo, label) against VMs that can still take
 //               one, within the org's cap and the process's spawn cap; a label
 //               the org cannot run is recorded once per job instead
+//   6. warm     with the room left, each pool's warm VMs (runners/warmPool.ts):
+//               ready runners kept waiting ahead of demand for the orgs that
+//               ask for them, while the hosts have free slots for them
 //
 // A spawn writes its row first, so every sandbox and every runner
 // registration it makes is named by a row before it exists:
@@ -83,11 +86,12 @@ import { GitHubError } from '../github/client';
 import { runnerInstallations, runnerJobs, runnerRepos, runnerSpawnFailures, runnerVms, runnerWebhookDeliveries } from './schema';
 import { LABEL_PREFIX, parseLabel, unavailable, type Label } from './labels';
 import { deleteRunner, generateJitConfig, getInstallation, runnerByName, runnerScope, scopeKey, type JitConfig, type RunnerScope } from './github';
-import { RUN_JOB, RUNNER_NAME_KEY, WORK_FOLDER, jitStdin, readyRunnerTemplates, runJobProcess, runnerPool, sandboxSpec, warmTemplateFor } from './image';
+import { RUN_JOB, RUNNER_NAME_KEY, WORK_FOLDER, jitStdin, readyRunnerTemplates, runJobProcess, runnerPool, runnerPoolFallback, sandboxSpec, warmTemplateFor } from './image';
 import {
-  LIVE_STATES, MAX_SPAWNING, ORG_MAX_RUNNERS, QUEUE_LAG_MS, QUEUE_MAX_MS, RUNNING_TIMEOUT_MS, START_GRACE_MS, UNBOUND_STATES,
-  cooldownMs, endState, isPendingId, nextOrgOfPass, pendingId, planSpawns, runnerExit, sourcesOf, surplusOf, verdict, type Demand, type VmState,
+  IDLE_TTL_MS, LIVE_STATES, MAX_SPAWNING, ORG_MAX_RUNNERS, QUEUE_LAG_MS, QUEUE_MAX_MS, RUNNING_TIMEOUT_MS, START_GRACE_MS, UNBOUND_STATES,
+  cooldownMs, endState, isPendingId, nextOrgOfPass, pendingId, planSpawns, planWarm, runnerExit, sourcesOf, surplusOf, verdict, type Demand, type VmState, type WarmWant,
 } from './vm';
+import { activeRepos, hostRoom, roomBeingTaken, warmPoolConfig, warmWanted } from './warmPool';
 import { onRunnerWake, type RunnerWake } from './wake';
 import { sameRepo } from './jobs';
 import { bindLease, dropLease, leaseFor, settleSticky, type Lease } from './sticky';
@@ -139,6 +143,10 @@ const spawning = new Map<string, Promise<void>>();
 const reapingHere = new Set<string>();
 /** (org, pool)s whose last spawn failed: when the next may try. */
 const cooldown = new Map<string, { until: number; failures: number }>();
+/** (org, pool)s whose last warm spawn found no room in the pool: when the next may try. */
+const warmPaused = new Map<string, number>();
+/** How long a warm refill the sandbox layer had no room for waits before the next try. */
+const WARM_PAUSE_MS = 60_000;
 /** Start traces whose spawn was paced here: the next spawn that takes one records itself as the retry (runners/trace.ts). */
 const pacedTraces = new Set<string>();
 /** (org, repo, label)s a wake named since the last pass: their spawns say 'webhook'. */
@@ -379,10 +387,11 @@ async function finishReap(vm: Vm, repos: Map<string, Repo>): Promise<boolean> {
 // ── spawning ───────────────────────────────────────────────────────────────
 
 /** Write the row, then start the spawn in the background. */
-async function startSpawn(orgId: string, repo: Repo, l: Label, tpl: SpawnTemplate, decidedAt: Date): Promise<void> {
+async function startSpawn(orgId: string, repo: Repo, l: Label, tpl: SpawnTemplate, decidedAt: Date, warm = false): Promise<void> {
   const runnerName = `${LABEL_PREFIX}-${randomBytes(8).toString('hex')}`;
-  const why = woken.has(keyOf(orgId, repo.fullName, l.label)) ? 'webhook' : 'pass';
-  const trace = traceForSpawn(orgId, repo, l.label);
+  const why = warm ? 'warm' : woken.has(keyOf(orgId, repo.fullName, l.label)) ? 'webhook' : 'pass';
+  // A warm VM is for no queued job: it takes no job's start trace.
+  const trace = warm ? null : traceForSpawn(orgId, repo, l.label);
   const [vm] = await db.insert(runnerVms).values({
     sandboxId: pendingId(runnerName), orgId, repo: repo.fullName, repoId: repo.repoId, label: l.label, runnerName, state: 'creating',
     decidedAt, createRequestedAt: new Date(), spawnWhy: why, ...(trace ? { traceId: trace } : {}),
@@ -408,10 +417,14 @@ async function spawn(row: Vm, l: Label, tpl: SpawnTemplate, repo: Repo): Promise
   let lease: Lease | null = null;
   try {
     stillLeader();
-    // The repository's sticky disk, as this VM's own fork (null: none, or none now).
-    lease = await leaseFor(vm.orgId, { fullName: vm.repo, repoId: vm.repoId ?? repo.repoId }, vm.runnerName, stickyVolumes);
+    // The repository's sticky disk, as this VM's own fork (null: none, or none now). Only for a runner
+    // that registers at the repository: leaseFor reads the setting again, and a VM of this pass that
+    // registers at the organization starts without the disk when the setting was switched on meanwhile.
+    lease = repo.scope.kind === 'repo'
+      ? await leaseFor(vm.orgId, { fullName: vm.repo, repoId: vm.repoId ?? repo.repoId }, vm.runnerName, stickyVolumes) : null;
     const create = (vols: Lease['volumes'] | null) =>
-      sbx(vm.orgId, 'POST', '/', sandboxSpec(tpl.templateId, l, vm.runnerName, vm.repo, runnerPool(vm.orgId), vols, tpl.extraDiskGb), CREATE_TIMEOUT_MS);
+      sbx(vm.orgId, 'POST', '/', sandboxSpec(tpl.templateId, l, vm.runnerName, vm.repo, runnerPool(vm.orgId), vols, tpl.extraDiskGb,
+        vm.spawnWhy === 'warm' ? 'none' : runnerPoolFallback()), CREATE_TIMEOUT_MS);
     let res = await create(lease?.volumes ?? null);
     if (lease && refusedTheDisk(res)) {
       // The job gets a runner whatever happens to its disk: once more, without it.
@@ -420,7 +433,8 @@ async function spawn(row: Vm, l: Label, tpl: SpawnTemplate, repo: Repo): Promise
       lease = null;
       res = await create(null);
     }
-    if (PACED.has(res.status)) throw new Paced(answerOf(res));
+    // 402: no credits. A job's spawn records it as the job's failure; a refill is for no job, and waits.
+    if (PACED.has(res.status) || (res.status === 402 && vm.spawnWhy === 'warm')) throw new Paced(answerOf(res));
     sandboxId = typeof res.body?.id === 'string' ? res.body.id : null;
     if (res.status >= 400 || !sandboxId) throw new Error(`the sandbox create answered ${answerOf(res)}`);
     span(vm.traceId, 'sandbox.create.answered', Date.now(), { orgId: vm.orgId, attrs: { sandbox: sandboxId } });
@@ -489,7 +503,7 @@ async function spawn(row: Vm, l: Label, tpl: SpawnTemplate, repo: Repo): Promise
     cooldown.delete(`${vm.orgId}|${poolOf(repo.scope, vm.label)}`);
   } catch (e) {
     if (e instanceof Paced) {
-      await pace(vm, e.message).catch((err) => console.warn(`[runners] pacing ${vm.runnerName}: ${err?.message ?? err}`));
+      await pace(vm, e.message, poolOf(repo.scope, vm.label)).catch((err) => console.warn(`[runners] pacing ${vm.runnerName}: ${err?.message ?? err}`));
       if (lease) await dropLease(vm.orgId, lease.leaseId, `the sandbox create was paced: ${e.message}`).catch(() => {});
       return;
     }
@@ -514,7 +528,14 @@ class Paced extends Error {}
  * still queued, is the next pass's demand. Nothing is recorded as a failure
  * and the pool does not cool down.
  */
-async function pace(vm: Vm, answer: string): Promise<void> {
+async function pace(vm: Vm, answer: string, pool: string): Promise<void> {
+  // A warm refill with no room waits a while: no job is queued for it, so no retry is either.
+  if (vm.spawnWhy === 'warm') {
+    warmPaused.set(`${vm.orgId}|${pool}`, Date.now() + WARM_PAUSE_MS);
+    await db.delete(runnerVms).where(and(eq(runnerVms.sandboxId, vm.sandboxId), eq(runnerVms.state, 'creating')));
+    returnSpawn(vm.orgId);
+    return;
+  }
   span(vm.traceId, 'spawn.paced', Date.now(), { orgId: vm.orgId, attrs: { answer: answer.slice(0, 200) } });
   if (vm.traceId) { pacedTraces.add(vm.traceId); if (pacedTraces.size > 1_000) pacedTraces.delete(pacedTraces.values().next().value!); }
   await db.delete(runnerVms).where(and(eq(runnerVms.sandboxId, vm.sandboxId), eq(runnerVms.state, 'creating')));
@@ -728,6 +749,24 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
     p.waiting.push({ repo: q.repo, n: q.n, oldest });
     pools.set(k, p);
   }
+  // The warm pool (runners/warmPool.ts): the pools of the org's listed labels
+  // that ran a job lately keep `want` unbound VMs on top of their queued
+  // jobs, started for the pool's most recently active repository.
+  const warmCfg = warmPoolConfig();
+  const wanted = enabled.length ? warmWanted(orgId, warmCfg) : new Map<string, number>();
+  const warmPools = new Map<string, { label: string; want: number; repo: string }>();
+  if (wanted.size) {
+    const active = await activeRepos(orgId, [...wanted.keys()], enabled.map((r) => r.fullName), new Date(now - warmCfg.activeMinutes * 60_000));
+    for (const a of active) {
+      const r = repos.get(a.repo);
+      if (!r?.enabled) continue;
+      const k = poolOf(r.scope, a.label);
+      if (!warmPools.has(k)) warmPools.set(k, { label: a.label, want: wanted.get(a.label) ?? 0, repo: a.repo });
+    }
+  }
+  const warmOf = (k: string) => warmPools.get(k)?.want ?? 0;
+  const idleTtlOf = (vm: Vm) => (warmPools.has(poolOfVm(vm)) ? warmCfg.idleMinutes * 60_000 : IDLE_TTL_MS);
+
   /**
    * The repositories the next `n` spawns of a pool are for (their rows'
    * repo): its waiting jobs' repositories, the longest-waiting first, past
@@ -760,6 +799,7 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
       state: vm.state as VmState, createdAt: vm.createdAt.getTime(), readyAt: vm.readyAt?.getTime() ?? null,
       busyAt: vm.busyAt?.getTime() ?? null, sandbox: r.sandbox && !r.sandboxDeleted ? r.sandbox : null,
       jobStatus: r.job, jobCompletedAt: r.completedAt?.getTime() ?? null, spawning: spawning.has(vm.runnerName), held: held(vm, now),
+      idleTtlMs: idleTtlOf(vm),
     }, now);
     if (why) doomed.set(vm.sandboxId, { vm, reason: why });
   }
@@ -794,14 +834,47 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
     const k = poolOfVm(vm);
     unbound.set(k, [...(unbound.get(k) ?? []), vm]);
   }
+  const surplusReason = (vm: Vm) => (!repoOfRow(repos, vm.repo, vm.repoId)?.enabled ? 'repository disabled'
+    : vm.spawnWhy === 'warm' ? 'warm VM no longer wanted' : 'job cancelled before pickup');
   for (const [k, vms] of unbound) {
-    let extra = surplusOf(pools.get(k)?.n ?? 0, vms.length);
+    let extra = surplusOf(pools.get(k)?.n ?? 0, vms.length, warmOf(k));
     for (const vm of vms) {           // newest first
       if (extra <= 0) break;
       if (vm.state !== 'idle') continue;
-      doomed.set(vm.sandboxId, { vm, reason: repoOfRow(repos, vm.repo, vm.repoId)?.enabled ? 'job cancelled before pickup' : 'repository disabled' });
+      doomed.set(vm.sandboxId, { vm, reason: surplusReason(vm) });
       unbound.set(k, unbound.get(k)!.filter((x) => x !== vm));
       extra--;
+    }
+  }
+  // Queued jobs come first under the org's runner cap too: while the pools'
+  // queued jobs need more new VMs than the cap leaves room for, idle warm VMs
+  // beyond their own pool's queued jobs give way, so a warm VM never holds a
+  // slot of the cap that a queued job is waiting for.
+  const cap = orgMaxRunners(orgId, ORG_MAX_RUNNERS);
+  // The org's limit is one for both kinds of runner: its live API runner VMs
+  // (POST /v1/sandboxes { runner }) hold slots too, as an API create counts
+  // these VMs (apiRunners.ts regionRunnerCounts). An API create racing this
+  // pass sees the VMs it starts (their rows are written before the create) on
+  // its recheck after create (apiRunner.ts overCapAfterCreate).
+  const apiLive = await liveApiRunners(orgId);
+  if (warmPools.size) {
+    const capLimits = orgSpecLimits(orgId);
+    let short = 0;
+    for (const [k, p] of pools) {
+      const l = parseLabel(p.label);
+      if (!l || unavailable(l, capLimits, templatesReady.has(l.image)) || (cooldown.get(`${orgId}|${k}`)?.until ?? 0) > now) continue;
+      short += Math.max(0, p.n - (unbound.get(k)?.length ?? 0));
+    }
+    let squeeze = Math.max(0, short - Math.max(0, cap - (rows.length - doomed.size + apiLive)));
+    for (const [k, vms] of unbound) {
+      let extra = Math.min(squeeze, surplusOf(pools.get(k)?.n ?? 0, vms.length));
+      for (const vm of vms) {         // newest first
+        if (extra <= 0) break;
+        if (vm.state !== 'idle') continue;
+        doomed.set(vm.sandboxId, { vm, reason: surplusReason(vm) });
+        unbound.set(k, unbound.get(k)!.filter((x) => x !== vm));
+        extra--; squeeze--;
+      }
     }
   }
 
@@ -830,24 +903,34 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
     if ((cooldown.get(`${orgId}|${k}`)?.until ?? 0) > now) continue;
     demand.push({ pool: k, label: p.label, queued: p.n, unbound: unbound.get(k)?.length ?? 0, oldestQueuedAt: p.oldest, priority: l.priority });
   }
+  const wants: WarmWant[] = [];
+  for (const [k, w] of warmPools) {
+    const l = parseLabel(w.label);
+    if (!l || w.want <= 0 || unavailable(l, limits, templatesReady.has(l.image))) continue;
+    if ((cooldown.get(`${orgId}|${k}`)?.until ?? 0) > now || (warmPaused.get(`${orgId}|${k}`) ?? 0) > now) continue;
+    wants.push({ pool: k, label: w.label, size: l.size, want: w.want, queued: pools.get(k)?.n ?? 0, unbound: unbound.get(k)?.length ?? 0 });
+  }
   await recordRefusals(orgId, enabled.map((r) => r.fullName), refused, now);
   // Room: this process's spawn cap, and the spawn rate limits (abuseResponse.ts:
   // per minute for a restricted org, and for the region), which count what starts.
   const room = Math.min(MAX_SPAWNING - spawning.size, spawnRoom(orgId));
-  const cap = orgMaxRunners(orgId, ORG_MAX_RUNNERS);
-  // The org's limit is one for both kinds of runner: its live API runner VMs
-  // (POST /v1/sandboxes { runner }) hold slots too, as an API create counts
-  // these VMs (apiRunners.ts regionRunnerCounts). An API create racing this
-  // pass sees the VMs it starts (their rows are written before the create) on
-  // its recheck after create (apiRunner.ts overCapAfterCreate).
-  const live = rows.length - gone + await liveApiRunners(orgId);
+  const live = rows.length - gone + apiLive;
   const plan = planSpawns(demand, live, room, cap);
   const planned = plan.reduce((n, p) => n + p.n, 0);
   // At its cap once this pass's spawns are counted, with jobs still unserved:
   // those jobs wait on the org's own limit. Counted after the spawns, so a pass
   // that refills a freed slot does not read as the cap lifting.
   noteCap(orgId, live + planned, cap, demand.reduce((n, d) => n + Math.max(0, d.queued - d.unbound), 0) - planned);
-  grantSpawns(orgId, planned);
+  // 6. warm: with what the queued jobs left of the cap and the spawn cap, and of the hosts' free CPU and RAM.
+  const left = Math.max(0, Math.min(cap - live, room) - planned);
+  let warmPlan: Array<{ pool: string; label: string; n: number }> = [];
+  if (wants.length && left > 0) {
+    const hosts = await hostRoom(runnerPool(orgId)).catch(() => []);
+    // Every VM on its way takes its room first, whatever its label or org: those being created, and this pass's.
+    const taken = [...await roomBeingTaken(runnerPool(orgId)), ...plan.flatMap((p) => Array(p.n).fill(parseLabel(p.label)!.size))];
+    warmPlan = planWarm(wants, new Map(plan.map((p) => [p.pool, p.n])), left, hosts, taken, warmCfg.reserveSlots);
+  }
+  grantSpawns(orgId, planned + warmPlan.reduce((n, p) => n + p.n, 0));
   const decidedAt = new Date(now);
   for (const p of plan) {
     const l = parseLabel(p.label)!;
@@ -858,6 +941,19 @@ async function passOrg(orgId: string, templatesReady: Map<string, string>, now: 
       const warm = await warmTemplateFor(orgId, r.repoId, l.image).catch(() => null);
       const fits = warm && l.size.diskGb + warm.extraDiskGb <= limits.maxDiskGb;
       await startSpawn(orgId, r, l, fits && warm ? warm : { templateId: templatesReady.get(l.image)!, extraDiskGb: 0 }, decidedAt);
+    }
+  }
+  for (const p of warmPlan) {
+    const l = parseLabel(p.label)!;
+    const r = repos.get(warmPools.get(p.pool)!.repo)!;
+    // Not the repository's warm template in an organization's pool: no job
+    // is waiting for this VM, and the next job of any of the organization's
+    // repositories takes it, so one repository's baked store and images
+    // would run another's job. A repository's own pool keeps its template.
+    const warm = r.scope.kind === 'repo' ? await warmTemplateFor(orgId, r.repoId, l.image).catch(() => null) : null;
+    const fits = warm && l.size.diskGb + warm.extraDiskGb <= limits.maxDiskGb;
+    for (let i = 0; i < p.n; i++) {
+      await startSpawn(orgId, r, l, fits && warm ? warm : { templateId: templatesReady.get(l.image)!, extraDiskGb: 0 }, decidedAt, true);
     }
   }
 }
@@ -912,6 +1008,7 @@ async function pass(orgs: string[]): Promise<string | null> {
   }
   woken.clear();
   for (const [k, c] of cooldown) if (c.until < now - 10 * 60_000) cooldown.delete(k);
+  for (const [k, until] of warmPaused) if (until < now) warmPaused.delete(k);
   // A paced org whose job went (cancelled, taken elsewhere) leaves its count behind.
   for (const [k, p] of pacedOrgs) if (!p.timer && p.due < now - 10 * 60_000) pacedOrgs.delete(k);
   return failed;
@@ -1129,7 +1226,7 @@ export async function spawnsSettled(): Promise<void> {
 
 /** Forget all in-process state, as a fresh process would. */
 export function resetRunnerController(): void {
-  spawning.clear(); reapingHere.clear(); cooldown.clear(); woken.clear(); wokenOrgs.clear(); wakeSeen.clear(); pacedTraces.clear();
+  spawning.clear(); reapingHere.clear(); cooldown.clear(); warmPaused.clear(); woken.clear(); wokenOrgs.clear(); wakeSeen.clear(); pacedTraces.clear();
   for (const p of pacedOrgs.values()) if (p.timer) clearTimeout(p.timer);
   pacedOrgs.clear();
   resetSafetyPoll(); resetSpawnRate(); resetCapState();

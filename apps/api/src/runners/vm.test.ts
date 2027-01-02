@@ -1,9 +1,10 @@
 // The demand arithmetic: how many runner VMs a pass starts, within the org's
 // cap and the process's spawn cap, oldest waiting job first. And the one
-// verdict a debug hold changes.
+// verdict a debug hold changes. And the warm pool's arithmetic: its targets,
+// the room it gets, and the idle TTL of its VMs.
 
 import { test, expect } from 'bun:test';
-import { COMPLETION_GRACE_MS, MAX_VM_MS, nextOrgOfPass, planSpawns, surplusOf, verdict, type Demand } from './vm';
+import { COMPLETION_GRACE_MS, IDLE_TTL_MS, MAX_VM_MS, endState, nextOrgOfPass, planSpawns, planWarm, surplusOf, verdict, type Demand, type WarmWant } from './vm';
 
 test('a held VM outlives its finished job, not the age backstop', () => {
   const v = { state: 'busy' as const, createdAt: 0, readyAt: 1, busyAt: 2, sandbox: 'running', jobStatus: 'completed', spawning: false };
@@ -60,6 +61,68 @@ test('surplus is unbound VMs beyond the queued jobs', () => {
   expect(surplusOf(0, 2)).toBe(2);
   expect(surplusOf(3, 2)).toBe(0);
   expect(surplusOf(2, 2)).toBe(0);
+});
+
+// ── the warm pool (runners/warmPool.ts) ─────────────────────────────────────
+
+test('an idle VM goes at its pool\'s idle TTL: IDLE_TTL_MS, or the warm pool\'s own', () => {
+  const v = { state: 'idle' as const, createdAt: 0, readyAt: 0, busyAt: null, sandbox: 'running', jobStatus: null, spawning: false };
+  expect(verdict(v, IDLE_TTL_MS)).toBeNull();
+  expect(verdict(v, IDLE_TTL_MS + 1)).toBe('idle past TTL');
+  expect(verdict({ ...v, idleTtlMs: 30 * 60_000 }, IDLE_TTL_MS + 1)).toBeNull();
+  expect(verdict({ ...v, idleTtlMs: 30 * 60_000 }, 30 * 60_000 + 1)).toBe('idle past TTL');
+  expect(endState('idle past TTL')).toBe('done');
+  expect(endState('warm VM no longer wanted')).toBe('done');
+});
+
+test('a pool\'s warm VMs are not surplus; VMs beyond its jobs and warm VMs are', () => {
+  expect(surplusOf(0, 2, 2)).toBe(0);
+  expect(surplusOf(1, 2, 2)).toBe(0);
+  expect(surplusOf(0, 3, 2)).toBe(1);
+  expect(surplusOf(0, 3)).toBe(3);
+});
+
+const L4 = 'platinum-4vcpu-ubuntu-2404';
+const L2 = 'platinum-2vcpu-ubuntu-2404';
+const Z4 = { vcpu: 4, ramMb: 16_384 }, Z2 = { vcpu: 2, ramMb: 8_192 };
+const w = (pool: string, want: number, queued: number, unbound: number, label = L4): WarmWant =>
+  ({ pool, label, size: label === L2 ? Z2 : Z4, want, queued, unbound });
+/** Hosts of 16 vCPU and 64 GB with this many vCPUs (and their share of RAM) left. */
+const hosts = (...left: number[]) => left.map((vcpu) => ({ vcpu, ramMb: vcpu * 4_096 }));
+
+test('warm VMs fill each pool\'s target on top of its queued jobs, after the queued jobs\' own spawns', () => {
+  const free = hosts(40);
+  expect(planWarm([w('a', 2, 0, 0)], new Map(), 20, free, [], 1)).toEqual([{ pool: 'a', label: L4, n: 2 }]);
+  // Two queued jobs, one VM already: the queued jobs' plan starts one, the warm pool adds its 2.
+  expect(planWarm([w('a', 2, 2, 1)], new Map([['a', 1]]), 20, free, [Z4], 1)).toEqual([{ pool: 'a', label: L4, n: 2 }]);
+  // Already full.
+  expect(planWarm([w('a', 2, 0, 2)], new Map(), 20, free, [], 1)).toEqual([]);
+  // A job took a warm VM (it is busy, no longer unbound): one refill.
+  expect(planWarm([w('a', 2, 0, 1)], new Map(), 20, free, [], 1)).toEqual([{ pool: 'a', label: L4, n: 1 }]);
+});
+
+test('warm VMs start only within the room left and the hosts\' room, keeping the reserve free', () => {
+  // The org's cap and the spawn cap left room for one.
+  expect(planWarm([w('a', 3, 0, 0)], new Map(), 1, hosts(40), [], 1)).toEqual([{ pool: 'a', label: L4, n: 1 }]);
+  // Room for three, one kept free: two. For the reserve only: none.
+  expect(planWarm([w('a', 3, 0, 0)], new Map(), 20, hosts(12), [], 1)).toEqual([{ pool: 'a', label: L4, n: 2 }]);
+  expect(planWarm([w('a', 3, 0, 0)], new Map(), 20, hosts(4), [], 1)).toEqual([]);
+  // Eight vCPUs left on four hosts take no 4-vCPU VM, and RAM runs out as CPU does.
+  expect(planWarm([w('a', 3, 0, 0)], new Map(), 20, hosts(2, 2, 2, 2), [], 0)).toEqual([]);
+  expect(planWarm([w('a', 3, 0, 0)], new Map(), 20, [{ vcpu: 16, ramMb: 20_000 }], [], 0)).toEqual([{ pool: 'a', label: L4, n: 1 }]);
+});
+
+test('labels share one budget: what one takes, queued or warm, is gone for the others', () => {
+  // Eight vCPUs: two 4-vCPU VMs, or one and two 2-vCPU ones, never both.
+  expect(planWarm([w('a', 1, 0, 0), w('b', 4, 0, 0, L2)], new Map(), 20, hosts(8), [], 0)).toEqual([
+    { pool: 'a', label: L4, n: 1 }, { pool: 'b', label: L2, n: 2 },
+  ]);
+  // A queued 4-vCPU job's VM takes its half before the 2-vCPU label counts its slots.
+  expect(planWarm([w('b', 4, 0, 0, L2)], new Map(), 20, hosts(8), [Z4], 0)).toEqual([{ pool: 'b', label: L2, n: 2 }]);
+  // The reserve is for each size started: after a 4-vCPU VM, a 2-vCPU one may not take the room kept for the next.
+  expect(planWarm([w('a', 1, 0, 0), w('b', 4, 0, 0, L2)], new Map(), 20, hosts(8), [], 1)).toEqual([{ pool: 'a', label: L4, n: 1 }]);
+  // The VMs on their way do not all fit: jobs wait for room, and nothing warm starts.
+  expect(planWarm([w('b', 1, 0, 0, L2)], new Map(), 20, hosts(6), [Z4, Z4], 0)).toEqual([]);
 });
 
 test('a woken org goes ahead of the line once per pass; a steady stream of its wakes cannot hold the pass open', () => {
