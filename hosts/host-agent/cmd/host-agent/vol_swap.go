@@ -22,6 +22,9 @@ import (
 // one that answers errVolNoSwap.
 const volGuestSwapCap = "vol1.swap"
 
+// volGuestMoveCap: a swap can be a Move (the change log's mv).
+const volGuestMoveCap = "vol1.move"
+
 // errVolNoSwap: the guest changed nothing, the volume's filesystem is none
 // that swap_files is for (the agent's swapUnsupported).
 var errVolNoSwap = errors.New("swap_files: unsupported filesystem")
@@ -63,12 +66,29 @@ func (h *volHeld) take(hold func(time.Duration) error, d time.Duration) error {
 // extend notes that vold was asked at at for d, and gave it.
 func (h *volHeld) extend(at int64, d time.Duration) { h.until.Store(at + int64(d)) }
 
+// unanswered reports whether err says that the agent was asked and did not
+// answer, and notes it: the hold is not given up before it lapses.
+func (h *volHeld) unanswered(err error) bool {
+	if err == nil || errors.Is(err, errVolNotAsked) {
+		return false
+	}
+	if h != nil {
+		h.unsure.Store(true)
+	}
+	return true
+}
+
 // left is how long a call that starts now may take. nil: under no hold.
 func (h *volHeld) left() time.Duration {
+	return h.within(volSwapTimeout, volSwapAfter)
+}
+
+// within is d, or less if the hold may lapse sooner than after it.
+func (h *volHeld) within(d, after time.Duration) time.Duration {
 	if h == nil {
-		return volSwapTimeout
+		return d
 	}
-	return shorter(volSwapTimeout, time.Duration(h.until.Load()-monoclock.Now())-volSwapAfter)
+	return shorter(d, time.Duration(h.until.Load()-monoclock.Now())-after)
 }
 
 type volSwapStamp struct {
@@ -83,6 +103,7 @@ type volSwapReq struct {
 	Tmp    string        `json:"tmp,omitempty"`
 	Staged *volSwapStamp `json:"staged,omitempty"` // what the host staged at Tmp
 	Del    bool          `json:"del,omitempty"`
+	Move   bool          `json:"move,omitempty"`   // Tmp is a file of the guest's, and Staged its version
 	Expect *volSwapStamp `json:"expect,omitempty"` // nil: no file is there
 	Force  bool          `json:"force,omitempty"`
 	Kept   bool          `json:"kept,omitempty"` // Path is a name an unfinished call left (volTempSweepScript)
@@ -188,13 +209,10 @@ func (g volGuestFS) swapCall(ctx context.Context, req volGuestFileReq) (volGuest
 	ctx, cancel := context.WithTimeout(ctx, g.held.left())
 	defer cancel()
 	r, err := g.call(ctx, req, nil, volSwapTimeout)
-	if err != nil && !errors.Is(err, errVolNotAsked) {
+	if g.held.unanswered(err) {
 		// The agent may have ended half way: the next sync looks for what
 		// it left (volSweepTempsDue).
 		volTempSwept.Delete(g.mountID)
-		if g.held != nil {
-			g.held.unsure.Store(true)
-		}
 	}
 	return r, err
 }

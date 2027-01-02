@@ -500,10 +500,16 @@ func (s *Server) serveMount(w http.ResponseWriter, r *http.Request, rest string)
 	case "folders":
 		writeJSON(w, 200, m.AdoptedFolders())
 	case "adopt":
-		m.Adopt(req.Adopt)
+		if err := m.AdoptFor(r.Context(), req.Adopt); err != nil {
+			writeErr(w, err)
+			return
+		}
 		writeJSON(w, 200, map[string]any{})
 	case "placed":
-		m.Placed(req.Placed)
+		if err := m.PlacedFor(r.Context(), req.Placed); err != nil {
+			writeErr(w, err)
+			return
+		}
 		writeJSON(w, 200, map[string]any{})
 	case "fromhead":
 		shas := make([]Sha, 0, len(req.FromHead))
