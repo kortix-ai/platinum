@@ -46,8 +46,11 @@ const gateByte = 1 << 62
 type shmGate struct {
 	mu    sync.Mutex
 	held  bool
-	fd    int                // the host fd holding the gate lock, while held
-	users map[*file]struct{} // this guest's handles that took a lock on the file
+	fd    int                 // the host fd holding the gate lock, while held
+	users map[*file]*hostFile // this guest's handles that took a lock on the file, and on which host fd
+	// turn counts the times this guest took the gate; clean is the last of
+	// them that found its older pages dropped (gateDrop).
+	turn, clean uint64
 }
 
 // isShm: the node is an SQLite shared-memory file.
@@ -55,12 +58,12 @@ func (n *node) isShm() bool {
 	return !n.IsRoot() && strings.HasSuffix(path.Base(n.rel()), "-shm")
 }
 
-// gateEnter makes f one of the gate's users, taking the gate for this
-// guest first if it does not hold it. wait: retry until the gate is free
-// (or ctx ends) instead of answering EAGAIN.
-func (f *file) gateEnter(ctx context.Context, wait bool) syscall.Errno {
+// gateEnter makes f one of the gate's users for a lock on its host fd h,
+// taking the gate for this guest first if it does not hold it. wait: retry
+// until the gate is free (or ctx ends) instead of answering EAGAIN.
+func (f *file) gateEnter(ctx context.Context, h *hostFile, wait bool) syscall.Errno {
 	for {
-		errno := f.gateTry()
+		errno := f.gateTry(h)
 		if errno != syscall.EAGAIN || !wait {
 			return errno
 		}
@@ -72,23 +75,54 @@ func (f *file) gateEnter(ctx context.Context, wait bool) syscall.Errno {
 	}
 }
 
-func (f *file) gateTry() syscall.Errno {
-	n := f.n
-	g := &n.gate
+func (f *file) gateTry(h *hostFile) syscall.Errno {
+	g := &f.n.gate
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if f.cur.Load() != h {
+		return syscall.EBADF // closed meanwhile, and the lock would go with it
+	}
+	return f.gateTake(h)
+}
+
+// gateRegain takes the gate for h, which is not f's host fd yet. turn is the one
+// that began with it, if one did.
+func (f *file) gateRegain(h *hostFile) (turn uint64, errno syscall.Errno) {
+	g := &f.n.gate
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	was := g.held
+	if errno = f.gateTake(h); errno == 0 && !was {
+		turn = g.turn
+	}
+	return turn, errno
+}
+
+// isClean: nobody else changed what this guest has of the files since its turn
+// before this one.
+func (g *shmGate) isClean(turn uint64) {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.clean = max(g.clean, turn)
+}
+
+// gateTake makes f a user of the gate, which it takes if the guest does not have
+// it, on the file that h is open on: a lock request holds h open, and a Reroot
+// waits for it, so it must not ask for the root, which waits for the Reroot.
+// g.mu is held.
+func (f *file) gateTake(h *hostFile) syscall.Errno {
+	g := &f.n.gate
 	if !g.held {
+		if f.id != f.n.id() {
+			return syscall.ESTALE // another file than the one the guest's others are on
+		}
 		fd := -1
-		errno := n.withFd(func(pfd int, st *syscall.Stat_t) syscall.Errno {
-			if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
-				return syscall.ESTALE
+		errno := h.withHostFd(func(hfd int) (errno syscall.Errno) {
+			var err error
+			if fd, err = unix.Open(procFd(hfd), unix.O_RDWR|unix.O_CLOEXEC, 0); err != nil {
+				errno = fs.ToErrno(err)
 			}
-			h, err := unix.Open(procFd(pfd), unix.O_RDWR|unix.O_CLOEXEC, 0)
-			if err != nil {
-				return fs.ToErrno(err)
-			}
-			fd = h
-			return 0
+			return errno
 		})
 		if errno != 0 {
 			return errno
@@ -102,47 +136,65 @@ func (f *file) gateTry() syscall.Errno {
 			return fs.ToErrno(err)
 		}
 		g.fd, g.held = fd, true
-		n.gateGranted()
+		g.turn++
 	}
 	if g.users == nil {
-		g.users = map[*file]struct{}{}
+		g.users = map[*file]*hostFile{}
 	}
-	g.users[f] = struct{}{}
+	g.users[f] = h
 	return 0
 }
 
 // gateLeave: f no longer counts (it closed, or its host fd and so its locks
-// went with a dormant session); the last user's leave releases the gate.
-func (f *file) gateLeave() {
+// went with a dormant session); the last user's leave releases the gate. It
+// still counts if it took a lock on the host fd it has now: the guest was back
+// before the old one was closed. clean: it did count, and the guest had no older
+// pages of the files.
+func (f *file) gateLeave() (clean bool) {
 	g := &f.n.gate
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	if _, ok := g.users[f]; !ok {
-		return
+	if h, ok := g.users[f]; !ok || h == f.cur.Load() {
+		return false
 	}
+	clean = g.held && g.clean == g.turn
 	delete(g.users, f)
 	if len(g.users) > 0 || !g.held {
-		return
+		return clean
 	}
 	lk := unix.Flock_t{Type: unix.F_UNLCK, Start: gateByte, Len: 1}
 	unix.FcntlFlock(uintptr(g.fd), unix.F_OFD_SETLK, &lk) // the close below releases it anyway
 	unix.Close(g.fd)
 	g.fd, g.held = -1, false
+	return clean
 }
 
-// gateGranted drops this guest's cached pages of the -shm file and of the
-// database and -wal file next to it: another guest may have changed all
-// three since this one last held the gate.
-func (n *node) gateGranted() {
-	n.NotifyContent(0, 0)
-	_, parent := n.Parent()
-	if parent == nil {
-		return
+// gateDrop drops this guest's cached pages of the -shm file and of the
+// database and -wal file next to it if none did since it took the gate:
+// another guest may have changed all three since it last held it. g.mu is not
+// held meanwhile (gateLeave: a guest that went away must let go of the gate).
+func (n *node) gateDrop(by time.Time) bool {
+	g := &n.gate
+	g.mu.Lock()
+	turn, clean := g.turn, g.clean
+	g.mu.Unlock()
+	if turn == clean {
+		return true
 	}
-	db := strings.TrimSuffix(path.Base(n.rel()), "-shm")
-	for _, name := range []string{db, db + "-wal"} {
-		if ch := parent.GetChild(name); ch != nil {
-			ch.NotifyContent(0, 0)
+	ns := []*fs.Inode{n.EmbeddedInode()}
+	if _, parent := n.Parent(); parent != nil {
+		db := strings.TrimSuffix(path.Base(n.rel()), "-shm")
+		for _, name := range []string{db, db + "-wal"} {
+			if ch := parent.GetChild(name); ch != nil {
+				ns = append(ns, ch)
+			}
 		}
 	}
+	if !n.s.dropPages(by, ns...) {
+		return false
+	}
+	g.mu.Lock()
+	g.clean = max(g.clean, turn)
+	g.mu.Unlock()
+	return true
 }

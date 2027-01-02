@@ -21,6 +21,8 @@ package nodefs
 //   - a file the new mount cannot find by its path (unlinked while open, or
 //     replaced under its name) stays on its old fd: its data is reachable
 //     only there. The old mount keeps serving it until the guest closes it.
+//     One the guest made a moment ago the new mount may only hear of: it is
+//     asked again for a while (lateNameMax).
 //   - every directory stream is suspended and reopens at its offset.
 //   - until every session's files are moved, nothing resolves on the new
 //     root (rerootGate): an op that would open, stat or look up a file
@@ -41,7 +43,6 @@ package nodefs
 // either path opens the new mount.
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -78,6 +79,19 @@ var deadRoot = func() *rootRef {
 	return r
 }()
 
+// get takes one more reference on r, if it is still open.
+func (r *rootRef) get() bool {
+	for {
+		n := r.refs.Load()
+		if n <= 0 {
+			return false
+		}
+		if r.refs.CompareAndSwap(n, n+1) {
+			return true
+		}
+	}
+}
+
 func (r *rootRef) put() {
 	if r == deadRoot {
 		return
@@ -108,12 +122,8 @@ func (s *Session) rootGet() *rootRef {
 	}
 	for {
 		r := s.rootp.Load()
-		n := r.refs.Load()
-		if n > 0 {
-			if r.refs.CompareAndSwap(n, n+1) {
-				return r
-			}
-			continue
+		if r.get() {
+			return r
 		}
 		if s.rootp.Load() == r {
 			return deadRoot // the session's root closed (it ended)
@@ -221,6 +231,10 @@ type RerootStats struct {
 	// when wait ran out: it closes when that op returns.
 	Lingering int `json:"lingering"`
 }
+
+// lateNameMax: for how long a Reroot asks the new mount again for files it does not
+// find. It hears of a file made or renamed on the old mount some milliseconds later.
+const lateNameMax = time.Second
 
 // Reroot moves every session served from the share root that from names
 // onto to, a mount of the same files (see the top of this file). New
@@ -384,14 +398,27 @@ func (h *Hub) Reroot(from, to string, wait time.Duration) (RerootStats, error) {
 		r *rootRef
 	}
 	var reopens []reopen
+	var regain sync.WaitGroup
+	defer regain.Wait()
+	regains := []func(){}
+	until := time.Now().Add(lateNameMax)
 	for _, w := range swaps {
-		moved, kept, dirs := w.s.rehomeFiles(w.ref)
-		st.Moved += len(moved)
+		plain, sets, kept, dirs := w.s.rehomeFiles(w.ref, until)
+		st.Moved += len(plain.files)
 		st.Kept += kept
 		st.Dirs += dirs
-		for _, f := range moved {
-			reopens = append(reopens, reopen{f, w.ref})
+		for _, a := range plain.files {
+			reopens = append(reopens, reopen{a.f, w.ref})
 		}
+		for _, set := range sets {
+			st.Moved += len(set.files)
+			if w.ref.get() {
+				regains = append(regains, func() { defer w.ref.put(); set.regain(w.ref) })
+			}
+		}
+	}
+	for _, f := range regains {
+		regain.Go(f)
 	}
 	for _, o := range reopens {
 		o.f.reopenMoved(o.r)
@@ -399,60 +426,60 @@ func (h *Hub) Reroot(from, to string, wait time.Duration) (RerootStats, error) {
 	return st, nil
 }
 
-// rehomeFiles closes the session's open files on any root but r (the ones
-// it returns are to be opened on r: reopenMoved) and suspends its
-// directory streams.
-func (s *Session) rehomeFiles(r *rootRef) (moved []*file, kept, dirs int) {
-	s.filesMu.Lock()
-	files := make([]*file, 0, len(s.files))
-	for f := range s.files {
-		files = append(files, f)
-	}
-	ds := make([]*dirStream, 0, len(s.dirs))
-	for d := range s.dirs {
-		ds = append(ds, d)
-	}
-	s.filesMu.Unlock()
-	for _, f := range files {
-		switch f.rehome(r) {
-		case rehomeMoved:
-			moved = append(moved, f)
-		case rehomeKept:
-			kept++
+// rehomeFiles closes the session's open files on any root but r and suspends
+// its directory streams. The ones it returns are to be opened on r: plain with
+// reopenMoved, the sets, that a lock is for, with regain. A file that r does not
+// find is looked for again until then.
+func (s *Session) rehomeFiles(r *rootRef, until time.Time) (plain *awaySet, sets []*awaySet, kept, dirs int) {
+	files, ds := s.openHandles()
+	var moved []*file
+	for len(files) > 0 {
+		var late []*file
+		last := time.Now().After(until)
+		for _, f := range files {
+			switch f.rehome(r, last) {
+			case rehomeMoved:
+				moved = append(moved, f)
+			case rehomeKept:
+				kept++
+			case rehomeLate:
+				late = append(late, f)
+			}
+		}
+		if files = late; len(files) > 0 {
+			time.Sleep(5 * time.Millisecond)
 		}
 	}
+	plain, sets = s.takeAway(moved)
+	for _, set := range append(sets, plain) {
+		set.letGo()
+	}
+	plain.end(0)
 	for _, d := range ds {
 		d.suspend()
 		dirs++
 	}
-	return moved, kept, dirs
+	return plain, sets, kept, dirs
 }
 
 const (
 	rehomeNone = iota
 	rehomeMoved
 	rehomeKept
+	rehomeLate // not found on r, but it may be soon
 )
 
-// rehome closes f's host fd if it was opened through another root than r
-// and f's path names the same file on the session's (new) root. It waits
-// for the ops running on the old fd; the close flushes what they wrote.
-// Until the file is opened again (reopenMoved, or its next use) its ops
-// wait for the Reroot (host: rootGet).
-func (f *file) rehome(r *rootRef) int {
-	if f.cur.Load() == nil {
-		// Not open on any mount (suspended): its next use opens it on r.
-		// An op of it may be waiting for this Reroot in host(), holding
-		// f.io shared.
-		return rehomeNone
-	}
-	f.io.Lock()
-	defer f.io.Unlock()
+// rehome says whether f is to move to r: its host fd was opened through another
+// root, and its path names the same file on r. It is closed on the old mount once
+// the ops running on it are over (letGo), which flushes what they wrote.
+// Until the file is opened again (reopenMoved, regain, or its next use) its ops
+// wait for the Reroot (host: rootGet). last: r is not asked again.
+func (f *file) rehome(r *rootRef, last bool) int {
 	f.mu.Lock()
+	defer f.mu.Unlock()
 	h := f.cur.Load()
 	if f.released || h == nil || h.root == r || h.kept {
-		f.mu.Unlock()
-		return rehomeNone
+		return rehomeNone // not open on any mount: its next use opens it on r
 	}
 	errno := f.n.withFdAt(r, false, func(fd int, st *syscall.Stat_t) syscall.Errno {
 		if st.Mode&syscall.S_IFMT != syscall.S_IFREG {
@@ -460,15 +487,16 @@ func (f *file) rehome(r *rootRef) int {
 		}
 		return 0
 	})
+	if errno == syscall.ESTALE && !last {
+		if _, dir := f.n.Parent(); dir != nil { // else unlinked by the guest
+			return rehomeLate
+		}
+	}
 	if errno != 0 {
 		h.kept = true
-		f.mu.Unlock()
 		f.n.s.opts.Logger.Printf("nodefs: session %x: reroot: %q stays on the old mount (%v)", f.n.s.id, f.n.rel(), errno)
 		return rehomeKept
 	}
-	f.cur.Store(nil)
-	f.mu.Unlock()
-	h.lf.Release(context.Background())
 	return rehomeMoved
 }
 

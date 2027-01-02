@@ -8,9 +8,11 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"maps"
 	"net"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -94,8 +96,12 @@ type Config struct {
 	DormantTTL time.Duration
 	// MaxInFlight bounds the requests of one session being served at once,
 	// so one guest cannot take every server thread from the others on the
-	// same root. Zero means 64.
+	// same root. Zero means 64. Requests waiting for a lock do not count.
 	MaxInFlight int
+	// MaxLockWaits bounds the requests waiting for a lock on this host, each
+	// of which takes a thread, and MaxLockWaitsPerPeer those of one guest:
+	// more get ENOLCK at once. Zero means 4096 and 256.
+	MaxLockWaits, MaxLockWaitsPerPeer int
 	// MaxQueued bounds the bytes of requests a session holds beyond
 	// MaxInFlight; past it the server stops reading that guest. Zero means
 	// 8 MiB.
@@ -153,6 +159,10 @@ type Hub struct {
 	// handles: peer -> *atomic.Int64, the files and directory streams its
 	// sessions hold (Config.MaxHandlesPerPeer)
 	handles sync.Map
+	// waits: peer -> *atomic.Int64, the requests of its sessions that wait for
+	// a lock (Config.MaxLockWaitsPerPeer); lockWaits is all of them
+	waits     sync.Map
+	lockWaits atomic.Int64
 	// retained: peer -> *peerRetained, the reply bytes its sessions keep
 	// unacknowledged (Config.MaxRetainedPerPeer)
 	retained sync.Map
@@ -166,11 +176,13 @@ type Hub struct {
 }
 
 // peerHandles is the open-handle count of peer's sessions.
-func (h *Hub) peerHandles(peer string) *atomic.Int64 {
-	if v, ok := h.handles.Load(peer); ok {
+func (h *Hub) peerHandles(peer string) *atomic.Int64 { return peerCount(&h.handles, peer) }
+
+func peerCount(m *sync.Map, peer string) *atomic.Int64 {
+	if v, ok := m.Load(peer); ok {
 		return v.(*atomic.Int64)
 	}
-	v, _ := h.handles.LoadOrStore(peer, new(atomic.Int64))
+	v, _ := m.LoadOrStore(peer, new(atomic.Int64))
 	return v.(*atomic.Int64)
 }
 
@@ -237,6 +249,12 @@ func NewHub(cfg Config) *Hub {
 	}
 	if cfg.MaxInFlight <= 0 {
 		cfg.MaxInFlight = 64
+	}
+	if cfg.MaxLockWaits <= 0 {
+		cfg.MaxLockWaits = 4096
+	}
+	if cfg.MaxLockWaitsPerPeer <= 0 {
+		cfg.MaxLockWaitsPerPeer = 256
 	}
 	if cfg.MaxQueued <= 0 {
 		cfg.MaxQueued = 8 << 20
@@ -306,9 +324,17 @@ type Session struct {
 	files   map[*file]struct{}      // nil once torn down
 	dirs    map[*dirStream]struct{} // nil once torn down
 
+	// lockMu guards what is known of the guest's locks, and is held for no I/O:
+	// away are the files that wait for theirs, asleep says that the guest is
+	// away itself (regain_linux.go).
+	lockMu sync.Mutex
+	away   map[*awaySet]struct{}
+	asleep bool
+
 	events  chan event
 	evSeq   atomic.Uint64 // the last number enqueue gave an event
 	dropped atomic.Uint64
+	notes   notes // what the guest's kernel has done of what was sent (confirm_linux.go)
 
 	byPath  sync.Map // cancel channel of a GETATTR sent without a handle
 	dirOpen sync.Map // cancel channel of an OPENDIR -> *uint32 open flags
@@ -344,6 +370,7 @@ type Session struct {
 	attrSeq   atomic.Uint64
 	plusSeen  atomic.Bool
 	openID    sync.Map
+	locking   sync.Map // cancel channel of a SETLK or SETLKW -> *lockGrant
 	attrSkips atomic.Uint64
 	attrStale atomic.Uint64
 
@@ -355,6 +382,7 @@ type Session struct {
 	namesOK         atomic.Bool // grants may list names (FeatureLeaseNames)
 	behindOK        atomic.Bool // FLUSHes may be answered by the relay (FeatureFlushBehind)
 	lt              atomic.Pointer[leaseTable]
+	noKeeper        bool // the session is over (keepers.mu)
 	leaseMu         sync.Mutex
 	leases          map[uint64]*dirLease
 	leaseByNode     map[uint64]*dirLease
@@ -552,6 +580,13 @@ func (h *Hub) newSession(att Attachment, peer string, bigIO bool) (*Session, err
 		unix.Close(rootFd)
 		return nil, fmt.Errorf("nodefs: socketpair: %w", err)
 	}
+	askFd, err := unix.FcntlInt(uintptr(pair[0]), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		unix.Close(rootFd)
+		unix.Close(pair[0])
+		unix.Close(pair[1])
+		return nil, fmt.Errorf("nodefs: dup: %w", err)
+	}
 	bigOK := growSocketBuffers(pair[0])
 	bigOK = growSocketBuffers(pair[1]) && bigOK
 
@@ -565,6 +600,7 @@ func (h *Hub) newSession(att Attachment, peer string, bigIO bool) (*Session, err
 		born:     time.Now(),
 		handles:  h.peerHandles(peer),
 		files:    make(map[*file]struct{}),
+		away:     make(map[*awaySet]struct{}),
 		dirs:     make(map[*dirStream]struct{}),
 		events:   make(chan event, 4096),
 		done:     make(chan struct{}),
@@ -584,6 +620,7 @@ func (h *Hub) newSession(att Attachment, peer string, bigIO bool) (*Session, err
 	if bigIO && bigOK {
 		s.maxIO = nodefswire.BigIO
 	}
+	s.ch.askFd = askFd
 	s.ch.init(s, pair[0], pair[1])
 	rand.Read(s.token[:])
 
@@ -642,6 +679,7 @@ func (s *Session) start() {
 		s.opts.Logger.Printf("nodefs: session %x: init: %v", s.id, r.err)
 		s.end(nodefswire.RejectClosed, "init failed")
 		close(s.served)
+		s.ch.noQuestions()
 		s.closeRoot()
 		close(s.done)
 		return
@@ -652,6 +690,7 @@ func (s *Session) start() {
 	go s.notifier()
 	s.server.Serve()
 	close(s.served)
+	s.ch.noQuestions()
 	s.tearDown()
 	// Only now is no handler running, so the root fd can no longer be in
 	// use by a resolve: closing it earlier could hand its number to another
@@ -838,6 +877,49 @@ func (r *rawFS) Forget(nodeid, nlookup uint64) {
 	r.RawFileSystem.Forget(nodeid, nlookup)
 }
 
+// SetLk and SetLkw keep what they grant with the reply (lockGrant).
+func (r *rawFS) SetLk(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status {
+	return r.setLk(cancel, in, r.RawFileSystem.SetLk)
+}
+
+func (r *rawFS) SetLkw(cancel <-chan struct{}, in *fuse.LkIn) fuse.Status {
+	if in.Lk.Typ != syscall.F_UNLCK {
+		over := r.s.lockWait()
+		if over == nil {
+			return fuse.Status(syscall.ENOLCK)
+		}
+		defer over()
+	}
+	return r.setLk(cancel, in, r.RawFileSystem.SetLkw)
+}
+
+// lockWait counts a request that may wait for a lock until over is called, or
+// returns nil if the guest or the host has too many of them already.
+func (s *Session) lockWait() (over func()) {
+	mine, all := peerCount(&s.hub.waits, s.peer), &s.hub.lockWaits
+	over = func() { mine.Add(-1); all.Add(-1) }
+	m, a := mine.Add(1), all.Add(1)
+	if m > int64(s.hub.cfg.MaxLockWaitsPerPeer) || a > int64(s.hub.cfg.MaxLockWaits) {
+		over()
+		return nil
+	}
+	return over
+}
+
+func (r *rawFS) setLk(cancel <-chan struct{}, in *fuse.LkIn, set func(<-chan struct{}, *fuse.LkIn) fuse.Status) fuse.Status {
+	g := lockGrant{unique: in.Unique}
+	r.s.locking.Store(cancel, &g)
+	defer r.s.locking.Delete(cancel)
+	st := set(cancel, in)
+	if st == fuse.OK && g.h != nil {
+		c := &r.s.ch
+		c.qmu.Lock()
+		c.grants[in.Unique] = &g
+		c.qmu.Unlock()
+	}
+	return st
+}
+
 // Open makes the open's node id known to the node (openNodeID).
 func (r *rawFS) Open(cancel <-chan struct{}, in *fuse.OpenIn, out *fuse.OpenOut) fuse.Status {
 	r.s.openID.Store(cancel, in.NodeId)
@@ -969,6 +1051,7 @@ func (s *Session) tearDown() {
 		s.hub.leave(s)
 		close(s.teardown)
 		s.endLeases()
+		s.endKeepers()
 		s.filesMu.Lock()
 		files, dirs := s.files, s.dirs
 		s.files, s.dirs = nil, nil
@@ -1178,25 +1261,44 @@ func (s *Session) removeDir(d *dirStream) {
 	}
 }
 
+// testSuspendHook, when set (tests), runs before the host fds are closed.
+var testSuspendHook atomic.Pointer[func()]
+
 // suspendFiles closes the host fd of every open file (releasing its locks)
-// and directory, and leaves each to be reopened by path on its next use.
-func (s *Session) suspendFiles() {
-	s.filesMu.Lock()
-	files := make([]*file, 0, len(s.files))
-	for f := range s.files {
-		files = append(files, f)
+// and directory, and leaves each to be reopened by path on its next use, but one
+// that a lock is for to guestIsBack. freed is called as soon as no op finds a
+// host fd of before. The locks go a little later, and the fds are closed: that
+// can take as long as publishing what was written.
+// An op running on an old fd keeps it open until it returns (os.File defers the
+// close), so no op ever lands on a reused fd number.
+func (s *Session) suspendFiles(freed func()) {
+	files, dirs := s.openHandles()
+	s.lockMu.Lock()
+	s.asleep = true
+	s.lockMu.Unlock()
+	plain, sets := s.takeAway(files)
+	plain.end(0)
+	freed()
+	for _, set := range sets {
+		go set.letGo()
 	}
-	dirs := make([]*dirStream, 0, len(s.dirs))
-	for d := range s.dirs {
-		dirs = append(dirs, d)
+	if h := testSuspendHook.Load(); h != nil {
+		(*h)()
 	}
-	s.filesMu.Unlock()
-	for _, f := range files {
-		f.suspend()
+	for _, a := range plain.files {
+		a.h.lf.Release(context.Background())
+		a.f.gateLeave() // the guest's locks on the file are gone with the fd
 	}
 	for _, d := range dirs {
 		d.suspend()
 	}
+}
+
+// openHandles are the session's open files and directories.
+func (s *Session) openHandles() (files []*file, dirs []*dirStream) {
+	s.filesMu.Lock()
+	defer s.filesMu.Unlock()
+	return slices.Collect(maps.Keys(s.files)), slices.Collect(maps.Keys(s.dirs))
 }
 
 // cleanSubdir checks a subdir is relative and stays below the root before

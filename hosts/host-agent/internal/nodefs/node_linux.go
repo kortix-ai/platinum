@@ -49,6 +49,10 @@ type node struct {
 	// grantAt: not before then (unix ns) is a lease on this directory,
 	// which has names already, tried again (lease_linux.go grantDir).
 	grantAt atomic.Int64
+	// keeping: the node is among the keepers of its file; others counts what
+	// their guests did to it (keepers_linux.go).
+	keeping atomic.Bool
+	others  atomic.Uint64
 }
 
 var (
@@ -71,6 +75,7 @@ var (
 	_ fs.NodeSetxattrer     = (*node)(nil)
 	_ fs.NodeListxattrer    = (*node)(nil)
 	_ fs.NodeRemovexattrer  = (*node)(nil)
+	_ fs.NodeOnForgetter    = (*node)(nil)
 )
 
 // rel is n's path below the session root ("" for the root).
@@ -371,6 +376,7 @@ func (n *node) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn,
 		n.s.fillAttr(&now, out)
 		return 0
 	})
+	n.s.changedFile(n.id())
 	if errno == 0 {
 		n.s.changedInode(n.volPath(), nil)
 	}
@@ -389,7 +395,7 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	r := n.s.rootGet()
 	defer r.put()
 	seen := n.s.evSeq.Load() // before the file is looked at (coveredByOpen)
-	sole := n.s.soleLease(parentOf(n.volPath()))
+	sole := n.under(n.s.soleLease(parentOf(n.volPath())))
 	var fh *file
 	keep := false
 	var cur attrKey // the file's attributes at the open, and whether settled
@@ -431,7 +437,20 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 			if err != nil {
 				return fs.ToErrno(err)
 			}
+			// The volume client asks for the newest version when a file is opened.
+			// Until then this host may show the times of an older one.
+			if flags&syscall.O_TRUNC == 0 {
+				var now syscall.Stat_t
+				if err := syscall.Fstat(hfd, &now); err != nil {
+					unix.Close(hfd)
+					return fs.ToErrno(err)
+				}
+				st = &now
+			}
 			fh = newFile(n, hfd, r, flags)
+			if replaced {
+				fh.id, sole = fileID{st.Ino, generation(hfd)}, under{}
+			}
 			cur, curSettled = keyOfStat(st), !replaced && settled(st)
 			if flags&syscall.O_APPEND == 0 {
 				// The stamp is the file's before an O_TRUNC: the truncation
@@ -464,6 +483,7 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 		return nil, 0, errno
 	}
 	if flags&syscall.O_TRUNC != 0 {
+		n.s.changedFile(fh.id)
 		n.s.changedInode(n.volPath(), nil)
 	}
 	// Only a read-only open may leave the guest's attributes: any other
@@ -772,7 +792,7 @@ func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint3
 		cn := ch.Operations().(*node)
 		fh = newFile(cn, hfd, r, flags)
 		if flags&syscall.O_APPEND == 0 {
-			fh.hold, _, _, _ = cn.cache.openedStore(&st, false, false, sole)
+			fh.hold, _, _, _ = cn.cache.openedStore(&st, false, false, cn.under(sole))
 		} else {
 			cn.cache.usedBy()
 		}
@@ -881,6 +901,7 @@ func (n *node) Link(ctx context.Context, target fs.InodeEmbedder, name string, o
 		})
 	})
 	if errno == 0 {
+		t.unkeep()
 		n.s.changedEntry(n.volPath(), name)
 		n.s.changedInode(t.volPath(), nil) // nlink
 	}
@@ -947,6 +968,13 @@ func (n *node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 		})
 	})
 	if errno == 0 {
+		if od != nd {
+			for _, ch := range []*fs.Inode{n.GetChild(name), np.GetChild(newName)} {
+				if ch != nil {
+					ch.Operations().(*node).unkeep()
+				}
+			}
+		}
 		n.s.changedEntry(n.volPath(), name)
 		n.s.changedEntry(np.volPath(), newName)
 	}

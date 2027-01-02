@@ -182,6 +182,8 @@ type leaseTable struct {
 	waiting atomic.Bool // the waiter runs
 	push    atomic.Bool // the waiter hears of recalls as they happen
 	noPush  atomic.Bool // the host client has no SubleaseWaitXattr
+
+	kept keepers // who keeps pages under these leases (keepers_linux.go)
 }
 
 func (h *Hub) leasesOf(key string) *leaseTable {
@@ -305,8 +307,10 @@ func (s *Session) touchTree(p string) (done func()) {
 
 // soleLease is the id of the lease s holds on directory dir (a path below
 // Options.Root), or 0. Until that lease ends, only s changes the names in
-// dir and the files they name: any other guest ends it first (touch), and
-// another host waits for the host client, whose term must not have run out.
+// dir and, by those names, the files: any other guest ends it first (touch),
+// and another host waits for the host client, whose term must not have run
+// out. A guest that has such a file open under another name changes it all the
+// same (keepers_linux.go).
 // The client gives terms on one key only while it has held that lease at
 // metad without a break, so the same id found later means nobody else came
 // in between.
