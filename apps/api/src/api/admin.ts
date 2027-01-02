@@ -2790,6 +2790,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     }).safeParse(await c.req.json().catch(() => ({})));
     if (!body.success) return c.json({ error: body.error.issues.map((i) => `${i.path.join('.')}: ${i.message}`).join('; '), code: 'bad_request' }, 400);
     const { discardMount } = await import('../vol/discardMount');
+    const { mountOwnerError } = await import('../vol/ownerError');
     const res = await discardMount(c.req.param('id'), body.data.reason);
     if (!res.ok) return c.json({ error: res.error, code: res.code }, res.status);
     const m = res.mount;
@@ -2798,7 +2799,7 @@ export const adminRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       orgId: m.orgId, apiKeyId: auth?.apiKeyId ?? null, action: 'volume.mount.discard', resourceType: 'volume_mount', resourceId: m.id,
       actorUserId: auth?.userId ?? null, actorType: 'admin_token', status: 'ok',
       metadata: { volume_id: m.volumeId, sandbox_id: m.sandboxId, host_id: m.hostId, generation: Number(m.generation), state: m.state,
-        dirty_bytes: Number(m.dirtyBytes ?? 0), last_commit_id: m.lastCommitId ?? null, error: m.error ?? null,
+        dirty_bytes: Number(m.dirtyBytes ?? 0), last_commit_id: m.lastCommitId ?? null, error: mountOwnerError(m),
         reason: body.data.reason, command_id: res.commandId, data_lost: res.dataLost, actor_role: auth?.role ?? 'unknown' },
     }, { sync: true });
     const base = { mount_id: m.id, volume_id: m.volumeId, host_id: m.hostId, generation: Number(m.generation), command_id: res.commandId, data_lost: res.dataLost };

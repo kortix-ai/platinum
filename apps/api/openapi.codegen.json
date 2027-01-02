@@ -4807,7 +4807,7 @@
               "string",
               "null"
             ],
-            "description": "The raw error the host reported."
+            "description": "What failed, in plain words."
           }
         },
         "required": [
