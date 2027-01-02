@@ -1659,9 +1659,10 @@ export async function onVolCommandComplete(cmd: Cmd | undefined, body: Completio
             { hostId: cmd.hostId, commandId: cmd.id });
         } else {
           // Busy or refused: the device is still attached and serving, and
-          // the detach is over (commandId no longer names it).
-          await db.update(volumeMounts).set({ state: 'mounted', commandId: null, error: body.errorMessage ?? r.code ?? null, updatedAt: now })
-            .where(and(eq(volumeMounts.id, mountId), eq(volumeMounts.state, 'unmounting')));
+          // the detach is over (commandId no longer names it). Not one sent
+          // after it, which the row names by now.
+          await guardedMountUpdate(db, mountId, ['unmounting'], { state: 'mounted', commandId: null, error: body.errorMessage ?? r.code ?? null, updatedAt: now },
+            { hostId: cmd.hostId, commandId: cmd.id });
         }
         notifyVol(mountKey(mountId));
         return;

@@ -31,7 +31,7 @@ import { runtimeRefusal } from '../runtimeGate';
 import { suspendServerIdleTimeout } from '../responseStream';
 import { COMMIT_ID_RE, TAG_NAME_RULE, VolPathError, apiPath, normalizeSubdir, normalizeVolPath, validTagName, volumeNameProblem, newMountId, validateGuestMountPath, volumeMountPathsOverlap } from '../vol/paths';
 import { withVolumeWriteSlot } from '../vol/writeSlots';
-import { guardedMountUpdate } from '../vol/volumeMountState';
+import { detachOf, guardedMountUpdate } from '../vol/volumeMountState';
 import { takeVolumeFileToken } from '../vol/fileRate';
 import { VolConflict, commitById, refOf, type CommitRecord, type VolumeRecord } from '../vol/commits';
 import { GatewayError } from '../vol/gateway';
@@ -2755,37 +2755,50 @@ export const sandboxVolumesRoute = new Hono<Env>()
     // at the path, and the host's client, which the control plane no longer
     // vouched for, lost its credential with the mount still in use (prod
     // 2026-11-24, a Kortix /drives/me detached 1 s into a memory resume).
-    const attached = !isHeld(m) && (['mounted', 'pulling', 'pending'].includes(m.state) || await parkedShareInGuest(m, sbx));
-    // A sandbox between states (stopping, starting, restoring) has a host
-    // command deciding this mount right now: a stop's final commit, a boot's
-    // device. Ended here, the row answered commit:null while the stop's
-    // final commit still landed, or left a booting guest a device nothing
-    // tracked. Once the sandbox settles the detach goes through.
-    if (attached && sbx.hostId && sbx.state !== 'running' && !SETTLED_STOPPED_STATES.has(sbx.state)) {
-      throw new VolConflict(409, 'sandbox_not_running', `the sandbox is ${sbx.state}; retry the detach once it is running or stopped`, { state: sbx.state, retryable: true });
-    }
-    // Not attached to a running guest: its final commit already ran (parked)
-    // or there is nothing to flush (pending, failed, lost). End the row.
-    // Every write below is guarded by the state read above: a start, stop or
-    // pull that moved the mount in between (a boot re-pointing it to pending,
-    // a stop parking it) must not be overwritten by a decision made on the
-    // state before it.
-    const changed = () => new VolConflict(409, 'mount_state_changed', 'the mount changed state while the detach was deciding; retry', { retryable: true });
-    if (sbx.state !== 'running' || !sbx.hostId || !attached) {
-      await db.transaction(async (tx: any) => {
-        await leaveMove(tx, m);
-        const ended = await tx.update(volumeMounts).set({ state: 'unmounted', unmountedAt: new Date(), updatedAt: new Date() })
-          .where(and(eq(volumeMounts.id, m.id), isNull(volumeMounts.unmountedAt), eq(volumeMounts.state, m.state))).returning({ id: volumeMounts.id });
-        if (ended.length) return;
-        const [now] = await tx.select({ ended: volumeMounts.unmountedAt }).from(volumeMounts).where(eq(volumeMounts.id, m.id)).limit(1);
-        if (now && !now.ended) throw changed();
-      });
-      await audit(c, 'sandbox.volume.detach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id } });
-      return c.json({ commit: null });
-    }
-    const { cmdId, since } = await db.transaction(async (tx: any) => {
-      const [{ now }] = await tx.execute(sql`SELECT now() AS now`) as Array<{ now: Date | string }>;
+    // One that is being detached has its disk in the guest until the host
+    // says otherwise.
+    const attached = !isHeld(m) && (['mounted', 'pulling', 'pending', 'unmounting'].includes(m.state) || await parkedShareInGuest(m, sbx));
+    const inGuest = sbx.state === 'running' && !!sbx.hostId && attached;
+    // Decided under the row's lock, and only for the row as it was read above:
+    // a start, stop, pull or second detach that moved the mount in between (a
+    // boot re-pointing it, a stop parking it) must not be overwritten by a
+    // decision made on the state before it.
+    const sent = await db.transaction(async (tx: any) => {
       await leaveMove(tx, m);
+      const [row] = await tx.select({ state: volumeMounts.state, hostId: volumeMounts.hostId, generation: volumeMounts.generation, commandId: volumeMounts.commandId, now: sql<Date | string>`now()` }).from(volumeMounts)
+        .where(and(eq(volumeMounts.id, m.id), isNull(volumeMounts.unmountedAt))).limit(1).for('update');
+      // A second detach waits for the one that runs and gives the same answer,
+      // also once the sandbox has stopped. Ended here instead, the row said
+      // detached while the host still saved the last writes: a new mount of the
+      // volume opened without them, and a detach the host then refused had no
+      // mount to go back to. One that has failed is sent again. Whether the
+      // changes are saved is the first caller's word until the detach has ended:
+      // one that asks for the other is refused, not joined, and never sent in
+      // its place. Once it is done, that one finds no mount.
+      const last = row?.state === 'unmounting' ? await detachOf(tx, row.commandId) : null;
+      const otherWay = !!last && m.shareEffective !== 'node' && ((last.payload as any).commit !== false) !== commit;
+      if (otherWay && (last!.status === 'failed' ? inGuest : last!.status !== 'done')) {
+        throw new VolConflict(409, 'detach_in_progress', `a detach that ${commit ? 'drops this mount\'s changes (commit=false)' : 'saves this mount\'s changes'} is under way; one that ${commit ? 'saves' : 'drops'} them is refused until it has ended`);
+      }
+      if (last && last.status !== 'failed') return { cmdId: last.id, since: last.createdAt, joined: true, gone: otherWay };
+      if (!row && !inGuest) return null;
+      if (!row || row.state !== m.state || row.hostId !== m.hostId || row.generation !== m.generation) {
+        throw new VolConflict(409, 'mount_state_changed', 'the mount changed state while the detach was deciding; retry', { retryable: true });
+      }
+      // A sandbox between states (stopping, starting, restoring) has a host
+      // command deciding this mount right now: a stop's final commit, a boot's
+      // device. Ended here, the row answered commit:null while the stop's
+      // final commit still landed, or left a booting guest a device nothing
+      // tracked. Once the sandbox settles the detach goes through.
+      if (attached && sbx.hostId && sbx.state !== 'running' && !SETTLED_STOPPED_STATES.has(sbx.state)) {
+        throw new VolConflict(409, 'sandbox_not_running', `the sandbox is ${sbx.state}; retry the detach once it is running or stopped`, { state: sbx.state, retryable: true });
+      }
+      // Not attached to a running guest: its final commit already ran (parked)
+      // or there is nothing to flush (pending, failed, lost). End the row.
+      if (!inGuest) {
+        await tx.update(volumeMounts).set({ state: 'unmounted', unmountedAt: new Date(), updatedAt: new Date() }).where(eq(volumeMounts.id, m.id));
+        return null;
+      }
       // A shared-volume attachment commits nothing of its own: the host only
       // takes the share out of the guest.
       const id = m.shareEffective === 'node'
@@ -2793,13 +2806,16 @@ export const sandboxVolumesRoute = new Hono<Env>()
         : await enqueueTx(sbx.hostId!, sbx.id, 'volume.unmount', { sandboxId: sbx.id, mountId: m.id, commit }, tx);
       // commandId names the detach: a late 'unmounted' report of this mount
       // ends it (mounts.ts detachRequested) instead of parking it.
-      const moved = await tx.update(volumeMounts).set({ state: 'unmounting', commandId: id, updatedAt: new Date() })
-        .where(and(eq(volumeMounts.id, m.id), isNull(volumeMounts.unmountedAt), eq(volumeMounts.state, m.state))).returning({ id: volumeMounts.id });
-      if (!moved.length) throw changed(); // rolls the command back too
-      return { cmdId: id, since: new Date(now) };
+      await tx.update(volumeMounts).set({ state: 'unmounting', commandId: id, updatedAt: new Date() }).where(eq(volumeMounts.id, m.id));
+      return { cmdId: id, since: new Date(row.now), joined: false, gone: false };
     });
-    wakeHost(sbx.hostId);
-    await audit(c, 'sandbox.volume.detach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id, commit } });
+    if (!sent) {
+      await audit(c, 'sandbox.volume.detach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id } });
+      return c.json({ commit: null });
+    }
+    const { cmdId, since, joined, gone } = sent;
+    if (!joined) wakeHost(sbx.hostId!);
+    if (!gone) await audit(c, 'sandbox.volume.detach', { resourceType: 'sandbox', resourceId: sbx.id, metadata: { mount_id: m.id, commit, joined } });
     const cmd = await waitForCommand(cmdId, DETACH_WAIT_MS);
     if (!cmd) {
       // The final commit is still running on the host. The row settles when
@@ -2812,8 +2828,11 @@ export const sandboxVolumesRoute = new Hono<Env>()
     // unawaited, for an unmount). Answered at once, a caller saw 503 commit_failed beside a row
     // still 'unmounting', and its retry raced the parking (api-int on #3089, 2026-11-08); a done
     // detach answered 200 beside the same row. Answer once the row has settled, bounded: past
-    // the bound the answer is the same, the row just has not caught up.
-    await rowLeft(m.id, cmdId, 'unmounting', DETACH_SETTLE_MS);
+    // the bound the answer is the same, the row just has not caught up. A done detach ends its
+    // mount here as well, should the control plane that took the completion be gone.
+    if (cmd.status === 'done') await (await import('../vol/hostApi')).onVolCommandComplete(cmd, { status: 'done', result: cmd.result }, null);
+    else await rowLeft(m.id, cmdId, 'unmounting', DETACH_SETTLE_MS);
+    if (gone) return err(c, 404, 'mount_not_found', `sandbox ${sbx.id} has no volume mount ${JSON.stringify(mountParam(c))}`);
     if (cmd.status === 'failed') throw hostFailure(cmd, 'commit_failed');
     const final = await hostCommitToApi(m.volumeId, (cmd.result as any)?.finalCommit);
     return c.json({ commit: final ?? (commit ? null : await commitLandedSince(m, since)) });
