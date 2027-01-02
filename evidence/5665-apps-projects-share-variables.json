@@ -1,0 +1,131 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "apps-projects-share-variables",
+  "pr": 5665,
+  "commit": "ce7c8e045b4bbffd39aa6bb042d0fd9a1c074ccc",
+  "claim": "A project can be given variables that each of its apps runs or builds with, secret or not, from the API, SDK, command line and MCP.",
+  "metrics": [
+    {
+      "name": "live checks of projects that pass: with the API, the command line, the SDK and MCP",
+      "unit": "checks",
+      "before": 1,
+      "after": 7,
+      "n": 7,
+      "where": "local",
+      "source": "apps.projects,apps.project_env,apps.project_deploy,apps.project_release,apps.cli_project,apps.sdk_ts_projects,apps.mcp_projects on a control plane of this commit on a build machine, with Postgres and a stand-in for the VM host. Before: the same seven with the sources of #5624 alone"
+    }
+  ],
+  "tests": [
+    {
+      "id": "verify/giga/checks_apps_projects.py::apps.projects",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.projects",
+      "result": "pass",
+      "fails_without_change": false
+    },
+    {
+      "id": "verify/giga/checks_apps_projects.py::apps.project_env",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.project_env",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of #5624 alone: the edit of runtime_env is a 400, not available yet"
+    },
+    {
+      "id": "verify/giga/checks_apps_projects.py::apps.project_deploy",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.project_deploy",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of #5624 alone: the edit of runtime_env is a 400, not available yet"
+    },
+    {
+      "id": "verify/giga/checks_apps_projects.py::apps.project_release",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.project_release",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of #5624 alone: the edit of runtime_env is a 400, not available yet"
+    },
+    {
+      "id": "verify/giga/checks_apps_projects_cli.py::apps.cli_project",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_project",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of #5624 alone: pt app project env exits 1, unknown command"
+    },
+    {
+      "id": "verify/giga/checks_apps_projects_sdk.py::apps.sdk_ts_projects",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_projects",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of #5624 alone: the script exits 1"
+    },
+    {
+      "id": "verify/giga/checks_apps_projects_mcp.py::apps.mcp_projects",
+      "kind": "giga",
+      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.mcp_projects",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of #5624 alone: the tool app_project_env is not found"
+    },
+    {
+      "id": "apps/api/src/apps/projectEnv.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/apps/projectEnv.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of #5624 alone: 13 pass, 1 fail. With this commit, but without the names in the count: a project with very many names is made, where it should be refused"
+    },
+    {
+      "id": "packages/cli/test/app-project.test.ts",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test ./test/app-project.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of #5624 alone: 7 pass, 2 fail"
+    },
+    {
+      "id": "packages/sdk-ts/test/apps-projects.test.ts",
+      "kind": "unit",
+      "command": "cd packages/sdk-ts && bun test ./test/apps-projects.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of #5624 alone: 3 pass, 2 fail"
+    },
+    {
+      "id": "packages/mcp/test/appProjectTools.test.ts",
+      "kind": "unit",
+      "command": "cd packages/mcp && bun test ./test/appProjectTools.test.ts ./test/appTools.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the sources of #5624 alone: 56 pass, 2 fail in the two files"
+    }
+  ],
+  "eval": [
+    {
+      "kind": "giga",
+      "commit": "ce7c8e045b4bbffd39aa6bb042d0fd9a1c074ccc",
+      "result": "pass",
+      "detail": "7 of 7 passed: the first in 45.3 s, of which most is switching Apps on, apps.project_release in 8.3 s, the others in at most 1.8 s. The VM host was a stand-in, so no VM ran.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.projects,apps.project_env,apps.project_deploy,apps.project_release,apps.cli_project,apps.sdk_ts_projects,apps.mcp_projects"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "an app of a project on a real VM",
+      "why": "the build machine has no VM host. The variables reach a VM as an app's own do; the tests read them from the row the VM is made from"
+    },
+    {
+      "what": "a control plane from before #5624 beside this one",
+      "why": "it would make releases without what is shared. Merge this only when a release with #5624 runs in every region"
+    },
+    {
+      "what": "pre-prod gate run on this head",
+      "why": "the release gate runs on staging's head after the merge, and runs the live checks named in tests"
+    }
+  ],
+  "rollback": "Revert this PR alone. What is shared stays in use, in new releases too, and can no longer be edited: tried with the control plane of #5624 on the database of this one. No migration. Do not revert #5624 while projects share anything."
+}
