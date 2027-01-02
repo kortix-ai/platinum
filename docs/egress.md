@@ -112,7 +112,7 @@ curl -X POST "$PT_API_URL/v1/sandboxes/$ID/network" \
 With `0.0.0.0/0` in `denyOut`, the host answers every DNS query the sandbox sends:
 
 - An allowed name gets its public IPv4 addresses, with a 30-second TTL. A name that resolves to a private address gets none.
-- Every other name gets `REFUSED` and is never sent on. DNS cannot carry data out of the sandbox.
+- Every other name gets `REFUSED` and is never sent on. DNS cannot carry data out of the sandbox. [AI agent security](/blog/ai-agent-security-sandbox#test-dns-as-well-as-http) shows a probe of this.
 - IPv6 is refused.
 - A policy with addresses only resolves no names. Connect to its addresses by IP.
 

@@ -42,7 +42,7 @@ await Promise.all(ids.map(async (id, i) => {
 }));
 ```
 
-Prepare each worker with Claude Code, authentication and a repository at `/workspace` first. Set `WORKER_A_ID` and `WORKER_B_ID` to distinct sandbox IDs. Claude Code's [programmatic CLI](https://code.claude.com/docs/en/headless) accepts `claude -p` for non-interactive runs; configure tool permissions before unattended execution. The example prints the complete exit event; your orchestrator must inspect its exit status before marking the task successful.
+Prepare each worker with Claude Code, authentication and a repository at `/workspace` first. Set `WORKER_A_ID` and `WORKER_B_ID` to distinct sandbox IDs. Claude Code's [programmatic CLI](https://code.claude.com/docs/en/headless) accepts `claude -p` for non-interactive runs; configure tool permissions before unattended execution. The example prints the complete exit event; your orchestrator must inspect its exit status before marking the task successful. To size the worker pool, start from [measured CLI install and start times](/blog/coding-agent-start-times).
 
 Process output is buffered, not durable storage. Consume important logs while the worker runs and persist the task result separately.
 
