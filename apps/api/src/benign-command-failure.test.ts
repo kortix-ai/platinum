@@ -67,6 +67,11 @@ describe('benign command failures', () => {
       'volgw: subimage a/b: read block: s3 503')).toBe(false);
   });
 
+  test('a sync into a sandbox whose stat is too old is benign: its image is what to change', () => {
+    expect(isBenignCommandFailure('volume.sync', 'guest_stat_too_old: changes from other sandboxes do not arrive here')).toBe(true);
+    expect(isBenignCommandFailure('volume.sync', 'commit_failed: guest sync prep n: exit 1')).toBe(false);
+  });
+
   // ── everything below MUST still page ──────────────────────────────────────
 
   test('a volume commit or pull that actually failed still pages', () => {

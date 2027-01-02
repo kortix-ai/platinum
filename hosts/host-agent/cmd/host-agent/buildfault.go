@@ -244,12 +244,14 @@ func isVolumeBusyRefusal(result any) bool {
 // volCallerRefusalCodes: guest refusals of the mount path the caller chose,
 // and a sub_path folder too large to mount. The CP answers the caller
 // 409/400/422 and files the failure benign; nothing on the host is broken,
-// so it does not page.
+// so it does not page. Nor for a sync into an image whose stat is too old
+// (errVolGuestStat): the mount says so.
 var volCallerRefusalCodes = map[string]bool{
 	"mount_path_in_use":        true,
 	"mount_path_not_directory": true,
 	"mount_path_invalid":       true,
 	"sub_path_too_large":       true,
+	"guest_stat_too_old":       true,
 }
 
 // isVolumeCallerRefusal: a volume op refused with a caller-validation code.
