@@ -2,17 +2,17 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-projects",
   "pr": 5624,
-  "commit": "70d3904953b0e9432f7ecbe2da76ac9d7d2e2048",
-  "claim": "Apps can be put in a project that shares variables with them and deploys those an edit waits for, from the API, SDK, command line and MCP. A release keeps the variables it was made with.",
+  "commit": "d0be0c0f85a34475945843033fcf36e89b9ff0a6",
+  "claim": "Apps can be put in a project, and one call deploys those that wait for an edit, from the API, SDK, command line and MCP. Variables that a project shares are read everywhere and cannot be written yet.",
   "metrics": [
     {
       "name": "live checks of projects that pass: with the API, the command line, the SDK and MCP",
       "unit": "checks",
       "before": 0,
-      "after": 7,
-      "n": 7,
+      "after": 5,
+      "n": 5,
       "where": "local",
-      "source": "apps.projects,apps.project_env,apps.project_deploy,apps.project_release,apps.cli_project,apps.sdk_ts_projects,apps.mcp_projects on a control plane of this commit on a build machine, with Postgres and a stand-in for the VM host. Before: the same seven with the sources of main b95a2dd65e, where each failed at its first step that needs this"
+      "source": "apps.projects,apps.project_deploy,apps.cli_project,apps.sdk_ts_projects,apps.mcp_projects on a control plane of this commit on a build machine, with Postgres and a stand-in for the VM host. Before: the same five with the sources of main 77b64e608c"
     }
   ],
   "tests": [
@@ -22,15 +22,7 @@
       "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.projects",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the sources of main b95a2dd65e: POST /v1/apps with a project_id is a 400, not available yet"
-    },
-    {
-      "id": "verify/giga/checks_apps_projects.py::apps.project_env",
-      "kind": "giga",
-      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.project_env",
-      "result": "pass",
-      "fails_without_change": true,
-      "without_change": "with the sources of main b95a2dd65e: PATCH of a project with runtime_env is a 400"
+      "without_change": "with the sources of main 77b64e608c: a project that is asked to share a variable is refused as an unknown field, not as one to come"
     },
     {
       "id": "verify/giga/checks_apps_projects.py::apps.project_deploy",
@@ -38,15 +30,7 @@
       "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.project_deploy",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the sources of main b95a2dd65e: the deploy of a project is a 404"
-    },
-    {
-      "id": "verify/giga/checks_apps_projects.py::apps.project_release",
-      "kind": "giga",
-      "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.project_release",
-      "result": "pass",
-      "fails_without_change": true,
-      "without_change": "with the sources of main b95a2dd65e: PATCH of a project with runtime_env is a 400"
+      "without_change": "with the sources of main 77b64e608c: the deploy of a project is a 404"
     },
     {
       "id": "verify/giga/checks_apps_projects_cli.py::apps.cli_project",
@@ -54,7 +38,7 @@
       "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cli_project",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the sources of main b95a2dd65e: pt exits 1, unknown command \"project\""
+      "without_change": "with the sources of main 77b64e608c: pt exits 1, unknown command \"project\""
     },
     {
       "id": "verify/giga/checks_apps_projects_sdk.py::apps.sdk_ts_projects",
@@ -62,7 +46,7 @@
       "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.sdk_ts_projects",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the sources of main b95a2dd65e: the script exits 1, for apps.projects is undefined"
+      "without_change": "with the sources of main 77b64e608c: the script exits 1"
     },
     {
       "id": "verify/giga/checks_apps_projects_mcp.py::apps.mcp_projects",
@@ -70,7 +54,7 @@
       "command": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.mcp_projects",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the sources of main b95a2dd65e: the tool app_project_save is not found"
+      "without_change": "with the sources of main 77b64e608c: the tool app_project_save is not found"
     },
     {
       "id": "apps/api/src/apps/projectEnv.int.test.ts",
@@ -78,7 +62,7 @@
       "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/apps/projectEnv.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the sources of main b95a2dd65e: 0 pass, 13 fail. With this commit but without `after` and without the check for an older control plane: 11 pass, 2 fail, one for each"
+      "without_change": "with the sources of main 77b64e608c: 0 pass, 14 fail. With this commit, but with stopped apps asked too, or with only the results counted towards the limit of one call: the test of that fails"
     },
     {
       "id": "apps/api/src/apps/projects.int.test.ts",
@@ -86,7 +70,15 @@
       "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/apps/projects.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the sources of main b95a2dd65e: 1 pass, 7 fail"
+      "without_change": "with the sources of main 77b64e608c: 1 pass, 7 fail. With this commit and the API reference of main: 1 pass, 7 fail, the routes are not described"
+    },
+    {
+      "id": "apps/api/src/apps/previewRelease.int.test.ts",
+      "kind": "integration",
+      "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/apps/previewRelease.int.test.ts",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with the project of the app given to its preview: 3 pass, 2 fail"
     },
     {
       "id": "apps/api/src/rekey/appEnv.int.test.ts",
@@ -94,15 +86,7 @@
       "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/platinum_test bun test src/rekey/appEnv.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "without rekey/kinds/projectEnv.ts: 4 pass, 1 fail, the variables that a project shares are not sealed again"
-    },
-    {
-      "id": "apps/api/src/rekey/rekey.test.ts",
-      "kind": "unit",
-      "command": "cd apps/api && bun test src/rekey/rekey.test.ts",
-      "result": "pass",
-      "fails_without_change": true,
-      "without_change": "without rekey/kinds/projectEnv.ts: 2 pass, 1 fail"
+      "without_change": "without rekey/kinds/projectEnv.ts: 4 pass, 2 fail, the variables that a project shares are not sealed again"
     },
     {
       "id": "packages/cli/test/app-project.test.ts",
@@ -110,7 +94,7 @@
       "command": "cd packages/cli && bun test ./test/app-project.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the sources of main b95a2dd65e: 0 pass, 9 fail"
+      "without_change": "with the sources of main 77b64e608c: 0 pass, 8 fail"
     },
     {
       "id": "packages/sdk-ts/test/apps-projects.test.ts",
@@ -118,7 +102,7 @@
       "command": "cd packages/sdk-ts && bun test ./test/apps-projects.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the sources of main b95a2dd65e: 0 pass, 5 fail"
+      "without_change": "with the sources of main 77b64e608c: 0 pass, 5 fail"
     },
     {
       "id": "packages/mcp/test/appProjectTools.test.ts",
@@ -126,16 +110,16 @@
       "command": "cd packages/mcp && bun test ./test/appProjectTools.test.ts ./test/appTools.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the sources of main b95a2dd65e: 49 pass, 9 fail in the two files"
+      "without_change": "with the sources of main 77b64e608c: 49 pass, 8 fail in the two files"
     }
   ],
   "eval": [
     {
       "kind": "giga",
-      "commit": "70d3904953b0e9432f7ecbe2da76ac9d7d2e2048",
+      "commit": "d0be0c0f85a34475945843033fcf36e89b9ff0a6",
       "result": "pass",
-      "detail": "7 of 7 passed: the first in 45.3 s, of which most is switching Apps on, apps.project_release in 8.3 s, the others in at most 1.5 s. The VM host was a stand-in, so no VM ran.",
-      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.projects,apps.project_env,apps.project_deploy,apps.project_release,apps.cli_project,apps.sdk_ts_projects,apps.mcp_projects"
+      "detail": "5 of 5 passed: the first in 45.3 s, of which most is switching Apps on, the others in at most 1.4 s. The VM host was a stand-in, so no VM ran.",
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.projects,apps.project_deploy,apps.cli_project,apps.sdk_ts_projects,apps.mcp_projects"
     }
   ],
   "not_measured": [
@@ -144,13 +128,13 @@
       "why": "the build machine has no VM host. The variables reach a VM as an app's own do; the tests read them from the row the VM is made from"
     },
     {
-      "what": "an older control plane beside this one",
-      "why": "the test opens a connection with the name that one has; no older build was started"
+      "what": "a control plane from before this one beside it",
+      "why": "nothing can be shared yet, so there is nothing that it could leave out of a release; the order of the two pull requests keeps it so"
     },
     {
       "what": "pre-prod gate run on this head",
       "why": "the release gate runs on staging's head after the merge, and runs the live checks named in tests"
     }
   ],
-  "rollback": "Revert the PR. No migration. Apps keep the project_id they were given, which nothing else reads. Releases are then made without what a project shares, and a rollback to one that had some makes it the app's own: give the apps their own copy first when projects share any by then."
+  "rollback": "Revert the PR as long as projects cannot share variables: nothing else reads the project of an app. No migration. Once they can, do not revert this one: releases would be made without what is shared. Revert the one that adds the writing instead."
 }
