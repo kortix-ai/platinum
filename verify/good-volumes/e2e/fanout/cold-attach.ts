@@ -5,9 +5,10 @@
 //
 //   PT_API_URL=https://api-dev.platinum.dev PT_TOKEN=<admin token> bun cold-attach.ts
 //
-// The token must be an admin token: the reader box is moved to the chosen host
-// with POST /v1/sandboxes/:id/migrate before the volume is attached, and the
-// prewarm and L1 drop go through /internal/admin/vol/prewarm.
+// The token must be an admin token: the reader box is stopped, moved to the
+// chosen host with POST /v1/sandboxes/:id/migrate and started there before the
+// volume is attached, and the prewarm and L1 drop go through
+// /internal/admin/vol/prewarm.
 //
 // A builder box writes FILES files (seeded per run, so no host has the blocks
 // from an earlier run), saves and is deleted. For each case a bare box in the
@@ -118,7 +119,15 @@ try {
     const id = (await create(`${run}-${name}`)).id; owned.add(id);
     let on = await hostOf(id);
     if (on !== host) {
-      await call('POST', `/v1/sandboxes/${id}/migrate`, { target_host_id: host });
+      await call('POST', `/v1/sandboxes/${id}/stop?wait_for_state=stopped`);
+      for (let k = 0; ; k++) {
+        try { await call('POST', `/v1/sandboxes/${id}/migrate`, { target_host_id: host }); break; } catch (e: any) {
+          // The stop, or its snapshot's way to the object store, takes a while.
+          if (k === 40 || !/sandbox_not_stopped|cross-host snapshot/.test(e.message)) throw e;
+          await sleep(5000);
+        }
+      }
+      await call('POST', `/v1/sandboxes/${id}/start?wait_for_state=running`);
       for (let k = 0; k < 120 && ((await call('GET', `/v1/sandboxes/${id}`)).state !== 'running'); k++) await sleep(1000);
       on = await hostOf(id);
     }

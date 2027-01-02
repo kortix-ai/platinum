@@ -61,12 +61,12 @@ between DCs; cross-host moves go via **S3 CAS**, not rsync). CH on all 3 =
 - **CP**: auto-deploys on push to main (`deploy-cp.yml`, blue-green, health-gated).
 
 ### 2. Cross-host migration + the EVC layer
-`POST /v1/sandboxes/:id/migrate {target_host_id, keep_stopped}`. Flow:
-stop-on-source (if running) → **poll for fresh S3 snap refs** (the stop kicks an
-async snap→S3 upload; race-fixed by re-reading the row, not the once-loaded one)
-→ **fetch snapshot on target via S3 CAS** (`via=fast`) → flip `host_id` →
-start-on-target. **Non-destructive rollback**: any failure rolls `host_id` back
-to the source and restarts there — a failed migration is a no-op, never a brick.
+`POST /v1/sandboxes/:id/migrate {target_host_id}`, for a stopped sandbox (since
+Dec 2026 a running one is refused). Flow: **poll for fresh S3 snap refs** (the
+stop kicked an async snap→S3 upload; race-fixed by re-reading the row, not the
+once-loaded one) → **fetch snapshot on target via S3 CAS** (`via=fast`) → flip
+`host_id`. **Non-destructive rollback**: any failure rolls `host_id` back to the
+source — a failed migration is a no-op, never a brick.
 
 Gate = `migrationCompatReason` (single source of truth, used by migrate AND
 drain): **same vendor+microarch** (CPUID subset). Sub-microarch differences are

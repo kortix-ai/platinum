@@ -50,7 +50,7 @@ with `failed-start` / `lost` / `migrating` / `resuming` branches. (`apps/api/src
 | **pause/stop, resume/start** | `POST /:id/{pause,stop,resume,start}` | pause/stop = alias; resume/start = alias. Stop does pause+save (+ optional S3 stop-snap). |
 | **archive / restore-from-backup** | `POST /:id/archive`, `/:id/restore-from-backup` | tar+zstd jail → S3; restore re-materializes. |
 | **backup** | `POST /:id/backup` | Continuous backup; orthogonal `backupState`/`lastBackupAt` columns (sandbox stays running). |
-| **migrate** | `POST /:id/migrate` | Cross-host move; fast path (S3 CAS) or rsync fallback. See §6. |
+| **migrate** | `POST /:id/migrate` | Cross-host move of a stopped sandbox; fast path (S3 CAS) or rsync fallback. See §6. |
 | **delete** | `DELETE /:id` | Soft-delete tombstone + capacity release + final billing fragment. |
 | **files** | `GET/PUT/DELETE /:id/files`, `/files/{list,stat,mkdir,find,grep,replace,watch}` | small file ops (`?path=`). watch = SSE; find/grep server-side. |
 | **expose / unexpose / revoke** | `POST /:id/expose`, `DELETE /:id/expose/:port`, `POST /:id/expose/revoke` | Mints HMAC URL; revoke bumps a per-port generation counter. Returns `{url,port,sandbox_id,token,public}`. |
@@ -118,7 +118,7 @@ Other loops: warm-pool maintenance 2 s, billing sampler 60 s, webhook retry 30 s
 
 ## 6. Migration (cross-host)
 
-State: `running → migrating → starting → running` (migration.ts).
+State: `stopped → migrating → stopped` (migration.ts). A running sandbox is refused: stop it first, start it after the move.
 - **Fast path** (`haveS3Refs && tgtS3Capable`): source already uploaded rootfs+memory CAS manifests on stop; target pulls chunks in parallel (local cache makes shared/zero chunks free). Family-scoped **warm replica** push pre-populates ≤2 family peers' caches; `sandbox_replicas` tracks `(sandbox, host, snap_version)` so `/resume` picks a peer with the matching version.
 - **Slow path** (rsync over ssh, 10-min timeout) when no S3 refs. Same-box uses a filesystem clone.
 - Emits a summary line (`via=fast|rsync`, fetch_ms, bytes).

@@ -1,44 +1,44 @@
-// Cross-host sandbox migration.
+// Cross-host sandbox migration: a STOPPED sandbox moves to another host.
 //
 // Mechanism (works for sim multi-host on same physical box and for real cluster):
-//   1. If sandbox is running, queue sandbox.stop on the source host. Wait for
-//      state='stopped' (existing pauseAndSave path — produces stop-snap on disk).
-//   2. Copy /var/platinum/data/vms/<id>/ from source.dataRoot → target.dataRoot.
-//      • Same physical box: cp -a --reflink=auto (instant on XFS).
-//      • Different boxes: rsync -a -e ssh source:.../vms/<id>/ target_ip:.../vms/.
+//   1. Claim the row: 'migrating', so nobody starts the sandbox meanwhile.
+//   2. Get its bytes onto the target.
+//      • From S3, once its stop's upload is there (sandbox.fetch_snap).
+//      • Else the source copies /var/platinum/data/vms/<id>/ (sandbox.transfer).
+//        Same physical box: cp -a --reflink=auto (instant on XFS).
+//        Different boxes: rsync -a -e ssh source:.../vms/<id>/ target_ip:.../vms/.
 //   3. UPDATE sandboxes SET host_id = target.id.
-//   4. Queue sandbox.start on the target host. Wait for state='running'.
+//   4. 'stopped' again. Who wants it running starts it after the move.
 //   5. Cleanup source's vms/<id>/ dir (best-effort).
 //
-// State machine: running → migrating → starting → running. (Or stopped if user
-// passed `keep_stopped=true`.)
+// State machine: stopped → migrating → stopped. A /resume hands its own claim
+// over instead (starting → migrating → stopped).
 
 import { db } from './db/client';
 import { sandboxes, hosts, hostCommands, templates } from './db/schema';
-import { and, eq, isNull, sql } from 'drizzle-orm';
-import { enqueueHostCommand, stageCloneBudgetS } from './hostCommandPolicy';
-import { wakeHost } from './commandWake';
+import { and, eq, inArray, isNull, sql } from 'drizzle-orm';
+import { enqueueHostCommand } from './hostCommandPolicy';
 import { publicRegionForDatacenter } from './regions';
 import { requiredSecretPolicyVForSandbox } from './scheduler';
 import { guestKernelCompatible } from './guestKernel';
-import { finalizeInterval, isComputeState, noteDeferredSettlement } from './billingFinalize';
 import { GENERAL_POOL } from './hostPools';
 import { cpuFeaturesCompatReason } from './cpuFeatures';
 
 type MigrateOpts = {
-  targetHostId: string; keepStopped?: boolean;
+  targetHostId: string;
   /**
-   * Awaited after the host pointer flips to the target and before the start
-   * there (only when the box was running and keepStopped is not set). A throw
-   * rolls the migration back like any other failure.
+   * The token of the start claim the caller holds on the stopped box (/resume). The move
+   * takes the row over from it in one statement, so nobody can start the box
+   * between the two. The claim's token stays the row's until the move ends.
    */
-  beforeStart?: (targetHostId: string) => Promise<void>;
+  claim?: string;
   /**
    * The caller starts the box on the target next (/resume). The source keeps its
    * copy until the target reports it running, and a start that fails there puts
    * the box back on the source (relocationOrigin.ts), instead of this migration
    * deleting the source's directory before anything has tried to restore it.
-   * Moves with no start behind them (drain, rebalance) release the source here.
+   * Moves with no start behind them (drain, rebalance, an operator's move)
+   * release the source here.
    */
   keepSourceUntilRunning?: boolean;
 };
@@ -420,7 +420,7 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   if (!sbx || sbx.deletedAt) throw new Error('sandbox not found');
   if (sbx.gpus) throw new Error("a sandbox with a GPU cannot be migrated: a GPU's state cannot be saved or copied");
   if (sbx.hostId === opts.targetHostId) throw new Error('already on target host');
-  if (!['running', 'stopped'].includes(sbx.state)) throw new Error(`sandbox in ${sbx.state}, can't migrate`);
+  if (sbx.state !== (opts.claim ? 'starting' : 'stopped')) throw new Error(`sandbox in ${sbx.state}, can't migrate`);
 
   const [src] = await db.select().from(hosts).where(eq(hosts.id, sbx.hostId!)).limit(1);
   const [tgt] = await db.select().from(hosts).where(eq(hosts.id, opts.targetHostId)).limit(1);
@@ -477,10 +477,7 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   if (Date.now() - tgt.lastHeartbeat.getTime() > 30000) throw new Error('target host unhealthy (heartbeat stale)');
 
   console.log(`[migrate] ${sandboxId}: ${src.id} (${srcRoot}) → ${tgt.id} (${tgtRoot})`);
-  const startedRunning = sbx.state === 'running';
-  // Only a stopped move whose start the caller makes: a running migration
-  // starts the box itself and waits for it before Step 5 releases the source.
-  const keepSource = opts.keepSourceUntilRunning === true && !(startedRunning && !opts.keepStopped);
+  const keepSource = opts.keepSourceUntilRunning === true;
   // The row's relocation origin before the flip, which a rollback restores.
   let prevOrigin: string | null = null;
   // The source's own error_message, put back by a rollback (the flip clears it).
@@ -491,9 +488,8 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   let fetchResult: any = null;
   let cleanupCaptureToken = sbx.snapCaptureToken ?? '';
 
-  // Wrap the byte-moving steps: any failure after we flip to a transient state
-  // ('migrating'/'starting') would otherwise strand the row there forever — no
-  // reconciler path repairs a stuck migration. On failure we roll the sandbox
+  // Wrap the byte-moving steps: any failure after we flip to 'migrating' would
+  // otherwise strand the row there until the 900 s reaper. On failure we roll it
   // back to the SOURCE (its data + stop-snap there are untouched — Step 5
   // cleanup only runs on success) so a migration that can't complete is a
   // no-op, not a brick. `flipped` tracks whether host_id already points at the
@@ -501,122 +497,61 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   //
   // Atomic claim — serialize concurrent migrations of the same sandbox. The
   // state gate near the top loads a snapshot; two callers can both pass it, then
-  // race Step 1's stop + rollback and strand the sandbox in failed-start
-  // (fault-injection found this 2026-06-14). Flip running|stopped → 'migrating'
+  // race each other's rollback and strand the sandbox in failed-start
+  // (fault-injection found this 2026-06-14). Flip stopped → 'migrating'
   // in ONE conditional UPDATE; if it matches 0 rows, another migration already
   // claimed it (or it left a migratable state) → refuse. The winner owns the
   // migration; the catch below restores state on any later failure.
+  // Only from the state read above, or from the caller's own claim: a box that
+  // was started since must not be moved as the stopped one it was.
+  //
+  // The claim has to come before the copy for the target's sake too: while the
+  // row says 'stopped' on the source, the target's heartbeat reports the
+  // half-filled dir in diskJailDirs and the CP's reap-query tells the target to
+  // RemoveAll mid-write (it spares only host_id=this_host OR state='migrating').
+  //
   // Stamp migratingSince so a stuck-'migrating' reaper (reconciler, FMEA G4) can
   // converge rows orphaned by a CP death mid-migrate. No explicit clear needed:
   // success/rollback both move state off 'migrating', and the reaper only acts
   // on rows STILL 'migrating' past a generous deadline; the next migrate's claim
   // overwrites it.
   const claim = await db.execute(sql`
-    WITH prev AS (SELECT state FROM ${sandboxes} WHERE id=${sandboxId})
-    UPDATE ${sandboxes} SET state='migrating',
+    UPDATE ${sandboxes} SET state='migrating', ${opts.claim ? sql`` : sql`lifecycle_claimed_at = NOW(),`}
            metadata = jsonb_set(coalesce(${sandboxes.metadata}, '{}'::jsonb), '{migratingSince}', to_jsonb(${Math.floor(Date.now() / 1000)}::bigint))
-     WHERE id=${sandboxId} AND state IN ('running','stopped') AND deleted_at IS NULL
-    RETURNING id, now() AS claimed_at, (SELECT state FROM prev) AS prev_state`);
+     WHERE id=${sandboxId} AND state = ${sbx.state} AND deleted_at IS NULL
+       ${opts.claim ? sql`AND extract(epoch from lifecycle_claimed_at)::text = ${opts.claim}` : sql``}
+    RETURNING extract(epoch from lifecycle_claimed_at)::text AS token`);
   const claimed = (claim as any[])[0];
   if (!claimed) throw new Error('migration already in progress (or sandbox no longer in a migratable state)');
-  // FLUSH COMPUTE AT THE CLAIM, using the state the claim overwrote.
-  //
-  // 'migrating' is not a compute state, so the moment this UPDATE lands the
-  // sampler stops billing cpu+ram — and the stop that Step 1 enqueues does not
-  // recover it either: the host's completion handler derives computeUntil from
-  // the state it reads, which by then is 'migrating', so it settles storage only.
-  // Everything a running box did since its last 60 s sample was forfeited, and
-  // forfeited permanently, because the start on the target re-stamps started_at.
-  //
-  // Settling here rather than enqueueing the stop first is the smaller change:
-  // the claim is one atomic UPDATE that exists precisely to serialize concurrent
-  // migrations, and moving the stop in front of it would reopen that race for
-  // the sake of a handoff the stop path cannot express anyway. The cost is that
-  // the seconds between this claim and the host actually halting the guest go
-  // unbilled — an under-bill of a few seconds, which is the right direction.
-  //
-  // NO INTERVAL IS BILLED TWICE — but not because storage is left alone here.
-  // It is not: finalizeInterval settles BOTH halves whenever bill_storage is on,
-  // so this call advances storage_billed_through to the claim instant as well
-  // (the flush log below reads `compute=Ns storage=Ns`, not storage=0s). What
-  // makes the double-bill impossible is the shared anchor: the stop completion
-  // that Step 1 drives settles from the watermark this call just advanced, so it
-  // can only ever charge for the seconds AFTER the claim.
-  //
-  // computeUntil:true is still the only judgement call here. Storage would be
-  // settled to the same instant by any flush; compute would not, because the
-  // state the completion handler re-reads by then says 'migrating'.
-  if (isComputeState(claimed.prev_state)) {
-    try {
-      const flush = await finalizeInterval({
-        spec: { sandboxId, orgId: sbx.orgId, userId: sbx.createdBy ?? null,
-                cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
-        endAt: new Date(claimed.claimed_at),
-        computeUntil: true,
-        terminal: false,
-      });
-      // A deferral settles NOTHING and the migration proceeds anyway, so the
-      // residual is owed with nothing coming back for it — and the start on the
-      // target re-stamps started_at, which puts it out of reach for good. Say so
-      // and count it (shared with every other flush site).
-      if (flush.deferred) {
-        noteDeferredSettlement(sandboxId, 'migrate claim');
-      } else if (flush.billed) {
-        console.log(`[billing] migrate claim flush ${sandboxId}: compute=${flush.computeSecs}s storage=${flush.storageSecs}s ` +
-                    `micros=${Math.round(flush.micros)} debited=${flush.debitedMicros}`);
-      }
-    } catch (e: any) {
-      // Never fatal to the migration: a box wedged mid-migrate costs far more
-      // than the residual. The savepoint left the interval claimable, but
-      // nothing else will come for it.
-      console.error(`[billing] migrate claim flush FAILED for ${sandboxId} — residual unbilled: ${e?.message ?? e}`);
-    }
-  }
   let flipped = false;
   // Whether this migration may have put bytes on the target (fetch or transfer
   // enqueued). A DELETE before the flip reaches only the source, so the target's
   // copy is this migration's to clean up.
   let targetTouched = false;
-  // EVERY ROW WRITE AFTER THE CLAIM IS CONDITIONAL ON deleted_at IS NULL.
+  // EVERY ROW WRITE AFTER THE CLAIM IS CONDITIONAL ON deleted_at IS NULL, and
+  // on the row still being this move's (its claim's stamp: any other claim
+  // writes its own). The 900 s reaper puts a slow move back on 'stopped'
+  // without a stamp: the move goes on until somebody takes the box.
   //
   // The claim serializes migrations against each other, not against DELETE,
   // which accepts any state and tombstones the row in one UPDATE. Each write
-  // below used to be unconditional: it overwrote the tombstone's 'stopping'
-  // with 'migrating', flipped host_id to the target, set 'starting' and queued
-  // sandbox.start there — a destroyed sandbox booted on a host its delete never
-  // went to — or, on any failure after that, rolled host_id back and restarted
-  // it on the source. A write that matches nothing means the delete won.
-  const live = and(eq(sandboxes.id, sandboxId), isNull(sandboxes.deletedAt));
+  // below used to be unconditional: it overwrote the tombstone's 'stopping' and
+  // flipped host_id to the target, which its delete never went to. A write that
+  // matches nothing means the delete won, or the other claim: the catch below
+  // tells the two apart.
+  const live = and(eq(sandboxes.id, sandboxId), isNull(sandboxes.deletedAt),
+    inArray(sandboxes.state, ['migrating', 'stopped']),
+    sql`extract(epoch from ${sandboxes.lifecycleClaimedAt})::text = ${claimed.token}`);
+  const taken = () => new Error(`sandbox ${sandboxId} was deleted or taken by another operation during its move`);
   const writeLive = async (set: Partial<typeof sandboxes.$inferInsert>): Promise<void> => {
     const r = await db.update(sandboxes).set(set).where(live).returning({ id: sandboxes.id });
-    if (!r.length) throw new MigrationAbortedByDelete(sandboxId);
+    if (!r.length) throw taken();
   };
   const assertLive = async (): Promise<void> => {
-    const [r] = await db.select({ deletedAt: sandboxes.deletedAt }).from(sandboxes)
-      .where(eq(sandboxes.id, sandboxId)).limit(1);
-    if (!r || r.deletedAt) throw new MigrationAbortedByDelete(sandboxId);
+    const [r] = await db.select({ id: sandboxes.id }).from(sandboxes).where(live).limit(1);
+    if (!r) throw taken();
   };
   try {
-  // Step 1: stop on source if needed.
-  if (startedRunning) {
-    await enqueueHostCommand({
-      hostId: src.id, sandboxId, op: 'sandbox.stop',
-      payload: { sandboxId },
-    });
-    await writeLive({ state: 'migrating' });
-    if (!await waitState(sandboxId, 'stopped', 30000)) throw new Error('stop on source did not complete');
-  } else {
-    // Stopped → cross-host transfer/fetch. The target host writes
-    // partial files to its jail during the transfer; if state stays
-    // 'stopped' and host_id still points at source, the target's
-    // heartbeat will report the half-filled dir in diskJailDirs and
-    // the CP's reap-query will tell the target to RemoveAll mid-write
-    // (the query only spares host_id=this_host OR state='migrating').
-    // Flip to migrating BEFORE the transfer so the reap-query keeps
-    // the dir; restored to 'stopped' (or 'starting') below.
-    await writeLive({ state: 'migrating' });
-  }
-
   // Step 2: get the sandbox's bytes onto the target host.
   //
   // Fast path (CAS): if the source host already uploaded S3 refs after
@@ -645,58 +580,28 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // happened for (or after) this stop; the async uploader always lands
   // after the stop transition, so legitimately-fresh refs pass. When in
   // doubt we fall back to rsync — slower, never wrong.
-  // `sbx` was loaded ONCE at the top, BEFORE Step 1's stop. A running-migrate's
-  // stop kicks an ASYNC snap→S3 upload that only lands ~tens of seconds later
-  // (it POSTs snap-refs which sets snap_refs_uploaded_at). Reading the stale
-  // top-of-function row here ALWAYS missed that upload → the fast path's refs
-  // looked absent/stale → we fell to rsync, or raced a half-present transfer
-  // and threw "transfer did not complete" (the first-attempt-fails-then-retry
-  // bug, 2026-06-14). Re-read and POLL the row after the stop until the refs
-  // belonging to THIS stop are fresh (uploaded_at >= stopped_at) or a deadline,
-  // so the fast path is chosen on real, current refs. A stopped-migrate (no new
-  // upload kicked) settles on the first read. If the upload never lands in time
-  // (very large VM / slow WAN) we fall through to rsync — slower, never wrong.
+  // A stop's upload is ASYNCHRONOUS and lands tens of seconds after 'stopped'
+  // (measured ~45s for a 512 MiB VM; minutes for multi-GB memory). So re-read
+  // and POLL the row until the refs belonging to its stop are fresh, or a short
+  // grace is over: most moves settle on the first read, and a sandbox stopped a
+  // moment ago gets its upload counted. The grace is not there to cover every
+  // upload: past it crossHostTransferRefusal says that it has not landed, and
+  // the caller tries again.
   // Re-read the FULL row (not just the freshness fields): the fast-path fetch
   // payload below pulls rootfs/mem/sidecar keys + sizes, and those must be the
-  // refs from THIS stop too — using the stale top-of-function `sbx` here would
-  // make the decision fresh but fetch the PRIOR snapshot's chunks.
-  // How long to wait for THIS stop's async S3 upload to land before we decide
-  // fast-vs-rsync. Only wait when the SOURCE can actually produce S3 refs — a
-  // non-S3 host never will, so don't burn time, fall straight through. The
-  // upload is slow even for a tiny VM (measured ~45s for a 512 MiB VM — it's
-  // dominated by per-chunk S3 existence checks at object-store RTT, not bytes),
-  // and scales to minutes for multi-GB memory; wait generously on a
-  // running-migrate (we just kicked the upload). A stopped-migrate's refs are
-  // normally already settled — it exits on the first read — but allow a short
-  // grace for an upload still in flight from a very recent stop. Cross-DC rsync
-  // is NOT a usable fallback (no host↔host ssh between DCs), so on this fleet
-  // the fast path has to win: the deadline must comfortably cover the upload.
-  //
-  // AND, ON A RUNNING-MIGRATE, THE CLONE THAT NOW PRECEDES THAT UPLOAD. The host
-  // takes the uploader's reflink behind the stop rather than inside it
-  // (snapupload_stage.go), so the stop we just awaited returns before the clone
-  // starts and this window has to cover both. Without the extra grace the change
-  // silently ate 26 s of the 240 s at p50 — and up to 102 s at the worst measured
-  // clone — off the budget for the upload itself, whose only fallback here is
-  // crossHostTransferRefusal throwing. Same per-row rate the CP budgets a start's
-  // fence wait with, from the same measurement. A stopped-migrate is untouched: no
-  // stop was kicked, so there is no clone of ours in flight, and lengthening its
-  // grace would only slow every drain of a box that has no refs at all.
+  // refs of the same upload.
+  // Only wait when the SOURCE can actually produce S3 refs — a non-S3 host
+  // never will, so don't burn time, fall straight through.
   const srcS3Capable = !!(src.metadata as any)?.s3Configured;
   let cur = sbx;
   {
-    const cloneGraceMs = startedRunning ? stageCloneBudgetS(sbx.diskGb) * 1000 : 0;
-    // A stopped row whose current upload is already fresh but descriptor-less
-    // came from a legacy publisher. No new stop/upload was started in this
-    // call, so waiting 30 seconds cannot make a descriptor appear; fall through
-    // immediately to the source-host transfer. A running migration (or stale
-    // refs after a new stop) still waits for the new immutable upload.
-    const currentLegacyRefs = !startedRunning
-      && snapRefsFreshForCurrentStop(sbx)
+    // A row whose current upload is already fresh but descriptor-less came from
+    // a legacy publisher: waiting cannot make a descriptor appear; fall through
+    // immediately to the source-host transfer.
+    const currentLegacyRefs = snapRefsFreshForCurrentStop(sbx)
       && !!(sbx.snapRefsRootfsKey && sbx.snapRefsMemKey)
       && !hasCompleteImmutableResumeRefs(sbx);
-    const deadline = Date.now() + (!srcS3Capable || currentLegacyRefs
-      ? 0 : (startedRunning ? 240000 : 30000) + cloneGraceMs);
+    const deadline = Date.now() + (!srcS3Capable || currentLegacyRefs ? 0 : 30000);
     for (;;) {
       const [r] = await db.select().from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
       if (r?.deletedAt) throw new MigrationAbortedByDelete(sandboxId);
@@ -808,10 +713,10 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   // either the tombstone is visible here and the row stays on the source, where
   // the delete went, or the delete runs after this commit and goes to the target.
   await db.transaction(async (tx) => {
-    const [locked] = await tx.select({ hostId: sandboxes.hostId, deletedAt: sandboxes.deletedAt, origin: sandboxes.relocationOriginHostId, error: sandboxes.errorMessage })
-      .from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1).for('update');
-    if (locked?.deletedAt) throw new MigrationAbortedByDelete(sandboxId);
-    if (!locked || locked.hostId !== src.id) throw new Error('sandbox host changed before migration handoff');
+    const [locked] = await tx.select({ hostId: sandboxes.hostId, origin: sandboxes.relocationOriginHostId, error: sandboxes.errorMessage })
+      .from(sandboxes).where(live).limit(1).for('update');
+    if (!locked) throw taken();
+    if (locked.hostId !== src.id) throw new Error('sandbox host changed before migration handoff');
     prevOrigin = locked.origin ?? null;
     prevError = locked.error ?? null;
     // A clean error on the target, as every other host move writes: error_message
@@ -826,60 +731,11 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   });
   flipped = true;
 
-  // Step 4: start on target if it was running before. If the sandbox
-  // entered migration in state='stopped' (we forced 'migrating' for
-  // the duration), restore 'stopped' now so callers don't see a
-  // permanently-stuck 'migrating' row.
-  if (startedRunning && !opts.keepStopped) {
-    if (opts.beforeStart) await opts.beforeStart(tgt.id);
-    // 'starting' and the start command commit together, under the row lock the
-    // guarded UPDATE takes. A DELETE either lands first (nothing matches, no
-    // start is queued) or waits for this commit and queues its sandbox.delete
-    // BEHIND the start — the order an ordinary delete-during-start has. Two
-    // statements let a delete fall between them and boot the box after it.
-    const queued = await db.transaction(async (tx) => {
-      const r = await tx.update(sandboxes).set({ state: 'starting', lifecycleClaimedAt: sql`NOW()` })
-        .where(live).returning({ id: sandboxes.id });
-      if (!r.length) return false;
-      // FMEA G5 (security): the target VM gets a FRESH TAP, which defaults to
-      // ALLOW-all egress. A sandbox with a locked-down policy must NOT silently
-      // regain open egress across a host move. enqueueHostCommand splices the
-      // stored policy into every fresh-TAP op (hostCommandPolicy.ts), so it is
-      // carried IN this start command rather than sent after it: the host applies
-      // it to the TAP before cloud-hypervisor runs and the migrated guest never
-      // has a moment of unfiltered egress. A follow-up command would leave exactly
-      // that window open — and the ROLLBACK start below, which had no such
-      // follow-up at all, brought the sandbox back on the source wide open.
-      await enqueueHostCommand({
-        hostId: tgt.id, sandboxId, op: 'sandbox.start',
-        // runtime/orgId: the TARGET host has never held this sandbox, so it has no
-        // storage identity for it and no marker to recover one from. Cell
-        // credentials are derived per HOST, so without these the guest arrives
-        // holding the SOURCE host's credential and the target's gateway answers
-        // 403 to every storage request. This is the cross-host path those fields
-        // exist for.
-        payload: { sandboxId, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined,
-          ...(fastPathOk ? { snapRefs: {
-            rootfsManifestKey: cur.snapRefsRootfsKey, rootfsSizeBytes: cur.snapRefsRootfsSize ?? 0,
-            memManifestKey: cur.snapRefsMemKey, memSizeBytes: cur.snapRefsMemSize ?? 0,
-            sidecarS3Key: cur.snapRefsSidecarKey ?? '', sidecarSizeBytes: cur.snapRefsSidecarSize ?? 0,
-            s3Bucket: cur.snapRefsBucket ?? '', descriptorKey: cur.snapRefsDescriptorKey ?? '',
-            descriptorETag: cur.snapRefsDescriptorEtag ?? '', generation: cur.snapRefsGeneration ?? '',
-            captureToken: cur.snapCaptureToken ?? '',
-          } } : {}) },
-      }, tx);
-      return true;
-    });
-    if (!queued) throw new MigrationAbortedByDelete(sandboxId);
-    wakeHost(tgt.id);   // enqueueHostCommand does not wake from inside a transaction
-    if (!await waitState(sandboxId, 'running', 30000)) throw new Error('start on target did not complete');
-  } else if (!startedRunning) {
-    await writeLive({ state: 'stopped' });
-  }
+  // Step 4: 'stopped' again, now on the target.
+  await writeLive({ state: 'stopped' });
   } catch (e) {
     // DELETED MID-MIGRATION: no rollback. The tombstone owns the row; moving
-    // host_id back would point the delete's completion at the wrong host, and
-    // the rollback start below would boot a sandbox its owner destroyed. What is
+    // host_id back would point the delete's completion at the wrong host. What is
     // left is the copy the delete could not see: DELETE sent sandbox.delete to
     // the host the row named, which the locked flip makes the source before the
     // flip and the target after it. The other side gets the same guarded
@@ -907,11 +763,8 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
     // Non-destructive rollback. If we already flipped host_id to the target,
     // point it back at the source — the source's VM dir + stop-snap are intact
     // (Step 5 cleanup is below the try, success-only), so the sandbox is fully
-    // recoverable THERE, never on the half-migrated target (where e.g. a TSC/
-    // CPUID-incompatible host just failed to resume it). If it was running,
-    // restart it on the source so the migration is a true no-op; only if that
-    // ALSO fails do we settle on 'stopped' (still /start-recoverable).
-    // Each rollback write is guarded too: a delete can also land DURING it.
+    // recoverable THERE. It ends 'stopped' as it was, so the migration is a true
+    // no-op. Each rollback write is guarded too: a delete can also land DURING it.
     if (flipped) {
       await db.transaction(async (tx) => {
         // Back as it was before the flip, an earlier move's origin included.
@@ -919,34 +772,12 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
       }).catch(() => {});
       console.warn(`[migrate] ${sandboxId}: rolled host_id back to source ${src.id} after failure: ${(e as any)?.message}`);
     }
-    let recovered = false;
-    if (startedRunning && !opts.keepStopped) {
-      try {
-        // Same one-transaction shape as the target start above, for the same reason.
-        const queued = await db.transaction(async (tx) => {
-          const r = await tx.update(sandboxes).set({ state: 'starting', lifecycleClaimedAt: sql`NOW()` })
-            .where(live).returning({ id: sandboxes.id });
-          if (!r.length) return false;
-          // The ROLLBACK start, back on the source. It needs them for the same
-          // reason: if the agent restarted between the stop and this, the identity
-          // is gone from memory and only these two fields bring it back.
-          await enqueueHostCommand({ hostId: src.id, sandboxId, op: 'sandbox.start',
-            payload: { sandboxId, runtime: sbx.runtime, orgId: sbx.orgId, worker: sbx.worker ?? undefined } }, tx);
-          return true;
-        });
-        if (queued) wakeHost(src.id);
-        recovered = queued && await waitState(sandboxId, 'running', 30000);
-      } catch { recovered = false; }
-    }
-    if (!recovered) {
-      await db.update(sandboxes).set({ state: 'stopped' }).where(live).catch(() => {});
-    } else {
-      console.log(`[migrate] ${sandboxId}: recovered running on source ${src.id} after failed migration`);
-    }
+    await db.update(sandboxes).set({ state: 'stopped' }).where(live).catch(() => {});
     throw e;
   }
 
-  // Step 5: cleanup source's dir (best-effort). Queued on source host-agent
+  // Step 5: cleanup source's dir (best-effort: the move has committed, so nothing
+  // from here on may report it as failed). Queued on source host-agent
   // because it has the file perms; result not awaited. Not for a move whose
   // start is still to come (keepSourceUntilRunning): the source's copy is the
   // fallback until the target runs the box, and releasing it is the start
@@ -966,10 +797,8 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
         // still names this exact stopped incarnation.
         expectedCaptureToken: cleanupCaptureToken,
       },
-    });
+    }).catch((e: any) => console.warn(`[migrate] ${sandboxId}: cleanup on ${src.id} not queued (${e?.message ?? e}); the heartbeat reaper collects it`));
   }
-
-  const [final] = await db.select().from(sandboxes).where(eq(sandboxes.id, sandboxId)).limit(1);
 
   // FAA observability: single summary line per migration. Operator + future
   // metrics scraper can answer "is the fast path actually winning?" without
@@ -981,9 +810,9 @@ export async function migrateSandbox(sandboxId: string, opts: MigrateOpts): Prom
   const via = fastPathOk ? 'fast' : 'rsync';
   console.log(
     `[migrate] ${sandboxId}: ${src.id} → ${tgt.id} via=${via} fetch_ms=${fetchMs} ` +
-    `rootfs_bytes=${fr.rootfsBytes ?? 0} mem_bytes=${fr.memBytes ?? 0} final=${final!.state}`,
+    `rootfs_bytes=${fr.rootfsBytes ?? 0} mem_bytes=${fr.memBytes ?? 0} final=stopped`,
   );
-  return { ok: true, targetHostId: tgt.id, finalState: final!.state };
+  return { ok: true, targetHostId: tgt.id, finalState: 'stopped' };
 }
 
 async function waitCommand(cmdId: string, timeoutMs: number): Promise<boolean> {
@@ -994,22 +823,6 @@ async function waitCommand(cmdId: string, timeoutMs: number): Promise<boolean> {
     if (row?.status === 'done') return true;
     if (row?.status === 'failed') return false;
     await Bun.sleep(25);
-  }
-  return false;
-}
-
-async function waitState(sandboxId: string, target: 'running' | 'stopped', timeoutMs: number): Promise<boolean> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const r = await db.execute(sql`SELECT state, deleted_at FROM ${sandboxes} WHERE id = ${sandboxId} LIMIT 1`);
-    const row = (r as any[])[0];
-    if (!row) return false;
-    // A tombstone never reaches 'running' or 'stopped' (the host's completion is
-    // dropped for it), so waiting out the deadline only delays the abort.
-    if (row.deleted_at) return false;
-    if (row.state === target) return true;
-    if (row.state === 'failed-start') return false;
-    await Bun.sleep(50);
   }
   return false;
 }

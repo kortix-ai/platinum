@@ -219,7 +219,7 @@ dbTest('a migration onto a host with another guest kernel is refused', async () 
   templateIds.push(tpl);
   await pg!`UPDATE templates SET guest_kernel = '6.8.0-100-generic' WHERE id = ${tpl}`;
   const sbx = await makeSandbox(pg!, { orgId: ORG, templateId: tpl, hostId: src }, { state: 'stopped' });
-  await expect(migrateSandbox(sbx, { targetHostId: k88, keepStopped: true })).rejects.toThrow(/guest-kernel migration refused/);
+  await expect(migrateSandbox(sbx, { targetHostId: k88 })).rejects.toThrow(/guest-kernel migration refused/);
   const [row] = await pg!`SELECT state, host_id FROM sandboxes WHERE id = ${sbx}`;
   expect(row.state).toBe('stopped');
   expect(row.host_id).toBe(src);

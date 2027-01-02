@@ -45,7 +45,7 @@ const BUDGET: Record<Kind, Record<string, number>> = {
     'api/sandboxAgent.ts': 1,
     'api/sandboxes.ts': 12,
     'api/volumes.ts': 3,
-    'migration.ts': 3,
+    'migration.ts': 2,
     'server.ts': 1,
     'vol/optionalMounts.ts': 1,
   },

@@ -7,13 +7,13 @@
 // migration ran straight over the tombstone:
 //
 //   delete before the flip   host_id flipped to the target (the delete went to the
-//                            source), 'starting' written over 'stopping', and
-//                            sandbox.start queued on a host that had been told
-//                            nothing — a destroyed sandbox booted there.
-//   delete after the flip    'starting' still written, and the start queued BEHIND
-//                            the target's sandbox.delete, so it booted after it.
-//   either, on failure       the rollback moved host_id back and restarted the box
-//                            on the source.
+//                            source), and 'stopped' written over 'stopping'.
+//   delete after the flip    'stopped' still written over it.
+//   either, on failure       the rollback moved host_id away from the host that
+//                            the delete went to.
+//
+// Only a stopped sandbox is moved. A move of a running one stopped it first and
+// started it on the target; there the same races booted a destroyed sandbox.
 //
 // TESTED.md (2026-06-14) planned "atomic-claim the DELETE handler too"; it was
 // never done. These tests drive the real migrateSandbox and the real DELETE
@@ -21,13 +21,17 @@
 // the commands a step needs, so the delete lands at an exact point in the
 // migration instead of after a sleep.
 
-import { afterAll, beforeAll, describe, expect } from 'bun:test';
+import { afterAll, beforeAll, describe, expect, spyOn } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { dbTest, DB_READY, intPg } from './test/integration';
 import { cleanupOrg, makeHost, makeOrg, makeSandbox, makeTemplate } from './test/factories';
 import { sandboxesRoute } from './api/sandboxes';
+import { db } from './db/client';
+import * as policy from './hostCommandPolicy';
 import { migrateSandbox } from './migration';
+import { rebalanceFleet, reconcileDrainingHosts } from './reconciler';
+import * as scheduler from './scheduler';
 
 let pg: ReturnType<typeof postgres> | null = null;
 let ORG = '', TPL = '';
@@ -42,8 +46,15 @@ app.use('*', async (c, next) => {
 });
 app.route('/v1/sandboxes', sandboxesRoute);
 
+const operator = new Hono<{ Variables: { auth: any } }>();
+operator.use('*', async (c, next) => { c.set('auth', { role: 'admin', orgId: ORG, userId: null, scopes: null }); await next(); });
+operator.route('/v1/sandboxes', sandboxesRoute);
+const move = (id: string, to: string) => operator.request(`/v1/sandboxes/${id}/migrate`, {
+  method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ target_host_id: to }) });
+
 const del = (id: string) => app.request(`/v1/sandboxes/${id}`, { method: 'DELETE' });
 const resume = (id: string) => app.request(`/v1/sandboxes/${id}/resume`, { method: 'POST' });
+const start = (id: string) => app.request(`/v1/sandboxes/${id}/start`, { method: 'POST' });
 
 /**
  * A ready, S3-capable host on a family no other suite shares (so /resume's
@@ -89,42 +100,20 @@ async function sandbox(hostId: string, state: 'running' | 'stopped'): Promise<st
 }
 
 /**
- * Stand-in host agent for one sandbox. It completes the stop (and, like the
- * real completion handler, writes 'stopped' only onto a live row that is still
- * waiting for it), the fetch, and — when `completeStart` — the start, with the
- * real handler's guards: 'running' only on the reporting host, never on a
- * tombstone. sandbox.delete and sandbox.delete_dir are left pending so the
- * assertions can read where they were sent.
- *
- * The stop's 'stopped' is re-applied until the fetch is queued: migrateSandbox
- * rewrites 'migrating' right after it queues the stop, and a completion faster
- * than that write would otherwise be overwritten and leave the migration
- * waiting out its 30 s deadline.
+ * Stand-in host agent for one sandbox: it completes the first fetch. Every other
+ * command is left pending so the assertions can read where it was sent.
  */
-function agent(id: string, o: { onFetch?: () => Promise<void>; completeStart?: boolean } = {}) {
+function agent(id: string, o: { onFetch?: () => Promise<void> } = {}) {
   let stop = false;
   const loop = (async () => {
-    let stopDone = false, fetchSeen = false;
-    while (!stop) {
-      const cmds = await pg!`SELECT id, host_id, op FROM host_commands
-                              WHERE sandbox_id = ${id} AND status = 'pending' ORDER BY created_at` as any[];
-      for (const c of cmds) {
-        if (c.op === 'sandbox.stop') {
-          await pg!`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${c.id}`;
-          stopDone = true;
-        } else if (c.op === 'sandbox.fetch_snap' && !fetchSeen) {
-          fetchSeen = true;
-          if (o.onFetch) await o.onFetch();
-          await pg!`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${c.id}`;
-        } else if (c.op === 'sandbox.start' && o.completeStart) {
-          await pg!`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${c.id}`;
-          await pg!`UPDATE sandboxes SET state = 'running', started_at = now()
-                     WHERE id = ${id} AND host_id = ${c.host_id} AND deleted_at IS NULL`;
-        }
-      }
-      if (stopDone && !fetchSeen) {
-        await pg!`UPDATE sandboxes SET state = 'stopped'
-                   WHERE id = ${id} AND state IN ('stopping', 'migrating') AND deleted_at IS NULL`;
+    let fetchSeen = false;
+    while (!stop && !fetchSeen) {
+      const [c] = await pg!`SELECT id FROM host_commands
+                             WHERE sandbox_id = ${id} AND op = 'sandbox.fetch_snap' AND status = 'pending' ORDER BY created_at` as any[];
+      if (c) {
+        fetchSeen = true;
+        if (o.onFetch) await o.onFetch();
+        await pg!`UPDATE host_commands SET status = 'done', finished_at = now() WHERE id = ${c.id}`;
       }
       await Bun.sleep(5);
     }
@@ -132,11 +121,18 @@ function agent(id: string, o: { onFetch?: () => Promise<void>; completeStart?: b
   return async () => { stop = true; await loop; };
 }
 
-/**
- * The migration's outcome, bounded. A migration that (wrongly) queued a start for
- * a tombstone then waits 30 s for a 'running' that the completion guard will
- * never write; the start is already the failure, so stop waiting once it shows.
- */
+/** Runs `then` right after the move has given the row to the target. */
+function afterFlip(id: string, tgt: string, then: () => Promise<unknown>) {
+  const transaction = db.transaction.bind(db) as any;
+  const spy = spyOn(db, 'transaction').mockImplementation((async (...a: any[]) => {
+    const done = await transaction(...a);
+    if ((await row(id)).host_id === tgt) { spy.mockRestore(); await then(); }
+    return done;
+  }) as any);
+  return spy;
+}
+
+/** The migration's outcome, bounded. A start queued for a tombstone is already the failure. */
 async function settle(id: string, mig: Promise<unknown>, ms = 8000): Promise<unknown> {
   const startQueued = (async () => {
     const deadline = Date.now() + ms;
@@ -194,29 +190,55 @@ afterAll(async () => {
   await pg.end();
 });
 
-describe('migrateSandbox — the harness reaches the start (so the cases below cannot pass vacuously)', () => {
-  dbTest('no delete: a running sandbox ends running on the target, the source cleaned', async () => {
+describe('POST /:id/migrate, the operator\'s move (so the cases below cannot pass vacuously)', () => {
+  dbTest('a running sandbox is refused and left alone; stopped, it ends stopped on the target, the source cleaned', async () => {
     const fam = family();
     const src = await host(fam), tgt = await host(fam);
     const id = await sandbox(src, 'running');
-    const stopAgent = agent(id, { completeStart: true });
+    const stopAgent = agent(id);
     try {
-      const out: any = await settle(id, run(id, { targetHostId: tgt }));
-      expect(out).toMatchObject({ ok: true, targetHostId: tgt, finalState: 'running' });
-      expect(await ops(id, tgt)).toEqual(['sandbox.fetch_snap', 'sandbox.start']);
-      expect(await ops(id, src)).toEqual(['sandbox.stop', 'sandbox.delete_dir']);
-      expect(await row(id)).toMatchObject({ state: 'running', host_id: tgt, deleted_at: null });
+      const refused = await move(id, tgt);
+      expect(refused.status).toBe(409);
+      expect(await refused.json()).toMatchObject({ code: 'sandbox_not_stopped', state: 'running' });
+      expect(await row(id)).toMatchObject({ state: 'running', host_id: src });
+      expect([await ops(id, src), await ops(id, tgt)]).toEqual([[], []]);
+
+      await pg!`UPDATE sandboxes SET state = 'stopped' WHERE id = ${id}`;
+      const moved = await move(id, tgt);
+      expect(moved.status).toBe(200);
+      expect(await moved.json()).toMatchObject({ ok: true, targetHostId: tgt, finalState: 'stopped' });
+      expect(await ops(id, tgt)).toEqual(['sandbox.fetch_snap']);
+      expect(await ops(id, src)).toEqual(['sandbox.delete_dir']);
+      expect(await row(id)).toMatchObject({ state: 'stopped', host_id: tgt, deleted_at: null });
     } finally {
       await stopAgent();
     }
   }, 15000);
 });
 
+dbTest('the source\'s cleanup cannot be queued: the move has happened all the same, and is not reported as failed', async () => {
+  const fam = family();
+  const src = await host(fam), tgt = await host(fam);
+  const id = await sandbox(src, 'stopped');
+  const stopAgent = agent(id);
+  const enqueue = policy.enqueueHostCommand;
+  const queue = spyOn(policy, 'enqueueHostCommand').mockImplementation(async (cmd, tx) => {
+    if (cmd.op === 'sandbox.delete_dir') throw new Error('write CONNECTION_CLOSED');
+    return enqueue(cmd, tx);
+  });
+  try {
+    const moved = await move(id, tgt);
+    expect(moved.status).toBe(200);
+    expect(await moved.json()).toMatchObject({ ok: true, targetHostId: tgt, finalState: 'stopped' });
+    expect(await row(id)).toMatchObject({ state: 'stopped', host_id: tgt });
+  } finally { await stopAgent(); queue.mockRestore(); }
+}, 15000);
+
 describe('DELETE while a sandbox is migrating', () => {
-  dbTest('during the target fetch (before the flip): no start anywhere, tombstone and host untouched, target copy cleaned', async () => {
+  dbTest('during the target fetch (before the flip): tombstone and host untouched, target copy cleaned', async () => {
     const fam = family();
     const src = await host(fam), tgt = await host(fam);
-    const id = await sandbox(src, 'running');
+    const id = await sandbox(src, 'stopped');
     let deleted: Response | null = null;
     // The owner deletes while the target is pulling the snapshot — the longest
     // window of a migration (up to 10 minutes on a cold pull).
@@ -228,15 +250,11 @@ describe('DELETE while a sandbox is migrating', () => {
       expect(deleted!.status).toBe(200);
       expect(await deleted!.json()).toMatchObject({ id, state: 'stopping' });
 
-      // THE ASSERTION THIS FILE EXISTS FOR: nothing boots the deleted sandbox.
-      expect(await ops(id, tgt), 'no start on the target').not.toContain('sandbox.start');
-      expect(await ops(id, src), 'no rollback start on the source').not.toContain('sandbox.start');
-
       // The tombstone is exactly what DELETE wrote, on the host DELETE sent its
       // sandbox.delete to — so that completion settles the right host.
       expect(await row(id)).toMatchObject({ state: 'stopping', host_id: src });
       expect((await row(id)).deleted_at).not.toBeNull();
-      expect(await ops(id, src)).toEqual(['sandbox.stop', 'sandbox.delete']);
+      expect(await ops(id, src)).toEqual(['sandbox.delete']);
 
       // The fetched copy on the target is the one DELETE could not see.
       expect(await ops(id, tgt)).toEqual(['sandbox.fetch_snap', 'sandbox.delete_dir']);
@@ -249,26 +267,20 @@ describe('DELETE while a sandbox is migrating', () => {
     }
   }, 15000);
 
-  dbTest('after the flip, before the start: the start is never queued, the source copy is cleaned', async () => {
+  dbTest('after the flip, before its last write: the tombstone stays on the target, the source copy is cleaned', async () => {
     const fam = family();
     const src = await host(fam), tgt = await host(fam);
-    const id = await sandbox(src, 'running');
+    const id = await sandbox(src, 'stopped');
     let deleted: Response | null = null;
-    const stopAgent = agent(id, { completeStart: true });
+    const stopAgent = agent(id);
+    const flip = afterFlip(id, tgt, async () => { deleted = await del(id); });
     try {
-      // beforeStart runs after host_id points at the target and before the
-      // start: the exact gap, with no timing involved.
-      const out: any = await settle(id, run(id, {
-        targetHostId: tgt,
-        beforeStart: async () => { deleted = await del(id); },
-      }));
+      const out: any = await settle(id, run(id, { targetHostId: tgt }));
 
       expect(deleted!.status).toBe(200);
-      // The flip committed first, so DELETE sent sandbox.delete to the target …
+      // The flip committed first, so DELETE sent sandbox.delete to the target.
       expect(await ops(id, tgt)).toEqual(['sandbox.fetch_snap', 'sandbox.delete']);
-      // … and no start rides in behind it, here or (as a rollback) on the source.
-      expect(await ops(id, tgt)).not.toContain('sandbox.start');
-      expect(await ops(id, src)).toEqual(['sandbox.stop', 'sandbox.delete_dir']);
+      expect(await ops(id, src)).toEqual(['sandbox.delete_dir']);
       expect(await payload(id, src, 'sandbox.delete_dir'))
         .toMatchObject({ sandboxId: id, expectedCaptureToken: `cmd_capture_${id}` });
 
@@ -278,25 +290,7 @@ describe('DELETE while a sandbox is migrating', () => {
       expect((await row(id)).deleted_at).not.toBeNull();
       expect(out?.name).toBe('MigrationAbortedByDelete');
     } finally {
-      await stopAgent();
-    }
-  }, 15000);
-
-  dbTest('a STOPPED sandbox (drain / rebalance shape): not restored to stopped, not moved to the target', async () => {
-    const fam = family();
-    const src = await host(fam), tgt = await host(fam);
-    const id = await sandbox(src, 'stopped');
-    const stopAgent = agent(id, { onFetch: async () => { expect((await del(id)).status).toBe(200); } });
-    try {
-      const out: any = await settle(id, run(id, { targetHostId: tgt, keepStopped: true }));
-      // Before the fix: host_id = target and state = 'stopped' over the tombstone,
-      // with the only sandbox.delete sent to the source.
-      expect(await row(id)).toMatchObject({ state: 'stopping', host_id: src });
-      expect(await ops(id, src)).toEqual(['sandbox.delete']);
-      expect(await ops(id, tgt)).toEqual(['sandbox.fetch_snap', 'sandbox.delete_dir']);
-      expect(out?.name).toBe('MigrationAbortedByDelete');
-    } finally {
-      await stopAgent();
+      await stopAgent(); flip.mockRestore();
     }
   }, 15000);
 
@@ -328,5 +322,116 @@ describe('DELETE while a sandbox is migrating', () => {
     } finally {
       await stopAgent();
     }
+  }, 15000);
+});
+
+// The other operation that can take the row away. A stopped sandbox is moved by
+// an operator, a drain, a rebalance and a /resume off a busy host; its owner may
+// start it.
+describe('a start beside the move of a stopped sandbox', () => {
+  dbTest('started between the move\'s read and its claim: not moved as the stopped box it was', async () => {
+    const fam = family();
+    const src = await host(fam), tgt = await host(fam);
+    const id = await sandbox(src, 'stopped');
+    // The read of its secrets lies between the two.
+    const read = spyOn(scheduler, 'requiredSecretPolicyVForSandbox').mockImplementationOnce(async () => {
+      await pg!`UPDATE sandboxes SET state = 'running', started_at = now() WHERE id = ${id}`;
+      return 0;
+    });
+    const stopAgent = agent(id);
+    try {
+      expect(String(await settle(id, run(id, { targetHostId: tgt })))).toContain('already in progress');
+      expect(await row(id)).toMatchObject({ state: 'running', host_id: src });
+      expect([await ops(id, src), await ops(id, tgt)]).toEqual([[], []]);
+    } finally { await stopAgent(); read.mockRestore(); }
+  }, 15000);
+
+  // A pass lists the stopped boxes once and moves them one after another, each
+  // for as long as its copy takes. A start stays on a full host and leaves a
+  // draining one.
+  for (const pass of ['drain', 'rebalance'] as const) {
+    dbTest(`started after a ${pass} listed it, while that moved another: it goes on running where it is`, async () => {
+      const fam = family();
+      const src = await host(fam), tgt = await host(fam), other = await host(fam);
+      const full = (id: string, pct: number) => pg!`
+        UPDATE hosts SET last_heartbeat = now(), metadata = metadata || jsonb_build_object('diskUsage',
+          jsonb_build_object('fsTotalBytes', 100, 'fsAvailBytes', ${100 - pct}::int)) WHERE id = ${id}`;
+      await full(src, 80); await full(tgt, 10); await full(other, 40);
+      if (pass === 'drain') await pg!`UPDATE hosts SET state = 'draining' WHERE id = ${src}`;
+      const runsOn = pass === 'drain' ? other : src;
+      const boxes = [await sandbox(src, 'stopped'), await sandbox(src, 'stopped')];
+      let started = '';
+      const agents = boxes.map((id, i) => agent(id, { onFetch: async () => {
+        if (started) return;
+        started = boxes[1 - i]!;
+        await pg!`UPDATE sandboxes SET state = 'running', started_at = now(), host_id = ${runsOn} WHERE id = ${started}`;
+      } }));
+      try {
+        await (pass === 'drain' ? reconcileDrainingHosts() : rebalanceFleet({ force: true }));
+        expect(await row(started)).toMatchObject({ state: 'running', host_id: runsOn });
+        expect([await ops(started, runsOn), await ops(started, tgt)]).toEqual([[], []]);
+        expect(await row(boxes.find((id) => id !== started)!)).toMatchObject({ state: 'stopped', host_id: tgt });
+      } finally {
+        for (const stop of agents) await stop();
+        await pg!`UPDATE hosts SET state = 'lost' WHERE id IN (${src}, ${tgt}, ${other})`;
+      }
+    }, 20000);
+  }
+
+  // The reconciler puts a move of more than 15 minutes back on 'stopped' (it
+  // cannot tell a slow one from one whose control plane died).
+  const putBack = (id: string) => pg!`UPDATE sandboxes SET state = 'stopped' WHERE id = ${id}`;
+
+  for (const [what, then, left] of [
+    ['nobody took it: the move still ends on the target', async () => {}, null],
+    ['then started: the start keeps the box and its host', async (id: string) => { expect((await start(id)).status).toBe(200); }, { state: 'starting', ops: ['sandbox.start'] }],
+    // A boot's late report leaves no stamp of its own.
+    ['then its host says that it runs: it stays there', (id: string) => pg!`UPDATE sandboxes SET state = 'running' WHERE id = ${id}`, { state: 'running', ops: [] }],
+  ] as const) {
+    dbTest(`put back on stopped during the copy, ${what}`, async () => {
+      const fam = family();
+      const src = await host(fam), tgt = await host(fam);
+      const id = await sandbox(src, 'stopped');
+      const stopAgent = agent(id, { onFetch: async () => { await putBack(id); await then(id); } });
+      try {
+        const out: any = await settle(id, run(id, { targetHostId: tgt }));
+        expect(await row(id)).toMatchObject(left ? { state: left.state, host_id: src } : { state: 'stopped', host_id: tgt });
+        expect(await ops(id, src)).toEqual(left ? [...left.ops] : ['sandbox.delete_dir']);
+        if (left) expect(String(out)).toContain('taken by another operation');
+        else expect(out).toMatchObject({ ok: true, finalState: 'stopped' });
+      } finally { await stopAgent(); }
+    }, 15000);
+  }
+
+  dbTest('put back on stopped during the copy, then moved again: the second move decides where it goes', async () => {
+    const fam = family();
+    const src = await host(fam), tgt = await host(fam), third = await host(fam);
+    const id = await sandbox(src, 'stopped');
+    let second!: Promise<unknown>;
+    const stopAgent = agent(id, { onFetch: async () => {
+      await putBack(id);
+      second = run(id, { targetHostId: third });
+      while (!(await ops(id, third)).length) await Bun.sleep(5);
+    } });
+    try {
+      expect(String(await settle(id, run(id, { targetHostId: tgt })))).toContain('taken by another operation');
+      expect(await row(id)).toMatchObject({ state: 'migrating', host_id: src });
+      await pg!`UPDATE host_commands SET status = 'done', finished_at = now() WHERE sandbox_id = ${id} AND host_id = ${third}`;
+      expect(await second).toMatchObject({ ok: true, targetHostId: third });
+      expect(await row(id)).toMatchObject({ state: 'stopped', host_id: third });
+    } finally { await stopAgent(); }
+  }, 15000);
+
+  dbTest('put back on stopped during the copy, then started right after its host changed: the start keeps it on the target', async () => {
+    const fam = family();
+    const src = await host(fam), tgt = await host(fam);
+    const id = await sandbox(src, 'stopped');
+    const stopAgent = agent(id, { onFetch: async () => { await putBack(id); } });
+    const flip = afterFlip(id, tgt, async () => { expect((await start(id)).status).toBe(200); });
+    try {
+      expect(String(await settle(id, run(id, { targetHostId: tgt })))).toContain('taken by another operation');
+      expect(await row(id)).toMatchObject({ state: 'starting', host_id: tgt });
+      expect([await ops(id, src), await ops(id, tgt)]).toEqual([[], ['sandbox.fetch_snap', 'sandbox.start']]);
+    } finally { await stopAgent(); flip.mockRestore(); }
   }, 15000);
 });
