@@ -447,6 +447,12 @@ var errVolSyncYielded = &vold.CodedError{Code: "commit_failed", Msg: "sync: yiel
 // (statAll). A deferral, never a failure.
 var errVolSyncStalled = &vold.CodedError{Code: "unavailable", Msg: "sync: a wait before the apply outlasted its budget", Retryable: true}
 
+// errVolGuestStat is a guest whose stat does not give full file times, or that
+// has none: no step can tell whether a file is still what the last commit has.
+// That lasts until someone installs one: the sync fails, and its text is on
+// the mount.
+var errVolGuestStat = &vold.CodedError{Code: "guest_stat_too_old", Msg: "changes from other sandboxes do not arrive here: this sandbox has no stat command that gives exact file times (the one in BusyBox 1.31 and older does not), and without them a newer file here could be overwritten. Install coreutils in it, or use a newer image"}
+
 // volSyncCommitBudget bounds the sync's commit and its merge wait. The
 // hold, which waits out a commit in flight, waits until volSyncApplyReserve
 // before the sync's deadline: a healthy commit uploading gigabytes can take
@@ -2020,7 +2026,8 @@ func (l volLocal) guard() string {
 // statAll stats every path in one exec: size, inode, type and the full
 // mtime. It has an answer for each or an error (errVolSyncStalled): with less, a
 // step would write over a file that a program has just written, or take a link
-// for a file.
+// for a file. The root is always there: it says whether the guest's stat can
+// be used at all (errVolGuestStat).
 func (g volGuestFS) statAll(ctx context.Context, paths []string) (map[string]volLocal, error) {
 	out := make(map[string]volLocal, len(paths))
 	if len(paths) == 0 {
@@ -2035,13 +2042,19 @@ func (g volGuestFS) statAll(ctx context.Context, paths []string) (map[string]vol
 		for _, p := range part {
 			args = append(args, g.abs(p))
 		}
+		args = append(args, g.root)
 		r, err := g.call(ctx, volGuestFileReq{Op: "exec", Cmd: args, TimeoutMs: 30_000}, nil, 35*time.Second)
 		stats := strings.Split(r.Stdout, "\x00")
-		if err == nil && len(stats) != len(part)+1 {
-			err = fmt.Errorf("exit %d, %d of %d answers: %s", r.ExitCode, len(stats)-1, len(part), strings.TrimSpace(r.Error+" "+r.Stderr))
+		if err == nil && len(stats) != len(part)+2 {
+			err = fmt.Errorf("exit %d, %d of %d answers: %s", r.ExitCode, len(stats)-1, len(part)+1, strings.TrimSpace(r.Error+" "+r.Stderr))
 		}
 		if err != nil {
 			return nil, fmt.Errorf("%w: guest stat: %v", errVolSyncStalled, err)
+		}
+		if root := stats[len(part)]; root == "MISSING" {
+			return nil, fmt.Errorf("%w: guest stat: no answer for the mount's own folder", errVolSyncStalled)
+		} else if volParseLocal(root).cline == "" {
+			return nil, errVolGuestStat
 		}
 		for j, p := range part {
 			out[p] = volParseLocal(stats[j])
@@ -2051,9 +2064,11 @@ func (g volGuestFS) statAll(ctx context.Context, paths []string) (map[string]vol
 }
 
 // volStatAllScript stats each argument: "size|ino|type|mtime|ctime", with
-// "|<target>\n" appended for a symlink, or MISSING. Each answer ends with a NUL:
-// a target can hold any other byte. It only reads.
-const volStatAllScript = `for p in "$@"; do l=$(stat -c '%s|%i|%F|%y|%z' -- "$p" 2>/dev/null) || l=MISSING; printf %s "$l"; if [ "$l" != MISSING ] && [ -L "$p" ]; then printf '|'; readlink -- "$p"; fi; printf '\0'; done`
+// "|<target>\n" appended for a symlink, or MISSING, or REFUSED for a folder that
+// is there and that stat cannot look at (no stat, or one without -c; one that was
+// killed says nothing about the image). Each answer ends with a NUL: a target can
+// hold any other byte. It only reads.
+const volStatAllScript = `for p in "$@"; do l=$(stat -c '%s|%i|%F|%y|%z' -- "$p" 2>/dev/null) || { [ $? -lt 128 ] && [ -d "$p" ] && [ ! -L "$p" ] && l=REFUSED || l=MISSING; }; printf %s "$l"; if [ "$l" != MISSING ] && [ -L "$p" ]; then printf '|'; readlink -- "$p"; fi; printf '\0'; done`
 
 // volParseLocal reads one line of statAll's batched stat. A line without
 // the ctime ("size|ino|type|mtime", the format a copy is recorded by) reads
