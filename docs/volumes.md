@@ -263,6 +263,8 @@ What every mount of a Drive can count on:
 | Locks | `flock`, POSIX `fcntl` and OFD locks hold across every mount. The next holder of a lock sees what was written under it. Only `fsync` makes a write survive a crash. The locks of a sandbox that stops answering expire with its lease. A sandbox that comes back after a pause gets its locks back if nobody changed the file. Otherwise its open files answer `EIO` until the program opens them again. |
 | Writer limit | A Drive takes 10,000 live read/write mounts by default. Read-only mounts and stopped sandboxes do not count. |
 
+A `close` that returns an error may not have saved the file. Only programs in that sandbox see what is missing. It is saved together with the next change there, or when the volume is unmounted. If another sandbox has saved the file since, it is dropped instead, appended bytes too.
+
 ## Commit and pull a Disk
 
 Each mount of a Disk is a private copy. A commit publishes the mount's changes, and a pull brings in other mounts' commits.
@@ -329,7 +331,7 @@ When `state` is `done`, `result` says how it ended:
 | `result` | Meaning |
 | --- | --- |
 | `converted` | The volume is a Drive now. `live_mounts` sandboxes switched; `pause_ms` is how long writes under the mount path were refused (`EPERM`) during the switch. No write is lost. |
-| `busy` | A running sandbox held the mount, such as a process with a file or its working directory there. The volume is still a Disk. Start the move again once that sandbox is stopped. |
+| `busy` | A running sandbox held the mount, such as a process with a file or its working directory there, or a sandbox with the mount was starting. The volume is still a Disk. Start the move again once that sandbox is stopped, or has started. |
 | `already` | The volume already had the target type. Nothing changed. |
 | `rolled_back` | A move to a Drive could not attach the Drive mounts. The volume is a Disk again. |
 | `blocked`, `failed` | The volume is still a Disk. `detail` says why. |
@@ -422,5 +424,6 @@ A volume bills $0.0599 per GiB-month for the compressed unique data it stores, i
 ## See also
 
 - [Snapshots](snapshots.md): point-in-time copies of a sandbox's own disk
+- [Shared volume sandboxes](/blog/shared-volume-agent-sandboxes): when one agent sees another agent's files, compared by provider
 - [CLI](cli.md): every `pt vol` command
 - [TypeScript SDK](sdk/typescript.md) and [Python SDK](sdk/python.md): every volume method

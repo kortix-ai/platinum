@@ -153,7 +153,7 @@ Each call starts a new interpreter, so variables do not carry over. The same dea
 
 ### Keep state between calls
 
-Pass a `context` name to run Python in an interpreter that keeps its variables and imports. Pass `reset` to start that interpreter fresh.
+Pass a `context` name to run Python in an interpreter that keeps its variables and imports. Pass `reset` to start that interpreter fresh. [Code interpreter state](/blog/code-interpreter-state) shows what to check when an interpreter or its sandbox restarts.
 
 ```ts
 await sbx.runCode("x = 41", { context: "nb" });

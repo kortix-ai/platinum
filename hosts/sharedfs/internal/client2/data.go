@@ -103,7 +103,18 @@ type fileData struct {
 	// metad's answer that some of them must not be published (lockbytes.go)
 	locked  []*lockedBytes
 	refused *refusal
-	gone    bool // unlinked (last link) locally: publishes are no-ops
+	// late: the last close could not save it, and nobody here has opened it for
+	// writing since (lateclose.go)
+	late bool
+	// told: what the last close said, and about what
+	told struct {
+		errno syscall.Errno
+		at    time.Time
+		wseq  uint64
+		tail  int // appended bytes
+		size  int64
+	}
+	gone bool // unlinked (last link) locally: publishes are no-ops
 	// sharedNew: created here in shared mode (not an O_EXCL lock file:
 	// createEntry) and not published since: metad holds the name with no
 	// content, so its first publish commits before it returns (publish),
@@ -136,8 +147,10 @@ type fileData struct {
 	// an append publish whose response never came (timeout): it may have
 	// committed. It is resent with the SAME request id before anything else,
 	// so metad's idempotency record decides; unkLen = appendBuf bytes it held.
-	unk    *wire2.Req
-	unkLen int
+	// unkFinal: from then on it is not done any more.
+	unk      *wire2.Req
+	unkLen   int
+	unkFinal time.Time
 	// a save whose answer never came, of changes that have their place in the
 	// file: asked for again in the same way (unsure.go)
 	doubt *sentSave
@@ -481,6 +494,9 @@ func (fd *fileData) ensureCurrent() error {
 			return fd.ensureShas()
 		}
 		return nil
+	}
+	if ask, _ := fd.asks(); fd.late && fd.isDirty() && !ask {
+		fd.giveUp()
 	}
 	if fd.have && fd.isDirty() {
 		fd.c.vlogf("ino %d: remote ver %d while dirty on ver %d (local publish will win)", fd.ino, t.Ver, fd.ver)
@@ -1278,7 +1294,7 @@ func (fd *fileData) publish() syscall.Errno {
 }
 
 func (fd *fileData) publishOne() syscall.Errno {
-	if fd.appendOnly || fd.pubRunning {
+	if (fd.appendOnly || fd.pubRunning) && !fd.late {
 		if fd.c.serverAppend(fd.ino) {
 			return fd.appendRounds()
 		}
@@ -1413,6 +1429,7 @@ func (fd *fileData) appendRound() syscall.Errno {
 	var r *wire2.Resp
 	var errno syscall.Errno
 	done, e := c.shared(c.parentOf(fd.ino), fd.ino)
+	at := time.Now()
 	if e == 0 {
 		r, errno = c.call(req)
 		done()
@@ -1432,7 +1449,7 @@ func (fd *fileData) appendRound() syscall.Errno {
 		// fresh id could apply it twice. Resent with the same id before
 		// anything else (resolveUnknown); metad's record decides.
 		cp := req
-		fd.unk, fd.unkLen = &cp, alen
+		fd.unk, fd.unkLen, fd.unkFinal = &cp, alen, c.final(at)
 		c.logf("append ino=%d: outcome unknown (%v, %s); will resend request %d", fd.ino, errno, detail(r), req.ID)
 		return errno
 	case errno == syscall.EFBIG:
@@ -1529,6 +1546,9 @@ func (fd *fileData) publishLocked() syscall.Errno {
 	}
 	if errno := fd.resolveUnknown(); errno != 0 {
 		return errno
+	}
+	if fd.late {
+		return fd.publishLate()
 	}
 	if fd.isDirty() && fd.mergeOK() {
 		errno := fd.publishMerge()
@@ -1896,7 +1916,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		// as for a whole list below: only on the version it was built on,
 		// and on ESTALE our bytes go again onto the other writer's version
 		// (rebase)
-		mergeFull = !fd.appendOnly && !fd.replaces() && fd.have && fd.ver > 0
+		mergeFull = !fd.appendOnly && (fd.late || !fd.replaces()) && fd.have && fd.ver > 0
 	} else {
 		if err := fd.ensureShas(); err != nil {
 			c.logf("publish ino=%d: %v", fd.ino, err)
@@ -2015,7 +2035,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		// writer's version (rebase) and sends a patch, so neither
 		// writer's chunks are lost. A truncating rewrite (O_TRUNC, a
 		// setattr size) still replaces the file: last publish wins.
-		mergeFull = req.BaseRoot == "" && !fd.appendOnly && !fd.replaces() && fd.have && fd.ver > 0
+		mergeFull = req.BaseRoot == "" && !fd.appendOnly && (fd.late || !fd.replaces()) && fd.have && fd.ver > 0
 	}
 	var r *wire2.Resp
 	var errno syscall.Errno
@@ -2023,7 +2043,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 	var handled bool
 	var lerr syscall.Errno
 	base := fd.ver
-	if fd.replaces() && req.BaseRoot == "" { // a patch lies on its base also then
+	if fd.replaces() && req.BaseRoot == "" && !fd.late { // a patch lies on its base also then
 		base = 0
 	}
 	in, handled, lerr = c.leasedPublish(req, base, upload, needs, fd.journalOK) // not handled when multi-linked
@@ -2076,6 +2096,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 		if !fd.appendOnly {
 			fd.nameLock(&req)
 		}
+		at := time.Now()
 		r, errno = c.call(req)
 		done()
 		switch {
@@ -2088,7 +2109,7 @@ func (fd *fileData) publishOnce() syscall.Errno {
 			return fd.forgotten(&req, "a save", r)
 		case fd.appendOnly && unsure(r, errno, false):
 			cp := req
-			fd.unk, fd.unkLen = &cp, len(fd.appendBuf)
+			fd.unk, fd.unkLen, fd.unkFinal = &cp, len(fd.appendBuf), c.final(at)
 			c.logf("publish ino=%d: outcome unknown (%v, %s); will resend request %d", fd.ino, errno, detail(r), req.ID)
 			return errno
 		case unsure(r, errno, false):
@@ -2339,7 +2360,8 @@ func (fd *fileData) forgotten(req *wire2.Req, what string, r *wire2.Resp) syscal
 // what was appended since. ESTALE: it never committed (a committed request
 // would have returned its stored result). Nothing else is done to the file
 // before: a write or a truncate made meanwhile would count as a part of the
-// append, and go when that turns out to be committed. fd.mu held.
+// append, and go when that turns out to be committed. Once the file is closed it is
+// only asked for, and not done now. fd.mu held.
 func (fd *fileData) resolveUnknown() syscall.Errno {
 	if fd.doubt != nil {
 		return fd.resolveSave()
@@ -2352,8 +2374,15 @@ func (fd *fileData) resolveUnknown() syscall.Errno {
 	if e != 0 {
 		return e
 	}
-	r, errno := c.call(*fd.unk)
+	q, ask, at := *fd.unk, fd.writers == 0, time.Now()
+	if ask { // its close has failed: as for a save (unsure.go)
+		q = onlyIfDone(q)
+	}
+	r, errno := c.call(q)
 	done()
+	if !ask {
+		fd.unkFinal = c.final(at)
+	}
 	if forgot(r) {
 		return fd.forgotten(fd.unk, fmt.Sprintf("%d appended bytes", fd.unkLen), r)
 	}
@@ -2366,6 +2395,9 @@ func (fd *fileData) resolveUnknown() syscall.Errno {
 	case syscall.ESTALE, syscall.EFBIG:
 		// never committed (a committed request returns its stored
 		// result): the bytes are still pending and go out again
+		if ask && r != nil && r.Resent && at.Before(fd.unkFinal) {
+			return syscall.ETIMEDOUT // but it may still be
+		}
 		fd.unk = nil
 		return 0
 	case syscall.ENOENT:

@@ -156,8 +156,8 @@ func TestASaveWithoutAnAnswerIsNotDoneTwice(t *testing.T) {
 
 // A save went out and had no answer, its close failed, and nobody has the file open
 // there any more. The save had never arrived. It is not done later by itself: that
-// would undo what the other mount has saved meanwhile. It stays unsaved, until a
-// program there saves the file again.
+// would undo what the other mount has saved meanwhile. It is given up, and the mount
+// reads the other's (lateclose.go).
 func TestASaveOfAClosedFileIsNotDoneLate(t *testing.T) {
 	t.Parallel()
 	for _, tc := range []struct {
@@ -225,8 +225,8 @@ func TestASaveOfAClosedFileIsNotDoneLate(t *testing.T) {
 					t.Fatal("nobody asks what became of it")
 				}
 			}
-			if !starts(a, "here") {
-				t.Error("the mount has dropped what it could not save")
+			if !starts(a, "there") {
+				t.Error("the mount does not read what the other one has saved")
 			}
 			if errno := program(a, "anew"); errno != 0 || !starts(b, "anew") {
 				t.Errorf("the next program's save: %v", errno)
@@ -342,5 +342,109 @@ func TestAnswerToAnEarlierCopyOfASave(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// An append went out and had no answer, its close failed, and nobody has the file
+// open there any more. It had never arrived. The other mount empties the file, and
+// saves that. The append is not done later by itself.
+func TestAnAppendOfAClosedFileIsNotDoneLate(t *testing.T) {
+	t.Parallel()
+	for _, size := range []int{5000, 2<<20 + 5000} {
+		r, _, _ := realPair(t, nil)
+		var tap *callTap
+		a := mkLeases(t, r, "a", false, func(c *Client) {
+			tap = newCallTap(c)
+			c.cfg.ReqTimeout = 600 * time.Millisecond
+		})
+		b := mkLeases(t, r, "b", false)
+		ino := create(t, r, "f")
+		writeAll(t, r, ino, 0, rnd(size))
+		open := func(c *Client) *File {
+			f, errno := c.OpenName(wire2.RootIno, "f", true)
+			if errno != 0 {
+				t.Fatal(errno)
+			}
+			return f
+		}
+		tap.onCall(func(q *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
+			if q.Op == wire2.OPublish || q.Op == wire2.OAppend {
+				q.First.Note(a.knownHead()) // it was sent
+				return nil, syscall.ETIMEDOUT
+			}
+			return send()
+		})
+		f := open(a)
+		if _, err := f.fd.appendWrite([]byte("mine")); err != nil {
+			t.Fatal(err)
+		}
+		if errno := f.Close(); errno != syscall.ETIMEDOUT {
+			t.Fatalf("a close without an answer: %v", errno)
+		}
+		f = open(b)
+		f.Truncate(0)
+		if errno := f.Close(); errno != 0 {
+			t.Fatal(errno)
+		}
+		tap.onCall(func(q *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
+			return send()
+		})
+		for t0 := time.Now(); time.Since(t0) < 2*openPubAfter; time.Sleep(50 * time.Millisecond) {
+			if got := readAll(t, b, "f"); !bytes.Equal(got, nil) {
+				t.Errorf("%d bytes: after %v the emptied file has %q", size, time.Since(t0).Round(100*time.Millisecond), got)
+				break
+			}
+		}
+	}
+}
+
+// The service is still at the append when the mount asks what became of it, and has
+// no record of it yet. It is done after that, and is there once.
+func TestAnAppendOfAClosedFileIsDoneAfterItWasAskedFor(t *testing.T) {
+	t.Parallel()
+	r, _, _ := realPair(t, nil)
+	var tap *callTap
+	a := mkLeases(t, r, "a", false, func(c *Client) {
+		tap = newCallTap(c)
+		c.cfg.ReqTimeout = 600 * time.Millisecond
+	})
+	writeAll(t, r, create(t, r, "f"), 0, []byte("before;"))
+	first, done := (func() (*wire2.Resp, syscall.Errno))(nil), false
+	tap.onCall(func(q *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
+		if q.Op == wire2.OAppend && !done {
+			if first == nil {
+				q.First.Note(a.knownHead()) // it was sent
+				first = send
+			}
+			return nil, syscall.ETIMEDOUT
+		}
+		return send()
+	})
+	open := func(s string) *File {
+		f, errno := a.OpenName(wire2.RootIno, "f", true)
+		if errno != 0 {
+			t.Fatal(errno)
+		}
+		if _, err := f.fd.appendWrite([]byte(s)); err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	f := open("mine;")
+	if errno := f.Close(); errno != syscall.ETIMEDOUT {
+		t.Fatalf("a close without an answer: %v", errno)
+	}
+	if f.fd.askAgain() == 0 {
+		t.Error("the mount takes it for not done")
+	}
+	done = true
+	if _, errno := first(); errno != 0 {
+		t.Fatal(errno)
+	}
+	if errno := open("next;").Close(); errno != 0 {
+		t.Fatal(errno)
+	}
+	if got := readAll(t, r, "f"); string(got) != "before;mine;next;" {
+		t.Errorf("the file has %q", got)
 	}
 }

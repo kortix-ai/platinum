@@ -722,20 +722,13 @@ func fairShareStartup() {
 			live = append(live, tm{v.tapName, v.mac})
 		}
 	}
-	vmsMu.Unlock()
 	// Guests held after a failed startup probe (recovery_pending.go) are still
 	// running and are not in vms[] yet; nothing attaches them later, and the
 	// reset above took their classes, so they are attached here too.
-	held := map[string]bool{}
-	for _, t := range live {
-		held[t.tap] = true
-	}
 	for _, p := range pendingBindings() {
-		if !held[p.tap] {
-			held[p.tap] = true
-			live = append(live, tm{p.tap, p.mac})
-		}
+		live = append(live, tm{p.tap, p.mac})
 	}
+	vmsMu.Unlock()
 	var up []tm
 	for _, t := range live {
 		if linkExists(t.tap) {
