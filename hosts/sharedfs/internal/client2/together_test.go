@@ -350,6 +350,41 @@ func TestSaveOfBothIsDoneAfterItWasAskedFor(t *testing.T) {
 	}
 }
 
+// The close of a program could not save both, and has no answer. The service may
+// still be at it: the next program here waits until it can not be done any more, and
+// both are saved once, before what it writes.
+func TestTheNextProgramWaitsForASaveOfBoth(t *testing.T) {
+	b := newBoth(t, 100<<10)
+	b.write(100, 40)
+	b.append(100)
+	b.tap.onCall(func(q *wire2.Req, send func() (*wire2.Resp, syscall.Errno)) (*wire2.Resp, syscall.Errno) {
+		if q.Tail > 0 {
+			q.First.Note(b.c.knownHead()) // it was sent
+			return nil, syscall.ETIMEDOUT
+		}
+		return send()
+	})
+	if errno := b.fd.publishClose(); errno == 0 {
+		t.Fatal("the answer was not lost")
+	}
+	b.tap.onCall(b.count)
+	until := time.Now().Add(time.Second)
+	b.fd.mu.Lock()
+	b.fd.late = true
+	for _, fl := range b.fd.flights {
+		fl.final = until
+	}
+	b.fd.addOpen()
+	errno := b.fd.addWriter()
+	b.fd.mu.Unlock()
+	if errno != 0 || time.Now().Before(until) {
+		t.Fatalf("the next program opens the file: %v, %v before the save can not be done any more", errno, time.Until(until))
+	}
+	b.write(5, 10)
+	b.append(30)
+	b.saved(1)
+}
+
 // A metad that does not know of it refuses, and the two go one after the other
 // from then on. It may take the place of one that does while both are unsaved.
 func TestSaveOfBothAtAnOlderService(t *testing.T) {
