@@ -1984,6 +1984,22 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/v1/auth/orgs": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["postV1AuthOrgs"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/v1/billing/auto-topup": {
         parameters: {
             query?: never;
@@ -13667,6 +13683,95 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    postV1AuthOrgs: {
+        parameters: {
+            query?: never;
+            header?: {
+                /** @description Send a create whose answer was lost again with the same key and body: it answers the organization the first one made, never a second one. With another body it is refused (409 idempotency_key_reused). */
+                "Idempotency-Key"?: string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: {
+            content: {
+                "application/json": {
+                    name: string;
+                    /** @description Ask for one API key of the new organization, with the * scope. Left out, no key is made. */
+                    api_key?: {
+                        name: string;
+                        /**
+                         * Format: date-time
+                         * @description Never later than the expiry of the key making this call. Left out, it is that expiry, or none when that key never expires.
+                         */
+                        expires_at?: string | null;
+                    };
+                };
+            };
+        };
+        responses: {
+            /** @description OK */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": {
+                        id: string;
+                        name: string;
+                        slug: string;
+                        /** @description `owner`. In a repeat, your role there now. */
+                        my_role: string;
+                        /** @description Only when the request asked for it. */
+                        api_key?: {
+                            id: string;
+                            name: string;
+                            prefix: string;
+                            /** @description A pt_live_ key, shown once: null in the answer to a repeat (`Idempotency-Key`), which has the ids of the first create and makes nothing. */
+                            token: string | null;
+                            scopes: string[];
+                            /** Format: date-time */
+                            expiresAt: string | null;
+                        };
+                    };
+                };
+            };
+            /** @description Unauthorized */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description OK */
+            403: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
+            };
+            /** @description OK */
+            410: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["ApiError"];
+                };
             };
         };
     };

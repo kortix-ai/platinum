@@ -28,6 +28,7 @@ import { bauthMember, bauthOrganization, bauthUser, bauthInvitation, bauthSessio
 import { eq, and, desc, isNull, sql, getTableColumns } from 'drizzle-orm';
 import { ulid } from 'ulid';
 import { sha256Hex, b32 } from '../crypto';
+import { idemKeyInvalid, IDEM_KEY_MAX, IDEM_KEY_MIN, sha256hex } from '../idempotency';
 import type { AuthCtx } from '../auth';
 import { refuseOAuth, refuseScopedKey } from './_helpers';
 import { normalizeScopes, SCOPE_RESOURCES, SCOPE_PRESETS } from '../scopes';
@@ -144,6 +145,60 @@ export const INVITE_ID_SHAPE = /^inv_[A-Za-z0-9]{1,124}$/;
 
 /** A better-auth role string ('admin', or a comma list) names `role`. */
 const hasRole = (roles: unknown, role: string) => String(roles ?? '').split(',').map((r) => r.trim()).includes(role);
+
+/** The response refusing this caller any new API key, or null. Every route that mints one asks here. */
+async function mintRefusal(c: any): Promise<Response | null> {
+  { const no = refuseOAuth(c, 'minting an API key'); if (no) return no; }
+  const auth: AuthCtx = c.get('auth');
+  // An impersonation is a bounded look at a user's account, never a way to
+  // leave a lasting credential behind as them (review 2026-11-16).
+  if (auth.impersonatedBy) {
+    return c.json({ error: 'an impersonation session cannot mint API keys', code: 'impersonated_session' }, 403);
+  }
+  // A short-lived key from a CI token must not mint a key that outlives it.
+  if (await isOidcMintedKey(auth.apiKeyId)) {
+    return c.json({ error: 'a key minted by an OIDC exchange cannot mint API keys', code: 'oidc_key_forbidden' }, 403);
+  }
+  return null;
+}
+
+/** Optional expiry of a key — ISO 8601 date/datetime, or null for "never". */
+const KEY_EXPIRES_AT = z.string().datetime({ offset: true }).nullable().optional();
+
+/** `expires_at` as a Date (null: never), or the 400. Must be in the future (a past date would mint a dead key). */
+function parseKeyExpiry(raw: string | null | undefined): Date | null | { error: string; code: string } {
+  if (!raw) return null;
+  const at = new Date(raw);
+  if (isNaN(at.getTime())) return { error: 'expires_at is not a valid date', code: 'bad_request' };
+  if (at.getTime() <= Date.now()) return { error: 'expires_at must be in the future', code: 'bad_request' };
+  return at;
+}
+
+/**
+ * The ids an `Idempotency-Key` gives the org a user makes and that org's key: a hash of the user and the key, so a
+ * repeat finds the first create by primary key. Nothing is stored for it, so there is no record to expire either.
+ * A user's ids are their own: nobody else can name them, or learn from one that it is taken.
+ */
+function repeatableIds(userId: string, key: string): { org: string; apiKey: string } {
+  const digest = sha256hex(`org-create\0${userId}\0${key}`).slice(0, 32);
+  return { org: `org_${digest}`, apiKey: `key_${digest}` };
+}
+
+type NewApiKey = { id?: string; orgId: string; userId: string | null; name: string; scopes: string[]; expiresAt: Date | null };
+
+/** Make a key inside the caller's transaction, and the body that hands it over. Only its hash is
+ *  stored, so the token in this body is the one copy: it is returned exactly once. */
+async function insertApiKey(tx: any, k: NewApiKey) {
+  // Token shape: pt_live_<8-char-prefix>_<32-char-secret>
+  const id = k.id ?? `key_${ulid()}`;
+  const prefix = `pt_live_${b32(8).toLowerCase()}`;
+  const token = `${prefix}_${b32(32).toLowerCase()}`;
+  await tx.insert(apiKeys).values({
+    id, orgId: k.orgId, userId: k.userId,
+    prefix, hash: await sha256Hex(token), scopes: k.scopes, name: k.name, expiresAt: k.expiresAt,
+  });
+  return { id, name: k.name, prefix, token, scopes: k.scopes, expiresAt: k.expiresAt?.toISOString() ?? null };
+}
 
 export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
@@ -478,8 +533,36 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     { const no = refuseOAuth(c as any, 'creating an organization'); if (no) return no; }
     const auth = c.get('auth');
     if (!auth.userId) return c.json({ error: 'user-scoped tokens only' }, 403);
-    const body = z.object({ name: z.string().min(2).max(80) }).parse(await c.req.json());
-    const id = `org_${ulid()}`;
+    const body = z.object({
+      name: z.string().min(2).max(80),
+      // Only when asked for: one full-access key of the new org, for the caller.
+      // POST /api-keys mints in the caller's own org, so a caller with no
+      // browser could make an org and then not act in it.
+      api_key: z.object({ name: z.string().min(1).max(120), expires_at: KEY_EXPIRES_AT }).optional(),
+    }).parse(await c.req.json());
+    // A create whose answer was lost can be sent again with the same key: it
+    // finds the first org instead of making a second one, with a second key.
+    const idemKey = c.req.header('idempotency-key')?.trim() || null;
+    if (idemKey && idemKeyInvalid(idemKey)) {
+      return c.json({ error: `Idempotency-Key must be ${IDEM_KEY_MIN}-${IDEM_KEY_MAX} characters`, code: 'idempotency_key_invalid' }, 400);
+    }
+    const repeat = idemKey ? repeatableIds(auth.userId, idemKey) : null;
+    const wantsKey = body.api_key;
+    let keyExpiry: Date | null = null;
+    if (wantsKey) {
+      const no = await mintRefusal(c) ?? refuseScopedKey(c as any, 'getting a key for a new organization');
+      if (no) return no;
+      // This path is open to a suspended or deleted org (writeGatePolicy.ts), so
+      // its people can move on. Minting a key is not, so it is refused here.
+      if (await getOrgSuspension(auth.orgId)) return suspendedResponse(c, auth.orgId);
+      if (await isOrgTombstoned(auth.orgId)) {
+        return c.json({ error: 'this organization has been deleted', code: 'organization_deleted' }, 410);
+      }
+      const at = parseKeyExpiry(wantsKey.expires_at);
+      if (at && 'error' in at) return c.json(at, 400);
+      keyExpiry = at;
+    }
+    const id = repeat?.org ?? `org_${ulid()}`;
     const slug = body.name.toLowerCase().replace(/[^a-z0-9-]+/g, '-').slice(0, 32) + '-' + ulid().slice(-6).toLowerCase();
     // Per-user ceiling on LIVE owned orgs. Platform admins are exempt, matching
     // every other limit gate in the product (spec caps, credit gate, spend gate).
@@ -492,18 +575,68 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // invariant is per-user; it does not contend with the per-ORG spend-cap lock.
     const cap = cfgNumber(K.MAX_ORGS_PER_USER);
     const exempt = auth.role === 'admin';
-    const overCap = await dbGlobal.transaction(async (tx) => {
+    const made = await dbGlobal.transaction(async (tx) => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'org-create:' + auth.userId}))`);
+      // The new key never outlives the key that asked for it. That key is read
+      // here, not from the cached auth row, and locked against a revoke: one
+      // that committed first is seen, and one that comes later waits.
+      if (wantsKey && auth.apiKeyId) {
+        const [own] = await tx.select({ expiresAt: apiKeys.expiresAt, revokedAt: apiKeys.revokedAt })
+          .from(apiKeys).where(eq(apiKeys.id, auth.apiKeyId)).for('share');
+        if (!own || own.revokedAt || (own.expiresAt && own.expiresAt.getTime() <= Date.now())) return { refused: 'caller_gone' as const };
+        if (own.expiresAt) {
+          if (wantsKey.expires_at === undefined) keyExpiry = own.expiresAt;
+          else if (!keyExpiry || keyExpiry.getTime() > own.expiresAt.getTime()) return { refused: own.expiresAt };
+        }
+      }
+      // Before the cap, which the first create may have filled.
+      if (repeat) {
+        const [org] = await tx.select({ name: bauthOrganization.name, slug: bauthOrganization.slug, role: bauthMember.role, deleted: orgTombstones.orgId })
+          .from(bauthOrganization)
+          .leftJoin(bauthMember, and(eq(bauthMember.organizationId, bauthOrganization.id), eq(bauthMember.userId, auth.userId!)))
+          .leftJoin(orgTombstones, eq(orgTombstones.orgId, bauthOrganization.id))
+          .where(eq(bauthOrganization.id, repeat.org)).limit(1);
+        if (org) {
+          const [key] = await tx.select({ id: apiKeys.id, name: apiKeys.name, prefix: apiKeys.prefix, scopes: apiKeys.scopes, expiresAt: apiKeys.expiresAt })
+            .from(apiKeys).where(and(eq(apiKeys.id, repeat.apiKey), eq(apiKeys.orgId, repeat.org)));
+          return { repeated: { org, key } };
+        }
+      }
       if (!exempt) {
         const owned = await ownedOrgCount(auth.userId!, tx as any);
-        if (owned >= cap) return { owned, cap };
+        if (owned >= cap) return { overCap: { owned, cap } };
       }
       await tx.insert(bauthOrganization).values({ id, name: body.name, slug });
       await tx.insert(bauthMember).values({
         id: `mem_${ulid()}`, organizationId: id, userId: auth.userId!, role: 'owner',
       });
-      return null;
+      // '*' is what the caller holds too (refuseScopedKey above).
+      return {
+        key: wantsKey
+          ? await insertApiKey(tx, { id: repeat?.apiKey, orgId: id, userId: auth.userId!, name: wantsKey.name, scopes: ['*'], expiresAt: keyExpiry })
+          : undefined,
+      };
     });
+    if (made.repeated) {
+      const { org, key } = made.repeated;
+      // Renamed since, left, deleted, or asked for differently: not a repeat this can answer.
+      if (org.name !== body.name || org.deleted || !org.role || !key !== !wantsKey) {
+        return c.json({ error: 'this Idempotency-Key already made an organization; use a new key to make another', code: 'idempotency_key_reused', org_id: id }, 409);
+      }
+      return c.json({
+        id, name: org.name, slug: org.slug, my_role: org.role,
+        // Only the token's hash is stored, so a repeat cannot hand it over again.
+        ...(key ? { api_key: { ...key, token: null, expiresAt: key.expiresAt?.toISOString() ?? null } } : {}),
+      });
+    }
+    if (made.refused === 'caller_gone') return c.json({ error: 'this API key is revoked or expired', code: 'unauthorized' }, 401);
+    if (made.refused) {
+      return c.json({
+        error: `the new key cannot outlive the key making this call, which expires at ${made.refused.toISOString()}`,
+        code: 'expiry_exceeds_caller', max_expires_at: made.refused.toISOString(),
+      }, 403);
+    }
+    const overCap = made.overCap;
     if (overCap) {
       return c.json({
         error: `You can have up to ${overCap.cap} organizations. Delete one to create another.`,
@@ -522,14 +655,22 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // double-logging the POST.
     (c as any).set('audited', true);
     const a = ctxActor(c);
-    await auditRaw({
-      orgId: id, apiKeyId: a.apiKeyId, action: 'org.create',
-      resourceType: 'org', resourceId: id,
-      actorUserId: a.actorUserId, actorType: a.actorType, status: 'ok',
+    const by = {
+      orgId: id, apiKeyId: a.apiKeyId, actorUserId: a.actorUserId, actorType: a.actorType, status: 'ok' as const,
       source: a.source, ip: a.ip,
+    };
+    await auditRaw({
+      ...by, action: 'org.create', resourceType: 'org', resourceId: id,
       metadata: { name: body.name, ...(a.impersonatedBy ? { impersonated_by: a.impersonatedBy } : {}) },
     }, { sync: true });
-    return c.json({ id, name: body.name, slug, my_role: 'owner' });
+    const org = { id, name: body.name, slug, my_role: 'owner' };
+    if (!made.key) return c.json(org);
+    // The row every other mint writes: committed before the key is handed over.
+    await auditRaw({
+      ...by, action: 'apikey.created', resourceType: 'apikey', resourceId: made.key.id,
+      metadata: { name: made.key.name, scopes: made.key.scopes, expiresAt: made.key.expiresAt },
+    }, { sync: true });
+    return c.json({ ...org, api_key: made.key });
   })
 
   // Rename the caller's own org. The dashboard renames through better-auth's
@@ -1393,30 +1534,15 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   })
 
   .post('/api-keys', async (c) => {
-    { const no = refuseOAuth(c as any, 'minting an API key'); if (no) return no; }
+    { const no = await mintRefusal(c); if (no) return no; }
     const auth = c.get('auth');
-    // An impersonation is a bounded look at a user's account, never a way to
-    // leave a lasting credential behind as them (review 2026-11-16).
-    if (auth.impersonatedBy) {
-      return c.json({ error: 'an impersonation session cannot mint API keys', code: 'impersonated_session' }, 403);
-    }
-    // A short-lived key from a CI token must not mint a key that outlives it.
-    if (await isOidcMintedKey(auth.apiKeyId)) {
-      return c.json({ error: 'a key minted by an OIDC exchange cannot mint API keys', code: 'oidc_key_forbidden' }, 403);
-    }
     const body = z.object({
       name:   z.string().min(1).max(120),
       scopes: z.array(z.string()).default(['*']),
-      // Optional expiry — ISO 8601 date/datetime, or null for "never". Must be
-      // in the future (a past date would mint a dead key).
-      expires_at: z.string().datetime({ offset: true }).nullable().optional(),
+      expires_at: KEY_EXPIRES_AT,
     }).parse(await c.req.json());
-    let expiresAt: Date | null = null;
-    if (body.expires_at) {
-      expiresAt = new Date(body.expires_at);
-      if (isNaN(expiresAt.getTime())) return c.json({ error: 'expires_at is not a valid date', code: 'bad_request' }, 400);
-      if (expiresAt.getTime() <= Date.now()) return c.json({ error: 'expires_at must be in the future', code: 'bad_request' }, 400);
-    }
+    const expiresAt = parseKeyExpiry(body.expires_at);
+    if (expiresAt && 'error' in expiresAt) return c.json(expiresAt, 400);
     // Validate + canonicalize the resource scopes FIRST, THEN gate on the
     // canonical result. The order is load-bearing: normalizeScopes() lowercases
     // and trims, so gating on the RAW body (e.g. "HOST:*", " host:*", "Host")
@@ -1453,18 +1579,11 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     if (wantsPrivileged && !isBareSuperAdmin) {
       return c.json({ error: 'privileged scopes (host:*) cannot be minted via this endpoint', code: 'scope_forbidden' }, 403);
     }
-    // Token shape: pt_live_<8-char-prefix>_<32-char-secret>
-    const id = `key_${ulid()}`;
-    const pub = b32(8).toLowerCase();
-    const sec = b32(32).toLowerCase();
-    const token = `pt_live_${pub}_${sec}`;
-    const prefix = `pt_live_${pub}`;
-    const hash = await sha256Hex(token);
     // Per-org ceiling on LIVE keys (not revoked, not expired), counted and
     // inserted in ONE transaction under a per-org advisory lock, as POST /orgs
     // does, so two concurrent mints cannot both see room under the cap.
     const keyCap = apiKeysPerOrgMax();
-    const overKeyCap = await dbGlobal.transaction(async (tx) => {
+    const minted = await dbGlobal.transaction(async (tx) => {
       await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtext(${'apikey-create:' + auth.orgId}))`);
       const live = await tx.execute(sql`
         SELECT count(*)::int AS n FROM api_keys
@@ -1477,29 +1596,25 @@ export const authRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
            AND oidc_trust_id IS NULL`);
       const used = Number((live as any[])[0]?.n ?? 0);
       if (used >= keyCap) return { used };
-      await tx.insert(apiKeys).values({
-        id, orgId: auth.orgId, userId: auth.userId ?? null,
-        prefix, hash, scopes, name: body.name, expiresAt,
-      });
-      return null;
+      return { key: await insertApiKey(tx, { orgId: auth.orgId, userId: auth.userId ?? null, name: body.name, scopes, expiresAt }) };
     });
-    if (overKeyCap) {
+    if (!minted.key) {
       return c.json({
-        error: `This organization has ${overKeyCap.used} live API keys, the most it may hold (${keyCap}). Revoke one to mint another.`,
+        error: `This organization has ${minted.used} live API keys, the most it may hold (${keyCap}). Revoke one to mint another.`,
         code: 'api_key_limit',
         limit: keyCap,
-        used: overKeyCap.used,
+        used: minted.used,
       }, 409);
     }
     // Audit credential MINT — who created which key with which scopes. The most
     // sensitive self-service action (a key is a bearer credential); committed
     // before the response (sync) so issuance can never outrun its trail.
     await audit(c, 'apikey.created', {
-      resourceType: 'apikey', resourceId: id, sync: true,
+      resourceType: 'apikey', resourceId: minted.key.id, sync: true,
       metadata: { name: body.name, scopes, expiresAt: expiresAt?.toISOString() ?? null },
     });
     // Returned exactly once — caller must save it.
-    return c.json({ id, name: body.name, prefix, token, scopes, expiresAt: expiresAt?.toISOString() ?? null });
+    return c.json(minted.key);
   })
 
   .delete('/api-keys/:id', async (c) => {

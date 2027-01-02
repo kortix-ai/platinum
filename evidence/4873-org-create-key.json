@@ -1,0 +1,62 @@
+{
+  "schema": "platinum.feature-evidence/v1",
+  "feature": "org-create-key",
+  "pr": 4873,
+  "commit": "fefafa96d14de53f7a665519dd6bbc86a9fede26",
+  "claim": "Creating an organization can return 1 key for it, once; pt org create saves it as a profile, and a repeat with the same Idempotency-Key makes no second organization.",
+  "metrics": [
+    {
+      "name": "organizations made by one create sent 8 times at once with the same Idempotency-Key",
+      "unit": "organizations",
+      "before": 4,
+      "after": 1,
+      "n": 1,
+      "where": "local",
+      "source": "cd apps/api && bun test src/auth.orgcreatekey.int.test.ts, 'eight at once make one org and one key'. Before: the same test with main's auth.ts, where 4 of the 8 sends answered 200, each with an organization of its own, and 4 answered 409"
+    },
+    {
+      "name": "keys kept of 120 written by 6 processes at once to one credentials file",
+      "unit": "keys",
+      "after": 120,
+      "n": 1,
+      "where": "local",
+      "source": "cd packages/cli && bun test test/org.test.ts, 'a stored key is never lost to another pt'"
+    }
+  ],
+  "tests": [
+    {
+      "id": "apps/api/src/auth.orgcreatekey.int.test.ts (19 tests)",
+      "kind": "integration",
+      "command": "cd apps/api && bun test src/auth.orgcreatekey.int.test.ts: 19 pass",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "With main's auth.ts 16 of the 19 fail: no key comes back, a create that must be refused is answered 200, and a repeat makes another organization. The 3 that pass check what stays as it was"
+    },
+    {
+      "id": "packages/cli/test: org, profile-key, login-org, login-exit",
+      "kind": "unit",
+      "command": "cd packages/cli && bun test, one file at a time: 19, 17, 5 and 1 pass",
+      "result": "pass",
+      "fails_without_change": false
+    }
+  ],
+  "eval": [
+    {
+      "kind": "ci",
+      "commit": "fefafa96d14de53f7a665519dd6bbc86a9fede26",
+      "result": "pass",
+      "detail": "Organization key 19, organization rename 16, one read per key 4, openapi 17 pass; API and CLI typecheck clean",
+      "source": "one bun process per file on a build machine, against a throwaway postgres:17 migrated with db:migrate and migrations/*.sql"
+    }
+  ],
+  "not_measured": [
+    {
+      "what": "dynamic test of the create with a key on a deployed API",
+      "why": "No giga check yet: whether an API key may do this is an open question, and the PR is a draft until it is answered"
+    }
+  ],
+  "rollback": "Revert the PR. No migration. Keys already handed out stay valid until they are revoked.",
+  "links": [
+    "https://github.com/kortix-ai/platinum/pull/4873"
+  ]
+}

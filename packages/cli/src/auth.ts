@@ -8,7 +8,7 @@
 // wins over the stored key, so CI never touches disk. The one exception: a
 // profile named with --profile that has a different key of its own is refused,
 // not overruled (refuseOtherKey in context.ts).
-import { readFileSync, writeFileSync, mkdirSync, chmodSync } from 'node:fs';
+import { chmodSync, closeSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, rmSync, writeFileSync } from 'node:fs';
 import { configDir, credentialsPath } from './config';
 import { CliError } from './context';
 
@@ -27,13 +27,34 @@ function readLines(): string[] {
       'make the file readable, or move it away yourself; every profile then has to sign in again');
   }
 }
-/** Writes the file with this profile's line replaced, or gone when there is no token. Every other line stays as it is. */
+const sleep = (ms: number) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+/** Runs `fn` while no other `pt` changes the file. The lock is held for a read and a write, so one still there after
+ *  seconds is of a `pt` that was killed. It is named, not taken: two that both took it would be two without one. */
+function locked<T>(fn: () => T): T {
+  const lock = `${credentialsPath()}.lock`, until = Date.now() + 5_000;
+  mkdirSync(configDir(), { recursive: true });
+  for (;;) {
+    try { closeSync(openSync(lock, 'wx', 0o600)); break; } catch (e) {
+      if ((e as NodeJS.ErrnoException).code !== 'EEXIST') throw e;
+      if (Date.now() > until) throw new CliError(`the stored keys are in use by another pt: ${lock}`, 'if no other pt is running, delete that file');
+      sleep(20);
+    }
+  }
+  try { return fn(); } finally { rmSync(lock, { force: true }); }
+}
+/** Writes the file with this profile's line replaced, or gone when there is no token. Every other line stays as it is.
+ *  The new file takes the old one's place whole: a `pt` that is stopped here, or reads meanwhile, has one or the other. */
 function writeKey(profile: string, token?: string): void {
   const lines = readLines().filter((l) => l.trim() && readLine(l)?.[0] !== profile);
   if (token !== undefined) lines.push(`${profile} = ${token}`);
-  mkdirSync(configDir(), { recursive: true });
-  writeFileSync(credentialsPath(), lines.join('\n') + '\n', { mode: 0o600 });
-  try { chmodSync(credentialsPath(), 0o600); } catch { /* windows */ }
+  let file = credentialsPath();
+  try { file = realpathSync(file); } catch { /* not there yet */ }   // a link stays a link
+  const part = `${file}.${process.pid}.part`;
+  try {
+    writeFileSync(part, lines.join('\n') + '\n', { mode: 0o600 });
+    try { chmodSync(part, 0o600); } catch { /* windows */ }
+    renameSync(part, file);
+  } catch (e) { rmSync(part, { force: true }); throw e; }
 }
 /** Fails when a key for this profile could not be stored: the stored keys cannot be read, or the name would not be read back.
  *  For a command that makes or asks for a key, before it does. */
@@ -59,12 +80,23 @@ export const getToken = (profile: string): string | undefined => envToken()?.tok
 // the key lives (discoverable, greppable, deletable — no hidden OS store).
 export function setToken(profile: string, token: string): string {
   checkStoredKeys(profile);
-  writeKey(profile, token);
+  locked(() => writeKey(profile, token));
+  return credentialsPath();
+}
+
+/** setToken for a profile that must have no key yet, and `settings` with it. Looked at under the lock: of two at once, one is refused. */
+export function setNewToken(profile: string, token: string, settings: () => void): string {
+  checkStoredKeys(profile);
+  locked(() => {
+    if (storedToken(profile)) throw new CliError(`profile "${profile}" has a key by now`);
+    writeKey(profile, token);
+    settings();
+  });
   return credentialsPath();
 }
 
 export function deleteToken(profile: string): void {
-  if (storedToken(profile)) writeKey(profile);
+  if (storedToken(profile)) locked(() => writeKey(profile));
 }
 
 export function tokenSource(): 'env' | 'store' {
