@@ -15,13 +15,20 @@ export async function listenUnix(path: string, bind: (path: string) => Listener)
   let at = path, listener: Listener;
   for (let tries = 1; ; tries++) {
     try { listener = bind(at = path); break; } catch (e: any) {
-      if (e?.code !== 'EADDRINUSE' || !(await refusesConnections(path))) throw e;
+      if (e?.code !== 'EADDRINUSE') throw e;
+      const there = await whoIsAt(path);
+      if (there === 'somebody') throw e;
+      // Its process took it away since: it stopped while this one started. The path is free, or the next one's.
+      if (there === 'nobody') {
+        if (tries === TRIES) throw e;
+        continue;
+      }
       // Listen under a name of its own, look who else is there, then take the leftover's place in one step. In this
       // order: of two that start at once, at least one sees the other and steps back.
       at = `${path}.${crypto.randomUUID().slice(0, 8)}`;
       listener = bind(at);
       if (!somebodyElseHas(path, at)) {
-        renameSync(at, path);
+        try { renameSync(at, path); } catch (failed) { listener.stop(true); throw failed; }
         console.log(`[edge] replaced ${path}: the process that listened there is gone`);
         break;
       }
@@ -42,16 +49,22 @@ export async function listenUnix(path: string, bind: (path: string) => Listener)
   };
 }
 
-/** Whether `path` is a socket that takes no connections. */
-async function refusesConnections(path: string): Promise<boolean> {
-  if (!lstatSync(path, { throwIfNoEntry: false })?.isSocket()) return false;
-  return Bun.connect({ unix: path, socket: { data() {} } }).then((s) => { s.end(); return false; }, (e) => e?.code === 'ECONNREFUSED');
+/** What is at `path`: nothing, a socket that takes no connections (a leftover, perhaps), or anything else. */
+async function whoIsAt(path: string): Promise<'nobody' | 'leftover' | 'somebody'> {
+  const file = lstatSync(path, { throwIfNoEntry: false });
+  if (!file) return 'nobody';
+  if (!file.isSocket()) return 'somebody';
+  return Bun.connect({ unix: path, socket: { data() {} } }).then((s) => { s.end(); return 'somebody'; },
+    (e) => e?.code === 'ECONNREFUSED' ? 'leftover' : e?.code === 'ENOENT' ? 'nobody' : 'somebody');
 }
 
-/** Whether some process has a socket open at `path`, or at a name that begins with it, `me` aside. Where the kernel's
- *  list cannot be read, somebody may. */
+/** Whether some process has a socket open at `path`, or at a name of its own beside it (listenUnix), `me` aside. Where
+ *  the kernel's list cannot be read, somebody may. */
 function somebodyElseHas(path: string, me: string): boolean {
-  try { return readFileSync('/proc/net/unix', 'utf8').split('\n').some((l) => l.includes(` ${path}`) && !l.endsWith(` ${me}`)); } catch { return true; }
+  try { return readFileSync('/proc/net/unix', 'utf8').split('\n').some((l) => {
+    const at = l.indexOf(` ${path}`);
+    return at >= 0 && /^(\.[0-9a-f]{8})?$/.test(l.slice(at + 1 + path.length)) && !l.endsWith(` ${me}`);
+  }); } catch { return true; }
 }
 
 const inodeOf = (path: string): number | undefined => lstatSync(path, { throwIfNoEntry: false })?.ino;

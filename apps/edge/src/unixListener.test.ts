@@ -1,7 +1,7 @@
 // The file of a unix listener (unixListener.ts): one that a process left behind is replaced, no other is ever touched.
 // Linux only where a second process has the path, as the edge's hosts are: who has a socket open is read from /proc.
 import { test, expect, afterAll } from 'bun:test';
-import { mkdtempSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, unlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { listenUnix } from './unixListener';
 
@@ -100,6 +100,36 @@ onLinux('two replace the leftover at once and each sees the other: one of them l
   expect(['a', 'b']).toContain(await ask(path));
   expect(files(path)).toEqual(['c.sock']);
 }, 20_000);
+
+test('the one that listened there stops just as this one starts: its path is taken over at once', async () => {
+  const path = newPath(), old = serve('old')(path);
+  let binds = 0;
+  const listener = await listenUnix(path, (unix) => {
+    binds++;
+    try { return serve('me')(unix); } catch (e) { old.stop(true); throw e; }   // gone before anybody can look
+  });
+  expect([binds, await ask(path), files(path)]).toEqual([2, 'me', ['c.sock']]);
+  listener.stop(true);
+});
+
+onLinux('a socket whose name only begins like this one is somebody else\'s: the leftover is replaced', async () => {
+  const path = await leftover();
+  await otherAt(`${path}-metrics`);
+  const listener = await listenUnix(path, serve('me'));
+  expect(await ask(path)).toBe('me');
+  listener.stop(true);
+});
+
+onLinux('the leftover\'s place cannot be taken: nothing of this one stays behind', async () => {
+  const path = await leftover();
+  await expect(listenUnix(path, (unix) => {
+    const server = serve('me')(unix);
+    unlinkSync(path);
+    mkdirSync(path);   // which no file can be moved onto
+    return server;
+  })).rejects.toThrow();
+  expect(files(path)).toEqual(['c.sock']);
+});
 
 test('a file that is no socket stays', async () => {
   const path = newPath();
