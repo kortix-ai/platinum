@@ -244,15 +244,20 @@ export class Rig {
     if (says) return refuse(says, says.startsWith('upstream-') ? 502 : 404);
     const state = hint.state ?? 'running';
     this.hints.push({ sandboxId: hint.id, state, autoResume: hint.autoResume, activity: req.headers.get('x-pt-activity') });
+    const [s] = await this.pg`SELECT env_vars, host_id FROM sandboxes WHERE id = ${hint.id}`;
+    if (this.dark.has(s?.host_id)) return refuse('upstream-unreachable', 502);
     if (state !== 'running') {
       // As the host edge does (apps/edge/src/previewGate.ts, autoResume.ts): a
-      // stopped VM whose hint allows it is woken by the control plane's /resume.
-      if (hint.autoResume === false || !['stopped', 'archived'].includes(state)) return refuse('sandbox-not-running', 503);
-      if ((await this.resume(hint.id)).status >= 400) return refuse('not-running');
-      await this.until('the VM to wake', async () => (await this.pg`SELECT state FROM sandboxes WHERE id = ${hint.id}`)[0]?.state === 'running');
+      // stopped VM whose hint allows it is woken by the control plane's /resume,
+      // and one that is starting is waited for. It sees its own host's VMs only.
+      if (hint.autoResume === false || !['stopped', 'archived', 'starting'].includes(state)) return refuse('sandbox-not-running', 503);
+      if (state !== 'starting' && (await this.resume(hint.id, s?.host_id)).status >= 400) return refuse('not-running');
+      const now = await this.until('the VM to wake', async () => {
+        const r = await this.asEdge('GET', `/${hint.id}`, s?.host_id);
+        return (r.status !== 200 || r.body.state === 'running') && r;
+      });
+      if (now.status !== 200) return refuse('not-running');
     }
-    const [s] = await this.pg`SELECT env_vars, state, host_id FROM sandboxes WHERE id = ${hint.id}`;
-    if (this.dark.has(s?.host_id)) return refuse('upstream-unreachable', 502);
     const plan = this.answers.get(String((s?.env_vars as any)?.RELEASE ?? '')) ?? this.answers.get('*') ?? {};
     if (plan.down || (plan.on && plan.on !== parsed.port)) return refuse('upstream-unreachable', 502);
     if (plan.hang) await Bun.sleep(30_000);
@@ -271,10 +276,10 @@ export class Rig {
     return loopback(sandboxesRoute, { orgId: this.org, role: 'org', apiKeyId: null, orgRole: 'owner', scopes: ['*'] } as any, method, path, { body });
   }
   /** A call to /v1/sandboxes as the edge makes it, with its host's key. */
-  async asEdge(method: string, path: string): Promise<{ status: number; body: any }> {
+  async asEdge(method: string, path: string, host = this.host): Promise<{ status: number; body: any }> {
     const { sandboxesRoute } = await import('../api/sandboxes');
     const { loopback } = await import('./loopback');
-    return loopback(sandboxesRoute, { role: 'host', hostId: this.host, orgId: 'org_admin', apiKeyId: 'key_rig' } as any, method, path);
+    return loopback(sandboxesRoute, { role: 'host', hostId: host, orgId: 'org_admin', apiKeyId: 'key_rig' } as any, method, path);
   }
   /** Run `during` while something this process does waits for `table`, then let it go on. Answers what `work` did. */
   async whileWaitingFor<T>(table: string, work: () => Promise<T>, during: () => Promise<void>): Promise<T> {
@@ -290,8 +295,8 @@ export class Rig {
     } finally { await held`ROLLBACK`.catch(() => {}); held.release(); }
   }
   /** The edge's POST /v1/sandboxes/:id/resume. */
-  async resume(id: string): Promise<{ status: number; body: any }> {
-    const r = await this.asEdge('POST', `/${id}/resume`);
+  async resume(id: string, host?: string): Promise<{ status: number; body: any }> {
+    const r = await this.asEdge('POST', `/${id}/resume`, host);
     this.wakes.push({ sandboxId: id, status: r.status, code: r.body?.code ?? null });
     return r;
   }
@@ -345,7 +350,7 @@ export class Rig {
     const { appHost } = await import('../appDomain');
     const headers = new Headers(init.headers);
     headers.set('host', appHost(slug));
-    return proxySandboxRequest(new Request(`http://${appHost(slug)}${path}`, { ...init, headers }));
+    return proxySandboxRequest(new Request(`http://${appHost(slug)}${path}`, { ...init, headers }), init.signal ?? undefined);
   }
   async until<T>(what: string, look: () => Promise<T | false | null | undefined>, ms = 45_000): Promise<T> {
     const by = Date.now() + ms;
@@ -377,7 +382,7 @@ export async function serveAppSockets() {
       const headers = new Headers(req.headers);
       const host = slug.includes('.') ? slug : appHost(slug); // or a custom domain
       headers.set('host', host);
-      const r = await p.resolveSandboxWebSocketUpgrade(new Request(`http://${host}/ws`, { headers }));
+      const r = await p.resolveSandboxWebSocketUpgrade(new Request(`http://${host}/ws`, { headers }), undefined, req.signal);
       if (r.kind === 'response') return r.response;
       const up = await p.prepareSandboxProxyUpstream(r.data);
       if (!up.ok) { r.data.release?.(); return up.response; }

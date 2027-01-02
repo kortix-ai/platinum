@@ -47,6 +47,8 @@ const offered: any[] = [];
 mock.module('./telemetry/store', () => ({ telemetryOn: () => on }));
 mock.module('./telemetry/client', () => ({ markLost: () => true, offer: (kind: string, rows: any[]) => { if (kind === 'requests') offered.push(...rows); return rows.length; } }));
 
+let wake: () => boolean, asked: number;
+mock.module('./apps/wakeElsewhere', () => ({ wakeElsewhere: async () => { if (++asked > 3) throw new Error('asked again and again'); routeCache.clear(); return wake(); } }));
 const { __setTcpConnectForTests, proxySandboxRequest } = await import('./sandboxProxy');
 const { flushRequestCounts, requestCountsHeld } = await import('./telemetry/requests');
 const { routeCache } = await import('./previewRouteCache');
@@ -105,6 +107,24 @@ test('a visit that finds the app asleep is a wake', async () => {
   row = { state: 'stopped', app_sleep: 5 };
   await visit();
   expect(await short()).toEqual([['wake', 'app', 200, 1]]);
+});
+
+test('so it is when the app has to be woken on another host, and that is asked for once', async () => {
+  const runs = () => { row = { app_sleep: 5 }; return true; };
+  for (const [what, status, by] of [[() => false, 503, 'platform'], [() => true, 503, 'platform'], [runs, 200, 'app']] as const) {
+    row = { state: 'stopped', app_sleep: 5, host_unavailable: true };
+    [wake, asked] = [what, 0];
+    __forgetShunnedForTests();
+    expect([await visit(), asked]).toEqual([status, 1]);
+    expect(await short()).toEqual([['wake', by, status, 1]]);
+  }
+  // It runs, or never sleeps: whoever answers there, or nobody, is asked as before.
+  asked = 0;
+  for (const other of [{ app_sleep: 5 }, { app_sleep: 0, state: 'stopped' }]) {
+    row = { ...other, host_unavailable: true };
+    routeCache.clear();
+    expect([await visit(), asked]).toEqual([200, 0]);
+  }
 });
 
 test('whom the gate turns away, a stopped app, a sandbox\'s own preview and an unknown host are no visits', async () => {

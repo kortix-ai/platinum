@@ -6,7 +6,10 @@
 import { afterAll, afterEach, beforeAll, describe, expect, setDefaultTimeout, setSystemTime } from 'bun:test';
 import { Hono } from 'hono';
 import { ulid } from 'ulid';
+import { proxyAdmissionStats, proxyWebSocketStats } from '../proxyAdmission';
+import { cleanupOrg, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
 import { DB_READY, dbTest, intPg } from '../test/integration';
+import { isShunned } from './spread';
 import { Rig, openAppSocket, serveAppSockets } from './testRig';
 
 // Volumes need object storage configured (config.ts volumesAvailable); nothing here reaches it.
@@ -29,7 +32,7 @@ beforeAll(async () => {
   if (!DB_READY) return;
   await rig.up();
   other = await rig.addHost();
-  await pg`UPDATE hosts SET vol_v = 9, metadata = metadata || ${pg.json({ sharedfsV: 1 })} WHERE id IN (${rig.host}, ${other})`;
+  await pg`UPDATE hosts SET vol_v = 9, family = 'rig', metadata = metadata || ${pg.json({ sharedfsV: 1 })} WHERE id IN (${rig.host}, ${other})`;
   ({ TUNING } = await import('./worker'));
   was = { pollMs: 60, drainMs: 0, healthMaxMs: 1500, leaseMs: 3000, bootMaxMs: 10 * 60_000, roomMs: 60_000, perProcess: 4 };
   Object.assign(TUNING, was);
@@ -89,6 +92,13 @@ async function sharedVolume(): Promise<string> {
   const id = `vol_${ulid()}`;
   await pg`INSERT INTO volumes (id, org_id, name, size_gb, state, type, driver, fs_type) VALUES (${id}, ${rig.org}, ${id.toLowerCase().replace('_', '-')}, 1, 'available', 'vol', 'vold', 'sharedfs')`;
   return id;
+}
+/** It fell asleep an hour ago, and all that another host needs to wake it was stored. */
+async function asleep(vm: string): Promise<void> {
+  const gen = `1700000000000-${'a'.repeat(32)}`, key = (n: string) => `snaps/${vm}/generations/${gen}/${n}`;
+  await pg`UPDATE sandboxes SET state = 'stopped', stopped_at = now() - interval '1 hour', snap_refs_uploaded_at = now(), snap_refs_generation = ${gen}, snap_refs_rootfs_key = ${key('rootfs.json')}, snap_refs_mem_key = ${key('mem.json')},
+    snap_refs_sidecar_key = ${key('sidecar.tar')}, snap_refs_descriptor_key = ${key('resume-v2.json')}, snap_refs_bucket = 'b', snap_refs_descriptor_etag = 'e',
+    snap_refs_rootfs_size = 1048576, snap_refs_mem_size = 1048576, snap_refs_sidecar_size = 1024 WHERE id = ${vm}`;
 }
 /** What the reconciler does about these VMs on each of its passes. */
 const verdict = async (...vms: string[]) => { for (const vm of vms) await reconciler.reconcileLostHostSandboxes(vm); };
@@ -216,10 +226,7 @@ describe('an app on a host that is lost', () => {
   dbTest('asleep it stays when a stored copy can wake elsewhere, and gets another VM when none can', async () => {
     const a = await live('x', { sleep_after_minutes: 5 });
     await monitorPass();
-    const gen = `1700000000000-${'a'.repeat(32)}`, key = (n: string) => `snaps/${a.vm}/generations/${gen}/${n}`;
-    await pg`UPDATE sandboxes SET state = 'stopped', stopped_at = now() - interval '1 hour', snap_refs_uploaded_at = now(), snap_refs_generation = ${gen}, snap_refs_rootfs_key = ${key('rootfs.json')}, snap_refs_mem_key = ${key('mem.json')},
-      snap_refs_sidecar_key = ${key('sidecar.tar')}, snap_refs_descriptor_key = ${key('resume-v2.json')}, snap_refs_bucket = 'b', snap_refs_descriptor_etag = 'e',
-      snap_refs_rootfs_size = 1048576, snap_refs_mem_size = 1048576, snap_refs_sidecar_size = 1024 WHERE id = ${a.vm}`;
+    await asleep(a.vm);
     const { platform } = await import('./platform');
     expect(await platform.wakesElsewhere(a.vm)).toBe(true);
     await open();
@@ -230,6 +237,207 @@ describe('an app on a host that is lost', () => {
     await pg`UPDATE sandboxes SET snap_refs_uploaded_at = now() - interval '2 hours' WHERE id = ${a.vm}`;
     await monitorPass();
     await rig.until('it to serve from the other host', async () => { const s = await serving(a.id); return s.length === 1 && s[0].host === other; });
+  });
+});
+
+describe('a visit to an app that sleeps on a host which will not start it again', () => {
+  const sleeps = async (extra: Record<string, unknown> = {}) => {
+    const a = await live('x', { sleep_after_minutes: 5, ...extra });
+    await monitorPass();
+    await asleep(a.vm);
+    await open();
+    return a;
+  };
+  const silent = async (host = rig.host) => { rig.dark.add(host); await pg`UPDATE hosts SET last_heartbeat = now() - interval '40 seconds' WHERE id = ${host}`; };
+  const drained = async () => { rig.full.add(rig.host); await rig.until('its host to take no VM', async () => (await pg`SELECT 1 FROM hosts WHERE id = ${rig.host} AND state = 'draining'`).length); };
+  const claimed = async (vm: string) => (await pg`SELECT lifecycle_claimed_at::text AS at FROM sandboxes WHERE id = ${vm}`)[0]!.at;
+
+  for (const [host, away] of [['is silent', silent], ['takes no VM', drained]] as const) dbTest(`which ${host}: the same VM answers it on another host, one start for all who come, each with its own request`, async () => {
+    const { proxySandboxRequest } = await import('../sandboxProxy');
+    const a = await sleeps(), own = `${a.slug}.example.com`;
+    await pg`INSERT INTO app_custom_domains (id, app_id, org_id, hostname, verification_token, status, verified_at) VALUES (${`dom_${a.id}`}, ${a.id}, ${rig.org}, ${own}, 't', 'verified', now())`;
+    await away();
+    const seen = rig.seen.length;
+    const answers = await Promise.all([
+      ...Array.from({ length: 10 }, (_, i) => rig.request(a.slug, `/${i}`, { method: 'POST', body: `body ${i}` })),
+      proxySandboxRequest(new Request(`http://${own}/own`, { headers: { host: own } })),
+    ]);
+    expect(await Promise.all(answers.map(async (r) => [r.status, await r.text()]))).toEqual(answers.map(() => [200, `sandbox ${a.vm}`]));
+    expect(rig.seen.slice(seen).map((s) => `${s.path} ${s.body}`).sort()).toEqual([...Array.from({ length: 10 }, (_, i) => `/${i} body ${i}`), '/own ']);
+    expect(proxyAdmissionStats().active).toBe(0);
+    expect(await vmRow(a.vm)).toMatchObject({ state: 'running', host_id: other });
+    expect([(await told(a.vm, 'sandbox.start')).length, await releases(a.id)]).toEqual([1, 1]);
+    await monitorPass();
+    expect((await runtime(a.id)).health).toBe('healthy');
+    expect((await rig.visit(a.slug)).status).toBe(200);
+  });
+
+  dbTest('a WebSocket wakes it too, but not one that says it is no use of the app', async () => {
+    const a = await sleeps(), srv = await serveAppSockets();
+    await silent();
+    try {
+      await expect(openAppSocket(srv.port!, a.slug, { 'x-pt-activity': 'none' })).rejects.toThrow();
+      expect([(await vmRow(a.vm)).state, isShunned(a.vm, 8080)], 'it does not keep the next visitor away').toEqual(['stopped', false]);
+      // Nor does one who has left already.
+      const before = await claimed(a.vm);
+      expect(await (await import('./wakeElsewhere')).wakeElsewhere(a.vm, AbortSignal.abort())).toBe(false);
+      await Bun.sleep(300);
+      expect([(await vmRow(a.vm)).state, await claimed(a.vm)]).toEqual(['stopped', before]);
+      await (await openAppSocket(srv.port!, a.slug)).echo('hello');
+      expect(proxyWebSocketStats().active).toBe(1);
+      expect(await vmRow(a.vm)).toMatchObject({ state: 'running', host_id: other });
+    } finally { srv.stop(true); }
+  });
+
+  dbTest('nothing stored to wake it from: every visitor is told at once, and it is asked for once in a while, not each time', async () => {
+    const a = await sleeps();
+    await pg`UPDATE sandboxes SET snap_refs_uploaded_at = now() - interval '2 hours' WHERE id = ${a.vm}`;
+    await silent();
+    const before = await claimed(a.vm), start = Date.now();
+    expect(await rig.visit(a.slug)).toEqual({ status: 503, body: expect.stringContaining('This app is not available right now') });
+    const once = await claimed(a.vm);
+    expect(once).not.toBe(before);
+    for (let i = 0; i < 5; i++) expect((await rig.visit(a.slug)).status).toBe(503);
+    expect([await claimed(a.vm), (await vmRow(a.vm)).state, await told(a.vm, 'sandbox.start')]).toEqual([once, 'stopped', []]);
+    expect(Date.now() - start).toBeLessThan(5_000);
+  });
+
+  dbTest('whom its gate turns away wakes nothing, nor does anyone once its owner stopped it, also while it was waking', async () => {
+    const a = await sleeps({ access_mode: 'token', access_secret: 'hunter2-hunter2' });
+    await silent();
+    const before = await claimed(a.vm);
+    expect((await rig.visit(a.slug)).status).toBe(401);
+    expect(await claimed(a.vm)).toBe(before);
+    // It is on its way, and the host it goes to has not answered yet.
+    rig.dark.add(other);
+    const visitor = rig.request(a.slug, '/', { headers: { authorization: 'Bearer hunter2-hunter2' } });
+    await rig.until('it to move', async () => (await vmRow(a.vm)).state === 'migrating');
+    expect((await rig.call('POST', `/${a.id}/stop`)).status).toBe(200);
+    rig.dark.delete(other);
+    await rig.until('the move to end', async () => (await vmRow(a.vm)).state === 'stopped');
+    await Bun.sleep(300);
+    expect([(await vmRow(a.vm)).state, await told(a.vm, 'sandbox.start')]).toEqual(['stopped', []]);
+    // Its visitor waits no longer than there is a VM to wait for.
+    const start = Date.now();
+    await rig.call('DELETE', `/${a.id}`);
+    expect([(await visitor).status, Date.now() - start < 5_000]).toEqual([503, true]);
+  });
+
+  /** It is on its way to the other host, which says nothing until `go`. */
+  const onItsWay = async (vm: string) => {
+    await rig.until('it to move', async () => (await vmRow(vm)).state === 'migrating');
+    return { go: () => { rig.dark.delete(other); } };
+  };
+
+  dbTest('the move to the other host fails: those who wait are told then, and not after half a minute', async () => {
+    const a = await sleeps();
+    await silent(); rig.dark.add(other);
+    const visitors = [1, 2, 3].map(() => rig.visit(a.slug));
+    await onItsWay(a.vm);
+    const start = Date.now();
+    await rig.until('the move to fail', async () => {
+      await pg`UPDATE host_commands SET status = 'failed', error_message = 'no room' WHERE sandbox_id = ${a.vm} AND status IN ('pending', 'in_progress')`;
+      return (await vmRow(a.vm)).state === 'stopped';
+    });
+    expect((await Promise.all(visitors)).map((v) => v.status)).toEqual([503, 503, 503]);
+    expect(Date.now() - start).toBeLessThan(10_000);
+    expect([(await vmRow(a.vm)).host_id, await told(a.vm, 'sandbox.start')]).toEqual([rig.host, []]);
+  });
+
+  dbTest('its name is another app\'s by the time it runs: that one gets nothing of the visit, whoever it belongs to', async () => {
+    const { K, cfgJson, setConfig } = await import('../config'), overrides = cfgJson<any>(K.ORG_OVERRIDES);
+    const srv = await serveAppSockets(), stranger = await makeOrg(pg), templateId = await makeTemplate(pg), b = `app_${ulid()}`;
+    const vms: string[] = [];
+    try {
+      await setConfig(K.ORG_OVERRIDES, { ...overrides, [stranger]: { apps: 20 } }, 'apps-rig');
+      for (const orgId of [rig.org, stranger]) {
+        const a = await sleeps(), vm = await makeSandbox(pg, { orgId, templateId, hostId: other }, { state: 'running', id: `sbx_${ulid()}` });
+        vms.push(vm);
+        await pg`UPDATE sandboxes SET internal_ip = '10.99.7.9', exposed_ports = ${pg.json([8080])} WHERE id = ${vm}`;
+        await silent(); rig.dark.add(other);
+        const posted = rig.request(a.slug, '/', { method: 'POST', body: 'for a alone' }), socket = openAppSocket(srv.port!, a.slug).then(() => 'open', () => 'refused');
+        const { go } = await onItsWay(a.vm), seen = rig.seen.length;
+        await pg`UPDATE apps SET slug = ${`${a.slug}-was`} WHERE id = ${a.id}`;
+        await pg`INSERT INTO apps (id, org_id, slug, source, port, current_sandbox_id) VALUES (${b}, ${orgId}, ${a.slug}, ${pg.json({ kind: 'image', image: 'web:1' })}, 8080, ${vm})`;
+        go();
+        expect([(await posted).status, await socket, rig.seen.slice(seen)]).toEqual([503, 'refused', []]);
+        expect(await rig.visit(a.slug)).toEqual({ status: 200, body: `sandbox ${vm}` });
+        await pg`DELETE FROM apps WHERE id = ${b}`;
+        rig.dark.clear();
+      }
+    } finally {
+      srv.stop(true);
+      await setConfig(K.ORG_OVERRIDES, overrides, 'apps-rig');
+      await pg`DELETE FROM apps WHERE id = ${b}`;
+      await pg`DELETE FROM sandboxes WHERE id = ANY(${vms})`;
+      await pg`DELETE FROM templates WHERE id = ${templateId}`;
+      await cleanupOrg(pg, stranger);
+    }
+  });
+
+  dbTest('the token it was let in with stays here, though its owner opened the app to all while it waited', async () => {
+    const a = await sleeps({ access_mode: 'token', access_secret: 'hunter2-hunter2' }), srv = await serveAppSockets();
+    await silent(); rig.dark.add(other);
+    const headers = { authorization: 'Bearer hunter2-hunter2' };
+    try {
+      const visitors = Promise.all([rig.request(a.slug, '/', { headers }).then((r) => r.status), openAppSocket(srv.port!, a.slug, headers).then((s) => s.echo('hello'))]);
+      const { go } = await onItsWay(a.vm), seen = rig.seen.length;
+      expect((await rig.call('PATCH', `/${a.id}`, { access_mode: 'public' })).status).toBe(200);
+      go();
+      expect((await visitors)[0]).toBe(200);
+      expect(rig.seen.slice(seen).map((s) => [s.sandboxId, 'authorization' in s.received])).toEqual([[a.vm, false], [a.vm, false]]);
+    } finally { srv.stop(true); }
+  });
+
+  dbTest('a visitor who leaves gives their place back at once, and the others still get their app', async () => {
+    const a = await sleeps(), srv = await serveAppSockets();
+    await silent(); rig.dark.add(other);
+    try {
+      const patient = rig.visit(a.slug), leaving = new AbortController();
+      const crowd = Array.from({ length: 255 }, () => rig.request(a.slug, '/', { method: 'POST', body: 'x', signal: leaving.signal }));
+      const sockets = Array.from({ length: 3 }, () => new WebSocket(`ws://127.0.0.1:${srv.port}/?slug=${a.slug}`));
+      const { go } = await onItsWay(a.vm);
+      await rig.until('all to wait', async () => proxyAdmissionStats().active === 256 && proxyWebSocketStats().active === 3);
+      expect((await rig.visit(a.slug)).status).toBe(503);
+      leaving.abort();
+      for (const s of sockets) s.terminate();
+      expect((await Promise.all(crowd)).every((r) => r.status === 499)).toBe(true);
+      await rig.until('their places', async () => proxyAdmissionStats().active === 1 && proxyWebSocketStats().active === 0, 2_000);
+      expect(await (await import('./wakeElsewhere')).wakeElsewhere(a.vm, leaving.signal), 'one who had left before').toBe(false);
+      expect(isShunned(a.vm, 8080), 'avoided, as if it could not be woken').toBe(false);
+      expect((await vmRow(a.vm)).state).toBe('migrating');
+      const late = rig.visit(a.slug), answered = { status: 200, body: `sandbox ${a.vm}` };
+      go();
+      expect(await Promise.all([patient, late])).toEqual([answered, answered]);
+      expect((await told(a.vm, 'sandbox.start')).length).toBe(1);
+    } finally { srv.stop(true); }
+  });
+
+  dbTest('another control plane is moving it already: who visits meanwhile waits for that', async () => {
+    const a = await sleeps();
+    await silent();
+    await pg`UPDATE sandboxes SET state = 'migrating' WHERE id = ${a.vm}`;
+    const visitors = [];
+    for (let i = 0; i < 12; i++) {
+      if (i === 5) await pg`UPDATE sandboxes SET state = 'running', host_id = ${other} WHERE id = ${a.vm}`;
+      visitors.push(rig.visit(a.slug));
+      await Bun.sleep(50);
+    }
+    expect((await Promise.all(visitors)).map((v) => v.status)).toEqual(visitors.map(() => 200));
+  });
+
+  dbTest('one of several VMs that cannot be woken: another one is, and answers', async () => {
+    const a = await live('x', { sleep_after_minutes: 5 });
+    await pg`UPDATE apps SET replicas = 2 WHERE id = ${a.id}`;
+    rig.full.add(rig.host); rig.full.delete(other);
+    await rig.until('the other host to take VMs alone', async () => (await pg`SELECT 1 FROM hosts WHERE (id = ${other} AND state = 'ready') OR (id = ${rig.host} AND state = 'draining')`).length === 2);
+    await monitorPass();
+    const vms = await rig.until('two VMs', async () => { const s = await serving(a.id); return s.length === 2 && s; });
+    await monitorPass();
+    await pg`UPDATE sandboxes SET state = 'stopped', stopped_at = now() - interval '1 hour' WHERE id = ANY(${vms.map((v) => v.vm)})`;
+    await silent();
+    const well = vms.find((v) => v.host === other)!.vm;
+    expect(await Promise.all(Array.from({ length: 8 }, (_, i) => rig.request(a.slug, '/', i % 2 ? {} : { method: 'POST', body: 'x' }).then((r) => r.text())))).toEqual(Array(8).fill(`sandbox ${well}`));
   });
 });
 

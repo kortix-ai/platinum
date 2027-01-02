@@ -4471,7 +4471,7 @@ const server = Bun.serve(scopeServe({
           // flags.browser_fast_cdp_connect: a CDP URL's revocation and handoff reads start now, beside the route
           // read, instead of one after another (browsers/liveRelay.ts earlyCdpReads); judged where they were.
           const early = !live && browserFastCdpConnectEnabled() ? await earlyCdpReads(reqWithPeer) : undefined;
-          const r = await resolveSandboxWebSocketUpgrade(live?.req ?? reqWithPeer, early);
+          const r = await resolveSandboxWebSocketUpgrade(live?.req ?? reqWithPeer, early, req.signal);
           if (r.kind === 'response') return r.response;
           const no = await tagCdpSocket(r.data, live?.link, live ?? {}); if (no) { r.data.release?.(); return no; }
           // The edge leg first, so the 101 names the guest's subprotocol and an
