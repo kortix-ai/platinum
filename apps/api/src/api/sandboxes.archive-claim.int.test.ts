@@ -1,10 +1,10 @@
-import { afterAll, beforeAll, expect } from 'bun:test';
+import { afterAll, beforeAll, expect, spyOn } from 'bun:test';
 import { Hono } from 'hono';
 import type postgres from 'postgres';
 import { db } from '../db/client';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { cleanupOrg, makeHost, makeHostCommand, makeOrg, makeSandbox, makeTemplate } from '../test/factories';
-import { ARCHIVE_OPEN_PER_ORG, cancelQueuedSandboxArchive, claimAndEnqueueSandboxArchive } from '../sandboxArchiveAdmission';
+import { ARCHIVE_OPEN_PER_ORG, ARCHIVE_RETRY_AFTER_S, cancelQueuedSandboxArchive, claimAndEnqueueSandboxArchive } from '../sandboxArchiveAdmission';
 import { claimHostCommands } from '../hostCommandClaim';
 import { reconcileStuckArchive } from '../reconciler';
 import { billingSamplerCounters } from '../billingSamplerCounters';
@@ -215,7 +215,7 @@ dbTest('an org at its limit of open archives is refused, and nothing is claimed 
   const open=await openArchives(ARCHIVE_OPEN_PER_ORG),id=await seed();
   const refused=await post(id,'archive');
   expect(refused.status).toBe(429);
-  expect(refused.headers.get('retry-after')).toBe('60');
+  expect(refused.headers.get('retry-after')).toBe(String(ARCHIVE_RETRY_AFTER_S));
   expect(((await refused.json()) as any).code).toBe('archive_queue_full');
   expect((await row(id)).state).toBe('stopped');
   expect(await archives(id)).toHaveLength(0);
@@ -225,6 +225,23 @@ dbTest('an org at its limit of open archives is refused, and nothing is claimed 
   for(const c of open.slice(1))await pg!`UPDATE host_commands SET status='pending',finished_at=NULL WHERE id=${c}`;
   expect((await post(id,'archive')).status).toBe(200);
   expect(await archives(id)).toHaveLength(1);
+  await openArchives(0);
+});
+
+dbTest('the SDK waits out a refused archive by itself, and it goes through once a place is free',async()=>{
+  await openArchives(ARCHIVE_OPEN_PER_ORG);
+  const id=await seed(),answers:number[]=[],waits:number[]=[];
+  // By path, not by a literal specifier: the SDK is checked by its own tsconfig.
+  const src='../../../../packages/sdk-ts/src';
+  const {Platinum,Sandbox}=await import(`${src}/index`);
+  const {retryRuntime}=await import(`${src}/retry`);
+  const sdk=new Platinum({apiUrl:'http://sdk.test',token:'t',fetch:(async(url:any,init:any)=>{
+    const res=await user.request(String(url).replace('http://sdk.test',''),init);answers.push(res.status);return res;
+  }) as any});
+  const sleep=spyOn(retryRuntime as {sleep:(ms:number)=>Promise<boolean>},'sleep').mockImplementation(async ms=>{waits.push(ms);await openArchives(0);return true;});
+  try{await new Sandbox(sdk,id,{state:'stopped'}).archive();}finally{sleep.mockRestore();}
+  expect([answers,waits]).toEqual([[429,200],[ARCHIVE_RETRY_AFTER_S*1000]]);
+  expect((await row(id)).state).toBe('archiving');
   await openArchives(0);
 });
 
@@ -269,6 +286,22 @@ dbTest('a start or a resume takes back an archive that no host has been handed, 
       expect(await archives(held)).toMatchObject([{id:command,status:how==='picked'?'in_progress':'pending'}]);
       await pg!`UPDATE host_commands SET status='done',finished_at=now() WHERE id=${command}`;
     }
+  }
+});
+
+dbTest('a start or a resume that is refused leaves the queued archive in its place',async()=>{
+  const suspended=(on:boolean)=>on
+    ?pg!`INSERT INTO org_suspensions (org_id,reason,expires_at) VALUES (${orgId},'test',now()+interval '1 hour')`
+    :pg!`DELETE FROM org_suspensions WHERE org_id=${orgId}`;
+  for(const verb of ['start','resume'])for(const [why,status] of [['suspended',403],['its runtime is off',501]] as const){
+    const id=await seed();
+    await pg!`UPDATE sandboxes SET started_at=now()-interval '1 hour',runtime=CASE WHEN ${status}=501 THEN 'cell' ELSE runtime END WHERE id=${id}`;
+    const queued=(await claimAndEnqueueSandboxArchive(db,{sandboxId:id,hostId}))!;
+    if(why==='suspended')await suspended(true);
+    try{expect([verb,why,(await post(id,verb)).status]).toEqual([verb,why,status]);}finally{await suspended(false);}
+    expect((await row(id)).state).toBe('archiving');
+    expect(await archives(id)).toMatchObject([{id:queued,status:'pending',finished_at:null}]);
+    await pg!`UPDATE host_commands SET status='done',finished_at=now() WHERE id=${queued}`;
   }
 });
 

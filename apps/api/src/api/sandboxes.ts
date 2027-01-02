@@ -249,7 +249,7 @@ import { GPU_TYPE_RE, gpuTypeOf, hostServesGpuType } from '../gpuModels';
 import { GPU_TEMPLATE_NAME } from '../gpuTemplate';
 import { budgetRefusal, childBudgetRefusal, MAX_COST_USD_MAX, microsToUsd, noteOrgCap, usdToMicros } from '../sandboxBudget';
 import { forgetPreviewRoute } from '../previewRouteCache';
-import { ARCHIVE_OPEN_PER_ORG, ARCHIVE_QUEUE_FULL, cancelQueuedSandboxArchive, claimAndEnqueueSandboxArchive, ROOT_VOLUME_ARCHIVED } from '../sandboxArchiveAdmission';
+import { ARCHIVE_OPEN_PER_ORG, ARCHIVE_QUEUE_FULL, ARCHIVE_RETRY_AFTER_S, cancelQueuedSandboxArchive, claimAndEnqueueSandboxArchive, ROOT_VOLUME_ARCHIVED, sandboxArchiveQueued } from '../sandboxArchiveAdmission';
 import { COLD_FALLBACK_KEY } from '../restoreColdFallback';
 import { specSteps, templateCmd } from './templateSpecSteps';
 import { createPhaseClock, type PhaseClock } from '../createPhaseClock';
@@ -2389,6 +2389,14 @@ const cannotRestoreOn = (image: CpuFeatures | null, hostMetadata: unknown) =>
  * relocation wrote 'stopped' unconditionally).
  */
 type StartClaim = { state: 'starting' | 'unarchiving'; token: string };
+
+/** Takes back the queued archive of a box about to be started. An answer when that start cannot go on: a host has the
+ *  archive by now, or another start has the box. Null when the box is the next claim's to take. */
+async function takeBackArchive(c: any, id: string, waitSince: number): Promise<Response | null> {
+  const taken = await cancelQueuedSandboxArchive(db, id);
+  invalidateSbx(id);
+  return taken ? null : joinOrRefuseStart(c, id, waitSince);
+}
 
 /**
  * The row's state while this request's claim still stands. An archived box's
@@ -11206,7 +11214,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       sandboxId: id, hostId: sbx.hostId, extraWhere: sqlExpr`NOT ${memoryForkPending(id)}`, orgLimit: ARCHIVE_OPEN_PER_ORG,
     });
     if (commandId === ARCHIVE_QUEUE_FULL) {
-      return c.json({ error: `this organization already has ${ARCHIVE_OPEN_PER_ORG} sandboxes being archived; retry shortly`, code: 'archive_queue_full' }, 429, { 'Retry-After': '60' });
+      return c.json({ error: `this organization already has ${ARCHIVE_OPEN_PER_ORG} sandboxes being archived; retry shortly`, code: 'archive_queue_full' }, 429, { 'Retry-After': String(ARCHIVE_RETRY_AFTER_S) });
     }
     if (!commandId) {
       if (await memoryForkHolds(id)) return memoryForkBusy(c);
@@ -11789,16 +11797,10 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
       timing.mark('stopping_settle');
     }
-    // Its archive is still waiting for a host: taken back, and it starts from its files. Once a host has it, 409.
-    if (sbx.state === 'archiving') {
-      const refused = await restrictedStartRefusal(c, sbx);
-      if (refused) return refused;
-      if (await cancelQueuedSandboxArchive(db, id)) {
-        invalidateSbx(id);
-        sbx = await sandboxStartRowById(auth, id);
-        if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
-      }
-    }
+    // Its archive is still waiting for a host: judged as the stopped box it still is. The archive is taken back only
+    // once nothing below refuses the start, just before the claim. Once a host has it, 409.
+    const queuedArchive = sbx.state === 'archiving' && await sandboxArchiveQueued(db, id);
+    if (queuedArchive) sbx = { ...sbx, state: 'stopped' };
     // A hot-paused box (hotPause.ts) still has its room booked on its host, and
     // the booking below would count it twice: it goes /resume's resident way,
     // which books nothing and keeps it on its host. Never a GPU's (no hot pause),
@@ -11951,6 +11953,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       hotResumeFastCounts.notHere++;
       return hotOwnWay();
     }
+    if (queuedArchive) { const held = await takeBackArchive(c, id, waitSince); if (held) return held; }
     // The start's command notes its id onto this as it is built (bootOrgHint.ts, hosts.complete_pipelined):
     // its completion may then commit in one round trip. Only for an org with the setting. A hot resume's report
     // carries result.hotPause, which that path takes only for a start this path noted as one.
@@ -14279,12 +14282,9 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     const notWoken = () => c.json({ error: 'auto-resume is disabled for this sandbox; start it with POST /start', code: 'auto_resume_disabled', state: sbx!.state }, 403);
     if (auth?.role === 'host' && (wake === 'refused' || (sbx.autoResume === false && !byApp))) return notWoken();
     if (sbx.state !== 'running') { const refused = await restrictedStartRefusal(c, sbx); if (refused) return refused; }
-    // Its archive is still waiting for a host: taken back, as on /start.
-    if (sbx.state === 'archiving' && await cancelQueuedSandboxArchive(db, id)) {
-      invalidateSbx(id);
-      sbx = await loadResumeTarget();
-      if (!sbx || sbx.deletedAt) return err(c, 404, 'sandbox_not_found', 'sandbox not found');
-    }
+    // Its archive is still waiting for a host: as on /start, taken back just before the claim.
+    const queuedArchive = sbx.state === 'archiving' && await sandboxArchiveQueued(db, id);
+    if (queuedArchive) sbx = { ...sbx, state: 'stopped' };
     // A competing resume can observe the winner's claim during loadSbx, before
     // reaching our own UPDATE. Report the same typed conflict in both windows.
     // A resume (= start) already in flight is joined, a running box answers 200:
@@ -14374,6 +14374,7 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const { search } = new URL(c.req.url);
       return asCaller(caller).request(`/v1/sandboxes/${id}/start${search}`, { method: 'POST' });
     }
+    if (queuedArchive) { const held = await takeBackArchive(c, id, waitSince); if (held) return held; }
     // Atomic claim — serialize concurrent resumes (same race as /start: each
     // would reserve capacity + enqueue a start). Loser 409s; winner owns the row.
     // Every refusal below gives back exactly this claim (dropStartClaim, by its

@@ -10,9 +10,17 @@ import { finalizeInterval, noteDeferredSettlement, noteWriteOff, type FinalizeRe
  * what an org queues past that only waits: its sandboxes sit in 'archiving',
  * and the sweeps that archive in the background count them and hold back.
  * Prod 2026-09-22: one org archived after every stop, 1,000-4,700 an hour, and
- * ~2,400 of its sandboxes waited for hours.
+ * ~2,400 of its sandboxes waited for hours. Prod 2026-12-26 to 2027-01-02: no
+ * org had more than 3 open at once, and half of the archives took under 0.5 s.
  */
 export const ARCHIVE_OPEN_PER_ORG = 20;
+
+/**
+ * Seconds a refused caller is told to wait. Short, because places free up within
+ * seconds, and because the SDKs wait for Retry-After only inside the request's
+ * own timeout (60 s by default): told 60, they give up without asking again.
+ */
+export const ARCHIVE_RETRY_AFTER_S = 5;
 
 /** What claimAndEnqueueSandboxArchive returns when `orgLimit` refused: nothing was written. */
 export const ARCHIVE_QUEUE_FULL = 'archive-queue-full';
@@ -104,6 +112,16 @@ async function orgArchivesFull(tx: any, sandboxId: string, limit: number): Promi
   if (await full()) return true;
   await tx.execute(sql`SELECT pg_advisory_xact_lock(hashtextextended(${`org-archives:${org.org_id}`}, 0))`);
   return full();
+}
+
+/** Whether cancelQueuedSandboxArchive would take the archive back now. Writes nothing: a start that is going to be
+ *  refused (credit, a limit) must leave the archive in its place. */
+export async function sandboxArchiveQueued(database: any, sandboxId: string): Promise<boolean> {
+  const open = await database.execute(sql`
+    SELECT status = 'pending' AND picked_at IS NULL AND attempts = 0 AS waiting FROM ${hostCommands}
+     WHERE sandbox_id = ${sandboxId} AND op = 'sandbox.archive' AND finished_at IS NULL
+  `) as any[];
+  return open.length === 1 && open[0].waiting === true;
 }
 
 /**
