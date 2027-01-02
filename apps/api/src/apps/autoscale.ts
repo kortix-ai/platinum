@@ -86,9 +86,11 @@ export function decide(x: Look): Step | null {
   if (n <= min || !x.well || x.silent) return null;
   const last = note.last, since = ago(last?.at, now);
   if (since < SCALE.downMs || (last && last.to > last.from && since < SCALE.calmMs)) return null;
-  const loads = x.points.flatMap((p) => (p.cpu_pct !== null && p.t * 1000 > now - SCALE.calmMs ? [p.cpu_pct * (p.vms || 1)] : []));
-  const high = Math.max(load, ...loads);
-  if (loads.length < SCALE.calmPoints || high > (n - 1) * target * SCALE.spare) return null;
+  const lately = x.points.filter((p) => p.cpu_pct !== null && p.t * 1000 > now - SCALE.calmMs);
+  const high = Math.max(load, ...lately.map((p) => p.cpu_pct! * (p.vms || 1)));
+  // A minute in which not every VM was heard of can show that the load was high, and not that it was low. So can one that
+  // does not say: a control plane from before cpu_missing wrote it.
+  if (lately.filter((p) => p.cpu_missing === 0).length < SCALE.calmPoints || high > (n - 1) * target * SCALE.spare) return null;
   return { to: n - 1, reason: `CPU would have stayed under ${target} % on ${vmsOf(n - 1)} for ${SCALE.calmMs / 60_000} minutes` };
 }
 
@@ -155,6 +157,16 @@ export async function autoscale(app: AppRow, d: DeploymentRow, clock = () => new
   const now = clock().getTime(), note = rt.note ?? {}, n = app.replicas;
   const well = vms.every((v) => v.health === 'healthy' && v.unhealthySince === null);
   const known = await cpuOf(vms, now);
+  // The deploy worker makes no VM that may not be paid for (worker.ts spendStops), and waits. So does this, and the time
+  // those VMs have to come begins again when they may be made.
+  if (vms.length < n && !outside(rule, n)) {
+    const no = String((await spendRefusal(app.orgId, d.createdBy))?.body.error ?? '') || undefined;
+    if (no || (note.waits && note.adding)) {
+      const { waits: was, ...rest } = note, at = { ...rest, adding: new Date(now).toISOString() };
+      if (no !== was) await noted(app.id, rt.note, no ? { ...at, waits: no } : at);
+      return;
+    }
+  }
   const from = note.adding && vms.length < n ? { adding: await addingSince(app.id, note.adding) } : {};
   const step = decide({ rule, replicas: n, serving: vms.length, ...known, well, points: rt.points, note: { ...note, ...from }, arriveMs: arriveMs(releaseConfig(d, app)), now });
   const { adding, waits, ...kept } = note;
@@ -166,7 +178,7 @@ export async function autoscale(app: AppRow, d: DeploymentRow, clock = () => new
   }
   let to = step.to;
   if (to > n) {
-    const no = await spendRefusal(app.orgId, app.createdBy) ?? await moreVmsRefusal(to - n, app);
+    const no = await spendRefusal(app.orgId, d.createdBy) ?? await moreVmsRefusal(to - n, app);
     // Room for one of several is better than for none.
     if (no && (no.status !== 429 || to === n + 1 || await moreVmsRefusal(1, app))) {
       const why = String(no.body.error);

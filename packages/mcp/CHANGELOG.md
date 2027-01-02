@@ -30,6 +30,8 @@
 - `app_deploy` of a new app from a git repository needs no `port`: it takes the one its Dockerfile exposes, else 3000.
 - `app_deploy` takes `ports`, a port beside the main one, by name, and `app_get` shows it with its address. An API that
   cannot set it yet is told apart in the same way.
+- `app_deploy` takes `autoscale`, a range in which the platform chooses `replicas` by the app's CPU load. `app_get` shows it, the
+  last change and why, and what is in its way now.
 - An `image` source of `app_deploy` takes `username` and `token`, the login of a registry that asks for one;
   `{ kind: "image", token: null }` removes it and deploys nothing. `app_get` says who
   the app signs in as, never the token.

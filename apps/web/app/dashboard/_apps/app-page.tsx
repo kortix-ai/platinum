@@ -5,7 +5,7 @@
 // and any unsaved edits.
 
 import { useState } from 'react';
-import { ArrowClockwise, CaretRight, DotsThree, GitBranch, HeartBreak, MoonStars, Play, Rocket, Stop, Sun, Terminal } from '@phosphor-icons/react';
+import { ArrowClockwise, CaretRight, DotsThree, GitBranch, HeartBreak, MoonStars, Play, Rocket, Stack, Stop, Sun, Terminal, TrendDown, TrendUp } from '@phosphor-icons/react';
 import { Alert, Skeleton } from '@/components/ui/feedback';
 import { Button } from '@/components/ui/button';
 import { Menu, MenuContent, MenuItem, MenuTrigger } from '@/components/ui/menu';
@@ -145,7 +145,7 @@ function Overview({ app, actions, change, domains }: { app: App; actions: AppAct
           {sourceLabel(app.source) ? app.access_mode === 'none' ? 'The first deployment starts the app.' : 'The first deployment puts the app on its URL.' : 'Pick a repository or an image in Settings first.'}
         </Blank>
       )}
-      {(live || last) && <Facts app={app} />}
+      {(live || last) && <div><Facts app={app} /><LastChange app={app} /></div>}
       {!app.preview_of && <Domains app={app} domains={domains} />}
       {running && runsInVm(app) && !telemetry && <UsageCharts key={app.id} app={app} />}
       {last && (
@@ -173,7 +173,14 @@ function Facts({ app }: { app: App }) {
   return <dl className="ap-facts">{facts.map(([k, v]) => <div key={k}><dt>{k}</dt><dd>{v}</dd></div>)}</dl>;
 }
 
-/** The one thing worth knowing first: stopped, unhealthy, a failed deploy, pushes that no longer deploy, or asleep. */
+/** What the platform last did to the number of VMs, for an app where it sets it. */
+function LastChange({ app: { autoscale, autoscale_last: last } }: { app: App }) {
+  if (!autoscale || !last) return null;
+  const Icon = last.to > last.from ? TrendUp : TrendDown;
+  return <p className="ap-foot ap-meta-item"><Icon size={14} aria-hidden /><span>From {last.from} to {last.to} VMs <Ago at={last.at} />: {last.reason}</span></p>;
+}
+
+/** The one thing worth knowing first: stopped, unhealthy, a failed deploy, a number of VMs that stays, pushes that no longer deploy, or asleep. */
 function Notice({ app, change, actions }: { app: App; change: Change<App>; actions: AppActions }) {
   const { api, ui } = useApps();
   const [busy, setBusy] = useState(false);
@@ -189,6 +196,9 @@ function Notice({ app, change, actions }: { app: App; change: Change<App>; actio
     return <Alert variant="destructive" title={(e?.code && ERROR_TITLE[e.code]) || (step ? `${STEP_LABEL[step.name]} failed` : 'The last deployment failed')}
       actions={<LinkButton size="sm" href={appsHref({ page: 'deployment', id: app.id, deployment: last.id })}>View deployment</LinkButton>}>
       {app.currentDeploymentId ? 'The previous release is still live.' : e?.message || 'Nothing is live yet.'}</Alert>;
+  }
+  if (app.autoscale && app.autoscale_waits) {
+    return <Alert variant="warning" title="The number of VMs stays as it is" media={<Stack size={16} aria-hidden />}>{app.autoscale_waits[0].toUpperCase() + app.autoscale_waits.slice(1)}.</Alert>;
   }
   if (app.source?.kind === 'git' && app.auto_deploy === false && !app.preview_of) {
     const rolled = app.auto_deploy_paused_by === 'rollback' || all.find((d) => d.id === app.currentDeploymentId)?.trigger === 'rollback';

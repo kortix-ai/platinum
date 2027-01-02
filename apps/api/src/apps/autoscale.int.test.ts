@@ -1,5 +1,5 @@
 // An app whose number of VMs the platform moves (autoscale.ts): the health pass, the deploy worker and the routes over a
-// real Postgres (apps/testRig.ts). The API takes no range yet, so the tests write it, and the CPU a host would report.
+// real Postgres (apps/testRig.ts). The tests write the CPU a host would report.
 // Run: bun test src/apps/autoscale.int.test.ts
 import { afterAll, afterEach, beforeAll, expect, setDefaultTimeout } from 'bun:test';
 import { DB_READY, dbTest, intPg } from '../test/integration';
@@ -39,7 +39,7 @@ const cpu = async (id: string, pct: number, agoS = 0, upS = 600) => {
     metadata = metadata || ${pg.json({ res: { cpuPct: pct, memCurrentBytes: 1e8, since: new Date(Date.now() - agoS * 1000 - 30_000).toISOString(), at: new Date(Date.now() - agoS * 1000).toISOString() } })} WHERE id IN (SELECT sandbox_id FROM app_vms WHERE app_id = ${id})`;
 };
 /** Ten minutes in which the app used `pct` on `vms` VMs. */
-const quiet = (id: string, pct: number, vms: number) => pg`UPDATE app_runtime SET metrics = ${pg.json(Array.from({ length: 10 }, (_, i) => ({ t: Math.floor(Date.now() / 1000) - 595 + i * 60, cpu_pct: pct, mem_mb: 1, vms })))} WHERE app_id = ${id}`;
+const quiet = (id: string, pct: number, vms: number) => pg`UPDATE app_runtime SET metrics = ${pg.json(Array.from({ length: 10 }, (_, i) => ({ t: Math.floor(Date.now() / 1000) - 595 + i * 60, cpu_pct: pct, mem_mb: 1, vms, cpu_missing: 0 })))} WHERE app_id = ${id}`;
 const longAgo = (id: string) => pg`UPDATE app_runtime SET autoscale = jsonb_set(autoscale, '{last,at}', '"2026-01-01T00:00:00.000Z"') WHERE app_id = ${id}`;
 const remove = async (id: string) => { await rig.call('DELETE', `/${id}`); await rig.settled(id); expect(await rig.vms()).toEqual([]); };
 
@@ -311,16 +311,126 @@ dbTest('a VM whose CPU nobody reports: the others still bring one more, none is 
   await remove(a.id);
 });
 
-dbTest('the API does not take a range yet, but keeps to one that a newer control plane saved, and can turn it off', async () => {
-  const a = await live(), patch = (body: Record<string, unknown>) => rig.call('PATCH', `/${a.id}`, body);
-  expect((await patch({ autoscale: RANGE })).status).toBe(400);
-  const no = await patch({ replicas: 3 });
+const patch = (id: string, body: Record<string, unknown>) => rig.call('PATCH', `/${id}`, body);
+const view = async (id: string) => (await rig.call('GET', `/${id}`)).body;
+
+dbTest('a minute in which one of its VMs says nothing of its CPU is kept as such, and no VM goes for it', async () => {
+  const a = await live({ replicas: 2 });
+  await rig.until('two VMs', async () => await serving(a.id) === 2);
+  await cpu(a.id, 5);
+  const [one] = await pg`SELECT sandbox_id AS id FROM app_vms WHERE app_id = ${a.id} ORDER BY id`;
+  await pg`UPDATE sandboxes SET metadata = metadata - 'res' WHERE id = ${one!.id}`;
+  await pg`UPDATE app_runtime SET metrics = '[]' WHERE app_id = ${a.id}`;
+  await monitorPass();
+  const kept = (await pg`SELECT metrics->-1 AS p FROM app_runtime WHERE app_id = ${a.id}`)[0]!.p;
+  expect([kept.cpu_pct, kept.cpu_missing]).toEqual([5, 1]);
+  // Ten such minutes, and now both are heard of again.
+  await quiet(a.id, 5, 1);
+  await pg`UPDATE app_runtime SET metrics = (SELECT jsonb_agg(p || '{"cpu_missing": 1}') FROM jsonb_array_elements(metrics) p) WHERE app_id = ${a.id}`;
+  await cpu(a.id, 5); await monitorPass();
+  expect(await wants(a.id)).toBe(2);
+  // Nor for minutes that do not say whether both were heard of: a control plane from before this was kept wrote them.
+  await quiet(a.id, 5, 2);
+  await pg`UPDATE app_runtime SET metrics = (SELECT jsonb_agg(p - 'cpu_missing') FROM jsonb_array_elements(metrics) p) WHERE app_id = ${a.id}`;
+  await monitorPass();
+  expect(await wants(a.id)).toBe(2);
+  // A minute in which both were says so.
+  await pg`UPDATE app_runtime SET metrics = '[]' WHERE app_id = ${a.id}`;
+  await cpu(a.id, 5); await monitorPass();
+  expect((await pg`SELECT metrics->-1 AS p FROM app_runtime WHERE app_id = ${a.id}`)[0]!.p.cpu_missing).toBe(0);
+  await quiet(a.id, 5, 2); await monitorPass();
+  expect(await wants(a.id)).toBe(1);
+  await remove(a.id);
+});
+
+for (const how of ['the load', 'its owner']) dbTest(`a spending limit that is reached after ${how} asked for more: the app says that it waits, keeps its range, and gets them once more may be spent`, async () => {
+  const worker = await import('./worker'), limits = await import('../spendLimits'), a = await live(), { roomMs } = worker.TUNING;
+  let set = false;
+  worker.TUNING.roomMs = 100;
+  worker.__setAppsPauseForTests(async (at) => {
+    if (at !== 'vm:asked' || set) return;
+    set = true;
+    await pg`INSERT INTO billing_events (id, org_id, sandbox_id, event_type, size_class, quantity, unit_price_micros, ts) VALUES (${`bill_scale_${a.id}`}, ${rig.org}, ${`sbx_scale_${a.id}`}, 'sandbox.uptime', 'cpu', 50000, 1, now())`;
+    await limits.setUsageLimits(rig.org, 1_000, null);
+  });
+  const lift = async () => { await limits.setUsageLimits(rig.org, null, null); await pg`DELETE FROM billing_events WHERE id = ${`bill_scale_${a.id}`}`; };
+  try {
+    if (how === 'the load') { await cpu(a.id, 92); await monitorPass(); } else expect((await patch(a.id, { autoscale: { ...RANGE, min: 2 } })).status).toBe(200);
+    const waits = () => rig.until('it to say that it waits', async () => { await monitorPass(); return (await view(a.id)).autoscale_waits?.includes('usage limit reached'); });
+    await waits();
+    // For longer than they would have had to come.
+    await pg`UPDATE app_runtime SET autoscale = jsonb_set(autoscale, '{adding}', '"2026-01-01T00:00:00.000Z"') WHERE app_id = ${a.id}`;
+    await waits();
+    expect([await wants(a.id), await serving(a.id), (await view(a.id)).autoscale.max, (await rig.vms()).length]).toEqual([2, 1, 4, 1]);
+    await lift();
+    await rig.until('two VMs', async () => { await monitorPass(); return await serving(a.id) === 2; });
+    await rig.until('it to say nothing more', async () => { await monitorPass(); return (await view(a.id)).autoscale_waits === null; });
+    expect(await wants(a.id)).toBe(2);
+  } finally { worker.__setAppsPauseForTests(null); worker.TUNING.roomMs = roomMs; await lift(); }
+  await remove(a.id);
+});
+
+dbTest('its owner sets a range: at once within it, no release, and what the platform did with it is there to read', async () => {
+  const a = await rig.create('web:1', 'v1', { autoscale: { min: 2, max: 4 } });
+  expect((await rig.ended(a.d)).status).toBe('live');
+  await rig.settled(a.id);
+  expect(await view(a.id)).toMatchObject({ autoscale: { min: 2, max: 4, cpu: 70 }, replicas: 2, autoscale_last: null, autoscale_waits: null });
+  expect(await serving(a.id)).toBe(2);
+  const r = await patch(a.id, { autoscale: { min: 3, max: 4, cpu: 50 } });
+  expect([r.status, r.body.replicas, r.body.redeploy_queued, r.body.autoscale]).toEqual([200, 3, false, { min: 3, max: 4, cpu: 50 }]);
+  await rig.until('three VMs', async () => await serving(a.id) === 3);
+  await monitorPass(); await cpu(a.id, 60); await monitorPass();
+  expect((await view(a.id)).autoscale_last).toEqual({ at: expect.any(String), from: 3, to: 4, reason: 'CPU was at 60 % on 3 VMs' });
+  // Fewer at most than there are: those too many go now.
+  expect((await patch(a.id, { autoscale: { min: 1, max: 2 } })).body.replicas).toBe(2);
+  await rig.until('two VMs', async () => await serving(a.id) === 2);
+  expect((await pg`SELECT 1 FROM app_deployments WHERE app_id = ${a.id}`).length).toBe(1);
+  await remove(a.id);
+});
+
+dbTest('an app that nothing opens, known only by its program running, goes up and down by its CPU too', async () => {
+  const w = await rig.call('POST', '/', { slug: rig.slug(), access_mode: 'none', health_path: null, source: { kind: 'image', image: 'web:1' }, autoscale: { min: 1, max: 3 } });
+  const id = w.body.id as string;
+  expect((await rig.ended(w.body.deployment.id)).status).toBe('live');
+  await rig.settled(id); await monitorPass();
+  await cpu(id, 92); await monitorPass();
+  expect((await view(id)).autoscale_last).toMatchObject({ from: 1, to: 2 });
+  await rig.until('two VMs', async () => await serving(id) === 2);
+  await monitorPass();
+  await cpu(id, 5); await quiet(id, 5, 2); await longAgo(id); await monitorPass();
+  expect(await wants(id)).toBe(1);
+  await remove(id);
+});
+
+dbTest('while a range is on, the number is the platform\'s: setting another is refused, and turning the range off keeps it or takes the one sent', async () => {
+  const a = await live({ autoscale: { min: 1, max: 4 } });
+  const no = await patch(a.id, { replicas: 3 });
   expect([no.status, no.body.code, await wants(a.id)]).toEqual([409, 'autoscale_on', 1]);
   // A client that sends back what it read.
-  expect((await patch({ replicas: 1, name: 'shop' })).status).toBe(200);
-  expect((await rig.app(a.id)).autoscale).toEqual(RANGE);
-  await pg`UPDATE app_runtime SET autoscale = '{"waits":"no room"}' WHERE app_id = ${a.id}`;
-  const off = await patch({ autoscale: null, replicas: 2 });
-  expect([off.status, off.body.replicas, off.body.redeploy_queued, (await rig.app(a.id)).autoscale, await note(a.id)]).toEqual([200, 2, false, null, null]);
+  expect((await patch(a.id, { replicas: 1, name: 'shop' })).status).toBe(200);
+  expect((await patch(a.id, { replicas: 3, autoscale: { min: 1, max: 4 } })).body.code).toBe('autoscale_on');
+  await cpu(a.id, 90); await monitorPass();
+  expect((await view(a.id)).autoscale_last.to).toBe(2);
+  const off = await patch(a.id, { autoscale: null });
+  expect([off.body.autoscale, off.body.replicas, off.body.autoscale_last, await note(a.id)]).toEqual([null, 2, null, null]);
+  await patch(a.id, { autoscale: { min: 1, max: 4 } });
+  expect((await patch(a.id, { autoscale: null, replicas: 1 })).body).toMatchObject({ autoscale: null, replicas: 1 });
+  await rig.until('one VM', async () => await serving(a.id) === 1);
+  const taken = await rig.call('POST', '/', { slug: rig.slug(), port: 8080, replicas: 2, autoscale: { min: 1, max: 4 } });
+  expect([taken.status, taken.body.code]).toEqual([409, 'autoscale_on']);
+  await remove(a.id);
+});
+
+dbTest('a range that makes no sense, or has no room at its least, is refused and changes nothing', async () => {
+  const a = await live();
+  await range(a.id, null);
+  for (const bad of [{ min: 0, max: 3 }, { min: 1, max: 11 }, { min: 3, max: 2 }, { min: 1, max: 3, cpu: 5 }, { min: 1, max: 3, cpu: 95 }, { max: 3 }, { min: 1, max: 3, memory: 50 }, 3]) {
+    expect([bad, (await patch(a.id, { autoscale: bad })).status]).toEqual([bad, 400]);
+  }
+  const { patchOrgOverride } = await import('../config');
+  const { old } = await patchOrgOverride(rig.org, { set: { maxTotalCpu: 1 } }, 'apps-rig');
+  try { expect((await patch(a.id, { autoscale: { min: 5, max: 10 } })).body.code).toBe('pool_exceeded'); }
+  finally { await patchOrgOverride(rig.org, { set: { maxTotalCpu: old.maxTotalCpu as number } }, 'apps-rig'); }
+  expect(await view(a.id)).toMatchObject({ autoscale: null, replicas: 1 });
   await remove(a.id);
 });

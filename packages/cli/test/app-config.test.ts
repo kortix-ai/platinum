@@ -60,6 +60,7 @@ test('what it cannot mean is refused by name and line, and no value is repeated'
     [`start_cmd = ["node", "${S}"]`, 'start_cmd must be text, in quotes', 1], [`port = 80\nrelease_cmd = ""`, 'release_cmd is empty', 2],
     [`port = 80\nvolumes = "${S}:/data"`, 'volumes must be a list of texts', 2], [`volumes = ["a:/data", 5]`, 'volumes must be a list of texts', 1], [`[volumes]\nA = "${S}"`, 'volumes must be a list of texts', 1],
     [`port = 80\nvolumes = ["a:/data", "a:/b:${S}"]`, '--volume number 2: an app\'s mount takes ro and subdir', 2], [`volumes = ["a:/data", "b:/data"]`, '--volume number 2: another volume is mounted at the same place', 1],
+    [`replicas = ["${S}"]`, 'replicas must be a number like 2, or a range in quotes', 1], [`replicas = ""`, 'replicas is empty', 1], [`replicas = 2\nreplicas_cpu = "${S}"`, 'replicas_cpu must be a whole number', 2],
     [`sleep = "${S}"`, 'sleep must be a whole number, without quotes', 1], [`port = 80\naccess = "${S}"`, 'access is public, password, token or none', 2], [`access = { password = "${S}" }`, 'access must be text, in quotes', 1],
     [`port = "${S}"`, 'port must be a whole number, without quotes', 1], [`cpu = 2\nname = 5`, 'name must be text, in quotes', 2], [`region = ["${S}"]`, 'region must be text, in quotes', 1], [`name = ""`, 'name is empty', 1],
     [`port = 3000\nname = "${S}"\nport = 80`, '"port" is there twice', 3], [`[env]\nA = "${S}"\nB = "x"\n"A" = "${S}"`, '"A" is there twice', 4], [`[env]\nA = "${S}"\n[env]\nB = "x"`, '"env" is there twice', 3],
@@ -355,6 +356,20 @@ test('on a terminal the password the file only names is asked for, and not shown
   expect([no.code, no.shown.includes('needs the password'), writes()]).toEqual([1, true, []]);
 }, 60_000);
 
+test('replicas is a number or a range; a flag wins over it, and what the app has already is no change', async () => {
+  const range = { min: 1, max: 5, cpu: 60 };
+  for (const [has, text, flags, body] of [
+    [{ replicas: 1, autoscale: null }, 'replicas = 3', [], { source: NEW, replicas: 3 }], [{ replicas: 2, autoscale: range }, 'replicas = 3', [], { source: NEW, replicas: 3, autoscale: null }],
+    [{ replicas: 2, autoscale: null }, 'replicas = "1-5"\nreplicas_cpu = 60', [], { source: NEW, autoscale: range }], [{ replicas: 2, autoscale: range }, 'replicas = "1-5"', [], { source: NEW }],
+    [{ replicas: 2, autoscale: range }, 'replicas = "1-5"\nreplicas_cpu = 60', ['--replicas', '4'], { source: NEW, replicas: 4, autoscale: null }],
+    [{ replicas: 2, autoscale: null }, 'replicas = 2', ['--replicas', '2-4', '--replicas-cpu', '80'], { source: NEW, autoscale: { min: 2, max: 4, cpu: 80 } }],
+  ] as const) {
+    app = { ...LIVE, ...has }; calls = []; toml(`name = "shop"\n${text}\n`);
+    const r = await deploy(...flags);
+    expect([text, flags, r.code, writes().map((c) => c.body)]).toEqual([text, flags as any, 0, [body as any]]);
+  }
+}, 60_000);
+
 test('a stopped app takes the change and then the deploy that starts it: still one release', async () => {
   app = { ...LIVE, stopped_at: '2026-12-21T00:00:00Z' };
   toml('name = "shop"\nport = 3000\n');
@@ -365,7 +380,7 @@ test('a stopped app takes the change and then the deploy that starts it: still o
 
 test('what cannot be applied is refused before anything is uploaded or changed, with the line it is on', async () => {
   for (const [on, text, says, asked] of [
-    [null, 'name = "shop"\nprot = 1', 'platinum.toml line 2: unknown key "prot"', 0], [null, 'name = "shop"\n\nport = 99999', 'the port must be a whole number from 1 to 65535', 1], [null, 'name = "My Shop"', 'an app name is', 1],
+    [null, 'name = "shop"\nprot = 1', 'platinum.toml line 2: unknown key "prot"', 0], [null, 'name = "shop"\n\nport = 99999', 'the port must be a whole number from 1 to 65535', 1], [null, 'name = "shop"\nport = 80\nreplicas = "5-1"', 'platinum.toml line 3: --replicas takes a range', 1], [null, 'name = "My Shop"', 'an app name is', 1],
     [null, 'name = "shop"\ndockerfile = "nope"', 'platinum.toml line 2', 0],
     [LIVE, 'name = "shop"\nregion = "eu"', 'platinum.toml line 2: the region is fixed when an app is created', 1], [LIVE, 'name = "shop"\n[env]\nTOKEN_A = "1"\nTOKEN = "x"', 'platinum.toml line 4', 0],
     [{ ...LIVE, runtime_env: { MODE: { secret: true } } }, 'name = "shop"\n[env]\nMODE = "x"', 'platinum.toml line 3: MODE is a secret on the app', 1],

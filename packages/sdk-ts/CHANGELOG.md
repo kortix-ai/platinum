@@ -34,6 +34,8 @@
 - `apps.create` needs no `port` for an app from a git repository: it takes the one its Dockerfile exposes, else 3000.
 - `ports` on `apps.create` and `apps.update`: a port beside the main one, by name (`{ admin: 9000 }`). The app answers on it at
   an address of its own, which `apps.get` shows in `port_urls`. `null` takes it off. An API that cannot set it yet refuses it with a 400.
+- `autoscale` on `apps.create` and `apps.update`: a range (`{ min, max, cpu }`) in which the platform chooses `replicas` by the app's
+  CPU load. `apps.get` shows it, the last change and its reason (`autoscale_last`), and what is in its way now (`autoscale_waits`).
 - `username` and `token` on an `image` source of `apps.create`, `apps.update` and `apps.deploy`: the login of a registry that
   asks for one. It is kept while the image stays in its repository, and `token: null` removes it: on `apps.update` also without
   an `image`, which keeps the one the app has and deploys nothing. `apps.get` shows `username`
