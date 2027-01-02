@@ -38,7 +38,7 @@ import { mountPlacementForRows } from '../vol/mounts';
 import { PUBLIC_EVENT_KINDS, SANDBOX_EVENTS_MAX, publicSandboxEvent, sandboxEventRows } from '../sandboxTimeline';
 import { isLifecycleRequest, pinWarm } from '../db/warmOnOpen';
 import { dbGlobal, inGlobalHalf, GLOBAL_DB_IS_SEPARATE } from '../db/global';
-import { sandboxes, templates, hosts, snapshots, sandboxIdempotencyKeys, browsers as browserRows } from '../db/schema';
+import { sandboxes, templates, hosts, hostCommands, snapshots, sandboxIdempotencyKeys, browsers as browserRows } from '../db/schema';
 import { UNLOCKED_ENV } from '../browsers/image';
 import { templateNameById } from '../templateNames';
 import { isUniqueViolation, pgConstraintName } from '../db/pgErrors';
@@ -13195,6 +13195,8 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
     // the row stuck in 'starting' at the new size with no command to run. So on
     // failure, release the new reservation and revert the row to its prior size
     // + 'stopped' so the sandbox is exactly as it was before /resize.
+    // The boot's id, known before its commit: a commit whose answer is lost is looked up by it.
+    let bootCommand = '';
     try {
       // SETTLE AT THE OLD SHAPE FIRST.
       //
@@ -13247,14 +13249,14 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       const queued = await db.transaction(async (tx) => {
         const ours = await tx.execute(sqlExpr`
           UPDATE ${sandboxes}
-             SET cpu = ${newCpu}, ram_mb = ${newRam}, disk_gb = ${newDisk},
+             SET cpu = ${newCpu}, ram_mb = ${newRam}, disk_gb = ${newDisk}, lifecycle_claimed_at = NOW(),
                  metadata = (COALESCE(metadata, '{}'::jsonb) - 'diskGrow') || jsonb_build_object(
                    'resize_prev', jsonb_build_object('cpu', ${sbx.cpu}::int, 'ramMb', ${sbx.ramMb}::int, 'diskGb', ${sbx.diskGb}::int))
            WHERE id = ${id} AND state = 'starting' AND host_id = ${sbx.hostId} AND deleted_at IS NULL
              AND extract(epoch from lifecycle_claimed_at)::text = ${resizeClaim.token}
           RETURNING id`) as unknown as unknown[];
         if (!ours.length) return false;
-        await enqueueHostCommand({
+        bootCommand = await enqueueHostCommand({
           hostId: sbx.hostId!, sandboxId: id, op: 'sandbox.resize_boot',
           payload: {
             sandboxId: id, cpu: newCpu, ramMb: bootRam, diskGb: newDisk, gpus: sbx.gpus ?? 0,
@@ -13272,13 +13274,20 @@ export const sandboxesRoute = new Hono<{ Variables: SandboxRouteVars }>()
       }
       wakeHost(sbx.hostId!);
     } catch (e: any) {
-      await releaseCapacity(sbx.hostId!, newCpu, bootRam, newDisk, sbx.gpus ?? 0).catch(() => {});
-      await transitionSandboxState(db, id, {
+      const settled = await transitionSandboxState(db, id, {
         from: 'starting', to: resizeFrom, claimToken: resizeClaim.token,
         set: { cpu: sbx.cpu, ramMb: sbx.ramMb, diskGb: sbx.diskGb },
-      }).catch(() => false);
+      }).then(() => true, () => false);
       invalidateSbx(id);
-      return err(c, 500, 'resize_failed', `could not enqueue resize: ${String(e?.message ?? e).slice(0, 200)}`);
+      // The commit may have landed though its answer was lost. The write above waited for it to end, so what the lookup
+      // finds is final: the boot is queued, and the resize goes on. Without an answer to either, the room stays booked
+      // until the reconciler's recompute: never a VM without its room.
+      const landed = !bootCommand ? false : !settled ? undefined
+        : await db.select({ id: hostCommands.id }).from(hostCommands).where(eq(hostCommands.id, bootCommand)).limit(1)
+          .then((rows) => rows.length > 0, () => undefined);
+      if (landed === false) await releaseCapacity(sbx.hostId!, newCpu, bootRam, newDisk, sbx.gpus ?? 0).catch(() => {});
+      if (!landed) return err(c, 500, 'resize_failed', `could not enqueue resize: ${String(e?.message ?? e).slice(0, 200)}`);
+      wakeHost(sbx.hostId!);
     }
     await audit(auth, 'sandbox.resize', `${id} ${sbx.cpu}c/${sbx.ramMb}m/${sbx.diskGb}g -> ${newCpu}c/${newRam}m/${newDisk}g`, c);
     return c.json({ id, state: 'starting', cpu: newCpu, ram_mb: newRam, disk_gb: newDisk, host_id: sbx.hostId });

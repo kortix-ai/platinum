@@ -5380,11 +5380,12 @@ export async function reapSupersededTemplates(
 export async function selectStuckTransitionRows(sandboxId?: string): Promise<any[]> {
   const onlySandbox = sandboxId ? sql`AND s.id = ${sandboxId}` : sql``;
   const rows = await db.execute(sql`
-    WITH latest AS (${latestCmdCte(sql`('stopping','starting','resuming')`, LIFECYCLE_OPS_SQL, ['op', 'status', 'created_at', 'finished_at'])})
-    SELECT s.id, s.host_id, s.state, s.cpu, s.ram_mb, s.disk_gb, s.gpus, l.status AS cmd_status, l.op AS cmd_op,
+    WITH latest AS (${latestCmdCte(sql`('stopping','starting','resuming')`, LIFECYCLE_OPS_SQL, ['id', 'op', 'status', 'created_at', 'finished_at'])})
+    SELECT s.id, s.host_id, s.state, s.cpu, s.ram_mb, s.disk_gb, s.gpus, l.id AS cmd_id, l.status AS cmd_status, l.op AS cmd_op,
            -- Billing attribution for the residual flush on the 'stopping' converge.
            s.org_id, s.created_by, (s.metadata->>'pool') AS pool,
            s.started_at, s.backup_s3_key, s.archive_s3_key, s.snap_refs_rootfs_key,
+           extract(epoch from s.lifecycle_claimed_at)::text AS claim,
            -- A claim is also fresh while its relocation fetch_snap is still open:
            -- /start keeps the claim for a copy that outlives the inline wait
            -- (startWhenRelocated), and fetch_snap is not a lifecycle op, so
@@ -5409,7 +5410,7 @@ export async function selectStuckTransitionRows(sandboxId?: string): Promise<any
            (h.last_heartbeat IS NOT NULL AND h.last_heartbeat > NOW() - INTERVAL '90 seconds') AS host_fresh,
            (l.finished_at IS NOT NULL AND l.finished_at < NOW() - INTERVAL '3 minutes')        AS cmd_settled
       FROM ${sandboxes} s
-      JOIN latest l ON l.sandbox_id = s.id
+      LEFT JOIN latest l ON l.sandbox_id = s.id
       LEFT JOIN ${hosts} h ON h.id = s.host_id
      WHERE s.state IN ('stopping','starting','resuming')
        AND s.deleted_at IS NULL
@@ -5419,21 +5420,63 @@ export async function selectStuckTransitionRows(sandboxId?: string): Promise<any
        -- → regionScope=true (no-op). rh: h is the LEFT JOIN used for host_fresh.
        AND (s.host_id IS NULL OR EXISTS (
              SELECT 1 FROM ${hosts} rh WHERE rh.id = s.host_id AND ${regionScope(sql`rh.region`)}))
-       AND l.status IN ${TERMINAL_STATUS_SQL}
+       -- Or no command at all: a start or a resize claims the row before it queues one, and the commands of a box that
+       -- lay still for 7 days are purged. Only 'starting' under a claim: a fork waits in 'resuming' without a command.
+       AND (l.status IN ${TERMINAL_STATUS_SQL}
+            OR (l.id IS NULL AND s.state = 'starting' AND s.lifecycle_claimed_at IS NOT NULL))
        ${onlySandbox}
   `) as any[];
   return rows;
 }
 
+/**
+ * Act on the start, stop or restore a selected row was judged by, never on a
+ * later one. The pass reads its rows at once, then handles them one after another
+ * and pings guests on the way: by now the host may have reported after all, or the
+ * owner started, stopped or restored the sandbox again. Every start and restore
+ * stamps a claim of its own, and every one of them has its own command.
+ *
+ * `act` runs on the locked row, in one transaction with all it writes: the state,
+ * the room it gives back and the command it queues. false = nothing was written:
+ * the row has moved on, or the write failed. The next pass looks afresh.
+ */
+async function ifUnchanged(row: any, act: (tx: any) => Promise<void>): Promise<boolean> {
+  try {
+    return await db.transaction(async (tx) => {
+      const [same] = await tx.execute(sql`
+        SELECT 1 FROM ${sandboxes}
+         WHERE id = ${row.id} AND state = ${row.state} AND deleted_at IS NULL
+           AND host_id IS NOT DISTINCT FROM ${row.host_id}
+           AND extract(epoch from lifecycle_claimed_at)::text IS NOT DISTINCT FROM ${row.claim}
+         FOR UPDATE`) as any[];
+      if (!same) return false;
+      // A statement of its own: it has to see what was committed while the lock was waited for.
+      const [latest] = await tx.execute(sql`
+        SELECT id FROM ${hostCommands} WHERE sandbox_id = ${row.id} AND op IN ${LIFECYCLE_OPS_SQL}
+         ORDER BY created_at DESC, id DESC LIMIT 1`) as any[];
+      if ((latest?.id ?? null) !== row.cmd_id) return false;
+      await act(tx);
+      return true;
+    });
+  } catch (e: any) {
+    console.warn(`[reconciler] stuck ${row.state} ${row.id}: not converged this pass (${e?.message ?? e})`);
+    return false;
+  }
+}
+
 // Exported with the selection helper so the integration replay exercises the
 // exact production write, without running the reconciler over unrelated test
-// fixtures. true means the stale claim was reverted to stopped.
+// fixtures. true means there is nothing left to judge: the stale claim was
+// reverted to stopped, or the row has moved on since it was read.
 export async function revertStaleStartWithoutCommand(row: any): Promise<boolean> {
   if (!shouldRevertStartWithoutCommand(row)) return false;
   const id: string = row.id;
-  const msg = `reconcile: ${row.state} with no start command in existence (latest lifecycle cmd is a ${row.cmd_status} ${row.cmd_op}) — reverted, data intact`;
-  await db.execute(sql`UPDATE ${sandboxes} SET state='stopped', error_message=COALESCE(error_message, ${msg}), stopped_at=NOW() WHERE id=${id} AND state IN ('starting','resuming')`);
-  console.log(`[reconciler] ${row.state} w/ no start cmd (last was ${row.cmd_status} ${row.cmd_op}) → stopped (data intact, no delete): ${id}`);
+  const last = row.cmd_id ? `${row.cmd_status} ${row.cmd_op}` : 'none';
+  const msg = `reconcile: ${row.state} with no start command in existence (latest lifecycle cmd: ${last}) — reverted, data intact`;
+  const reverted = await ifUnchanged(row, async (tx) => {
+    await tx.execute(sql`UPDATE ${sandboxes} SET state='stopped', error_message=COALESCE(error_message, ${msg}), stopped_at=COALESCE(stopped_at, NOW()) WHERE id=${id}`);
+  });
+  if (reverted) console.log(`[reconciler] ${row.state} w/ no start cmd (last was ${last}) → stopped (data intact, no delete): ${id}`);
   return true;
 }
 
@@ -5457,14 +5500,23 @@ export async function reconcileStuckTransitions(sandboxId?: string): Promise<voi
     // back (that is the mark's whole job); the sandbox.delete only goes out when
     // the row PROVABLY never held data. Otherwise the jaildir stays — reapDisk
     // keeps any row whose deleted_at is NULL — and the walk-back below can use it.
-    const releaseAndMaybeReap = async (why: string) => {
+    const releaseAndMaybeReap = async (tx: any, why: string) => {
       if (!row.host_id) return;
-      await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+      await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
       if (neverHeldData(row)) {
-        await enqueueHostCommand({ destroys: 'reconciler-stuck-start-reap', hostId: row.host_id, sandboxId: id, op: 'sandbox.delete', payload: { sandboxId: id } }).catch(() => {});
+        await enqueueHostCommand({ destroys: 'reconciler-stuck-start-reap', hostId: row.host_id, sandboxId: id, op: 'sandbox.delete', payload: { sandboxId: id } }, tx);
         return;
       }
       console.warn(`[reconciler] ${why} ${id}: capacity released, host artifacts KEPT (row has data) — no sandbox.delete`);
+    };
+    const redriveStop = async (why: string) => {
+      if (!row.host_id) return;
+      const queued = await ifUnchanged(row, async (tx) => {
+        await enqueueHostCommand({ hostId: row.host_id, sandboxId: id, op: 'sandbox.stop', payload: { sandboxId: id } }, tx);
+      });
+      if (!queued) return;
+      wakeHost(row.host_id);
+      console.log(`[reconciler] stuck stopping (${why}) → re-enqueued stop: ${id}`);
     };
     // THE 2026-08-12 DELETION. `latest` is the most recent lifecycle command by
     // created_at — which is NOT the command driving this row's state, and the
@@ -5528,12 +5580,18 @@ export async function reconcileStuckTransitions(sandboxId?: string): Promise<voi
       // No releaseCapacity: /restore never incrementally reserved, and stopped
       // rows are dropped from host allocation by reconcileHostCapacity within 10s.
       if (row.cmd_op === 'sandbox.restore') {
-        await db.execute(sql`UPDATE ${sandboxes} SET state='stopped', error_message=COALESCE(error_message, ${msg}), stopped_at=NOW() WHERE id=${id} AND state='resuming'`);
-        console.log(`[reconciler] resuming w/ failed restore cmd (${row.cmd_status}) → stopped (data intact, no delete): ${id}`);
+        const reverted = await ifUnchanged(row, async (tx) => {
+          await tx.execute(sql`UPDATE ${sandboxes} SET state='stopped', error_message=COALESCE(error_message, ${msg}), stopped_at=NOW() WHERE id=${id}`);
+        });
+        if (reverted) console.log(`[reconciler] resuming w/ failed restore cmd (${row.cmd_status}) → stopped (data intact, no delete): ${id}`);
         continue;
       }
-      await db.execute(sql`UPDATE ${sandboxes} SET state='failed-start', error_message=COALESCE(error_message, ${msg}), stopped_at=COALESCE(stopped_at, NOW()) WHERE id=${id} AND state IN ('starting','resuming')`);
-      await releaseAndMaybeReap('failed start cmd');
+      const failed = await ifUnchanged(row, async (tx) => {
+        await tx.execute(sql`UPDATE ${sandboxes} SET state='failed-start', error_message=COALESCE(error_message, ${msg}), stopped_at=COALESCE(stopped_at, NOW()) WHERE id=${id}`);
+        await releaseAndMaybeReap(tx, 'failed start cmd');
+      });
+      if (!failed) continue;
+      if (row.host_id) wakeHost(row.host_id);   // its delete, if one was queued
       console.log(`[reconciler] ${row.state} w/ failed cmd (${row.cmd_status}) → failed-start (release capacity): ${id}`);
       continue;
     }
@@ -5552,10 +5610,7 @@ export async function reconcileStuckTransitions(sandboxId?: string): Promise<voi
       // start/resume that never produced a reachable guest.
       if (row.host_fresh !== true || row.cmd_settled !== true) continue;
       if (row.state === 'stopping') {
-        if (row.host_id) await enqueueHostCommand({
-          hostId: row.host_id, sandboxId: id, op: 'sandbox.stop', payload: { sandboxId: id },
-        }).catch(() => {});
-        console.log(`[reconciler] stuck stopping (host fresh, guest unreachable) → re-enqueued stop: ${id}`);
+        await redriveStop('host fresh, guest unreachable');
         continue;
       }
       ping = 'guest-dead'; // starting/resuming: boot never reached the guest → fail it below
@@ -5564,29 +5619,25 @@ export async function reconcileStuckTransitions(sandboxId?: string): Promise<voi
       if (ping === 'alive') {
         // The stop never took effect; re-drive it. The fresh (pending) cmd
         // means we won't re-match next cycle until it too goes terminal.
-        if (row.host_id) await enqueueHostCommand({
-          hostId: row.host_id, sandboxId: id, op: 'sandbox.stop', payload: { sandboxId: id },
-        }).catch(() => {});
-        console.log(`[reconciler] stuck stopping (guest alive) → re-enqueued stop: ${id}`);
+        await redriveStop('guest alive');
       } else {
-        const conv = (await db.execute(sql`
-          UPDATE ${sandboxes} SET state='stopped', stopped_at=NOW()
-           WHERE id=${id} AND state='stopping'
-          RETURNING id, stopped_at`) as any[])[0];
+        let conv: any;
+        if (!await ifUnchanged(row, async (tx) => {
+          [conv] = await tx.execute(sql`UPDATE ${sandboxes} SET state='stopped', stopped_at=NOW() WHERE id=${id} AND state='stopping' RETURNING stopped_at`) as any[];
+          // With the transition, and only for it: a stop the host finished first gave this room back itself.
+          if (row.host_id) await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0, tx);
+        })) continue;
         // 'stopping' IS a compute state (billingFinalize's COMPUTE_STATES), and
         // this is the running -> stopped transition for a box whose host never
         // reported one — so it is the stop flush, and nothing else will run it.
         // Prod has wedged rows here for ~11 h; converging them without a flush
         // discarded every second since the last sample.
-        if (conv) {
-          await settleTransition({
-            id, orgId: row.org_id, userId: row.created_by ?? null,
-            cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb,
-            endAt: new Date(conv.stopped_at), computeUntil: true,
-            pool: String(row.pool ?? '') === 'true', label: 'stuck-stopping converge',
-          });
-        }
-        if (row.host_id) await releaseCapacity(row.host_id, row.cpu, row.ram_mb, row.disk_gb, row.gpus ?? 0).catch(() => {});
+        await settleTransition({
+          id, orgId: row.org_id, userId: row.created_by ?? null,
+          cpu: row.cpu, ramMb: row.ram_mb, diskGb: row.disk_gb,
+          endAt: new Date(conv.stopped_at), computeUntil: true,
+          pool: String(row.pool ?? '') === 'true', label: 'stuck-stopping converge',
+        });
         console.log(`[reconciler] stuck stopping (guest dead) → stopped: ${id}`);
       }
     } else { // starting | resuming
@@ -5602,15 +5653,19 @@ export async function reconcileStuckTransitions(sandboxId?: string): Promise<voi
         // A relocation's origin copy is no longer a fallback either: the next
         // heartbeat there reaps it (relocationOrigin.ts). Nor is the image's CPU
         // record: that image is used (cpuFeatures.ts).
-        await db.execute(sql`UPDATE ${sandboxes} SET state='running', started_at=NOW(), snap_refs_capture_token='ran:' || snap_capture_token, relocation_origin_host_id=NULL, stop_cpu_features=NULL, stop_kernel_release=NULL WHERE id=${id} AND state IN ('starting','resuming')`);
-        console.log(`[reconciler] stuck ${row.state} (guest alive) → running: ${id}`);
+        const runs = await ifUnchanged(row, async (tx) => {
+          await tx.execute(sql`UPDATE ${sandboxes} SET state='running', started_at=NOW(), snap_refs_capture_token='ran:' || snap_capture_token, relocation_origin_host_id=NULL, stop_cpu_features=NULL, stop_kernel_release=NULL WHERE id=${id}`);
+        });
+        if (runs) console.log(`[reconciler] stuck ${row.state} (guest alive) → running: ${id}`);
       } else if (row.cmd_op === 'sandbox.restore') {
         // A stuck in-place restore whose guest never came up reverts to 'stopped'
         // (rootfs + snapshot intact), NOT failed-start+delete — same non-destructive
         // rule as the failed-cmd branch above. Capacity self-heals via row state.
         const msg = `reconcile: stuck restore, guest dead`;
-        await db.execute(sql`UPDATE ${sandboxes} SET state='stopped', error_message=COALESCE(error_message, ${msg}), stopped_at=NOW() WHERE id=${id} AND state='resuming'`);
-        console.log(`[reconciler] stuck restore (guest dead) → stopped (data intact, no delete): ${id}`);
+        const reverted = await ifUnchanged(row, async (tx) => {
+          await tx.execute(sql`UPDATE ${sandboxes} SET state='stopped', error_message=COALESCE(error_message, ${msg}), stopped_at=NOW() WHERE id=${id}`);
+        });
+        if (reverted) console.log(`[reconciler] stuck restore (guest dead) → stopped (data intact, no delete): ${id}`);
       } else {
         // Reached only with a DONE start-class cmd (the START_OPS gate above) —
         // a genuinely mid-start box whose guest never answered. "Guest dead" is
@@ -5618,8 +5673,12 @@ export async function reconcileStuckTransitions(sandboxId?: string): Promise<voi
         // are on that host. So the mark frees the capacity and the delete is
         // proof-gated (releaseAndMaybeReap).
         const msg = `reconcile: stuck ${row.state}, guest dead`;
-        await db.execute(sql`UPDATE ${sandboxes} SET state='failed-start', error_message=COALESCE(error_message, ${msg}), stopped_at=COALESCE(stopped_at, NOW()) WHERE id=${id} AND state IN ('starting','resuming')`);
-        await releaseAndMaybeReap('stuck start, guest dead');
+        const failed = await ifUnchanged(row, async (tx) => {
+          await tx.execute(sql`UPDATE ${sandboxes} SET state='failed-start', error_message=COALESCE(error_message, ${msg}), stopped_at=COALESCE(stopped_at, NOW()) WHERE id=${id}`);
+          await releaseAndMaybeReap(tx, 'stuck start, guest dead');
+        });
+        if (!failed) continue;
+        if (row.host_id) wakeHost(row.host_id);
         console.log(`[reconciler] stuck ${row.state} (guest dead) → failed-start: ${id}`);
       }
     }
