@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "apps-cron",
   "pr": 5623,
-  "commit": "fc3cbe9297906d7f9a5d48cbf24477d32cc0e338",
+  "commit": "1ebf2d91f15dbdf72a0f9be6fce6104ae3724ea0",
   "claim": "An app runs a command on a schedule, each time in a VM of its own, set from the API, the command line, platinum.toml, the TypeScript SDK or MCP.",
   "metrics": [
     {
@@ -12,15 +12,15 @@
       "after": 4,
       "n": 4,
       "where": "local",
-      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cron,apps.cli_cron,apps.sdk_ts_crons,apps.mcp_crons. After: a control plane, a host agent and real VMs on one throwaway machine, run 20270102T044052-1cb98d. Before: the sources of main 77b64e608c with the same four checks and a stand-in VM host, run 20270102T004129-13edd6"
+      "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --match apps.cron,apps.cli_cron,apps.sdk_ts_crons,apps.mcp_crons. After, on fc3cbe9297: a control plane, a host agent and real VMs on one throwaway machine, run 20270102T044052-1cb98d. Before: the sources of main 77b64e608c with the same four checks and a stand-in VM host, run 20270102T004129-13edd6"
     },
     {
       "name": "parts of how a run is held and recorded that, undone alone, make a test fail",
       "unit": "parts",
-      "after": 41,
-      "n": 41,
+      "after": 48,
+      "n": 48,
       "where": "local",
-      "source": "each of 41 parts under apps/api/src undone in a copy of the sources, then bun test of ./src/apps/cron.int.test.ts, ./src/api/apps.crons.int.test.ts, ./src/apps/expose.int.test.ts or ./src/api/hosts.complete-one-trip.int.test.ts. The 12 parts of how no job is taken beside an older control plane, when the jobs of a release are taken, their limit and the start of a stopped app on this commit, the others before"
+      "source": "each of 48 parts under apps/api/src undone in a copy of the sources, then bun test of ./src/apps/cron.int.test.ts, ./src/api/apps.crons.int.test.ts, ./src/apps/expose.int.test.ts or ./src/api/hosts.complete-one-trip.int.test.ts. The 12 parts of how no job is taken beside an older control plane, when the jobs of a release are taken, their limit and the start of a stopped app on fc3cbe9297, the 7 parts of how a release without its jobs is marked and shown on this commit, the others before"
     },
     {
       "name": "VMs of cron jobs left on the host after the runs on real VMs",
@@ -78,7 +78,7 @@
       "command": "cd apps/api && DATABASE_URL=postgres://platinum@127.0.0.1:5432/t_crons bun test ./src/api/apps.crons.int.test.ts",
       "result": "pass",
       "fails_without_change": true,
-      "without_change": "with the check for an older control plane taken out of one of the three places that ask: a job is taken beside one, 1 fails each time"
+      "without_change": "with the mark of a release that went live without its jobs not kept when its VM is made again: the app's old job runs from it, 1 fails"
     },
     {
       "id": "apps/api/src/apps/expose.int.test.ts",
@@ -101,7 +101,8 @@
       "kind": "unit",
       "command": "cd packages/sdk-ts && bun test ./test/apps-crons.test.ts",
       "result": "pass",
-      "fails_without_change": false
+      "fails_without_change": true,
+      "without_change": "with the SDK as it was: there is no AppCronsNotTakenError, and a deploy whose answer lacks the jobs is taken for a good one"
     },
     {
       "id": "packages/mcp/test/appCronTools.test.ts",
@@ -129,6 +130,10 @@
     }
   ],
   "not_measured": [
+    {
+      "what": "the live checks and the real-VM cases on this commit",
+      "why": "they ran on fc3cbe9297. Since then a release that went live without its jobs is marked, the clients say so, and the check apps.cron has a job that is due once, two minutes later, in place of one of every minute. In that form it has not run"
+    },
     {
       "what": "a host that is lost for good during a run, on real machines",
       "why": "the test machine had one VM host. The case has a test with a stand-in host"
