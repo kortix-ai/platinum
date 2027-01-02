@@ -572,7 +572,7 @@ async function sample(app: AppRow, d: DeploymentRow, vms: Vm[], now: Date, sampl
     mem_mb: mems.length ? Math.round(sum(mems.map((u) => u.mem_used_mb!)) * 100) / 100 : null,
     vms: mems.length, mem_limit_mb: mems.length ? sum(mems.map((u) => u.limit)) : null,
     // Of so many VMs nothing was heard: the load is at least this, and can be more (autoscale.ts).
-    ...(cpus.length < vms.length ? { cpu_missing: vms.length - cpus.length } : {}),
+    cpu_missing: vms.length - cpus.length,
     ...(owns.length && owns.length === mems.length ? { mem_own_mb: mb(owns.map((o) => o.used)), mem_own_limit_mb: mb(owns.map((o) => o.total)) } : {}),
   };
   if (point.cpu_pct === null && point.mem_mb === null) return;

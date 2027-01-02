@@ -39,7 +39,7 @@ const cpu = async (id: string, pct: number, agoS = 0, upS = 600) => {
     metadata = metadata || ${pg.json({ res: { cpuPct: pct, memCurrentBytes: 1e8, since: new Date(Date.now() - agoS * 1000 - 30_000).toISOString(), at: new Date(Date.now() - agoS * 1000).toISOString() } })} WHERE id IN (SELECT sandbox_id FROM app_vms WHERE app_id = ${id})`;
 };
 /** Ten minutes in which the app used `pct` on `vms` VMs. */
-const quiet = (id: string, pct: number, vms: number) => pg`UPDATE app_runtime SET metrics = ${pg.json(Array.from({ length: 10 }, (_, i) => ({ t: Math.floor(Date.now() / 1000) - 595 + i * 60, cpu_pct: pct, mem_mb: 1, vms })))} WHERE app_id = ${id}`;
+const quiet = (id: string, pct: number, vms: number) => pg`UPDATE app_runtime SET metrics = ${pg.json(Array.from({ length: 10 }, (_, i) => ({ t: Math.floor(Date.now() / 1000) - 595 + i * 60, cpu_pct: pct, mem_mb: 1, vms, cpu_missing: 0 })))} WHERE app_id = ${id}`;
 const longAgo = (id: string) => pg`UPDATE app_runtime SET autoscale = jsonb_set(autoscale, '{last,at}', '"2026-01-01T00:00:00.000Z"') WHERE app_id = ${id}`;
 const remove = async (id: string) => { await rig.call('DELETE', `/${id}`); await rig.settled(id); expect(await rig.vms()).toEqual([]); };
 
@@ -329,6 +329,15 @@ dbTest('a minute in which one of its VMs says nothing of its CPU is kept as such
   await pg`UPDATE app_runtime SET metrics = (SELECT jsonb_agg(p || '{"cpu_missing": 1}') FROM jsonb_array_elements(metrics) p) WHERE app_id = ${a.id}`;
   await cpu(a.id, 5); await monitorPass();
   expect(await wants(a.id)).toBe(2);
+  // Nor for minutes that do not say whether both were heard of: a control plane from before this was kept wrote them.
+  await quiet(a.id, 5, 2);
+  await pg`UPDATE app_runtime SET metrics = (SELECT jsonb_agg(p - 'cpu_missing') FROM jsonb_array_elements(metrics) p) WHERE app_id = ${a.id}`;
+  await monitorPass();
+  expect(await wants(a.id)).toBe(2);
+  // A minute in which both were says so.
+  await pg`UPDATE app_runtime SET metrics = '[]' WHERE app_id = ${a.id}`;
+  await cpu(a.id, 5); await monitorPass();
+  expect((await pg`SELECT metrics->-1 AS p FROM app_runtime WHERE app_id = ${a.id}`)[0]!.p.cpu_missing).toBe(0);
   await quiet(a.id, 5, 2); await monitorPass();
   expect(await wants(a.id)).toBe(1);
   await remove(a.id);

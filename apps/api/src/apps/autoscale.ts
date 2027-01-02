@@ -88,8 +88,9 @@ export function decide(x: Look): Step | null {
   if (since < SCALE.downMs || (last && last.to > last.from && since < SCALE.calmMs)) return null;
   const lately = x.points.filter((p) => p.cpu_pct !== null && p.t * 1000 > now - SCALE.calmMs);
   const high = Math.max(load, ...lately.map((p) => p.cpu_pct! * (p.vms || 1)));
-  // A minute in which not every VM was heard of can show that the load was high, and not that it was low.
-  if (lately.filter((p) => !p.cpu_missing).length < SCALE.calmPoints || high > (n - 1) * target * SCALE.spare) return null;
+  // A minute in which not every VM was heard of can show that the load was high, and not that it was low. So can one that
+  // does not say: a control plane from before cpu_missing wrote it.
+  if (lately.filter((p) => p.cpu_missing === 0).length < SCALE.calmPoints || high > (n - 1) * target * SCALE.spare) return null;
   return { to: n - 1, reason: `CPU would have stayed under ${target} % on ${vmsOf(n - 1)} for ${SCALE.calmMs / 60_000} minutes` };
 }
 
