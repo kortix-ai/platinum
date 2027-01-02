@@ -556,6 +556,9 @@ func finishBase(m *ImageMap, d *ImageDesc, size int64) {
 	}
 }
 
+// seekFile is a variable for tests.
+var seekFile = unix.Seek
+
 // readBaseFile reads base.bin, only the parts of the file that hold data.
 func readBaseFile(p string, d *ImageDesc) (*ImageMap, error) {
 	f, err := os.Open(p)
@@ -580,9 +583,12 @@ func readBaseFile(p string, d *ImageDesc) (*ImageMap, error) {
 	buf := make([]byte, 32*mapLeafBlocks*16)
 	var s Sha
 	for off := int64(8); off < st.Size(); {
-		data, err := unix.Seek(int(f.Fd()), off, unix.SEEK_DATA)
+		data, err := seekFile(int(f.Fd()), off, unix.SEEK_DATA)
+		if errors.Is(err, unix.ENXIO) {
+			break // only holes past off
+		}
 		if err != nil {
-			break // ENXIO: only holes past off
+			return nil, fmt.Errorf("base.bin: %w", err) // no map: blocks left out would read as zeros
 		}
 		hole, err := unix.Seek(int(f.Fd()), data, unix.SEEK_HOLE)
 		if err != nil {

@@ -487,7 +487,7 @@ func runVoldChild() {
 	cfg.UblkReap = vold.ParseReapMode(os.Getenv("PT_VOLD_UBLK_REAP"))
 	d, err := vold.New(cfg)
 	if err != nil {
-		log.Fatalf("[vold] %v", err)
+		voldCannotStart(err)
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	srv := vold.NewServer(d, vold.ServerHooks{
@@ -549,7 +549,9 @@ func runVoldChild() {
 	t0 := time.Now()
 	ms, err := d.Recover(ctx)
 	if err != nil {
-		log.Printf("[vold] recover: %v", err)
+		// Served from here, the host would have no mounts, and the reaper
+		// below would fail the device of each.
+		voldCannotStart(err)
 	}
 	log.Printf("[vold] v%s pid=%d recovered %d mounts in %s (l1 max %d bytes)", agentVersion, os.Getpid(), len(ms), time.Since(t0).Round(time.Millisecond), cfg.L1MaxBytes)
 	// Every device of this daemon is registered now: one that is not is
@@ -558,6 +560,15 @@ func runVoldChild() {
 	d.StartDeviceReaper()
 	srv.SetRecovering(false)
 	select {}
+}
+
+// voldCannotStart ends a volume daemon that cannot bring back the host's
+// mounts, and says so. Their devices stay quiesced until the next daemon,
+// which the supervisor starts, has them back.
+func voldCannotStart(err error) {
+	captureErr(err, "vold.start", nil)
+	flushObservability()
+	os.Exit(1)
 }
 
 // voldFailRootVM kills the hypervisor of a sandbox whose root disk is a

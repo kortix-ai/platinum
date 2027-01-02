@@ -88,6 +88,9 @@ func TestFailedReplayRunsAgainAtTheSameGeneration(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(m.dir, "state.json")); err != nil {
 		t.Fatalf("the replayed mount is not recoverable: %v", err)
 	}
+	if _, err := os.Stat(filepath.Join(m.dir, replayingMarker)); !os.IsNotExist(err) {
+		t.Fatalf("the replayed mount is marked as one whose replay did not finish (%v)", err)
+	}
 }
 
 // A daemon that dies while a replay runs leaves nothing its successor
@@ -101,12 +104,19 @@ func TestUnfinishedReplayIsNotRecovered(t *testing.T) {
 	if err := os.CopyFS(dir, os.DirFS(atFail)); err != nil {
 		t.Fatal(err)
 	}
+	ovl, _ := epochPaths(dir, 1)
+	if err := os.WriteFile(ovl, fill('B'), 0o600); err != nil { // what it had laid down by then
+		t.Fatal(err)
+	}
 	if m, err := d.recoverOne(dir); m != nil || err != nil {
 		if m != nil {
 			stopLoopForCleanup(t, m)
 			m.closeFiles()
 		}
 		t.Fatalf("a restart recovered a mount whose replay had not finished (%v)", err)
+	}
+	if _, err := os.Lstat(asideRoot(d)); !os.IsNotExist(err) {
+		t.Fatalf("what the replay laid down is kept as a guest's writes (%v)", err)
 	}
 }
 

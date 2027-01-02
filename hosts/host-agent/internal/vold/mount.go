@@ -1676,8 +1676,9 @@ func (m *Mount) loadLogRecs() {
 	if m.dir == "" {
 		return
 	}
-	b, err := os.ReadFile(filepath.Join(m.dir, logRecFile))
+	b, err := readFileAgain(filepath.Join(m.dir, logRecFile))
 	if err != nil {
+		m.recordsUnread(err)
 		return
 	}
 	var in []AdoptEntry
@@ -1794,8 +1795,9 @@ func (m *Mount) loadAdopt() []AdoptEntry {
 	if m.dir == "" {
 		return nil
 	}
-	b, err := os.ReadFile(filepath.Join(m.dir, adoptFile))
+	b, err := readFileAgain(filepath.Join(m.dir, adoptFile))
 	if err != nil {
+		m.recordsUnread(err)
 		return nil
 	}
 	var out []AdoptEntry
@@ -1803,6 +1805,14 @@ func (m *Mount) loadAdopt() []AdoptEntry {
 		return nil
 	}
 	return out
+}
+
+// recordsUnread logs why a generation goes on without the records of an
+// earlier host agent: a sync's copies then count as the guest's own changes.
+func (m *Mount) recordsUnread(err error) {
+	if !errors.Is(err, os.ErrNotExist) {
+		log.Printf("[vold] %s: what a sync has put into this mount is not known any more: %v", m.key(), err)
+	}
 }
 
 func (m *Mount) adoptSnapshot() []AdoptEntry {

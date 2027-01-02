@@ -41,6 +41,8 @@ type L1 struct {
 	// pinned blocks are never evicted: fast-acked blocks whose S3 PUT has
 	// not landed, for which this cache is one of only two copies.
 	pinned map[string]int
+	// given counts the pins newL1 was given and nobody has taken yet.
+	given map[string]int
 
 	// rebooted: the host has started again since the cache's files were last
 	// marked (scan), so one this process did not store is checked before it
@@ -136,14 +138,16 @@ func (l *L1) noteBatchBlock(d time.Duration) {
 func NewL1(dir string, maxBytes int64) (*L1, error) { return newL1(dir, maxBytes, nil) }
 
 // newL1 is NewL1 with blocks pinned before the first eviction can run.
+// Whoever goes on with such a block takes its pin (TakePin).
 func newL1(dir string, maxBytes int64, pins [][2]string) (*L1, error) {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, err
 	}
 	l := &L1{dir: dir, maxFDs: 4096, entries: map[string]*l1Entry{}, lru: list.New(), fdLRU: list.New(),
-		flight: map[string]*l1Call{}, pinned: map[string]int{}}
+		flight: map[string]*l1Call{}, pinned: map[string]int{}, given: map[string]int{}}
 	for _, p := range pins {
 		l.pinned[l1Key(p[0], p[1])]++
+		l.given[l1Key(p[0], p[1])]++
 	}
 	boot, _ := os.ReadFile(filepath.Join(dir, l1BootFile))
 	l.rebooted = len(boot) == 0 || string(boot) != BootID()
@@ -157,6 +161,19 @@ func (l *L1) Pin(org, sha string) {
 	l.mu.Lock()
 	l.pinned[l1Key(org, sha)]++
 	l.mu.Unlock()
+}
+
+// TakePin is Pin for a block an earlier daemon left: it takes over a pin that
+// newL1 was given for it, and makes one when there is none.
+func (l *L1) TakePin(org, sha string) {
+	k := l1Key(org, sha)
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.given[k] == 0 {
+		l.pinned[k]++
+	} else if l.given[k]--; l.given[k] == 0 {
+		delete(l.given, k)
+	}
 }
 
 // Unpin releases one Pin.

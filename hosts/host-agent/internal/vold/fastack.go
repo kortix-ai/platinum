@@ -264,14 +264,17 @@ func (d *Daemon) markerKey(commitID string) string {
 	}
 }
 
-// claimMarkerKey marks a key a previous daemon left in use.
-func (d *Daemon) claimMarkerKey(key string) {
+// claimMarkerKey marks a key a previous daemon left in use, and reports
+// whether it was free in this process.
+func (d *Daemon) claimMarkerKey(key string) bool {
 	d.markerMu.Lock()
 	defer d.markerMu.Unlock()
 	if d.markerKeys == nil {
 		d.markerKeys = map[string]bool{}
 	}
+	free := !d.markerKeys[key]
 	d.markerKeys[key] = true
+	return free
 }
 
 // dropMarkerKey frees a key whose files are gone.
@@ -600,10 +603,12 @@ func (d *Daemon) fastDone(p fastAckPut) {
 }
 
 // pendingPins lists every block a previous daemon left pending, for L1 to
-// pin before its first eviction.
+// pin before its first eviction. The blocks of a marker that cannot be read
+// in time are pinned once it can be (requeueFastAck).
 func pendingPins(dataDir string) [][2]string {
 	var pins [][2]string
-	ents, _ := os.ReadDir(filepath.Join(dataDir, "s3pending"))
+	until := time.Now().Add(readAgainFor)
+	ents, _ := readAgain(until, func() ([]os.DirEntry, error) { return os.ReadDir(filepath.Join(dataDir, "s3pending")) })
 	for _, e := range ents {
 		name := e.Name()
 		if key, ok := strings.CutPrefix(name, "c."); ok {
@@ -611,7 +616,7 @@ func pendingPins(dataDir string) [][2]string {
 				continue
 			}
 			var mk fastAckMarker
-			b, err := os.ReadFile(filepath.Join(dataDir, "s3pending", name))
+			b, err := readAgain(until, func() ([]byte, error) { return os.ReadFile(filepath.Join(dataDir, "s3pending", name)) })
 			if err != nil || json.Unmarshal(b, &mk) != nil {
 				continue
 			}
@@ -629,24 +634,60 @@ func pendingPins(dataDir string) [][2]string {
 	return pins
 }
 
-// requeueFastAck resumes the S3 PUTs a previous daemon left pending.
+// requeueFastAck resumes the S3 PUTs a previous daemon left pending. A
+// marker that cannot be read stays, and is read again until it can be: its
+// commit was acknowledged, and the blocks it names may be nowhere but here.
 func (d *Daemon) requeueFastAck() {
-	defer d.pruneBehindFiles()
-	ents, _ := os.ReadDir(filepath.Join(d.cfg.DataDir, "s3pending"))
-	for _, e := range ents {
-		name := e.Name()
+	left, err := d.requeueMarkers(nil, false)
+	d.pruneBehindFiles()
+	paged, since := false, time.Now()
+	for pause := readAgainPause; err != nil; pause = min(2*pause, 30*time.Second) {
+		if !paged && time.Since(since) >= readAgainFor {
+			paged = true
+			d.alert("vold.fastack_marker_unreadable", fmt.Errorf("blocks of acknowledged commits wait on this host for their upload, and their record cannot be read (%w); it is read again until it can be", err), nil)
+		}
+		select {
+		case <-d.ctx.Done():
+			return
+		case <-time.After(pause):
+		}
+		left, err = d.requeueMarkers(left, true)
+	}
+}
+
+// requeueMarkers resumes what the markers called names hold (nil: every one
+// there is). It returns those it cannot read, and why: nil with an error is
+// all of them. again: a commit of this process may have written one since.
+func (d *Daemon) requeueMarkers(names []string, again bool) (left []string, why error) {
+	dir := filepath.Join(d.cfg.DataDir, "s3pending")
+	if names == nil {
+		ents, err := os.ReadDir(dir)
+		if err != nil {
+			return nil, err
+		}
+		for _, e := range ents {
+			names = append(names, e.Name())
+		}
+	}
+	for _, name := range names {
 		if key, ok := strings.CutPrefix(name, "c."); ok {
 			id, ok := markerCommit(key)
 			if !ok {
 				continue
 			}
 			var mk fastAckMarker
-			b, err := os.ReadFile(filepath.Join(d.cfg.DataDir, "s3pending", name))
-			if err != nil || json.Unmarshal(b, &mk) != nil {
+			b, err := os.ReadFile(filepath.Join(dir, name))
+			if err != nil {
+				if !errors.Is(err, os.ErrNotExist) {
+					left, why = append(left, name), err
+				}
+				continue
+			}
+			if err := json.Unmarshal(b, &mk); err != nil {
 				// Written with an fsync before the ack: a torn one was never
 				// acknowledged, so its blocks are not referenced.
-				log.Printf("[vold] fast-ack marker %s unreadable (%v); dropped", name, err)
-				_ = os.Remove(filepath.Join(d.cfg.DataDir, "s3pending", name))
+				log.Printf("[vold] fast-ack marker %s is torn (%v); dropped", name, err)
+				_ = os.Remove(filepath.Join(dir, name))
 				continue
 			}
 			var shas []string
@@ -656,14 +697,17 @@ func (d *Daemon) requeueFastAck() {
 				}
 			}
 			if len(shas) == 0 {
-				_ = os.Remove(filepath.Join(d.cfg.DataDir, "s3pending", name))
+				_ = os.Remove(filepath.Join(dir, name))
 				continue
+			}
+			if free := d.claimMarkerKey(key); !free && again {
+				continue // this process's own
 			}
 			// The earlier process's L2 pins: held here until stored, as
 			// many times as they will be let go.
-			d.claimMarkerKey(key)
 			for _, s := range shas {
 				d.l2.hold(mk.Org, s)
+				d.l1.TakePin(mk.Org, s)
 			}
 			if mk.Behind {
 				if d.recoverBehind(key, id, mk, shas) {
@@ -680,12 +724,14 @@ func (d *Daemon) requeueFastAck() {
 			continue
 		}
 		d.l2.hold(org, sha)
+		d.l1.TakePin(org, sha)
 		select {
 		case d.s3Queue <- fastAckPut{org: org, sha: sha, at: time.Now()}:
 		case <-d.ctx.Done():
-			return
+			return nil, nil
 		}
 	}
+	return left, why
 }
 
 // hasRecipe reports whether the store holds a recipe for block sha (format
