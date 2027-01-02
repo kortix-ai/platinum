@@ -127,6 +127,46 @@ func TestTakeRootfs(t *testing.T) {
 			}
 		}
 	})
+	t.Run("takes too much to look at", func(t *testing.T) {
+		// Two files that say they have the same million blocks: 156 MB and a second for e2fsck.
+		claims := func() (disk, dst string) {
+			dir := t.TempDir()
+			disk = filepath.Join(dir, "build-out.raw")
+			script := filepath.Join(dir, "script")
+			if err := errors.Join(newDisk(disk, 8<<30), os.WriteFile(script, []byte("write "+script+" a\nwrite "+script+" b\nfallocate a 1 1000000\ncopy_inode a b\n"), 0o600)); err != nil {
+				t.Fatal(err)
+			}
+			for _, c := range [][]string{{"mkfs.ext4", "-q", "-F", "-O", "^has_journal", disk}, {"debugfs", "-w", "-f", script, disk}} {
+				if out, err := exec.Command(c[0], c[1:]...).CombinedOutput(); err != nil {
+					t.Fatalf("%v: %v: %s", c, err, out)
+				}
+			}
+			return disk, filepath.Join(dir, "rootfs.ext4")
+		}
+		mem, limit := buildFsckMem, buildFsckTime
+		t.Cleanup(func() { buildFsckMem, buildFsckTime = mem, limit })
+		look := func() *exec.ExitError {
+			t.Helper()
+			disk, dst := claims()
+			err := takeRootfs(context.Background(), disk, dst)
+			var ended *exec.ExitError
+			if !errors.As(err, &ended) {
+				t.Fatalf("err = %v", err)
+			}
+			return ended
+		}
+		if e := look(); e.ExitCode() != 4 {
+			t.Errorf("with room: %v, want the verdict of e2fsck", e)
+		}
+		buildFsckMem = 64 << 20
+		if e := look(); e.ExitCode()&8 == 0 {
+			t.Errorf("out of memory: %v, want an e2fsck that gave up", e)
+		}
+		buildFsckMem, buildFsckTime = mem, 100*time.Millisecond
+		if e := look(); e.ExitCode() != -1 {
+			t.Errorf("out of time: %v, want it killed", e)
+		}
+	})
 	t.Run("cancelled", func(t *testing.T) {
 		disk, dst := mk(t)
 		ctx, cancel := context.WithCancel(context.Background())

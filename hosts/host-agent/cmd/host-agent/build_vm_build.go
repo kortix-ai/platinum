@@ -300,6 +300,13 @@ func newDisk(path string, size int64) error {
 	return errors.Join(f.Truncate(size), f.Close())
 }
 
+// What e2fsck may take for the disk of a build. A few MB of made-up tables have it ask for
+// gigabytes. The memory kept for the build's VM is free by then. Vars for the tests.
+var (
+	buildFsckMem  int64 = 2 << 30
+	buildFsckTime       = 5 * time.Minute
+)
+
 // takeRootfs makes the disk a build wrote the template's rootfs at dst. What is on it
 // is the customer's: this host reads the size it claims, and lets e2fsck, in its jail,
 // say whether it is a whole file system. It never mounts it.
@@ -317,7 +324,9 @@ func takeRootfs(ctx context.Context, disk, dst string) error {
 	if err := errors.Join(f.Truncate(size), f.Chown(os.Geteuid(), os.Getegid()), f.Chmod(0o644)); err != nil {
 		return err
 	}
-	if out, err := guestFS(disk, "e2fsck", "-fn", disk).readOnly().until(ctx).combinedOutput(); err != nil {
+	fsck := guestFS(disk, "prlimit", fmt.Sprintf("--as=%d", buildFsckMem), "e2fsck", "-fn", disk).readOnly().until(ctx)
+	fsck.Timeout = buildFsckTime
+	if out, err := fsck.combinedOutput(); err != nil {
 		return fmt.Errorf("the build left a broken template: %w: %s", err, lastLine(string(out)))
 	}
 	if err := os.MkdirAll(filepath.Dir(dst), 0o755); err != nil {
