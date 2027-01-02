@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // lateMounts: two mounts, and the file that makes every save of the first fail
@@ -138,4 +139,48 @@ func TestFUSEATruncateOfAFileThatCannotBeSaved(t *testing.T) {
 		t.Fatal(err)
 	}
 	both("their")
+}
+
+// A save had no answer, and its program has ended. The other mount saves the file. A
+// program here that has the file open all the while reads the other's bytes as soon
+// as it is known that ours are not saved, and not ours from the kernel's pages.
+func TestFUSEAReaderOfAFileWhoseSaveHadNoAnswer(t *testing.T) {
+	var way *door
+	ms, _ := fuseClients(t, 2, func(c *Config) {
+		c.NoLeases = true
+		if way == nil {
+			way = newDoor(t, c.Metad)
+			c.Metad, c.ReqTimeout = way.addr, time.Second
+		}
+	})
+	here, there := filepath.Join(ms[0], "f"), filepath.Join(ms[1], "f")
+	putFile(t, there, []byte("before...."))
+	inTime(t, func() bool { b, _ := os.ReadFile(here); return string(b) == "before...." })
+	r, err := os.Open(here)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	reads := func() string {
+		b := make([]byte, 100)
+		n, _ := r.ReadAt(b, 0)
+		return string(b[:n])
+	}
+	w, err := os.OpenFile(here, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.WriteString("ours"); err != nil {
+		t.Fatal(err)
+	}
+	way.Lock()
+	err = w.Close()
+	putFile(t, there, []byte("their longer one"))
+	time.Sleep(300 * time.Millisecond) // the news of it is here
+	kept := reads()
+	way.Unlock()
+	if err == nil || kept != "oursre...." {
+		t.Errorf("close: %v, and then a program here reads %q", err, kept)
+	}
+	inTime(t, func() bool { return reads() == "their longer one" })
 }

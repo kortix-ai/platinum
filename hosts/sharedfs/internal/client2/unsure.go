@@ -260,5 +260,9 @@ func (fd *fileData) askAgain() syscall.Errno {
 	if errno := fd.waitOut(); errno != 0 {
 		return errno
 	}
-	return fd.resolveUnknown()
+	errno := fd.resolveUnknown()
+	if errno == 0 && fd.late {
+		fd.ensureCurrent() // an open file reads the kernel's pages, and does not come here
+	}
+	return errno
 }
