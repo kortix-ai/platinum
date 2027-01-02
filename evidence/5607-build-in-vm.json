@@ -2,7 +2,7 @@
   "schema": "platinum.feature-evidence/v1",
   "feature": "build-in-vm",
   "pr": 5607,
-  "commit": "00b6992b5e4c68fc36ab650080c1a1a3926d7661",
+  "commit": "5e2863711089f6396cf46e1044dfd4e71c5b3dcc",
   "claim": "On a host with PT_BUILD_VM=1 every template build runs in a VM of its own: 17 of 17 live runs, each with a sandbox that has what the build made and no VM left; hosts without it build as before.",
   "metrics": [
     {
@@ -60,6 +60,14 @@
     }
   ],
   "tests": [
+    {
+      "id": "hosts/host-agent/cmd/host-agent/build_vm_build_test.go TestTakeRootfs/takes too much to look at",
+      "kind": "unit",
+      "command": "go test ./cmd/host-agent -run TestTakeRootfs -v",
+      "result": "pass",
+      "fails_without_change": true,
+      "without_change": "with no limit e2fsck takes the memory and the time it asks for: 2,293 MB for a disk that holds 6.5 MB, on which two files claim the same 15 million blocks. At 2 GiB it gives up with status 12"
+    },
     {
       "id": "verify/giga/checks_build_vm.py::template.build_in_vm",
       "kind": "giga",
@@ -142,7 +150,7 @@
       "kind": "giga",
       "commit": "00b6992b5e4c68fc36ab650080c1a1a3926d7661",
       "result": "pass",
-      "detail": "template.build_in_vm passed once with this code and 16 of 16 times with earlier commits on a single-server install whose host builds in VMs, with a sandbox of its template each time, and was skipped on one whose host does not.",
+      "detail": "template.build_in_vm passed once with this commit and 16 of 16 times with earlier commits on a single-server install whose host builds in VMs, with a sandbox of its template each time, and was skipped on one whose host does not.",
       "source": "cd verify/giga && GIGA_TARGETS=targets.json python3 giga.py run --target local --check template.build_in_vm --cost light"
     }
   ],
