@@ -1,6 +1,6 @@
 // /v1/apps/:id/crons: what is accepted, what is shown, and who may (apps/cron.int.test.ts has the runs themselves).
 // Run: bun test src/api/apps.crons.int.test.ts
-import { afterAll, beforeAll, expect, setDefaultTimeout } from 'bun:test';
+import { afterAll, beforeAll, expect, setDefaultTimeout, spyOn } from 'bun:test';
 import { DB_READY, dbTest, intPg } from '../test/integration';
 import { Rig } from '../apps/testRig';
 
@@ -200,30 +200,29 @@ dbTest('a deleted job whose VM has not ended still takes a place', async () => {
   await rig.call('DELETE', `/${id}`);
 });
 
+const NEW = { ...JOB, command: ['new'] }, MORE = { name: 'mail', schedule: '@hourly', command: ['mail'] };
+const image = (n: number) => ({ kind: 'image', image: `nginx:${n}` });
+const jobsOf = async (id: string) => (await rig.call('GET', crons(id))).body.crons.map((c: any) => [c.name, c.command[0], c.timezone]).sort();
+
 dbTest('the jobs a deploy brings go live with its release: not before, not if it fails, and not again with a rollback', async () => {
   const a = await rig.create('nginx:1', 'v1');
   await rig.ended(a.d);
   const old = (await rig.call('POST', crons(a.id), { ...JOB, command: ['old'], timezone: 'Asia/Kolkata' })).body;
-  const jobs = async () => (await rig.call('GET', crons(a.id))).body.crons.map((c: any) => [c.name, c.command[0], c.timezone]).sort();
-  const bring = (d: string, list: object[]) => rig.call('PUT', `/${a.id}/deployments/${d}/crons`, { crons: list });
-  const NEW = { ...JOB, command: ['new'] }, MORE = { name: 'mail', schedule: '@hourly', command: ['mail'] };
+  const jobs = () => jobsOf(a.id), bring = (source: object | undefined, list: object[]) => rig.call('POST', `/${a.id}/deploy`, { source, crons: list });
   const was = [['nightly', 'old', 'Asia/Kolkata']], is = [['mail', 'mail', 'UTC'], ['nightly', 'new', 'Asia/Kolkata']];
   // On its way: what runs until then is the old command, from the old release.
   rig.holdBoots = true;
-  const two = await rig.deploy(a.id, 'nginx:2');
-  expect((await bring(two, [NEW, MORE])).body).toEqual({ release: 2, live: false });
+  const two = (await bring(image(2), [NEW, MORE])).body.deployment;
+  expect(two).toMatchObject({ seq: 2, crons: ['nightly', 'mail'] });
   expect(await jobs()).toEqual(was);
   rig.holdBoots = false;
-  expect((await rig.ended(two)).status).toBe('live');
+  expect((await rig.ended(two.id)).status).toBe('live');
   expect(await jobs()).toEqual(is);
-  expect((await rig.release(two)).config).not.toHaveProperty('crons');
+  expect((await rig.release(two.id)).config).not.toHaveProperty('crons');
   // One that fails changes no job. An edit of a variable ships the same code, and with it the jobs.
   rig.builds.set('docker.io/library/nginx:3', { fail: 'no such image' });
-  const three = await rig.deploy(a.id, 'nginx:3');
-  expect((await bring(three, [{ ...NEW, command: ['three'] }])).status).toBe(200);
-  expect((await rig.ended(three)).status).toBe('failed');
+  expect((await rig.ended((await bring(image(3), [{ ...NEW, command: ['three'] }])).body.deployment.id)).status).toBe('failed');
   expect(await jobs()).toEqual(is);
-  expect((await bring(three, [NEW])).body.code).toBe('release_over');
   rig.builds.delete('docker.io/library/nginx:3');
   const edit = await rig.call('PATCH', `/${a.id}`, { runtime_env: { RELEASE: { value: 'v3' } } });
   expect((await rig.ended(edit.body.deployment.id)).status).toBe('live');
@@ -233,15 +232,74 @@ dbTest('the jobs a deploy brings go live with its release: not before, not if it
   const back = await rig.call('POST', `/${a.id}/rollback`, { to_release: 2 });
   expect((await rig.ended(back.body.deployment.id)).status).toBe('live');
   expect((await jobs())[1]).toEqual(['nightly', 'by hand', 'Asia/Kolkata']);
-  // Live already: at once. And what no job can be is refused before anything is set.
-  expect((await bring(back.body.deployment.id, [NEW])).body.live).toBe(true);
+  // An edit that queues a release brings them as well, and who asks is written down.
+  const moved = await rig.call('PATCH', `/${a.id}`, { source: image(4), crons: [NEW] });
+  expect((await rig.ended(moved.body.deployment.id)).status).toBe('live');
   expect(await jobs()).toEqual(is);
-  expect((await bring(back.body.deployment.id, [{ ...NEW, command: ['x'] }, { ...MORE, schedule: '61 * * * *' }])).body.code).toBe('bad_schedule');
-  expect((await bring(back.body.deployment.id, [NEW, NEW])).body.code).toBe('name_taken');
-  expect((await bring(back.body.deployment.id, Array.from({ length: 9 }, (_, i) => ({ ...MORE, name: `j${i}` })))).body.code).toBe('cron_limit');
-  expect((await bring('dpl_none', [NEW])).status).toBe(404);
-  expect(await jobs()).toEqual(is);
+  const { flushAudit } = await import('../audit');
+  await flushAudit();
+  const log = await pg`SELECT action, metadata->'crons' AS crons FROM audit_events WHERE org_id = ${rig.org} AND resource_id = ${a.id} AND metadata ? 'crons' ORDER BY created_at`;
+  expect(log.map((r: any) => [r.action, r.crons])).toEqual([['app.deploy', ['nightly', 'mail']], ['app.deploy', ['nightly']], ['app.update', ['nightly']]]);
   await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id, 30_000);
+});
+
+dbTest('a deploy whose jobs cannot be is refused as a whole: no release is queued, and nothing of the app changes', async () => {
+  const a = await rig.create('nginx:1', 'v1');
+  await rig.ended(a.d);
+  const all = async () => [(await rig.app(a.id)).source, (await rig.app(a.id)).runtime_env, (await pg`SELECT count(*)::int AS n FROM app_deployments WHERE app_id = ${a.id}`)[0]!.n, await jobsOf(a.id)];
+  const was = await all(), many = Array.from({ length: 10 }, (_, i) => ({ ...MORE, name: `j${i}` }));
+  await rig.call('POST', crons(a.id), JOB);
+  was[3] = await jobsOf(a.id);
+  for (const [list, status, code] of [[[NEW, { ...MORE, schedule: '61 * * * *' }], 400, 'bad_schedule'], [[{ ...NEW, timezone: 'Mars/Olympus' }], 400, 'bad_schedule'], [[NEW, NEW], 409, 'name_taken'], [many, 409, 'cron_limit'], [[{ ...NEW, command: [] }], 400, undefined], [[{ ...NEW, enabled: false }], 400, undefined]] as const) {
+    for (const [method, path, more] of [['POST', `/${a.id}/deploy`, {}], ['PATCH', `/${a.id}`, { runtime_env: { RELEASE: { value: 'v2' } } }]] as const) {
+      const r = await rig.call(method, path, { source: image(2), ...more, crons: list });
+      expect([method, r.status, code && r.body.code], JSON.stringify(list)).toEqual([method, status, code]);
+    }
+  }
+  // An edit that queues no release has nothing for them to go live with, and is not half done. Nor has a stopped app.
+  expect((await rig.call('PATCH', `/${a.id}`, { name: 'other', crons: [NEW] })).body.code).toBe('crons_need_release');
+  await rig.call('POST', `/${a.id}/stop`);
+  expect((await rig.call('PATCH', `/${a.id}`, { source: image(2), crons: [NEW] })).body.code).toBe('crons_need_release');
+  expect(await all()).toEqual(was);
+  // A new app is not made.
+  const slug = rig.slug();
+  expect((await rig.call('POST', '/', { slug, port: 8080, source: image(1), crons: [{ ...NEW, schedule: 'x' }] })).body.code).toBe('bad_schedule');
+  expect((await rig.call('POST', '/', { slug, port: 8080, crons: [NEW] })).status).toBe(400);
+  expect(await pg`SELECT id FROM apps WHERE slug = ${slug}`).toHaveLength(0);
+  const made = await rig.call('POST', '/', { slug, port: 8080, source: image(1), crons: [NEW] });
+  expect([made.status, made.body.deployment.crons, await jobsOf(made.body.id)]).toEqual([201, ['nightly'], []]);
+  expect((await rig.ended(made.body.deployment.id)).status).toBe('live');
+  expect(await jobsOf(made.body.id)).toEqual([['nightly', 'new', 'UTC']]);
+  for (const id of [a.id, made.body.id]) { await rig.call('DELETE', `/${id}`); await rig.settled(id, 30_000); }
+});
+
+dbTest('the jobs of a release that failed go live with the same commit or upload, and never with another', async () => {
+  const REPO = 'https://github.com/acme/jobs';
+  let sha = 'a';
+  const commit = spyOn(await import('../apps/git'), 'resolveCommit').mockImplementation(async () => ({ sha: sha.repeat(40), branch: 'main', message: null, author: null }));
+  try {
+    const a = (await rig.call('POST', '/', { slug: rig.slug(), port: 8080, source: { kind: 'git', repo: REPO } })).body, now = () => jobsOf(a.id);
+    await rig.ended(a.deployment.id);
+    const deploy = async (body: object, ends: string) => expect((await rig.ended((await rig.call('POST', `/${a.id}/deploy`, body)).body.deployment.id)).status).toBe(ends);
+    const fails = async (body: object) => { rig.builds.set('*', { fail: 'it does not build' }); await deploy(body, 'failed'); rig.builds.delete('*'); };
+    // Commit B fails with its job. Commit C of the same branch has not that code.
+    sha = 'b'; await fails({ crons: [NEW] });
+    sha = 'c'; await deploy({}, 'live');
+    expect(await now()).toEqual([]);
+    // The same commit once more has.
+    sha = 'd'; await fails({ crons: [NEW] });
+    await deploy({}, 'live');
+    expect(await now()).toEqual([['nightly', 'new', 'UTC']]);
+    // And so it is with a folder: another upload brings its own jobs, or none.
+    const folder = (n: number) => ({ kind: 'source', context_s3_key: `build-contexts/01M8KNMSHBBP55RPEQV5ZTCJD${n}.tar.gz` });
+    await fails({ source: folder(1), crons: [MORE] });
+    await deploy({ source: folder(2) }, 'live');
+    expect(await now()).toEqual([['nightly', 'new', 'UTC']]);
+    await fails({ source: folder(3), crons: [MORE] });
+    await deploy({}, 'live');
+    expect((await now()).map((j: any) => j[0])).toEqual(['mail', 'nightly']);
+    await rig.call('DELETE', `/${a.id}`); await rig.settled(a.id, 30_000);
+  } finally { commit.mockRestore(); rig.builds.delete('*'); }
 });
 
 dbTest('a job cannot be due more often than is allowed, however it is made or changed', async () => {

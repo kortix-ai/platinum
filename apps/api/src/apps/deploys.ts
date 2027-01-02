@@ -20,7 +20,8 @@ import { apps, appAlertEvents, appAlertState, appCrons, appCustomDomains, appDep
 import type { AuthCtx } from '../auth';
 import { GUEST_AWAIT_CAP } from '../vol/mounts';
 import { admitAppVolumes } from './volumes';
-import type { AppSource, DeployCommit, DeployError, DeployTrigger, ReleaseConfig } from './schema';
+import type { AppCronSpec, AppSource, DeployCommit, DeployError, DeployTrigger, ReleaseConfig } from './schema';
+import { CronRefused, admitJobs } from './cronJobs';
 import { ACTIVE, PENDING, endedSteps, newSteps, refreshAppState, restorable, runningStep, type AppRow, type DeploymentRow } from './state';
 
 /** How long a replaced release's VM keeps running, for its open requests and for an instant rollback. */
@@ -63,8 +64,10 @@ export function buildKeyOf(source: AppSource, commit: DeployCommit | null, build
   return sha256hex(canonicalJson([...builtFrom(source, commit), buildEnv ?? {}])).slice(0, 32);
 }
 type Build = Pick<DeploymentRow, 'source' | 'commit' | 'buildEnv'>;
+/** Whether two releases are of the same code: the same upload, the same commit, or an image of the same name. */
+export const sameCode = (a: Omit<Build, 'buildEnv'>, b: Omit<Build, 'buildEnv'>): boolean => sameAs(builtFrom(a.source, a.commit), builtFrom(b.source, b.commit));
 /** Whether two releases would build the same thing, each secret by its value. */
-export const sameBuild = (a: Build, b: Build): boolean => sameAs(builtFrom(a.source, a.commit), builtFrom(b.source, b.commit)) && sameEnv(a.buildEnv, b.buildEnv);
+export const sameBuild = (a: Build, b: Build): boolean => sameCode(a, b) && sameEnv(a.buildEnv, b.buildEnv);
 
 /**
  * The app's shape for its next release. Not in the build key: a change of
@@ -180,6 +183,8 @@ type QueueOpts = {
   trigger: DeployTrigger;
   createdBy: string | null;
   commit?: DeployCommit | null;
+  /** The cron jobs its code is written for. They are the app's once it is live (apps/cronJobs.ts jobsGoLive). */
+  crons?: AppCronSpec[];
   /** Restore this release: its template or its site, its VM when that still runs, and everything it was made from. */
   restore?: DeploymentRow;
   /** Recorded as a rollback to `restore` (a rebuild of the live release restores it without being one). */
@@ -283,7 +288,7 @@ export async function act<T>(appId: string, work: (x: Acting) => Promise<T>, o: 
  * source yet), both or neither. With the global database elsewhere its row has
  * to be there first; it is taken back only while nothing was released from it.
  */
-export async function createApp(row: typeof apps.$inferInsert, first: Pick<QueueOpts, 'by' | 'createdBy'> | null): Promise<DeploymentRow | null> {
+export async function createApp(row: typeof apps.$inferInsert, first: Pick<QueueOpts, 'by' | 'createdBy' | 'crons'> | null): Promise<DeploymentRow | null> {
   const make = (g: Pick<Tx, 'insert'>) => g.insert(apps).values(row);
   if (!first) { await make(dbGlobal); return null; }
   const ship = async (x: Acting) => x.queue({ ...first, trigger: 'create', commit: await x.commitOf(x.app.source) });
@@ -329,10 +334,10 @@ export const rebuild = (appId: string, d: DeploymentRow, by: AuthCtx | null): Pr
  * variable must not also ship whatever the branch holds now. Another source is
  * at its own branch's commit.
  */
-export async function queueEdited(x: Acting, by: AuthCtx, createdBy: string | null, moved = false): Promise<DeploymentRow> {
+export async function queueEdited(x: Acting, by: AuthCtx, createdBy: string | null, moved = false, crons?: AppCronSpec[]): Promise<DeploymentRow> {
   const base = moved ? null : await baseRelease(x.app, x.tx);
-  return base && sameSource(base.source, x.app.source) ? x.queue({ by, trigger: 'env', createdBy, commit: base.commit })
-    : x.queue({ by, trigger: 'manual', createdBy, commit: await x.commitOf(x.app.source) });
+  return base && sameSource(base.source, x.app.source) ? x.queue({ by, trigger: 'env', createdBy, crons, commit: base.commit })
+    : x.queue({ by, trigger: 'manual', createdBy, crons, commit: await x.commitOf(x.app.source) });
 }
 
 /**
@@ -345,10 +350,12 @@ export async function alreadyShips(x: Acting, commit: DeployCommit): Promise<boo
 }
 
 /** Queue what an edit made of the app, unless its newest release is that already; null = nothing to ship, or not yet. */
-export async function shipEdit(x: Acting, by: AuthCtx, moved: boolean): Promise<DeploymentRow | null> {
+export async function shipEdit(x: Acting, by: AuthCtx, moved: boolean, crons?: AppCronSpec[]): Promise<DeploymentRow | null> {
   const last = await newestRelease(x.app.id, x.tx);
   // An app that never deployed waits for its first deploy; a stopped one for its start.
-  return last && !x.app.stoppedAt && editedSince(last, x.app) ? queueEdited(x, by, by.userId ?? null, moved) : null;
+  if (last && !x.app.stoppedAt && editedSince(last, x.app)) return queueEdited(x, by, by.userId ?? null, moved, crons);
+  if (crons) throw new CronRefused('crons_need_release', 'this edit queues no release for these cron jobs to go live with: send them with a deploy, or change the jobs themselves');
+  return null;
 }
 
 /** Where the app answers: at the first of its custom domains that serves, else at its own address. */
@@ -364,6 +371,7 @@ async function queue(tx: Tx, g: Tx, app: AppRow, o: QueueOpts): Promise<Deployme
   if (o.restore && await mustNotRestore(o.restore, app, tx)) throw new RestoreRefused();
   const made = o.restore ? madeOfRelease(o.restore, app) : madeOfApp(app);
   await admitAppVolumes(app.orgId, o.by, mountsOf(made.source, made.config), tx);
+  if (o.crons) await admitJobs(tx, app.id, made.source, o.crons);
   const commit = o.commit ?? null;
   const last = await newestRelease(app.id, tx);
   await supersedeQueued(tx, app.id);
@@ -381,7 +389,7 @@ async function queue(tx: Tx, g: Tx, app: AppRow, o: QueueOpts): Promise<Deployme
     // A rollback brings the release's sleep policy too, as it goes live: what serves until then sleeps
     // and wakes by its own. One from before the policy was always on. Booting the live release again
     // changes nothing about the app: its policy stays what the owner last set, in place.
-    config: { ...config, ...(o.restore && o.rollbackOf ? { sleep_after_minutes: config.sleep_after_minutes ?? null, sleep_replaces: app.sleepAfterMinutes } : {}), ...(at ? { app_url: at } : {}) },
+    config: { ...config, ...(o.restore && o.rollbackOf ? { sleep_after_minutes: config.sleep_after_minutes ?? null, sleep_replaces: app.sleepAfterMinutes } : {}), ...(at ? { app_url: at } : {}), ...(o.crons ? { crons: { by: o.createdBy, jobs: o.crons } } : {}) },
     buildKey: buildKeyOf(made.source, commit, made.buildEnv),
     templateId: early ? null : o.restore?.templateId ?? null, sandboxId: adopted, siteId, rollbackOf: o.rollbackOf ?? null, restoreOf: o.restore?.id ?? null,
     status: 'queued', trigger: o.trigger, steps: newSteps(), createdBy: o.createdBy, runAt: sql`now()`,
@@ -570,8 +578,8 @@ export function deploymentView(d: DeploymentRow) {
   };
 }
 
-/** What a mutation that queued a release says about it. */
-export const deploymentRef = (d: DeploymentRow) => ({ id: d.id, seq: d.seq, status: d.status, ...mayHaveRun(d) });
+/** What a mutation that queued a release says about it. `crons`: the jobs that go live with it, until they have. */
+export const deploymentRef = (d: DeploymentRow) => ({ id: d.id, seq: d.seq, status: d.status, ...(d.config?.crons ? { crons: d.config.crons.jobs.map((j) => j.name) } : {}), ...mayHaveRun(d) });
 
 /**
  * For ?wait_for_state=live: the release once it ended (or as it is when the wait ran out). Another process may have

@@ -7,13 +7,20 @@ import { ulid } from 'ulid';
 import { CronError } from '../cronExpr';
 import { CRON } from './cron';
 import { leastGap, nextCronTime } from './cronClock';
-import { sameSource } from './env';
+import { sameCode } from './deploys';
 import { appendLog, type Tx } from './log';
-import { appCronRuns, appCrons, appDeployments, type AppCronSpec } from './schema';
+import { appCronRuns, appCrons, appDeployments, isSite, type AppCronSpec, type AppSource } from './schema';
 import type { AppRow, CronRow, DeploymentRow } from './state';
 
 type Of = Pick<AppRow, 'id' | 'orgId'>;
 type Edit = Partial<AppCronSpec> & { enabled?: boolean };
+
+/** Why an app cannot have these jobs. */
+export class CronRefused extends Error {
+  constructor(readonly code: 'app_has_no_vm' | 'cron_limit' | 'name_taken' | 'crons_need_release', message: string, readonly more: { max?: number } = {}) { super(message); }
+}
+export const noVm = () => new CronRefused('app_has_no_vm', 'a static site has no VM to run a command in');
+export const tooManyJobs = () => new CronRefused('cron_limit', `an app has at most ${CRON.perApp} cron jobs, with those deleted ones whose VM has not ended yet`, { max: CRON.perApp });
 
 /** When a job with this schedule is next due. Throws CronError for one that no job can have: the only place that says so. */
 export function firstDue(schedule: string, timezone: string): Date | null {
@@ -61,6 +68,16 @@ export async function cancelRuns(tx: Tx, which: SQL, why: string): Promise<void>
 }
 export const cancelAppRuns = (tx: Tx, appId: string, why: string): Promise<void> => cancelRuns(tx, eq(appCronRuns.appId, appId), why);
 
+/** Whether a release of this source can bring these jobs. Throws what stands in the way: asked as it is queued, so that it is not if they cannot be. */
+export async function admitJobs(tx: Tx, appId: string, source: AppSource, jobs: AppCronSpec[]): Promise<void> {
+  if (isSite(source)) throw noVm();
+  const names = new Set(jobs.map((j) => j.name));
+  if (names.size < jobs.length) throw new CronRefused('name_taken', 'two of these cron jobs have the same name');
+  for (const j of jobs) firstDue(j.schedule, j.timezone ?? 'UTC');
+  for (const o of await jobsOf(tx, appId)) names.add(o.name);
+  if (await tooMany(tx, appId, names.size)) throw tooManyJobs();
+}
+
 /** Make the jobs a deploy brought that the app has not, and change those that differ. One that only the app has stays: it can have been made by hand. What cannot be is said in the release's log. */
 export async function setJobs(tx: Tx, d: DeploymentRow, { by, jobs }: { by: string | null; jobs: AppCronSpec[] }): Promise<void> {
   const there = await jobsOf(tx, d.appId);
@@ -77,8 +94,8 @@ export async function setJobs(tx: Tx, d: DeploymentRow, { by, jobs }: { by: stri
  * A release goes live: so do the jobs that were brought with it, in the same transaction, so that no command is run from a
  * release it was not written for. Until then, and if it never does, the jobs stay as they are.
  *
- * Those of a release before it that never went live are of the same code if an edit of a variable, say, took its place:
- * the newest such one is taken. A rollback leaves the jobs alone, and what was still to come is no longer wanted.
+ * Those of a release before it that never went live are taken if that was of the same code: an edit of a variable, say,
+ * took its place, or it is tried again. Another upload or commit brings its own, or none. A rollback leaves the jobs alone, and what was still to come is no longer wanted.
  */
 export async function jobsGoLive(tx: Tx, d: DeploymentRow): Promise<void> {
   // The live release, booted again: nothing of the app changes.
@@ -86,7 +103,7 @@ export async function jobsGoLive(tx: Tx, d: DeploymentRow): Promise<void> {
   const waiting = await tx.select().from(appDeployments)
     .where(and(eq(appDeployments.appId, d.appId), lte(appDeployments.seq, d.seq), sql`${appDeployments.config} ? 'crons'`)).orderBy(desc(appDeployments.seq));
   if (!waiting.length) return;
-  const from = d.rollbackOf ? null : waiting.find((w) => sameSource(w.source, d.source));
+  const from = d.rollbackOf ? null : waiting.find((w) => sameCode(w, d));
   if (from) await setJobs(tx, d, from.config!.crons!);
   await tx.update(appDeployments).set({ config: sql`${appDeployments.config} - 'crons'` }).where(inArray(appDeployments.id, waiting.map((w) => w.id)));
 }

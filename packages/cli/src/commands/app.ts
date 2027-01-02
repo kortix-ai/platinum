@@ -10,7 +10,7 @@ import { listing, readStrict, type Typed } from '../flags';
 import { ApiError } from '../client';
 import { dockerfileOf, exposedPort, isFolder, isFolderHere, mustBeFolder, mustBeSent, pack, packStatic, slugOf } from './appFolder';
 import { APP_FILE, readAppFile } from './appConfig';
-import { bringCrons, cron, mustHaveCrons } from './appCron';
+import { cron, mustHaveCrons, sayCrons, type CronSpec } from './appCron';
 import { appLogTarget } from './appLogTarget';
 import { changesTo, checkSettings, entriesOf, isProtected, parseEnv, pathNeedsPort, settingsOf, settingsOfExisting, type EnvIn, type Mounts } from './appSettings';
 import { envFileOf, setFrom } from './appEnvFile';
@@ -150,8 +150,8 @@ const sayPorts = (ctx: Ctx, app: { port_urls?: Record<string, string> } | null |
  *
  * One with no port is made in one request: only a server that knows all of these takes it.
  */
-async function createApp(ctx: Ctx, settings: Record<string, unknown>, source: () => Promise<unknown>): Promise<any> {
-  if (settings.port === undefined || (settings.access_secret === undefined && LATER.every(([k]) => settings[k] === undefined))) return ctx.client.post('/v1/apps', { ...settings, source: await source() });
+async function createApp(ctx: Ctx, settings: Record<string, unknown>, source: () => Promise<unknown>, crons: { crons?: CronSpec[] } = {}): Promise<any> {
+  if (settings.port === undefined || (settings.access_secret === undefined && LATER.every(([k]) => settings[k] === undefined))) return ctx.client.post('/v1/apps', { ...settings, source: await source(), ...crons });
   const app = await ctx.client.post('/v1/apps', settings);
   try {
     if (settings.access_secret !== undefined && (app.access_mode !== settings.access_mode || app.has_access_secret !== true)) {
@@ -160,7 +160,7 @@ async function createApp(ctx: Ctx, settings: Record<string, unknown>, source: ()
     for (const [k, what] of LATER) {
       if (settings[k] !== undefined && !isDeepStrictEqual(app[k], settings[k])) throw new CliError(`this server does not support ${what}, so nothing was deployed`, 'update the server');
     }
-    const r = await ctx.client.post(`/v1/apps/${app.id}/deploy`, { source: await source() });
+    const r = await ctx.client.post(`/v1/apps/${app.id}/deploy`, { source: await source(), ...crons });
     return { ...app, deployment: r.deployment };
   } catch (e: any) {
     await ctx.client.del(`/v1/apps/${app.id}`).catch(() => {
@@ -279,7 +279,7 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
       delete settings.access_secret;
     }
   }
-  if (file.crons.length) await mustHaveCrons(ctx, app?.id);
+  const there = file.crons.length ? await mustHaveCrons(ctx, app?.id) : [], crons = file.crons.length ? { crons: file.crons } : {};
   // Nobody opens it, so what it exposes is not taken for a port that answers HTTP: a database exposes one too.
   const noPort = settings.access_mode === 'none' && !args.static;
   const port = args.static ? UNUSED_PORT : noPort ? undefined : exposedPort(dockerfile ?? '', Object.values((settings.ports ?? {}) as Record<string, number>));
@@ -312,18 +312,19 @@ async function deployFolder(ctx: Ctx, dir: string, flags: Record<string, any>): 
   let r: any;
   if (!app) {
     const { source: _, ...first } = body as Record<string, unknown>;
-    r = await createApp(ctx, first, upload);
+    r = await createApp(ctx, first, upload, crons);
   } else {
     const source = await upload();
     // An edit that brings a new source queues the release for both. A stopped app, or one with no release yet, keeps
     // the edit and queues none: the deploy that starts it is then the one release.
-    if (names.length) r = await ctx.client.patch(`/v1/apps/${app.id}`, { ...edit, source });
-    if (!r?.deployment) r = await ctx.client.post(`/v1/apps/${app.id}/deploy`, names.length ? {} : { source });
+    // It refuses the jobs then, which go with that one.
+    const change = (more: object) => ctx.client.patch(`/v1/apps/${app.id}`, { ...edit, source, ...more });
+    if (names.length) r = await change(crons).catch((e: any) => { if (e?.body?.code !== 'crons_need_release') throw e; return change({}); });
+    if (!r?.deployment) r = await ctx.client.post(`/v1/apps/${app.id}/deploy`, names.length ? crons : { source, ...crons });
   }
   const now = app ?? r, access = settings.access_mode ?? now.access_mode;
   saySet(ctx, args, fromFile, settings);
-  // Before the release is waited for: they go live with it.
-  if (file.crons.length && r.deployment) await bringCrons(ctx, now.id, r.deployment, file.crons);
+  if (file.crons.length && r.deployment) sayCrons(ctx, now.id, r.deployment, file.crons, there);
   await queued(ctx, args, now.id, r.deployment, `${app ? 'deploying' : 'created'} ${slug}`);
   if (now.url && access !== 'none') note(ctx, `  ${now.url}`);
   sayPorts(ctx, r.port_urls ? r : now);

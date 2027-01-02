@@ -66,6 +66,8 @@ export interface AppDeploymentRef {
   seq: number;
   status: AppDeploymentStatus;
   error?: string | null;
+  /** The cron jobs that were sent with it, by name, until they have gone live with it. */
+  crons?: string[];
   /** The release ended without going live after its release command was sent: the command may have run. */
   release_cmd_may_have_run?: true;
 }
@@ -274,6 +276,8 @@ export interface AppCreateOptions {
    *  (`port_urls`), to whom it lets in on the main one. At most one. null or {}: none.
    *  An API that cannot set it yet refuses it (400, `not available yet`). */
   ports?: Record<string, number> | null;
+  /** The cron jobs its first release is written for; see `AppDeployOptions`. They need a `source`. */
+  crons?: AppDeployCron[];
 }
 
 export interface AppUpdateOptions {
@@ -325,11 +329,18 @@ export interface AppUpdateOptions {
    * edits made at once cannot remove each other's new variables.
    */
   env_mode?: 'replace' | 'merge';
+  /** The cron jobs that the release this edit queues is written for; see `AppDeployOptions`. An edit that queues none is
+   *  refused with them (409 `crons_need_release`), and changes nothing. */
+  crons?: AppDeployCron[];
 }
 
 export interface AppDeployOptions {
   /** Deploy from this source (it becomes the app's). Without one, the app's own source again. */
   source?: AppSource;
+  /** The cron jobs that this code is written for. They go live with the release, and not before or if it fails: those the
+   *  app has by these names are changed, others are made, the rest stay. If one cannot be, no release is queued (400
+   *  `bad_schedule`, 409 `name_taken` or `cron_limit`). A rollback leaves the app's jobs as they are. An API from before cron jobs ignores them: `deployment.crons` names those it took. */
+  crons?: AppDeployCron[];
 }
 
 export interface AppRollbackOptions {
@@ -603,6 +614,8 @@ export interface AppCronOptions {
   /** Default true. */
   enabled?: boolean;
 }
+/** A cron job as a release brings it. What it leaves out is the default of a new job, and stays as it is for one the app has. */
+export type AppDeployCron = Omit<AppCronOptions, 'enabled'>;
 
 /** What the API gives a command that names no `timeout_ms`, and the room its answer gets beyond the command's own time. */
 const EXEC_DEFAULT_MS = 30_000, EXEC_ANSWER_MS = 30_000;
@@ -713,7 +726,7 @@ function liveOrThrow<T>(r: T, waited: boolean): T {
 const UPDATE_FIELDS = new Set([
   'name', 'source', 'port', 'runtime_env', 'build_env', 'health_path', 'health_allow_auth', 'auto_deploy', 'watch_paths',
   'cpu', 'ram_mb', 'disk_gb', 'replicas', 'sleep_after_minutes', 'access_mode', 'access_secret',
-  'volumes', 'release_cmd', 'start_cmd', 'ports', 'health_cmd',
+  'volumes', 'release_cmd', 'start_cmd', 'ports', 'health_cmd', 'crons',
 ]);
 
 const LOG_TARGETS = '/v1/apps/log-targets';
@@ -792,7 +805,7 @@ export class AppsClient {
 
   /** POST /v1/apps/:id/deploy — queue a release from the app's source, or from `opts.source`. */
   async deploy(id: string, opts?: AppDeployOptions, reqOpts?: AppWaitOptions): Promise<AppQueued> {
-    return this.change('POST', `${this.base(id)}/deploy`, opts?.source ? { source: opts.source } : {}, reqOpts);
+    return this.change('POST', `${this.base(id)}/deploy`, { ...(opts?.source ? { source: opts.source } : {}), ...(opts?.crons ? { crons: opts.crons } : {}) }, reqOpts);
   }
 
   /** GET /v1/apps/deployments — the organization's latest 100 releases across its apps, newest first. */
@@ -1006,13 +1019,6 @@ export class AppsClient {
   }
   /** The commands an app runs on a schedule. */
   readonly crons = {
-    /** PUT /v1/apps/:id/deployments/:d/crons — the jobs that go live with a release, and not before: those the app has
-     *  by these names are changed, others are made, the rest stay. `live`: they are set now. */
-    setForRelease: async (id: string, deploymentId: string, crons: Omit<AppCronOptions, 'enabled'>[]): Promise<{ release: number; live: boolean }> => {
-      const path = `${this.base(id)}/deployments/${resourceIdSegment(deploymentId, 'deployment id')}/crons`;
-      if (!Array.isArray(crons)) throw refuse('options', 'crons.setForRelease needs a list of jobs');
-      return this.change('PUT', path, { crons });
-    },
     /** GET /v1/apps/:id/crons — at most 10, by name. */
     list: async (id: string): Promise<AppCron[]> => (await this.read(this.cron(id))).crons,
     /** POST /v1/apps/:id/crons — a schedule or time zone that cannot be read is a 400 `bad_schedule`. */

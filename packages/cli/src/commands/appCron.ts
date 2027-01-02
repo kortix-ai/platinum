@@ -157,19 +157,20 @@ export const cron = defineCommand({
 
 // ── platinum.toml ─────────────────────────────────────────────────────────
 
-/** Refuses a server that has no cron jobs, before anything is deployed to it. */
-export async function mustHaveCrons(ctx: Ctx, app: string | undefined): Promise<void> {
+/**
+ * The jobs the app has; none for an app that is still to be made. Refuses a server that has no cron jobs, before anything is
+ * deployed to it: it would ignore those of the file without a word.
+ */
+export async function mustHaveCrons(ctx: Ctx, app: string | undefined): Promise<Cron[]> {
   // One that is not there is answered as such by a server that has them.
-  await cronsOf(ctx, app ?? 'app_none').catch((e) => { if (app || e instanceof CliError) throw e; });
+  return cronsOf(ctx, app ?? 'app_none').catch((e) => { if (app || e instanceof CliError) throw e; return []; });
 }
 
-/** Have the jobs of the file go live with the release that was queued, and not before: until then the code they are for does not run. */
-export async function bringCrons(ctx: Ctx, app: string, d: { id: string; seq: number }, specs: CronSpec[]): Promise<void> {
-  const there = await cronsOf(ctx, app), names = specs.map((s) => s.name).join(', ');
-  let r: { live: boolean };
-  try { r = await ctx.client.put(`/v1/apps/${app}/deployments/${d.id}/crons`, { crons: specs }); }
-  catch (e: any) { throw new CliError(`release ${d.seq} is under way, but its cron jobs were not set: ${e?.message ?? e}`, 'the jobs the app has stay as they are; correct platinum.toml and deploy again, or use pt app cron'); }
-  note(ctx, paint.green('✓') + ` cron jobs as in platinum.toml ${r.live ? 'now' : `once release ${d.seq} is live`}: ${names}`);
+/** What becomes of the jobs of the file, which went along with the release: they go live with it, and not before. */
+export function sayCrons(ctx: Ctx, app: string, d: { seq: number; crons?: string[] }, specs: CronSpec[], there: Cron[]): void {
+  // One of several that serve the API can be from before it had them, while they are replaced.
+  if (!d.crons) throw new CliError(`release ${d.seq} is under way, but without its cron jobs: this server is just being updated`, 'the jobs the app has stay as they are; deploy again in a few minutes');
+  note(ctx, paint.green('✓') + ` cron jobs as in platinum.toml once release ${d.seq} is live: ${d.crons.join(', ')}`);
   const others = there.filter((c) => !specs.some((s) => s.name === c.name)).map((c) => c.name);
   if (others.length) note(ctx, paint.yellow('•') + ` not in platinum.toml, and left as ${others.length > 1 ? 'they are' : 'it is'}: ${others.join(', ')} (pt app cron rm ${app} NAME)`);
 }

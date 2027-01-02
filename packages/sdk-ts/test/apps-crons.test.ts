@@ -11,7 +11,8 @@ function client(answer: (line: string) => unknown, status = 200) {
     calls.push({ line, body: init?.body ? JSON.parse(init.body) : undefined });
     return new Response(JSON.stringify(answer(line)), { status, headers: { 'content-type': 'application/json' } });
   }) as typeof fetch;
-  return { crons: new Platinum({ token: 'tok', apiUrl: 'http://t', fetch: f }).apps.crons, calls };
+  const { apps } = new Platinum({ token: 'tok', apiUrl: 'http://t', fetch: f });
+  return { apps, crons: apps.crons, calls };
 }
 const C = '/v1/apps/app_1/crons';
 
@@ -25,10 +26,19 @@ test('each hits its route, and a list answers as a list', async () => {
   expect(await crons.runs('app_1', 'crn_1')).toEqual([run]);
   expect((await crons.getRun('app_1', 'crn_1', 'crr_1')).output).toBe('done\n');
   await crons.delete('app_1', 'crn_1');
-  await crons.setForRelease('app_1', 'dpl_1', [job]);
-  expect(calls.map((c) => c.line)).toEqual([`GET ${C}`, `POST ${C}`, `PATCH ${C}/crn_1`, `POST ${C}/crn_1/run`, `GET ${C}/crn_1/runs`, `GET ${C}/crn_1/runs/crr_1`, `DELETE ${C}/crn_1`, 'PUT /v1/apps/app_1/deployments/dpl_1/crons']);
-  expect(calls.at(-1)!.body).toEqual({ crons: [job] });
+  expect(calls.map((c) => c.line)).toEqual([`GET ${C}`, `POST ${C}`, `PATCH ${C}/crn_1`, `POST ${C}/crn_1/run`, `GET ${C}/crn_1/runs`, `GET ${C}/crn_1/runs/crr_1`, `DELETE ${C}/crn_1`]);
   expect([calls[1]!.body, calls[2]!.body]).toEqual([job, { enabled: false }]);
+});
+
+test('a deploy brings its jobs in the request that queues it, and so do a new app and an edit', async () => {
+  const { apps, calls } = client(() => ({ id: 'app_1', queued: true, deployment: { id: 'dpl_1', seq: 1, status: 'queued', crons: ['nightly'] } }));
+  const crons = [{ name: 'nightly', schedule: '30 3 * * *', command: ['node', 'clean.js'] }], source = { kind: 'image', image: 'web:2' } as const;
+  expect((await apps.deploy('app_1', { source, crons })).deployment.crons).toEqual(['nightly']);
+  await apps.deploy('app_1', { crons });
+  await apps.deploy('app_1');
+  await apps.update('app_1', { source, crons });
+  await apps.create({ slug: 'shop', port: 80, source, crons });
+  expect(calls.map((c) => c.body)).toEqual([{ source, crons }, { crons }, {}, { source, crons }, { slug: 'shop', port: 80, source, crons }]);
 });
 
 test('a bad id or an empty edit never leaves, and a run is asked for once though the client retries', async () => {

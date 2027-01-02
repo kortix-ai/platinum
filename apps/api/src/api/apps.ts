@@ -46,7 +46,8 @@ import { deletePreview, previewMessage, previewsHere } from '../apps/previews';
 import { CannotHavePreviews, PreviewsEditZ, bindingOf, editedPreviews } from '../apps/previewSwitch';
 import { APPS_PAGE_MAX, DEPLOYMENTS_PAGE_MAX, appsPage, deploymentsPage, parseCursor } from '../apps/list';
 import { deleteApp } from '../apps/remove';
-import { cancelAppRuns } from '../apps/cronJobs';
+import { CronRefused, cancelAppRuns } from '../apps/cronJobs';
+import { CronError } from '../cronExpr';
 import { installerRefusal } from '../apps/githubInstaller';
 import { tooSmall, vmSize } from '../apps/size';
 import { answersRefusal, appTemplates, fillIn, templateView } from '../apps/templates';
@@ -73,7 +74,7 @@ import { MAX_EXEC_TIMEOUT_MS } from './sandboxes';
 import { isRpcReplyTooLarge } from './guestFileErrors';
 import { scopeAllows } from '../scopes';
 import { authenticateRequest, type AuthCtx } from '../auth';
-import { bringCrons, cronRun, cronRuns, deleteCron, editCron, listCrons, makeCron, runCron } from './appCrons';
+import { BroughtZ, cronRun, cronRuns, deleteCron, editCron, listCrons, makeCron, runCron } from './appCrons';
 import { NOT_HERE, appPreviews, deployPreview } from './appPreviews';
 import { hookView, makeHook, removeHook } from './appDeployHook';
 import { resolveAppsRootSecret } from '../bootSecrets';
@@ -775,7 +776,9 @@ const CreateBody = z.object({
   access_secret: z.string().min(8).max(512).nullable().optional(),
   // {"/data": {"volume", "read_only", "subdir"}}: checked by apps/volumes.ts.
   volumes: z.unknown().optional(),
+  crons: BroughtZ,
 }).superRefine((b, ctx) => {
+  if (b.crons && !b.source) ctx.addIssue({ code: 'custom', path: ['crons'], message: 'they go live with a release, so they need a source' });
   if (b.port === undefined && b.source?.kind !== 'static' && b.source?.kind !== 'git') {
     if (b.access_mode !== 'none') ctx.addIssue({ code: 'custom', path: ['port'], message: 'Required' });
     else if (typeof b.health_path === 'string') ctx.addIssue({ code: 'custom', path: ['port'], message: 'Required: health_path is asked on it' });
@@ -825,6 +828,8 @@ const PatchBody = z.object({
   volumes: z.unknown().optional(),
   // Previews of its pull requests: on or off, and the variables they are given (apps/previewSwitch.ts).
   previews: PreviewsEditZ.optional(),
+  // Of the release this queues. An edit that queues none is refused with them.
+  crons: BroughtZ,
 });
 
 class AppStopped extends Error { constructor(message = 'the app was stopped meanwhile') { super(message); } }
@@ -923,10 +928,15 @@ export async function refusals(c: any, work: () => Promise<Response>): Promise<R
     if (e instanceof UnknownEnvKey) return c.json({ error: e.message, code: 'env_key_not_stored', key: e.key }, 400);
     if (e instanceof AccessRefused) return c.json({ error: e.message, code: e.code }, 400);
     if (e instanceof AppVolumeRefusal) return c.json(e.body, e.status);
+    if (e instanceof CronError) return c.json({ error: e.message, code: 'bad_schedule' }, 400);
+    if (e instanceof CronRefused) return c.json({ error: e.message, code: e.code, ...e.more }, 409);
     if (e instanceof CannotHavePreviews) return c.json({ error: e.message, code: 'previews_unavailable', reason: e.reason, approve_url: e.approveUrl }, 409);
     throw e;
   }
 }
+
+/** What the audit log says of the cron jobs a release was queued with. */
+const cronsSent = (b: { crons?: { name: string }[] }) => (b.crons?.length ? { crons: b.crons.map((j) => j.name) } : undefined);
 
 /** Answer for a release just queued: at once, or with ?wait_for_state=live once it ended. */
 async function queued(c: any, d: DeploymentRow, extra: Record<string, unknown> = {}): Promise<Response> {
@@ -1006,7 +1016,7 @@ async function create(c: any, body: z.infer<typeof CreateBody>): Promise<Respons
       region: body.region ?? null, volumes, sleepAfterMinutes: sleepIn(body.sleep_after_minutes), replicas: body.replicas ?? 1,
       ...access,
       state: 'created', createdBy: auth.userId ?? null,
-    }, source ? { by: auth, createdBy: auth.userId ?? null } : null);
+    }, source ? { by: auth, createdBy: auth.userId ?? null, crons: body.crons } : null);
   } catch (e) {
     // This org's own index or the global one: the answer does not say which org holds it.
     if (isUniqueViolation(e)) return c.json({ error: `slug '${body.slug}' is already in use`, code: 'slug_taken' }, 409);
@@ -1037,9 +1047,9 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
 
   .post('/', (c) => refusals(c, async () => {
     const g = gate(c); if (g) return g;
-    const made = await create(c, CreateBody.parse(await c.req.json()));
+    const body = CreateBody.parse(await c.req.json()), made = await create(c, body);
     if (made instanceof Response) return made;
-    await audit(c.get('auth'), 'app.create', made.id, c);
+    await audit(c.get('auth'), 'app.create', made.id, c, cronsSent(body));
     return created(c, made);
   }))
 
@@ -1291,7 +1301,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       // Who decides about its VMs is made sure of first: that is where it is written.
       if (slept && sleepMinutesOf(x.app) === 0) { await vmsOf(x.tx, x.app); await markRestarting(x.app.id, x.tx); }
       if (!Object.keys(body).some((k) => !NOT_IN_RELEASE.has(k) && !(k === 'source' && onlyLogin))) return { d: null, access };
-      const d = await shipEdit(x, auth, moved);
+      const d = await shipEdit(x, auth, moved, body.crons);
       // Not shipped yet, but the next release mounts the app's volumes with this edit in it.
       if (!d) await admitAppVolumes(app.orgId, auth, mountsOf(x.app.source, x.app), x.tx);
       return { d, access };
@@ -1301,7 +1311,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     // Access is the proxy's, not a release's: it applies from the next request, and
     // to sockets already open. Before anything else that could fail after the commit.
     if (access) accessChanged(found, APP_ACCESS_CHANGED, ruleOf(access));
-    await audit(auth, 'app.update', found.id, c, turned && { previews: turned });
+    await audit(auth, 'app.update', found.id, c, { ...(turned ? { previews: turned } : {}), ...cronsSent(body) });
     if (slept) { await carryOut(found.id); await refreshAppState(found.id); }
     // The deploy worker adds them, or lets those too many finish what they have.
     if (resized) await makeDue(resized);
@@ -1330,7 +1340,7 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
     const body = z.object({
       source: SourceZ.optional(), release_cmd: notOnDeploy('runs the release command the app has'), start_cmd: notOnDeploy('starts the app with the command it has'),
       volumes: notOnDeploy('mounts the volumes it has'), ports: notOnDeploy('answers on the ports the app has'), health_cmd: notOnDeploy('asks the app as it is set to'),
-      start_timeout_minutes: NoLimitYetZ, release_timeout_minutes: NoLimitYetZ,
+      start_timeout_minutes: NoLimitYetZ, release_timeout_minutes: NoLimitYetZ, crons: BroughtZ,
     }).parse(await c.req.json().catch(() => ({})));
     const bad = sourceRefusal(auth, body.source) ?? repoRefusal(body.source);
     if (bad) return c.json(bad, 400);
@@ -1346,11 +1356,11 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
       const commit = await x.commitOf(source);
       // Deploying by hand starts a stopped app and ends a rollback's pause.
       await x.save({ source, stoppedAt: null, autoDeployHold: null });
-      return x.queue({ by: auth, trigger: 'manual', createdBy: auth.userId ?? null, commit });
+      return x.queue({ by: auth, trigger: 'manual', createdBy: auth.userId ?? null, commit, crons: body.crons });
     });
     if (d instanceof Response) return d;
     if (!d) return c.json({ error: 'the app has nothing to deploy; set its source first', code: 'no_source' }, 409);
-    await audit(auth, 'app.deploy', app.id, c);
+    await audit(auth, 'app.deploy', app.id, c, cronsSent(body));
     return queued(c, d);
   }))
 
@@ -1386,8 +1396,6 @@ export const appsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .post('/:id/crons/:cron/run', (c) => runCron(c))
   .get('/:id/crons/:cron/runs', (c) => cronRuns(c))
   .get('/:id/crons/:cron/runs/:run', (c) => cronRun(c))
-  // Those that go live with a release.
-  .put('/:id/deployments/:d/crons', (c) => bringCrons(c))
 
   // A release's log after ?cursor=: the build's output, then the app's own when
   // its health check failed. Poll it with the cursor it returned until `done`.

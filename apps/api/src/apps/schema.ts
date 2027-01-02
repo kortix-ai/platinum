@@ -103,7 +103,7 @@ export type ReleaseConfig = {
   /** How many minutes its VMs may take to start, and its release command to run (apps/limits.ts, which has the usual ones). Absent: those. */
   start_timeout_minutes?: number;
   release_timeout_minutes?: number;
-  /** The cron jobs that go live with it, and who brought them (apps/cronJobs.ts). Gone once they have, or never will. */
+  /** The cron jobs the request that queued it brought, and who sent that. They go live with it (apps/cronJobs.ts), and are gone from here once they have, or never will. */
   crons?: { by: string | null; jobs: AppCronSpec[] };
 };
 /** A cron job as a deploy brings it. What it leaves out is the usual, or stays as it is. */
