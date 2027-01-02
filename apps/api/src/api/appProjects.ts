@@ -68,7 +68,7 @@ export const appProjectsRoute = new Hono<{ Variables: { auth: AuthCtx } }>()
   .patch('/:id', (c) => answered(c, async (auth) => {
     const body = PatchBody.parse(await c.req.json());
     const edit = (stored: ProjectRow['runtimeEnv'], to: z.infer<typeof EnvEditZ>) => (body.env_mode === 'merge' ? patchEnv(stored, to) : editEnv(stored, to));
-    // Made to the project as it then is: two people each adding a variable both keep theirs.
+    // Made to the project as it then is: of two merges at once both stay. One that replaces can drop what came just before.
     const p = await onProject(auth.orgId, c.req.param('id'), (p, tx) => saveProject(tx, p, {
       ...(body.name !== undefined ? { name: body.name } : {}),
       ...(body.runtime_env ? { runtimeEnv: edit(p.runtimeEnv, body.runtime_env) } : {}),

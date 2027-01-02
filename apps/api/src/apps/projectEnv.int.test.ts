@@ -141,7 +141,7 @@ dbTest('a rollback after a move to another project, or out of any, gives the app
   await done(a.id);
 });
 
-dbTest("a project's variables are edited and shown as an app's are, and changed at once both edits stay", async () => {
+dbTest("a project's variables are edited and shown as an app's are, and merged at once every edit stays", async () => {
   const made = await rig.call('POST', '/projects', { name: 'edits', runtime_env: { TOKEN: { value: 'made-secret', secret: true }, A: { value: '1' } }, build_env: { B: { value: 'b' } } });
   expect([made.status, made.body.runtime_env, made.body.build_env, made.body.apps]).toEqual([201, { TOKEN: { secret: true }, A: { secret: false, value: '1' } }, { B: { secret: false, value: 'b' } }, []]);
   const { id } = made.body, stored = async () => decryptEnv((await pg`SELECT runtime_env FROM app_projects WHERE id = ${id}`)[0]!.runtime_env);
